@@ -2,13 +2,13 @@
 
 use crate::{
     Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, TurnEnd, open,
+    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Prompts that make a given agent behave as the checks need.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +77,8 @@ async fn turn_end(events: &mut mpsc::Receiver<Event>) -> TurnEnd {
     }
 }
 
-/// Echoes a prompt. The prompt `endless` runs until it is interrupted.
+/// Echoes a prompt. Two prompts are special: `endless` counts until it is interrupted, and `tool`
+/// calls a tool and tells the reason when the call is denied.
 #[derive(Debug)]
 pub struct ScriptedRuntime {
     descriptor: Descriptor,
@@ -104,18 +105,56 @@ impl ScriptedRuntime {
 #[derive(Debug)]
 enum Turn {
     Idle(mpsc::Sender<Event>),
-    Running(mpsc::Sender<Event>),
+    /// Dropping the sender stops the turn.
+    Running(Option<oneshot::Sender<()>>),
     Closed,
 }
 
 #[derive(Debug)]
 struct ScriptedControl {
     turn: Mutex<Turn>,
+    tool_gate: Option<Arc<dyn ToolGate>>,
 }
 
 impl ScriptedControl {
     fn turn(&self) -> std::sync::MutexGuard<'_, Turn> {
         self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn play(&self, text: String, events: &mpsc::Sender<Event>) -> Option<()> {
+        match text.as_str() {
+            "endless" => {
+                for number in 0_u64.. {
+                    let delta = number.to_string();
+                    events.send(Event::Text { delta }).await.ok()?;
+                }
+            }
+            "tool" => {
+                let call = ToolCall {
+                    name: "write".into(),
+                    arguments: "{}".into(),
+                };
+                let started = Event::ToolStarted {
+                    call: "1".into(),
+                    name: call.name.clone(),
+                };
+                events.send(started).await.ok()?;
+                let verdict = match &self.tool_gate {
+                    Some(gate) => gate.authorize(&call).await,
+                    None => Verdict::Allow,
+                };
+                let ended = Event::ToolEnded {
+                    call: "1".into(),
+                    failed: verdict != Verdict::Allow,
+                };
+                events.send(ended).await.ok()?;
+                if let Verdict::Deny { reason } = verdict {
+                    events.send(Event::Text { delta: reason }).await.ok()?;
+                }
+            }
+            _ => events.send(Event::Text { delta: text }).await.ok()?,
+        }
+        Some(())
     }
 }
 
@@ -125,43 +164,59 @@ impl Runtime for ScriptedRuntime {
         &self.descriptor
     }
 
-    async fn start(&self, _launch: Launch) -> Result<Session, OpenError> {
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (sender, events) = mpsc::channel(16);
         let control = Arc::new(ScriptedControl {
             turn: Mutex::new(Turn::Idle(sender)),
+            tool_gate: launch.tool_gate,
         });
-        Ok(Session { control, events })
+        Ok(Session {
+            control: Arc::new(Scripted(control)),
+            events,
+        })
     }
 }
 
+#[derive(Debug)]
+struct Scripted(Arc<ScriptedControl>);
+
 #[async_trait]
-impl Control for ScriptedControl {
+impl Control for Scripted {
     fn session_ref(&self) -> SessionRef {
         SessionRef("scripted".into())
     }
 
     async fn prompt(&self, text: String) -> Result<(), ControlError> {
+        let (stop, stopped) = oneshot::channel();
         let events = {
-            let mut turn = self.turn();
-            match &*turn {
-                Turn::Closed => return Err(ControlError::Closed),
-                Turn::Running(_) => return Err(ControlError::Busy),
-                Turn::Idle(events) => {
-                    let events = events.clone();
-                    if text == "endless" {
-                        *turn = Turn::Running(events);
-                        return Ok(());
-                    }
-                    events
+            let mut turn = self.0.turn();
+            match std::mem::replace(&mut *turn, Turn::Running(Some(stop))) {
+                Turn::Idle(events) => events,
+                Turn::Running(stop) => {
+                    *turn = Turn::Running(stop);
+                    return Err(ControlError::Busy);
+                }
+                Turn::Closed => {
+                    *turn = Turn::Closed;
+                    return Err(ControlError::Closed);
                 }
             }
         };
-        for event in [
-            Event::Text { delta: text },
-            Event::TurnEnded(TurnEnd::Completed),
-        ] {
-            events.send(event).await.map_err(|_| ControlError::Closed)?;
-        }
+        let control = self.0.clone();
+        tokio::spawn(async move {
+            let end = tokio::select! {
+                _ = stopped => TurnEnd::Interrupted,
+                _ = control.play(text, &events) => TurnEnd::Completed,
+            };
+            if let Ok(place) = events.reserve().await {
+                // Whoever reads the end may prompt again at once.
+                let mut turn = control.turn();
+                if matches!(*turn, Turn::Running(_)) {
+                    *turn = Turn::Idle(events.clone());
+                }
+                place.send(Event::TurnEnded(end));
+            }
+        });
         Ok(())
     }
 
@@ -170,26 +225,18 @@ impl Control for ScriptedControl {
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
-        let events = {
-            let mut turn = self.turn();
-            match &*turn {
-                Turn::Closed => return Err(ControlError::Closed),
-                Turn::Idle(_) => return Err(ControlError::NotRunning),
-                Turn::Running(events) => {
-                    let events = events.clone();
-                    *turn = Turn::Idle(events.clone());
-                    events
-                }
+        match &mut *self.0.turn() {
+            Turn::Closed => Err(ControlError::Closed),
+            Turn::Idle(_) => Err(ControlError::NotRunning),
+            Turn::Running(stop) => {
+                *stop = None;
+                Ok(())
             }
-        };
-        events
-            .send(Event::TurnEnded(TurnEnd::Interrupted))
-            .await
-            .map_err(|_| ControlError::Closed)
+        }
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
-        *self.turn() = Turn::Closed;
+        *self.0.turn() = Turn::Closed;
         Ok(())
     }
 }
