@@ -19,7 +19,7 @@
 - `oar` 固定到上游的一个提交。它 12 月 20 日才建仓，唯一的 tag 之后还在改 API。发布到 crates.io 后改用版本号。
 - 不依赖任何 `rpi-*` crate，`deny.toml` 会拒绝。
 - pi-rust 按版本和 SHA-256 固定，摘要对不上就拒绝启动。
-- 许可证白名单与 pi-rust 的 `deny.toml` 相同，放宽要 owner 批准。
+- 许可证白名单是 pi-rust 的那一份，加上 ISC 和 CDLA-Permissive-2.0。`oar` 通过 rustls 引入 `ring`、`rustls-webpki`、`untrusted` 和 `webpki-roots`，要用到这两种。owner 在 2026-12-23 批准。再放宽也要 owner 批准。发布可执行文件时附上第三方许可证文本。
 
 ## 理由
 
@@ -34,7 +34,3 @@
 - **模型请求都经 daemon 转发，worker 拿不到 key。** 要让它真正有保护作用，还得用系统隔离挡住同用户的进程，这与 ADR-0037 的裁定相反。
 - **把 `rpi-harness` 链接进 worker。** pi-rust 的 PRD 要求以独立可执行文件交付。
 - **fork `oar`。** TS 仓的 OAR fork 带着 66 处改动，每次升级都要重放，现在正在删除（TS 仓 #3433）。
-
-## 还没解决
-
-`oar` 的 `sdk` 特性通过 rustls 引入 `ring`、`rustls-webpki`、`untrusted`（ISC）和 `webpki-roots`（CDLA-Permissive-2.0），都不在白名单里（2026-12-23，`45f67fd`）。各个 runtime 都在 `sdk` 特性里，去掉它就没有 runtime 可用。M1-3 合并前要二选一：`oar` 上游提供系统 TLS 的特性，或者 owner 为 byok 放宽这两种许可证。

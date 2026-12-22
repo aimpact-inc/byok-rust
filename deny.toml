@@ -12,12 +12,15 @@ unsound = "all"
 yanked = "deny"
 
 [licenses]
-# The same list as Ancienttwo/pi-rust. The owner must approve any addition.
+# The list of Ancienttwo/pi-rust plus ISC and CDLA-Permissive-2.0, which the TLS stack of `oar`
+# needs (ADR-0004). The owner must approve any addition.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
     "MIT",
     "MIT-0",
     "Unicode-3.0",

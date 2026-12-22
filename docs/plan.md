@@ -34,10 +34,7 @@ M1 和 wire 可以并行，两边不改同一个 crate。
 
 依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
 
-等上游的两件事：
-
-- M1-3 合并前，`oar` 的 TLS 许可证问题要有结论，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md#还没解决)。
-- M1-4 可以先对着模拟厂商做原型，正式接入的时机以 pi-rust 的 PRD 里程碑为准。另外要它补四项：[失败结果带结构化原因](https://github.com/Ancienttwo/pi-rust/issues/8)、[接受 JSON Schema 2020-12](https://github.com/Ancienttwo/pi-rust/issues/9)、[不在工作目录写文件](https://github.com/Ancienttwo/pi-rust/issues/10)、[发布可固定版本的可执行文件](https://github.com/Ancienttwo/pi-rust/issues/11)。
+M1-4 可以先对着模拟厂商做原型，正式接入的时机以 pi-rust 的 PRD 里程碑为准。另外要它补四项：[失败结果带结构化原因](https://github.com/Ancienttwo/pi-rust/issues/8)、[接受 JSON Schema 2020-12](https://github.com/Ancienttwo/pi-rust/issues/9)、[不在工作目录写文件](https://github.com/Ancienttwo/pi-rust/issues/10)、[发布可固定版本的可执行文件](https://github.com/Ancienttwo/pi-rust/issues/11)。
 
 ## wire v9
 
@@ -97,7 +94,6 @@ W-1 和 W-3 是 M2 的前提。W-2 和 W-4 可以晚些。
 | 问题 | 建议 | 最晚 |
 | --- | --- | --- |
 | 私有仓的 CI 因组织账单问题不启动 | 把仓库公开，与 `byok-sdk` 和 `pi-rust` 一致。要保持私有就先处理账单 | 合并骨架前 |
-| `oar` 引入 ISC 和 CDLA-Permissive-2.0 依赖，pi-rust 不接受这两种 | 先向 `oar` 上游要系统 TLS 特性。等不到再为 byok 单独放宽 | M1-3 合并前 |
 | 切换时用户的本地数据 | 重新开始并重新配对，沿用 TS 版的做法。桌面聊天记录单独做一次性导入 | M2 开工前 |
 | Bot 协作规则放哪 | 先放 AiphaBee。出现第二个使用方再提进 SDK | M4 开工前 |
 | Salesko 的 Workers 协调端 | M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM | M3 结束时 |
