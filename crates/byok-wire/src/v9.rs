@@ -237,7 +237,7 @@ fn is_uuid(text: &str) -> bool {
             || text == "ffffffff-ffff-ffff-ffff-ffffffffffff")
 }
 
-/// `YYYY-MM-DDTHH:MM[:SS[.fraction]]` followed by `Z` or `±HH:MM`, with a date that exists.
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]` followed by `Z` or `±HH:MM`, with a date that exists.
 fn is_date_time(text: &str) -> bool {
     fn number(text: &str, digits: usize) -> Option<u32> {
         (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit()))
@@ -287,12 +287,11 @@ fn is_date_time(text: &str) -> bool {
     let Some((minutes, seconds)) = time.get(..5).zip(time.get(5..)) else {
         return false;
     };
-    let seconds_valid = seconds.is_empty()
-        || seconds.strip_prefix(':').is_some_and(|seconds| {
-            let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
-            number(whole, 2).is_some_and(|second| second < 60)
-                && !fraction.is_empty()
-                && fraction.bytes().all(|byte| byte.is_ascii_digit())
-        });
+    let seconds_valid = seconds.strip_prefix(':').is_some_and(|seconds| {
+        let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+        number(whole, 2).is_some_and(|second| second < 60)
+            && !fraction.is_empty()
+            && fraction.bytes().all(|byte| byte.is_ascii_digit())
+    });
     date(day) && hour_minute(minutes) && seconds_valid
 }
