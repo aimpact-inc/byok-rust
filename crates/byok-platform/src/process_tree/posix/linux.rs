@@ -1,0 +1,109 @@
+use super::{Entry, Identity};
+use crate::process_tree::LOOK_EVERY;
+use std::{fs, io};
+
+/// The root of a tree adopts the orphans below it.
+pub(super) const ADOPTS: bool = true;
+
+/// Called between `fork` and `exec`. The setting survives `exec`.
+#[allow(unsafe_code)]
+pub(super) fn adopt_orphans() -> io::Result<()> {
+    let on: libc::c_ulong = 1;
+    // SAFETY: this option takes one number and no pointer.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(super) fn boot() -> io::Result<String> {
+    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned())
+}
+
+/// Every process that this user may see.
+pub(super) fn table() -> io::Result<Vec<Entry>> {
+    let mut table = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        if let Some(pid) = name.to_str().and_then(|name| name.parse().ok())
+            && let Some(entry) = read(pid)?
+        {
+            table.push(entry);
+        }
+    }
+    Ok(table)
+}
+
+/// `None` when no such process exists, or when `hidepid` hides a process of another user.
+pub(super) fn read(pid: i32) -> io::Result<Option<Entry>> {
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => parse(pid, &stat).map(Some).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "/proc has an unknown format")
+        }),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
+    // The command name may hold spaces, parentheses and bytes that are not UTF-8.
+    let name_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields: Vec<&str> = std::str::from_utf8(&stat[name_end + 1..])
+        .ok()?
+        .split_ascii_whitespace()
+        .collect();
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    // A main thread that exited before the others also reads as `Z`.
+    let ended = matches!(*fields.first()?, "X" | "Z") && threads <= 1;
+    Some(Entry {
+        id: Identity {
+            pid,
+            start: fields.get(19)?.parse().ok()?,
+        },
+        parent: fields.get(1)?.parse().ok()?,
+        session: Some(fields.get(3)?.parse().ok()?),
+        running: !ended,
+    })
+}
+
+/// Linux reports forks of other processes only to root, so the tree is read at an interval.
+#[derive(Debug)]
+pub(super) struct Watch;
+
+impl Watch {
+    pub(super) fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub(super) fn wait(&mut self, _running: impl Iterator<Item = Identity>) {
+        std::thread::sleep(LOOK_EVERY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hostile_command_name_and_a_dead_main_thread_are_read_correctly() {
+        let stat = |state: &str, threads: u32| {
+            format!(
+                "7 (a) Z 1 (\u{fffd}) {state} 3 4 5 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 99 0"
+            )
+        };
+        let entry = parse(7, stat("S", 1).as_bytes()).unwrap();
+        assert_eq!(entry.id, Identity { pid: 7, start: 99 });
+        assert_eq!((entry.parent, entry.session), (3, Some(5)));
+        assert!(entry.running);
+        assert!(!parse(7, stat("Z", 1).as_bytes()).unwrap().running);
+        assert!(parse(7, stat("Z", 2).as_bytes()).unwrap().running);
+    }
+}
