@@ -59,12 +59,17 @@ sequenceDiagram
   W-->>D: 事件流
   W-->>D: TurnEnded
   D->>D: 终态写入本地账本
-  D->>H: Settle
-  H->>S: 提交 Settled
-  H-->>D: 确认
-  D->>W: close，确认进程树结束
-  D->>D: 释放 workspace
+  par 上报结果
+    D->>H: Settle
+    H->>S: 提交 Settled
+    H-->>D: 确认
+  and 停止 worker
+    D->>W: close，确认进程树结束
+    D->>D: 释放 workspace
+  end
 ```
+
+设备端的每一步由 `byok_kernel::device::decide` 决定：先持久提交，再执行其余动作。上报和停止互不等待，只有“已取消”要等进程确认结束后才上报。
 
 协调端每一步都是同一个动作：读出状态，内核决定，带着期望版本一次提交。版本对不上就重读重算。一次 Attempt 在受理后最多提交 4 次，所以重试有上界。
 
