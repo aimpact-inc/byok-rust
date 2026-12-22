@@ -1,6 +1,7 @@
 //! Runs the device rules against the attempt rules of the coordinator, in every interleaving of
-//! messages, cancellation, revocation and daemon crashes. A crash can cut the effects of a decision
-//! off after any one of them, and the worker survives it.
+//! messages, cancellation, revocation, daemon crashes and failed writes. A crash can cut the effects
+//! of a decision off after any one of them, and the worker survives it. Once in each history, a
+//! message overtakes the ones before it.
 #![allow(clippy::unwrap_used)]
 
 use byok_kernel::attempt::{self, Attempt, Outcome, Report, Settlement};
@@ -28,8 +29,12 @@ enum Mail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Answer {
-    Claim { accepted: bool },
+    Claim {
+        accepted: bool,
+    },
     Report,
+    /// The report was refused, because a message that it needs has not arrived.
+    ReportTooEarly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -47,11 +52,15 @@ struct World {
 
     // In the memory of the daemon.
     running: bool,
+    /// The input whose decision could not be persisted.
+    again: Option<Input>,
     outbox: VecDeque<Message>,
     answers: VecDeque<Answer>,
     admitting: bool,
     starting: bool,
     stopping: bool,
+
+    overtaken: bool,
 }
 
 fn installation() -> InstallationId {
@@ -83,16 +92,19 @@ impl World {
             starts: 0,
             locked: false,
             running: true,
+            again: None,
             outbox: VecDeque::new(),
             answers: VecDeque::new(),
             admitting: false,
             starting: false,
             stopping: false,
+            overtaken: false,
         }
     }
 
     fn crash(mut self) -> Self {
         self.running = false;
+        self.again = None;
         self.outbox.clear();
         self.answers.clear();
         self.admitting = false;
@@ -101,8 +113,8 @@ impl World {
         self
     }
 
-    /// Decides one input. Returns the world after all effects, and the world after a crash behind
-    /// each of them.
+    /// Decides one input. Returns the world after all effects, the world after a crash behind each
+    /// of them, and the world in which the state could not be written. One write fails at a time.
     fn feed(self, input: Input) -> Vec<Self> {
         let source = input.clone();
         let decision = decide(self.journal.as_ref(), input);
@@ -111,6 +123,11 @@ impl World {
             Decision::Keep { effects } | Decision::Refuse { effects, .. } => (None, effects),
         };
         let mut worlds = vec![self.clone().crash()];
+        if next.is_some() && self.again.is_none() {
+            let mut world = self.clone();
+            world.again = Some(source.clone());
+            worlds.push(world);
+        }
         let mut world = self;
         for effect in effects {
             world.run(effect, &source, next.as_ref());
@@ -130,12 +147,13 @@ impl World {
                 }
             }
             Effect::Acknowledge => {
-                let stored = self.journal.as_ref().unwrap();
+                let stored = self.journal.as_ref();
                 if *input == Input::Cancel {
-                    assert!(stored.report().is_some(), "the cancellation is not stored");
+                    // Before the offer there is nothing to store: the coordinator refuses the claim.
+                    assert!(stored.is_none_or(|execution| execution.report().is_some()));
                     self.cancel = Mail::Acknowledged;
                 } else {
-                    assert!(matches!(input, Input::Offer(_)));
+                    assert!(stored.is_some() && matches!(input, Input::Offer(_)));
                     self.offer = Mail::Acknowledged;
                 }
             }
@@ -163,10 +181,10 @@ impl World {
         }
     }
 
-    /// Hands the oldest message to the coordinator and checks that the two rule sets agree.
-    fn deliver(&self) -> (Self, Option<Answer>) {
+    /// Hands one message to the coordinator and checks that the two rule sets agree.
+    fn deliver(&self, position: usize) -> (Self, Option<Answer>) {
         let mut world = self.clone();
-        let message = world.outbox[0].clone();
+        let message = world.outbox[position].clone();
         let command = message.clone().command(installation());
         let decided = world.attempt.decide(command);
         if let Ok(attempt::Decision::Commit { next, .. }) = &decided {
@@ -183,11 +201,22 @@ impl World {
                 })
             }
             Message::Start => {
-                assert!(matches!(
-                    decided,
-                    Ok(_) | Err(attempt::Refusal::Cancelled | attempt::Refusal::AlreadySettled)
-                ));
+                assert!(
+                    matches!(
+                        decided,
+                        Ok(_) | Err(attempt::Refusal::Cancelled | attempt::Refusal::AlreadySettled)
+                    ) || (position > 0 && decided == Err(attempt::Refusal::NotClaimed))
+                );
                 None
+            }
+            Message::Settle { .. }
+                if (self.overtaken || position > 0)
+                    && matches!(
+                        decided,
+                        Err(attempt::Refusal::NotClaimed | attempt::Refusal::NotStarted)
+                    ) =>
+            {
+                Some(Answer::ReportTooEarly)
             }
             Message::Settle { report, .. } => {
                 // Only a revocation can settle the attempt before the device does.
@@ -207,11 +236,34 @@ impl World {
             let mut world = self.clone();
             world.running = true;
             return match world.journal {
-                Some(_) => world.feed(Input::Recover),
+                // Nothing else may come before the recovery is persisted, so a failed write
+                // leaves the world as it was.
+                Some(_) => {
+                    let mut worlds = world.feed(Input::Recover);
+                    worlds.retain(|world| world.again.is_none());
+                    worlds
+                }
                 None => vec![world],
             };
         }
         let mut worlds = Vec::new();
+        if let Some(input) = &self.again {
+            // `feed` sees the old `again`, so the second try does not fail as well.
+            let decided = |input: Input| {
+                let worlds = self.clone().feed(input);
+                worlds.into_iter().map(|mut world| {
+                    world.again = None;
+                    world
+                })
+            };
+            worlds.extend(decided(input.clone()));
+            if self.journal.as_ref().is_some_and(|e| e.report().is_none()) {
+                worlds.extend(decided(Input::Fail {
+                    reason: "disk".into(),
+                    retryable: true,
+                }));
+            }
+        }
         if self.offer == Mail::Waiting {
             worlds.extend(self.clone().feed(Input::Offer(Offer {
                 attempt: self.attempt.id().clone(),
@@ -219,11 +271,12 @@ impl World {
                 seals_input: false,
                 seals_output: false,
             })));
-        } else if self.cancel == Mail::Waiting {
+        }
+        if self.cancel == Mail::Waiting {
             worlds.extend(self.clone().feed(Input::Cancel));
         }
         if !self.outbox.is_empty() {
-            let (mut world, answer) = self.deliver();
+            let (mut world, answer) = self.deliver(0);
             // The answer is lost, so the transport sends the message again.
             worlds.push(world.clone());
             world.outbox.pop_front();
@@ -239,6 +292,7 @@ impl World {
                     reason: "refused".into(),
                 },
                 Answer::Report => Input::ReportAnswered,
+                Answer::ReportTooEarly => Input::Recover,
             }));
         }
         let fail = || Input::Fail {
@@ -300,6 +354,15 @@ impl World {
                 } else {
                     world.retired = true;
                 }
+                worlds.push(world);
+            }
+        }
+        if !self.overtaken {
+            for position in 1..self.outbox.len() {
+                let (mut world, answer) = self.deliver(position);
+                world.outbox.remove(position);
+                world.answers.extend(answer);
+                world.overtaken = true;
                 worlds.push(world);
             }
         }
@@ -381,6 +444,7 @@ fn the_device_and_the_coordinator_always_settle_on_the_same_report() {
         }
         current += 1;
     }
+    println!("{} combined states", worlds.len());
     assert_eq!(outcomes.len(), 5, "a kind of report is never sent");
 
     // No world is stuck: without further interference, each one can still reach an end.
