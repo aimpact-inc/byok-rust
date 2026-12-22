@@ -17,6 +17,14 @@ const MAX_CLOCK_SKEW_MS: u64 = 5 * 60_000;
 const MAX_LIFETIME_MS: u64 = 15 * 60_000;
 const TENANT_ID_MAX_UTF16: usize = 200;
 
+#[derive(Debug, thiserror::Error)]
+pub enum HeaderError {
+    #[error("the envelope has no JSON form: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("the header would be over the limit")]
+    TooLong,
+}
+
 /// The signed claims of one request. The members are in the order of the TypeScript schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -164,8 +172,13 @@ impl Default for ProofLimits {
 }
 
 impl Envelope<DeviceProofClaims> {
-    pub fn encode_header(&self) -> Result<String, serde_json::Error> {
-        Ok(BASE64URL.encode(self.encode()?))
+    /// Refuses a header that `decode_header` would refuse for its length.
+    pub fn encode_header(&self) -> Result<String, HeaderError> {
+        let header = BASE64URL.encode(self.encode()?);
+        if header.len() > MAX_DEVICE_PROOF_HEADER_BYTES {
+            return Err(HeaderError::TooLong);
+        }
+        Ok(header)
     }
 
     pub fn decode_header(value: &str) -> Result<Self, DecodeError> {

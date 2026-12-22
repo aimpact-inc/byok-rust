@@ -106,6 +106,10 @@ fn the_proof_header_matches_the_typescript_value() {
         let refused = Envelope::<DeviceProofClaims>::decode_header(header);
         assert!(matches!(refused, Err(DecodeError::Header)), "{header:.20}");
     }
+    let mut claims = golden_claims(PROOF, 1);
+    claims["resource"] = json!("r".repeat(16 * 1024));
+    let refused = signed::<DeviceProofClaims>(&claims).encode_header();
+    assert!(matches!(refused, Err(HeaderError::TooLong)), "{refused:?}");
 }
 
 #[test]

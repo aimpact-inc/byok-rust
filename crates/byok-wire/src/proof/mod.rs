@@ -17,8 +17,8 @@ pub use assertion::{
 pub use canonical::{CanonicalError, canonical_json};
 pub use claim::{ClaimError, Claims, Valid};
 pub use device_proof::{
-    DEVICE_PROOF_HEADER, DeviceProofClaims, MAX_DEVICE_PROOF_HEADER_BYTES, ProofLimits,
-    ProofRequest,
+    DEVICE_PROOF_HEADER, DeviceProofClaims, HeaderError, MAX_DEVICE_PROOF_HEADER_BYTES,
+    ProofLimits, ProofRequest,
 };
 pub use envelope::{DecodeError, DeviceKeyRow, DeviceSigningKey, Envelope, VerifyError};
 
