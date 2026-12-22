@@ -1,11 +1,11 @@
-use super::{Entry, Identity};
+use super::members::{Entry, Identity, State};
 use crate::process_tree::LOOK_EVERY;
 use std::{fs, io};
 
-/// The root of a tree adopts the orphans below it.
+/// Roots and owners adopt the orphans below them.
 pub(super) const ADOPTS: bool = true;
 
-/// Called between `fork` and `exec`. The setting survives `exec`.
+/// Makes this process adopt. The setting survives `exec`. Called also between `fork` and `exec`.
 #[allow(unsafe_code)]
 pub(super) fn adopt_orphans() -> io::Result<()> {
     let on: libc::c_ulong = 1;
@@ -22,8 +22,8 @@ pub(super) fn boot() -> io::Result<String> {
         .to_owned())
 }
 
-/// Every process that this user may see.
-pub(super) fn table() -> io::Result<Vec<Entry>> {
+/// Every process that this user may see. A process that runs all the time is never left out.
+pub(super) fn processes() -> io::Result<Vec<Entry>> {
     let mut table = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let name = entry?.file_name();
@@ -61,8 +61,13 @@ fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
         .split_ascii_whitespace()
         .collect();
     let threads: u32 = fields.get(17)?.parse().ok()?;
-    // A main thread that exited before the others also reads as `Z`.
-    let ended = matches!(*fields.first()?, "X" | "Z") && threads <= 1;
+    let state = match *fields.first()? {
+        // A main thread that exited before the others also reads as `Z`.
+        "X" | "Z" if threads <= 1 => State::Ended,
+        // Another thread may still complete a fork. The look after the kill sees that child.
+        "T" | "t" => State::Stopped,
+        _ => State::Running,
+    };
     Some(Entry {
         id: Identity {
             pid,
@@ -70,11 +75,12 @@ fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
         },
         parent: fields.get(1)?.parse().ok()?,
         session: Some(fields.get(3)?.parse().ok()?),
-        running: !ended,
+        state,
+        lineage: None,
     })
 }
 
-/// Linux reports forks of other processes only to root, so the tree is read at an interval.
+/// Linux reports forks of other processes only to root, so the trees are read at an interval.
 #[derive(Debug)]
 pub(super) struct Watch;
 
@@ -83,7 +89,12 @@ impl Watch {
         Ok(Self)
     }
 
-    pub(super) fn wait(&mut self, _running: impl Iterator<Item = Identity>) {
+    /// Returns whether to look again at once.
+    pub(super) fn add(&self, _pid: i32) -> bool {
+        false
+    }
+
+    pub(super) fn wait(&self) {
         std::thread::sleep(LOOK_EVERY);
     }
 }
@@ -102,8 +113,14 @@ mod tests {
         let entry = parse(7, stat("S", 1).as_bytes()).unwrap();
         assert_eq!(entry.id, Identity { pid: 7, start: 99 });
         assert_eq!((entry.parent, entry.session), (3, Some(5)));
-        assert!(entry.running);
-        assert!(!parse(7, stat("Z", 1).as_bytes()).unwrap().running);
-        assert!(parse(7, stat("Z", 2).as_bytes()).unwrap().running);
+        assert_eq!(entry.state, State::Running);
+        for (state, threads, expected) in [
+            ("Z", 1, State::Ended),
+            ("Z", 2, State::Running),
+            ("T", 2, State::Stopped),
+        ] {
+            let entry = parse(7, stat(state, threads).as_bytes()).unwrap();
+            assert_eq!(entry.state, expected);
+        }
     }
 }

@@ -1,21 +1,35 @@
 //! Process trees that can be proven ended.
 //!
-//! [`OwnedTree::end`] returns `Ok` only when every process of the tree is gone.
-//!
 //! **Windows.** The root starts suspended, joins a kill-on-close Job and only then runs. The
-//! kernel puts every descendant into the Job, counts them, and kills them when the owner dies.
+//! kernel puts every descendant into the Job, counts them, and kills them when the owner dies. `Ok`
+//! means that every process of the tree is gone.
 //!
-//! **Linux and macOS.** The root leads a session of its own and is recorded in a directory before
-//! it runs. A process belongs to the tree when its parent or its session does. No kernel object
-//! holds the tree, so there are two limits:
+//! **Linux and macOS.** `Ok` means that every process is gone that was observed or is still linked
+//! to the tree. No kernel object holds a tree. The root leads a session of its own and is recorded
+//! in a directory before it runs. A process belongs to the tree when its parent does, when its
+//! session does, or, on macOS, when the process that created it did. This module looks at least
+//! every [`LOOK_EVERY`], and on macOS also after every fork.
 //!
-//! - When an owner is SIGKILLed, its trees keep running until somebody ends them: the owner's own
-//!   owner through [`OwnedTree::end`], or the next start through [`ProcessTrees::end_orphans`].
-//! - A process that entered a session of its own is known by its ancestors. If they all exit before
-//!   this module looks, it is lost. On Linux the root adopts such a process, so this can only
-//!   happen within [`LOOK_EVERY`] before the root itself dies. macOS has no adoption; there the
-//!   module looks after every fork. After the death of an owner only the looks count that it had
-//!   written to the directory.
+//! What can escape there:
+//!
+//! - macOS: a process that left its session, if its creator started, exited and was collected
+//!   between two looks. A look takes about a millisecond, but a busy machine can delay it. A
+//!   daemon whose creator only forks and exits is therefore sometimes lost.
+//! - Linux: nothing while an owner lives, because the root adopts what is below it, and the owner
+//!   adopts what is below a dead root. If two trees of one owner can have created an orphan, it is
+//!   spared, and both are not proven ended before the owner ends both.
+//! - Both, after an owner was SIGKILLed: its trees keep running until somebody ends them. That is
+//!   the owner's own owner through [`OwnedTree::end`], or, when that one died too, the next start
+//!   through [`ProcessTrees::end_orphans`]. The next start only knows the looks that were written:
+//!   on Linux up to [`LOOK_EVERY`] can be missing, and on macOS the time of one write.
+//! - Linux with `hidepid`: a process that runs as another user cannot be seen.
+//!
+//! **Everywhere.** Work that is handed to a service of the system (launchd, `systemd-run`, docker,
+//! Task Scheduler) is not part of the tree.
+//!
+//! **A process that owns trees must start everything that leaves its session through
+//! [`ProcessTrees`].** On Linux any other such child is taken for an orphan of a tree: it can be
+//! killed, and its exit status is lost.
 
 #[cfg(unix)]
 mod posix;
@@ -89,9 +103,14 @@ pub struct ProcessTrees(sys::Trees);
 impl ProcessTrees {
     /// `records` is a directory on this machine. A device and its workers must use the same one,
     /// or a device cannot find what a killed worker had started. Windows writes nothing to it.
+    ///
+    /// On Linux this changes the whole process, for good: it adopts every orphan below it
+    /// (`PR_SET_CHILD_SUBREAPER`). While it owns a tree, adopted processes of other sessions are
+    /// collected when they end. One in the session of this process cannot be told from a child
+    /// that somebody waits for, so it stays a zombie until this process exits.
     pub fn open(records: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(records)?;
-        Ok(Self(sys::Trees::open(records)))
+        sys::Trees::open(records).map(Self)
     }
 
     pub fn spawn(&self, root: Root) -> Result<(OwnedTree, Pipes), SpawnError> {
@@ -132,7 +151,8 @@ impl ProcessTrees {
     }
 
     /// Ends every recorded tree whose owner is dead, with the trees that those trees own. Call it
-    /// at start, before a workspace is used again. Trees of living owners are left alone.
+    /// at start, before a workspace is used again. Trees of living owners are left alone. A tree
+    /// that cannot be proven ended does not hold up the others; the error names all of them.
     ///
     /// On Windows the kernel has already terminated them when their owner died.
     pub fn end_orphans(&self, within: Duration) -> Result<(), NotProven> {
@@ -160,8 +180,12 @@ impl OwnedTree {
         self.child.try_wait()
     }
 
-    /// Kills the tree without asking. `Ok` proves that every process of it is gone. After an error
-    /// the call can be repeated.
+    /// Kills the tree without asking.
+    ///
+    /// `Ok` means on Windows that every process of the tree is gone, and on Linux and macOS that
+    /// every process is gone that was observed or is still linked to the tree. The [module](self)
+    /// tells what can escape. After an error the call can be repeated. A file system that hangs can
+    /// hold it up for longer than `within`.
     pub fn end(&mut self, within: Duration) -> Result<(), NotProven> {
         if !self.ended {
             self.tree.end(&mut self.child, Instant::now() + within)?;

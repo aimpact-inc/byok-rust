@@ -1,117 +1,150 @@
-use super::{Identity, Seen};
-use std::ffi::OsStr;
+use super::members::{Identity, Mark, Seen};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+const END: &str = "end";
+
 /// What survives the death of an owner. It holds no path, argument or environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Record {
-    /// Start times can only be compared within one boot.
-    pub boot: String,
     pub owner: Identity,
     pub root: Identity,
-    /// The processes that ran at the last look.
-    pub seen: Vec<Seen>,
+    /// `None` when the file is damaged. Its name still tells the rest.
+    pub seen: Option<Vec<Seen>>,
 }
 
 impl Record {
-    fn render(&self) -> String {
-        let Self {
-            boot,
-            owner,
-            root,
-            seen,
-        } = self;
-        let mut text = format!(
-            "boot {boot}\nowner {} {}\nroot {} {}\n",
-            owner.pid, owner.start, root.pid, root.start
+    pub(super) fn names(&self, id: Identity, session: Option<i32>) -> bool {
+        self.root == id
+            || Some(self.root.pid) == session
+            || self
+                .seen
+                .iter()
+                .flatten()
+                .any(|seen| seen.id == id || Some(seen.session) == session)
+    }
+}
+
+fn render(seen: &[Seen]) -> String {
+    let mut text = String::new();
+    for Seen { id, session, mark } in seen {
+        let _ = writeln!(
+            text,
+            "seen {} {} {session} {} {}",
+            id.pid, id.start, mark.unique, mark.version
         );
-        for Seen { id, session } in seen {
-            let _ = writeln!(text, "seen {} {} {session}", id.pid, id.start);
-        }
-        text
     }
+    text + END + "\n"
+}
 
-    fn parse(text: &str) -> Option<Self> {
-        let mut lines = text.lines();
-        let boot = lines.next()?.strip_prefix("boot ")?.to_owned();
-        let owner = identity(lines.next()?.strip_prefix("owner ")?)?;
-        let root = identity(lines.next()?.strip_prefix("root ")?)?;
-        let seen = lines
-            .map(|line| {
-                let (id, session) = line.strip_prefix("seen ")?.rsplit_once(' ')?;
-                Some(Seen {
-                    id: identity(id)?,
-                    session: session.parse().ok()?,
-                })
-            })
-            .collect::<Option<_>>()?;
-        Some(Self {
-            boot,
-            owner,
-            root,
-            seen,
+fn parse(text: &str) -> Option<Vec<Seen>> {
+    text.strip_suffix('\n')?
+        .strip_suffix(END)?
+        .lines()
+        .map(|line| {
+            let mut fields = line.strip_prefix("seen ")?.split(' ');
+            let seen = Seen {
+                id: Identity {
+                    pid: fields.next()?.parse().ok()?,
+                    start: fields.next()?.parse().ok()?,
+                },
+                session: fields.next()?.parse().ok()?,
+                mark: Mark {
+                    unique: fields.next()?.parse().ok()?,
+                    version: fields.next()?.parse().ok()?,
+                },
+            };
+            fields.next().is_none().then_some(seen)
         })
-    }
+        .collect()
 }
 
-fn identity(text: &str) -> Option<Identity> {
-    let (pid, start) = text.split_once(' ')?;
-    Some(Identity {
-        pid: pid.parse().ok()?,
-        start: start.parse().ok()?,
-    })
-}
-
-/// One file for each tree. A file is replaced as a whole. It is not synced, because a crash of the
-/// machine ends the processes too.
+/// One file for each tree. Its name holds the boot, because start times can only be compared within
+/// one, then the owner and the root. A file is replaced as a whole. It is not synced, because a
+/// crash of the machine ends the processes too.
 #[derive(Clone, Debug)]
-pub(super) struct Records(PathBuf);
+pub(super) struct Records {
+    directory: PathBuf,
+    boot: String,
+}
 
 impl Records {
-    pub(super) fn new(directory: &Path) -> Self {
-        Self(directory.to_owned())
+    pub(super) fn new(directory: &Path, boot: String) -> Self {
+        Self {
+            directory: directory.to_owned(),
+            boot,
+        }
     }
 
-    pub(super) fn write(&self, record: &Record) -> io::Result<()> {
-        let path = self.path(record.root);
+    pub(super) fn write(&self, owner: Identity, root: Identity, seen: &[Seen]) -> io::Result<()> {
+        let path = self.path(owner, root);
         let next = path.with_extension("next");
-        fs::write(&next, record.render())?;
+        fs::write(&next, render(seen))?;
         fs::rename(next, path)
     }
 
-    pub(super) fn remove(&self, root: Identity) -> io::Result<()> {
-        let path = self.path(root);
-        // An owner that is killed while it writes leaves this one.
+    pub(super) fn remove(&self, owner: Identity, root: Identity) {
+        let path = self.path(owner, root);
+        // An owner that is killed while it writes leaves the first one. If a file stays, the next
+        // start finds out again that the tree has ended.
         let _ = fs::remove_file(path.with_extension("next"));
-        fs::remove_file(path)
+        let _ = fs::remove_file(path);
     }
 
-    /// Fails when a record cannot be read, because it may name processes that still run.
+    /// Every process of an earlier boot is gone.
+    pub(super) fn remove_other_boots(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| !name.starts_with(&self.boot)) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// The records of this boot.
     pub(super) fn all(&self) -> io::Result<Vec<Record>> {
         let mut records = Vec::new();
-        for entry in fs::read_dir(&self.0)? {
+        for entry in fs::read_dir(&self.directory)? {
             let path = entry?.path();
-            if path.extension() != Some(OsStr::new("tree")) {
+            let Some((owner, root)) = self.trees(&path) else {
                 continue;
-            }
-            match fs::read_to_string(&path) {
-                Ok(text) => records.push(Record::parse(&text).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{} is not a process record", path.display()),
-                    )
-                })?),
+            };
+            let seen = match fs::read(&path) {
+                Ok(text) => std::str::from_utf8(&text).ok().and_then(parse),
                 // Its owner has just proven the tree ended.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => None,
+            };
+            records.push(Record { owner, root, seen });
         }
         Ok(records)
     }
 
-    fn path(&self, root: Identity) -> PathBuf {
-        self.0.join(format!("{}-{}.tree", root.pid, root.start))
+    fn path(&self, owner: Identity, root: Identity) -> PathBuf {
+        self.directory.join(format!(
+            "{}.{}.{}.{}.{}.tree",
+            self.boot, owner.pid, owner.start, root.pid, root.start
+        ))
+    }
+
+    /// `None` for a file that is not a complete record of this boot. A name is never damaged,
+    /// because a file gets it only when it is complete.
+    fn trees(&self, path: &Path) -> Option<(Identity, Identity)> {
+        let name = path.file_name()?.to_str()?;
+        let mut fields = name
+            .strip_prefix(&self.boot)?
+            .strip_prefix('.')?
+            .strip_suffix(".tree")?
+            .split('.');
+        let mut identity = || {
+            Some(Identity {
+                pid: fields.next()?.parse().ok()?,
+                start: fields.next()?.parse().ok()?,
+            })
+        };
+        Some((identity()?, identity()?))
     }
 }

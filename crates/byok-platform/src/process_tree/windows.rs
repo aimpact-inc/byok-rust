@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::{
 pub(super) struct Trees;
 
 impl Trees {
-    pub(super) fn open(_records: &Path) -> Self {
-        Self
+    pub(super) fn open(_records: &Path) -> io::Result<Self> {
+        Ok(Self)
     }
 
     pub(super) fn spawn(&self, mut command: Command) -> Result<(Child, Tree), SpawnError> {

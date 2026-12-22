@@ -1,193 +1,261 @@
-//! Membership rests on two kernel rules. Only a process itself can move into a new session, and
-//! that session is numbered after it. A number is not given to a new process while a session still
-//! uses it. The root starts its own session, so every session with one process of the tree in it
-//! belongs to the tree as a whole.
+//! A thread looks at all trees of this process together. See `members` for what it looks for and
+//! `tracked` for how a tree ends.
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod members;
 mod records;
+mod tracked;
 
 #[cfg(target_os = "linux")]
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
 
-use super::{NotProven, POLL, SpawnError};
-use records::{Record, Records};
+use super::{LOOK_EVERY, NotProven, POLL, SpawnError};
+use members::{Entry, Found, Identity, Members, State, Table, this_pid};
+use records::Records;
 use std::collections::HashSet;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
+use tracked::Tracked;
 
-/// A process number is reused. Together with the start time it names one process of this boot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Identity {
-    pid: i32,
-    start: u64,
-}
-
-/// One process in a table of the system.
-#[derive(Clone, Copy, Debug)]
-struct Entry {
-    id: Identity,
-    parent: i32,
-    session: Option<i32>,
-    running: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Seen {
-    id: Identity,
-    session: i32,
-}
-
-impl Seen {
-    /// The sessions that belong to the tree because of this process: the one it is in, and the one
-    /// that it may start.
-    fn numbers(&self) -> [i32; 2] {
-        [self.session, self.id.pid]
-    }
-}
-
-fn table() -> io::Result<Vec<Entry>> {
-    let table = system::table()?;
-    let this = std::process::id();
-    if table
-        .iter()
-        .any(|entry| entry.id.pid.cast_unsigned() == this)
-    {
-        Ok(table)
-    } else {
-        Err(io::Error::other(
-            "the process table is not the one of this process",
-        ))
-    }
-}
-
-fn this_process() -> io::Result<Entry> {
-    system::read(std::process::id().cast_signed())?
-        .ok_or_else(|| io::Error::other("this process is not in the process table"))
-}
-
-/// What is known about the members of one tree.
+/// The trees that this process owns and that are not proven ended. There is one set, because an
+/// orphan is adopted by the process and not by one of its trees.
 #[derive(Debug)]
-struct Members {
-    root: Identity,
-    /// The members that ran at the last look. The next look follows so soon that the number of a
-    /// process or session in here cannot have been reused.
-    seen: Vec<Seen>,
-    /// Sessions that a record names while no recorded process of them is left. Whoever is in there
-    /// may be a stranger, so it is neither killed nor taken as proof.
-    doubtful: Vec<i32>,
+struct Owned {
+    trees: Vec<Tracked>,
+    watch: Option<Arc<system::Watch>>,
+    writes: bool,
 }
 
-impl Members {
-    /// `root` may not have run yet.
-    fn new(root: Identity) -> Self {
-        let session = root.pid;
-        Self {
-            root,
-            seen: vec![Seen { id: root, session }],
-            doubtful: Vec::new(),
+static OWNED: Mutex<Owned> = Mutex::new(Owned {
+    trees: Vec::new(),
+    watch: None,
+    writes: false,
+});
+/// A tree was added, or its members changed.
+static CHANGED: Condvar = Condvar::new();
+/// Held while a record is written or removed, so that no record comes back. Taken before [`OWNED`].
+static RECORDS: Mutex<()> = Mutex::new(());
+
+impl Owned {
+    fn tree(&mut self, root: Identity) -> Option<&mut Tracked> {
+        self.trees.iter_mut().find(|tree| tree.root() == root)
+    }
+
+    fn remove(&mut self, root: Identity) -> Option<Tracked> {
+        let index = self.trees.iter().position(|tree| tree.root() == root)?;
+        Some(self.trees.swap_remove(index))
+    }
+
+    /// The threads never end. They sleep while there is no tree.
+    fn watch(&mut self) -> io::Result<Arc<system::Watch>> {
+        if !self.writes {
+            thread::Builder::new()
+                .name("byok-tree-records".into())
+                .spawn(write_records)?;
+            self.writes = true;
+        }
+        if let Some(watch) = &self.watch {
+            return Ok(watch.clone());
+        }
+        let watch = Arc::new(system::Watch::new()?);
+        let observed = watch.clone();
+        thread::Builder::new()
+            .name("byok-trees".into())
+            .spawn(move || observe(&observed))?;
+        self.watch = Some(watch.clone());
+        Ok(watch)
+    }
+
+    fn look(&mut self, table: &Table) {
+        let mut found: Vec<_> = self
+            .trees
+            .iter()
+            .map(|tree| tree.members.find(table))
+            .collect();
+        if system::ADOPTS
+            && let Some(this) = table.get(this_pid())
+        {
+            self.assign_orphans(table, this, &mut found);
+            self.collect_orphans(table, this);
+        }
+        for (tree, found) in self.trees.iter_mut().zip(found) {
+            tree.keep(table, found);
         }
     }
 
-    fn from_record(record: &Record, table: &[Entry]) -> Self {
-        let recorded: HashSet<_> = record
-            .seen
-            .iter()
-            .map(|seen| seen.id)
-            .chain([record.root])
-            .collect();
-        let mut members = Self {
-            root: record.root,
-            seen: Vec::new(),
-            doubtful: Vec::new(),
-        };
-        for entry in table.iter().filter(|entry| recorded.contains(&entry.id)) {
-            let seen = members.seen(entry);
-            members.seen.push(seen);
+    /// Whoever runs in another session as a child of this process was started through this module
+    /// or was adopted. A living root adopts what is below it, so an orphan that no tree knows comes
+    /// from one whose root is dead.
+    fn assign_orphans(&mut self, table: &Table, this: &Entry, found: &mut [Found]) {
+        for tree in &mut self.trees {
+            tree.contested = false;
         }
-        let sessions: HashSet<_> = record
-            .seen
-            .iter()
-            .flat_map(Seen::numbers)
-            .chain([record.root.pid])
-            .collect();
-        members.doubtful = sessions
-            .into_iter()
-            .filter(|session| {
-                !members.seen.iter().any(|seen| seen.numbers().contains(session))
-                    // A leader that was not recorded proves that the number was reused.
-                    && !table.iter().any(|entry| entry.id.pid == *session)
-            })
-            .collect();
-        members
-    }
-
-    fn seen(&self, entry: &Entry) -> Seen {
-        let session = if entry.id == self.root {
-            // Until it has started its session it is in the one of its owner, which is not ours.
-            self.root.pid
-        } else {
-            // macOS does not tell the session of a dead process. It matters only if it led one.
-            entry.session.unwrap_or(entry.id.pid)
-        };
-        Seen {
-            id: entry.id,
-            session,
-        }
-    }
-
-    /// Returns the members that run now.
-    fn look(&mut self, table: &[Entry], adopted: &[Identity]) -> Vec<Identity> {
-        let mut sessions: HashSet<i32> = self.seen.iter().flat_map(Seen::numbers).collect();
-        let known: HashSet<Identity> = self
-            .seen
-            .iter()
-            .map(|seen| seen.id)
-            .chain(adopted.iter().copied())
-            .collect();
-        let mut members = Vec::new();
-        let mut pids = HashSet::new();
-        let mut others: Vec<&Entry> = table.iter().collect();
-        loop {
-            let before = others.len();
-            others.retain(|entry| {
-                let member = known.contains(&entry.id)
-                    || pids.contains(&entry.parent)
-                    || entry
-                        .session
-                        .is_some_and(|session| sessions.contains(&session));
-                if member {
-                    let seen = self.seen(entry);
-                    pids.insert(entry.id.pid);
-                    sessions.extend(seen.numbers());
-                    if entry.running {
-                        members.push(seen);
-                    }
+        for orphan in table.iter() {
+            if orphan.parent != this.id.pid
+                || orphan.session == this.session
+                || orphan.state == State::Ended
+                || found.iter().any(|found| found.holds(orphan.id.pid))
+            {
+                continue;
+            }
+            let mut from: Vec<usize> = (0..self.trees.len())
+                .filter(|tree| self.trees[*tree].can_have_created(table, orphan))
+                .collect();
+            if from.len() > 1 {
+                let recorded: Vec<usize> = from
+                    .iter()
+                    .copied()
+                    .filter(|tree| self.trees[*tree].has_recorded(orphan))
+                    .collect();
+                if !recorded.is_empty() {
+                    from = recorded;
                 }
-                !member
-            });
-            if others.len() == before {
-                break;
+            }
+            // If all of them are to end anyway, it does not matter which one it was.
+            let known = from.len() == 1 || from.iter().all(|tree| self.trees[*tree].ending);
+            for tree in from {
+                if known {
+                    found[tree].add(table, orphan);
+                } else {
+                    self.trees[tree].contested = true;
+                }
             }
         }
-        self.seen = members;
-        self.doubtful.retain(|session| {
-            others
-                .iter()
-                .any(|entry| entry.running && entry.session == Some(*session))
-        });
-        self.seen.iter().map(|seen| seen.id).collect()
     }
+
+    /// Nobody else waits for an adopted process. The roots are left to whoever holds their tree.
+    fn collect_orphans(&self, table: &Table, this: &Entry) {
+        for entry in table.iter() {
+            if entry.state == State::Ended
+                && entry.parent == this.id.pid
+                && entry.session != this.session
+                && !self
+                    .trees
+                    .iter()
+                    .any(|tree| tree.root() == entry.id && !tree.dropped)
+            {
+                collect(entry.id);
+            }
+        }
+    }
+
+    /// Goes on with trees that could not be ended before they were dropped.
+    #[must_use]
+    fn end_dropped(&mut self) -> Vec<Tracked> {
+        let mut ended = Vec::new();
+        let recorded: Vec<_> = self
+            .trees
+            .iter()
+            .filter(|tree| tree.dropped)
+            .map(|tree| (tree.root(), tree.records.all()))
+            .collect();
+        if recorded.is_empty() {
+            return ended;
+        }
+        let Ok(table) = Table::read() else {
+            return ended;
+        };
+        self.look(&table);
+        for (root, recorded) in recorded {
+            if let Some(tree) = self.tree(root)
+                && tree.advance(&table, &recorded, true) == Ok(true)
+            {
+                collect(root);
+                ended.extend(self.remove(root));
+            }
+        }
+        ended
+    }
+}
+
+/// Keeps the members up to date while the owner does something else.
+fn observe(watch: &system::Watch) {
+    let mut watched = HashSet::new();
+    loop {
+        let mut look_again = false;
+        let ended = {
+            let mut owned = lock(&OWNED);
+            while owned.trees.is_empty() {
+                owned = CHANGED.wait(owned).unwrap_or_else(PoisonError::into_inner);
+            }
+            // Nobody can be told about an error here. The next look repeats the work, and `end`
+            // reads the table itself.
+            if let Ok(table) = Table::read() {
+                owned.look(&table);
+                let running: HashSet<Identity> = owned
+                    .trees
+                    .iter()
+                    .flat_map(|tree| &tree.members.running)
+                    .map(|entry| entry.id)
+                    .collect();
+                for id in running.difference(&watched) {
+                    look_again |= watch.add(id.pid);
+                }
+                watched = running;
+            }
+            CHANGED.notify_all();
+            owned.end_dropped()
+        };
+        ended.iter().for_each(forget);
+        if !look_again {
+            watch.wait();
+        }
+    }
+}
+
+/// A file system can hold up a write for seconds, so nothing else waits for one.
+fn write_records() {
+    loop {
+        let changed: Vec<_> = {
+            let mut owned = lock(&OWNED);
+            loop {
+                let changed: Vec<_> = owned
+                    .trees
+                    .iter()
+                    .filter(|tree| tree.members.seen != tree.written)
+                    .map(|tree| {
+                        let seen = tree.members.seen.clone();
+                        (tree.records.clone(), tree.owner, tree.root(), seen)
+                    })
+                    .collect();
+                if !changed.is_empty() {
+                    break changed;
+                }
+                owned = CHANGED.wait(owned).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        for (records, owner, root, seen) in changed {
+            let writing = lock(&RECORDS);
+            if lock(&OWNED).tree(root).is_none() {
+                continue;
+            }
+            let written = records.write(owner, root, &seen).is_ok();
+            if written && let Some(tree) = lock(&OWNED).tree(root) {
+                tree.written = seen;
+            }
+            drop(writing);
+            if !written {
+                thread::sleep(LOOK_EVERY);
+            }
+        }
+    }
+}
+
+/// Removes the records of a tree that has left [`OWNED`].
+fn forget(tree: &Tracked) {
+    let _writing = lock(&RECORDS);
+    tree.forget();
 }
 
 #[derive(Debug)]
@@ -196,10 +264,11 @@ pub(super) struct Trees {
 }
 
 impl Trees {
-    pub(super) fn open(records: &Path) -> Self {
-        Self {
-            records: Records::new(records),
-        }
+    pub(super) fn open(records: &Path) -> io::Result<Self> {
+        system::adopt_orphans()?;
+        Ok(Self {
+            records: Records::new(records, system::boot()?),
+        })
     }
 
     /// The new process waits before it runs the program, until its record is written. If the owner
@@ -258,54 +327,70 @@ impl Trees {
 
     /// Records the waiting process and starts to observe it.
     fn own(&self, pid: i32) -> io::Result<Tree> {
-        let root = system::read(pid)?
-            .ok_or_else(|| io::Error::other("the new process is not in the process table"))?
-            .id;
-        let members = Members::new(root);
-        let record = Record {
-            boot: system::boot()?,
-            owner: this_process()?.id,
-            root,
-            seen: members.seen.clone(),
+        let root = read(pid)?;
+        let owner = read(this_pid())?.id;
+        let tracked = Tracked::new(self.records.clone(), owner, Members::new(&root));
+        self.records.write(owner, root.id, &tracked.written)?;
+        let mut owned = lock(&OWNED);
+        match owned.watch() {
+            Ok(watch) => watch.add(pid),
+            Err(error) => {
+                self.records.remove(owner, root.id);
+                return Err(error);
+            }
         };
-        let watch = system::Watch::new()?;
-        self.records.write(&record)?;
-        let tree = Tree {
+        owned.trees.push(tracked);
+        CHANGED.notify_all();
+        Ok(Tree {
             records: self.records.clone(),
-            root,
-            state: Arc::new(Mutex::new(State {
-                members,
-                record,
-                observed: true,
-            })),
-        };
-        let (state, records) = (tree.state.clone(), tree.records.clone());
-        let observer = thread::Builder::new()
-            .name("byok-process-tree".into())
-            .spawn(move || observe(&state, &records, watch));
-        if let Err(error) = observer {
-            tree.forget();
-            return Err(error);
-        }
-        Ok(tree)
+            root: root.id,
+        })
     }
 
+    /// Each tree is ended by itself, so one that cannot be proven does not hold up the others.
     pub(super) fn end_orphans(&self, deadline: Instant) -> Result<(), NotProven> {
+        self.records.remove_other_boots().map_err(unknown)?;
         let recorded = self.records.all().map_err(unknown)?;
-        let boot = system::boot().map_err(unknown)?;
-        let table = table().map_err(unknown)?;
-        let mut orphans = Vec::new();
-        for record in recorded {
-            if record.boot != boot {
-                let _ = self.records.remove(record.root);
-            } else if !table
-                .iter()
-                .any(|entry| entry.running && entry.id == record.owner)
-            {
-                orphans.push(Members::from_record(&record, &table));
+        let table = Table::read().map_err(unknown)?;
+        let mut orphans: Vec<Tracked> = recorded
+            .iter()
+            .filter(|record| {
+                !table.runs(record.owner)
+                    // It ends with the tree of its owner.
+                    && !recorded.iter().any(|other| other.root == record.owner)
+            })
+            .map(|record| Tracked::orphan(self.records.clone(), record))
+            .collect();
+        let mut problems = Vec::new();
+        while !orphans.is_empty() {
+            let last = Instant::now() >= deadline;
+            // Before the table, see `Tracked::advance`.
+            let recorded = self.records.all();
+            match Table::read() {
+                Ok(table) => orphans.retain_mut(|tree| {
+                    let found = tree.members.find(&table);
+                    tree.keep(&table, found);
+                    match tree.advance(&table, &recorded, last) {
+                        Ok(true) => tree.forget(),
+                        Ok(false) if last => problems.push(tree.problem().0),
+                        Ok(false) => return true,
+                        Err(error) => problems.push(error.0),
+                    }
+                    false
+                }),
+                Err(error) if last => {
+                    orphans.iter().for_each(Tracked::kill);
+                    return Err(unknown(error));
+                }
+                Err(_) => {}
             }
+            thread::sleep(POLL);
         }
-        end(&self.records, &mut orphans, deadline)
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(NotProven(problems.join("; ")))
+        }
     }
 }
 
@@ -327,190 +412,82 @@ fn enter(tell_pid: &PipeWriter, go: &PipeReader, owners_end: RawFd) -> io::Resul
     system::adopt_orphans()
 }
 
-#[derive(Debug)]
-struct State {
-    members: Members,
-    /// As it was last written.
-    record: Record,
-    observed: bool,
-}
-
+/// The state is in [`OWNED`].
 #[derive(Debug)]
 pub(super) struct Tree {
     records: Records,
     root: Identity,
-    state: Arc<Mutex<State>>,
 }
 
 impl Tree {
-    pub(super) fn end(&mut self, root: &mut Child, deadline: Instant) -> Result<(), NotProven> {
-        let mut state = lock(&self.state);
-        let members = std::mem::replace(&mut state.members, Members::new(self.root));
-        let mut trees = vec![members];
-        let result = end(&self.records, &mut trees, deadline);
-        state.members = trees.swap_remove(0);
-        result?;
-        state.observed = false;
-        // It has ended, so this only collects the exit status.
-        let _ = root.wait();
-        Ok(())
+    pub(super) fn end(&mut self, child: &mut Child, deadline: Instant) -> Result<(), NotProven> {
+        loop {
+            let last = Instant::now() >= deadline;
+            // Before the table, see `Tracked::advance`.
+            let recorded = self.records.all();
+            {
+                let mut owned = lock(&OWNED);
+                let Some(tree) = owned.tree(self.root) else {
+                    unreachable!("only `end` and `forget` remove a tree")
+                };
+                tree.ending = true;
+                match Table::read() {
+                    Ok(table) => {
+                        owned.look(&table);
+                        if let Some(tree) = owned.tree(self.root) {
+                            let ended = tree.advance(&table, &recorded, last)?;
+                            if ended {
+                                // It has ended, so this only collects the exit status. Before the
+                                // tree is removed, or it would be collected as an orphan.
+                                let _ = child.wait();
+                                let ended = owned.remove(self.root);
+                                drop(owned);
+                                ended.iter().for_each(forget);
+                                return Ok(());
+                            }
+                            if last {
+                                return Err(tree.problem());
+                            }
+                        }
+                    }
+                    Err(error) if last => {
+                        tree.kill();
+                        return Err(unknown(error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            thread::sleep(POLL);
+        }
     }
 
     /// For a root that never ran.
     fn forget(&self) {
-        lock(&self.state).observed = false;
-        let _ = self.records.remove(self.root);
+        let tree = lock(&OWNED).remove(self.root);
+        tree.iter().for_each(forget);
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        let mut state = lock(&self.state);
-        if state.observed {
-            state.observed = false;
-            // The tree did not end, and `end` left its root stopped for a next try.
-            signal(self.root, libc::SIGKILL);
+        if let Some(tree) = lock(&OWNED).tree(self.root) {
+            tree.ending = true;
+            tree.dropped = true;
         }
     }
 }
 
-/// Keeps the members and the record up to date while the owner does something else.
-fn observe(state: &Mutex<State>, records: &Records, mut watch: system::Watch) {
-    loop {
-        let running = {
-            let mut state = lock(state);
-            if !state.observed {
-                return;
-            }
-            // Nobody can be told about an error here. The next look repeats the work, and `end`
-            // reads the table itself.
-            if let Ok(table) = table() {
-                state.members.look(&table, &[]);
-                if state.members.seen != state.record.seen {
-                    let mut record = state.record.clone();
-                    record.seen.clone_from(&state.members.seen);
-                    if records.write(&record).is_ok() {
-                        state.record = record;
-                    }
-                }
-            }
-            state.members.seen.clone()
-        };
-        watch.wait(running.iter().map(|seen| seen.id));
-    }
+fn read(pid: i32) -> io::Result<Entry> {
+    system::read(pid)?
+        .ok_or_else(|| io::Error::other(format!("process {pid} is not in the process table")))
 }
 
-/// Kills everything in `trees` and in the trees that they own.
-///
-/// The roots are only stopped at first. They start nothing new, and on Linux they still adopt the
-/// orphans below them, so nothing gets out of sight. They die when nobody else is left. Two reads
-/// in a row must agree, because a process can fork while a table is read.
-fn end(records: &Records, trees: &mut Vec<Members>, deadline: Instant) -> Result<(), NotProven> {
-    let mut quiet = 0;
-    loop {
-        // Before the table: an owner that is dead in the table can add no record any more.
-        let recorded = records.all().map_err(unknown)?;
-        let table = table().map_err(unknown)?;
-        let mut index = 0;
-        while index < trees.len() {
-            for record in &recorded {
-                if record.owner == trees[index].root
-                    && !trees.iter().any(|tree| tree.root == record.root)
-                {
-                    trees.push(Members::from_record(record, &table));
-                }
-            }
-            index += 1;
-        }
-
-        let adopted = if system::ADOPTS {
-            adopted(records, &table).map_err(unknown)?
-        } else {
-            Vec::new()
-        };
-        let mut running = HashSet::new();
-        for tree in trees.iter_mut() {
-            running.extend(tree.look(&table, &adopted));
-        }
-        let (roots, others): (Vec<_>, Vec<_>) = running
-            .iter()
-            .copied()
-            .partition(|id| trees.iter().any(|tree| tree.root == *id));
-        let doubtful = trees.iter().any(|tree| !tree.doubtful.is_empty());
-
-        if others.is_empty() && !doubtful {
-            quiet += 1;
-        } else {
-            quiet = 0;
-        }
-        if quiet >= 2 && roots.is_empty() {
-            for tree in trees.iter() {
-                let _ = records.remove(tree.root);
-            }
-            return Ok(());
-        }
-        if running
-            .iter()
-            .any(|id| id.pid.cast_unsigned() == std::process::id())
-        {
-            return Err(NotProven("this process belongs to the tree".into()));
-        }
-        for id in roots {
-            signal(
-                id,
-                if quiet >= 2 {
-                    libc::SIGKILL
-                } else {
-                    libc::SIGSTOP
-                },
-            );
-        }
-        for id in others {
-            signal(id, libc::SIGKILL);
-        }
-        if Instant::now() >= deadline {
-            let mut pids: Vec<_> = running.iter().map(|id| id.pid).collect();
-            pids.sort_unstable();
-            let doubt = if doubtful {
-                ", and a recorded session holds processes that cannot be identified"
-            } else {
-                ""
-            };
-            return Err(NotProven(format!("still running: {pids:?}{doubt}")));
-        }
-        thread::sleep(POLL);
-    }
-}
-
-/// The orphans that this process adopted when a root below it died. Only the root of a tree adopts,
-/// and everything that it starts in another session is a tree of its own.
-fn adopted(records: &Records, table: &[Entry]) -> io::Result<Vec<Identity>> {
-    let this = this_process()?;
-    // After the table: a root starts its session only when its record exists.
-    let recorded = records.all()?;
-    if !recorded.iter().any(|record| record.root == this.id) {
-        return Ok(Vec::new());
-    }
-    Ok(table
-        .iter()
-        .filter(|entry| {
-            entry.parent == this.id.pid
-                && entry.session != this.session
-                && !recorded.iter().any(|record| record.root == entry.id)
-        })
-        .map(|entry| entry.id)
-        .collect())
-}
-
-/// Checks the identity again, so that a number that was reused since the table was read is spared.
-/// The next look decides whether the signal worked.
+/// Collects a dead child of this process. A child keeps its number until then.
 #[allow(unsafe_code)]
-fn signal(id: Identity, signal: libc::c_int) {
-    if let Ok(Some(entry)) = system::read(id.pid)
-        && entry.id == id
-    {
-        // SAFETY: `kill` takes no pointer.
-        unsafe { libc::kill(id.pid, signal) };
+fn collect(id: Identity) {
+    if read(id.pid).is_ok_and(|entry| entry.id == id && entry.parent == this_pid()) {
+        // SAFETY: the status pointer may be null.
+        unsafe { libc::waitpid(id.pid, std::ptr::null_mut(), libc::WNOHANG) };
     }
 }
 
@@ -526,6 +503,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+    use members::{Lineage, Mark, Seen};
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -553,7 +531,7 @@ mod tests {
             &mut line,
         )
         .unwrap();
-        let identity = |pid| system::read(pid).unwrap().unwrap().id;
+        let identity = |pid| read(pid).unwrap().id;
         let leader = identity(shell.id().cast_signed());
         let sleep = identity(line.trim().parse().unwrap());
         drop(shell.stdin.take());
@@ -565,82 +543,193 @@ mod tests {
         (shell, leader, sleep)
     }
 
-    fn orphan(root: Identity) -> Record {
-        Record {
-            boot: system::boot().unwrap(),
-            owner: root,
-            root,
-            seen: Vec::new(),
-        }
+    fn runs(id: Identity) -> bool {
+        Table::read().unwrap().runs(id)
     }
 
-    fn runs(id: Identity) -> bool {
-        table()
-            .unwrap()
+    /// The record of a tree whose owner is dead.
+    fn record(records: &Records, root: Identity, seen: &[Identity]) {
+        let owner = Identity { start: 0, ..root };
+        let seen: Vec<_> = seen
             .iter()
-            .any(|entry| entry.id == id && entry.running)
+            .map(|id| Seen {
+                id: *id,
+                session: root.pid,
+                mark: Mark::default(),
+            })
+            .collect();
+        records.write(owner, root, &seen).unwrap();
+    }
+
+    fn within(milliseconds: u64) -> Instant {
+        Instant::now() + Duration::from_millis(milliseconds)
     }
 
     #[test]
     fn a_reused_process_number_is_spared() {
         let directory = tempfile::tempdir().unwrap();
-        let trees = Trees::open(directory.path());
+        let trees = Trees::open(directory.path()).unwrap();
         let mut stranger = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let id = system::read(stranger.id().cast_signed())
-            .unwrap()
-            .unwrap()
-            .id;
+        let id = read(stranger.id().cast_signed()).unwrap().id;
         let reused = Identity {
             start: id.start - 1,
             ..id
         };
-        trees.records.write(&orphan(reused)).unwrap();
-        trees
-            .end_orphans(Instant::now() + Duration::from_secs(20))
-            .unwrap();
+        record(&trees.records, reused, &[reused]);
+        trees.end_orphans(within(20_000)).unwrap();
         assert_eq!(trees.records.all().unwrap(), []);
         assert!(runs(id));
         stranger.kill().unwrap();
         stranger.wait().unwrap();
     }
 
-    /// The session number of the record is in use, but nothing shows that it is the same session.
+    /// The session number of one record is in use, but nothing shows that it is the same session.
+    /// Another record is damaged. The healthy tree next to them still ends.
     #[test]
-    fn a_process_that_cannot_be_identified_is_spared_and_reported() {
+    fn a_tree_in_doubt_is_spared_and_does_not_hold_up_the_others() {
         let directory = tempfile::tempdir().unwrap();
-        let trees = Trees::open(directory.path());
-        let (mut shell, leader, sleep) = abandoned_session();
+        let trees = Trees::open(directory.path()).unwrap();
+        let (mut shell, leader, doubtful) = abandoned_session();
         // This frees its process number.
         shell.wait().unwrap();
-        let mut record = orphan(leader);
-        trees.records.write(&record).unwrap();
-        trees
-            .end_orphans(Instant::now() + Duration::from_millis(50))
-            .unwrap_err();
-        assert!(runs(sleep));
+        record(&trees.records, leader, &[]);
+        let (mut healthy, healthy_leader, healthy_member) = abandoned_session();
+        record(&trees.records, healthy_leader, &[healthy_member]);
+        let (mut damaged, damaged_leader, damaged_member) = abandoned_session();
+        record(&trees.records, damaged_leader, &[damaged_member]);
+        for entry in std::fs::read_dir(directory.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let root = format!("{}.{}.tree", damaged_leader.pid, damaged_leader.start);
+            if path.to_str().unwrap().ends_with(&root) {
+                std::fs::write(path, "seen 1").unwrap();
+            }
+        }
+        std::fs::write(directory.path().join("another-boot.1.1.1.1.tree"), "").unwrap();
 
-        record.seen.push(Seen {
-            id: sleep,
-            session: leader.pid,
-        });
-        trees.records.write(&record).unwrap();
-        trees
-            .end_orphans(Instant::now() + Duration::from_secs(20))
-            .unwrap();
-        assert!(!runs(sleep));
-        assert_eq!(trees.records.all().unwrap(), []);
+        let error = trees.end_orphans(within(3_000)).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("[{}]", damaged_leader.pid)),
+            "{error}"
+        );
+        assert!(error.contains(&format!("{{{}}}", leader.pid)), "{error}");
+        assert!(runs(doubtful));
+        assert!(!runs(healthy_member));
+        // Its leader still has its number, so the session is known without the record.
+        assert!(!runs(damaged_member));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+
+        record(&trees.records, leader, &[doubtful]);
+        trees.end_orphans(within(20_000)).unwrap_err();
+        assert!(!runs(doubtful));
+        healthy.wait().unwrap();
+        damaged.wait().unwrap();
+    }
+
+    fn entry(pid: i32, start: u64, parent: i32, session: i32) -> Entry {
+        Entry {
+            id: Identity { pid, start },
+            parent,
+            session: Some(session),
+            state: State::Running,
+            lineage: None,
+        }
+    }
+
+    fn look(members: &mut Members, entries: &[Entry]) -> Vec<i32> {
+        let table = Table::new(entries.to_vec());
+        let found = members.find(&table);
+        members.keep(&table, found);
+        members.running.iter().map(|entry| entry.id.pid).collect()
     }
 
     #[test]
-    fn a_dead_leader_still_names_its_session_until_it_is_collected() {
+    fn the_number_of_a_dead_member_is_not_trusted_after_it_was_reused() {
+        let root = entry(10, 1, 2, 10);
+        let member = entry(11, 2, 10, 10);
+        let mut members = Members::new(&root);
+        assert_eq!(look(&mut members, &[root, member]), [10, 11]);
+        // It started a session, left a child there and died: the number is still good.
+        let child = entry(12, 3, 1, 11);
+        assert_eq!(look(&mut members, &[root, child]), [10, 12]);
+
+        let mut members = Members::new(&root);
+        look(&mut members, &[root, member]);
+        let stranger = entry(11, 4, 1, 11);
+        let strangers_child = entry(13, 5, 11, 11);
+        assert_eq!(look(&mut members, &[root, stranger, strangers_child]), [10]);
+        // The stranger ends and leaves its child in the session.
+        assert_eq!(look(&mut members, &[root, strangers_child]), [10]);
+    }
+
+    /// Where the system does not adopt, it tells the creator.
+    #[test]
+    fn a_creator_that_died_still_links_its_children() {
+        let mark = |unique, version| Mark { unique, version };
+        let with = |own, creator, entry| Entry {
+            lineage: Some(Lineage { own, creator }),
+            ..entry
+        };
+        let root = with(mark(100, 1), mark(9, 9), entry(10, 1, 2, 10));
+        let creator = with(mark(101, 2), mark(100, 1), entry(11, 2, 10, 10));
+        let daemon = with(mark(102, 3), mark(101, 2), entry(12, 3, 1, 12));
+        let after_exec = with(mark(104, 5), mark(1, 2), entry(14, 3, 1, 14));
+        let stranger = with(mark(103, 4), mark(1, 8), entry(13, 3, 1, 13));
+        let all = [root, daemon, after_exec, stranger];
+        let mut members = Members::new(&root);
+        look(&mut members, &[root, creator]);
+        assert_eq!(look(&mut members, &all), [10, 12, 14]);
+
+        // The system tells nothing about a process that is exiting. The daemon was created while
+        // that table was read, so it is missing there.
+        let mut members = Members::new(&root);
+        look(&mut members, &[root, creator]);
+        let exiting = Entry {
+            session: None,
+            lineage: None,
+            ..creator
+        };
+        look(&mut members, &[root, exiting]);
+        assert_eq!(look(&mut members, &all), [10, 12, 14]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_orphan_goes_to_the_only_tree_that_can_have_created_it() {
+        let me = this_pid();
+        let this = entry(me, 1, 0, 1);
+        let alive = entry(me + 1, 2, me, me + 1);
+        let dead = entry(me + 2, 3, me, me + 2);
+        let orphan = entry(me + 3, 4, me, me + 3);
+        let other = entry(me + 4, 5, me, me + 4);
         let directory = tempfile::tempdir().unwrap();
-        let trees = Trees::open(directory.path());
-        let (mut shell, leader, sleep) = abandoned_session();
-        trees.records.write(&orphan(leader)).unwrap();
-        trees
-            .end_orphans(Instant::now() + Duration::from_secs(20))
-            .unwrap();
-        assert!(!runs(sleep));
-        shell.wait().unwrap();
+        let records = Records::new(directory.path(), "boot".into());
+        let mut owned = Owned {
+            trees: [&alive, &dead]
+                .map(|root| Tracked::new(records.clone(), this.id, Members::new(root)))
+                .into(),
+            watch: None,
+            writes: false,
+        };
+        let mut look = |entries: &[Entry]| {
+            owned.look(&Table::new(entries.to_vec()));
+            let trees = owned.trees.iter();
+            trees
+                .map(|tree| {
+                    let running = tree.members.running.iter();
+                    (running.map(|entry| entry.id.pid).collect(), tree.contested)
+                })
+                .collect::<Vec<(Vec<i32>, bool)>>()
+        };
+        look(&[this, alive, dead]);
+        // One root is dead. The other one would have adopted the orphan itself.
+        assert_eq!(
+            look(&[this, alive, orphan]),
+            [(vec![alive.id.pid], false), (vec![orphan.id.pid], false)]
+        );
+        // Now both are dead, and nobody can tell where the second orphan comes from.
+        assert_eq!(
+            look(&[this, orphan, other]),
+            [(vec![], true), (vec![orphan.id.pid], true)]
+        );
     }
 }

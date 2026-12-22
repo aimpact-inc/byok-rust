@@ -1,12 +1,10 @@
 #![allow(unsafe_code)]
 
-use super::{Entry, Identity};
+use super::members::{Entry, Identity, Lineage, Mark, State};
 use crate::process_tree::LOOK_EVERY;
-use std::collections::HashSet;
 use std::ffi::CStr;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::Duration;
 use std::{io, ptr};
 
 /// Orphans go to launchd, and nothing can change that.
@@ -15,9 +13,6 @@ pub(super) const ADOPTS: bool = false;
 pub(super) fn adopt_orphans() -> io::Result<()> {
     Ok(())
 }
-
-/// Limits what a tree that forks all the time can cost its owner.
-const PAUSE: Duration = Duration::from_millis(1);
 
 /// The parts of `struct kinfo_proc` from `<sys/sysctl.h>` that are used here. `libc` lacks it.
 #[repr(C)]
@@ -40,8 +35,24 @@ const _: () = assert!(
         && offset_of!(KinfoProc, parent) == 560
 );
 
-/// `SZOMB` from `<sys/proc.h>`.
+/// `SSTOP` and `SZOMB` from `<sys/proc.h>`.
+const STOPPED: u8 = 4;
 const ZOMBIE: u8 = 5;
+
+/// `struct proc_uniqidentifierinfo` and its flavor from XNU's `<sys/proc_info_private.h>`. No public
+/// header has them, so every answer is checked for its size.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UniqueIds {
+    _uuid: [u8; 16],
+    own: u64,
+    creator: u64,
+    version: u32,
+    creator_version: u32,
+    _reserved: [u64; 2],
+}
+
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 
 pub(super) fn boot() -> io::Result<String> {
     let mut value = [0_u8; 64];
@@ -68,25 +79,29 @@ pub(super) fn boot() -> io::Result<String> {
 }
 
 /// Every process of the machine.
-pub(super) fn table() -> io::Result<Vec<Entry>> {
+pub(super) fn processes() -> io::Result<Vec<Entry>> {
     let mut room = 1024;
     loop {
-        match processes(
+        match query(
             &mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL],
             room,
         ) {
             Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => room *= 2,
-            result => return result,
+            result => return result?.iter().map(entry).collect(),
         }
     }
 }
 
 pub(super) fn read(pid: i32) -> io::Result<Option<Entry>> {
-    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    Ok(processes(&mut name, 1)?.pop())
+    query_one(pid)?.as_ref().map(entry).transpose()
 }
 
-fn processes(name: &mut [libc::c_int], room: usize) -> io::Result<Vec<Entry>> {
+fn query_one(pid: i32) -> io::Result<Option<KinfoProc>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    Ok(query(&mut name, 1)?.pop())
+}
+
+fn query(name: &mut [libc::c_int], room: usize) -> io::Result<Vec<KinfoProc>> {
     let mut found = Vec::<KinfoProc>::with_capacity(room);
     let mut size = room * size_of::<KinfoProc>();
     // SAFETY: `name` and its length describe one array, and `found` is writable for `size` bytes.
@@ -105,18 +120,67 @@ fn processes(name: &mut [libc::c_int], room: usize) -> io::Result<Vec<Entry>> {
     }
     // SAFETY: the kernel wrote `size` bytes of whole records, and every bit pattern is a valid one.
     unsafe { found.set_len(size / size_of::<KinfoProc>()) };
-    Ok(found
-        .iter()
-        .map(|process| Entry {
-            id: Identity {
-                pid: process.pid,
-                start: process.start.tv_sec as u64 * 1_000_000 + process.start.tv_usec as u64,
+    Ok(found)
+}
+
+fn entry(process: &KinfoProc) -> io::Result<Entry> {
+    Ok(Entry {
+        id: Identity {
+            pid: process.pid,
+            start: process.start.tv_sec as u64 * 1_000_000 + process.start.tv_usec as u64,
+        },
+        parent: process.parent,
+        session: session(process.pid),
+        state: match process.stat {
+            ZOMBIE => State::Ended,
+            STOPPED => State::Stopped,
+            _ => State::Running,
+        },
+        lineage: lineage(process)?,
+    })
+}
+
+/// `None` when the process was collected since the table was read. For one that is still there, no
+/// answer is an error: without its creator it could be a member that nobody recognizes.
+fn lineage(process: &KinfoProc) -> io::Result<Option<Lineage>> {
+    /// The argument of the flavor that makes the kernel answer for a dead process too.
+    const DEAD_TOO: u64 = 1;
+
+    let pid = process.pid;
+    let mut ids = UniqueIds::default();
+    let size = size_of::<UniqueIds>() as libc::c_int;
+    // SAFETY: `ids` is writable for `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            DEAD_TOO,
+            (&raw mut ids).cast(),
+            size,
+        )
+    };
+    if written == size {
+        return Ok(Some(Lineage {
+            own: Mark {
+                unique: ids.own,
+                version: ids.version,
             },
-            parent: process.parent,
-            session: session(process.pid),
-            running: process.stat != ZOMBIE,
-        })
-        .collect())
+            creator: Mark {
+                unique: ids.creator,
+                version: ids.creator_version,
+            },
+        }));
+    }
+    let error = io::Error::last_os_error();
+    let is_there = query_one(pid)?.is_some_and(|now| {
+        (now.start.tv_sec, now.start.tv_usec) == (process.start.tv_sec, process.start.tv_usec)
+    });
+    if !is_there {
+        return Ok(None);
+    }
+    Err(io::Error::other(format!(
+        "macOS does not tell the unique id of process {pid}: {written} bytes, {error}"
+    )))
 }
 
 /// `None` when the process has ended.
@@ -126,12 +190,9 @@ fn session(pid: i32) -> Option<i32> {
     (session > 0).then_some(session)
 }
 
-/// Wakes up when a process of the tree forks.
+/// Wakes up when a watched process forks.
 #[derive(Debug)]
-pub(super) struct Watch {
-    queue: OwnedFd,
-    watched: HashSet<Identity>,
-}
+pub(super) struct Watch(OwnedFd);
 
 impl Watch {
     pub(super) fn new() -> io::Result<Self> {
@@ -141,53 +202,44 @@ impl Watch {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the descriptor is new and nobody else owns it. macOS never inherits a kqueue.
-        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
-        Ok(Self {
-            queue,
-            watched: HashSet::new(),
-        })
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(queue) }))
     }
 
-    /// Returns at once when it starts to watch a process, because that one may have forked before.
-    pub(super) fn wait(&mut self, running: impl Iterator<Item = Identity>) {
-        let running: HashSet<_> = running.collect();
-        let mut added = false;
-        for process in running.difference(&self.watched) {
-            let change = event(process.pid);
-            // SAFETY: `change` is one valid event, and no event is received. An error means that
-            // the process has ended, which the next look at the tree finds out.
-            unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    &raw const change,
-                    1,
-                    ptr::null_mut(),
-                    0,
-                    ptr::null(),
-                );
-            }
-            added = true;
+    /// Returns whether to look again at once: the process may have forked before.
+    pub(super) fn add(&self, pid: i32) -> bool {
+        let change = event(pid);
+        // SAFETY: `change` is one valid event, and no event is received. An error means that the
+        // process has ended, which the next look finds out.
+        unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &raw const change,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            );
         }
-        self.watched = running;
-        if !added {
-            let mut forked = event(0);
-            let limit = libc::timespec {
-                tv_sec: LOOK_EVERY.as_secs() as libc::time_t,
-                tv_nsec: 0,
-            };
-            // SAFETY: `forked` has room for the one event that is asked for.
-            unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    ptr::null(),
-                    0,
-                    &raw mut forked,
-                    1,
-                    &raw const limit,
-                );
-            }
+        true
+    }
+
+    pub(super) fn wait(&self) {
+        let mut forked = event(0);
+        let limit = libc::timespec {
+            tv_sec: LOOK_EVERY.as_secs() as libc::time_t,
+            tv_nsec: 0,
+        };
+        // SAFETY: `forked` has room for the one event that is asked for.
+        unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                ptr::null(),
+                0,
+                &raw mut forked,
+                1,
+                &raw const limit,
+            );
         }
-        std::thread::sleep(PAUSE);
     }
 }
 

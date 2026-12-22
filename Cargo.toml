@@ -29,3 +29,8 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 wildcard_enum_match_arm = "warn"
+
+# On macOS a process can be missed for as long as one look at the process table takes. The tests
+# must show the speed that ships.
+[profile.dev.package.byok-platform]
+opt-level = 3
