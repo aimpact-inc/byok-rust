@@ -61,4 +61,6 @@ id! {
     Executor;
     /// Digest of content that is stored elsewhere.
     Digest;
+    /// One question of a runtime to the Host, unique within its attempt.
+    ApprovalId;
 }
