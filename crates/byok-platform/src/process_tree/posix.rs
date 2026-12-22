@@ -77,6 +77,35 @@ impl Owned {
         Ok(watch)
     }
 
+    fn table(&self) -> io::Result<Table> {
+        self.steady(Table::read, |root| {
+            Ok(system::read(root.pid)?
+                .is_some_and(|entry| entry.id == root && entry.state != State::Ended))
+        })
+    }
+
+    /// A table is not read in one instant. A root that it shows as running may have died since, and
+    /// the same table can then show an orphan of it. So a root must still run afterwards, or the
+    /// table is read again. Each time at least one more root has died, which bounds the loop.
+    fn steady(
+        &self,
+        mut table: impl FnMut() -> io::Result<Table>,
+        mut still_runs: impl FnMut(Identity) -> io::Result<bool>,
+    ) -> io::Result<Table> {
+        'read: loop {
+            let table = table()?;
+            if system::ADOPTS {
+                for root in self.trees.iter().map(Tracked::root) {
+                    if table.runs(root) && !still_runs(root)? {
+                        continue 'read;
+                    }
+                }
+            }
+            return Ok(table);
+        }
+    }
+
+    /// `table` comes from [`Self::table`].
     fn look(&mut self, table: &Table) {
         let mut found: Vec<_> = self
             .trees
@@ -163,7 +192,7 @@ impl Owned {
         if recorded.is_empty() {
             return ended;
         }
-        let Ok(table) = Table::read() else {
+        let Ok(table) = self.table() else {
             return ended;
         };
         self.look(&table);
@@ -191,7 +220,7 @@ fn observe(watch: &system::Watch) {
             }
             // Nobody can be told about an error here. The next look repeats the work, and `end`
             // reads the table itself.
-            if let Ok(table) = Table::read() {
+            if let Ok(table) = owned.table() {
                 owned.look(&table);
                 let running: HashSet<Identity> = owned
                     .trees
@@ -431,7 +460,7 @@ impl Tree {
                     unreachable!("only `end` and `forget` remove a tree")
                 };
                 tree.ending = true;
-                match Table::read() {
+                match owned.table() {
                     Ok(table) => {
                         owned.look(&table);
                         if let Some(tree) = owned.tree(self.root) {
@@ -451,7 +480,7 @@ impl Tree {
                         }
                     }
                     Err(error) if last => {
-                        tree.kill();
+                        owned.tree(self.root).iter().for_each(|tree| tree.kill());
                         return Err(unknown(error));
                     }
                     Err(_) => {}
@@ -604,7 +633,14 @@ mod tests {
                 std::fs::write(path, "seen 1").unwrap();
             }
         }
-        std::fs::write(directory.path().join("another-boot.1.1.1.1.tree"), "").unwrap();
+        let other_boot = "01234567-89AB-cdef-0123-456789abcdef.1.1.1.1";
+        for name in [
+            &format!("{other_boot}.tree"),
+            &format!("{other_boot}.next"),
+            "journal.sqlite",
+        ] {
+            std::fs::write(directory.path().join(name), "").unwrap();
+        }
 
         let error = trees.end_orphans(within(3_000)).unwrap_err().to_string();
         assert!(
@@ -616,7 +652,9 @@ mod tests {
         assert!(!runs(healthy_member));
         // Its leader still has its number, so the session is known without the record.
         assert!(!runs(damaged_member));
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+        // Both trees without a proof, and the file that is no record.
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
+        assert!(directory.path().join("journal.sqlite").exists());
 
         record(&trees.records, leader, &[doubtful]);
         trees.end_orphans(within(20_000)).unwrap_err();
@@ -703,15 +741,22 @@ mod tests {
         let other = entry(me + 4, 5, me, me + 4);
         let directory = tempfile::tempdir().unwrap();
         let records = Records::new(directory.path(), "boot".into());
-        let mut owned = Owned {
+        let new = || Owned {
             trees: [&alive, &dead]
                 .map(|root| Tracked::new(records.clone(), this.id, Members::new(root)))
                 .into(),
             watch: None,
             writes: false,
         };
-        let mut look = |entries: &[Entry]| {
-            owned.look(&Table::new(entries.to_vec()));
+        // Reads the tables in turn until one is good. `died` ended while the first one was read.
+        let look_while = |owned: &mut Owned, tables: &[&[Entry]], died: &[Entry]| {
+            let mut tables = tables.iter();
+            let table = owned.steady(
+                || Ok(Table::new(tables.next().unwrap().to_vec())),
+                |root| Ok(died.iter().all(|entry| entry.id != root)),
+            );
+            owned.look(&table.unwrap());
+            assert_eq!(tables.len(), 0);
             let trees = owned.trees.iter();
             trees
                 .map(|tree| {
@@ -720,6 +765,8 @@ mod tests {
                 })
                 .collect::<Vec<(Vec<i32>, bool)>>()
         };
+        let mut owned = new();
+        let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
         look(&[this, alive, dead]);
         // One root is dead. The other one would have adopted the orphan itself.
         assert_eq!(
@@ -730,6 +777,24 @@ mod tests {
         assert_eq!(
             look(&[this, orphan, other]),
             [(vec![], true), (vec![orphan.id.pid], true)]
+        );
+
+        // A root is read, creates the orphan and dies, and then the orphan is read.
+        let mut owned = new();
+        look_while(&mut owned, &[&[this, alive, dead]], &[]);
+        let stale = [this, alive, dead, orphan];
+        assert_eq!(
+            look_while(&mut owned, &[&stale, &[this, alive, orphan]], &[dead]),
+            [(vec![alive.id.pid], false), (vec![orphan.id.pid], false)]
+        );
+        // The same while the other root is dead already and its tree is being ended.
+        let mut owned = new();
+        look_while(&mut owned, &[&[this, alive, dead]], &[]);
+        owned.trees[1].ending = true;
+        let stale = [this, alive, orphan];
+        assert_eq!(
+            look_while(&mut owned, &[&stale, &[this, orphan]], &[alive]),
+            [(vec![], true), (vec![], true)]
         );
     }
 }

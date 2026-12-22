@@ -12,16 +12,18 @@
 //!
 //! What can escape there:
 //!
-//! - macOS: a process that left its session, if its creator started, exited and was collected
-//!   between two looks. A look takes about a millisecond, but a busy machine can delay it. A
-//!   daemon whose creator only forks and exits is therefore sometimes lost.
+//! - macOS: a process that left its session, if no look saw its creator run after the last `exec`
+//!   of that creator. A look takes about a millisecond, but a busy machine can delay it. A daemon
+//!   whose creator only forks and exits is therefore sometimes lost.
 //! - Linux: nothing while an owner lives, because the root adopts what is below it, and the owner
 //!   adopts what is below a dead root. If two trees of one owner can have created an orphan, it is
 //!   spared, and both are not proven ended before the owner ends both.
 //! - Both, after an owner was SIGKILLed: its trees keep running until somebody ends them. That is
 //!   the owner's own owner through [`OwnedTree::end`], or, when that one died too, the next start
-//!   through [`ProcessTrees::end_orphans`]. The next start only knows the looks that were written:
-//!   on Linux up to [`LOOK_EVERY`] can be missing, and on macOS the time of one write.
+//!   through [`ProcessTrees::end_orphans`]. The next start only knows the looks that were written.
+//!   What left its session since the last one can be missing, and until that start the survivors
+//!   go on and can start more. If the owner died while it ended a tree, members can stay stopped
+//!   until then.
 //! - Linux with `hidepid`: a process that runs as another user cannot be seen.
 //!
 //! **Everywhere.** Work that is handed to a service of the system (launchd, `systemd-run`, docker,
@@ -29,7 +31,8 @@
 //!
 //! **A process that owns trees must start everything that leaves its session through
 //! [`ProcessTrees`].** On Linux any other such child is taken for an orphan of a tree: it can be
-//! killed, and its exit status is lost.
+//! killed, and its exit status is lost. That includes what an ordinary command leaves behind, such
+//! as a detached `git maintenance`.
 
 #[cfg(unix)]
 mod posix;
@@ -103,6 +106,7 @@ pub struct ProcessTrees(sys::Trees);
 impl ProcessTrees {
     /// `records` is a directory on this machine. A device and its workers must use the same one,
     /// or a device cannot find what a killed worker had started. Windows writes nothing to it.
+    /// The directory belongs to this module: keep no other files there.
     ///
     /// On Linux this changes the whole process, for good: it adopts every orphan below it
     /// (`PR_SET_CHILD_SUBREAPER`). While it owns a tree, adopted processes of other sessions are

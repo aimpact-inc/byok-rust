@@ -122,7 +122,8 @@ fn a_program_that_cannot_start_leaves_nothing() {
     }
 }
 
-/// Nobody waits until the daemons were seen.
+/// Nobody waits until the daemons were seen. On macOS the creators stay zombies until the end,
+/// because an owner can lose the daemon of one that is collected at once, see `process_tree`.
 #[test]
 fn end_finds_daemons_whose_creator_exited_at_once() {
     let (_directory, stage) = stage();

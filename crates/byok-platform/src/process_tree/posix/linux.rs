@@ -74,7 +74,8 @@ fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
             start: fields.get(19)?.parse().ok()?,
         },
         parent: fields.get(1)?.parse().ok()?,
-        session: Some(fields.get(3)?.parse().ok()?),
+        // The kernel gives -1 for a process that is just being collected.
+        session: Some(fields.get(3)?.parse().ok()?).filter(|session| *session >= 0),
         state,
         lineage: None,
     })
@@ -105,12 +106,12 @@ mod tests {
 
     #[test]
     fn a_hostile_command_name_and_a_dead_main_thread_are_read_correctly() {
-        let stat = |state: &str, threads: u32| {
+        let stat = |state: &str, session: i32, threads: u32| {
             format!(
-                "7 (a) Z 1 (\u{fffd}) {state} 3 4 5 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 99 0"
+                "7 (a) Z 1 (\u{fffd}) {state} 3 4 {session} 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 99 0"
             )
         };
-        let entry = parse(7, stat("S", 1).as_bytes()).unwrap();
+        let entry = parse(7, stat("S", 5, 1).as_bytes()).unwrap();
         assert_eq!(entry.id, Identity { pid: 7, start: 99 });
         assert_eq!((entry.parent, entry.session), (3, Some(5)));
         assert_eq!(entry.state, State::Running);
@@ -119,8 +120,10 @@ mod tests {
             ("Z", 2, State::Running),
             ("T", 2, State::Stopped),
         ] {
-            let entry = parse(7, stat(state, threads).as_bytes()).unwrap();
+            let entry = parse(7, stat(state, 5, threads).as_bytes()).unwrap();
             assert_eq!(entry.state, expected);
         }
+        let collected = parse(7, stat("X", -1, 0).as_bytes()).unwrap();
+        assert_eq!(collected.session, None);
     }
 }
