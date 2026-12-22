@@ -1,0 +1,220 @@
+//! Repository checks. Run `cargo xtask arch`.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::process::{Command, ExitCode};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Architecture {
+    crates: BTreeMap<String, Rule>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    status: Status,
+    owns: String,
+    milestone: Option<String>,
+    internal: Vec<String>,
+    external: Option<Vec<String>>,
+    #[serde(default)]
+    wasm: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Active,
+    Planned,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    kind: Option<String>,
+}
+
+fn violations(architecture: &Architecture, metadata: &Metadata) -> Vec<String> {
+    let mut found = Vec::new();
+    let packages: BTreeMap<_, _> = metadata
+        .packages
+        .iter()
+        .filter(|package| package.name != "xtask")
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+
+    for (name, rule) in &architecture.crates {
+        if rule.owns.trim().is_empty() {
+            found.push(format!("{name} does not say what it owns"));
+        }
+        match (rule.status, packages.contains_key(name.as_str())) {
+            (Status::Active, false) => found.push(format!("{name} is active but does not exist")),
+            (Status::Planned, true) => found.push(format!("{name} exists but is still planned")),
+            (Status::Planned, false) if rule.milestone.is_none() => {
+                found.push(format!("{name} is planned without a milestone"));
+            }
+            (Status::Active, true) | (Status::Planned, false) => {}
+        }
+        for dependency in &rule.internal {
+            if !architecture.crates.contains_key(dependency) {
+                found.push(format!("{name} allows the unknown crate {dependency}"));
+            }
+        }
+    }
+
+    for (name, package) in packages {
+        let Some(rule) = architecture.crates.get(name) else {
+            found.push(format!("{name} is not in architecture.toml"));
+            continue;
+        };
+        for dependency in package.dependencies.iter().filter(|d| d.kind.is_none()) {
+            let dependency = dependency.name.as_str();
+            let allowed = if architecture.crates.contains_key(dependency) {
+                rule.internal.iter().any(|allowed| allowed == dependency)
+            } else {
+                rule.external
+                    .as_ref()
+                    .is_none_or(|external| external.iter().any(|allowed| allowed == dependency))
+            };
+            if !allowed {
+                found.push(format!("{name} must not depend on {dependency}"));
+            }
+        }
+    }
+    found
+}
+
+fn run(arguments: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new(env!("CARGO"))
+        .args(arguments)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|error| format!("cargo did not start: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!("cargo {} failed", arguments.join(" ")))
+    }
+}
+
+fn arch() -> Result<(), String> {
+    let text = std::fs::read_to_string("architecture.toml").map_err(|error| error.to_string())?;
+    let architecture: Architecture = toml::from_str(&text).map_err(|error| error.to_string())?;
+    let metadata = run(&["metadata", "--no-deps", "--format-version", "1", "--locked"])?;
+    let metadata: Metadata =
+        serde_json::from_slice(&metadata).map_err(|error| error.to_string())?;
+
+    let found = violations(&architecture, &metadata);
+    if !found.is_empty() {
+        return Err(found.join("\n"));
+    }
+    for (name, _) in architecture
+        .crates
+        .iter()
+        .filter(|(_, rule)| rule.wasm && rule.status == Status::Active)
+    {
+        run(&[
+            "check",
+            "--quiet",
+            "--locked",
+            "--package",
+            name,
+            "--target",
+            "wasm32-unknown-unknown",
+        ])?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let command = std::env::args().nth(1);
+    let result = match command.as_deref() {
+        Some("arch") => arch(),
+        _ => Err("usage: cargo xtask arch".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(status: Status, internal: &[&str], external: Option<&[&str]>) -> Rule {
+        Rule {
+            status,
+            owns: "something".into(),
+            milestone: Some("M1".into()),
+            internal: internal.iter().map(ToString::to_string).collect(),
+            external: external.map(|names| names.iter().map(ToString::to_string).collect()),
+            wasm: false,
+        }
+    }
+
+    fn package(name: &str, dependencies: &[(&str, Option<&str>)]) -> Package {
+        Package {
+            name: name.into(),
+            dependencies: dependencies
+                .iter()
+                .map(|(name, kind)| Dependency {
+                    name: (*name).into(),
+                    kind: kind.map(Into::into),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn each_kind_of_drift_is_reported() {
+        let architecture = Architecture {
+            crates: BTreeMap::from([
+                ("kernel".into(), rule(Status::Active, &[], Some(&["serde"]))),
+                ("device".into(), rule(Status::Active, &["kernel"], None)),
+                ("host".into(), rule(Status::Planned, &["kernel"], None)),
+            ]),
+        };
+        let clean = Metadata {
+            packages: vec![
+                package("kernel", &[("serde", None), ("tokio", Some("dev"))]),
+                package("device", &[("kernel", None), ("tokio", None)]),
+                package("xtask", &[("toml", None)]),
+            ],
+        };
+        assert_eq!(violations(&architecture, &clean), Vec::<String>::new());
+
+        let drifted = Metadata {
+            packages: vec![
+                package("kernel", &[("tokio", None), ("device", None)]),
+                package("host", &[]),
+                package("extra", &[]),
+            ],
+        };
+        assert_eq!(
+            violations(&architecture, &drifted),
+            [
+                "device is active but does not exist",
+                "host exists but is still planned",
+                "extra is not in architecture.toml",
+                "kernel must not depend on tokio",
+                "kernel must not depend on device",
+            ]
+        );
+    }
+}

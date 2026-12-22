@@ -1,0 +1,28 @@
+[package]
+name = "byok-store"
+description = "Atomic persistence for byok decisions; adapters hold no transition rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
+
+[dependencies]
+async-trait.workspace = true
+byok-kernel.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"], optional = true }
+
+[dev-dependencies]
+byok-store = { path = ".", features = ["sqlite"] }
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

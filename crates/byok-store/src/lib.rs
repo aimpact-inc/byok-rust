@@ -1,0 +1,168 @@
+//! Persistence for kernel decisions.
+//!
+//! A store loads a state, and later commits the next state together with the messages of the same
+//! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
+//! [`execute`] are the only ways to change an attempt, so every backend gets the same rules.
+
+#[cfg(feature = "sqlite")]
+mod sqlite;
+
+#[cfg(feature = "sqlite")]
+pub use sqlite::SqliteStore;
+
+use async_trait::async_trait;
+use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
+use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Versioned<T> {
+    pub revision: u64,
+    pub value: T,
+}
+
+/// One decision, ready to be written. Only [`offer`] and [`execute`] build it.
+#[derive(Clone, Debug)]
+pub struct Change {
+    attempt: Attempt,
+    /// The revision that the decision was based on. `None` creates the attempt.
+    expected: Option<u64>,
+    messages: Vec<Message>,
+}
+
+impl Change {
+    pub fn attempt(&self) -> &Attempt {
+        &self.attempt
+    }
+
+    pub fn expected(&self) -> Option<u64> {
+        self.expected
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
+/// A stored message. Sequence numbers of one installation start at 1 and have no gaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub seq: u64,
+    pub message: Message,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("the state changed after it was read")]
+    Conflict,
+    #[error("the store file has format {found}, this build reads only {expected}")]
+    Format { found: i64, expected: i64 },
+    #[error("the file is not a byok store")]
+    Foreign,
+    #[error(transparent)]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+}
+
+#[async_trait]
+pub trait AttemptStore: Send + Sync {
+    async fn load(
+        &self,
+        tenant: &TenantId,
+        id: &AttemptId,
+    ) -> Result<Option<Versioned<Attempt>>, StoreError>;
+
+    /// Writes the state and its messages in one durable transaction, or fails and writes nothing.
+    /// Returns [`StoreError::Conflict`] when the stored revision differs from the expected one.
+    async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError>;
+
+    /// Messages with a sequence number above `after`, in order.
+    async fn deliveries(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<Delivery>, StoreError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Committed,
+    /// The command had already been applied.
+    Replayed,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecuteError {
+    #[error("the attempt does not exist")]
+    NotFound,
+    #[error("the attempt id is already used for different work")]
+    IdReused,
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Creates an attempt and its offer. Repeating the same call is a replay.
+pub async fn offer(
+    store: &dyn AttemptStore,
+    tenant: &TenantId,
+    id: AttemptId,
+    installation: InstallationId,
+    agent: AgentId,
+) -> Result<Applied, ExecuteError> {
+    let (attempt, messages) = Attempt::offer(id, installation, agent);
+    let change = Change {
+        attempt: attempt.clone(),
+        expected: None,
+        messages,
+    };
+    match store.commit(tenant, change).await {
+        Ok(()) => Ok(Applied::Committed),
+        Err(StoreError::Conflict) => {
+            let existing = store
+                .load(tenant, attempt.id())
+                .await?
+                .ok_or(ExecuteError::NotFound)?
+                .value;
+            if existing.installation() == attempt.installation()
+                && existing.agent() == attempt.agent()
+            {
+                Ok(Applied::Replayed)
+            } else {
+                Err(ExecuteError::IdReused)
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Applies one command. A lost race reloads and decides again. Other writers can win at most
+/// [`Attempt::MAX_COMMITS`] times, so one more conflict means that the store contradicts itself.
+pub async fn execute(
+    store: &dyn AttemptStore,
+    tenant: &TenantId,
+    id: &AttemptId,
+    command: Command,
+) -> Result<Applied, ExecuteError> {
+    for _ in 0..=Attempt::MAX_COMMITS {
+        let current = store
+            .load(tenant, id)
+            .await?
+            .ok_or(ExecuteError::NotFound)?;
+        let Decision::Commit { next, messages } = current.value.decide(command.clone())? else {
+            return Ok(Applied::Replayed);
+        };
+        let change = Change {
+            attempt: next,
+            expected: Some(current.revision),
+            messages,
+        };
+        match store.commit(tenant, change).await {
+            Ok(()) => return Ok(Applied::Committed),
+            Err(StoreError::Conflict) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(StoreError::Conflict.into())
+}

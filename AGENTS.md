@@ -1,0 +1,40 @@
+# byok-rust · Agent 工作约束
+
+byok SDK 的 Rust 版，重写 TypeScript 版 `aimpact-inc/byok-sdk`。完成后，验证过的结构带回 TS 版（[ADR-0007](docs/adr/0007-carry-results-back.md)）。
+
+## 权威
+
+- [docs/spec.md](docs/spec.md)：产品边界和不可破坏的约束。
+- [architecture.toml](architecture.toml)：crate 清单和依赖方向，CI 强制执行。
+- [docs/adr/](docs/adr/)：已定的决定。被取代的 ADR 在同一个提交里删除或加回链。
+- [docs/plan.md](docs/plan.md)：里程碑、验收和停止条件。任务进度记在 GitHub issue，不写进这里。
+
+## 规则
+
+1. 状态能不能变，只由 `byok-kernel` 决定。store、HTTP handler 和 worker 都不得比较 phase 来做判断。
+2. 改变 attempt 只有 `byok_store::offer` 和 `byok_store::execute` 两个入口。
+3. `oar` 的类型和 pi-rust 的 RPC 只能出现在 `byok-worker`。不 fork `oar`，不依赖 `rpi-*` crate。对 pi-rust 的需求提到它的仓库。
+4. 任何代码都不按 runtime 名字分支。差异写进 `Descriptor`。
+5. `unsafe` 只能出现在 `byok-platform`。
+6. 一个构建只说一个 wire major。不做双读、别名或旧格式回退。
+7. golden 文件整份替换，不改单行。来源记在 `crates/byok-wire/tests/golden/README.md`。
+8. 新 crate 先在 `architecture.toml` 从 `planned` 改成 `active`。清单之外的 crate 要先有 ADR。
+9. TS 版的实现只当证据。移植一条规则时，在 PR 里写出它在 TS 版的 `file:line` 和它保护的东西；说不出保护什么的规则不移植。
+
+## 测试
+
+- 状态规则用穷举，不用举例。
+- 新的 store 后端要通过 `crates/byok-store/tests` 里的同一组检查。
+- 新的 driver 要通过 `byok_runtime::testing::check_runtime`。
+- 安全和崩溃恢复的结论要有真实进程的证据，编译通过不算。
+
+## 提交前
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo xtask arch
+```
+
+提交信息和 PR 不写 AI 署名。
