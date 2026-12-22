@@ -9,6 +9,7 @@ use byok_kernel::device::{
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const CASES: &str = include_str!("ts/reducer-cases.ndjson");
 
@@ -72,6 +73,8 @@ struct Difference {
     rows: &'static [&'static str],
     events: &'static [&'static str],
     phases: &'static [&'static str],
+    /// Every result here, with the number of cases that have it.
+    results: &'static [(usize, &'static str)],
     why: &'static str,
 }
 
@@ -87,11 +90,36 @@ const FAILURES: &[&str] = &[
     "terminal.requested",
 ];
 
+/// Two more differences have no case, because TS keeps these rules outside the reducer:
+/// - TS drops a repeated sealed steer by its id (`daemon/sealed-task.ts:224-252`). Here that is the
+///   work of the device inbox.
+/// - The effect `send.approval_resolved` holds a reason, and the sender drops it, because the
+///   message has no field for one. Here the effect has none.
+///
+/// One rule is the same on both sides and easy to miss: when an execution ends, nothing tells the
+/// Host that the approval it sees is gone. The Host closes it with the report
+/// (`cloud/src/approval-timeline.ts:114-118`).
 const DIFFERENCES: &[Difference] = &[
+    Difference {
+        rows: &["X1"],
+        events: &["cancel.received"],
+        phases: &["none"],
+        results: &[(2, "None None []")],
+        why: "A cancellation that comes before its offer is acknowledged and forgotten. TS notes it \
+              and declines the offer later. Here the offer is admitted, and the coordinator refuses \
+              its claim (`Refusal::Cancelled` or `AlreadySettled` in `attempt.rs`).",
+    },
     Difference {
         rows: &["X2", "X2a", "X2b", "X3", "X3b"],
         events: &["cancel.received"],
         phases: &["received", "admitting", "claiming", "claimed"],
+        results: &[
+            (
+                7,
+                r#"Ending Some(("cancelled", "", false)) [ReleaseWorkspace]"#,
+            ),
+            (4, r#"Ending Some(("cancelled", "", false)) []"#),
+        ],
         why: "Stricter: a cancellation fixes the report `Cancelled` at once, in the commit that \
               allows its acknowledgement. TS remembers a flag, or declines.",
     },
@@ -99,6 +127,19 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["C7", "C8"],
         events: &["runtime.start_failed", "runtime.activation_failed"],
         phases: &["claimed"],
+        results: &[
+            (1, r#"Ending Some(("failed", "bind failed", false)) []"#),
+            (
+                1,
+                r#"Ending Some(("failed", "runtime activation failed", false)) []"#,
+            ),
+            (
+                1,
+                r#"Ending Some(("failed", "runtime start failed", false)) []"#,
+            ),
+            (1, r#"Ending Some(("failed", "spawn failed", true)) []"#),
+            (1, r#"Ending Some(("failed", "stop", false)) []"#),
+        ],
         why: "Stricter: a start that failed can leave processes behind, so the workspace waits for \
               the proof. TS releases it at once.",
     },
@@ -106,6 +147,10 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["C7"],
         events: &["runtime.start_failed"],
         phases: &["claiming"],
+        results: &[(
+            1,
+            r#"Ending Some(("declined", "runtime start failed", false)) [ReleaseWorkspace]"#,
+        )],
         why: "Stricter: the coordinator refuses a failure from a device without a claim, so this is \
               a decline.",
     },
@@ -113,6 +158,7 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["A7"],
         events: &["approval.decided"],
         phases: &["awaiting_approval"],
+        results: &[(1, r#"Running([]) None [Answer("r1", false)]"#)],
         why: "The runtime contract asks only for single tool calls, so a denial never ends the \
               execution.",
     },
@@ -120,6 +166,10 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["A9"],
         events: &["approval.withdrawn"],
         phases: &["running"],
+        results: &[(
+            1,
+            r#"Running([]) None [Tell("r1", false), Answer("r1", false)]"#,
+        )],
         why: "TS has a moment in which requests wait and none is with the Host. Here the first one \
               always is, so the Host hears that it was withdrawn.",
     },
@@ -127,12 +177,23 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["T1"],
         events: &["turn.ended"],
         phases: &["running"],
+        results: &[(1, r#"Ending Some(("completed", "", false)) []"#)],
         why: "The required Agent message is not ported. See `NOT_PORTED`.",
     },
     Difference {
         rows: &["T10"],
         events: &["terminal.close"],
         phases: &["retiring"],
+        results: &[
+            (
+                1,
+                r#"Ending Some(("failed", "", false)) [ReleaseWorkspace]"#,
+            ),
+            (
+                1,
+                r#"Ending Some(("failed", "runtime exploded", true)) [ReleaseWorkspace]"#,
+            ),
+        ],
         why: "The report was stored before it was sent, so the workspace does not wait for a second \
               commit.",
     },
@@ -140,6 +201,7 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["F-TURN"],
         events: &["turn.ended"],
         phases: &["awaiting_approval"],
+        results: &[(1, r#"Ending Some(("completed", "", false)) []"#)],
         why: "The runtime ended the turn, so it no longer waits for the approval. TS completes such \
               a task through T2.",
     },
@@ -147,12 +209,31 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["F-CLAIM"],
         events: &["claim.journaled"],
         phases: &["received", "admitting"],
+        results: &[(2, r#"Claiming None [Claim]"#)],
         why: "`Received` covers the three phases of TS before the claim is stored.",
     },
     Difference {
         rows: &["F-CLAIM"],
         events: &["claim.journaled"],
         phases: &["declined", "finished"],
+        results: &[
+            (
+                1,
+                r#"Ended Some(("failed", "left out", false)) [ReleaseWorkspace]"#,
+            ),
+            (
+                1,
+                r#"Ending Some(("declined", "cancelled before claim: stop", false)) [ReleaseWorkspace]"#,
+            ),
+            (
+                1,
+                r#"Ending Some(("declined", "cancelled before claim: wire cancel", false)) [ReleaseWorkspace]"#,
+            ),
+            (
+                1,
+                r#"Ending Some(("declined", "left out", false)) [ReleaseWorkspace]"#,
+            ),
+        ],
         why: "Stricter: an admission that ends too late gives back the workspace that it locked.",
     },
     Difference {
@@ -172,6 +253,13 @@ const DIFFERENCES: &[Difference] = &[
             "running",
             "awaiting_approval",
         ],
+        results: &[
+            (
+                19,
+                r#"Ending Some(("declined", "", false)) [ReleaseWorkspace]"#,
+            ),
+            (24, r#"Ending Some(("failed", "", false)) []"#),
+        ],
         why: "`Fail` is one input for nine events. TS accepts each event only where its own code can \
               send it, or only with the claim flags that these table cases leave out.",
     },
@@ -179,18 +267,21 @@ const DIFFERENCES: &[Difference] = &[
         rows: &["F-APPROVAL"],
         events: &["approval.requested"],
         phases: &["running", "awaiting_approval"],
+        results: &[(2, r#"Running(["none"]) None [Ask("none")]"#)],
         why: "The table event has no request id. Here a request cannot exist without one.",
     },
     Difference {
         rows: &["F-OFFER"],
         events: &["offer.received"],
         phases: &["none"],
+        results: &[(1, r#"Received None []"#)],
         why: "The table event has no offer. Here an offer input cannot exist without one.",
     },
     Difference {
         rows: &["WRONG-TASK", "STALE-GENERATION"],
         events: &["cancel.received"],
         phases: &["running"],
+        results: &[(2, r#"Ending Some(("cancelled", "", false)) []"#)],
         why: "The device loads the execution that an input names, so an input for another one cannot \
               arrive here.",
     },
@@ -208,6 +299,8 @@ struct Observed {
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     None,
+    /// Only TS has this state: no task, and a note that its offer was cancelled.
+    CancelNoted,
     Received,
     Claiming,
     Starting,
@@ -299,6 +392,7 @@ fn observe_ts(case: &Value) -> Observed {
     let after = &result["task"];
     let state = match phase(after) {
         "none" if finished(&result["runner"]) => State::Ended,
+        "none" if notes_cancel(&result["runner"]) => State::CancelNoted,
         "none" => State::None,
         "received" | "admitting" => State::Received,
         "claiming" if is_true(&after["claim"], "journaled") => State::Claiming,
@@ -391,6 +485,10 @@ fn observe(before: Option<&Execution>, decision: &Decision) -> Observed {
 
 fn finished(runner: &Value) -> bool {
     !runner["finished"].as_array().unwrap().is_empty()
+}
+
+fn notes_cancel(runner: &Value) -> bool {
+    !runner["pendingCancelled"].as_array().unwrap().is_empty()
 }
 
 /// TS starts the runtime after the accepted claim, but it has no phase for the time before.
@@ -547,7 +645,7 @@ fn input(case: &Value) -> Input {
 #[test]
 fn the_results_equal_the_typescript_reducer_except_where_listed() {
     let mut skipped = vec![0; NOT_PORTED.len()];
-    let mut differing = vec![0; DIFFERENCES.len()];
+    let mut differing = vec![BTreeMap::new(); DIFFERENCES.len()];
     let mut equal = 0;
     let mut unexplained = Vec::new();
     for line in CASES.lines() {
@@ -586,18 +684,27 @@ fn the_results_equal_the_typescript_reducer_except_where_listed() {
                 && difference.events.contains(&event)
                 && difference.phases.contains(&phase)
         }) {
-            Some(listed) => differing[listed] += 1,
+            Some(listed) => {
+                let result = format!("{:?} {:?} {:?}", actual.state, actual.report, actual.acts);
+                *differing[listed].entry(result).or_insert(0) += 1;
+            }
             None => unexplained.push(format!(
                 "{row} {event} in {phase}\n  ts   {expected:?}\n  rust {actual:?}"
             )),
         }
     }
-    println!("equal {equal}, different {differing:?}, not ported {skipped:?}");
+    let different: Vec<usize> = differing.iter().map(|d| d.values().sum()).collect();
+    println!("equal {equal}, different {different:?}, not ported {skipped:?}");
     assert!(unexplained.is_empty(), "{}", unexplained.join("\n"));
     for (count, (_, why)) in skipped.iter().zip(NOT_PORTED) {
         assert_ne!(*count, 0, "unused entry: {why}");
     }
-    for (count, difference) in differing.iter().zip(DIFFERENCES) {
-        assert_ne!(*count, 0, "unused entry: {}", difference.why);
+    for (results, difference) in differing.iter().zip(DIFFERENCES) {
+        let expected: BTreeMap<String, usize> = difference
+            .results
+            .iter()
+            .map(|(count, result)| ((*result).to_owned(), *count))
+            .collect();
+        assert_eq!(*results, expected, "{}", difference.why);
     }
 }
