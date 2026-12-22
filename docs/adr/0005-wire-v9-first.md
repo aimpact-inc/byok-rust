@@ -16,7 +16,7 @@ Salesko 的协调端是 Workers 上的 TS 代码。只要它还在，设备端�
 ## 移植时要当心
 
 - JSON Schema 里没有 zod 的 `refine` 规则，`packages/protocol/src` 里这些规则要逐条移植并补反例。
-- 字符串长度按 UTF-16 码元计。Rust 的 `len()` 是字节数。
+- 字符串长度按 Unicode 码点计，与 zod 4.6.7 一致；更早的 zod（如 4.4.3）按 UTF-16 码元计。Rust 的 `len()` 是字节数。
 - 签名用的规范 JSON 按 UTF-16 码元排序键，只允许安全整数；加密明文用完整的 RFC 8785 数字格式。
 - 缺字段和 `null` 含义不同。
 - 有些身份是对 `JSON.stringify` 的结果做哈希，字段顺序参与计算。
