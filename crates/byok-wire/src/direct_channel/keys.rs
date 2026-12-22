@@ -1,11 +1,12 @@
 //! The long-lived keys of both sides and the identities derived from them.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::Error;
 use super::crypto::sha256;
 use super::wire::{Base64, point};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
+use crate::object;
 
 macro_rules! identifier {
     ($(#[$doc:meta])* $name:ident, $bytes:literal) => {
@@ -54,8 +55,8 @@ impl PhoneId {
 }
 
 /// The public side of a host, as a phone pins it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "PublishedIdentity", into = "PublishedIdentity")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "PublishedIdentity")]
 pub struct HostIdentity {
     id: HostKeyId,
     signing: P256PublicKey,
@@ -70,6 +71,13 @@ struct PublishedIdentity {
     host_sign_public_key: P256PublicKey,
     #[serde(with = "point")]
     host_kem_public_key: P256PublicKey,
+}
+
+impl<'de> Deserialize<'de> for HostIdentity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let published: PublishedIdentity = object::object(deserializer)?;
+        published.try_into().map_err(de::Error::custom)
+    }
 }
 
 impl From<HostIdentity> for PublishedIdentity {

@@ -4,6 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::rand_core::CryptoRng;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
@@ -20,6 +21,7 @@ use super::wire::{
 };
 use super::{Error, SUITE, TRUST_MODE, VERSION};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
+use crate::object;
 
 /// How far the clocks of a phone and a host may be apart during pairing.
 pub const MAX_CLOCK_SKEW_MS: u64 = 300_000;
@@ -379,8 +381,7 @@ impl PendingPairing {
             .open(iv.as_bytes(), &aad, ciphertext)
             .ok_or(Error::PairingInvalid)?;
         let content = unpad(&padded, MAX_CONTENT_BYTES).map_err(|_| Error::PairingInvalid)?;
-        let receipt: PairingReceipt =
-            serde_json::from_slice(content).map_err(|_| Error::PairingInvalid)?;
+        let receipt: PairingReceipt = from_json(content).ok_or(Error::PairingInvalid)?;
         if has_forbidden_key(&receipt.host_metadata) {
             return Err(Error::PairingInvalid);
         }
@@ -469,7 +470,7 @@ pub fn redeem<'host>(
     };
     let content = to_json(&receipt);
     pad(&content, MAX_CONTENT_BYTES)?;
-    serde_json::from_slice::<PairingReceipt>(&content).map_err(|_| Error::InvalidInput)?;
+    from_json::<PairingReceipt>(&content).ok_or(Error::InvalidInput)?;
     if now_ms > expires_at_ms {
         return Err(Error::PairingExpired);
     }
@@ -497,8 +498,7 @@ pub fn redeem<'host>(
         .open(iv.as_bytes(), &exchange.aad, ciphertext)
         .ok_or(Error::PairingInvalid)?;
     let content = unpad(&padded, MAX_CONTENT_BYTES).map_err(|_| Error::PairingInvalid)?;
-    let phone: PairingIdentity =
-        serde_json::from_slice(content).map_err(|_| Error::PairingInvalid)?;
+    let phone: PairingIdentity = from_json(content).ok_or(Error::PairingInvalid)?;
     let phone_key = phone.phone_sign_public_key;
     let phone_label = normalize_label(&phone.phone_label)?.to_owned();
     let binding = exchange.binding(qr, &phone_key);
@@ -562,4 +562,18 @@ impl Redemption<'_> {
 
 fn to_json(value: &impl Serialize) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(serde_json::to_vec(value).expect("every field has a JSON form"))
+}
+
+fn from_json<T: DeserializeOwned>(content: &[u8]) -> Option<T> {
+    object::from_str(std::str::from_utf8(content).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_content_that_is_an_array_is_refused() {
+        assert!(from_json::<PairingReceipt>(br#"[1,{}]"#).is_none());
+    }
 }

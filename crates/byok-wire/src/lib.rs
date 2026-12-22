@@ -5,4 +5,5 @@
 
 pub mod direct_channel;
 pub mod hpke;
+mod object;
 pub mod v9;

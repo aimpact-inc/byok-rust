@@ -7,8 +7,8 @@ mod support;
 use std::sync::Arc;
 
 use byok_wire::direct_channel::{
-    ConfirmAnswer, DEFAULT_MAX_FRAMES_PER_KEY, Error, FenceResult, HelloAnswer, HostKeys,
-    HostSession, MAX_CHALLENGE_AGE_MS, MAX_CLOCK_SKEW_MS, MAX_PLAINTEXT_BYTES,
+    ConfirmAnswer, DEFAULT_MAX_FRAMES_PER_KEY, Error, FenceResult, HelloAnswer, HostIdentity,
+    HostKeys, HostSession, MAX_CHALLENGE_AGE_MS, MAX_CLOCK_SKEW_MS, MAX_PLAINTEXT_BYTES,
     MAX_WIRE_FRAME_BYTES, PairedHost, PairingSecret, PendingPairing, PhoneId, PhoneKeys,
     PhoneSession, PhoneStatus, QrPayload, ServerAnswer, redeem,
 };
@@ -171,8 +171,13 @@ fn golden_pairing_works_from_both_sides() {
     let stored = serde_json::to_string(&paired).unwrap();
     let loaded: PairedHost = serde_json::from_str(&stored).unwrap();
     assert_eq!(loaded.host(), host.identity());
-    let other_id = with(&stored, "hostKeyId", json!(phone.id().to_string()));
-    assert!(serde_json::from_str::<PairedHost>(&other_id).is_err());
+    for (member, value) in [
+        ("hostKeyId", json!(phone.id().to_string())),
+        ("extra", json!(1)),
+    ] {
+        let changed = with(&stored, member, value);
+        assert!(serde_json::from_str::<PairedHost>(&changed).is_err());
+    }
 }
 
 #[test]
@@ -389,6 +394,47 @@ fn a_pairing_request_that_is_not_exact_is_refused() {
     for label in ["", " \u{feff}", "a\nb", &"x".repeat(129), &"中".repeat(86)] {
         assert_eq!(start(label).unwrap_err(), Error::PairingInvalid);
     }
+}
+
+/// The values alone, in the order in which a derived reader takes them.
+fn listed(object: &str, members: &[&str]) -> String {
+    let object: Value = serde_json::from_str(object).unwrap();
+    let values: Vec<_> = members.iter().map(|member| &object[member]).collect();
+    json!(values).to_string()
+}
+
+#[test]
+fn an_array_in_place_of_an_object_is_refused() {
+    let golden = golden();
+    let host = host_keys(&golden);
+    let code = qr(&golden, 9);
+    let phone = phone_keys(&golden);
+    let (request, _) =
+        PendingPairing::start(&code, &phone, "Phone", NOW, &mut SeededRng(10, 0)).unwrap();
+    let request = listed(
+        &request,
+        &[
+            "type",
+            "v",
+            "suite",
+            "trustMode",
+            "hostKeyId",
+            "phonePairEphPub",
+            "clientPairingNonce",
+            "issuedAtMs",
+            "ciphertext",
+        ],
+    );
+    let result = redeem(&request, &host, &code, NOW, Map::new(), NOW);
+    assert_eq!(result.map(|_| ()), Err(Error::PairingInvalid));
+}
+
+#[test]
+fn an_identity_is_an_object() {
+    let identity = serde_json::to_string(host_keys(&golden()).identity()).unwrap();
+    let members = ["hostKeyId", "hostSignPublicKey", "hostKemPublicKey"];
+    let listed = listed(&identity, &members);
+    assert!(serde_json::from_str::<HostIdentity>(&listed).is_err());
 }
 
 #[test]

@@ -13,6 +13,7 @@ use super::keys::{HostKeyId, PhoneId};
 use super::session::SessionId;
 use super::{Error, VERSION};
 use crate::hpke::P256PublicKey;
+use crate::object;
 
 /// JavaScript cannot hold a larger integer exactly.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -210,7 +211,7 @@ pub(super) enum Message {
 
 impl Message {
     pub fn decode(text: &str) -> Option<Self> {
-        serde_json::from_str(text).ok()
+        object::from_str(text).ok()
     }
 
     pub fn encode(&self) -> String {
