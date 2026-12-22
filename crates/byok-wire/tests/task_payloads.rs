@@ -1,0 +1,472 @@
+//! Every verdict and output here comes from the TypeScript decoder.
+//! `tests/golden/README.md` says how `generate-task-payloads.ts` recorded them.
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
+
+use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, ClaimedExecutor, HarnessId};
+use byok_wire::v9::json::{Json, Object};
+use byok_wire::v9::lifecycle::{Decline, Started};
+use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
+use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
+use byok_wire::v9::offer::{SessionRef, SessionSelection};
+use byok_wire::v9::terminal::{AgentEvidence, Cancelled, PlainCancelled, TaskFailure};
+use byok_wire::v9::{
+    Checked, DecodeError, Envelope, FailureReason, Header, MessageType, ResultSchema, Rule,
+    TaskPayload,
+};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashSet};
+
+const ENVELOPES: &str = include_str!("golden/v9.envelopes.ndjson");
+const OUTPUTS: &str = include_str!("golden/v9.task-outputs.ndjson");
+const CASES: &str = include_str!("golden/v9.task-cases.ndjson");
+
+// The outputs of the TypeScript codec for the golden lines
+
+#[derive(Deserialize)]
+struct Output<'a> {
+    line: usize,
+    #[serde(borrow)]
+    output: &'a RawValue,
+}
+
+#[test]
+fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
+    let golden: Vec<&str> = ENVELOPES.lines().collect();
+    let mut checked = HashSet::new();
+    let mut unchanged = 0;
+    for row in OUTPUTS.lines() {
+        let Output { line, output } = serde_json::from_str(row).unwrap();
+        let envelope = Envelope::decode(golden[line - 1]).unwrap();
+        let payload = envelope.task().unwrap();
+        let payload = payload.unwrap_or_else(|error| panic!("line {line}: {error}"));
+        let encoded = payload.encode();
+
+        let expected = if output.get() == r#""unchanged""# {
+            unchanged += 1;
+            envelope.payload()
+        } else {
+            output.get()
+        };
+        assert_eq!(encoded, expected, "line {line}");
+        assert!(
+            same_but_key_order(&encoded, envelope.payload()),
+            "line {line}"
+        );
+        assert_eq!(payload.message_type(), envelope.message_type());
+        checked.insert(line);
+    }
+    assert_eq!((checked.len(), unchanged), (472, 174));
+
+    for (index, line) in golden.iter().enumerate() {
+        let envelope = Envelope::decode(line).unwrap();
+        let is_task = envelope.message_type().as_str().starts_with("task.");
+        assert_eq!(envelope.task().is_some(), is_task, "line {}", index + 1);
+        assert_eq!(
+            checked.contains(&(index + 1)),
+            is_task,
+            "line {}",
+            index + 1
+        );
+    }
+}
+
+/// Compares scalars as text, so `1.0` is not `1`, and an absent field is not `null`.
+fn same_but_key_order(left: &str, right: &str) -> bool {
+    type Members<'a> = BTreeMap<String, &'a RawValue>;
+    match left.as_bytes()[0] {
+        b'{' => {
+            let (left, right): (Members, Members) = (
+                serde_json::from_str(left).unwrap(),
+                serde_json::from_str(right).unwrap(),
+            );
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(&right)
+                    .all(|((key, left), (other, right))| {
+                        key == other && same_but_key_order(left.get(), right.get())
+                    })
+        }
+        b'[' => {
+            let (left, right): (Vec<&RawValue>, Vec<&RawValue>) = (
+                serde_json::from_str(left).unwrap(),
+                serde_json::from_str(right).unwrap(),
+            );
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(&right)
+                    .all(|(left, right)| same_but_key_order(left.get(), right.get()))
+        }
+        _ => left == right,
+    }
+}
+
+// The counterexamples
+
+type Decoded = Result<TaskPayload, byok_wire::v9::PayloadError>;
+
+fn decode(message_type: &str, payload: &str) -> Decoded {
+    let line = format!(
+        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","seq":1,"payload":{payload}}}"#
+    );
+    Envelope::decode(&line).unwrap().task().unwrap()
+}
+
+fn text<'a>(row: &'a Json, name: &str) -> Option<&'a str> {
+    match field(row, name) {
+        Some(Json::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn field<'a>(json: &'a Json, name: &str) -> Option<&'a Json> {
+    match json {
+        Json::Object(object) => object.get(name),
+        _ => None,
+    }
+}
+
+fn items(json: &Json) -> &[Json] {
+    match json {
+        Json::Array(items) => items,
+        _ => panic!("not an array: {json:?}"),
+    }
+}
+
+/// Sets the value at a dotted path, or removes it.
+fn edit(json: &Json, path: &str, value: Option<&Json>) -> Json {
+    let (first, rest) = path
+        .split_once('.')
+        .map_or((path, None), |(first, rest)| (first, Some(rest)));
+    let change = |member: &Json| match rest {
+        Some(rest) => Some(edit(member, rest, value)),
+        None => value.cloned(),
+    };
+    match json {
+        Json::Object(object) => {
+            let mut found = false;
+            let mut entries: Vec<(String, Json)> = Vec::new();
+            for (key, member) in object.iter() {
+                let member = if key == first {
+                    found = true;
+                    change(member)
+                } else {
+                    Some(member.clone())
+                };
+                entries.extend(member.map(|member| (key.to_owned(), member)));
+            }
+            if !found {
+                entries.extend(value.map(|value| (first.to_owned(), value.clone())));
+            }
+            Json::Object(entries.into_iter().collect())
+        }
+        Json::Array(items) => {
+            let index: usize = first.parse().unwrap();
+            let mut items = items.clone();
+            items[index] = change(&items[index]).unwrap();
+            Json::Array(items)
+        }
+        _ => panic!("{path} is not inside a container"),
+    }
+}
+
+/// Expands the short forms of `generate-task-payloads.ts`.
+fn expand(json: &Json) -> Json {
+    let number = |json: &Json| match json {
+        Json::Number(number) => number.get() as usize,
+        _ => panic!("not a number: {json:?}"),
+    };
+    if let Some(form) = field(json, "$repeat").map(items) {
+        let Json::String(unit) = &form[0] else {
+            panic!("not a string: {form:?}")
+        };
+        return Json::String(unit.repeat(number(&form[1])));
+    }
+    if let Some(form) = field(json, "$fill").map(items) {
+        return Json::Array(vec![expand(&form[0]); number(&form[1])]);
+    }
+    if let Some(form) = field(json, "$nest").map(items) {
+        let mut nested = expand(&form[2]);
+        for _ in 0..number(&form[1]) {
+            nested = match &form[0] {
+                Json::String(key) => Json::Object([(key.clone(), nested)].into_iter().collect()),
+                _ => Json::Array(vec![nested]),
+            };
+        }
+        return nested;
+    }
+    match json {
+        Json::Array(items) => Json::Array(items.iter().map(expand).collect()),
+        Json::Object(object) => Json::Object(
+            object
+                .iter()
+                .map(|(key, member)| (key.to_owned(), expand(member)))
+                .collect::<Object>(),
+        ),
+        _ => json.clone(),
+    }
+}
+
+/// The name of the enum variant.
+fn rule_name(rule: &Rule) -> String {
+    let name = format!("{rule:?}");
+    name.split(['(', ' ']).next().unwrap().to_owned()
+}
+
+/// Every mismatch, so that one run shows them all.
+#[derive(Default)]
+struct Mismatches(Vec<String>);
+
+impl Mismatches {
+    fn refused(&mut self, id: &str, decoded: Decoded, rule: &str, at: Option<&str>) {
+        match decoded {
+            Err(error)
+                if rule_name(error.rule()) == rule && at.is_none_or(|at| at == error.path()) => {}
+            Err(error) => self.0.push(format!("{id}: not {rule} at {at:?}: {error}")),
+            Ok(payload) => self
+                .0
+                .push(format!("{id}: accepted as {}", payload.encode())),
+        }
+    }
+
+    fn output(&mut self, id: &str, decoded: Decoded, expected: &str) {
+        match decoded.map(|payload| payload.encode()) {
+            Ok(output) if output == expected => {}
+            Ok(output) => self.0.push(format!("{id}: {output}\n  not {expected}")),
+            Err(error) => self.0.push(format!("{id}: refused: {error}")),
+        }
+    }
+}
+
+#[test]
+fn every_counterexample_has_the_typescript_verdict() {
+    let mut mismatches = Mismatches::default();
+    let mut bases = BTreeMap::new();
+    let mut types = HashSet::new();
+    let mut swept = 0;
+    let mut cases = 0;
+    for line in CASES.lines() {
+        let row = Json::parse(line).unwrap();
+        let Some(id) = text(&row, "id") else {
+            let (name, message_type) = (text(&row, "base").unwrap(), text(&row, "type").unwrap());
+            let payload = field(&row, "payload").unwrap().clone();
+            mismatches.output(
+                name,
+                decode(message_type, &payload.to_text()),
+                &payload.to_text(),
+            );
+            swept += sweep(
+                &mut mismatches,
+                name,
+                message_type,
+                &payload,
+                items(field(&row, "sweep").unwrap()),
+            );
+            types.insert(message_type.to_owned());
+            bases.insert(name.to_owned(), (message_type.to_owned(), payload));
+            continue;
+        };
+        let (decoded, input) = if let Some(input) = text(&row, "text") {
+            (decode(text(&row, "type").unwrap(), input), input.to_owned())
+        } else {
+            let (message_type, base) = &bases[text(&row, "base").unwrap()];
+            let mut payload = base.clone();
+            for change in items(field(&row, "edits").unwrap()) {
+                let change = items(change);
+                let Json::String(path) = &change[0] else {
+                    panic!("{id}: a path is a string")
+                };
+                payload = edit(&payload, path, change.get(1).map(expand).as_ref());
+            }
+            let input = payload.to_text();
+            (decode(message_type, &input), input)
+        };
+        match (text(&row, "refused"), field(&row, "output")) {
+            (Some(rule), None) => mismatches.refused(id, decoded, rule, text(&row, "at")),
+            (None, Some(Json::String(output))) if output == "kept" => {
+                mismatches.output(id, decoded, &input);
+            }
+            (None, Some(Json::String(output))) => mismatches.output(id, decoded, output),
+            (None, Some(output)) => mismatches.output(id, decoded, &output.to_text()),
+            _ => panic!("{id} has no expected result"),
+        }
+        cases += 1;
+    }
+    assert!(mismatches.0.is_empty(), "{}", mismatches.0.join("\n"));
+    let task_types = MessageType::ALL
+        .iter()
+        .filter(|message_type| message_type.as_str().starts_with("task."));
+    assert_eq!(types.len(), task_types.count(), "a type has no base");
+    assert_eq!((swept, cases), (2550, 520));
+}
+
+fn sweep(
+    mismatches: &mut Mismatches,
+    base: &str,
+    message_type: &str,
+    payload: &Json,
+    edits: &[Json],
+) -> usize {
+    for row in edits {
+        let [Json::String(op), Json::String(path), Json::String(result)] = items(row) else {
+            panic!("{base}: {row:?}")
+        };
+        let mistyped = match value_at(payload, path) {
+            Some(Json::String(_)) => Json::parse("7"),
+            _ => Json::parse(r#""x""#),
+        };
+        let edited = match op.as_str() {
+            "add" => edit(payload, path, Some(&Json::parse("1").unwrap())),
+            "remove" => edit(payload, path, None),
+            "null" => edit(payload, path, Some(&Json::Null)),
+            _ => edit(payload, path, Some(&mistyped.unwrap())),
+        };
+        let id = format!("{base}: {op} {path}");
+        let decoded = decode(message_type, &edited.to_text());
+        match result.as_str() {
+            "refused" if decoded.is_err() => {}
+            "refused" => mismatches.0.push(format!("{id}: accepted")),
+            "kept" => mismatches.output(&id, decoded, &edited.to_text()),
+            "dropped" => mismatches.output(&id, decoded, &payload.to_text()),
+            output => mismatches.output(&id, decoded, output),
+        }
+    }
+    edits.len()
+}
+
+fn value_at<'a>(json: &'a Json, path: &str) -> Option<&'a Json> {
+    path.split('.').try_fold(json, |node, part| match node {
+        Json::Array(items) => items.get(part.parse::<usize>().ok()?),
+        _ => field(node, part),
+    })
+}
+
+// Building payloads
+
+fn header(seq: Option<i64>) -> Header {
+    Header {
+        id: "00000000-0000-4000-8000-000000000001".into(),
+        ts: "2026-01-01T00:00:00Z".into(),
+        task_id: "t".into(),
+        session_ref: None,
+        seq,
+    }
+}
+
+fn plain_offer(instruction: Option<Instruction>) -> PlainOffer {
+    PlainOffer {
+        instruction,
+        coordinator: None,
+        terms: OfferTerms {
+            agent_ref: AgentRef {
+                agent_id: AgentId::new("agent-1").unwrap(),
+                profile_revision: AgentProfileRevision::new("1").unwrap(),
+            },
+            session: SessionSelection::Resume {
+                session_ref: SessionRef::new("s").unwrap(),
+            },
+            images: None,
+            preparation: None,
+            agent_memory: None,
+            agent_memory_commit: None,
+            native_sessions: None,
+            home_access: None,
+            required_toolsets: None,
+            required_skills: None,
+            target: ExecutionTarget::Auto,
+            terminal_projection: None,
+            limits: None,
+            egress_policy: None,
+            message_egress: None,
+        },
+    }
+}
+
+#[test]
+fn a_sender_builds_a_payload_under_the_same_rules() {
+    let error = Checked::new(plain_offer(None)).unwrap_err();
+    assert_eq!(error.path(), "instruction");
+
+    let offer = Checked::new(plain_offer(Some(Instruction::Text("x".into())))).unwrap();
+    let payload = TaskPayload::from(Offer::Plain(offer));
+    let envelope = Envelope::for_task(header(Some(1)), &payload).unwrap();
+    let received = Envelope::decode(&envelope.encode().unwrap()).unwrap();
+    assert_eq!(received.message_type(), MessageType::TaskOffer);
+    assert_eq!(received.task().unwrap().unwrap(), payload);
+
+    let nested = |levels| Json::parse(&format!("{}{}", "[".repeat(levels), "]".repeat(levels)));
+    let schema = |levels| {
+        let entries = [
+            ("type".to_owned(), Json::String("object".into())),
+            ("const".to_owned(), nested(levels).unwrap()),
+        ];
+        ResultSchema::new(Json::Object(entries.into_iter().collect()))
+    };
+    assert!(schema(127).is_ok());
+    assert!(schema(128).is_err());
+
+    let unnumbered = Envelope::for_task(header(None), &payload);
+    assert!(matches!(unnumbered, Err(DecodeError::SeqMissing(_))));
+}
+
+#[test]
+fn a_built_reason_is_bounded_as_a_received_one() {
+    let decline = PlainDecline {
+        reason: FailureReason::new("token=abc"),
+        details: DeclineDetails {
+            retryable: Some(false),
+            agent_ref: None,
+            code: Some(DeclineCode::new("gpu_missing").unwrap()),
+            runtime_unavailable: None,
+            admission: None,
+        },
+    };
+    let payload = TaskPayload::from(Decline::Plain(Checked::new(decline).unwrap()));
+    assert_eq!(
+        payload.encode(),
+        r#"{"reason":"token=[redacted]","retryable":false,"code":"gpu_missing"}"#
+    );
+}
+
+#[test]
+fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
+    let known = DeclineCode::new("not_found").unwrap();
+    assert_eq!(known, DeclineCode::NotFound);
+    let newer = DeclineCode::new("gpu_missing").unwrap();
+    assert!(matches!(newer, DeclineCode::Unrecognized(token) if token.as_str() == "gpu_missing"));
+
+    let payload = r#"{"reason":"r","failure":{"class":"gpu_lost","retryAfter":3}}"#;
+    let TaskPayload::Fail(fail) = decode("task.fail", payload).unwrap() else {
+        panic!("a task.fail reads as another type")
+    };
+    let byok_wire::v9::terminal::Fail::Plain(fail) = *fail else {
+        panic!("a plain fail reads as sealed")
+    };
+    let Some(TaskFailure::Unrecognized(failure)) = fail.failure else {
+        panic!("an unknown class reads as known")
+    };
+    assert_eq!(failure.class().as_str(), "gpu_lost");
+    assert!(failure.object().fields().get("retryAfter").is_some());
+}
+
+#[test]
+fn a_message_from_the_installation_needs_no_sequence_number() {
+    let cancelled = PlainCancelled {
+        executor: Some(ClaimedExecutor {
+            id: HarnessId::new("codex").unwrap(),
+        }),
+        reason: None,
+        usage: None,
+        evidence: AgentEvidence {
+            agent_ref: None,
+            home_projection: None,
+            memory_change: None,
+            resident_memory_over_limit: None,
+        },
+    };
+    for payload in [Started {}.into(), Cancelled::Plain(cancelled).into()] {
+        assert!(Envelope::for_task(header(None), &payload).is_ok());
+    }
+}
