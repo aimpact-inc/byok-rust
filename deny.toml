@@ -1,0 +1,25 @@
+[bans]
+multiple-versions = "warn"
+# These two crates may appear only behind the worker process (ADR-0004).
+deny = [
+    { crate = "oar", wrappers = ["byok-worker"], reason = "ADR-0004: only byok-worker names oar" },
+    { crate = "rpi-harness", wrappers = ["byok-worker"], reason = "ADR-0004: only byok-worker names rpi" },
+    { crate = "rpi-cli", reason = "ADR-0004: it links a second SQLite" },
+]
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

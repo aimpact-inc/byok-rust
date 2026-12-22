@@ -1,0 +1,24 @@
+[package]
+name = "byok-runtime"
+description = "The contract between byok and a coding agent, with its conformance checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+testing = ["tokio/rt", "tokio/time"]
+
+[dependencies]
+async-trait.workspace = true
+byok-kernel.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+byok-runtime = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

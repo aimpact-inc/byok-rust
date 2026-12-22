@@ -1,0 +1,389 @@
+//! The lifecycle of one dispatch, from offer to settlement.
+//!
+//! The phase is a sum type: an attempt that nobody claimed has no executor, and an attempt that
+//! is still running has no outcome. The compiler rejects the combinations that the TypeScript SDK
+//! had to police with optional fields.
+
+use crate::{AgentId, AttemptId, Digest, Executor, InstallationId};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Attempt {
+    id: AttemptId,
+    installation: InstallationId,
+    agent: AgentId,
+    phase: Phase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Phase {
+    Offered,
+    Claimed {
+        executor: Executor,
+    },
+    Running {
+        executor: Executor,
+    },
+    /// The Host cancelled. The outcome is already final, but the installation has not yet
+    /// confirmed that the work stopped.
+    Cancelling {
+        executor: Option<Executor>,
+        reason: String,
+    },
+    Settled {
+        settlement: Settlement,
+    },
+}
+
+/// What ended the attempt. The variant names the authority that decided.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Settlement {
+    Installation {
+        executor: Option<Executor>,
+        report: Report,
+    },
+    /// A Host cancellation outranks a report that arrives after it. The report stays as evidence.
+    Host {
+        executor: Option<Executor>,
+        reason: String,
+        late_report: Option<Report>,
+    },
+    /// The installation was revoked before it reported.
+    Retired { cause: String },
+}
+
+/// The terminal statement of an installation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Report {
+    Completed {
+        result: Digest,
+    },
+    Failed {
+        reason: String,
+        retryable: bool,
+    },
+    Declined {
+        reason: String,
+        retryable: bool,
+    },
+    Cancelled,
+    /// The daemon restarted and cannot prove what the runtime did. Never retryable.
+    Interrupted,
+}
+
+/// The outcome that every reader sees. Once present it never changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome<'a> {
+    Completed { result: &'a Digest },
+    Failed { reason: &'a str, retryable: bool },
+    Cancelled { reason: Option<&'a str> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Claim {
+        by: InstallationId,
+        executor: Executor,
+    },
+    Start {
+        by: InstallationId,
+    },
+    Settle {
+        by: InstallationId,
+        /// The executor that the installation echoes. Absent only before a claim.
+        executor: Option<Executor>,
+        report: Report,
+    },
+    Cancel {
+        reason: String,
+    },
+    Retire {
+        cause: String,
+    },
+}
+
+/// A message to the installation. It is stored in the same commit as the state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Message {
+    Offer { attempt: AttemptId, agent: AgentId },
+    Cancel { attempt: AttemptId, reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Commit {
+        next: Attempt,
+        messages: Vec<Message>,
+    },
+    /// The command was already applied. Nothing is written.
+    Replay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("the attempt was offered to another installation")]
+    WrongInstallation,
+    #[error("another executor holds the claim")]
+    ExecutorMismatch,
+    #[error("the attempt has not been claimed")]
+    NotClaimed,
+    #[error("the attempt has not started")]
+    NotStarted,
+    #[error("an attempt can be declined only before its claim")]
+    AlreadyClaimed,
+    #[error("the Host cancelled the attempt")]
+    Cancelled,
+    #[error("the attempt already has a different settlement")]
+    AlreadySettled,
+}
+
+impl Attempt {
+    /// The most commits that can follow an offer: claim, start, cancel, settle.
+    pub const MAX_COMMITS: usize = 4;
+
+    /// Creates an attempt together with its offer. Both must reach the store in one commit.
+    pub fn offer(
+        id: AttemptId,
+        installation: InstallationId,
+        agent: AgentId,
+    ) -> (Self, Vec<Message>) {
+        let message = Message::Offer {
+            attempt: id.clone(),
+            agent: agent.clone(),
+        };
+        let attempt = Self {
+            id,
+            installation,
+            agent,
+            phase: Phase::Offered,
+        };
+        (attempt, vec![message])
+    }
+
+    pub fn id(&self) -> &AttemptId {
+        &self.id
+    }
+
+    pub fn installation(&self) -> &InstallationId {
+        &self.installation
+    }
+
+    pub fn agent(&self) -> &AgentId {
+        &self.agent
+    }
+
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    pub fn outcome(&self) -> Option<Outcome<'_>> {
+        match &self.phase {
+            Phase::Offered | Phase::Claimed { .. } | Phase::Running { .. } => None,
+            Phase::Cancelling { reason, .. } => Some(Outcome::Cancelled {
+                reason: Some(reason),
+            }),
+            Phase::Settled { settlement } => Some(match settlement {
+                Settlement::Host { reason, .. } => Outcome::Cancelled {
+                    reason: Some(reason),
+                },
+                Settlement::Retired { cause } => Outcome::Cancelled {
+                    reason: Some(cause),
+                },
+                Settlement::Installation { report, .. } => match report {
+                    Report::Completed { result } => Outcome::Completed { result },
+                    Report::Failed { reason, retryable }
+                    | Report::Declined { reason, retryable } => Outcome::Failed {
+                        reason,
+                        retryable: *retryable,
+                    },
+                    Report::Cancelled => Outcome::Cancelled { reason: None },
+                    Report::Interrupted => Outcome::Failed {
+                        reason: "interrupted",
+                        retryable: false,
+                    },
+                },
+            }),
+        }
+    }
+
+    /// Decides one command. This is the only transition function for attempts.
+    pub fn decide(&self, command: Command) -> Result<Decision, Refusal> {
+        match command {
+            Command::Claim { by, executor } => self.claim(&by, executor),
+            Command::Start { by } => self.start(&by),
+            Command::Settle {
+                by,
+                executor,
+                report,
+            } => self.settle(&by, executor, report),
+            Command::Cancel { reason } => self.cancel(reason),
+            Command::Retire { cause } => self.retire(cause),
+        }
+    }
+
+    fn claim(&self, by: &InstallationId, executor: Executor) -> Result<Decision, Refusal> {
+        self.addressed_to(by)?;
+        match &self.phase {
+            Phase::Offered => Ok(self.commit(Phase::Claimed { executor })),
+            Phase::Claimed { executor: holder } | Phase::Running { executor: holder } => {
+                if *holder == executor {
+                    Ok(Decision::Replay)
+                } else {
+                    Err(Refusal::ExecutorMismatch)
+                }
+            }
+            Phase::Cancelling { .. } => Err(Refusal::Cancelled),
+            Phase::Settled { .. } => Err(Refusal::AlreadySettled),
+        }
+    }
+
+    fn start(&self, by: &InstallationId) -> Result<Decision, Refusal> {
+        self.addressed_to(by)?;
+        match &self.phase {
+            Phase::Offered => Err(Refusal::NotClaimed),
+            Phase::Claimed { executor } => Ok(self.commit(Phase::Running {
+                executor: executor.clone(),
+            })),
+            Phase::Running { .. } => Ok(Decision::Replay),
+            Phase::Cancelling { .. } => Err(Refusal::Cancelled),
+            Phase::Settled { .. } => Err(Refusal::AlreadySettled),
+        }
+    }
+
+    fn settle(
+        &self,
+        by: &InstallationId,
+        executor: Option<Executor>,
+        report: Report,
+    ) -> Result<Decision, Refusal> {
+        self.addressed_to(by)?;
+        let settlement = match &self.phase {
+            Phase::Offered => {
+                // Work starts at the claim, so only these reports make sense before one.
+                match report {
+                    Report::Declined { .. } | Report::Cancelled | Report::Interrupted => {}
+                    Report::Completed { .. } | Report::Failed { .. } => {
+                        return Err(Refusal::NotClaimed);
+                    }
+                }
+                // An interruption can name an executor whose claim never arrived. It proves no
+                // ownership, so the settlement records none.
+                Settlement::Installation {
+                    executor: None,
+                    report,
+                }
+            }
+            Phase::Claimed { executor: holder } => {
+                same_executor(Some(holder), executor.as_ref())?;
+                match report {
+                    Report::Completed { .. } => return Err(Refusal::NotStarted),
+                    Report::Declined { .. } => return Err(Refusal::AlreadyClaimed),
+                    Report::Failed { .. } | Report::Cancelled | Report::Interrupted => {}
+                }
+                Settlement::Installation { executor, report }
+            }
+            Phase::Running { executor: holder } => {
+                same_executor(Some(holder), executor.as_ref())?;
+                if matches!(report, Report::Declined { .. }) {
+                    return Err(Refusal::AlreadyClaimed);
+                }
+                Settlement::Installation { executor, report }
+            }
+            Phase::Cancelling {
+                executor: holder,
+                reason,
+            } => {
+                if holder.is_some() {
+                    same_executor(holder.as_ref(), executor.as_ref())?;
+                }
+                Settlement::Host {
+                    executor: holder.clone(),
+                    reason: reason.clone(),
+                    late_report: Some(report),
+                }
+            }
+            Phase::Settled { settlement } => {
+                let recorded = match settlement {
+                    Settlement::Installation { report, .. } => Some(report),
+                    Settlement::Host { late_report, .. } => late_report.as_ref(),
+                    Settlement::Retired { .. } => None,
+                };
+                return if recorded == Some(&report) {
+                    Ok(Decision::Replay)
+                } else {
+                    Err(Refusal::AlreadySettled)
+                };
+            }
+        };
+        Ok(self.commit(Phase::Settled { settlement }))
+    }
+
+    fn cancel(&self, reason: String) -> Result<Decision, Refusal> {
+        let executor = match &self.phase {
+            Phase::Offered => None,
+            Phase::Claimed { executor } | Phase::Running { executor } => Some(executor.clone()),
+            Phase::Cancelling { .. }
+            | Phase::Settled {
+                settlement: Settlement::Host { .. },
+            } => return Ok(Decision::Replay),
+            Phase::Settled { .. } => return Err(Refusal::AlreadySettled),
+        };
+        Ok(Decision::Commit {
+            messages: vec![Message::Cancel {
+                attempt: self.id.clone(),
+                reason: reason.clone(),
+            }],
+            next: self.with(Phase::Cancelling { executor, reason }),
+        })
+    }
+
+    fn retire(&self, cause: String) -> Result<Decision, Refusal> {
+        let settlement = match &self.phase {
+            Phase::Offered | Phase::Claimed { .. } | Phase::Running { .. } => {
+                Settlement::Retired { cause }
+            }
+            Phase::Cancelling { executor, reason } => Settlement::Host {
+                executor: executor.clone(),
+                reason: reason.clone(),
+                late_report: None,
+            },
+            // Revocation closes whatever is open; an attempt that ended needs nothing.
+            Phase::Settled { .. } => return Ok(Decision::Replay),
+        };
+        Ok(self.commit(Phase::Settled { settlement }))
+    }
+
+    fn addressed_to(&self, by: &InstallationId) -> Result<(), Refusal> {
+        if self.installation == *by {
+            Ok(())
+        } else {
+            Err(Refusal::WrongInstallation)
+        }
+    }
+
+    fn with(&self, phase: Phase) -> Self {
+        Self {
+            phase,
+            ..self.clone()
+        }
+    }
+
+    fn commit(&self, phase: Phase) -> Decision {
+        Decision::Commit {
+            next: self.with(phase),
+            messages: Vec::new(),
+        }
+    }
+}
+
+fn same_executor(holder: Option<&Executor>, echoed: Option<&Executor>) -> Result<(), Refusal> {
+    if holder == echoed {
+        Ok(())
+    } else {
+        Err(Refusal::ExecutorMismatch)
+    }
+}

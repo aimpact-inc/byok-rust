@@ -1,0 +1,211 @@
+use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use async_trait::async_trait;
+use byok_kernel::attempt::Attempt;
+use byok_kernel::{AttemptId, InstallationId, TenantId};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// "byok" in ASCII. SQLite stores it in the file header.
+const APPLICATION_ID: i64 = 0x6279_6f6b;
+const FORMAT: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE attempts (
+    tenant   TEXT    NOT NULL,
+    id       TEXT    NOT NULL,
+    revision INTEGER NOT NULL,
+    body     TEXT    NOT NULL,
+    PRIMARY KEY (tenant, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE mailbox (
+    tenant       TEXT    NOT NULL,
+    installation TEXT    NOT NULL,
+    seq          INTEGER NOT NULL,
+    body         TEXT    NOT NULL,
+    PRIMARY KEY (tenant, installation, seq)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE streams (
+    tenant       TEXT    NOT NULL,
+    installation TEXT    NOT NULL,
+    last_seq     INTEGER NOT NULL,
+    PRIMARY KEY (tenant, installation)
+) STRICT, WITHOUT ROWID;
+";
+
+/// The embedded store. One file, one writer connection.
+#[derive(Clone, Debug)]
+pub struct SqliteStore {
+    connection: Arc<Mutex<Connection>>,
+}
+
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
+    StoreError::Backend(Box::new(error))
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        backend(error)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(error: serde_json::Error) -> Self {
+        backend(error)
+    }
+}
+
+impl SqliteStore {
+    /// Opens or creates a store. A file with another format or another owner is refused before
+    /// anything is written to it.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        // On macOS a plain fsync leaves data in the drive cache. These two settings belong to the
+        // connection and change nothing in the file, so they also cover the creation below.
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "fullfsync", true)?;
+
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pragma =
+            |name: &str| transaction.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+        let tables: i64 =
+            transaction.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        match (tables, pragma("application_id")?, pragma("user_version")?) {
+            (0, 0, 0) => {
+                transaction.execute_batch(SCHEMA)?;
+                transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+                transaction.pragma_update(None, "user_version", FORMAT)?;
+            }
+            (_, APPLICATION_ID, FORMAT) => {}
+            (_, APPLICATION_ID, found) => {
+                return Err(StoreError::Format {
+                    found,
+                    expected: FORMAT,
+                });
+            }
+            _ => return Err(StoreError::Foreign),
+        }
+        transaction.commit()?;
+
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let connection = Arc::clone(&self.connection);
+        tokio::task::spawn_blocking(move || {
+            // A panic cannot leave a half-written state: the open transaction rolls back on drop.
+            let mut connection = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            work(&mut connection)
+        })
+        .await
+        .map_err(backend)?
+    }
+}
+
+fn write(connection: &mut Connection, tenant: &str, change: &Change) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let attempt = change.attempt();
+    let body = serde_json::to_string(attempt)?;
+    let changed = match change.expected() {
+        None => transaction.execute(
+            "INSERT INTO attempts (tenant, id, revision, body) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT DO NOTHING",
+            params![tenant, attempt.id().as_str(), body],
+        )?,
+        Some(expected) => transaction.execute(
+            "UPDATE attempts SET revision = revision + 1, body = ?3
+             WHERE tenant = ?1 AND id = ?2 AND revision = ?4",
+            params![tenant, attempt.id().as_str(), body, expected],
+        )?,
+    };
+    if changed != 1 {
+        return Err(StoreError::Conflict);
+    }
+    let installation = attempt.installation().as_str();
+    for message in change.messages() {
+        let seq: u64 = transaction.query_row(
+            "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
+             ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
+             RETURNING last_seq",
+            params![tenant, installation],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO mailbox (tenant, installation, seq, body) VALUES (?1, ?2, ?3, ?4)",
+            params![tenant, installation, seq, serde_json::to_string(message)?],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+#[async_trait]
+impl AttemptStore for SqliteStore {
+    async fn load(
+        &self,
+        tenant: &TenantId,
+        id: &AttemptId,
+    ) -> Result<Option<Versioned<Attempt>>, StoreError> {
+        let (tenant, id) = (tenant.clone(), id.clone());
+        self.run(move |connection| {
+            let row: Option<(u64, String)> = connection
+                .query_row(
+                    "SELECT revision, body FROM attempts WHERE tenant = ?1 AND id = ?2",
+                    params![tenant.as_str(), id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(revision, body)| {
+                Ok(Versioned {
+                    revision,
+                    value: serde_json::from_str(&body)?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError> {
+        let tenant = tenant.clone();
+        self.run(move |connection| write(connection, tenant.as_str(), &change))
+            .await
+    }
+
+    async fn deliveries(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<Delivery>, StoreError> {
+        let (tenant, installation) = (tenant.clone(), installation.clone());
+        self.run(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT seq, body FROM mailbox
+                 WHERE tenant = ?1 AND installation = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
+            )?;
+            let rows = statement.query_map(
+                params![tenant.as_str(), installation.as_str(), after, limit],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            rows.map(|row| {
+                let (seq, body) = row?;
+                Ok(Delivery {
+                    seq,
+                    message: serde_json::from_str(&body)?,
+                })
+            })
+            .collect()
+        })
+        .await
+    }
+}
