@@ -1,7 +1,7 @@
 //! Every check below runs against a real file. A second backend must pass the same checks.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
-use byok_kernel::attempt::{Attempt, Command, Message, Outcome, Phase, Refusal, Report};
+use byok_kernel::attempt::{Command, Message, Outcome, Phase, Refusal, Report};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{Applied, AttemptStore, ExecuteError, SqliteStore, StoreError, execute, offer};
 use tempfile::TempDir;
@@ -18,8 +18,13 @@ fn installation() -> InstallationId {
     InstallationId::new("installation-1").unwrap()
 }
 
-fn offered(agent: &str) -> (Attempt, Vec<Message>) {
-    Attempt::offer(attempt_id(), installation(), AgentId::new(agent).unwrap())
+async fn offer_to(
+    agent: &str,
+    store: &SqliteStore,
+    tenant: &TenantId,
+) -> Result<Applied, ExecuteError> {
+    let agent = AgentId::new(agent).unwrap();
+    offer(store, tenant, attempt_id(), installation(), agent).await
 }
 
 fn claim(executor: &str) -> Command {
@@ -39,11 +44,11 @@ async fn an_offer_and_its_message_commit_together_and_a_replay_writes_nothing() 
     let store = open(&dir);
     let tenant = tenant("a");
     for expected in [Applied::Committed, Applied::Replayed] {
-        let applied = offer(&store, &tenant, offered("agent-1")).await.unwrap();
+        let applied = offer_to("agent-1", &store, &tenant).await.unwrap();
         assert_eq!(applied, expected);
     }
     assert!(matches!(
-        offer(&store, &tenant, offered("agent-2")).await,
+        offer_to("agent-2", &store, &tenant).await,
         Err(ExecuteError::IdReused)
     ));
     let mail = store
@@ -60,7 +65,7 @@ async fn concurrent_claims_have_one_winner() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let tenant = tenant("a");
-    offer(&store, &tenant, offered("agent-1")).await.unwrap();
+    offer_to("agent-1", &store, &tenant).await.unwrap();
 
     let claims: Vec<_> = (0..16)
         .map(|index| {
@@ -88,7 +93,7 @@ async fn a_cancellation_survives_a_reopen_and_a_late_completion() {
     let tenant = tenant("a");
     {
         let store = open(&dir);
-        offer(&store, &tenant, offered("agent-1")).await.unwrap();
+        offer_to("agent-1", &store, &tenant).await.unwrap();
         for command in [
             claim("codex"),
             Command::Start { by: installation() },
@@ -131,9 +136,7 @@ async fn a_cancellation_survives_a_reopen_and_a_late_completion() {
 async fn a_tenant_cannot_reach_the_attempt_of_another() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
-    offer(&store, &tenant("a"), offered("agent-1"))
-        .await
-        .unwrap();
+    offer_to("agent-1", &store, &tenant("a")).await.unwrap();
 
     let foreign = tenant("b");
     assert!(matches!(

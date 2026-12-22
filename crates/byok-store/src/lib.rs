@@ -12,7 +12,7 @@ pub use sqlite::SqliteStore;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
-use byok_kernel::{AttemptId, InstallationId, TenantId};
+use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Versioned<T> {
@@ -107,8 +107,11 @@ pub enum ExecuteError {
 pub async fn offer(
     store: &dyn AttemptStore,
     tenant: &TenantId,
-    (attempt, messages): (Attempt, Vec<Message>),
+    id: AttemptId,
+    installation: InstallationId,
+    agent: AgentId,
 ) -> Result<Applied, ExecuteError> {
+    let (attempt, messages) = Attempt::offer(id, installation, agent);
     let change = Change {
         attempt: attempt.clone(),
         expected: None,

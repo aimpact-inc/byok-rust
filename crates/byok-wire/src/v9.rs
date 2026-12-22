@@ -8,6 +8,9 @@ use serde_json::value::RawValue;
 
 pub const VERSION: u64 = 9;
 
+/// The v9 schema bounds every sequence number by this, because a TypeScript peer cannot hold more.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     /// Neither inbound nor outbound: `conn.hello` is a capability snapshot of the connection.
@@ -116,6 +119,8 @@ pub enum DecodeError {
     TaskIdForbidden(&'static str),
     #[error("`{0}` requires `seq`")]
     SeqMissing(&'static str),
+    #[error("`seq` {0} is outside the safe integers of JavaScript")]
+    SeqRange(i64),
 }
 
 /// Distinguishes an absent field from `null`, which v9 rejects.
@@ -172,6 +177,12 @@ impl Envelope {
         }
         if frame.message_type.direction() == Direction::ToInstallation && frame.seq.is_none() {
             return Err(DecodeError::SeqMissing(name));
+        }
+        if let Some(seq) = frame
+            .seq
+            .filter(|seq| seq.unsigned_abs() > MAX_SAFE_INTEGER)
+        {
+            return Err(DecodeError::SeqRange(seq));
         }
         Ok(Self {
             v: frame.v,

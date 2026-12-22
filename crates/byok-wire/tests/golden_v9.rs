@@ -54,8 +54,10 @@ fn the_frame_rules_hold_for_every_type() {
 fn a_malformed_frame_is_refused_with_its_cause() {
     let valid = frame("task.started", r#","task_id":"t""#);
     assert!(Envelope::decode(&valid).is_ok());
+    let largest = frame("task.started", r#","task_id":"t","seq":9007199254740991"#);
+    assert!(Envelope::decode(&largest).is_ok());
 
-    let cases: [(String, Expected); 8] = [
+    let cases: [(String, Expected); 9] = [
         (valid.replace("\"v\":9", "\"v\":10"), |error| {
             matches!(error, DecodeError::Version(10))
         }),
@@ -78,6 +80,10 @@ fn a_malformed_frame_is_refused_with_its_cause() {
         (
             frame("task.started", r#","task_id":"t","seq":null"#),
             |error| matches!(error, DecodeError::Json(_)),
+        ),
+        (
+            frame("task.started", r#","task_id":"t","seq":-9007199254740992"#),
+            |error| matches!(error, DecodeError::SeqRange(_)),
         ),
         (frame("task.unknown", r#","task_id":"t""#), |error| {
             matches!(error, DecodeError::Json(_))
