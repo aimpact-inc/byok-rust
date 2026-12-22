@@ -9,3 +9,19 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 | `v9.envelopes.ndjson` | `b550aae26b88e95929cc94e4ec422c24dcf7fdd2a139b64a62b0ea7ffd4a7955` | `golden_v9.rs` |
 | `v9.http.ndjson` | `d266c84a91805691101494e1a705d0f83a0190f91329a9f94bc9a95ac98a6451` | M1, not read yet |
 | `wire-v9.schema.json` | `8d2429ae4610a2f9ae4ed2ea45c77626853ac42e549b285c2aa0156abb847c7c` | M1, not read yet |
+
+# Encryption vectors
+
+Copied unchanged from `packages/core/src/__tests__/` at the same commit.
+
+| File | Source folder | SHA-256 | Used by |
+| --- | --- | --- | --- |
+| `rfc9180-a3-1-base.json` | `fixtures/` | `f9b1c97b26380502960f2a10286672c034dde51f5bacc7f6ddf81ce415b044a8` | `hpke.rs` |
+| `rust-hpke-interop-vectors.json` | `fixtures/` | `73f88ef304ac47f47d554655db5b4c02971066816821d1be71ad959620238c66` | `hpke.rs` |
+| `wycheproof-ecdh-secp256r1-ecpoint.json` | `fixtures/` | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` | `hpke.rs` |
+| `wycheproof-aes-gcm.json` | `fixtures/` | `985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7` | `hpke.rs` |
+
+The Wycheproof files are third-party: [Project Wycheproof](https://github.com/C2SP/wycheproof) at commit
+`c0cfeee0654850a5f407628a00381e6e685227cd`, `testvectors_v1/ecdh_secp256r1_ecpoint_test.json` and
+`testvectors_v1/aes_gcm_test.json`, Apache-2.0. The RFC 9180 file transcribes Appendix A.3.1 of the RFC.
+The rust-hpke file was made by the TypeScript SDK with the `hpke` crate 0.15.2.
