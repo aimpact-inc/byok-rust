@@ -1,0 +1,536 @@
+//! Sessions that run in a worker process of their own.
+//!
+//! A [`WorkerRuntime`] is an ordinary [`Runtime`]. See [`byok_runtime::pipe`] for what goes over the
+//! pipes. Four tasks serve a session: one writes frames, one reads them, one makes room for events
+//! and one drains stderr.
+
+use async_trait::async_trait;
+use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
+use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
+use byok_runtime::{
+    Control, ControlError, Descriptor, Event, Evidence, Launch, OpenError, Runtime, Session,
+    SessionRef, StillRunning, ToolGate, TurnEnd,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use std::{fmt, io};
+use tokio::io::BufReader;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::mpsc::{self, OwnedPermit};
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
+use tokio::time::timeout;
+
+/// How many events wait for whoever reads them. After that the worker, and then the agent, waits.
+const EVENTS: usize = 32;
+const FRAMES: usize = 16;
+/// Includes the time in which a system checks a program that it has not seen before.
+const HELLO_WITHIN: Duration = Duration::from_secs(60);
+/// How long a worker may take to end its session by itself.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+const END_WITHIN: Duration = Duration::from_secs(10);
+
+/// Starts the worker program.
+#[derive(Clone, Debug)]
+pub struct Workers {
+    program: PathBuf,
+    records: PathBuf,
+    trees: Arc<ProcessTrees>,
+}
+
+impl Workers {
+    /// `program` is absolute. `records` is the directory of [`ProcessTrees::open`], which every
+    /// worker gets too. Nothing else may be in it.
+    pub fn open(program: PathBuf, records: &Path) -> io::Result<Self> {
+        let records = std::path::absolute(records)?;
+        Ok(Self {
+            program,
+            trees: Arc::new(ProcessTrees::open(&records)?),
+            records,
+        })
+    }
+
+    /// Asks a worker what it can run. `env` is its complete environment, as [`Launch::env`] is for
+    /// a session, because a driver may have to look for its agent.
+    pub async fn runtimes(
+        &self,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<Vec<WorkerRuntime>, OpenError> {
+        // It opens no session, so any directory that exists will do.
+        let cwd = self.program.parent().unwrap_or(&self.program).to_owned();
+        let mut worker = self.start(env, cwd).await?;
+        let described = worker.greet().await.map_err(failed);
+        worker.tree.end().await?;
+        let runtime = |descriptor| WorkerRuntime {
+            workers: self.clone(),
+            descriptor,
+        };
+        Ok(described?.into_iter().map(runtime).collect())
+    }
+
+    async fn start(
+        &self,
+        env: BTreeMap<OsString, OsString>,
+        cwd: PathBuf,
+    ) -> Result<Worker, OpenError> {
+        let trees = self.trees.clone();
+        let root = Root {
+            program: self.program.clone(),
+            args: Vec::new(),
+            env,
+            cwd,
+        };
+        let (tree, pipes) = spawn_blocking(move || trees.spawn(root))
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
+        let tree = Tree(Some(Arc::new(Mutex::new(tree))));
+        match streams(pipes) {
+            Ok((stdin, stdout)) => Ok(Worker {
+                tree,
+                stdin,
+                stdout,
+            }),
+            Err(error) => {
+                tree.end().await?;
+                Err(failed(error))
+            }
+        }
+    }
+}
+
+fn failed(error: impl fmt::Display) -> OpenError {
+    OpenError::Failed(error.to_string())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The process tree of a worker. Its calls block, so they run on threads that may.
+#[derive(Debug)]
+struct Tree(Option<Arc<Mutex<OwnedTree>>>);
+
+impl Tree {
+    async fn end(&self) -> Result<(), StillRunning> {
+        let Some(tree) = self.0.clone() else {
+            unreachable!("only drop takes the tree")
+        };
+        match spawn_blocking(move || lock(&tree).end(END_WITHIN)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(StillRunning(error.to_string())),
+            Err(error) => Err(StillRunning(error.to_string())),
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let tree = self.0.take();
+        // Without a thread the closure is dropped here, and the tree with it.
+        let _ = std::thread::Builder::new().spawn(move || drop(tree));
+    }
+}
+
+/// A worker that has no session yet.
+struct Worker {
+    tree: Tree,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+fn streams(pipes: Pipes) -> io::Result<(ChildStdin, BufReader<ChildStdout>)> {
+    let stdin = ChildStdin::from_std(pipes.stdin)?;
+    let stdout = ChildStdout::from_std(pipes.stdout)?;
+    let mut stderr = ChildStderr::from_std(pipes.stderr)?;
+    // An agent library may print what it likes, so nothing of it is kept or logged.
+    tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    Ok((stdin, BufReader::new(stdout)))
+}
+
+impl Worker {
+    async fn greet(&mut self) -> Result<Vec<Descriptor>, PipeError> {
+        let greeting = async {
+            let hello: Hello = pipe::read(&mut self.stdout)
+                .await?
+                .ok_or(PipeError::Ended)?;
+            hello.check()?;
+            pipe::write(&mut self.stdin, &Hello::new(pipe::BUILD)).await?;
+            let ToDevice::Runtimes(runtimes) = self.next().await? else {
+                return Err(PipeError::Unexpected("the worker did not say what it runs"));
+            };
+            Ok(runtimes)
+        };
+        match timeout(HELLO_WITHIN, greeting).await {
+            Ok(result) => result,
+            Err(_) => Err(PipeError::Broken(io::ErrorKind::TimedOut.into())),
+        }
+    }
+
+    async fn next(&mut self) -> Result<ToDevice, PipeError> {
+        pipe::read(&mut self.stdout).await?.ok_or(PipeError::Ended)
+    }
+
+    async fn open(
+        &mut self,
+        launch: pipe::Launch,
+        key: Option<byok_runtime::ProviderKey>,
+        descriptor: &Descriptor,
+    ) -> Result<SessionRef, OpenError> {
+        // `byok_runtime::open` has checked the launch against this descriptor.
+        if !self.greet().await.map_err(failed)?.contains(descriptor) {
+            return Err(failed("the worker does not run what it described before"));
+        }
+        let frames = std::iter::once(ToWorker::Launch(launch)).chain(key.map(ToWorker::Key));
+        for frame in frames {
+            pipe::write(&mut self.stdin, &frame).await.map_err(failed)?;
+        }
+        match self.next().await.map_err(failed)? {
+            ToDevice::Opened(session) => Ok(session),
+            ToDevice::Refused(Refusal::Unavailable(reason)) => Err(OpenError::Unavailable(reason)),
+            ToDevice::Refused(Refusal::Failed(reason)) | ToDevice::Failed(reason) => {
+                Err(OpenError::Failed(reason))
+            }
+            ToDevice::Runtimes(_)
+            | ToDevice::Event(_)
+            | ToDevice::Reply { .. }
+            | ToDevice::Ask { .. } => Err(failed(PipeError::Unexpected("no session is open"))),
+        }
+    }
+}
+
+/// One runtime of the worker program. Every session gets a process of its own.
+#[derive(Clone, Debug)]
+pub struct WorkerRuntime {
+    workers: Workers,
+    descriptor: Descriptor,
+}
+
+#[async_trait]
+impl Runtime for WorkerRuntime {
+    fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let Launch {
+            cwd,
+            scratch,
+            env,
+            executable,
+            model,
+            resume,
+            provider_key,
+            mcp_servers,
+            tool_gate,
+        } = launch;
+        let mut worker = self.workers.start(env, cwd.clone()).await?;
+        let launch = pipe::Launch {
+            runtime: self.descriptor.id.clone(),
+            records: self.workers.records.clone().into(),
+            cwd: cwd.into(),
+            scratch: scratch.into(),
+            executable: executable.map(Into::into),
+            model,
+            resume,
+            mcp_servers,
+            tool_gate: tool_gate.is_some(),
+            provider_key: provider_key.is_some(),
+        };
+        match worker.open(launch, provider_key, &self.descriptor).await {
+            Ok(session) => Ok(WorkerControl::start(worker, session, tool_gate)),
+            Err(error) => {
+                worker.tree.end().await?;
+                Err(error)
+            }
+        }
+    }
+}
+
+struct WorkerControl {
+    session: SessionRef,
+    link: Arc<Link>,
+    tree: Tree,
+}
+
+impl fmt::Debug for WorkerControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerControl")
+            .field("session", &self.session)
+            .field("ended", &lock(&self.link.state).ended)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerControl {
+    fn start(worker: Worker, session: SessionRef, gate: Option<Arc<dyn ToolGate>>) -> Session {
+        let Worker {
+            tree,
+            mut stdin,
+            stdout,
+        } = worker;
+        let (out, mut frames) = mpsc::channel::<Vec<u8>>(FRAMES);
+        // One place more than the worker knows of, for the end of a turn that the worker cannot send.
+        let (sender, events) = mpsc::channel(EVENTS + 1);
+        let Ok(last) = sender.clone().try_reserve_owned() else {
+            unreachable!("the channel is new")
+        };
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(frame) = frames.recv().await {
+                // Whoever reads the other pipe learns that the worker is gone.
+                if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let link = Arc::new(Link {
+            out,
+            state: Mutex::new(State {
+                last: Some(last),
+                room: VecDeque::new(),
+                calls: BTreeMap::new(),
+                next_call: 0,
+                turns: 0,
+                closing: false,
+                ended: None,
+                writer: writer.abort_handle(),
+            }),
+        });
+        tokio::spawn(link.clone().make_room(sender));
+        tokio::spawn(link.clone().listen(stdout, gate));
+        Session {
+            control: Arc::new(Self {
+                session,
+                link,
+                tree,
+            }),
+            events,
+        }
+    }
+}
+
+/// What the control and the tasks of a session share.
+struct Link {
+    out: mpsc::Sender<Vec<u8>>,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// `None` after the end of the session.
+    last: Option<OwnedPermit<Event>>,
+    /// A place in the channel for every event that the worker may send.
+    room: VecDeque<OwnedPermit<Event>>,
+    calls: BTreeMap<u64, Waiting>,
+    next_call: u64,
+    /// Prompts that were sent, not refused, and whose turn has not ended. More than one only while
+    /// the refusal of a second prompt is on its way.
+    turns: usize,
+    closing: bool,
+    ended: Option<String>,
+    writer: AbortHandle,
+}
+
+struct Waiting {
+    prompt: bool,
+    answer: oneshot::Sender<Result<(), ControlError>>,
+}
+
+impl Link {
+    async fn call(&self, call: Call) -> Result<(), ControlError> {
+        let (answer, result) = oneshot::channel();
+        // Nothing waits between here and the send, so a dropped call was sent or never counted.
+        let place = self.out.reserve().await.map_err(|_| ControlError::Closed)?;
+        let id = {
+            let mut state = lock(&self.state);
+            if state.last.is_none() || state.closing {
+                return Err(ControlError::Closed);
+            }
+            let prompt = matches!(call, Call::Prompt(_));
+            state.turns += usize::from(prompt);
+            state.next_call += 1;
+            let id = state.next_call;
+            state.calls.insert(id, Waiting { prompt, answer });
+            id
+        };
+        match pipe::encode(&ToWorker::Call { id, call }) {
+            Ok(frame) => place.send(frame),
+            Err(error) => self.finish(&error.to_string()),
+        }
+        result.await.unwrap_or(Err(ControlError::Closed))
+    }
+
+    /// Does nothing after the end of the session.
+    async fn send(&self, frame: ToWorker) {
+        match pipe::encode(&frame) {
+            Ok(frame) => drop(self.out.send(frame).await),
+            Err(error) => self.finish(&error.to_string()),
+        }
+    }
+
+    /// Reserves a place for an event before it allows the worker to send one.
+    async fn make_room(self: Arc<Self>, events: mpsc::Sender<Event>) {
+        loop {
+            let place = tokio::select! {
+                place = events.clone().reserve_owned() => place,
+                () = self.out.closed() => return,
+            };
+            let Ok(place) = place else { return };
+            {
+                let mut state = lock(&self.state);
+                if state.last.is_none() {
+                    return;
+                }
+                state.room.push_back(place);
+            }
+            self.send(ToWorker::Room).await;
+        }
+    }
+
+    async fn listen(
+        self: Arc<Self>,
+        mut stdout: BufReader<ChildStdout>,
+        gate: Option<Arc<dyn ToolGate>>,
+    ) {
+        // Dropped with this task, and the questions with it.
+        let mut questions = JoinSet::new();
+        let reason = loop {
+            let frame = match pipe::read(&mut stdout).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break "the worker process ended".into(),
+                Err(error) => break error.to_string(),
+            };
+            let taken = match frame {
+                ToDevice::Event(event) => self.event(event),
+                ToDevice::Reply { id, result } => self.reply(id, result),
+                ToDevice::Ask { id, call } => match gate.clone() {
+                    Some(gate) => {
+                        while questions.try_join_next().is_some() {}
+                        let link = self.clone();
+                        questions.spawn(async move {
+                            let verdict = gate.authorize(&call).await;
+                            link.send(ToWorker::Verdict { id, verdict }).await;
+                        });
+                        Ok(())
+                    }
+                    None => Err(PipeError::Unexpected("there is no tool gate")),
+                },
+                ToDevice::Failed(reason) => break reason,
+                ToDevice::Runtimes(_) | ToDevice::Opened(_) | ToDevice::Refused(_) => {
+                    Err(PipeError::Unexpected("the session is already open"))
+                }
+            };
+            if let Err(error) = taken {
+                break error.to_string();
+            }
+        };
+        self.finish(&reason);
+    }
+
+    fn event(&self, event: Event) -> Result<(), PipeError> {
+        let mut state = lock(&self.state);
+        if state.last.is_none() {
+            return Ok(());
+        }
+        let place = state
+            .room
+            .pop_front()
+            .ok_or(PipeError::Unexpected("there is no room for an event"))?;
+        if matches!(event, Event::TurnEnded(_)) {
+            state.turns = state
+                .turns
+                .checked_sub(1)
+                .ok_or(PipeError::Unexpected("no turn is running"))?;
+        }
+        place.send(event);
+        Ok(())
+    }
+
+    fn reply(&self, id: u64, result: Result<(), ControlError>) -> Result<(), PipeError> {
+        let mut state = lock(&self.state);
+        if state.last.is_none() {
+            return Ok(());
+        }
+        let call = state
+            .calls
+            .remove(&id)
+            .ok_or(PipeError::Unexpected("nobody asked for this reply"))?;
+        if call.prompt && result.is_err() {
+            state.turns = state
+                .turns
+                .checked_sub(1)
+                .ok_or(PipeError::Unexpected("a refused prompt had a turn"))?;
+        }
+        // The caller may have gone away.
+        let _ = call.answer.send(result);
+        Ok(())
+    }
+
+    /// Ends the session on this side. The worker sees its stdin close.
+    fn finish(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        let Some(last) = state.last.take() else {
+            return;
+        };
+        state.ended = Some(reason.into());
+        state.writer.abort();
+        state.room.clear();
+        let calls = std::mem::take(&mut state.calls);
+        let unanswered = calls.values().filter(|call| call.prompt).count();
+        // A prompt without an answer may have started, so it counts as accepted, and its caller
+        // learns the reason from the end of the turn. A session has one turn at a time.
+        let mut accept = state.turns <= unanswered;
+        for call in calls.into_values() {
+            let accepted = call.prompt && std::mem::take(&mut accept);
+            let _ = call.answer.send(if accepted {
+                Ok(())
+            } else {
+                Err(ControlError::Closed)
+            });
+        }
+        // Whoever closes a session interrupts its turn.
+        if state.turns > 0 {
+            last.send(Event::TurnEnded(if state.closing {
+                TurnEnd::Interrupted
+            } else {
+                TurnEnd::Failed {
+                    message: reason.into(),
+                    evidence: Evidence::Structured,
+                }
+            }));
+        }
+    }
+}
+
+#[async_trait]
+impl Control for WorkerControl {
+    fn session_ref(&self) -> SessionRef {
+        self.session.clone()
+    }
+
+    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+        self.link.call(Call::Prompt(text)).await
+    }
+
+    async fn steer(&self, text: String) -> Result<(), ControlError> {
+        self.link.call(Call::Steer(text)).await
+    }
+
+    async fn interrupt(&self) -> Result<(), ControlError> {
+        self.link.call(Call::Interrupt).await
+    }
+
+    async fn close(&self) -> Result<(), StillRunning> {
+        lock(&self.link.state).closing = true;
+        // A worker that ends by itself can still send its last events. The proof comes from the tree.
+        let _ = timeout(CLOSE_WITHIN, async {
+            self.link.send(ToWorker::Close).await;
+            self.link.out.closed().await;
+        })
+        .await;
+        self.tree.end().await
+    }
+}

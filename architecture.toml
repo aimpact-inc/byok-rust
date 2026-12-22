@@ -26,7 +26,7 @@ wasm = true
 
 [crates.byok-runtime]
 status = "active"
-owns = "The contract with a coding agent and its conformance checks"
+owns = "The contract with a coding agent, its conformance checks, and the frames that carry it to a worker process"
 internal = ["byok-kernel"]
 
 [crates.byok-platform]
@@ -36,14 +36,12 @@ internal = []
 external = ["libc", "thiserror", "windows-sys"]
 
 [crates.byok-worker]
-status = "planned"
-milestone = "M1"
+status = "active"
 owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-rust RPC"
 internal = ["byok-kernel", "byok-platform", "byok-runtime"]
 
 [crates.byok-device]
-status = "planned"
-milestone = "M2"
+status = "active"
 owns = "One installation: identity, journal, admission, agent homes, workers, delivery"
 internal = ["byok-kernel", "byok-platform", "byok-runtime", "byok-store", "byok-wire"]
 

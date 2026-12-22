@@ -10,7 +10,10 @@ repository = "https://github.com/aimpact-inc/byok-rust"
 publish = false
 
 [workspace.dependencies]
+byok-device = { path = "crates/byok-device" }
 byok-kernel = { path = "crates/byok-kernel" }
+byok-platform = { path = "crates/byok-platform" }
+byok-runtime = { path = "crates/byok-runtime" }
 async-trait = "0.1"
 libc = "0.2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
