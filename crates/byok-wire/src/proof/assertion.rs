@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::claim::{ClaimError, Claims, is_base64url, is_trimmed, require, unix_ms, unsigned};
 use super::device_proof::{ensure, is_tenant_id};
 use super::envelope::{DeviceKeyRow, Envelope, VerifyError};
+use crate::object::object;
 
 /// The hard ceiling on `issuedAt` to `expiresAt`, whoever minted the envelope.
 pub const DEVICE_ASSERTION_MAX_TTL_MS: u64 = 300_000;
@@ -52,6 +53,7 @@ pub struct TaskAssertionClaims {
     pub issued_at: String,
     pub expires_at: String,
     pub task_id: String,
+    #[serde(deserialize_with = "object")]
     pub agent_ref: AgentRef,
     pub toolset_id: String,
 }

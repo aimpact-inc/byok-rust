@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 
 use super::canonical::CanonicalError;
 use super::claim::{ClaimError, Claims, Valid, is_base64url};
+use crate::object;
 
 /// The only algorithm of envelope version 1.
 const ALGORITHM: &str = "ed25519";
@@ -155,7 +156,7 @@ impl<C: Claims> Envelope<C> {
     }
 
     pub fn decode(text: &str) -> Result<Self, DecodeError> {
-        let incoming: Incoming = serde_json::from_str(text)?;
+        let incoming: Incoming = object::from_str(text)?;
         // Before the claims, so another kind of envelope is named as such.
         if incoming.schema != C::SCHEMA {
             return Err(DecodeError::Schema);

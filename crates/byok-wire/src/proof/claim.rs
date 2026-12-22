@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::canonical::{CanonicalError, canonical_json};
 use super::envelope::DecodeError;
 use super::{MAX_SAFE_INTEGER, assertion, device_proof};
+use crate::object;
 
 /// The claim that broke a rule, by its wire name.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -45,7 +46,7 @@ impl<T: Claims> Valid<T> {
     }
 
     pub fn from_json(text: &str) -> Result<Self, DecodeError> {
-        Ok(Self::new(serde_json::from_str(text)?)?)
+        Ok(Self::new(object::from_str(text)?)?)
     }
 
     pub fn canonical_json(&self) -> Result<String, CanonicalError> {

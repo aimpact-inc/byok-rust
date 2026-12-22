@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_wire::proof::{
     Claims, DecodeError, DeviceAssertionClaims, DeviceKeyRow, DeviceProofClaims, DeviceSigningKey,
-    Envelope, ExpectedBinding, ProofLimits, ProofRequest, TaskAssertionClaims, Valid, VerifyError,
-    canonical_json,
+    Envelope, ExpectedBinding, HeaderError, ProofLimits, ProofRequest, TaskAssertionClaims, Valid,
+    VerifyError, canonical_json,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
@@ -307,6 +307,38 @@ fn an_envelope_is_strict_about_its_kind_and_encoding() {
             "{broken}"
         );
     }
+
+    // TypeScript takes objects only; a derived struct would also read these arrays by position.
+    let by_position = |object: &Value, names: &[&str]| -> Value {
+        names.iter().map(|name| object[*name].clone()).collect()
+    };
+    let members = ["schema", "algorithm", "protected", "signature"];
+    let envelope: Value = serde_json::from_str(&text).unwrap();
+    let refused =
+        Envelope::<DeviceAssertionClaims>::decode(&by_position(&envelope, &members).to_string());
+    assert!(matches!(refused, Err(DecodeError::Json(_))), "{refused:?}");
+    let proof = signed::<DeviceProofClaims>(&golden_claims(PROOF, 0));
+    let proof: Value = serde_json::from_str(&proof.encode().unwrap()).unwrap();
+    let header = URL_SAFE_NO_PAD.encode(by_position(&proof, &members).to_string());
+    let refused = Envelope::<DeviceProofClaims>::decode_header(&header);
+    assert!(matches!(refused, Err(DecodeError::Json(_))), "{refused:?}");
+    let names = [
+        "version",
+        "issuer",
+        "productId",
+        "deviceId",
+        "audience",
+        "jti",
+        "issuedAt",
+        "expiresAt",
+    ];
+    let protected = by_position(&envelope["protected"], &names).to_string();
+    let refused = Valid::<DeviceAssertionClaims>::from_json(&protected);
+    assert!(matches!(refused, Err(DecodeError::Json(_))), "protected");
+    let mut nested = golden_claims(TASK, 0);
+    nested["agentRef"] = by_position(&nested["agentRef"], &["agentId", "profileRevision"]);
+    let refused = Valid::<TaskAssertionClaims>::from_json(&nested.to_string());
+    assert!(matches!(refused, Err(DecodeError::Json(_))), "agentRef");
 }
 
 fn row<'a>(tenant_id: &'a str, product_id: &'a str, device_id: &'a str) -> DeviceKeyRow<'a> {
