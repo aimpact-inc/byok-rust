@@ -1,15 +1,36 @@
-//! Wire v9: the envelope frame.
+//! Wire v9.
 //!
 //! The frame owns the version, the identity and timestamp formats, and which message carries
-//! `task_id` and `seq`. The payload stays as received bytes until the payload types land (M1).
+//! `task_id` and `seq`. An envelope keeps its payload as the received bytes, so it can relay them.
+//! [`Envelope::task`] reads the payload of a `task.*` message. The other payloads have no types yet.
 
+pub mod common;
+pub mod event;
+mod failure_reason;
+mod format;
+pub mod json;
+pub mod lifecycle;
+pub mod offer;
+mod result_schema;
+mod schema;
+pub mod sealed;
+mod task;
+pub mod terminal;
+
+pub use failure_reason::FailureReason;
+pub use result_schema::ResultSchema;
+pub use schema::{
+    Check, Checked, Count, Int, List, PayloadError, Positive, Rule, SafeInteger, True, UniqueList,
+    UnrecognizedToken,
+};
+pub use task::TaskPayload;
+
+use format::{Fraction, Zone, is_date_time, is_uuid};
+use schema::MAX_SAFE_INTEGER;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 pub const VERSION: u64 = 9;
-
-/// The v9 schema bounds every sequence number by this, because a TypeScript peer cannot hold more.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -103,6 +124,17 @@ pub struct Envelope {
     payload: Box<RawValue>,
 }
 
+/// The frame fields that a sender chooses. The payload decides the message type.
+#[derive(Clone, Debug)]
+pub struct Header {
+    pub id: String,
+    pub ts: String,
+    pub task_id: String,
+    pub session_ref: Option<String>,
+    /// Required from the server.
+    pub seq: Option<i64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("the envelope is not valid JSON of the v9 frame: {0}")]
@@ -160,40 +192,29 @@ impl Envelope {
             return Err(DecodeError::Version(v));
         }
 
-        let frame: Frame = serde_json::from_str(text)?;
-        let name = frame.message_type.as_str();
-        if !is_uuid(&frame.id) {
-            return Err(DecodeError::Id);
+        serde_json::from_str::<Frame>(text)?.check()
+    }
+
+    /// Frames a payload. The same rules hold as for a received envelope.
+    pub fn for_task(header: Header, payload: &TaskPayload) -> Result<Self, DecodeError> {
+        let Header {
+            id,
+            ts,
+            task_id,
+            session_ref,
+            seq,
+        } = header;
+        Frame {
+            v: VERSION,
+            id,
+            ts,
+            message_type: payload.message_type(),
+            task_id: Some(task_id),
+            session_ref,
+            seq,
+            payload: RawValue::from_string(payload.encode())?,
         }
-        if !is_date_time(&frame.ts) {
-            return Err(DecodeError::Timestamp);
-        }
-        match (frame.message_type.task_id(), frame.task_id.as_deref()) {
-            (TaskId::Required, None) | (TaskId::Required | TaskId::Optional, Some("")) => {
-                return Err(DecodeError::TaskIdMissing(name));
-            }
-            (TaskId::Forbidden, Some(_)) => return Err(DecodeError::TaskIdForbidden(name)),
-            _ => {}
-        }
-        if frame.message_type.direction() == Direction::ToInstallation && frame.seq.is_none() {
-            return Err(DecodeError::SeqMissing(name));
-        }
-        if let Some(seq) = frame
-            .seq
-            .filter(|seq| seq.unsigned_abs() > MAX_SAFE_INTEGER)
-        {
-            return Err(DecodeError::SeqRange(seq));
-        }
-        Ok(Self {
-            v: frame.v,
-            id: frame.id,
-            ts: frame.ts,
-            message_type: frame.message_type,
-            task_id: frame.task_id,
-            session_ref: frame.session_ref,
-            seq: frame.seq,
-            payload: frame.payload,
-        })
+        .check()
     }
 
     pub fn encode(&self) -> Result<String, serde_json::Error> {
@@ -220,78 +241,48 @@ impl Envelope {
     pub fn payload(&self) -> &str {
         self.payload.get()
     }
-}
 
-/// RFC 9562 versions 1 to 8 with the standard variant, or the nil and max values.
-fn is_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let shaped = bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        });
-    shaped
-        && ((matches!(bytes[14], b'1'..=b'8')
-            && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B'))
-            || text == "00000000-0000-0000-0000-000000000000"
-            || text == "ffffffff-ffff-ffff-ffff-ffffffffffff")
-}
-
-/// `YYYY-MM-DDTHH:MM:SS[.fraction]` followed by `Z` or `±HH:MM`, with a date that exists.
-fn is_date_time(text: &str) -> bool {
-    fn number(text: &str, digits: usize) -> Option<u32> {
-        (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| text.parse().ok())
-            .flatten()
+    /// The typed payload of a `task.*` message, or `None` for another type.
+    pub fn task(&self) -> Option<Result<TaskPayload, PayloadError>> {
+        TaskPayload::decode(self.message_type, self.payload())
     }
-    fn hour_minute(text: &str) -> bool {
-        text.split_once(':').is_some_and(|(hour, minute)| {
-            number(hour, 2).is_some_and(|hour| hour < 24)
-                && number(minute, 2).is_some_and(|minute| minute < 60)
+}
+
+impl Frame {
+    fn check(self) -> Result<Envelope, DecodeError> {
+        let frame = self;
+        let name = frame.message_type.as_str();
+        if !is_uuid(&frame.id) {
+            return Err(DecodeError::Id);
+        }
+        if !is_date_time(&frame.ts, Zone::UtcOrOffset, Fraction::Any) {
+            return Err(DecodeError::Timestamp);
+        }
+        match (frame.message_type.task_id(), frame.task_id.as_deref()) {
+            (TaskId::Required, None) | (TaskId::Required | TaskId::Optional, Some("")) => {
+                return Err(DecodeError::TaskIdMissing(name));
+            }
+            (TaskId::Forbidden, Some(_)) => return Err(DecodeError::TaskIdForbidden(name)),
+            _ => {}
+        }
+        if frame.message_type.direction() == Direction::ToInstallation && frame.seq.is_none() {
+            return Err(DecodeError::SeqMissing(name));
+        }
+        if let Some(seq) = frame
+            .seq
+            .filter(|seq| seq.unsigned_abs() > MAX_SAFE_INTEGER.unsigned_abs())
+        {
+            return Err(DecodeError::SeqRange(seq));
+        }
+        Ok(Envelope {
+            v: frame.v,
+            id: frame.id,
+            ts: frame.ts,
+            message_type: frame.message_type,
+            task_id: frame.task_id,
+            session_ref: frame.session_ref,
+            seq: frame.seq,
+            payload: frame.payload,
         })
     }
-    fn date(text: &str) -> bool {
-        let mut parts = text.split('-');
-        let (Some(year), Some(month), Some(day), None) = (
-            parts.next().and_then(|part| number(part, 4)),
-            parts.next().and_then(|part| number(part, 2)),
-            parts.next().and_then(|part| number(part, 2)),
-            parts.next(),
-        ) else {
-            return false;
-        };
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let days = match month {
-            2 => 28 + u32::from(leap),
-            4 | 6 | 9 | 11 => 30,
-            1..=12 => 31,
-            _ => return false,
-        };
-        (1..=days).contains(&day)
-    }
-
-    let Some((day, rest)) = text.split_once('T') else {
-        return false;
-    };
-    let time = if let Some(time) = rest.strip_suffix('Z') {
-        time
-    } else {
-        let Some(split) = rest.rfind(['+', '-']) else {
-            return false;
-        };
-        if !hour_minute(&rest[split + 1..]) {
-            return false;
-        }
-        &rest[..split]
-    };
-    let Some((minutes, seconds)) = time.get(..5).zip(time.get(5..)) else {
-        return false;
-    };
-    let seconds_valid = seconds.strip_prefix(':').is_some_and(|seconds| {
-        let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
-        number(whole, 2).is_some_and(|second| second < 60)
-            && !fraction.is_empty()
-            && fraction.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    date(day) && hour_minute(minutes) && seconds_valid
 }
