@@ -20,8 +20,8 @@ pub use pairing::{
     MAX_CLOCK_SKEW_MS, PairedHost, PairingSecret, PendingPairing, QrPayload, Redemption, redeem,
 };
 pub use session::{
-    HelloAnswer, HostSession, MAX_CHALLENGE_AGE_MS, PhoneSession, PhoneStatus, ServerAnswer,
-    SessionId,
+    ConfirmAnswer, FenceResult, HelloAnswer, HostSession, MAX_CHALLENGE_AGE_MS, PhoneSession,
+    PhoneStatus, ServerAnswer, SessionId,
 };
 
 const VERSION: u8 = 1;

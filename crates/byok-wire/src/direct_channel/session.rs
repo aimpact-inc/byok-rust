@@ -284,6 +284,26 @@ pub enum HelloAnswer {
     RevocationNotice(String),
 }
 
+/// The outcome of the atomic step in which the caller registers the session and checks the
+/// revocation of the phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceResult {
+    Registered,
+    /// The phone was revoked after the lookup.
+    Revoked {
+        revoked_at_ms: u64,
+    },
+    Refused,
+}
+
+/// The message to send back for a client confirm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmAnswer {
+    ServerActivate(String),
+    /// The phone is revoked. The session is closed.
+    RevocationNotice(String),
+}
+
 /// The host side of one connection.
 ///
 /// The order is `new`, `receive_hello`, `answer_hello`, `receive_confirm`, `activate`. A step out
@@ -467,8 +487,7 @@ impl HostSession {
     /// Checks that the phone has the session keys.
     ///
     /// The caller now registers the session and checks the revocation of the phone in one atomic
-    /// step. It calls `activate` if that succeeds, `revoke` if the phone is revoked, and `close`
-    /// otherwise.
+    /// step, and passes the result to `activate`.
     pub fn receive_confirm(&mut self, message: &str) -> Result<SessionId, Error> {
         let HostState::AwaitingConfirm(handshake) = self.take() else {
             return Err(Error::HandshakeRejected);
@@ -490,11 +509,21 @@ impl HostSession {
         Ok(session)
     }
 
-    /// Opens the session and returns the activation to send.
-    pub fn activate(&mut self) -> Result<String, Error> {
+    /// Opens the session if the caller registered it. Every other result closes it.
+    pub fn activate(&mut self, fence: FenceResult) -> Result<ConfirmAnswer, Error> {
         let HostState::AwaitingRegistration(handshake) = self.take() else {
             return Err(Error::HandshakeRejected);
         };
+        match fence {
+            FenceResult::Registered => {}
+            FenceResult::Revoked { revoked_at_ms } => {
+                let revoked_at = Millis::try_from(revoked_at_ms)?;
+                let binding = Binding::Handshake(handshake.nonces);
+                let notice = revocation_notice(&self.keys, handshake.phone, &binding, revoked_at);
+                return Ok(ConfirmAnswer::RevocationNotice(notice));
+            }
+            FenceResult::Refused => return Err(Error::HandshakeRejected),
+        }
         let session = handshake.session;
         let keys = &handshake.keys;
         let activate = Message::ServerActivate(ServerActivate {
@@ -518,7 +547,7 @@ impl HostSession {
             phone: handshake.phone,
             session,
         };
-        Ok(activate.encode())
+        Ok(ConfirmAnswer::ServerActivate(activate.encode()))
     }
 
     /// Closes the session and returns the signed notice to send. Before the phone has proven its

@@ -7,9 +7,10 @@ mod support;
 use std::sync::Arc;
 
 use byok_wire::direct_channel::{
-    DEFAULT_MAX_FRAMES_PER_KEY, Error, HelloAnswer, HostKeys, HostSession, MAX_CHALLENGE_AGE_MS,
-    MAX_CLOCK_SKEW_MS, MAX_PLAINTEXT_BYTES, MAX_WIRE_FRAME_BYTES, PairedHost, PairingSecret,
-    PendingPairing, PhoneId, PhoneKeys, PhoneSession, PhoneStatus, QrPayload, ServerAnswer, redeem,
+    ConfirmAnswer, DEFAULT_MAX_FRAMES_PER_KEY, Error, FenceResult, HelloAnswer, HostKeys,
+    HostSession, MAX_CHALLENGE_AGE_MS, MAX_CLOCK_SKEW_MS, MAX_PLAINTEXT_BYTES,
+    MAX_WIRE_FRAME_BYTES, PairedHost, PairingSecret, PendingPairing, PhoneId, PhoneKeys,
+    PhoneSession, PhoneStatus, QrPayload, ServerAnswer, redeem,
 };
 use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
 use serde_json::{Map, Value, json};
@@ -202,7 +203,7 @@ fn golden_handshake_and_frames_match_byte_for_byte() {
     };
     let session = host.receive_confirm(&confirm).unwrap();
     assert_eq!(session.as_bytes()[..], nonce("sessionIdHex"));
-    let activate = host.activate().unwrap();
+    let activate = activation(&mut host);
     phone.receive_activation(&activate).unwrap();
 
     // The MACs and the frames depend on every derived key and on the whole transcript.
@@ -465,6 +466,13 @@ fn confirm(phone: &mut PhoneSession, server_hello: &str) -> String {
     }
 }
 
+fn activation(host: &mut HostSession) -> String {
+    match host.activate(FenceResult::Registered).unwrap() {
+        ConfirmAnswer::ServerActivate(message) => message,
+        ConfirmAnswer::RevocationNotice(_) => panic!("revoked"),
+    }
+}
+
 fn session(golden: &Value, seed: u64, max_frames: u32) -> (HostSession, PhoneSession) {
     let Hello {
         mut host,
@@ -473,7 +481,7 @@ fn session(golden: &Value, seed: u64, max_frames: u32) -> (HostSession, PhoneSes
     let message = server_hello(golden, &mut host, max_frames, seed);
     let confirm = confirm(&mut phone, &message);
     host.receive_confirm(&confirm).unwrap();
-    phone.receive_activation(&host.activate().unwrap()).unwrap();
+    phone.receive_activation(&activation(&mut host)).unwrap();
     (host, phone)
 }
 
@@ -611,7 +619,7 @@ fn no_frame_passes_before_the_activation() {
     assert_eq!(host.seal_frame(b"x").unwrap_err(), Error::NotActive);
     host.receive_confirm(&confirm).unwrap();
     assert_eq!(host.seal_frame(b"x").unwrap_err(), Error::NotActive);
-    let activate = host.activate().unwrap();
+    let activate = activation(&mut host);
 
     let early = host.seal_frame(b"early").unwrap();
     assert_eq!(phone.open_frame(&early).unwrap_err(), Error::NotActive);
@@ -643,7 +651,8 @@ fn a_wrong_confirm_or_a_step_out_of_order_ends_the_host_session() {
     }
     let mut host = hello(&golden, 32, false).host;
     server_hello(&golden, &mut host, 1, 32);
-    assert_eq!(host.activate().unwrap_err(), Error::HandshakeRejected);
+    let early = host.activate(FenceResult::Registered);
+    assert_eq!(early.unwrap_err(), Error::HandshakeRejected);
     assert_eq!(host.revoke(1).unwrap_err(), Error::NotActive);
     for max_frames in [0, 1_048_577] {
         let mut host = hello(&golden, 33, false).host;
@@ -733,17 +742,33 @@ fn a_revocation_ends_both_sides() {
     assert!(!phone.is_active());
     assert_eq!(phone.seal_frame(b"x").unwrap_err(), Error::NotActive);
 
-    // The registration of the caller finds the phone revoked: the notice names the handshake.
-    let Hello {
-        mut host,
-        mut phone,
-    } = hello(&golden, 62, false);
-    let hello = server_hello(&golden, &mut host, 4, 62);
-    let confirm = confirm(&mut phone, &hello);
-    host.receive_confirm(&confirm).unwrap();
-    let notice = host.revoke(1234).unwrap();
-    assert_eq!(host.activate().unwrap_err(), Error::HandshakeRejected);
-    assert_eq!(phone.receive_revocation(&notice).unwrap(), 1234);
+    // The registration of the caller does not succeed: only a revocation gives a notice, and it
+    // names the handshake.
+    let revoked = FenceResult::Revoked {
+        revoked_at_ms: 1234,
+    };
+    for fence in [revoked, FenceResult::Refused] {
+        let Hello {
+            mut host,
+            mut phone,
+        } = hello(&golden, 62, false);
+        let hello = server_hello(&golden, &mut host, 4, 62);
+        let confirm = confirm(&mut phone, &hello);
+        host.receive_confirm(&confirm).unwrap();
+        match host.activate(fence) {
+            Ok(ConfirmAnswer::RevocationNotice(notice)) => {
+                assert_eq!(fence, revoked);
+                assert_eq!(phone.receive_revocation(&notice).unwrap(), 1234);
+            }
+            other => {
+                assert_eq!(fence, FenceResult::Refused);
+                assert_eq!(other, Err(Error::HandshakeRejected));
+            }
+        }
+        assert_eq!(host.seal_frame(b"x").unwrap_err(), Error::NotActive);
+        let again = host.activate(FenceResult::Registered);
+        assert_eq!(again.unwrap_err(), Error::HandshakeRejected);
+    }
 }
 
 #[test]
