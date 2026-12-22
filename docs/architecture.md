@@ -8,7 +8,7 @@ crate 清单、职责和依赖方向以 [architecture.toml](../architecture.toml
 flowchart TB
   subgraph bins[可执行程序]
     cli[byok-cli]
-    worker[byok-worker<br/>唯一认识 oar 和 rpi 的 crate]
+    worker[byok-worker<br/>唯一认识 oar 和 pi-rust RPC 的 crate]
   end
   subgraph apps[组合]
     host[byok-host]
@@ -33,6 +33,8 @@ flowchart TB
 ```
 
 `byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
+
+worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 

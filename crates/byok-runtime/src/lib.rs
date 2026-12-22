@@ -1,7 +1,7 @@
 //! The contract between byok and a coding agent.
 //!
-//! No type of `oar` or `rpi-*` crosses this boundary. The drivers live in the `byok-worker`
-//! process and translate into these types.
+//! No type of `oar` and no frame of the pi-rust RPC crosses this boundary. The drivers live in the
+//! `byok-worker` process and translate into these types.
 
 #[cfg(feature = "testing")]
 pub mod testing;

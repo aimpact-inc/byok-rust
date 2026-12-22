@@ -38,7 +38,7 @@ internal = []
 [crates.byok-worker]
 status = "planned"
 milestone = "M1"
-owns = "The process that runs an agent; the only crate that names oar or rpi types"
+owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-rust RPC"
 internal = ["byok-kernel", "byok-platform", "byok-runtime"]
 
 [crates.byok-device]

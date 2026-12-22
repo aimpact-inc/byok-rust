@@ -59,9 +59,27 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 
 `api-surface/*.d.ts` 列出 3,661 个（入口，名字）对。AiphaBee 和 Salesko 的产品代码用到 482 个，约 13%。Salesko 的检出停在 9 月，用的是 0.22.0，所以它的需求要在 M2 开工前重新核对。
 
+## pi-rust 的 RPC 实测
+
+2026-12-23 在 macOS 上，用 `ca87e46` 的 debug 构建和本机模拟厂商跑的。
+
+| 行为 | 结果 |
+| --- | --- |
+| key 经标准输入交付 | 磁盘、参数和环境变量里都找不到 |
+| 工具调用、用量、终态 | 每个 prompt 有一个 `agent_settled`；用量在 `message_end` 里 |
+| 工具等待时取消 | 0.06 秒内结算为 `aborted`，迟到的回复不被接受 |
+| 运行中 steer | 下一次模型请求里带上了 |
+| 工具执行时 SIGKILL，再打开同一会话 | 不会自己重跑；历史里注明那次调用结果未知；新 prompt 能继续 |
+| 失败原因 | 只有文字，要 pi-rust 补 |
+| 声明 2020-12 的工具 schema | 整批拒绝，要 pi-rust 补 |
+| 工作目录 | 多出 `.rpi/` 下两个文件，要 pi-rust 补 |
+| 版本识别 | `ready` 里没有版本，要 pi-rust 补 |
+
+模型要先写进 `models.json`，只给 `--base-url` 和未知模型名会被拒绝。
+
 ## 没有查清的
 
 - prepared 输入有没有下游在用。
 - macOS 上由 `/usr/bin/security` 写入的条目，换成原生调用读取时会不会弹窗。
-- `rpi` 目前支持 Anthropic、OpenAI Completions 和 Responses 三种协议，够不够覆盖现有用户的 provider。
+- pi-rust 目前支持 Anthropic、OpenAI Completions 和 Responses 三种协议，够不够覆盖现有用户的 provider。
 - `oar-rs` 的上游归属：独立仓 `botiverse/oar-rs` 和 `botiverse/oar#1627` 并存。

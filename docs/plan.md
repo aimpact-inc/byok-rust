@@ -22,16 +22,22 @@ M1 和 wire 可以并行，两边不改同一个 crate。
 
 ## M1 runtime 接缝
 
-风险最高，所以最先做。它要回答一个问题：`oar` 和 `rpi` 能不能在不大改上游的前提下守住我们的约束。
+风险最高，所以最先做。它要回答一个问题：`oar` 和 pi-rust 能不能在不 fork、不大改的前提下守住我们的约束。两个上游都在并行开发。
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
 | M1-1 | `byok-platform` | 进程树：POSIX 进程组加残留扫描；Windows 先挂起、放进 Job，再恢复 | 对 worker 和设备各做一次 SIGKILL，三个系统上都没有残留进程 |
 | M1-2 | `byok-worker` | 设备与 worker 之间的管道协议，key 只走管道 | 用标记 key 检查环境变量、命令行、子进程环境、scratch 目录和日志，全都找不到 |
 | M1-3 | `byok-worker` | `oar` driver，先做 Codex，再做 Claude Code | 真实 CLI 加本机回环模型，通过 `check_runtime`；Host 的 MCP 工具能被调用；恢复会话后历史还在 |
-| M1-4 | `byok-worker` | `rpi-harness` driver | 同上；另外 `ToolGate` 拒绝的调用没有执行 |
+| M1-4 | `byok-worker` | pi-rust 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行 |
+| M1-5 | `byok-worker` | 给 pi-rust 用的文件和命令工具 | 路径不能逃出 workspace；取消后命令的子进程全部结束 |
 
-依赖：M1-1 → M1-2 → M1-3 和 M1-4。后两个可以并行。
+依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
+
+等上游的两件事：
+
+- M1-3 合并前，`oar` 的 TLS 许可证问题要有结论，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md#还没解决)。
+- M1-4 可以先对着模拟厂商做原型。按 pi-rust 的 PRD，正式接入要等它的核心、搜索和三平台验收完成。另外要它补四项：失败结果带结构化原因，接受 JSON Schema 2020-12，不在工作目录写文件，发布可固定版本的可执行文件。
 
 ## wire v9
 
@@ -79,7 +85,7 @@ W-1 和 W-3 是 M2 的前提。W-2 和 W-4 可以晚些。
 
 出现任何一条就停下来重新决定，不靠延期解决：
 
-- M1 要守住约束，就得长期维护 `oar` 或 `rpi` 的大改 fork。
+- M1 要守住约束，就得 fork `oar`，或者 pi-rust 的 RPC 给不出必需的信号。
 - M2 结束时，仍有必需的 v9 行为对不上。
 - 任一下游切换后还得自己留一份执行逻辑。
 - TS 仓换到 wire v10，而 Rust 版还没过 M2。
@@ -91,6 +97,7 @@ W-1 和 W-3 是 M2 的前提。W-2 和 W-4 可以晚些。
 | 问题 | 建议 | 最晚 |
 | --- | --- | --- |
 | 私有仓的 CI 因组织账单问题不启动 | 把仓库公开，与 `byok-sdk` 和 `pi-rust` 一致。要保持私有就先处理账单 | 合并骨架前 |
+| `oar` 引入 ISC 和 CDLA-Permissive-2.0 依赖，pi-rust 不接受这两种 | 先向 `oar` 上游要系统 TLS 特性。等不到再为 byok 单独放宽 | M1-3 合并前 |
 | 切换时用户的本地数据 | 重新开始并重新配对，沿用 TS 版的做法。桌面聊天记录单独做一次性导入 | M2 开工前 |
 | Bot 协作规则放哪 | 先放 AiphaBee。出现第二个使用方再提进 SDK | M4 开工前 |
 | Salesko 的 Workers 协调端 | M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM | M3 结束时 |

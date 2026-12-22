@@ -13,7 +13,7 @@ byok SDK 的 Rust 版，替换 TypeScript 版 `aimpact-inc/byok-sdk`。
 
 1. 状态能不能变，只由 `byok-kernel` 决定。store、HTTP handler 和 worker 都不得比较 phase 来做判断。
 2. 改变 attempt 只有 `byok_store::offer` 和 `byok_store::execute` 两个入口。
-3. `oar` 和 `rpi-*` 的类型只能出现在 `byok-worker`。
+3. `oar` 的类型和 pi-rust 的 RPC 只能出现在 `byok-worker`。不 fork `oar`，不依赖 `rpi-*` crate。对 pi-rust 的需求提到它的仓库。
 4. 任何代码都不按 runtime 名字分支。差异写进 `Descriptor`。
 5. `unsafe` 只能出现在 `byok-platform`。
 6. 一个构建只说一个 wire major。不做双读、别名或旧格式回退。
