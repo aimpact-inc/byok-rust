@@ -216,7 +216,8 @@ impl World {
             worlds.extend(self.clone().feed(Input::Offer(Offer {
                 attempt: self.attempt.id().clone(),
                 agent: self.attempt.agent().clone(),
-                sealed: false,
+                seals_input: false,
+                seals_output: false,
             })));
         } else if self.cancel == Mail::Waiting {
             worlds.extend(self.clone().feed(Input::Cancel));

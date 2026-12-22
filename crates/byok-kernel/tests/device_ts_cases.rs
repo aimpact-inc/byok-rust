@@ -366,8 +366,8 @@ fn observe(before: Option<&Execution>, decision: &Decision) -> Observed {
             Effect::StartWorker => Some(Act::StartWorker),
             Effect::ReleaseWorkspace => Some(Act::ReleaseWorkspace),
             Effect::AskHost { approval, .. } => Some(Act::Ask(approval.to_string())),
-            Effect::TellHost { approval, verdict } => {
-                Some(Act::Tell(approval.to_string(), allows(verdict)))
+            Effect::TellHost { approval, allowed } => {
+                Some(Act::Tell(approval.to_string(), *allowed))
             }
             Effect::Answer { approval, verdict } => {
                 Some(Act::Answer(approval.to_string(), allows(verdict)))
@@ -414,8 +414,10 @@ fn state_before(case: &Value) -> Option<Execution> {
     let offer = Input::Offer(Offer {
         attempt: AttemptId::new("t1").unwrap(),
         agent: AgentId::new("agent-1").unwrap(),
-        // TS compares the seal of a steer outside the reducer, so ST4 has a plain offer.
-        sealed: is_true(&task["offer"], "sealed") || is_true(&case["event"], "sealed"),
+        // TS compares the seal of a steer outside the reducer, so ST4 has a plain offer. The case
+        // does not say which side the offer seals.
+        seals_input: is_true(&task["offer"], "sealed") || is_true(&case["event"], "sealed"),
+        seals_output: is_true(&task["offer"], "sealed"),
     });
     let fail = |report: Option<Report>| match report {
         Some(Report::Completed { result }) => Input::Completed { result },
@@ -492,7 +494,8 @@ fn input(case: &Value) -> Input {
         "offer.received" => Input::Offer(Offer {
             attempt: AttemptId::new("t1").unwrap(),
             agent: AgentId::new("agent-1").unwrap(),
-            sealed: false,
+            seals_input: false,
+            seals_output: false,
         }),
         "cancel.received" if text(event, "source") == Some("shutdown") => Input::Fail {
             reason: format!("daemon shutting down: {}", reason()),

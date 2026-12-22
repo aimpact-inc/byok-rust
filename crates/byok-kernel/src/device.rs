@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Approval requests of one execution that can wait behind the one that the Host sees.
 pub const MAX_WAITING_APPROVALS: usize = 16;
 
-/// The report code of a sealed execution whose key is gone. It holds no content.
+/// The code for a scope key that the device does not have. It holds no content.
 pub const SEALED_KEY_UNAVAILABLE: &str = "sealed_key_unavailable";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,8 +27,10 @@ pub struct Execution {
 pub struct Offer {
     pub attempt: AttemptId,
     pub agent: AgentId,
-    /// The content of this execution travels encrypted, in both directions, or not at all.
-    pub sealed: bool,
+    /// The Host seals the instruction and every steer.
+    pub seals_input: bool,
+    /// This device seals reports and approval requests. It does not depend on `seals_input`.
+    pub seals_output: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,6 +85,8 @@ pub enum Input {
     // Messages of the coordinator. Every decision about one contains `Effect::Acknowledge`.
     Offer(Offer),
     Cancel,
+    /// The state holds no trace of a steer, so these rules cannot see a repetition. The inbox of
+    /// the device gives each steer once, unless handing it to the runtime failed.
     Steer {
         sealed: bool,
     },
@@ -96,27 +100,34 @@ pub enum Input {
     ClaimRefused {
         reason: String,
     },
-    /// Accepted or refused: in both cases the attempt is settled.
+    /// The coordinator accepted the report, or refused it with `AlreadySettled`. Every other
+    /// refusal leaves the attempt open, so it is not this input:
+    /// - `NotClaimed` and `NotStarted` mean that the report overtook a message that it needs. The
+    ///   device gives [`Input::Recover`], which sends those messages again before the report.
+    /// - `WrongInstallation`, `ExecutorMismatch` and `AlreadyClaimed` do not happen between these
+    ///   rules and [`crate::attempt`]. The device surfaces them as a defect and keeps the report.
     ReportAnswered,
 
     // Facts of the device.
     Admitted(Runner),
-    /// Admission, the runtime, a limit or a shutdown ended the execution.
+    /// Admission, the runtime, a limit, a shutdown, or a worker that died by itself ended the
+    /// execution.
     Fail {
         reason: String,
         retryable: bool,
     },
-    /// The content of a sealed offer cannot be used.
+    /// An offer that seals its input, its output or both cannot be used.
     Unopenable(OpenFault),
-    /// The report of a sealed execution cannot be sealed. The device seals a report while it
-    /// persists it, so it gives this input in place of the one whose persist failed.
+    /// The report of an execution that seals its output cannot be sealed. The device seals a report
+    /// while it persists it, so it gives this input in place of the one whose persist failed.
     Unsealable,
     WorkerStarted,
     Completed {
-        /// In a sealed execution, the content behind this digest is sealed too.
+        /// In an execution that seals its output, the content behind this digest is sealed too.
         result: Digest,
     },
-    /// Proof that every process of the worker has ended.
+    /// Proof that every process of the worker has ended, in answer to [`Effect::StopWorker`]. A
+    /// worker that dies by itself is a [`Input::Fail`] first, and its end is proven after that.
     WorkerStopped,
     /// The proof failed. The device chooses the pace of the next try.
     StopFailed,
@@ -126,12 +137,15 @@ pub enum Input {
         approval: ApprovalId,
         verdict: Verdict,
     },
-    /// The device restarted and loaded this state from its journal.
+    /// The device restarted and loaded this state from its journal. No other input may come before
+    /// this one is decided and persisted. See [`Input::ReportAnswered`] for its other use.
     Recover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpenFault {
+    /// The device has no key for the scope, or cannot seal the output later.
+    KeyUnavailable,
     OpenFailed,
     ContentMismatch,
     PolicyMismatch,
@@ -140,6 +154,7 @@ pub enum OpenFault {
 impl OpenFault {
     fn code(self) -> &'static str {
         match self {
+            Self::KeyUnavailable => SEALED_KEY_UNAVAILABLE,
             Self::OpenFailed => "sealed_open_failed",
             Self::ContentMismatch => "sealed_content_mac_mismatch",
             Self::PolicyMismatch => "sealing_policy_mismatch",
@@ -156,6 +171,9 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect {
     /// Write the next state durably, together with the encoded report when the decision fixes one.
+    /// When this fails and the daemon lives on, the state is still the old one, and the device gives
+    /// the same input again. While no report is fixed it may give [`Input::Fail`] instead, except
+    /// for [`Input::Recover`], which can only be repeated.
     Persist,
     /// Let the coordinator drop the message that caused this decision.
     Acknowledge,
@@ -178,10 +196,11 @@ pub enum Effect {
         approval: ApprovalId,
         sealed: bool,
     },
-    /// Tell the Host that this device decided the request that the Host sees.
+    /// Tell the Host that this device decided the request that the Host sees. It carries no reason,
+    /// because the message has no sealed form.
     TellHost {
         approval: ApprovalId,
-        verdict: Verdict,
+        allowed: bool,
     },
     /// Answer the runtime.
     Answer {
@@ -205,7 +224,8 @@ pub enum Message {
     Settle {
         executor: Option<Executor>,
         report: Report,
-        /// `false` in a sealed execution means that the report is a closed code without content.
+        /// `false` in an execution that seals its output means that the report is a closed code
+        /// without content.
         sealed: bool,
     },
 }
@@ -267,9 +287,9 @@ pub enum Refusal {
     TooManyApprovals,
     #[error("the runtime cannot steer")]
     SteerUnsupported,
-    #[error("the steer and the offer are not sealed alike")]
+    #[error("the steer is not sealed like the input of the execution")]
     SteerSealing,
-    #[error("the execution is not sealed")]
+    #[error("the execution does not seal this content")]
     NotSealed,
 }
 
@@ -336,7 +356,7 @@ impl Execution {
                     reason,
                     retryable: false,
                 },
-                self.offer.sealed,
+                self.offer.seals_output,
                 [],
             ),
             Phase::Starting { .. } | Phase::Running { .. } => refuse(Refusal::ClaimAccepted, []),
@@ -372,7 +392,9 @@ impl Execution {
 
     fn unopenable(&self, fault: OpenFault) -> Decision {
         match &self.phase {
-            _ if !self.offer.sealed => refuse(Refusal::NotSealed, []),
+            _ if !self.offer.seals_input && !self.offer.seals_output => {
+                refuse(Refusal::NotSealed, [])
+            }
             Phase::Received => self.fail(fault.code().into(), false, false),
             Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
                 refuse(Refusal::AlreadyAdmitted, [])
@@ -382,7 +404,7 @@ impl Execution {
     }
 
     fn unsealable(&self) -> Decision {
-        if self.offer.sealed {
+        if self.offer.seals_output {
             self.fail(SEALED_KEY_UNAVAILABLE.into(), false, false)
         } else {
             refuse(Refusal::NotSealed, [])
@@ -391,7 +413,7 @@ impl Execution {
 
     fn completed(&self, result: Digest) -> Decision {
         if matches!(self.phase, Phase::Running { .. }) {
-            self.end(Report::Completed { result }, self.offer.sealed, [])
+            self.end(Report::Completed { result }, self.offer.seals_output, [])
         } else {
             refuse(self.not_running(), [])
         }
@@ -483,7 +505,7 @@ impl Execution {
 
     fn steer(&self, sealed: bool) -> Decision {
         // The coordinator knows no reason code for this refusal, so it gets none.
-        if sealed != self.offer.sealed {
+        if sealed != self.offer.seals_input {
             return refuse(Refusal::SteerSealing, [Effect::Acknowledge]);
         }
         match &self.phase {
@@ -549,7 +571,7 @@ impl Execution {
         // The Host hears of the decision before the runtime goes on.
         let first = (position == 0).then(|| Effect::TellHost {
             approval: approval.clone(),
-            verdict: verdict.clone(),
+            allowed: verdict == Verdict::Allow,
         });
         self.decided(
             runner,
@@ -586,7 +608,7 @@ impl Execution {
     fn ask_host(&self, approvals: &[ApprovalId]) -> Option<Effect> {
         approvals.first().map(|approval| Effect::AskHost {
             approval: approval.clone(),
-            sealed: self.offer.sealed,
+            sealed: self.offer.seals_output,
         })
     }
 
@@ -704,7 +726,7 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::ReportAnswered => execution.report_answered(),
         Input::Admitted(runner) => execution.claim(runner),
         Input::Fail { reason, retryable } => {
-            execution.fail(reason, retryable, execution.offer.sealed)
+            execution.fail(reason, retryable, execution.offer.seals_output)
         }
         Input::Unopenable(fault) => execution.unopenable(fault),
         Input::Unsealable => execution.unsealable(),

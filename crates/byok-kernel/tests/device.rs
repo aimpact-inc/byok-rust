@@ -15,11 +15,12 @@ fn approval(id: &str) -> ApprovalId {
     ApprovalId::new(id).unwrap()
 }
 
-fn offer(sealed: bool) -> Input {
+fn offer(seals_input: bool, seals_output: bool) -> Input {
     Input::Offer(Offer {
         attempt: AttemptId::new("attempt-1").unwrap(),
         agent: AgentId::new("agent-1").unwrap(),
-        sealed,
+        seals_input,
+        seals_output,
     })
 }
 
@@ -38,8 +39,10 @@ fn deny() -> Verdict {
 
 fn inputs() -> Vec<Input> {
     let mut all = vec![
-        offer(false),
-        offer(true),
+        offer(false, false),
+        offer(true, false),
+        offer(false, true),
+        offer(true, true),
         Input::Cancel,
         Input::Steer { sealed: false },
         Input::Steer { sealed: true },
@@ -54,6 +57,7 @@ fn inputs() -> Vec<Input> {
             reason: "broken".into(),
             retryable: true,
         },
+        Input::Unopenable(OpenFault::KeyUnavailable),
         Input::Unopenable(OpenFault::OpenFailed),
         Input::Unopenable(OpenFault::ContentMismatch),
         Input::Unopenable(OpenFault::PolicyMismatch),
@@ -327,40 +331,102 @@ fn a_cancellation_is_reported_only_after_the_work_stopped() {
 }
 
 #[test]
-fn a_sealed_execution_never_falls_back_to_plaintext() {
+fn sealed_content_never_leaves_or_enters_in_plaintext() {
     let codes = [
         SEALED_KEY_UNAVAILABLE,
         "sealed_open_failed",
         "sealed_content_mac_mismatch",
         "sealing_policy_mismatch",
     ];
+    let mut offers = HashSet::new();
     for edge in edges() {
         let Some(after) = &edge.after else { continue };
-        let sealed_offer = after.offer().sealed;
+        let Offer {
+            seals_input,
+            seals_output,
+            ..
+        } = *after.offer();
+        offers.insert((seals_input, seals_output));
         if let Some(before) = &edge.before {
             assert_eq!(before.offer(), after.offer());
         }
         for effect in effects(&edge.decision) {
-            if let Effect::Send(Message::Settle { report, sealed, .. }) = effect {
-                assert!(sealed_offer || !sealed);
-                if sealed_offer && !sealed {
+            // Every field is named, so that a new one has to be judged here.
+            match effect {
+                Effect::Send(Message::Settle {
+                    executor: _,
+                    report,
+                    sealed,
+                }) => {
                     let without_content = match report {
-                        Report::Completed { .. } => false,
+                        Report::Completed { result: _ } => false,
                         Report::Failed { reason, retryable }
                         | Report::Declined { reason, retryable } => {
                             codes.contains(&reason.as_str()) && !retryable
                         }
                         Report::Cancelled | Report::Interrupted => true,
                     };
-                    assert!(without_content, "{report:?}");
+                    assert_eq!(*sealed, seals_output && !without_content, "{report:?}");
                 }
+                Effect::AskHost {
+                    approval: _,
+                    sealed,
+                } => assert_eq!(*sealed, seals_output),
+                Effect::Steer => {
+                    let sealed = seals_input;
+                    assert_eq!(edge.input, Input::Steer { sealed });
+                }
+                // These leave the device, and hold no content.
+                Effect::Send(Message::Claim { executor: _ } | Message::Start)
+                | Effect::TellHost {
+                    approval: _,
+                    allowed: _,
+                }
+                | Effect::Acknowledge
+                | Effect::RefuseSteer => {}
+                // These stay on the device.
+                Effect::Persist
+                | Effect::Admit
+                | Effect::StartWorker
+                | Effect::RevokeTools
+                | Effect::StopWorker
+                | Effect::ReleaseWorkspace
+                | Effect::Answer {
+                    approval: _,
+                    verdict: _,
+                } => {}
             }
-            if let Effect::AskHost { sealed, .. } = effect {
-                assert_eq!(*sealed, sealed_offer);
-            }
-            if *effect == Effect::Steer {
-                let sealed = sealed_offer;
-                assert_eq!(edge.input, Input::Steer { sealed });
+        }
+        if let (Input::Steer { sealed }, Some(Phase::Running { runner, .. })) =
+            (&edge.input, edge.before.as_ref().map(Execution::phase))
+        {
+            let applied = effects(&edge.decision).contains(&Effect::Steer);
+            assert_eq!(applied, runner.steer && *sealed == seals_input);
+        }
+    }
+    assert_eq!(offers.len(), 4);
+}
+
+#[test]
+fn a_missing_key_ends_only_an_execution_that_needs_it() {
+    let open = Input::Unopenable(OpenFault::KeyUnavailable);
+    for (seals_input, seals_output) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let stored = after(&None, &decide(None, offer(seals_input, seals_output)));
+        for (input, needs_key) in [
+            (open.clone(), seals_input || seals_output),
+            (Input::Unsealable, seals_output),
+        ] {
+            let decision = decide(stored.as_ref(), input);
+            if needs_key {
+                let declined = Report::Declined {
+                    reason: SEALED_KEY_UNAVAILABLE.into(),
+                    retryable: false,
+                };
+                assert_eq!(after(&stored, &decision).unwrap().report(), Some(&declined));
+            } else {
+                let (cause, effects) = (Refusal::NotSealed, vec![]);
+                assert_eq!(decision, Decision::Refuse { cause, effects });
             }
         }
     }
@@ -414,7 +480,7 @@ fn waiting_requests_are_bounded() {
         state = after(&state, &decision);
         decision
     };
-    feed(offer(false));
+    feed(offer(false, false));
     feed(Input::Admitted(runner("codex", true)));
     feed(Input::ClaimAccepted);
     feed(Input::WorkerStarted);
@@ -442,5 +508,53 @@ fn every_state_survives_the_journal() {
     for state in states {
         let stored = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<Execution>(&stored).unwrap(), state);
+    }
+}
+
+/// A journal outlives the version of the device that wrote it.
+#[test]
+fn the_journal_format_is_fixed() {
+    let steps = [
+        (offer(true, false), r#"{"phase":"received"}"#),
+        (
+            Input::Admitted(runner("codex", true)),
+            r#"{"phase":"claiming","runner":{"executor":"codex","steer":true}}"#,
+        ),
+        (
+            Input::ClaimAccepted,
+            r#"{"phase":"starting","runner":{"executor":"codex","steer":true}}"#,
+        ),
+        (
+            Input::WorkerStarted,
+            r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]}"#,
+        ),
+        (
+            Input::ApprovalRequested(approval("a")),
+            r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":["a"]}"#,
+        ),
+        (
+            Input::Fail {
+                reason: "broken".into(),
+                retryable: true,
+            },
+            r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker_and_answer"}"#,
+        ),
+        (
+            Input::ReportAnswered,
+            r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker"}"#,
+        ),
+        (
+            Input::WorkerStopped,
+            r#"{"phase":"ended","report":{"kind":"failed","reason":"broken","retryable":true}}"#,
+        ),
+    ];
+    let mut state = None;
+    for (input, phase) in steps {
+        state = after(&state, &decide(state.as_ref(), input));
+        let stored = format!(
+            r#"{{"attempt":"attempt-1","agent":"agent-1","seals_input":true,"seals_output":false,"phase":{phase}}}"#
+        );
+        assert_eq!(serde_json::to_string(&state).unwrap(), stored);
+        assert_eq!(serde_json::from_str::<State>(&stored).unwrap(), state);
     }
 }
