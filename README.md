@@ -2,7 +2,7 @@
 
 byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，agent 用用户自己的账号和模型 key 干活。
 
-它要替换 [TypeScript 版 byok-sdk](https://github.com/aimpact-inc/byok-sdk)。目前只有架构骨架，不能用于产品。
+它重写 [TypeScript 版 byok-sdk](https://github.com/aimpact-inc/byok-sdk)，并在重写时清掉技术债。完成后，这里验证过的结构再带回 TS 版。目前只有架构骨架，不能用于产品。
 
 | 想知道 | 看 |
 | --- | --- |

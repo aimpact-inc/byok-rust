@@ -21,20 +21,20 @@
 
 “已完成”指骨架里已有代码和测试。
 
-| # | TS 版的问题 | 证据 | Rust 版怎么做 |
-| --- | --- | --- | --- |
-| 1 | 状态规则分散，转移表没人执行 | `protocol/src/task-state.ts`；`cloud/src/inbound.ts`；三份 `task-attempts.ts` 共 1,120 行 | 内核唯一的 `decide`，已完成 |
-| 2 | 受理和终态分多次写入，靠重放修补 | `cloud/src/api/enqueue.ts`；`cloud/src/inbound.ts` 的 `recordTerminal` | 一次决定一次提交，已完成 |
-| 3 | Attempt 用可选字段表示状态 | `cloud/src/stores/ports.ts` 的 `TaskAttempt` | 和类型，已完成 |
-| 4 | Host 账本整份读写 JSON | `server/src/execution-core/ledger.ts:293` | 按行存储，M3-1 |
-| 5 | 设备端任务状态分散，跨文件访问私有字段 | `client/src/daemon` 里 627 处 `this['…']` | 显式状态加带类型的效果，M2-2 |
-| 6 | 三条并行执行路径：普通、prepared、durable | `adapters/pi`、`adapters/pi-durable`、`daemon/input-preparation*.ts` | 只保留一条。prepared 输入先查下游是否在用 |
-| 7 | 两份 OAR：vendored fork 和 npm 包 | `client/vendor/oar`；`adapters/npm-*.ts`；TS 仓 #3433、#3439 | `byok-worker` 里只有一份 |
-| 8 | 设备端按 runtime 名字分支 | `task-runner/offer-launch.ts`、`offer-runtime.ts` | `Descriptor` 和 `Launch`，合约已完成 |
-| 9 | 产品功能进了协议包和设备端 | `protocol/src/watch.ts`、`report-layout*`；`cloudflareCli` 出现在 `daemon/create-daemon.ts` 等 3 个文件 | 留在产品仓，见 ADR-0006 |
-| 10 | 连接器名单写进 SQL 约束 | `examples/desktop-bot-app/src/host/store/store.ts:179` | 注册表校验字符串，M3-5 |
-| 11 | 桌面产品靠 fork 示例接入 | 有库入口 `openPersonalHost`，但仓内只有测试调用，桌面示例没有用它 | `byok-host` 是库，下游直接依赖 |
-| 12 | 密钥库实现了多份，靠命令行工具和 koffi | `keys/src`；`client/src/daemon/device-credential-store.ts` | `byok-platform` 一份，M2-1 |
+| # | TS 版的问题 | 证据 | Rust 版怎么做 | 带回 TS 版 |
+| --- | --- | --- | --- | --- |
+| 1 | 状态规则分散，转移表没人执行 | `protocol/src/task-state.ts`；`cloud/src/inbound.ts`；三份 `task-attempts.ts` 共 1,120 行 | 内核唯一的 `decide`，已完成 | M5-2 |
+| 2 | 受理和终态分多次写入，靠重放修补 | `cloud/src/api/enqueue.ts`；`cloud/src/inbound.ts` 的 `recordTerminal` | 一次决定一次提交，已完成 | M5-3 |
+| 3 | Attempt 用可选字段表示状态 | `cloud/src/stores/ports.ts` 的 `TaskAttempt` | 和类型，已完成 | M5-2 |
+| 4 | Host 账本整份读写 JSON | `server/src/execution-core/ledger.ts:293` | 按行存储，M3-1 | M5-4 |
+| 5 | 设备端任务状态分散，跨文件访问私有字段 | `client/src/daemon` 里 627 处 `this['…']` | 显式状态加带类型的效果，M2-2 | M5-5 |
+| 6 | 三条并行执行路径：普通、prepared、durable | `adapters/pi`、`adapters/pi-durable`、`daemon/input-preparation*.ts` | 只保留一条。prepared 输入先查下游是否在用 | M5-5，先确认下游没在用 |
+| 7 | 两份 OAR：vendored fork 和 npm 包 | `client/vendor/oar`；`adapters/npm-*.ts`；TS 仓 #3433、#3439 | `byok-worker` 里只有一份 | 已在做，不等 M5 |
+| 8 | 设备端按 runtime 名字分支 | `task-runner/offer-launch.ts`、`offer-runtime.ts` | `Descriptor` 和 `Launch`，合约已完成 | M5-5 |
+| 9 | 产品功能进了协议包和设备端 | `protocol/src/watch.ts`、`report-layout*`；`cloudflareCli` 出现在 `daemon/create-daemon.ts` 等 3 个文件 | 留在产品仓，见 ADR-0006 | M5-6 |
+| 10 | 连接器名单写进 SQL 约束 | `examples/desktop-bot-app/src/host/store/store.ts:179` | 注册表校验字符串，M3-5 | M5-6 |
+| 11 | 桌面产品靠 fork 示例接入 | 有库入口 `openPersonalHost`，但仓内只有测试调用，桌面示例没有用它 | `byok-host` 是库，下游直接依赖 | M5-6 |
+| 12 | 密钥库实现了多份，靠命令行工具和 koffi | `keys/src`；`client/src/daemon/device-credential-store.ts` | `byok-platform` 一份，M2-1 | 不带回，依赖 Rust 的系统调用 |
 
 ## 随 Node 一起消失的部分
 

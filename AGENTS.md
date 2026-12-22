@@ -1,6 +1,6 @@
 # byok-rust · Agent 工作约束
 
-byok SDK 的 Rust 版，替换 TypeScript 版 `aimpact-inc/byok-sdk`。
+byok SDK 的 Rust 版，重写 TypeScript 版 `aimpact-inc/byok-sdk`。完成后，验证过的结构带回 TS 版（[ADR-0007](docs/adr/0007-carry-results-back.md)）。
 
 ## 权威
 
