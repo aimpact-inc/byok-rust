@@ -19,3 +19,20 @@ Copied unchanged from `packages/core/src/__tests__/golden/` at the same commit.
 | `device-proof-v1.canonical.json` | `d0a7b8c553e294fac2d101c29ada437345cdc6e36c63f942a5ce9155011ae4d7` | `proof.rs` |
 | `device-assertion-v1.canonical.json` | `61b696877e565c970e0bf9d98e7432af6483762336c0edaf8d9b1c3f51a6bcd0` | `proof.rs` |
 | `task-assertion-v1.canonical.json` | `c83ed2da4c0e380c687234f815929d1adb376c79ca087be4bf203e08e1c4741d` | `proof.rs` |
+
+# Encryption vectors
+
+Copied unchanged from `packages/core/src/__tests__/` at the same commit.
+
+| File | Source folder | SHA-256 | Used by |
+| --- | --- | --- | --- |
+| `direct-channel-v1.json` | `golden/` | `46abb07fcf49a07082af51c2c0a49b6349e393b048f73907c35048b6c4c51a8e` | `direct_channel.rs` |
+| `rfc9180-a3-1-base.json` | `fixtures/` | `f9b1c97b26380502960f2a10286672c034dde51f5bacc7f6ddf81ce415b044a8` | `hpke.rs` |
+| `rust-hpke-interop-vectors.json` | `fixtures/` | `73f88ef304ac47f47d554655db5b4c02971066816821d1be71ad959620238c66` | `hpke.rs` |
+| `wycheproof-ecdh-secp256r1-ecpoint.json` | `fixtures/` | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` | `hpke.rs` |
+| `wycheproof-aes-gcm.json` | `fixtures/` | `985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7` | `hpke.rs` |
+
+The Wycheproof files are third-party: [Project Wycheproof](https://github.com/C2SP/wycheproof) at commit
+`c0cfeee0654850a5f407628a00381e6e685227cd`, `testvectors_v1/ecdh_secp256r1_ecpoint_test.json` and
+`testvectors_v1/aes_gcm_test.json`, Apache-2.0. The RFC 9180 file transcribes Appendix A.3.1 of the RFC.
+The rust-hpke file was made by the TypeScript SDK with the `hpke` crate 0.15.2.

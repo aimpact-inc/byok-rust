@@ -1,0 +1,163 @@
+{
+  "phoneIdentity": {
+    "publicKeyHex": "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    "phoneIdHex": "698bea63dc44a344663ff1429aea10842df27b6b991ef25866b2c6c02cdcc5be",
+    "rejectedPublicKeys": [
+      {
+        "description": "compressed P-256 base point",
+        "hex": "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+      },
+      {
+        "description": "uncompressed point (0, 0) outside the curve",
+        "hex": "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "description": "truncated P-256 base point (64 bytes)",
+        "hex": "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51"
+      },
+      {
+        "description": "P-256 base point with a trailing zero (66 bytes)",
+        "hex": "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f500"
+      },
+      {
+        "description": "P-256 base point with a hybrid prefix (65 bytes)",
+        "hex": "076b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+      },
+      {
+        "description": "compressed P-256 point (0x02)",
+        "hex": "026b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+      },
+      {
+        "description": "non-zero off-curve P-256 point",
+        "hex": "0401010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+      }
+    ],
+    "phoneIdB64u": "aYvqY9xEo0RmP_FCmuoQhC3ye2uZHvJYZrLGwCzcxb4"
+  },
+  "hostIdentity": {
+    "record": {
+      "v": 1,
+      "signingJwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "bRji4r1up9J1ayIxgzPFUOUNWlSTPZgdxz4hJGeDhSQ",
+        "y": "d8tSfADVOIIgtGaHeD6u_GZGT8XLgWLUh_6shPi8bx0",
+        "d": "P3KM68S2qKnnPfXDvdm1kilAdS2UgvrE1x2ziz2RF0c"
+      },
+      "kemJwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "C29cRU3xAxMcIO0mqzxr3_1IsOQSy2tLX99-dEmFZLc",
+        "y": "OE5SmIqWLk6WuIiRW32-RruvwtPw8VYQxiAMKnJHXcI",
+        "d": "wObQuEJ_B3DRbj-oSQFcMeUmlZV034e4BEXv8VNz_3g"
+      }
+    },
+    "hostKeyId": "i1yVAyIPWpIMkVNGT4cKixuLVIS0w46AiijuoajvU1g",
+    "hostSignPublicKeyHex": "046d18e2e2bd6ea7d2756b22318333c550e50d5a54933d981dc73e21246783852477cb527c00d5388220b46687783eaefc66464fc5cb8162d487feac84f8bc6f1d",
+    "hostKemPublicKeyHex": "040b6f5c454df103131c20ed26ab3c6bdffd48b0e412cb6b4b5fdf7e74498564b7384e52988a962e4e96b888915b7dbe46bbafc2d3f0f15610c6200c2a72475dc2"
+  },
+  "phoneIdentityRecord": {
+    "record": {
+      "v": 1,
+      "signingJwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "lhRZC9HOW1iZRpydE6SjM-t6ScSsxwdcG4Bs6JMtu84",
+        "y": "HbTJydxpwEHAH9_xCXZG-P-VPjROlRz_xzFntiIs888",
+        "d": "Z8HrHO-GhYG_pAA8fH-lEFRrT13hxQnslg3XXq8M7ZI"
+      }
+    },
+    "phoneId": "m0YUgMtHZcX43AmIzCqCxiflbzsmXbFckOI57z_1ACs",
+    "phoneSignPublicKeyHex": "049614590bd1ce5b5899469c9d13a4a333eb7a49c4acc7075c1b806ce8932dbbce1db4c9c9dc69c041c01fdff1097646f8ff953e344e951cffc73167b6222cf3cf"
+  },
+  "trustContext": {
+    "qrPinnedTrustContextHex": "c6134aa6bf2fc3c28f03c09b4715967a9e6681fc8064d89c2b416c4db67c2ac8"
+  },
+  "pairing": {
+    "hostUrl": "https://remote.example.test",
+    "pairingSecretHex": "00112233445566778899aabbccddeeff",
+    "qrUri": "byok-remote://v1/pair?t=qr-pinned&u=https%3A%2F%2Fremote.example.test&s=BG0Y4uK9bqfSdWsiMYMzxVDlDVpUkz2YHcc-ISRng4Ukd8tSfADVOIIgtGaHeD6u_GZGT8XLgWLUh_6shPi8bx0&k=BAtvXEVN8QMTHCDtJqs8a9_9SLDkEstrS1_ffnRJhWS3OE5SmIqWLk6WuIiRW32-RruvwtPw8VYQxiAMKnJHXcI&id=i1yVAyIPWpIMkVNGT4cKixuLVIS0w46AiijuoajvU1g&p=ABEiM0RVZneImaq7zN3u_w",
+    "issuedAtMs": 1765600000000,
+    "committedAtMs": 1765600001000,
+    "phoneLabel": "Owner iPhone",
+    "hostMetadata": {
+      "bridgeVersion": 32,
+      "deviceName": "Studio Mac"
+    },
+    "phonePairEphJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "7T6_KUf1ju1BmrHpY91TppykhASVuA-qZqbvfDnnFhQ",
+      "y": "C7Vb76WPFk6gMpxv-h_gXUbcIIbs8FXUMxK0pqls3u4",
+      "d": "t3QMWA4CNFzqk_mSeuOqzH7j264271NmWT6AWOl8uOs"
+    },
+    "clientPairingNonceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "pairingRequest": {
+      "type": "pairing_request",
+      "v": 1,
+      "suite": "byok-direct-v1.p256.hkdf-sha256.aes-256-gcm",
+      "trustMode": "qr-pinned",
+      "hostKeyId": "i1yVAyIPWpIMkVNGT4cKixuLVIS0w46AiijuoajvU1g",
+      "phonePairEphPub": "BO0-vylH9Y7tQZqx6WPdU6acpIQElbgPqmam73w55xYUC7Vb76WPFk6gMpxv-h_gXUbcIIbs8FXUMxK0pqls3u4",
+      "clientPairingNonce": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "issuedAtMs": 1765600000000,
+      "ciphertext": "3K7i5nEkATMwmy2I87tK5H-qbTqcTBPrZ2WFQK865EhbmPRAuT5rbrzdXLe0vNjbeMMajVEWaUZZhSYt030bggSirCN9jLpqj5CjBxKqFnbZfqXIk14lN8E7D4Sf4yCvsKHrxfpeYuK_OE12spRwa_V9uOPzWwGokiLJlG2FSujuY_9bQiA8vEnUGVdy_D3MYeRjP_2ibzkKX0mUINMHn9zySYAWhFWx9ohO31RBdmUF9OVNoqpweIRV_fQ7Cwy1y_YDHwua2K7PY7ipMY6ZfAZWfLlMhXkw-dfXQAdty6FBF__sf6DFtPgQr0nVCcKJ23Zg6d6Pdg2-7_0S9oG-3vJQWFN_ye-d_Gc89UOhYSU"
+    },
+    "pendingRespKeyHex": "f7acbc4230b7c7a5ee0495fa87dfa5e6f8e360de57334e78f3e82965dc665d1f",
+    "pendingRespNonceHex": "1404bdde8c1b2a8e7bc90ee1",
+    "pendingPairingBindingHashHex": "cf2c601721e6375f00325a0a78a1f0e1e6b9fc979247b89f72b45533743c0a47",
+    "pairingConfirmation": {
+      "type": "pairing_confirmation",
+      "v": 1,
+      "suite": "byok-direct-v1.p256.hkdf-sha256.aes-256-gcm",
+      "trustMode": "qr-pinned",
+      "hostKeyId": "i1yVAyIPWpIMkVNGT4cKixuLVIS0w46AiijuoajvU1g",
+      "ciphertext": "m6bWaQG4h3LKribPCFIl375buPVgc7ZupHV5UAH7itB8QEg5e_vbBs32zYI1uYChaJr9sJFvzpmX9KpG0-yFlrIbT5ZSnaNtvGTXDrmlaFRhis89l96LGASViFpzEIePUWTRTDzioYjxrCncc4FAG-UZFjqIug5yXjbOyQkok9J3usMXMirOh1EuhUUps4y6Arkm0lAihbu1zvh8dWuYhNEoHWOCAeT8vOFfYTL5_SiWWwlPJ7W9tNDgP3xITD_7KFrBcPL-x7eggphiFYAkZ-H82z1oQJVhSrfzrwRi8HUHmz3p6_RTcZR--5ukRg1T5VwW6MLF5cEgDw6oYfyJADpeJNMqxW3Vc6pOJ-wcj-c",
+      "hostConfirmSig": "83MTIc8_6HEiwIIjs_V05nR-htEj2ljRwaZKxCvzOZEmWAcMEkEUfuuvJyJ4994-1pypZwcd5e2VMYfuX5oJIA"
+    }
+  },
+  "handshakeAndFraming": {
+    "serverNonceHex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "clientNonceHex": "3333333333333333333333333333333333333333333333333333333333333333",
+    "sessionIdHex": "44444444444444444444444444444444",
+    "phoneEphJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "kx5L3KCTdRG3qsCo1eyRWb_NQowUMry-CatwWrufWgQ",
+      "y": "3rLiQE-axj3Xf7kATpexudBdOWb-KweLmwWMF_CSD3U",
+      "d": "XckFH4CJOH_K9cR8D5uH9T4yJQpR1LV8DOoIZhOEZdI"
+    },
+    "hostEphJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "z9NC11N5p8tAM_Sv5Qbo1E_n1Q1TkjtBaGg6BcDaYWo",
+      "y": "gUGI1qhvtVb63EE41k0vKxb1aWjdsXg3SZyEiaJ0L3c",
+      "d": "CS8vhMSPZKgxfQPlX2fVnvyNboMyuxUW5omE0zDrqKE"
+    },
+    "maxFramesPerKey": 65536,
+    "transcriptHashHex": "51151a87715439af3776391633be0c24bd4427c3feec8e0f889149bbe69a3d8e",
+    "serverConfirmKeyHex": "df9fe21a59ffda4e583afcf4e57b628c3c70314eca5e104de0e4ffc15359fc78",
+    "clientConfirmKeyHex": "3bd18aa510cf147674ce22cd80d533c6d642c494a3e9c4ca6949e4b73647c765",
+    "hostActivateKeyHex": "483be9720ab881fa36f5b3e233c7e46ddd96800e4550ec81bca45462c5745361",
+    "phoneToHostKeyHex": "333dae1e50c2b0bc8538880f6bb0d13bb4a259afbc9ac6983e619cf87cc4739b",
+    "hostToPhoneKeyHex": "ba4a1441fa62340b5caf22a52d7e3286ab6589806a5b139c0b1953d2d961f252",
+    "phoneToHostIvPrefixHex": "eebfb8",
+    "hostToPhoneIvPrefixHex": "d061f5",
+    "p2hSeq0NonceHex": "eebfb8010000000000000000",
+    "p2hSeq1NonceHex": "eebfb8010000000000000001",
+    "h2pSeq0NonceHex": "d061f5020000000000000000",
+    "h2pSeq1NonceHex": "d061f5020000000000000001",
+    "serverKeyConfirmHex": "f6f504859f6927542a6e82f573d2ea3609b8e3f6a4670d90d3ac18f1af010cf0",
+    "clientKeyConfirmHex": "82b80a0a3fec992cc723efe1b7e9b543fca5f9a8fddc9f8c6de551dbd323c5a3",
+    "hostActivateMacHex": "4245ee6a9f9a24789e82df5b0ae8f70afd5f5e41062059ef759f082dd6c5d814",
+    "p2hPlaintext0Utf8": "{\"id\":1,\"method\":\"status\"}",
+    "p2hWire0Hex": "0101010044444444444444444444444444444444000000000000000000000100c5d821ef48ebfb995132a2674d0dabbc2d54bc136685b2a8bd951dca61f0f509c7415ed71666d73fe7003e6fe6da28f542dde70bcef9de544327bf49452a83a0abc611336c8efeaf1407da6633b595cb796839c3b26e1d8343fabbbacec20a635317e9065efce99c7c89db672c7181abcb9da110fc9c70eeb3381ba9c71fb9d389a02e201cf8b9b0a85d7c0875cd7257e65dd7862088966799ec0b547266580c2005d276769a59fbb19da686097243543d3309b6f8090fa29207f480e548c5547fd9f5a667309c3b0e96a9432997d739770075d1e6b2eb1076342a925a44f161921fba3710c9c9708066ed8068205c329f425a8b457ea84c5e5c9c20127a22bef434d45cf386453fd3308e7831fc3c11",
+    "h2pPlaintext0Utf8": "{\"id\":1,\"ok\":true}",
+    "h2pWire0Hex": "01010200444444444444444444444444444444440000000000000000000001003671552b53d8d33682b75015636f55a06d28b118e79108bee81bf9bbddd0b8c05d44300b1dad0e3f983e3a2ac1b214899902eb7af6d374a4d96e46027978744bfad480bbbd24e56df2a56b084973f315d1fefd4687368190b252772ec5d02dccbbd7aaa747d08e6535dbe63cc795788cc76b70e311ebca61274cdcbc2eb6ef5624906a9a9089217b620456010c10f445f4fefaf539b8b8255e8c907bd5094f481adc71bf787369e54f9670fa3d2010639b83339140f956bf6a1829e70a86728aa8022546e055033a9a4ae2a10bf7f6d9dc36a4d84176bb121b59762bbd1ae74e1af0d2ec1e87b92851e5a24a4669ea203d96275a8a66fd610b34cc8f124a7ba960487d150f31c6eb9b901d95e4ae4671"
+  },
+  "clientKeyStore": {
+    "key": "byok-test-direct-channel-blob",
+    "initialHex": "00ff00807f",
+    "replacementHex": "800001ff"
+  }
+}
