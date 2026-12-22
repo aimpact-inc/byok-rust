@@ -6,6 +6,9 @@
 //! code runs in a daemon, in a server and in a Cloudflare Worker.
 
 pub mod attempt;
+pub mod device;
 mod ids;
 
-pub use ids::{AgentId, AttemptId, Digest, Executor, IdError, InstallationId, TenantId};
+pub use ids::{
+    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, TenantId,
+};

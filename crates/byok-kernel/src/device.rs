@@ -1,0 +1,769 @@
+//! The lifecycle of one execution on the installation, from the stored offer to the released
+//! workspace.
+//!
+//! [`decide`] is the only transition function. It returns the next state and the effects that the
+//! device must run, in order. [`Effect::Persist`] is always first: when it fails, the decision did
+//! not happen and no later effect may run. When a crash cuts the later effects off,
+//! [`Input::Recover`] asks again for those that are still due. It never starts a worker.
+
+use crate::attempt::{Command, Report};
+use crate::{AgentId, ApprovalId, AttemptId, Digest, Executor, InstallationId};
+use serde::{Deserialize, Serialize};
+
+/// Approval requests of one execution that can wait behind the one that the Host sees.
+pub const MAX_WAITING_APPROVALS: usize = 16;
+
+/// The report code of a sealed execution whose key is gone. It holds no content.
+pub const SEALED_KEY_UNAVAILABLE: &str = "sealed_key_unavailable";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Execution {
+    #[serde(flatten)]
+    offer: Offer,
+    phase: Phase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Offer {
+    pub attempt: AttemptId,
+    pub agent: AgentId,
+    /// The content of this execution travels encrypted, in both directions, or not at all.
+    pub sealed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Phase {
+    /// The offer is stored. Admission decides whether this device can run it.
+    Received,
+    /// The claim is stored and the coordinator has not answered it. No worker exists.
+    Claiming { runner: Runner },
+    /// The coordinator accepted the claim. From here on a worker may exist.
+    Starting { runner: Runner },
+    Running {
+        runner: Runner,
+        /// The first one is with the Host. The others wait for it.
+        approvals: Vec<ApprovalId>,
+    },
+    /// The report is fixed.
+    Ending(Ending),
+    /// The coordinator answered the report, and no process of the worker is left.
+    Ended { report: Report },
+}
+
+/// The runtime that admission chose.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Runner {
+    pub executor: Executor,
+    pub steer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Ending {
+    /// Absent when the execution ended before its claim.
+    executor: Option<Executor>,
+    report: Report,
+    sealed: bool,
+    open: Open,
+}
+
+/// What an ending execution still waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Open {
+    WorkerAndAnswer,
+    /// The coordinator answered the report. The worker is not proven stopped.
+    Worker,
+    /// No process of the worker is left. The coordinator has not answered the report.
+    Answer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Input {
+    // Messages of the coordinator. Every decision about one contains `Effect::Acknowledge`.
+    Offer(Offer),
+    Cancel,
+    Steer {
+        sealed: bool,
+    },
+    HostDecided {
+        approval: ApprovalId,
+        verdict: Verdict,
+    },
+
+    // Answers of the coordinator to `Effect::Send`.
+    ClaimAccepted,
+    ClaimRefused {
+        reason: String,
+    },
+    /// Accepted or refused: in both cases the attempt is settled.
+    ReportAnswered,
+
+    // Facts of the device.
+    Admitted(Runner),
+    /// Admission, the runtime, a limit or a shutdown ended the execution.
+    Fail {
+        reason: String,
+        retryable: bool,
+    },
+    /// The content of a sealed offer cannot be used.
+    Unopenable(OpenFault),
+    /// The report of a sealed execution cannot be sealed. The device seals a report while it
+    /// persists it, so it gives this input in place of the one whose persist failed.
+    Unsealable,
+    WorkerStarted,
+    Completed {
+        /// In a sealed execution, the content behind this digest is sealed too.
+        result: Digest,
+    },
+    /// Proof that every process of the worker has ended.
+    WorkerStopped,
+    /// The proof failed. The device chooses the pace of the next try.
+    StopFailed,
+    ApprovalRequested(ApprovalId),
+    /// A user of this device, a timeout, or a request that the runtime withdrew.
+    DeviceDecided {
+        approval: ApprovalId,
+        verdict: Verdict,
+    },
+    /// The device restarted and loaded this state from its journal.
+    Recover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenFault {
+    OpenFailed,
+    ContentMismatch,
+    PolicyMismatch,
+}
+
+impl OpenFault {
+    fn code(self) -> &'static str {
+        match self {
+            Self::OpenFailed => "sealed_open_failed",
+            Self::ContentMismatch => "sealed_content_mac_mismatch",
+            Self::PolicyMismatch => "sealing_policy_mismatch",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    Allow,
+    Deny { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// Write the next state durably, together with the encoded report when the decision fixes one.
+    Persist,
+    /// Let the coordinator drop the message that caused this decision.
+    Acknowledge,
+    /// Check that this device can run the offer, and lock its workspace. The result is
+    /// [`Input::Admitted`], [`Input::Fail`] or [`Input::Unopenable`].
+    Admit,
+    /// Deliver in order, and repeat until the coordinator answers.
+    Send(Message),
+    /// The result is [`Input::WorkerStarted`] or [`Input::Fail`].
+    StartWorker,
+    /// Refuse every later tool call, and deny the approval requests that still wait.
+    RevokeTools,
+    /// Close the worker and prove that its process tree ended. This covers a start that is still in
+    /// progress and, after a restart, what the previous daemon left behind. The result is
+    /// [`Input::WorkerStopped`] or [`Input::StopFailed`].
+    StopWorker,
+    /// Release what this execution holds, if anything. Nothing of it runs any more.
+    ReleaseWorkspace,
+    AskHost {
+        approval: ApprovalId,
+        sealed: bool,
+    },
+    /// Tell the Host that this device decided the request that the Host sees.
+    TellHost {
+        approval: ApprovalId,
+        verdict: Verdict,
+    },
+    /// Answer the runtime.
+    Answer {
+        approval: ApprovalId,
+        verdict: Verdict,
+    },
+    /// Hand the steer to the runtime. When that fails, skip the acknowledgement after it, so that
+    /// the coordinator sends the steer again.
+    Steer,
+    /// Tell the coordinator that the steer did not reach the runtime.
+    RefuseSteer,
+}
+
+/// A message to the coordinator.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Message {
+    Claim {
+        executor: Executor,
+    },
+    Start,
+    Settle {
+        executor: Option<Executor>,
+        report: Report,
+        /// `false` in a sealed execution means that the report is a closed code without content.
+        sealed: bool,
+    },
+}
+
+impl Message {
+    /// What the message asks of the coordinator.
+    pub fn command(self, by: InstallationId) -> Command {
+        match self {
+            Self::Claim { executor } => Command::Claim { by, executor },
+            Self::Start => Command::Start { by },
+            Self::Settle {
+                executor, report, ..
+            } => Command::Settle {
+                by,
+                executor,
+                report,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The state changes. The first effect is [`Effect::Persist`].
+    Commit {
+        next: Execution,
+        effects: Vec<Effect>,
+    },
+    /// The state already covers the input.
+    Keep { effects: Vec<Effect> },
+    /// The input does not fit the state. The effects answer whoever waits for it.
+    Refuse {
+        cause: Refusal,
+        effects: Vec<Effect>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum Refusal {
+    #[error("this device does not know the execution")]
+    Unknown,
+    #[error("the execution has not been admitted")]
+    NotAdmitted,
+    #[error("the execution was already admitted")]
+    AlreadyAdmitted,
+    #[error("the claim was already accepted")]
+    ClaimAccepted,
+    #[error("the worker has not started")]
+    NotStarted,
+    #[error("the worker was not asked to stop")]
+    NotStopping,
+    #[error("no report was sent")]
+    NotReported,
+    #[error("the report of the execution is fixed")]
+    ReportFixed,
+    #[error("no approval request with this id waits for this decision")]
+    NotWaiting,
+    #[error("too many approval requests wait")]
+    TooManyApprovals,
+    #[error("the runtime cannot steer")]
+    SteerUnsupported,
+    #[error("the steer and the offer are not sealed alike")]
+    SteerSealing,
+    #[error("the execution is not sealed")]
+    NotSealed,
+}
+
+impl Execution {
+    pub fn offer(&self) -> &Offer {
+        &self.offer
+    }
+
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    /// The report, once it is fixed. It never changes after that.
+    pub fn report(&self) -> Option<&Report> {
+        match &self.phase {
+            Phase::Ending(ending) => Some(&ending.report),
+            Phase::Ended { report } => Some(report),
+            Phase::Received
+            | Phase::Claiming { .. }
+            | Phase::Starting { .. }
+            | Phase::Running { .. } => None,
+        }
+    }
+
+    fn claim(&self, runner: Runner) -> Decision {
+        match &self.phase {
+            Phase::Received => {
+                let claim = Message::Claim {
+                    executor: runner.executor.clone(),
+                };
+                self.commit(Phase::Claiming { runner }, [Effect::Send(claim)])
+            }
+            Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
+                refuse(Refusal::AlreadyAdmitted, [])
+            }
+            // The execution ended while admission was still at work, so nothing uses its lock.
+            Phase::Ending(Ending {
+                open: Open::Answer, ..
+            })
+            | Phase::Ended { .. } => refuse(Refusal::ReportFixed, [Effect::ReleaseWorkspace]),
+            Phase::Ending(_) => refuse(Refusal::ReportFixed, []),
+        }
+    }
+
+    fn claim_accepted(&self) -> Decision {
+        match &self.phase {
+            Phase::Received => refuse(Refusal::NotAdmitted, []),
+            Phase::Claiming { runner } => self.commit(
+                Phase::Starting {
+                    runner: runner.clone(),
+                },
+                [Effect::StartWorker],
+            ),
+            Phase::Starting { .. } | Phase::Running { .. } => keep([]),
+            Phase::Ending(_) | Phase::Ended { .. } => refuse(Refusal::ReportFixed, []),
+        }
+    }
+
+    fn claim_refused(&self, reason: String) -> Decision {
+        match &self.phase {
+            Phase::Received => refuse(Refusal::NotAdmitted, []),
+            Phase::Claiming { .. } => self.end(
+                Report::Declined {
+                    reason,
+                    retryable: false,
+                },
+                self.offer.sealed,
+                [],
+            ),
+            Phase::Starting { .. } | Phase::Running { .. } => refuse(Refusal::ClaimAccepted, []),
+            Phase::Ending(_) | Phase::Ended { .. } => refuse(Refusal::ReportFixed, []),
+        }
+    }
+
+    fn worker_started(&self) -> Decision {
+        match &self.phase {
+            Phase::Starting { runner } => self.commit(
+                Phase::Running {
+                    runner: runner.clone(),
+                    approvals: Vec::new(),
+                },
+                [Effect::Send(Message::Start)],
+            ),
+            Phase::Running { .. } => keep([]),
+            Phase::Received | Phase::Claiming { .. } | Phase::Ending(_) | Phase::Ended { .. } => {
+                refuse(self.not_running(), [])
+            }
+        }
+    }
+
+    fn fail(&self, reason: String, retryable: bool, sealed: bool) -> Decision {
+        // The coordinator accepts a failure only from the holder of a claim.
+        let report = if self.phase == Phase::Received {
+            Report::Declined { reason, retryable }
+        } else {
+            Report::Failed { reason, retryable }
+        };
+        self.end(report, sealed, [])
+    }
+
+    fn unopenable(&self, fault: OpenFault) -> Decision {
+        match &self.phase {
+            _ if !self.offer.sealed => refuse(Refusal::NotSealed, []),
+            Phase::Received => self.fail(fault.code().into(), false, false),
+            Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
+                refuse(Refusal::AlreadyAdmitted, [])
+            }
+            Phase::Ending(_) | Phase::Ended { .. } => refuse(Refusal::ReportFixed, []),
+        }
+    }
+
+    fn unsealable(&self) -> Decision {
+        if self.offer.sealed {
+            self.fail(SEALED_KEY_UNAVAILABLE.into(), false, false)
+        } else {
+            refuse(Refusal::NotSealed, [])
+        }
+    }
+
+    fn completed(&self, result: Digest) -> Decision {
+        if matches!(self.phase, Phase::Running { .. }) {
+            self.end(Report::Completed { result }, self.offer.sealed, [])
+        } else {
+            refuse(self.not_running(), [])
+        }
+    }
+
+    fn cancel(&self) -> Decision {
+        if self.report().is_some() {
+            keep([Effect::Acknowledge])
+        } else {
+            self.end(Report::Cancelled, false, [Effect::Acknowledge])
+        }
+    }
+
+    /// Fixes the report. Every way to end an execution goes through here.
+    fn end<const N: usize>(&self, report: Report, sealed: bool, first: [Effect; N]) -> Decision {
+        let (executor, open) = match &self.phase {
+            Phase::Received => (None, Open::Answer),
+            Phase::Claiming { runner } => (Some(&runner.executor), Open::Answer),
+            Phase::Starting { runner } | Phase::Running { runner, .. } => {
+                (Some(&runner.executor), Open::WorkerAndAnswer)
+            }
+            Phase::Ending(_) | Phase::Ended { .. } => return refuse(Refusal::ReportFixed, []),
+        };
+        let ending = Ending {
+            executor: executor.cloned(),
+            report,
+            sealed,
+            open,
+        };
+        let mut effects = Vec::from(first);
+        if open == Open::WorkerAndAnswer {
+            effects.push(Effect::RevokeTools);
+        }
+        if ending.is_reported() {
+            effects.push(Effect::Send(ending.settle()));
+        }
+        effects.push(ending.cleanup());
+        self.commit(Phase::Ending(ending), effects)
+    }
+
+    fn worker_stopped(&self) -> Decision {
+        match &self.phase {
+            Phase::Received | Phase::Claiming { .. } => refuse(self.not_running(), []),
+            Phase::Starting { .. } | Phase::Running { .. } => refuse(Refusal::NotStopping, []),
+            Phase::Ending(ending) => match ending.open {
+                Open::WorkerAndAnswer => {
+                    let next = ending.with(Open::Answer);
+                    let mut effects = Vec::new();
+                    if !ending.is_reported() {
+                        effects.push(Effect::Send(next.settle()));
+                    }
+                    effects.push(Effect::ReleaseWorkspace);
+                    self.commit(Phase::Ending(next), effects)
+                }
+                Open::Worker => self.commit(ending.ended(), [Effect::ReleaseWorkspace]),
+                Open::Answer => keep([]),
+            },
+            Phase::Ended { .. } => keep([]),
+        }
+    }
+
+    fn stop_failed(&self) -> Decision {
+        match &self.phase {
+            Phase::Received | Phase::Claiming { .. } => refuse(self.not_running(), []),
+            Phase::Starting { .. } | Phase::Running { .. } => refuse(Refusal::NotStopping, []),
+            Phase::Ending(Ending {
+                open: Open::WorkerAndAnswer | Open::Worker,
+                ..
+            }) => keep([Effect::StopWorker]),
+            Phase::Ending(_) | Phase::Ended { .. } => keep([]),
+        }
+    }
+
+    fn report_answered(&self) -> Decision {
+        match &self.phase {
+            Phase::Ending(ending) if ending.is_reported() => match ending.open {
+                Open::WorkerAndAnswer => self.commit(Phase::Ending(ending.with(Open::Worker)), []),
+                Open::Worker => keep([]),
+                Open::Answer => self.commit(ending.ended(), []),
+            },
+            Phase::Ended { .. } => keep([]),
+            Phase::Received
+            | Phase::Claiming { .. }
+            | Phase::Starting { .. }
+            | Phase::Running { .. }
+            | Phase::Ending(_) => refuse(Refusal::NotReported, []),
+        }
+    }
+
+    fn steer(&self, sealed: bool) -> Decision {
+        // The coordinator knows no reason code for this refusal, so it gets none.
+        if sealed != self.offer.sealed {
+            return refuse(Refusal::SteerSealing, [Effect::Acknowledge]);
+        }
+        match &self.phase {
+            Phase::Running { runner, .. } if runner.steer => {
+                keep([Effect::Steer, Effect::Acknowledge])
+            }
+            Phase::Running { .. } => refuse(
+                Refusal::SteerUnsupported,
+                [Effect::RefuseSteer, Effect::Acknowledge],
+            ),
+            Phase::Received
+            | Phase::Claiming { .. }
+            | Phase::Starting { .. }
+            | Phase::Ending(_)
+            | Phase::Ended { .. } => refuse(
+                self.not_running(),
+                [Effect::RefuseSteer, Effect::Acknowledge],
+            ),
+        }
+    }
+
+    fn approval_requested(&self, approval: ApprovalId) -> Decision {
+        let Phase::Running { runner, approvals } = &self.phase else {
+            return deny(self.not_running(), approval);
+        };
+        if approvals.contains(&approval) {
+            return keep([]);
+        }
+        if approvals.len() > MAX_WAITING_APPROVALS {
+            return deny(Refusal::TooManyApprovals, approval);
+        }
+        let mut next = approvals.clone();
+        next.push(approval);
+        let ask = approvals.is_empty().then(|| self.ask_host(&next));
+        self.commit(
+            Phase::Running {
+                runner: runner.clone(),
+                approvals: next,
+            },
+            ask.into_iter().flatten(),
+        )
+    }
+
+    fn host_decided(&self, approval: &ApprovalId, verdict: Verdict) -> Decision {
+        let Phase::Running { runner, approvals } = &self.phase else {
+            return refuse(self.not_running(), [Effect::Acknowledge]);
+        };
+        // The Host can only decide the request that it sees.
+        if approvals.first() != Some(approval) {
+            return refuse(Refusal::NotWaiting, [Effect::Acknowledge]);
+        }
+        let first = vec![Effect::Acknowledge];
+        self.decided(runner, approvals, 0, verdict, first)
+    }
+
+    fn device_decided(&self, approval: &ApprovalId, verdict: Verdict) -> Decision {
+        let Phase::Running { runner, approvals } = &self.phase else {
+            return refuse(self.not_running(), []);
+        };
+        let Some(position) = approvals.iter().position(|waiting| waiting == approval) else {
+            return refuse(Refusal::NotWaiting, []);
+        };
+        // The Host hears of the decision before the runtime goes on.
+        let first = (position == 0).then(|| Effect::TellHost {
+            approval: approval.clone(),
+            verdict: verdict.clone(),
+        });
+        self.decided(
+            runner,
+            approvals,
+            position,
+            verdict,
+            first.into_iter().collect(),
+        )
+    }
+
+    fn decided(
+        &self,
+        runner: &Runner,
+        approvals: &[ApprovalId],
+        position: usize,
+        verdict: Verdict,
+        mut effects: Vec<Effect>,
+    ) -> Decision {
+        let mut rest = approvals.to_vec();
+        let approval = rest.remove(position);
+        effects.push(Effect::Answer { approval, verdict });
+        if position == 0 {
+            effects.extend(self.ask_host(&rest));
+        }
+        self.commit(
+            Phase::Running {
+                runner: runner.clone(),
+                approvals: rest,
+            },
+            effects,
+        )
+    }
+
+    fn ask_host(&self, approvals: &[ApprovalId]) -> Option<Effect> {
+        approvals.first().map(|approval| Effect::AskHost {
+            approval: approval.clone(),
+            sealed: self.offer.sealed,
+        })
+    }
+
+    fn recover(&self) -> Decision {
+        match &self.phase {
+            Phase::Received => keep([Effect::Admit]),
+            // In `Claiming` no worker started, but the workspace lock died with the daemon, and
+            // the claim may already count.
+            Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
+                self.end(Report::Interrupted, false, [])
+            }
+            Phase::Ending(ending) => {
+                let mut effects = Vec::new();
+                if ending.is_reported() && ending.open != Open::Worker {
+                    effects.extend(ending.resend().into_iter().map(Effect::Send));
+                }
+                effects.push(ending.cleanup());
+                keep(effects)
+            }
+            Phase::Ended { .. } => keep([Effect::ReleaseWorkspace]),
+        }
+    }
+
+    /// Why an input that needs a running worker does not fit.
+    fn not_running(&self) -> Refusal {
+        match &self.phase {
+            Phase::Received => Refusal::NotAdmitted,
+            Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
+                Refusal::NotStarted
+            }
+            Phase::Ending(_) | Phase::Ended { .. } => Refusal::ReportFixed,
+        }
+    }
+
+    fn commit(&self, phase: Phase, effects: impl IntoIterator<Item = Effect>) -> Decision {
+        commit(self.offer.clone(), phase, effects)
+    }
+}
+
+impl Ending {
+    pub fn executor(&self) -> Option<&Executor> {
+        self.executor.as_ref()
+    }
+
+    pub fn open(&self) -> Open {
+        self.open
+    }
+
+    /// A cancellation tells the coordinator that the work stopped, so it waits for the proof.
+    fn is_reported(&self) -> bool {
+        self.report != Report::Cancelled || self.open != Open::WorkerAndAnswer
+    }
+
+    fn settle(&self) -> Message {
+        Message::Settle {
+            executor: self.executor.clone(),
+            report: self.report.clone(),
+            sealed: self.sealed,
+        }
+    }
+
+    /// The report, after the messages that it needs. Their first delivery may have been lost with
+    /// the daemon, and the coordinator accepts a repetition.
+    fn resend(&self) -> Vec<Message> {
+        let claim = self
+            .executor
+            .clone()
+            .map(|executor| Message::Claim { executor });
+        let (claim, start) = match &self.report {
+            Report::Completed { .. } => (claim, Some(Message::Start)),
+            Report::Failed { .. } => (claim, None),
+            Report::Declined { .. } | Report::Cancelled | Report::Interrupted => (None, None),
+        };
+        claim
+            .into_iter()
+            .chain(start)
+            .chain([self.settle()])
+            .collect()
+    }
+
+    fn cleanup(&self) -> Effect {
+        match self.open {
+            Open::WorkerAndAnswer | Open::Worker => Effect::StopWorker,
+            Open::Answer => Effect::ReleaseWorkspace,
+        }
+    }
+
+    fn with(&self, open: Open) -> Self {
+        Self {
+            open,
+            ..self.clone()
+        }
+    }
+
+    fn ended(&self) -> Phase {
+        Phase::Ended {
+            report: self.report.clone(),
+        }
+    }
+}
+
+/// Decides one input. This is the only transition function for executions. `None` is an execution
+/// that this device has not stored.
+pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
+    let Some(execution) = current else {
+        return unknown(input);
+    };
+    match input {
+        Input::Offer(_) => keep([Effect::Acknowledge]),
+        Input::Cancel => execution.cancel(),
+        Input::Steer { sealed } => execution.steer(sealed),
+        Input::HostDecided { approval, verdict } => execution.host_decided(&approval, verdict),
+        Input::ClaimAccepted => execution.claim_accepted(),
+        Input::ClaimRefused { reason } => execution.claim_refused(reason),
+        Input::ReportAnswered => execution.report_answered(),
+        Input::Admitted(runner) => execution.claim(runner),
+        Input::Fail { reason, retryable } => {
+            execution.fail(reason, retryable, execution.offer.sealed)
+        }
+        Input::Unopenable(fault) => execution.unopenable(fault),
+        Input::Unsealable => execution.unsealable(),
+        Input::WorkerStarted => execution.worker_started(),
+        Input::Completed { result } => execution.completed(result),
+        Input::WorkerStopped => execution.worker_stopped(),
+        Input::StopFailed => execution.stop_failed(),
+        Input::ApprovalRequested(approval) => execution.approval_requested(approval),
+        Input::DeviceDecided { approval, verdict } => execution.device_decided(&approval, verdict),
+        Input::Recover => execution.recover(),
+    }
+}
+
+fn unknown(input: Input) -> Decision {
+    let cause = Refusal::Unknown;
+    match input {
+        Input::Offer(offer) => commit(offer, Phase::Received, [Effect::Acknowledge, Effect::Admit]),
+        Input::Cancel | Input::HostDecided { .. } => refuse(cause, [Effect::Acknowledge]),
+        Input::Steer { .. } => refuse(cause, [Effect::RefuseSteer, Effect::Acknowledge]),
+        Input::ApprovalRequested(approval) => deny(cause, approval),
+        Input::ClaimAccepted
+        | Input::ClaimRefused { .. }
+        | Input::ReportAnswered
+        | Input::Admitted(_)
+        | Input::Fail { .. }
+        | Input::Unopenable(_)
+        | Input::Unsealable
+        | Input::WorkerStarted
+        | Input::Completed { .. }
+        | Input::WorkerStopped
+        | Input::StopFailed
+        | Input::DeviceDecided { .. }
+        | Input::Recover => refuse(cause, []),
+    }
+}
+
+fn commit(offer: Offer, phase: Phase, effects: impl IntoIterator<Item = Effect>) -> Decision {
+    Decision::Commit {
+        next: Execution { offer, phase },
+        effects: [Effect::Persist].into_iter().chain(effects).collect(),
+    }
+}
+
+fn keep(effects: impl Into<Vec<Effect>>) -> Decision {
+    Decision::Keep {
+        effects: effects.into(),
+    }
+}
+
+fn refuse<const N: usize>(cause: Refusal, effects: [Effect; N]) -> Decision {
+    Decision::Refuse {
+        cause,
+        effects: effects.into(),
+    }
+}
+
+fn deny(cause: Refusal, approval: ApprovalId) -> Decision {
+    let verdict = Verdict::Deny {
+        reason: cause.to_string(),
+    };
+    refuse(cause, [Effect::Answer { approval, verdict }])
+}
