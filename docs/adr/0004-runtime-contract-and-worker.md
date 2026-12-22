@@ -4,7 +4,7 @@
 
 1. `byok-runtime` 定义 byok 自己的合约：`Descriptor`、`Launch`、`Event`、`Runtime`、`Control`。上游的类型不出现在合约里。
 2. 外部 CLI（Claude Code、Codex 等）由 `byok-worker` 直接依赖 `oar` crate 来驱动。不维护 fork，需要的改动提回上游。
-3. 内置 Pi 用 [pi-rust](https://github.com/aimpact-inc/pi-rust)。它是独立的可执行文件，`byok-worker` 用 RPC（标准输入输出）驱动它，不编进 byok 的程序。需求提到 pi-rust 仓，它同时服务 byok 和 Officers。
+3. 内置 Pi 用 [pi-rust](https://github.com/Ancienttwo/pi-rust)。它是独立的可执行文件，`byok-worker` 用 RPC（标准输入输出）驱动它，不编进 byok 的程序。需求提到 pi-rust 仓，它同时服务 byok 和 Officers。
 4. 每个 session 一个 worker 进程，由设备启动。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-rust。
 5. pi-rust 只使用 byok 注册的工具，自带的读写和命令工具关闭。文件、命令和 Host 的 MCP 工具都由 worker 执行。
 6. 环境变量由设备算好后整份传入，driver 不读自己的环境。默认继承用户环境，去掉 `CLAUDECODE` 和 `BYOK_*`，临时目录指向受管目录。

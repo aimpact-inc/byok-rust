@@ -70,10 +70,10 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 | 工具等待时取消 | 0.06 秒内结算为 `aborted`，迟到的回复不被接受 |
 | 运行中 steer | 下一次模型请求里带上了 |
 | 工具执行时 SIGKILL，再打开同一会话 | 不会自己重跑；历史里注明那次调用结果未知；新 prompt 能继续 |
-| 失败原因 | 只有文字，要 pi-rust 补 |
-| 声明 2020-12 的工具 schema | 整批拒绝，要 pi-rust 补 |
-| 工作目录 | 多出 `.rpi/` 下两个文件，要 pi-rust 补 |
-| 版本识别 | `ready` 里没有版本，要 pi-rust 补 |
+| 失败原因 | 只有文字，见 [pi-rust#8](https://github.com/Ancienttwo/pi-rust/issues/8) |
+| 声明 2020-12 的工具 schema | 整批拒绝，见 [pi-rust#9](https://github.com/Ancienttwo/pi-rust/issues/9) |
+| 工作目录 | 多出 `.rpi/` 下两个文件，见 [pi-rust#10](https://github.com/Ancienttwo/pi-rust/issues/10) |
+| 版本识别 | `ready` 里没有版本，见 [pi-rust#11](https://github.com/Ancienttwo/pi-rust/issues/11) |
 
 模型要先写进 `models.json`，只给 `--base-url` 和未知模型名会被拒绝。
 

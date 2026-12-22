@@ -37,7 +37,7 @@ M1 和 wire 可以并行，两边不改同一个 crate。
 等上游的两件事：
 
 - M1-3 合并前，`oar` 的 TLS 许可证问题要有结论，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md#还没解决)。
-- M1-4 可以先对着模拟厂商做原型。按 pi-rust 的 PRD，正式接入要等它的核心、搜索和三平台验收完成。另外要它补四项：失败结果带结构化原因，接受 JSON Schema 2020-12，不在工作目录写文件，发布可固定版本的可执行文件。
+- M1-4 可以先对着模拟厂商做原型，正式接入的时机以 pi-rust 的 PRD 里程碑为准。另外要它补四项：[失败结果带结构化原因](https://github.com/Ancienttwo/pi-rust/issues/8)、[接受 JSON Schema 2020-12](https://github.com/Ancienttwo/pi-rust/issues/9)、[不在工作目录写文件](https://github.com/Ancienttwo/pi-rust/issues/10)、[发布可固定版本的可执行文件](https://github.com/Ancienttwo/pi-rust/issues/11)。
 
 ## wire v9
 
