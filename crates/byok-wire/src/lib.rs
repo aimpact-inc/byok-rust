@@ -1,6 +1,7 @@
 //! The codec for messages between a coordinator and an installation.
 //!
-//! The module name carries the major version. One build speaks exactly one major: when v10
+//! `proof` holds what a device signs. The module name `v9` carries the major version. One build speaks exactly one major: when v10
 //! arrives, the v9 module is deleted in the same change.
 
+pub mod proof;
 pub mod v9;
