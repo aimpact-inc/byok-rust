@@ -96,8 +96,7 @@ impl Records {
     pub(super) fn remove_other_boots(&self) -> io::Result<()> {
         for entry in fs::read_dir(&self.directory)? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|name| name.to_str());
-            if name.is_some_and(|name| !name.starts_with(&self.boot)) {
+            if name_of(&path).is_some_and(|name| name.boot != self.boot && is_boot(name.boot)) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -109,14 +108,17 @@ impl Records {
         let mut records = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let path = entry?.path();
-            let Some((owner, root)) = self.trees(&path) else {
-                continue;
+            // A name with this ending is never damaged, because only a complete file gets it.
+            let (owner, root) = match name_of(&path) {
+                Some(name) if name.boot == self.boot && name.complete => (name.owner, name.root),
+                _ => continue,
             };
             let seen = match fs::read(&path) {
                 Ok(text) => std::str::from_utf8(&text).ok().and_then(parse),
                 // Its owner has just proven the tree ended.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => None,
+                // It may be readable later, so this does not mean that it is damaged.
+                Err(error) => return Err(error),
             };
             records.push(Record { owner, root, seen });
         }
@@ -129,22 +131,43 @@ impl Records {
             self.boot, owner.pid, owner.start, root.pid, root.start
         ))
     }
+}
 
-    /// `None` for a file that is not a complete record of this boot. A name is never damaged,
-    /// because a file gets it only when it is complete.
-    fn trees(&self, path: &Path) -> Option<(Identity, Identity)> {
-        let name = path.file_name()?.to_str()?;
-        let mut fields = name
-            .strip_prefix(&self.boot)?
-            .strip_prefix('.')?
-            .strip_suffix(".tree")?
-            .split('.');
-        let mut identity = || {
-            Some(Identity {
-                pid: fields.next()?.parse().ok()?,
-                start: fields.next()?.parse().ok()?,
-            })
-        };
-        Some((identity()?, identity()?))
-    }
+struct Name<'p> {
+    boot: &'p str,
+    owner: Identity,
+    root: Identity,
+    complete: bool,
+}
+
+/// `None` for a file that is no record.
+fn name_of(path: &Path) -> Option<Name<'_>> {
+    let mut fields = path.file_name()?.to_str()?.split('.');
+    let boot = fields.next()?;
+    let mut identity = || {
+        Some(Identity {
+            pid: fields.next()?.parse().ok()?,
+            start: fields.next()?.parse().ok()?,
+        })
+    };
+    let (owner, root) = (identity()?, identity()?);
+    let complete = match fields.next()? {
+        "tree" => true,
+        "next" => false,
+        _ => return None,
+    };
+    fields.next().is_none().then_some(Name {
+        boot,
+        owner,
+        root,
+        complete,
+    })
+}
+
+/// Both systems name a boot with a UUID.
+fn is_boot(text: &str) -> bool {
+    text.len() == 36
+        && text
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
 }
