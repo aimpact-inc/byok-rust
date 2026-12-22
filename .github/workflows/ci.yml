@@ -42,5 +42,5 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
-      - run: cargo clippy --package byok-platform --all-targets --locked -- -D warnings
-      - run: cargo test --package byok-platform --locked
+      - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
+      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked
