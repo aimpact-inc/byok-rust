@@ -16,6 +16,7 @@ Copied unchanged from `packages/core/src/__tests__/` at the same commit.
 
 | File | Source folder | SHA-256 | Used by |
 | --- | --- | --- | --- |
+| `direct-channel-v1.json` | `golden/` | `46abb07fcf49a07082af51c2c0a49b6349e393b048f73907c35048b6c4c51a8e` | `direct_channel.rs` |
 | `rfc9180-a3-1-base.json` | `fixtures/` | `f9b1c97b26380502960f2a10286672c034dde51f5bacc7f6ddf81ce415b044a8` | `hpke.rs` |
 | `rust-hpke-interop-vectors.json` | `fixtures/` | `73f88ef304ac47f47d554655db5b4c02971066816821d1be71ad959620238c66` | `hpke.rs` |
 | `wycheproof-ecdh-secp256r1-ecpoint.json` | `fixtures/` | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` | `hpke.rs` |
