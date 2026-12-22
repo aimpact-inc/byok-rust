@@ -1,5 +1,7 @@
 //! Section 4 of the specification: the QR code, the sealed request and the signed confirmation.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::rand_core::CryptoRng;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,8 @@ use crate::hpke::{P256PrivateKey, P256PublicKey};
 pub const MAX_CLOCK_SKEW_MS: u64 = 300_000;
 
 const URI_PREFIX: &str = "byok-remote://v1/pair?";
+/// 16 bytes as base64url without padding.
+const SECRET_TEXT_BYTES: usize = 22;
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const REQUEST_CIPHERTEXT_BYTES: std::ops::RangeInclusive<usize> =
     256 + TAG_BYTES..=MAX_CONTENT_BYTES + 1024;
@@ -133,14 +137,22 @@ impl QrPayload {
 
     /// The text of the code. It contains the pairing secret.
     pub fn to_uri(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!(
-            "{URI_PREFIX}t={TRUST_MODE}&u={}&s={}&k={}&id={}&p={}",
+        let public = format!(
+            "{URI_PREFIX}t={TRUST_MODE}&u={}&s={}&k={}&id={}&p=",
             utf8_percent_encode(&self.host_url, URI_COMPONENT),
             Base64(self.host.signing_key().to_bytes()),
             Base64(self.host.kem_key().to_bytes()),
             self.host.id(),
-            Base64(*self.secret.as_bytes()),
-        ))
+        );
+        let mut secret = Zeroizing::new([0; SECRET_TEXT_BYTES]);
+        URL_SAFE_NO_PAD
+            .encode_slice(self.secret.as_bytes(), secret.as_mut_slice())
+            .expect("the buffer has the length of the text");
+        // The full size at once: a string that grows leaves its old memory behind.
+        let mut uri = Zeroizing::new(String::with_capacity(public.len() + secret.len()));
+        uri.push_str(&public);
+        uri.extend(secret.iter().copied().map(char::from));
+        uri
     }
 
     pub fn decode(uri: &str) -> Result<Self, Error> {

@@ -23,7 +23,9 @@ pub(super) struct Base64<const N: usize>(pub [u8; N]);
 
 impl<const N: usize> Base64<N> {
     pub fn decode(text: &str) -> Option<Self> {
-        URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok().map(Self)
+        let mut bytes = [0; N];
+        let length = URL_SAFE_NO_PAD.decode_slice(text, &mut bytes).ok()?;
+        (length == N).then_some(Self(bytes))
     }
 }
 
