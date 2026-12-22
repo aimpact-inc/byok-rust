@@ -461,12 +461,15 @@ pub fn redeem<'host>(
         return Err(Error::InvalidInput);
     }
     let now = Millis::try_from(now_ms)?;
-    // An answer that is too large must fail here, before the commit spends the secret.
+    // An answer that is too large or that the phone cannot read must fail here, before the commit
+    // spends the secret. The parser of the phone limits the depth.
     let receipt = PairingReceipt {
         committed_at_ms: Millis::MAX,
         host_metadata,
     };
-    pad(&to_json(&receipt), MAX_CONTENT_BYTES)?;
+    let content = to_json(&receipt);
+    pad(&content, MAX_CONTENT_BYTES)?;
+    serde_json::from_slice::<PairingReceipt>(&content).map_err(|_| Error::InvalidInput)?;
     if now_ms > expires_at_ms {
         return Err(Error::PairingExpired);
     }

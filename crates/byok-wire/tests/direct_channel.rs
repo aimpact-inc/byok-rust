@@ -399,7 +399,9 @@ fn metadata_that_the_phone_would_refuse_fails_before_the_commit() {
     let phone = phone_keys(&golden);
     let (request, _) =
         PendingPairing::start(&code, &phone, "Phone", NOW, &mut SeededRng(10, 0)).unwrap();
+    let deep = (0..127).fold(json!(1), |value, _| json!([value]));
     for (metadata, error) in [
+        (json!({ "deep": deep }), Error::InvalidInput),
         (json!({"name": "x".repeat(20 * 1024)}), Error::TooLarge),
         (json!({"a": [{"constructor": 1}]}), Error::InvalidInput),
     ] {
