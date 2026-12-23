@@ -33,6 +33,13 @@ macro_rules! payloads {
             /// Reads a payload that was stored without its frame.
             pub fn decode(message_type: MessageType, text: &str) -> Result<Self, PayloadError> {
                 let json = Json::parse(text).map_err(|error| Rule::Json(error.to_string()))?;
+                Self::from_json(message_type, json)
+            }
+
+            pub(super) fn from_json(
+                message_type: MessageType,
+                json: Json,
+            ) -> Result<Self, PayloadError> {
                 match message_type {
                     $(MessageType::$message_type => {
                         Box::<$payload>::read(json).map(Self::$message_type)
@@ -42,7 +49,11 @@ macro_rules! payloads {
 
             /// The bytes that a TypeScript sender makes of the same payload.
             pub fn encode(&self) -> String {
-                match self { $(Self::$message_type(payload) => payload.write(),)+ }.to_text()
+                self.to_json().to_text()
+            }
+
+            pub(super) fn to_json(&self) -> Json {
+                match self { $(Self::$message_type(payload) => payload.write(),)+ }
             }
         }
 

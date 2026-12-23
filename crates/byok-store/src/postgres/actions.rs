@@ -29,6 +29,7 @@ impl ActionStore for PostgresStore {
             body,
             wake,
             rows,
+            checks,
         } = &change;
         let (tenant, wake) = (tenant.as_str(), wake.map(signed).transpose()?);
         let mut client = self.client().await?;
@@ -46,7 +47,7 @@ impl ActionStore for PostgresStore {
                 one(&transaction, sql, values).await?;
             }
         }
-        put_rows(&transaction, tenant, &[], rows).await?;
+        put_rows(&transaction, tenant, checks, rows).await?;
         commit(transaction).await
     }
 

@@ -7,7 +7,7 @@
 //! What the Host does elsewhere is kept in [`actions`].
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
-//! in a [`Mailbox`].
+//! in a [`Mailbox`]. A [`MemberStore`] holds the public part of its membership.
 //!
 //! Contents that are too large for a row are [`blobs`].
 
@@ -20,6 +20,7 @@ pub mod devices;
 mod file_blobs;
 mod journal;
 mod mailbox;
+mod members;
 #[cfg(feature = "postgres")]
 mod postgres;
 pub mod runs;
@@ -29,6 +30,8 @@ mod sqlite;
 mod sqlite_journal;
 #[cfg(feature = "sqlite")]
 mod sqlite_mailbox;
+#[cfg(feature = "sqlite")]
+mod sqlite_members;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -36,6 +39,7 @@ pub mod testing;
 pub use file_blobs::FileBlobs;
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
+pub use members::MemberStore;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
 #[cfg(feature = "sqlite")]
@@ -44,6 +48,8 @@ pub use sqlite::SqliteStore;
 pub use sqlite_journal::SqliteJournal;
 #[cfg(feature = "sqlite")]
 pub use sqlite_mailbox::SqliteMailbox;
+#[cfg(feature = "sqlite")]
+pub use sqlite_members::SqliteMemberStore;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};

@@ -14,7 +14,7 @@ use crate::http::{Environment, Failure};
 use async_trait::async_trait;
 use byok_kernel::{Digest, TenantId};
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
-use byok_store::runs::RowChange;
+use byok_store::runs::{RowChange, RowCheck};
 use byok_store::{StoreError, Versioned};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -354,6 +354,7 @@ impl Record {
                 State::Ended { .. } => None,
             },
             rows,
+            checks: Vec::new(),
         })
     }
 
@@ -387,9 +388,11 @@ impl Actions {
     /// Carries a confirmed action out, and returns when its end is known or the action has run out
     /// of time. `rows` are those of the asker that say that it started, written in the same commit
     /// as the action.
+    /// `checks` are the ones that it only read, such as the rule that allowed the action. If one of
+    /// them changed before that commit, nothing starts. A later change stops nothing.
     ///
     /// After a [`StoreError`] the action can have started or not. [`StoreError::Conflict`] mostly
-    /// means that one of the rows changed and nothing was sent, but it can also come after the
+    /// means that one of these rows changed and nothing was sent, but it can also come after the
     /// action ran. The asker reads its rows again: if they say that it started, it did.
     ///
     /// Repeating the call is safe at any time: it tells what is known and sends nothing. Dropping
@@ -399,6 +402,7 @@ impl Actions {
         tenant: &TenantId,
         request: Request,
         rows: Vec<RowChange>,
+        checks: Vec<RowCheck>,
     ) -> Result<Progress, StartError> {
         if let Some(progress) = self.repeated(tenant, &request).await? {
             return Ok(progress);
@@ -429,6 +433,7 @@ impl Actions {
             state,
         };
         let change = record.change(None, rows).map_err(StoreError::Backend)?;
+        let change = ActionChange { checks, ..change };
         match self.store.commit_action(tenant, change).await {
             Ok(()) => {}
             Err(StoreError::Conflict) => {
