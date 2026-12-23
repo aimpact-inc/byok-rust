@@ -3,7 +3,7 @@
 //!
 //! This file has no test harness, because it is also `byok` itself: a copy with that name.
 //!
-//! With the real Codex, whose absolute path is `BYOK_TEST_CODEX`:
+//! With each real agent whose absolute path is in `BYOK_TEST_CODEX` or `BYOK_TEST_PI`:
 //!
 //! ```text
 //! cargo test --package byok-worker --test byok -- --ignored
@@ -25,6 +25,8 @@ use byok_kernel::run::{Home, Retry};
 use byok_wire::v9::terminal::Complete;
 use byok_wire::v9::{MessageType, Payload};
 use real::{CODEX, Rig};
+use serde_json::{Value, json};
+use stage::model::Model;
 use stage::{LONG, Stage};
 use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
@@ -36,6 +38,8 @@ use std::time::Duration;
 use support::server::Coordinator;
 use support::{PRODUCT, offer_payload, run_id, tenant};
 use tokio::time::{Instant, sleep};
+
+const PI: &str = "BYOK_TEST_PI";
 
 fn main() -> ExitCode {
     let own = std::env::current_exe().unwrap();
@@ -49,11 +53,21 @@ fn main() -> ExitCode {
     let is_real = std::env::args().any(|argument| argument == "--ignored");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     if is_real {
-        runtime.block_on(a_task_of_codex_comes_back_to_the_host());
+        let programs = [CODEX.variable, PI].map(std::env::var_os);
+        assert!(programs.iter().any(Option::is_some), "no agent is named");
+        let [codex, pi] = programs;
+        if codex.is_some() {
+            runtime.block_on(a_task_of_codex_comes_back_to_the_host());
+            println!("ok codex");
+        }
+        if let Some(program) = pi {
+            runtime.block_on(a_task_of_pi_comes_back_to_the_host(Path::new(&program)));
+            println!("ok pi");
+        }
     } else {
         runtime.block_on(a_device_works_stops_and_goes_on());
+        println!("ok");
     }
-    println!("ok");
     ExitCode::SUCCESS
 }
 
@@ -105,16 +119,27 @@ impl Device {
 
     async fn pair(&self, coordinator: &Coordinator) -> String {
         let code = coordinator.host.code("a").await;
-        let input = self.place.join("code");
-        fs::write(&input, &code).unwrap();
         let pair = ["pair", &coordinator.server, "--product", PRODUCT];
-        let mut pair = self.command(&BTreeMap::new(), &pair);
-        let mut pairing = pair.stdin(File::open(input).unwrap()).spawn().unwrap();
-        assert_eq!(self.exit(&mut pairing).await, 0);
-        assert!(!self.log().contains(&code), "{}", self.log());
+        self.tell(&pair, &code).await;
+        self.said("Paired as device ")
+    }
+
+    /// Runs a command that asks for a secret.
+    async fn tell(&self, arguments: &[&str], secret: &str) {
+        let input = self.place.join("input");
+        fs::write(&input, secret).unwrap();
+        let mut command = self.command(&BTreeMap::new(), arguments);
+        let input = File::open(input).unwrap();
+        let mut process = command.stdin(input).spawn().unwrap();
+        assert_eq!(self.exit(&mut process).await, 0, "{}", self.log());
+        assert!(!self.log().contains(secret), "{}", self.log());
+    }
+
+    /// The word after `label`.
+    fn said(&self, label: &str) -> String {
         let log = self.log();
-        let id = log.split("Paired as device ").nth(1).unwrap();
-        id.split_whitespace().next().unwrap().to_owned()
+        let rest = log.split(label).nth(1).unwrap();
+        rest.split_whitespace().next().unwrap().to_owned()
     }
 
     async fn exit(&self, process: &mut Child) -> i32 {
@@ -151,9 +176,9 @@ impl Device {
     }
 }
 
-async fn submit(coordinator: &Coordinator, device: &str, run: &str, agent: &str, prompt: &str) {
+async fn submit(coordinator: &Coordinator, device: &str, run: &str, target: &Value, prompt: &str) {
     let mut offer = offer_payload("agent");
-    offer["target"]["harnessId"] = agent.into();
+    offer["target"] = target.clone();
     offer["instruction"] = prompt.into();
     let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
     let Payload::TaskOffer(offer) = offer.unwrap() else {
@@ -169,6 +194,10 @@ async fn submit(coordinator: &Coordinator, device: &str, run: &str, agent: &str,
     };
     let submitted = coordinator.host.app.submit(&tenant("a"), work).await;
     submitted.unwrap();
+}
+
+fn target(agent: &str, selection: &Value) -> Value {
+    json!({"lane": "harness", "harnessId": agent, "selection": selection})
 }
 
 /// What the Host keeps of the completed tasks, in their order.
@@ -203,9 +232,10 @@ async fn a_device_works_stops_and_goes_on() {
     let mut unpaired = device.command(&first.env(), &["run"]).spawn().unwrap();
     assert_eq!(device.exit(&mut unpaired).await, 3);
     let id = device.pair(&coordinator).await;
+    let scripted = target("scripted", &json!({"mode": "device-default"}));
 
     let mut running = device.command(&first.env(), &["run"]).spawn().unwrap();
-    submit(&coordinator, &id, "short", "scripted", "hello").await;
+    submit(&coordinator, &id, "short", &scripted, "hello").await;
     let outcome = device.outcome(&coordinator, "short").await;
     assert!(outcome.starts_with("Completed"), "{outcome}");
     assert_eq!(answers(&coordinator), ["hello"]);
@@ -219,7 +249,7 @@ async fn a_device_works_stops_and_goes_on() {
 
     // A task that is at work is over with the device, and the Host knows it at once.
     let mut running = device.command(&second.env(), &["run"]).spawn().unwrap();
-    submit(&coordinator, &id, "endless", "scripted", "endless").await;
+    submit(&coordinator, &id, "endless", &scripted, "endless").await;
     second.until("the agent is up", || second.is_up("agent"));
     assert_eq!(device.stop(&mut running).await, 0, "{}", device.log());
     second.assert_gone();
@@ -229,7 +259,7 @@ async fn a_device_works_stops_and_goes_on() {
     assert!(outcome.contains("retryable: false"), "{outcome}");
 
     // Offered while no device runs.
-    submit(&coordinator, &id, "later", "scripted", "again").await;
+    submit(&coordinator, &id, "later", &scripted, "again").await;
     let mut running = device.command(&third.env(), &["run"]).spawn().unwrap();
     let outcome = device.outcome(&coordinator, "later").await;
     assert!(outcome.starts_with("Completed"), "{outcome}");
@@ -247,22 +277,57 @@ async fn a_device_works_stops_and_goes_on() {
 }
 
 async fn a_task_of_codex_comes_back_to_the_host() {
-    let coordinator = Coordinator::start().await;
     let rig = Rig::new(&CODEX);
     let device = Device::new(&rig.stage.path("device"), real::PROGRAM);
-    let id = device.pair(&coordinator).await;
     let launch = rig.launch();
-    let agent = format!("codex={}", launch.executable.unwrap().display());
-    let run = ["run", "--agent", &agent];
-    let mut running = device.command(&launch.env, &run).spawn().unwrap();
-    submit(&coordinator, &id, "real", CODEX.id, "[[say hi]]").await;
-    let outcome = device.outcome(&coordinator, "real").await;
-    assert!(
-        outcome.starts_with("Completed"),
-        "{outcome}: {}",
-        device.log()
-    );
-    assert_eq!(answers(&coordinator), ["hi"]);
+    let target = target(CODEX.id, &json!({"mode": "device-default"}));
+    let program = launch.executable.unwrap();
+    says_hi(&device, &launch.env, CODEX.id, &program, &target).await;
     assert_eq!(rig.model.asked().len(), 1);
+}
+
+async fn a_task_of_pi_comes_back_to_the_host(program: &Path) {
+    const KEY: &str = "sk-test-1111";
+    let place = tempfile::tempdir().unwrap();
+    let stage = Stage(stage::real(place.path()));
+    fs::create_dir_all(stage.path("tmp")).unwrap();
+    let model = Model::start();
+    let device = Device::new(&stage.path("device"), real::PROGRAM);
+    let url = model.url("");
+    let service = ["provider", "set", "mine", "--url", &url];
+    let speaks = ["--protocol", "anthropic-messages", "--model", "test-model"];
+    let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
+    device
+        .tell(&[&service[..], &speaks, &limits].concat(), KEY)
+        .await;
+    let profile = json!({
+        "profileRef": "mine",
+        "profileRevision": device.said("Revision: "),
+        "profileHash": device.said("Hash: "),
+        "requiredCapabilities": [],
+    });
+    let selection = json!({"mode": "byok-profile", "providerProfile": profile});
+    let (env, target) = (stage.env(), target("pi", &selection));
+    says_hi(&device, &env, "pi", program, &target).await;
+    assert_eq!(model.asked().len(), 1);
+}
+
+async fn says_hi(
+    device: &Device,
+    env: &BTreeMap<OsString, OsString>,
+    agent: &str,
+    program: &Path,
+    target: &Value,
+) {
+    let coordinator = Coordinator::start().await;
+    let id = device.pair(&coordinator).await;
+    let agent = format!("{agent}={}", program.display());
+    let run = ["run", "--agent", &agent];
+    let mut running = device.command(env, &run).spawn().unwrap();
+    submit(&coordinator, &id, "real", target, "[[say hi]]").await;
+    let outcome = device.outcome(&coordinator, "real").await;
+    let log = device.log();
+    assert!(outcome.starts_with("Completed"), "{outcome}: {log}");
+    assert_eq!(answers(&coordinator), ["hi"]);
     assert_eq!(device.stop(&mut running).await, 0, "{}", device.log());
 }
