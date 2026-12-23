@@ -164,16 +164,19 @@ pub async fn lanes<S: RunStore>(open: impl AsyncFn() -> S) {
             .unwrap();
     }
     assert_eq!(offers(&store, "a").await, ["w.1", "r.1", "t.1"]);
-    // The end of a run starts the next one of its own lane, and no other.
-    for (id, started) in [("r", "s.1"), ("w", "x.1")] {
+    // The end of a run starts the next one of its own lane, and nothing when none waits there.
+    for (id, offered) in [
+        ("t", &["w.1", "r.1", "t.1"][..]),
+        ("r", &["w.1", "r.1", "t.1", "s.1"]),
+        ("w", &["w.1", "r.1", "t.1", "s.1", "x.1"]),
+    ] {
         for command in [claim("codex"), complete()] {
             report(&store, &tenant, &attempt(&format!("{id}.1")), command, 1)
                 .await
                 .unwrap();
         }
-        assert_eq!(offers(&store, "a").await.last().unwrap(), started);
+        assert_eq!(offers(&store, "a").await, offered, "after {id}");
     }
-    assert_eq!(offers(&store, "a").await.len(), 5);
     // Another lane is another request.
     let reused = submit(&store, &tenant, submission("t"), "".into(), 0).await;
     assert!(matches!(reused, Err(RunError::IdReused)), "{reused:?}");
