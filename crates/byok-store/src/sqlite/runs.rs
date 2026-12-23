@@ -325,12 +325,12 @@ impl RunStore for SqliteStore {
             .await
     }
 
-    async fn next_wake(&self, after: u64) -> Result<Option<u64>, StoreError> {
+    async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
         self.database
             .run(move |connection| {
-                let sql = "SELECT wake FROM runs WHERE wake > ?1 ORDER BY wake LIMIT 1";
+                let sql = "SELECT wake FROM runs WHERE wake IS NOT NULL ORDER BY wake LIMIT 1";
                 let mut statement = connection.prepare_cached(sql)?;
-                Ok(statement.query_row([after], |row| row.get(0)).optional()?)
+                Ok(statement.query_row([], |row| row.get(0)).optional()?)
             })
             .await
     }

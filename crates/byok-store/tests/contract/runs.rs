@@ -6,11 +6,12 @@ use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Change, Command, Conclusion, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, RunId};
 use byok_store::runs::{
-    Due, Join, Joined, RowChange, RunError, RunStore, Step, apply, execute, report, submit,
+    Due, Join, JoinError, Joined, RowChange, RunError, RunStore, Step, apply, execute, report,
+    submit,
 };
 use byok_store::{Applied, ExecuteError, StoreError, Versioned};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinSet;
 
 fn run_id(id: &str) -> RunId {
@@ -160,9 +161,27 @@ pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(store.request(&foreign, &run_id("r")).await.unwrap(), None);
     let open_run = store.open_run(&foreign, &installation()).await.unwrap();
     assert_eq!(open_run, None);
-    // The same names in another tenant are another run in another queue.
-    let accepted = submit(&store, &foreign, submission("r"), "other".into(), 0).await;
-    assert_eq!(accepted.unwrap(), Applied::Committed);
+    // The same names in another tenant are other runs in another queue.
+    for id in ["r", "s"] {
+        let accepted = submit(&store, &foreign, submission(id), "other".into(), 0).await;
+        assert_eq!(accepted.unwrap(), Applied::Committed);
+    }
+    assert_eq!(offers(&store, "b").await, ["r.1"]);
+
+    // The next run is one of the same tenant, also when another tenant has one at an earlier place.
+    let owner = tenant("a");
+    for id in ["gone", "t"] {
+        submit(&store, &owner, submission(id), "".into(), 0)
+            .await
+            .unwrap();
+    }
+    let cancel = || Command::Cancel { reason: "x".into() };
+    for id in ["gone", "r"] {
+        execute(&store, &owner, &run_id(id), cancel(), 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(offers(&store, "a").await, ["r.1", "t.1"]);
     assert_eq!(offers(&store, "b").await, ["r.1"]);
 }
 
@@ -237,48 +256,78 @@ pub async fn due_in_order<S: RunStore>(open: impl AsyncFn() -> S) {
         found.extend(page.iter().map(|due| format!("{}{}", due.tenant, due.run)));
     }
     assert_eq!(found, ["ar", "at", "br"]);
-    assert_eq!(store.next_wake(0).await.unwrap(), Some(1005));
-    assert_eq!(store.next_wake(1005).await.unwrap(), Some(1007));
-    assert_eq!(store.next_wake(1007).await.unwrap(), None);
+    // A time that has passed still counts, until the run was woken.
+    assert_eq!(store.next_wake().await.unwrap(), Some(1005));
+    for (name, id) in [("a", "r"), ("a", "t"), ("b", "r")] {
+        execute(&store, &tenant(name), &run_id(id), Command::Wake, 1006)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.next_wake().await.unwrap(), Some(1007));
 }
 
-/// Counts the runs that ended in a row of its own, and asks for one more run in the same queue and
-/// one in another.
+/// Counts the runs that ended in a row of its own. It can also ask for one more run in the same
+/// queue and one in another.
 struct Counter<'a> {
     store: &'a dyn RunStore,
-    /// Another writer changes the row between the first read and the commit.
-    raced: AtomicBool,
+    submits: bool,
+    /// Another counter wins this many races: it commits between the read and the commit of this one.
+    /// Its run has a queue of its own, so nothing but the row can tell of it. In the last race it
+    /// also submits.
+    races: AtomicUsize,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct Full;
+
+const FULL: usize = 5;
 
 impl Counter<'_> {
     async fn count(&self) -> Option<Versioned<String>> {
         let row = self.store.load_row(&tenant("a"), "counter", "ended").await;
         row.unwrap()
     }
+
+    async fn lose(&self, race: usize) {
+        let winner = Counter {
+            store: self.store,
+            submits: race == 1,
+            races: AtomicUsize::new(0),
+        };
+        let mut other = submission(&format!("other-{race}"));
+        other.agent = AgentId::new("agent-3").unwrap();
+        let (id, tenant) = (other.id.clone(), tenant("a"));
+        submit(self.store, &tenant, other, "".into(), 2)
+            .await
+            .unwrap();
+        let cancel = Command::Cancel { reason: "x".into() };
+        let step = Step::Execute(id, cancel);
+        let won = apply(self.store, &tenant, step, 2, &winner).await;
+        assert_eq!(won.unwrap(), Applied::Committed);
+    }
 }
 
 #[async_trait]
 impl Join for Counter<'_> {
-    async fn join(&self, change: &Change) -> Result<Joined, StoreError> {
+    type Refusal = Full;
+
+    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Full>> {
         assert!(change.runs.iter().any(|run| run.conclusion().is_some()));
         let row = self.count().await;
         let count = row.as_ref().map_or(0, |row| row.value.parse().unwrap());
-        if !self.raced.swap(true, Ordering::Relaxed) {
-            let other = Counter {
-                store: self.store,
-                raced: AtomicBool::new(true),
-            };
-            let submitted = submission("other");
-            let store = self.store;
-            submit(store, &tenant("a"), submitted, "".into(), 2)
-                .await
-                .unwrap();
-            let cancel = Command::Cancel { reason: "x".into() };
-            let step = Step::Execute(run_id("other"), cancel);
-            apply(store, &tenant("a"), step, 2, &other).await.unwrap();
+        if count == FULL {
+            return Err(JoinError::Refused(Full));
+        }
+        let races = self.races.load(Ordering::Relaxed);
+        if races > 0 {
+            self.races.store(races - 1, Ordering::Relaxed);
+            // The winner calls this function, so its future needs a place of its own.
+            Box::pin(self.lose(races)).await;
         }
         let mut elsewhere = submission(&format!("elsewhere-{count}"));
         elsewhere.agent = AgentId::new("agent-2").unwrap();
+        let next = submission(&format!("next-{count}"));
+        let submissions = [(next, "".into()), (elsewhere, "".into())];
         Ok(Joined {
             rows: vec![RowChange {
                 area: "counter".into(),
@@ -286,10 +335,7 @@ impl Join for Counter<'_> {
                 expected: row.map(|row| row.revision),
                 body: (count + 1).to_string(),
             }],
-            submissions: vec![
-                (submission(&format!("next-{count}")), "".into()),
-                (elsewhere, "".into()),
-            ],
+            submissions: submissions.into_iter().filter(|_| self.submits).collect(),
         })
     }
 }
@@ -301,36 +347,95 @@ pub async fn joined_rows<S: RunStore>(open: impl AsyncFn() -> S) {
     submit(&store, &tenant, submission("r"), "".into(), 0)
         .await
         .unwrap();
-    for command in [
-        claim("codex"),
-        attempt::Command::Start { by: installation() },
-    ] {
-        report(&store, &tenant, &attempt("r.1"), command, 1)
-            .await
-            .unwrap();
-    }
+    report(&store, &tenant, &attempt("r.1"), claim("codex"), 1)
+        .await
+        .unwrap();
     let counter = Counter {
         store: &store,
-        raced: AtomicBool::new(false),
+        submits: true,
+        races: AtomicUsize::new(3),
     };
     let step = Step::Report(attempt("r.1"), complete());
     for expected in [Applied::Committed, Applied::Replayed] {
         let applied = apply(&store, &tenant, step.clone(), 3, &counter).await;
         assert_eq!(applied.unwrap(), expected);
     }
-    // The race was lost once. The row counts both ends, and nothing of the lost try is left.
+    // The first race was about a new row, the second about its revision, and the third also about
+    // the names of the new runs. The row counts all four ends.
     let row = counter.count().await.unwrap();
-    assert_eq!((row.revision, row.value.as_str()), (2, "2"));
-    assert_eq!(
-        offers(&store, "a").await,
-        ["r.1", "elsewhere-0.1", "next-0.1"]
-    );
-    for (id, offered) in [("next-0", true), ("next-1", false), ("elsewhere-1", false)] {
+    assert_eq!((row.revision, row.value.as_str()), (4, "4"));
+    let mut offers = offers(&store, "a").await;
+    offers.retain(|id| !id.starts_with("other"));
+    assert_eq!(offers, ["r.1", "elsewhere-2.1", "next-2.1"]);
+    // Nothing of a lost try is left.
+    for (id, phase) in [
+        ("next-0", None),
+        ("next-1", None),
+        ("next-2", Some(Phase::Offered)),
+        ("next-3", Some(Phase::Queued)),
+        ("elsewhere-3", Some(Phase::Queued)),
+    ] {
         let run = store.load_run(&tenant, &run_id(id)).await.unwrap();
-        assert_eq!(run.unwrap().phase() == &Phase::Offered, offered, "{id}");
+        assert_eq!(run.map(|run| run.phase().clone()), phase, "{id}");
     }
     let foreign = store
         .load_row(&super::tenant("b"), "counter", "ended")
         .await;
     assert_eq!(foreign.unwrap(), None);
+
+    // The fifth end fills the counter, and the sixth is refused with its run.
+    for (id, end) in [("next-2", true), ("next-3", false)] {
+        let before = store.load_run(&tenant, &run_id(id)).await.unwrap();
+        let cancel = Command::Cancel { reason: "x".into() };
+        let step = Step::Execute(run_id(id), cancel);
+        let result = apply(&store, &tenant, step, 4, &counter).await;
+        if end {
+            assert_eq!(result.unwrap(), Applied::Committed);
+        } else {
+            assert!(matches!(result, Err(RunError::JoinRefused(Full))));
+            let after = store.load_run(&tenant, &run_id(id)).await.unwrap();
+            assert_eq!(after, before);
+        }
+    }
+}
+
+/// Reads scopes while another connection starts and ends the runs in them.
+pub async fn one_moment<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    const RUNS: usize = 60;
+    let (writer, reader) = (open().await, open().await);
+    let current = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let (watched, stop) = (current.clone(), done.clone());
+    let reads = tokio::spawn(async move {
+        let mut reads = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let id = run_id(&format!("r{}", watched.load(Ordering::Relaxed)));
+            let scope = reader.scope(&tenant("a"), &id, None).await.unwrap();
+            let Some(scope) = scope else { continue };
+            let phase = scope.run.phase();
+            let holds = !matches!(phase, Phase::Queued | Phase::Ended { .. });
+            let holder = scope.queue.value.holder.as_ref();
+            assert_eq!(holder == Some(&id), holds, "{scope:?}");
+            let attempt = scope.attempt.as_ref().map(|found| found.value.phase());
+            let offered = matches!(attempt, Some(attempt::Phase::Offered));
+            assert_eq!(offered, phase == &Phase::Offered, "{scope:?}");
+            reads += 1;
+        }
+        reads
+    });
+    for number in 0..RUNS {
+        current.store(number, Ordering::Relaxed);
+        let id = format!("r{number}");
+        let first = attempt(&format!("{id}.1"));
+        submit(&writer, &tenant("a"), submission(&id), "".into(), 0)
+            .await
+            .unwrap();
+        for command in [claim("codex"), complete()] {
+            report(&writer, &tenant("a"), &first, command, 1)
+                .await
+                .unwrap();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    assert!(reads.await.unwrap() > RUNS);
 }

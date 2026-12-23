@@ -99,6 +99,12 @@ async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
     contract::runs::joined_rows(async || open(&dir)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_reads_one_moment() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::one_moment(async || open(&dir)).await;
+}
+
 #[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();

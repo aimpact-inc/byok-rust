@@ -37,11 +37,15 @@ impl Host {
     }
 
     async fn submit(&self, tenant_id: &str, run: &str, agent: &str, now: u64) {
+        self.submit_for(100, tenant_id, run, agent, now).await;
+    }
+
+    async fn submit_for(&self, wait: u64, tenant_id: &str, run: &str, agent: &str, now: u64) {
         let submission = Submission {
             id: run_id(run),
             installation: installation(),
             agent: AgentId::new(agent).unwrap(),
-            wait: 100,
+            wait,
             retry: Retry {
                 delays: vec![10],
                 failures: false,
@@ -115,14 +119,14 @@ async fn the_clock_starts_retries_and_ends_what_nobody_claimed() {
     host.submit("b", "r", "agent-1", 2).await;
     host.report("b", "r.1", claim(), 3).await.unwrap();
     host.report("a", "r.1", busy(), 5).await.unwrap();
-    assert_eq!(host.runs.next_wake(5).await.unwrap(), Some(15));
+    assert_eq!(host.runs.next_wake().await.unwrap(), Some(15));
 
     assert_eq!(host.runs.advance(14).await.unwrap().len(), 0);
     assert_eq!(host.phase("a", "r").await, Phase::Waiting { until: 15 });
     host.runs.advance(15).await.unwrap();
     assert_eq!(host.phase("a", "r").await, Phase::Offered);
     // `s` waited all the time behind `r`, whose deadline comes first.
-    assert_eq!(host.runs.next_wake(15).await.unwrap(), Some(100));
+    assert_eq!(host.runs.next_wake().await.unwrap(), Some(100));
     host.runs.advance(100).await.unwrap();
     assert_eq!(host.phase("a", "r").await, ended(Conclusion::Expired));
     assert_eq!(host.phase("a", "s").await, Phase::Offered);
@@ -134,7 +138,7 @@ async fn the_clock_starts_retries_and_ends_what_nobody_claimed() {
     assert_eq!(host.phase("a", "s").await, ended(Conclusion::Expired));
     // Work that was claimed in time goes on.
     assert_eq!(host.phase("b", "r").await, Phase::Working);
-    assert_eq!(host.runs.next_wake(0).await.unwrap(), None);
+    assert_eq!(host.runs.next_wake().await.unwrap(), None);
     assert_eq!(
         host.mail("a").await,
         [
@@ -166,7 +170,43 @@ async fn one_broken_run_stops_no_other_run() {
     let failed: Vec<_> = failed.iter().map(|(due, _)| due.run.as_str()).collect();
     assert_eq!(failed, ["r00", "r63"]);
     assert_eq!(host.phase("a", "r69").await, ended(Conclusion::Expired));
-    assert_eq!(host.runs.next_wake(100).await.unwrap(), None);
+    // They stay due.
+    assert_eq!(host.runs.next_wake().await.unwrap(), Some(100));
+}
+
+#[tokio::test]
+async fn work_that_is_already_due_is_not_forgotten() {
+    let host = Host::open();
+    host.submit("a", "r", "agent-1", 0).await;
+    host.report("a", "r.1", busy(), 5).await.unwrap();
+    // Another request arrives in the moment of the retry, before the clock ran.
+    host.submit("a", "s", "agent-2", 15).await;
+    assert_eq!(host.runs.next_wake().await.unwrap(), Some(15));
+    host.runs.advance(15).await.unwrap();
+    assert_eq!(host.phase("a", "r").await, Phase::Offered);
+
+    // `t` gets the queue only after its deadline.
+    host.submit("a", "t", "agent-1", 16).await;
+    host.report("a", "r.2", claim(), 17).await.unwrap();
+    host.report("a", "s.1", claim(), 17).await.unwrap();
+    let interrupted = attempt::Command::Settle {
+        by: installation(),
+        executor: Some(Executor::new("codex").unwrap()),
+        report: Report::Interrupted,
+    };
+    host.report("a", "r.2", interrupted, 200).await.unwrap();
+    // `u` may not wait at all.
+    host.submit_for(0, "a", "u", "agent-3", 200).await;
+    for run in ["t", "u"] {
+        assert_eq!(host.phase("a", run).await, Phase::Waiting { until: 200 });
+    }
+    let wake = host.runs.next_wake().await.unwrap();
+    assert!(wake.is_some_and(|wake| wake <= 200), "{wake:?}");
+    host.runs.advance(200).await.unwrap();
+    for run in ["t", "u"] {
+        assert_eq!(host.phase("a", run).await, ended(Conclusion::Expired));
+    }
+    assert_eq!(host.runs.next_wake().await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -209,4 +249,12 @@ async fn a_revoked_installation_leaves_no_open_run() {
     let offers = ["offer r.1", "offer u.1", "offer v.1", "cancel v.1 user"];
     assert_eq!(host.mail("a").await, offers);
     assert_eq!(host.phase("b", "r").await, Phase::Offered);
+
+    // A damaged store lists a run that ended. That is an error and not an endless loop.
+    let control = rusqlite::Connection::open(host.dir.path().join("byok.sqlite")).unwrap();
+    let damage = "UPDATE runs SET queued_at = 9 WHERE tenant = 'a' AND id = 'r'";
+    assert_eq!(control.execute(damage, []).unwrap(), 1);
+    let (tenant, installation) = (tenant("a"), installation());
+    let endless = host.runs.retire(&tenant, &installation, "revoked", 4).await;
+    assert!(matches!(endless, Err(RunError::Store(_))), "{endless:?}");
 }
