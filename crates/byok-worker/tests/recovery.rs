@@ -9,7 +9,7 @@ mod stage;
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_kernel::attempt::Report;
 use desk::Desk;
-use stage::{LONG, PROMPTS, STAGE, Stage};
+use stage::{PROMPTS, STAGE, Stage};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -175,7 +175,7 @@ fn an_offer_waits_while_an_orphan_is_not_proven_ended() {
     });
     let why = fs::read_to_string(stage.path("why")).unwrap();
     assert!(why.contains("cannot be read"), "{why}");
-    sleep(LONG / 60);
+    sleep(Duration::from_secs(3));
     assert!(device.try_wait().unwrap().is_none());
     assert!(!desk::of(&stage, "next").0.exists());
 

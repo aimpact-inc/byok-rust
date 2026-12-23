@@ -6,13 +6,10 @@ mod desk;
 mod stage;
 
 use byok_device::executions::Workspaces;
-use byok_device::restart::RestartNeeded;
 use byok_kernel::attempt::Report;
 use byok_kernel::device::Message;
-use byok_runtime::open;
 use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
 use stage::{LONG, PROMPTS, Stage};
-use std::fs;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
@@ -160,6 +157,8 @@ async fn an_admission_that_ends_too_late_or_declines_keeps_nothing() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_worker_that_is_not_proven_ended_asks_for_a_restart() {
+    use byok_device::restart::RestartNeeded;
+    use std::fs;
     let (_directory, stage) = stage();
     let homes = desk::root(&stage).recover().await;
     let mut restart = homes.restart_needed();
@@ -168,7 +167,7 @@ async fn a_lost_worker_that_is_not_proven_ended_asks_for_a_restart() {
     fs::create_dir(&lost.0).unwrap();
     let launch = lost.launch();
     let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-    let session = open(&runtimes[0], launch).await.unwrap();
+    let session = byok_runtime::open(&runtimes[0], launch).await.unwrap();
     // Nobody can say any more whom the worker had started.
     stage::freeze(&lost.pid("worker"));
     let agent = format!(".{}.", lost.pid("agent"));
