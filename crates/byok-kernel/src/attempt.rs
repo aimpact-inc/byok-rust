@@ -278,7 +278,7 @@ impl Attempt {
                 }
             }
             Phase::Claimed { executor: holder } => {
-                same_executor(Some(holder), executor.as_ref())?;
+                check_claim(Some(holder), executor.as_ref())?;
                 match report {
                     Report::Completed { .. } => return Err(Refusal::NotStarted),
                     Report::Declined { .. } => return Err(Refusal::AlreadyClaimed),
@@ -287,7 +287,7 @@ impl Attempt {
                 Settlement::Installation { executor, report }
             }
             Phase::Running { executor: holder } => {
-                same_executor(Some(holder), executor.as_ref())?;
+                check_claim(Some(holder), executor.as_ref())?;
                 if matches!(report, Report::Declined { .. }) {
                     return Err(Refusal::AlreadyClaimed);
                 }
@@ -297,9 +297,7 @@ impl Attempt {
                 executor: holder,
                 reason,
             } => {
-                if holder.is_some() {
-                    same_executor(holder.as_ref(), executor.as_ref())?;
-                }
+                check_claim(holder.as_ref(), executor.as_ref())?;
                 Settlement::Host {
                     executor: holder.clone(),
                     reason: reason.clone(),
@@ -307,16 +305,20 @@ impl Attempt {
                 }
             }
             Phase::Settled { settlement } => {
-                let recorded = match settlement {
-                    Settlement::Installation { report, .. } => Some(report),
-                    Settlement::Host { late_report, .. } => late_report.as_ref(),
-                    Settlement::Retired { .. } => None,
+                let (holder, recorded) = match settlement {
+                    Settlement::Installation { executor, report } => (executor, Some(report)),
+                    Settlement::Host {
+                        executor,
+                        late_report,
+                        ..
+                    } => (executor, late_report.as_ref()),
+                    Settlement::Retired { .. } => return Err(Refusal::AlreadySettled),
                 };
-                return if recorded == Some(&report) {
-                    Ok(Decision::Replay)
-                } else {
-                    Err(Refusal::AlreadySettled)
-                };
+                if recorded != Some(&report) {
+                    return Err(Refusal::AlreadySettled);
+                }
+                check_claim(holder.as_ref(), executor.as_ref())?;
+                return Ok(Decision::Replay);
             }
         };
         Ok(self.commit(Phase::Settled { settlement }))
@@ -380,8 +382,9 @@ impl Attempt {
     }
 }
 
-fn same_executor(holder: Option<&Executor>, echoed: Option<&Executor>) -> Result<(), Refusal> {
-    if holder == echoed {
+fn check_claim(holder: Option<&Executor>, echoed: Option<&Executor>) -> Result<(), Refusal> {
+    // Without a claim, an echoed executor is not evidence of ownership.
+    if holder.is_none() || holder == echoed {
         Ok(())
     } else {
         Err(Refusal::ExecutorMismatch)

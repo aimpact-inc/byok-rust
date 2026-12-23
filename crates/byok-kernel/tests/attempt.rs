@@ -144,6 +144,40 @@ fn applying_a_command_twice_writes_once() {
 }
 
 #[test]
+fn replaying_a_report_requires_the_same_claim_as_its_first_delivery() {
+    let (_, edges) = edges();
+    for (before, applied, after) in edges {
+        let recorded = match applied {
+            Command::Settle { report, .. } => Some(report),
+            Command::Retire { .. } => None,
+            Command::Claim { .. } | Command::Start { .. } | Command::Cancel { .. } => continue,
+        };
+        for command in commands() {
+            let Command::Settle {
+                by, report: echoed, ..
+            } = &command
+            else {
+                continue;
+            };
+            if by != before.installation() {
+                continue;
+            }
+            let expected = if recorded.as_ref() == Some(echoed) {
+                // Settlement must preserve which executors could have sent this report.
+                before.decide(command.clone()).map(|_| Decision::Replay)
+            } else {
+                Err(Refusal::AlreadySettled)
+            };
+            assert_eq!(
+                after.decide(command.clone()),
+                expected,
+                "{after:?} {command:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_longest_history_has_max_commits() {
     let (_, edges) = edges();
     let mut frontier = HashSet::from([offered()]);
