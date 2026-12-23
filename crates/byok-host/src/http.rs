@@ -126,7 +126,7 @@ impl fmt::Debug for App {
     }
 }
 
-/// Every body but a batch of messages.
+/// Every body but a list, such as a batch of messages.
 const SMALL_BODY: usize = 16 * 1024;
 
 impl App {

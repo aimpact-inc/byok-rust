@@ -30,7 +30,7 @@ byok-device.workspace = true
 byok-platform.workspace = true
 byok-runtime = { workspace = true, features = ["testing"] }
 byok-store = { path = "../byok-store", features = ["files", "sqlite"] }
-getrandom = { version = "0.4", features = ["sys_rng"] }
+getrandom = { workspace = true, features = ["sys_rng"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true

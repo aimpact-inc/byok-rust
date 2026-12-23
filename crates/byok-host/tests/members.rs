@@ -383,7 +383,6 @@ async fn what_is_stored_never_changes() {
 #[tokio::test]
 async fn a_rotation_and_a_shred_end_what_was_wrapped_before() {
     let mut stage = Stage::approved().await;
-    stage.product("chain", &stage.entries(0)).await;
     let key = ScopeKey::generate(&mut UnwrapErr(SysRng));
     let old = stage.member.bundle();
     let put = write_list("packages", &[package(&key, 1, &old, &stage.client)]);
