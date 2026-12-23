@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::{sleep, timeout};
 
 fn attempt() -> AttemptId {
@@ -351,6 +351,12 @@ impl Device {
     }
 }
 
+async fn next_trouble(trouble: &mut watch::Receiver<String>) -> String {
+    let changed = timeout(Duration::from_secs(60), trouble.changed()).await;
+    changed.expect("no trouble").unwrap();
+    trouble.borrow_and_update().clone()
+}
+
 /// The state of an execution whose worker runs.
 fn running() -> Execution {
     let runner = Runner {
@@ -547,8 +553,7 @@ async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     let mut trouble = device.executions.trouble();
     device.claim().await;
     for _ in 0..3 {
-        trouble.changed().await.unwrap();
-        let trouble = trouble.borrow_and_update().clone();
+        let trouble = next_trouble(&mut trouble).await;
         assert_eq!(trouble, StillRunning("scripted".into()).to_string());
     }
     assert_eq!(device.script.log(), ["not started", "failed"]);
@@ -574,11 +579,7 @@ async fn a_panic_is_reported_and_releases_nothing() {
             let cancelled = device.executions.cancel(&attempt()).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
-        timeout(Duration::from_secs(60), trouble.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let reported = trouble.borrow_and_update().clone();
+        let reported = next_trouble(&mut trouble).await;
         assert!(reported.contains("attempt-1"), "{call}: {reported}");
         assert!(reported.contains("panicked"), "{call}: {reported}");
         if call == "start" {
