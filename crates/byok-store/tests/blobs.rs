@@ -75,6 +75,12 @@ async fn one_blob_and_all_blobs_of_a_tenant_have_a_limit() {
 }
 
 #[tokio::test]
+async fn a_removal_takes_the_copy_that_it_looked_at() {
+    let dir = TempDir::new().unwrap();
+    contract::removal(open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_tenant_does_not_see_the_blobs_of_another() {
     let dir = TempDir::new().unwrap();
     contract::tenant_isolation(open(&dir)).await;
