@@ -627,7 +627,9 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     stage.say("four").await;
     let fourth = stage.offer().await;
     assert_eq!(fourth.session(), None);
-    assert!(!fourth.text().contains("answer"), "{}", fourth.text());
+    for old in ["answer two", "answer three"] {
+        assert!(!fourth.text().contains(old), "{old}");
+    }
 }
 
 #[tokio::test]

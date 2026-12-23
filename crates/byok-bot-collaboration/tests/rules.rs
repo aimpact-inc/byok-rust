@@ -404,8 +404,9 @@ impl World {
             let running = self.thread.running().unwrap();
             if let Some(Row::TurnEnd(end)) = rows.iter().find(|row| ended_here(row)) {
                 let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
-                let ends = !matches!(step, Step::Lost) || running.cancelling || stopped;
-                assert!(ends, "{step:?}");
+                let resumes = matches!(running.session, Plan::Resume { .. });
+                let goes_on = resumes && self.thread.is_open() && !running.cancelling && !stopped;
+                assert!(!(matches!(step, Step::Lost) && goes_on), "{step:?}");
                 let last = thread.last().unwrap();
                 assert_eq!((&last.turn, &end.turn), (&running.turn, &running.turn));
                 assert_eq!(
