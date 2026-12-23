@@ -264,8 +264,10 @@ struct Proxy {
     url: String,
     /// The next answer to a COMMIT gets lost, together with its connection.
     cut: Arc<AtomicBool>,
-    /// While somebody holds it, no new connection gets through.
-    gate: Arc<Mutex<()>>,
+    /// While it is set, a new connection stays open and never gets an answer.
+    silent: Arc<AtomicBool>,
+    /// The connections that got none.
+    held: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 async fn proxy(database: &Database) -> Proxy {
@@ -281,12 +283,24 @@ async fn proxy(database: &Database) -> Proxy {
     if let Some(password) = config.get_password() {
         write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
     }
-    let (cut, gate) = (Arc::<AtomicBool>::default(), Arc::<Mutex<()>>::default());
-    let (cuts, open) = (Arc::clone(&cut), Arc::clone(&gate));
+    let proxy = Proxy {
+        url,
+        cut: Arc::default(),
+        silent: Arc::default(),
+        held: Arc::default(),
+    };
+    let (cuts, silent, held) = (
+        Arc::clone(&proxy.cut),
+        Arc::clone(&proxy.silent),
+        Arc::clone(&proxy.held),
+    );
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
-            drop(open.lock().await);
+            if silent.load(Relaxed) {
+                held.lock().await.push(client);
+                continue;
+            }
             let server = TcpStream::connect(&server).await.unwrap();
             let cut = Arc::clone(&cuts);
             tokio::spawn(async move {
@@ -314,7 +328,7 @@ async fn proxy(database: &Database) -> Proxy {
             });
         }
     });
-    Proxy { url, cut, gate }
+    proxy
 }
 
 #[tokio::test]
@@ -733,11 +747,15 @@ async fn a_listener_hears_another_process_also_after_a_lost_connection() {
     assert_eq!(heard(news).await, 1);
 
     let news = store.listen(&tenant, &id).await.unwrap();
-    let closed = proxy.gate.lock().await;
+    proxy.silent.store(true, Relaxed);
     let sql = "SELECT pg_terminate_backend($1)";
     control.execute(sql, &[&listener]).await.unwrap();
     submit_elsewhere("second");
-    drop(closed);
+    // The listener has to give up a server that says nothing.
+    while proxy.held.lock().await.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    proxy.silent.store(false, Relaxed);
     assert_eq!(heard(news).await, 2);
 
     // Whatever ended the last wait, the new connection listens now.

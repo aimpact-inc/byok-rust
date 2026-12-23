@@ -80,7 +80,8 @@ id! {
     /// The Agent that owns the home and the sessions.
     AgentId <= 160 bytes;
     /// One request of a user. The product chooses it, so a repeated request names the same run.
-    RunId <= 128 bytes;
+    /// The attempt `<run>.<number>` then has less than 512 bytes.
+    RunId <= 480 bytes;
     /// Runs that only read the home of their Agent and must follow each other, for example those of
     /// one conversation. The caller chooses it.
     Lane <= 128 bytes;

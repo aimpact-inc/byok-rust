@@ -271,6 +271,10 @@ impl DeviceStore for PostgresStore {
         token: AccessToken,
         now: u64,
     ) -> Result<bool, StoreError> {
+        // Nobody could store such a nonce, and Postgres refuses the question.
+        if nonce.contains('\0') {
+            return Ok(false);
+        }
         let (id, now) = (id.as_str(), signed(now)?);
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;

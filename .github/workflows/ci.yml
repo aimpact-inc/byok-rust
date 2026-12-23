@@ -9,7 +9,7 @@ on:
         description: The only job to run
         type: choice
         default: all
-        options: [all, check, secret-service, platform, interop, agents, pi]
+        options: [all, check, secret-service, postgres, platform, interop, agents, pi]
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.job }}
@@ -65,6 +65,7 @@ jobs:
 
   # The coordinator on Postgres, with the oldest version that this checks and the newest.
   postgres:
+    if: contains(fromJSON('["all", "postgres"]'), inputs.job)
     strategy:
       fail-fast: false
       matrix:
