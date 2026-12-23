@@ -20,12 +20,12 @@ use tempfile::TempDir;
 
 fn storage() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    // The system temporary directory may itself be reached through an alias on macOS.
-    #[cfg(unix)]
+    // The system may name its temporary directory through a link, and on Windows by a short name.
     let base = temp.path().canonicalize().unwrap();
-    #[cfg(windows)]
-    let base = temp.path().to_owned();
-    (temp, base.join("product"))
+    let base = base.to_str().unwrap();
+    let base = Path::new(base.strip_prefix(r"\\?\").unwrap_or(base));
+    let product = base.join("product");
+    (temp, product)
 }
 
 /// Nothing of an earlier start is left in these tests.
@@ -50,13 +50,12 @@ fn wait_for_ready(child: &mut Child, dir: &Path) {
 #[cfg(windows)]
 #[test]
 fn every_spelling_of_a_root_gives_the_agents_the_full_path() {
-    let (_temp, root) = storage();
-    fs::create_dir_all(&root).unwrap();
-    let verbatim = root.canonicalize().unwrap();
-    let full = Path::new(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let (_temp, full) = storage();
+    fs::create_dir_all(&full).unwrap();
+    let verbatim = full.canonicalize().unwrap();
     let short = Command::new("cmd")
         .args(["/D", "/C", "for %I in (%FULL%) do @echo %~sI"])
-        .env("FULL", full)
+        .env("FULL", &full)
         .output()
         .unwrap();
     let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
