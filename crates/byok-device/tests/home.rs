@@ -282,6 +282,7 @@ impl Admission for Anybody {
             host_approves: false,
             result: None,
             tools: None,
+            message: None,
             time_limit: None,
         })
     }

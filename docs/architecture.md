@@ -318,6 +318,18 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
 
+### agent 给 Host 的消息
+
+offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读到的那条回复。agent 用 `send_agent_message` 工具在干活途中发，只能发一条，发了不能改。它没有发，设备在回合结束时用它最后的回答代替；没有回答，或者回答超过 `maxBytes`，任务失败。
+
+- **先存后发。** 设备把信封的字节和执行的状态写进同一行 journal，工具才答复“已发出”。之后每次发送都是这些字节，消息 id 也是信封 id。
+- **到 Host 正好一次。** 设备至少发一次，Host 按消息 id 只收一次。设备被杀掉，重启后先补发消息，再发报告，因为任务结束后 Host 不再收消息。取消的任务不补发。
+- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；`held` 就一直等，直到 Host 取消或时限到了。
+- 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
+- 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
+
+不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝。
+
 ### 产品自己的工具
 
 offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定义是产品程序里的静态数据：`byok_device::toolsets::Toolset` 有名字、工具列表、audience 和一个路径。设备自己不运行这些工具，它把每次调用发给产品的服务，地址是已配对的 Host 加这个路径，并附上一份任务断言。agent 只看到网关里的一个 MCP 服务。

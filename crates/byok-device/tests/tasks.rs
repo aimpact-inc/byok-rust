@@ -6,22 +6,24 @@
 use async_trait::async_trait;
 use byok_device::blobs::{BlobError, Upload};
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, RESULT_NOT_SUBMITTED, Refusal, Work};
+use byok_device::executions::{
+    Declined, Executions, MESSAGE_REFUSED, RESULT_NOT_SUBMITTED, Refusal, Work,
+};
 use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
-use byok_kernel::Executor;
-use byok_kernel::device::Offer;
+use byok_kernel::device::{Execution, Offer};
+use byok_kernel::{AttemptId, Digest, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
     Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
     Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
+use byok_store::{Entry, Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
@@ -34,6 +36,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -45,6 +48,11 @@ use tokio::time::{Instant, sleep, timeout};
 const ASK: &str = "ask";
 /// The begin of a prompt whose rest the agent submits as its result.
 const SUBMIT: &str = "submit ";
+/// The begin of a prompt whose rest the agent sends as its message.
+const SEND: &str = "send ";
+const SEND_TOOL: &str = "send_agent_message";
+/// The begin of a prompt whose rest the agent sends while the disk is full.
+const INSIST: &str = "insist ";
 /// The provider key of every task. JSON writes it in another way.
 const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
@@ -62,11 +70,49 @@ const MOST_BATCH: usize = 100_000;
 
 // --- The agent ----------------------------------------------------------------------------------
 
-/// Plays the same events for every prompt but [`ASK`], [`SUBMIT`] and [`WAIT`].
+/// Plays the same events for every prompt but [`ASK`], [`SUBMIT`], [`SEND`] and [`WAIT`].
 #[derive(Clone, Debug)]
 struct Agent {
     descriptor: Descriptor,
     events: Vec<Event>,
+    disk: Disk,
+}
+
+/// A journal that can take no message for a while.
+#[derive(Clone, Debug)]
+struct Disk {
+    journal: SqliteJournal,
+    is_full: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Journal for Disk {
+    async fn executions(&self) -> Result<Vec<Execution>, StoreError> {
+        self.journal.executions().await
+    }
+
+    async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError> {
+        self.journal.load(attempt).await
+    }
+
+    async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
+        if entry.message.is_some() && self.is_full.load(SeqCst) {
+            return Err(StoreError::Conflict);
+        }
+        self.journal.commit(entry).await
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.journal.remove(attempts).await
+    }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.journal.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.journal.keep_session_tools(session, tools).await
+    }
 }
 
 #[derive(Debug)]
@@ -103,6 +149,27 @@ impl Runtime for Agent {
     }
 }
 
+impl Playing {
+    /// Uses the tool of the only server. Nobody asks the Host about it.
+    async fn call(&self, full_name: &str, name: &str, arguments: Value) -> Value {
+        let call = ToolCall {
+            name: full_name.into(),
+            arguments: arguments.to_string(),
+        };
+        let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
+        assert_eq!(verdict, Verdict::Allow);
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.post(&self.servers[0].url).body(body.to_string());
+        let answer = request.send().await.unwrap();
+        assert!(answer.status().is_success());
+        serde_json::from_str(&answer.text().await.unwrap()).unwrap()
+    }
+}
+
 #[async_trait]
 impl Control for Playing {
     fn session_ref(&self) -> SessionRef {
@@ -118,20 +185,36 @@ impl Control for Playing {
         *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
-            let call = ToolCall {
-                name: SubmitResult::NAME.into(),
-                arguments: result.into(),
-            };
-            let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
-            assert_eq!(verdict, Verdict::Allow);
             let result: Value = serde_json::from_str(result).unwrap();
-            let body = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "submit_result", "arguments": result },
-            });
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let request = client.post(&self.servers[0].url).body(body.to_string());
-            assert!(request.send().await.unwrap().status().is_success());
+            self.call(SubmitResult::NAME, "submit_result", result).await;
+        }
+        if let Some(body) = text.strip_prefix(SEND) {
+            let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
+            let wrong = format!("my key is {KEY}");
+            for (body, is_wrong) in [
+                ("", true),
+                (&*wrong, true),
+                (body, false),
+                (body, false),
+                ("other", true),
+            ] {
+                let answer = self.call(&name, SEND_TOOL, json!({ "body": body })).await;
+                assert_eq!(answer["result"]["isError"] == true, is_wrong, "{answer}");
+            }
+        }
+        if let Some(body) = text.strip_prefix(INSIST) {
+            let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
+            let send = || self.call(&name, SEND_TOOL, json!({ "body": body }));
+            let is_full = &self.agent.disk.is_full;
+            is_full.store(true, SeqCst);
+            // A client gives up and asks again, and still nothing is stored.
+            for _ in 0..2 {
+                let early = timeout(Duration::from_millis(200), send()).await;
+                assert!(early.is_err(), "{early:?}");
+            }
+            is_full.store(false, SeqCst);
+            let answer = send().await;
+            assert_ne!(answer["result"]["isError"], true, "{answer}");
         }
         let gate = self.gate.clone().filter(|_| text == ASK);
         let pause = Duration::from_secs(u64::from(text == SLOW));
@@ -201,14 +284,19 @@ impl Admission for Admit {
         let mut launch = place.launch(BTreeMap::new());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.resume = assignment.resume;
+        launch.read_only = assignment.coordinator;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch,
-            host_approves: prompt == ASK || prompt.starts_with(SUBMIT),
+            host_approves: prompt == ASK
+                || [SUBMIT, SEND, INSIST]
+                    .iter()
+                    .any(|begin| prompt.starts_with(begin)),
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
             tools: None,
+            message: assignment.message,
         })
     }
 }
@@ -260,7 +348,7 @@ impl Host {
             "seq": seq,
             "payload": payload,
         });
-        if name.starts_with("task.") {
+        if name.starts_with("task.") || name == "agent.message.disposition" {
             message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
@@ -430,26 +518,27 @@ impl Device {
             .unwrap()
             .recover()
             .await;
+        let disk = Disk {
+            journal: SqliteJournal::open(&path.join("journal")).unwrap(),
+            is_full: Arc::default(),
+        };
         let agent = Agent {
+            disk: disk.clone(),
             descriptor: Descriptor {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
                 provider_key: true,
                 resume: true,
+                read_only: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
             events,
         };
         let workspaces = AgentWorkspaces::new(&homes, Arc::new(Admit(agent)));
-        let journal = SqliteJournal::open(&path.join("journal")).unwrap();
-        let executions = Executions::open(
-            homes,
-            Arc::new(journal),
-            Arc::new(workspaces),
-            outbox.clone(),
-        );
+        let executions =
+            Executions::open(homes, Arc::new(disk), Arc::new(workspaces), outbox.clone());
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
         let transport = host.clone();
         let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
@@ -491,6 +580,12 @@ fn policy() -> Value {
             "maxPendingBytesPerTenant": 1,
         },
         "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
+    })
+}
+
+fn message_egress(most_bytes: usize) -> Value {
+    json!({
+        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": most_bytes,
     })
 }
 
@@ -792,9 +887,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     };
     let fresh = json!({ "mode": "fresh" });
     let policy = policy();
-    let message = json!({
-        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1,
-    });
     let preparation = json!({ "reference": "r", "requestDigest": "d" });
     let document = json!({
         "mode": "result-document", "contract": "bot-turn-outcome.v9", "schema": { "type": "object" },
@@ -810,10 +902,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             "reader_session_unavailable",
         ),
         (json!({ "requiredSkills": ["mail"] }), missing),
-        (
-            json!({ "egressPolicy": policy, "messageEgress": message }),
-            missing,
-        ),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),
@@ -936,6 +1024,8 @@ async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
         (&resume, &none, false),
         (&fresh, &other, true),
         (&resume, &other, true),
+        // With a message that the session did not have.
+        (&resume, &other, false),
     ]
     .into_iter()
     .enumerate()
@@ -944,6 +1034,9 @@ async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
         offer["session"] = session.clone();
         offer["egressPolicy"] = policy();
         offer["terminalProjection"] = projection.clone();
+        if number == 6 {
+            offer["messageEgress"] = message_egress(20);
+        }
         let task = format!("task-{number}");
         device.host.send_for(&task, "task.offer", &offer);
         if goes_on {
@@ -1181,4 +1274,100 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     device.host.send("task.offer", &offer(SLOW));
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 1);
+}
+
+/// In real time, for the same reason. The task ends only after the Host has decided about the
+/// message.
+#[tokio::test]
+async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
+    let done = || vec![say("Look."), say(" Done. "), end()];
+    let too_long = "the answer of the agent cannot be its message";
+    for (prompt, events, most_bytes, sent, decision, end) in [
+        ("send hi", done(), 20, "hi", "accepted", "task.complete"),
+        ("go", done(), 20, "Look. Done.", "accepted", "task.complete"),
+        ("go", done(), 20, "Look. Done.", "refused", MESSAGE_REFUSED),
+        (
+            "go",
+            done(),
+            20,
+            "Look. Done.",
+            "state_conflict",
+            MESSAGE_REFUSED,
+        ),
+        (
+            "go",
+            done(),
+            20,
+            "Look. Done.",
+            "unreadable",
+            MESSAGE_REFUSED,
+        ),
+        ("go", done(), 20, "Look. Done.", "held", "task.cancelled"),
+        ("insist hi", done(), 20, "hi", "accepted", "task.complete"),
+        // The message arrives while the agent works, and a refusal ends its work.
+        ("send hi", vec![], 20, "hi", "refused", MESSAGE_REFUSED),
+        ("send hi", vec![], 20, "hi", "accepted", "task.cancelled"),
+        ("go", vec![end()], 20, "", "", "the agent wrote no message"),
+        ("go", done(), 5, "", "", too_long),
+    ] {
+        let what = format!("{prompt} {decision} {end}");
+        let device = Device::start(events).await;
+        let host = &device.host;
+        if decision == "state_conflict" {
+            host.refuse("agent.message.publish", &[decision]);
+        }
+        let mut offer = offer(prompt);
+        offer["egressPolicy"] = policy();
+        offer["session"] = json!({ "mode": "fresh" });
+        // An agent that only reads can send it too.
+        offer["coordinator"] = json!(true);
+        offer["messageEgress"] = message_egress(most_bytes);
+        host.send("task.offer", &offer);
+        if !sent.is_empty() {
+            let message = host.until("agent.message.publish", 1).await.remove(0);
+            assert_eq!(message["body"], sent, "{what}");
+            assert_eq!(message["byteCount"], sent.len());
+            assert_eq!(message["agentRef"], agent_ref());
+            assert_eq!(message["sessionRef"], "session-1");
+            if decision != "state_conflict" {
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    host.names().pop().unwrap(),
+                    "agent.message.publish",
+                    "{what}"
+                );
+                let mut disposition = message.clone();
+                for name in ["contentType", "body", "byteCount"] {
+                    disposition.as_object_mut().unwrap().remove(name);
+                }
+                disposition["outcome"] = json!(decision);
+                disposition["receiptId"] = json!(id(9));
+                // One about another message changes nothing.
+                let mut other = disposition.clone();
+                other["messageId"] = json!(id(8));
+                other["outcome"] = json!("refused");
+                host.send("agent.message.disposition", &other);
+                host.send("agent.message.disposition", &disposition);
+            }
+        }
+        if end == "task.cancelled" {
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                host.names().pop().unwrap(),
+                "agent.message.publish",
+                "{what}"
+            );
+            host.send("task.cancel", &json!({ "reason": "enough" }));
+        }
+        if end.starts_with("task.") {
+            host.until(end, 1).await;
+        } else {
+            let fail = host.until("task.fail", 1).await.remove(0);
+            let reason = fail["reason"].as_str().unwrap();
+            assert!(reason.starts_with(end), "{what}: {reason}");
+            assert_eq!(fail["retryable"], false);
+        }
+        let messages = host.received("agent.message.publish").len();
+        assert_eq!(messages, usize::from(!sent.is_empty()), "{what}");
+    }
 }
