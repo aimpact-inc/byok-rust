@@ -4,7 +4,7 @@ use super::Error;
 use crate::rules::{
     Block, Bot, Effect, Lane, Live, Plan, Receipt, Root, Row, Slots, SlotsOf, Thread, Turn, TurnEnd,
 };
-use crate::{BotId, ThreadId, TurnId};
+use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
@@ -32,6 +32,8 @@ pub(super) struct Work {
     pub run: RunId,
     pub thread: ThreadId,
     pub turn: TurnId,
+    /// Who has to answer what the Bot asks with the result.
+    pub owner: PersonId,
 }
 
 /// An effect until somebody carried it out, and after.
@@ -286,6 +288,15 @@ impl<'a> Rows<'a> {
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
                 Row::Receipt(it) => self.put(it)?,
+                // Fails rather than losing what the Bot asked.
+                Row::Question(_)
+                | Row::QuestionEnd(_)
+                | Row::Card(_)
+                | Row::CardEnd(_)
+                | Row::Rule(_) => {
+                    let missing = "cards, questions and rules have no rows yet";
+                    return Err(StoreError::Backend(missing.into()));
+                }
             }
         }
         // No other decision writes this revision of the row, so the name is unique.

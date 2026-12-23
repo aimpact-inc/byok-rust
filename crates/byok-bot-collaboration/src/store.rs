@@ -17,7 +17,7 @@ use crate::rules::{
     Message, Outcome, Plan, Receipt, Refusal, Reply, Report, Room, Root, Running, Setup, SlotsOf,
     Standing, Thread, Title, Turn, TurnEnd, Usage, decide, decide_once,
 };
-use crate::{BotId, ThreadId, TurnId};
+use crate::{BotId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_kernel::run::{self, Change, Conclusion, Home, Phase, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
@@ -165,6 +165,8 @@ pub struct Start {
     pub turn: TurnId,
     /// A repetition names the same run.
     pub run: RunId,
+    /// Who has to answer what the Bot asks with the result.
+    pub owner: PersonId,
     pub setup: Setup,
     pub device: InstallationId,
     pub device_limit: usize,
@@ -458,7 +460,7 @@ impl Bots {
                 continue;
             };
             let request = request(&begin.session);
-            rows.put(&begin.work(&thread))?;
+            rows.put(&begin.work(&thread, &start.owner))?;
             let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
             let step = Step::Submit(submission, request);
             match apply(&*self.store, tenant, step, now, &join).await {
@@ -714,11 +716,12 @@ fn submission(
 }
 
 impl Begin {
-    fn work(&self, thread: &Thread) -> Work {
+    fn work(&self, thread: &Thread, owner: &PersonId) -> Work {
         Work {
             run: self.run.clone(),
             thread: thread.id().clone(),
             turn: self.turn.clone(),
+            owner: owner.clone(),
         }
     }
 }
@@ -778,11 +781,12 @@ impl Follow<'_> {
             let command = Command::Claimed {
                 thread: &thread,
                 root: &root,
-                run: work.run,
+                run: work.run.clone(),
             };
-            return self.finish(rows, &thread, decide(command, self.now)?);
+            return self.finish(rows, &thread, &work.owner, decide(command, self.now)?);
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
+        let turn: Turn = rows.need(running.turn.as_str()).await?;
         let workers = rows.workers(&thread).await?;
         let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
         let command = Command::End {
@@ -791,16 +795,20 @@ impl Follow<'_> {
             root: &root,
             workers: &workers,
             device: &device,
-            run: work.run,
+            run: work.run.clone(),
+            turn: &turn,
+            owner: &work.owner,
+            rules: &[],
             report: report(conclusion, self.heard.as_ref(), running),
         };
-        self.finish(rows, &thread, decide(command, self.now)?)
+        self.finish(rows, &thread, &work.owner, decide(command, self.now)?)
     }
 
     fn finish(
         &self,
         mut rows: Rows<'_>,
         thread: &Thread,
+        owner: &PersonId,
         decision: Decision,
     ) -> Result<Joined, Error> {
         let Decision::Commit {
@@ -816,7 +824,7 @@ impl Follow<'_> {
         if let (Some(begin), Some(Heard::SessionLost { request, wait, .. }), Some(running)) =
             (begin, &self.heard, thread.running())
         {
-            rows.put(&begin.work(thread))?;
+            rows.put(&begin.work(thread, owner))?;
             let submission = submission(thread, &running.device, &begin.run, *wait)?;
             submissions.push((submission, request.clone()));
         }

@@ -141,7 +141,7 @@ CREATE INDEX expiring_nonces ON nonces (expires_at);
 /// One file, one writer connection.
 #[derive(Clone, Debug)]
 pub(crate) struct Database {
-    connection: Arc<Mutex<Connection>>,
+    pub connection: Arc<Mutex<Connection>>,
 }
 
 pub(crate) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
@@ -278,7 +278,7 @@ fn tell(news: &Listeners, tenant: &TenantId, installation: &InstallationId) {
 /// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
-    database: Database,
+    pub(crate) database: Database,
     news: Listeners,
 }
 

@@ -8,7 +8,7 @@ use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
     Bots, Call, Error, Find, Heard, Intent, Request, Start, Started,
 };
-use byok_bot_collaboration::{BotId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
 use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
@@ -18,6 +18,7 @@ use byok_store::{AttemptStore, SqliteStore};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
@@ -102,11 +103,13 @@ fn start(of: &str, next: &str, run: &str) -> Start {
         thread: thread(of),
         turn: turn(next),
         run: run_id(run),
+        owner: PersonId::new("owner").unwrap(),
         setup: Setup {
             provider: "provider".into(),
             runtime: "codex".into(),
             account: Account::Default,
             opening: "opening".into(),
+            can_resume: true,
         },
         device: device(),
         device_limit: 16,
@@ -137,7 +140,10 @@ fn settle(attempt: &'static str, report: Told, heard: Heard) -> Do {
 fn complete(attempt: &'static str, session: &str) -> Do {
     let result = Digest::new("sha256:a").unwrap();
     let heard = Heard::Ended {
-        outcome: Outcome::Succeeded { note: None },
+        outcome: Outcome::Succeeded {
+            note: None,
+            asks: Vec::new(),
+        },
         session: Some(session.into()),
         used: None,
         memory_changed: Vec::new(),
@@ -224,8 +230,6 @@ fn story() -> Vec<Do> {
         Do::Call(Some("m2"), send("main", "t2")),
         Do::Call(Some("m3"), send("main", "unused")),
         complete("r1.1", "s0"),
-        // The main thread keeps no session.
-        Do::Done,
         Do::Start(start("main", "t2", "r2")),
         Do::Call(Some("m4"), send("work", "t3")),
         Do::Start(start("work", "t3", "r3")),
@@ -604,7 +608,11 @@ async fn a_main_thread_that_races_another_writer_never_waits_as_a_run() {
         call(&bots, None, send("main", &next), 1).await.unwrap();
         let start = start("main", &next, &mine);
         let tenant = tenant();
-        let submit = others.step(&tenant, writer(&other), None, 1);
+        let submit = async {
+            // The writer comes at another moment of the start in each round.
+            tokio::time::sleep(Duration::from_micros(round % 10 * 300)).await;
+            others.step(&tenant, writer(&other), None, 1).await
+        };
         let (started, submitted) = tokio::join!(begin(&bots, &start, 1), submit);
         submitted.unwrap();
         let run = store.load_run(&tenant, &run_id(&mine)).await.unwrap();
@@ -683,8 +691,8 @@ async fn a_bot_that_stops_leaves_no_run_that_waits_for_its_device() {
             call(&others, None, stop, 1).await.unwrap();
             // As the Host carries out the effect: only the threads that have work now.
             let bot = bot();
-            let work = others.find(&tenant(), Find::WithWork(&bot), None, 9);
-            for (_, thread) in work.await.unwrap() {
+            let work = others.find(&tenant(), Find::WithWork(&bot), None, 9).await;
+            for (_, thread) in work.unwrap() {
                 let withdraw = Intent::Withdraw { thread };
                 call(&others, None, withdraw, 1).await.unwrap();
             }
@@ -760,8 +768,9 @@ async fn a_command_fails_when_what_its_caller_read_has_changed() {
     };
     let write = async |expected| {
         let rows = vec![settings(expected)];
-        let done = byok_store::runs::write_rows(&*store, &tenant(), Vec::new(), rows);
-        done.await.unwrap();
+        byok_store::runs::write_rows(&*store, &tenant(), Vec::new(), rows)
+            .await
+            .unwrap();
     };
     write(None).await;
     let basis = vec![RowCheck {
