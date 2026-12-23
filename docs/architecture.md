@@ -197,10 +197,16 @@ sequenceDiagram
 | `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
+| `byok service install`、`start`、`stop`、`restart`、`status`、`uninstall` | 把 `byok run` 装成当前用户的后台服务：macOS 用 launchd，Linux 用 systemd 用户单元，Windows 还没有。`--name` 给服务换名字，同一台机器上的第二台设备要用另一个 |
+| `byok doctor` | 检查密钥库、配对、Host、后台服务和每个 agent，写出问题和修复命令。不改设备上的东西，只向 Host 要一次 token。有问题时退出码是 1 |
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
 | `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱和账本，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
 - `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
+- 后台服务随用户登录启动，异常退出后 10 秒重启。连续早退时等待时间翻倍，最长 15 分钟，跑满 10 分钟后归零。没有配对、参数错误或被 Host 拒绝时不再重启，等人执行 `byok service start`。停止时最多等 60 秒，让 agent 先结束。
+- 后台服务启动时运行一次用户的登录 shell，只取 `PATH` 和配置文件 `environment` 里列出的变量名，因为其余变量里可能有 agent 不需要的密钥。日志是设备目录里的 `service.log`，超过 1 MiB 就换一次，只留上一份。
+- 服务的定义和启停在 `byok_platform::service`，产品可以用自己的名字和程序调用它。同名的服务来自别的文件，或者文件不是 byok 写的，就拒绝并说出是哪个文件。除了 `install`，其他命令的设备目录都从装好的服务里读，不看 `--root`。
+- 启动时最多等 agent 60 秒，超过的在这次 hello 里算不可用。
 - 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
 - 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
@@ -267,6 +273,10 @@ sequenceDiagram
 先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
 
 Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+`homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。
+
+**没有哪个 runtime 能完全挡住读者写记忆。** 设备在开始和结束时比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。读者看到的是正在用的文件，没有快照。
 
 有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
 

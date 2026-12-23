@@ -4,12 +4,14 @@
 //! every user of the machine can read those.
 
 mod config;
+mod doctor;
 mod failure;
 pub mod keys;
 mod pairing;
 mod provider;
 mod run;
 mod secret;
+mod service;
 
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
@@ -38,7 +40,8 @@ struct Command {
 #[derive(Debug, Args)]
 struct Place {
     /// A TOML file with `root`, `key-file`, `host`, `product` and `[[agents]]` (`id` and, if you
-    /// want another one than you installed, `program`). An option of the command wins over it. Never
+    /// want another one than you installed, `program`), and with `environment`: the names of variables
+    /// of your shell that a service passes on to the agents. An option of the command wins over it. Never
     /// put a key or a pairing code into it
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -65,6 +68,10 @@ enum Action {
     /// Stop `byok run` before you change one
     #[command(subcommand)]
     Provider(provider::Action),
+    /// `byok run` in the background, by launchd on macOS or systemd on Linux
+    Service(service::Options),
+    /// Looks for what keeps this device from its work, and says how to repair it. Changes nothing
+    Doctor(doctor::Options),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -75,11 +82,19 @@ pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>
 /// The whole program. Call it before the process has a second thread, see
 /// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
 pub fn run(open_keys: OpenKeys) -> ExitCode {
-    let command = match Command::try_parse() {
-        Ok(command) => command,
+    let service = service::root_in(std::env::args_os());
+    let mut result = match Command::try_parse() {
+        Ok(command) => act(command, open_keys),
+        Err(_) if service.is_some() => {
+            let why = "this version of byok does not know the arguments of the service";
+            Err(Failure::new(Exit::Usage, why).hint("Run `byok service install` again"))
+        }
         Err(error) => return usage(&error),
     };
-    match act(command, open_keys) {
+    if let Some(root) = service {
+        result = service::finish(&root, result);
+    }
+    match result {
         Ok(text) => {
             // Nobody may be reading any more, and the exit code says enough.
             let _ = std::io::stdout().write_all(text.as_bytes());
@@ -98,10 +113,22 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         root,
         key_file,
     } = command.place;
-    let config = match config {
-        Some(path) => Config::read(&path)?,
+    let config_file = config;
+    let config = match &config_file {
+        Some(path) => Config::read(path)?,
         None => Config::default(),
     };
+    let service_root = root.clone();
+    let given = [
+        ("--config", &config_file),
+        ("--root", &root),
+        ("--key-file", &key_file),
+    ];
+    let given = given.into_iter().filter_map(|(option, path)| {
+        let path = path.as_ref()?.display().to_string();
+        Some(format!(" {option} '{}'", path.replace('\'', "'\\''")))
+    });
+    let given = given.collect();
     let key_file = key_file.or_else(|| config.key_file.clone());
     let root = match root.or_else(|| config.root.clone()) {
         Some(root) => std::path::absolute(root)
@@ -123,19 +150,34 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
             }
         })
     };
+    let place = service::Place {
+        given,
+        config: config_file.as_deref(),
+        root: &root,
+        key_file: key_file.as_deref(),
+    };
     match command.action {
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
+        Action::Run(options) if options.as_service && service_root.is_none() => {
+            Err(Failure::new(Exit::Usage, "--as-service needs --root"))
+        }
         Action::Run(options) => run::run(&options, &config, &root, open_keys),
+        Action::Service(options) => service::act(options, &place, &config, open_keys),
+        Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
         Action::Provider(action) => provider::act(action, &root, open_keys()?),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
 }
 
 /// A line for the person or the log of the service manager. It never holds a secret.
-fn say(line: impl Display) {
-    // Nobody may be reading any more.
-    let _ = writeln!(std::io::stderr(), "byok: {line}.");
+fn say(text: impl Display) {
+    if service::is_prepared() {
+        service::line(&mut std::io::stderr(), text);
+    } else {
+        // Nobody may be reading any more.
+        let _ = writeln!(std::io::stderr(), "byok: {text}.");
+    }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, Failure> {

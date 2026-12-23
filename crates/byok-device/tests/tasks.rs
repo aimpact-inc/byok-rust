@@ -31,6 +31,8 @@ use byok_wire::v9::offer::Instruction;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -47,6 +49,8 @@ const KEY: &str = "sk-\"1";
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
 const ABSENT: &str = "absent";
+/// A prompt that changes the memory of the agent, from the directory of a reader.
+const REMEMBER: &str = "remember";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
@@ -67,6 +71,7 @@ struct Agent {
 struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
+    cwd: PathBuf,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -86,6 +91,7 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             agent: self.clone(),
             gate: launch.tool_gate,
+            cwd: launch.cwd,
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -104,6 +110,9 @@ impl Control for Playing {
         let mut events = self.agent.events.clone();
         if text == WAIT {
             return Ok(());
+        }
+        if text == REMEMBER {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
         }
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
@@ -161,6 +170,10 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
+    fn is_reader(&self, content: &str) -> bool {
+        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    }
+
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
@@ -437,6 +450,15 @@ fn policy() -> Value {
     })
 }
 
+/// The offer of a reader. It begins a session.
+fn read(instruction: &str) -> Value {
+    let mut offer = offer(instruction);
+    offer["session"] = json!({ "mode": "fresh" });
+    offer["egressPolicy"] = policy();
+    offer["homeAccess"] = json!("memory-reader");
+    offer
+}
+
 // --- A task -------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -651,6 +673,29 @@ async fn a_long_value_of_a_tool_lies_at_the_host() {
     assert_eq!(events.len(), 7);
 }
 
+/// Nothing keeps a reader from it on every runtime, so the Host has to know.
+#[tokio::test(start_paused = true)]
+async fn the_report_of_a_reader_says_whether_the_memory_changed() {
+    let path = json!(["MEMORY.md"]);
+    let changed = json!({ "outcome": "reader-attributed", "paths": path });
+    let unchanged = json!({ "outcome": "unchanged" });
+    let events = || vec![say("Done."), end()];
+    for (prompt, change) in [(REMEMBER, changed), ("go", unchanged)] {
+        let device = Device::start(events()).await;
+        device.host.send("task.offer", &read(prompt));
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        assert_eq!(complete["agentHomeMemoryChange"], change);
+    }
+
+    let device = Device::start(events()).await;
+    device.host.send("task.offer", &read(WAIT));
+    device.host.until("task.started", 1).await;
+    device.host.send("task.cancel", &json!({}));
+    let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    let unmeasured = json!({ "outcome": "unmeasured" });
+    assert_eq!(cancelled["agentHomeMemoryChange"], unmeasured);
+}
+
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
 #[tokio::test(start_paused = true)]
 async fn a_result_that_no_request_can_hold_becomes_a_failure() {
@@ -699,7 +744,10 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
             missing,
         ),
-        (json!({ "homeAccess": "memory-reader" }), missing),
+        (
+            json!({ "homeAccess": "memory-reader" }),
+            "reader_session_unavailable",
+        ),
         (json!({ "requiredToolsets": ["mail"] }), missing),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
