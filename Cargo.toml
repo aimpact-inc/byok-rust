@@ -12,18 +12,29 @@ publish = false
 [workspace.dependencies]
 byok-device = { path = "crates/byok-device" }
 byok-kernel = { path = "crates/byok-kernel" }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+async-trait = "0.1"
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }
-async-trait = "0.1"
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
+hpke = { version = "0.15", default-features = false, features = ["aes", "alloc", "hkdfsha2", "nistp"] }
 libc = "0.2"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
+percent-encoding = "2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
 toml = "1"
+url = "2"
 windows-sys = "0.61"
+zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
