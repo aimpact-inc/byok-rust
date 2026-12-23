@@ -38,7 +38,7 @@ use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
 use byok_wire::v9::lifecycle::Cancel;
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection};
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction};
 use byok_wire::v9::terminal::Complete;
 use byok_wire::v9::{Count, Envelope, Header, MessageType, Payload};
 use real::{CODEX, Rig};
@@ -297,13 +297,16 @@ impl Admission for Admit {
         let runtime = runtimes
             .find(|runtime| runtime.descriptor().id.as_str() == target.harness_id.as_str())
             .ok_or_else(|| declined("this device does not have the agent"))?;
+        let Instruction::Text(prompt) = assignment.instruction else {
+            return Err(declined("the instruction is a blob"));
+        };
         Ok(Work {
             runtime: Arc::new(runtime),
             launch: Launch {
                 executable: self.agent.executable.clone(),
                 ..place.launch(self.agent.env.clone())
             },
-            prompt: assignment.instruction,
+            prompt,
             host_approves: false,
             time_limit: assignment.time_limit,
         })

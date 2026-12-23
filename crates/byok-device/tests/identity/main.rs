@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod admission;
 mod connection;
 mod device;
 mod host;
@@ -258,7 +259,8 @@ fn a_runtime_that_shuts_down_gives_a_waiting_caller_an_error() {
     assert!(matches!(result, Err(IdentityError::ShutDown)), "{result:?}");
 }
 
-// The task of the pairing still ends while this waits for its lock.
+/// The pairing still runs when the root is opened again, which blocks this thread. So the pairing
+/// needs another one to end on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_pairing_is_finished_and_known() {
     let (host, device) = (Host::start(), Device::new());
@@ -557,7 +559,7 @@ async fn no_secret_is_logged_or_shown() {
             max_answer_bytes: 100,
         };
         let answer = client.send(&request).await.unwrap();
-        assert_eq!(answer.text, "secret-answer");
+        assert_eq!(answer.body, "secret-answer");
         shown += &format!("{request:?} {answer:?}\n");
         let (line, bearer) = host.state().last.clone();
         assert!(line.contains(" /byok/events?cursor=1 "));
