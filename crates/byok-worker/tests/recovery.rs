@@ -50,6 +50,12 @@ async fn device() {
         }
     };
     assert_eq!(*orphans.borrow(), None);
+    let old = desk::of(&stage, "killed");
+    eprintln!(
+        "PROBE {attempt}: recovered, old agent dead {}, old worker dead {}",
+        old.is_dead("agent"),
+        old.is_dead("worker")
+    );
     // Before the first offer.
     let left = desk::scratches(&stage);
     assert!(left.is_empty(), "{left:?}");
@@ -63,8 +69,11 @@ async fn device() {
     if stage.path("open").exists() {
         open.push(fs::read_to_string(stage.path("open")).unwrap());
     }
+    let who = attempt_name();
     while !open.is_empty() {
+        eprintln!("PROBE {who}: waits for the reports of {open:?}");
         let (attempt, message) = device.next().await;
+        eprintln!("PROBE {who}: {} {message:?}", attempt.as_str());
         if let byok_kernel::device::Message::Settle { report, .. } = message {
             open.retain(|id| id != attempt.as_str());
             let report = serde_json::to_string(&report).unwrap();
@@ -73,6 +82,38 @@ async fn device() {
     }
     // The report does not wait for the end of the worker.
     stage.until("no worker is left", || desk::records(&stage).is_empty());
+}
+
+fn attempt_name() -> String {
+    std::env::var(ATTEMPT).unwrap()
+}
+
+/// The device as it is on main. A silent one is killed after 20 seconds.
+#[test]
+fn probe() {
+    let (mut silent, mut both) = (0, 0);
+    for round in 0..40 {
+        let (_directory, stage) = killed();
+        let answered = desk::of(&stage, "killed").path("report").exists();
+        let mut device = start(&stage, "next", PROMPTS.short);
+        let began = std::time::Instant::now();
+        let mut end = None;
+        while end.is_none() && began.elapsed() < Duration::from_secs(20) {
+            sleep(Duration::from_millis(20));
+            end = device.try_wait().unwrap();
+        }
+        let hangs = end.is_none();
+        if hangs {
+            device.kill().unwrap();
+            device.wait().unwrap();
+        }
+        silent += usize::from(hangs);
+        both += usize::from(hangs && answered);
+        eprintln!(
+            "PROBE round {round}: first device had its report answered {answered}, next one hangs {hangs}, {end:?}"
+        );
+    }
+    eprintln!("PROBE 40 rounds, {silent} silent, {both} of them after an answered report");
 }
 
 fn start(stage: &Stage, attempt: &str, prompt: &str) -> Child {
