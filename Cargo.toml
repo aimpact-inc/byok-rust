@@ -19,6 +19,7 @@ byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }
 byok-store = { path = "crates/byok-store" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+dotenvy = "0.15"
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
