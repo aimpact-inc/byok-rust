@@ -1,4 +1,4 @@
-//! Members and sealed contents against the vectors and verdicts of the
+//! Members, sealed contents and provider secrets against the vectors and verdicts of the
 //! TypeScript SDK.
 
 #![allow(clippy::unwrap_used)]
@@ -10,13 +10,17 @@ use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use byok_wire::hpke::P256PublicKey;
+use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
 use byok_wire::member::{
     AnchorError, ChainError, ChainFailure, Change, MAX_CHAIN_ENTRIES, MAX_CHAIN_ENTRY_BYTES,
     MemberBundle, MemberChain, MemberError, MemberId, MemberKeys, PairingVerification,
     approval_code,
 };
 use byok_wire::proof::{AgentRef, canonical_json};
+use byok_wire::provider_secret::{
+    ModelConfig, ProvisioningConfig, ProvisioningError, ProvisioningHeader, ProvisioningRequest,
+    SealingKeyClaim,
+};
 use byok_wire::sealed::{
     Binding, BlobSeal, IdentityValue, KemRecipient, OpenError, Opener, PackageError, ScopeEpoch,
     ScopeKey, ScopeKeyPackage, SealError, SealedContent, SealedDirection, Sealer, Target,
@@ -43,6 +47,7 @@ macro_rules! golden {
 golden! {
     PAYLOAD = "sealed-payload-v1.json";
     RULES = "member-rules-v1.json";
+    PROVIDER = "provider-secret-v1.canonical.json";
     CASES = "sealed-cases-v1.json";
 }
 
@@ -862,4 +867,84 @@ fn pairing_verifies_both_bundles() {
         };
         assert_eq!(accepted, case["accepted"], "{}", case["name"]);
     }
+}
+
+// Provider secrets ---------------------------------------------------------
+
+fn sealing_key() -> P256PrivateKey {
+    let bytes = unbase64(&CASES["sealingKey"]).try_into().unwrap();
+    P256PrivateKey::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn a_provisioning_request_that_breaks_one_rule_gives_no_secret() {
+    for case in list(&CASES["requests"]) {
+        let name = &case["name"];
+        let request = ProvisioningRequest::from_json(text(&case["text"]));
+        let result = request
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(|request| match request.open_secret(&sealing_key()) {
+                Ok(secret) => Ok(Some(secret.expose().to_owned())),
+                Err(ProvisioningError::NoSecret) => Ok(None),
+                Err(error) => Err(error),
+            });
+        let expected = match case.get("failure").map(text) {
+            None => Ok(case.get("secret").map(|secret| text(secret).to_owned())),
+            Some("provider_provisioning_request_invalid") => Err(ProvisioningError::Request),
+            Some(_) if name == "sealed to another key" => Err(ProvisioningError::NotAddressed),
+            Some("sealed_secret_invalid" | "sealed_secret_open_failed") => {
+                Err(ProvisioningError::Open)
+            }
+            Some(other) => panic!("{other}"),
+        };
+        assert_eq!(result, expected, "{name}");
+        if let (Ok(request), Some(digest)) = (request, case.get("digest")) {
+            assert_eq!(request.digest(), text(digest), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_config_digest_and_the_claim_are_those_of_the_vectors() {
+    let mut header = PROVIDER["header"].clone();
+    for derived in ["operation", "configDigest"] {
+        header.as_object_mut().unwrap().remove(derived);
+    }
+    let header: ProvisioningHeader = serde_json::from_value(header).unwrap();
+    let mut config = PROVIDER["config"].clone();
+    for derived in ["operation", "agentId"] {
+        config.as_object_mut().unwrap().remove(derived);
+    }
+    let config: ModelConfig = serde_json::from_value(config).unwrap();
+    let recipient = public_key(&PROVIDER["claim"]["publicJwk"]);
+    let config = ProvisioningConfig::Configure(config);
+    let seal = |secret: Option<(&P256PublicKey, &str)>| {
+        let (header, config) = (header.clone(), config.clone());
+        ProvisioningRequest::seal(header, config, secret, &mut SeededRng(6, 0))
+    };
+    let request = seal(Some((&recipient, "sk-test"))).unwrap();
+    let written: Value = serde_json::from_str(&request.to_json()).unwrap();
+    assert_eq!(written["header"], PROVIDER["header"]);
+    assert_eq!(written["config"], PROVIDER["config"]);
+    assert_eq!(written["sealed"]["keyId"], PROVIDER["keyId"]);
+    assert_eq!(seal(None), Err(ProvisioningError::Request));
+    for secret in ["", &"a".repeat(4095)] {
+        let result = seal(Some((&recipient, secret)));
+        assert_eq!(result, Err(ProvisioningError::SecretLength));
+    }
+
+    let claim = SealingKeyClaim::from_json(&PROVIDER["claim"].to_string()).unwrap();
+    assert_eq!(claim.canonical_json(), text(&PROVIDER["claimBytes"]));
+    for case in list(&CASES["claims"]) {
+        let result = SealingKeyClaim::from_json(text(&case["text"]));
+        let canonical = result.ok().map(|claim| claim.canonical_json());
+        let expected = case.get("canonical").map(text);
+        assert_eq!(canonical.as_deref(), expected, "{}", case["name"]);
+    }
+    // TypeScript finds this when it seals to the claim.
+    let mut other = PROVIDER["claim"].clone();
+    other["keyId"] = json!("A".repeat(22));
+    let result = SealingKeyClaim::from_json(&other.to_string());
+    assert_eq!(result, Err(ProvisioningError::Claim));
 }
