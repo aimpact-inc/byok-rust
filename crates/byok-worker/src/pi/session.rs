@@ -725,7 +725,7 @@ impl Link {
             Err(error) => error,
         };
         // pi would not take it with the key.
-        let error = Redactor::new(self.key.clone()).text(error);
+        let error = Redactor::new(self.key.as_ref(), &[]).text(error);
         let error: String = error.chars().take(ERROR_CHARS).collect();
         let _ = answer("error", error.into()).await;
     }

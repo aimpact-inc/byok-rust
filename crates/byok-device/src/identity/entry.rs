@@ -50,6 +50,7 @@ impl Seed {
 pub(super) struct Enrollment {
     /// Where the Host last answered for it.
     pub origin: String,
+    pub product_id: String,
     pub installation: Installation,
     pub key: Seed,
 }
@@ -60,6 +61,8 @@ pub(super) struct Enrollment {
 pub(super) struct Attempt {
     /// The only place where the request may go.
     pub origin: String,
+    /// The request holds only digests of it.
+    pub product_id: String,
     pub key: Seed,
     pub request: PairRequest,
 }
@@ -81,15 +84,17 @@ struct StoredEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredEnrollment {
     origin: String,
+    product_id: String,
     tenant_id: String,
     device_id: String,
     key: Zeroizing<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredAttempt {
     origin: String,
+    product_id: String,
     key: Zeroizing<String>,
     /// The JSON text of the request. It holds the pairing code.
     request: Zeroizing<String>,
@@ -100,12 +105,14 @@ impl Entry {
         let stored = StoredEntry {
             enrollment: self.enrollment.as_ref().map(|enrollment| StoredEnrollment {
                 origin: enrollment.origin.clone(),
+                product_id: enrollment.product_id.clone(),
                 tenant_id: enrollment.installation.tenant_id.as_str().to_owned(),
                 device_id: enrollment.installation.device_id.as_str().to_owned(),
                 key: enrollment.key.encode(),
             }),
             attempt: self.attempt.as_ref().map(|attempt| StoredAttempt {
                 origin: attempt.origin.clone(),
+                product_id: attempt.product_id.clone(),
                 key: attempt.key.encode(),
                 request: Zeroizing::new(attempt.request.encode()),
             }),
@@ -119,6 +126,7 @@ impl Entry {
         let enrollment = |stored: StoredEnrollment| {
             Some(Enrollment {
                 origin: stored.origin,
+                product_id: stored.product_id,
                 installation: Installation {
                     tenant_id: TenantId::new(stored.tenant_id).ok()?,
                     device_id: DeviceId::new(stored.device_id).ok()?,
@@ -129,6 +137,7 @@ impl Entry {
         let attempt = |stored: StoredAttempt| {
             Some(Attempt {
                 origin: stored.origin,
+                product_id: stored.product_id,
                 key: Seed::decode(&stored.key)?,
                 request: PairRequest::decode(&stored.request).ok()?,
             })
