@@ -12,6 +12,7 @@
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, as from a device without keys |
 //! | A sealed offer that does not open, or whose output could not be sealed | The code of its [`Refusal`](crate::sealed::Refusal). Without a [`Keyring`] this is every one. |
 //! | A sealed steer that does not open, or came before | None. It is acknowledged, and has no effect. |
+//! | A sealed offer or steer while the Host does not give the member data for it | None yet. The device tries again, after a pause that grows, and claims nothing until then. |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
 //! | A steer with images | `steer_unsupported` |
 //! | A steer that breaks a rule | `invalid_request` |
@@ -158,7 +159,11 @@ impl TaskOutbox {
             Err(refusal) => {
                 let task = task.as_str();
                 self.say(format!("the offer of task {task} is not used: {refusal}"));
-                Err(Declined::Unopenable(refusal.fault))
+                Err(if refusal.why.is_passing() {
+                    Declined::NotYet
+                } else {
+                    Declined::Unopenable(refusal.fault)
+                })
             }
         }
     }
@@ -736,32 +741,46 @@ impl Tasks {
         }
     }
 
-    /// Two steers of a task keep their order: the keyring opens one content after the other.
+    /// While the Host does not give the member data, this waits and tries again, and the steer is not
+    /// acknowledged. Later steers of the task wait behind it.
     async fn sealed_steer(
         &self,
         attempt: &AttemptId,
         message: String,
         steer: &SealedSteer,
     ) -> Result<(), Unacknowledged> {
-        let task = self.outbox.streams.sealed_task(attempt);
-        let task = task.filter(|task| task.seals_input());
-        let (Some(task), Some(keys)) = (task, &self.outbox.keys) else {
-            // Nothing that reads a sealed text runs, and the kernel knows the answer to that.
-            let steer = Steer {
-                message,
-                sealed: true,
-                text: String::new(),
-            };
-            return self.executions.steer(attempt, steer).await;
+        let sealed_task = || {
+            let task = self.outbox.streams.sealed_task(attempt);
+            task.filter(|task| task.seals_input())
         };
-        let opened = match keys.open_steer(&task, steer).await {
-            Ok(opened) => opened,
-            Err(refusal) => {
-                let task = attempt.as_str();
-                let trouble = format!("a steer of task {task} is not used: {refusal}");
-                self.outbox.say(trouble);
+        let task = sealed_task();
+        let _turn = match &task {
+            Some(task) => Some(task.steers_in_order().await),
+            None => None,
+        };
+        let mut tries = 0;
+        let (task, opened) = loop {
+            let (Some(task), Some(keys)) = (sealed_task(), &self.outbox.keys) else {
+                // Nothing that reads a sealed text runs, and the kernel knows the answer to that.
+                let steer = Steer {
+                    message,
+                    sealed: true,
+                    text: String::new(),
+                };
+                return self.executions.steer(attempt, steer).await;
+            };
+            let refusal = match keys.open_steer(&task, steer).await {
+                Ok(opened) => break (task, opened),
+                Err(refusal) => refusal,
+            };
+            let name = attempt.as_str();
+            let trouble = format!("a steer of task {name} is not used: {refusal}");
+            self.outbox.say(trouble);
+            if !refusal.why.is_passing() {
                 return Ok(());
             }
+            sleep(pause(tries)).await;
+            tries += 1;
         };
         if opened.images.is_some() {
             let reason = SteerRefusalReason::SteerUnsupported;

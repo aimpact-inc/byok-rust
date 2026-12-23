@@ -8,6 +8,7 @@
 //! that wait. While an execution has neither, it lives in the journal alone.
 
 use crate::home::Homes;
+use crate::mailbox::pause;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
 use async_trait::async_trait;
@@ -89,6 +90,9 @@ pub enum Declined {
     /// The offer seals something, and this device cannot open its input or seal its output. The Host
     /// gets a fixed code, because a reason would have to be sealed too.
     Unopenable(OpenFault),
+    /// Nobody can say yet, because the Host did not answer. The offer is asked about again, and until
+    /// then it is neither claimed nor declined. The journal has it, also after a restart.
+    NotYet,
 }
 
 /// Why a report has no bytes. Another report takes its place, and nothing of this one is sent or
@@ -754,7 +758,21 @@ fn fixed(decision: &Decision) -> Option<(&Execution, &Ending)> {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
-    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+    let mut tries = 0;
+    let admitted = loop {
+        match at.shared.workspaces.admit(&offer, &content).await {
+            Err(Declined::NotYet) => {}
+            admitted => break admitted,
+        }
+        sleep(pause(tries)).await;
+        tries += 1;
+        let entry = at.shared.journal.load(&at.attempt).await;
+        if matches!(entry, Ok(Some(entry)) if entry.execution.report().is_some()) {
+            // Cancelled in the meantime.
+            return;
+        }
+    };
+    at.give(match admitted {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
             let runner = device::Runner {
@@ -778,6 +796,7 @@ async fn admit(at: At, offer: Offer, content: String) {
         }
         // The kernel refuses that input when nothing is sealed, and the Host would never hear.
         Err(Declined::Unopenable(fault)) => fail(fault.code(), false),
+        Err(Declined::NotYet) => unreachable!("it was asked about again"),
     });
 }
 

@@ -1210,6 +1210,30 @@ async fn a_question_of_a_sealed_task_goes_out_sealed_or_not_at_all() {
     assert_silent(&line);
 }
 
+#[tokio::test]
+async fn what_the_host_gives_no_member_data_for_waits_until_it_does() {
+    let stage = stage(&BOTH).await;
+    let away = |is_away| stage.host.away.store(is_away, Ordering::Relaxed);
+    away(true);
+    let (line, _directory) = device(&stage, "wait").await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(line.received(), [], "neither a claim nor a decline");
+    away(false);
+    line.until(MessageType::TaskStarted).await;
+
+    away(true);
+    let send = |id, text| line.send(&Payload::from(Steer::Sealed(stage.steer(id, text))));
+    send("00000000-0000-4000-8000-000000000001", "go on");
+    sleep(Duration::from_secs(1)).await;
+    away(false);
+    // It is behind the first one, which ends the turn.
+    send("00000000-0000-4000-8000-000000000002", "too late");
+    let complete = line.until(MessageType::TaskComplete).await;
+    let bound = binding("task.complete", None, &BOTH);
+    let content = stage.read(&complete, (1, &stage.key), &bound).unwrap();
+    assert_eq!(content["summary"], json!("go on"));
+}
+
 // A device that is killed --------------------------------------------------------------------------
 
 const DIRECTORY: &str = "BYOK_TEST_MEMBER_DIRECTORY";
