@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod admission;
 mod connection;
 mod device;
 mod host;
@@ -583,7 +584,7 @@ async fn no_secret_is_logged_or_shown() {
             max_answer_bytes: 100,
         };
         let answer = client.send(&request).await.unwrap();
-        assert_eq!(answer.text, "secret-answer");
+        assert_eq!(answer.body, "secret-answer");
         shown += &format!("{request:?} {answer:?}\n");
         let (line, bearer) = host.state().last.clone();
         assert!(line.contains(" /byok/events?cursor=1 "));
