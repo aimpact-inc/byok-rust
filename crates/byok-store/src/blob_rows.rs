@@ -39,6 +39,8 @@ struct Entry {
     size: u64,
     /// It stays until then, even when nothing names it.
     until: u64,
+    /// How often [`clean`] marked it. After each mark the bytes may be gone.
+    marks: u64,
 }
 
 impl Entry {
@@ -55,6 +57,7 @@ impl Entry {
             state,
             size: number()?,
             until: number()?,
+            marks: number()?,
         })
     }
 
@@ -69,7 +72,7 @@ impl Entry {
             area: BLOBS.into(),
             key: id.hex(),
             expected,
-            body: format!("{state} {} {}", self.size, self.until),
+            body: format!("{state} {} {} {}", self.size, self.until, self.marks),
             places: Vec::new(),
             wake,
         }
@@ -203,6 +206,14 @@ pub(crate) async fn release(
     }
 }
 
+/// An upload whose row was committed before its bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Expected {
+    id: BlobId,
+    until: u64,
+    marks: u64,
+}
+
 /// Commits the row before the bytes, so that [`clean`] finds them if nothing follows. It also keeps
 /// a blob until this time that is already here.
 pub async fn expect(
@@ -210,7 +221,7 @@ pub async fn expect(
     tenant: &TenantId,
     id: BlobId,
     until: u64,
-) -> Result<(), StoreError> {
+) -> Result<Expected, StoreError> {
     for _ in 0..MAX_CONFLICTS {
         let entry = load(store, tenant, id).await?;
         let expected = entry.as_ref().map(|entry| entry.revision);
@@ -219,6 +230,7 @@ pub async fn expect(
                 state: State::Absent,
                 size: 0,
                 until,
+                marks: 0,
             },
             |entry| entry.value,
         );
@@ -226,29 +238,39 @@ pub async fn expect(
         let row = next.row(id, expected, Some(next.until));
         match write_rows(store, tenant, Vec::new(), vec![row]).await {
             Err(StoreError::Conflict) => {}
-            written => return written,
+            Err(error) => return Err(error),
+            Ok(()) => {
+                let marks = next.marks;
+                return Ok(Expected { id, until, marks });
+            }
         }
     }
     Err(StoreError::Conflict)
 }
 
-/// The row that lets others name the blob, for a commit after its bytes are durable. [`expect`] came
-/// before them. After a [`StoreError::Conflict`] the caller asks for it again.
+/// The row that lets others name the blob, for a commit after its bytes are durable. After a
+/// [`StoreError::Conflict`] the caller asks for it again. `None` when a clean-up may have removed
+/// the bytes, because the clock jumped past their time: then they have to be stored again, from
+/// [`expect`] on.
 pub async fn arrived(
     store: &dyn RunStore,
     tenant: &TenantId,
-    id: BlobId,
+    upload: &Expected,
     size: u64,
-    until: u64,
-) -> Result<RowChange, StoreError> {
+) -> Result<Option<RowChange>, StoreError> {
+    let Expected { id, until, marks } = *upload;
     let entry = load(store, tenant, id).await?;
-    let expected = entry.as_ref().map(|entry| entry.revision);
-    let next = Entry {
-        state: State::Here,
-        size,
-        until: entry.map_or(until, |entry| entry.value.until.max(until)),
-    };
-    Ok(next.row(id, expected, Some(next.until)))
+    Ok(entry
+        .filter(|entry| entry.value.marks == marks)
+        .map(|entry| {
+            let next = Entry {
+                state: State::Here,
+                size,
+                until: entry.value.until.max(until),
+                marks,
+            };
+            next.row(id, Some(entry.revision), Some(next.until))
+        }))
 }
 
 /// Stores bytes that are in memory already. Nothing removes them before `until`.
@@ -261,13 +283,23 @@ pub async fn put(
 ) -> Result<BlobId, BlobError> {
     let backend = |error: StoreError| BlobError::Backend(error.into());
     let id = BlobId::of(bytes);
-    expect(store, tenant, id, until).await.map_err(backend)?;
-    blobs::put(blobs, tenant, bytes).await?;
     let size = bytes.len() as u64;
+    let mut stored = None;
     for _ in 0..MAX_CONFLICTS {
-        let row = arrived(store, tenant, id, size, until).await;
-        let rows = vec![row.map_err(backend)?];
-        match write_rows(store, tenant, Vec::new(), rows).await {
+        let upload = match stored {
+            Some(upload) => upload,
+            None => {
+                let upload = expect(store, tenant, id, until).await.map_err(backend)?;
+                blobs::put(blobs, tenant, bytes).await?;
+                *stored.insert(upload)
+            }
+        };
+        let row = arrived(store, tenant, &upload, size).await;
+        let Some(row) = row.map_err(backend)? else {
+            stored = None;
+            continue;
+        };
+        match write_rows(store, tenant, Vec::new(), vec![row]).await {
             Err(StoreError::Conflict) => {}
             written => return written.map(|()| id).map_err(backend),
         }
@@ -315,25 +347,26 @@ async fn clean_one(
     if entry.value.until > now {
         return Ok(());
     }
-    let set = async |state, expected, wake| {
-        let next = Entry {
-            state,
-            ..entry.value
-        };
+    let mut next = entry.value;
+    let write = async |next: Entry, expected, wake| {
         let row = next.row(id, Some(expected), wake);
         write_rows(store, tenant, Vec::new(), vec![row]).await
     };
     if entry.value.state == State::Here && is_named(store, tenant, id).await? {
-        return set(State::Here, entry.revision, None).await;
+        return write(next, entry.revision, None).await;
     }
     let version = blobs.version(tenant, id).await.map_err(backend)?;
-    set(State::Leaving, entry.revision, Some(row.at)).await?;
+    next.state = State::Leaving;
+    next.marks += 1;
+    write(next, entry.revision, Some(row.at)).await?;
     let marked = entry.revision + 1;
     if is_named(store, tenant, id).await? {
-        return set(State::Here, marked, None).await;
+        next.state = State::Here;
+        return write(next, marked, None).await;
     }
     if let Some(version) = version {
         blobs.remove(tenant, id, version).await.map_err(backend)?;
     }
-    set(State::Absent, marked, None).await
+    next.state = State::Absent;
+    write(next, marked, None).await
 }
