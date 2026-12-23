@@ -29,8 +29,9 @@ const agent = fakeRuntimeAdapter('pi', {
         sessionRef: 'session-1',
         events: (async function* () {
           yield { type: 'progress', text: 'Hello from the fake agent.' };
-          // The client moves a long result into a blob.
-          yield { type: 'tool_result', tool: 'echo', output: instruction };
+          // The client puts its own text before the instruction, and moves a long result into a blob.
+          const output = instruction.slice(instruction.indexOf('Say hello.'));
+          yield { type: 'tool_result', tool: 'echo', output };
           yield { type: 'turn_end' };
         })(),
         steer: async () => {},
