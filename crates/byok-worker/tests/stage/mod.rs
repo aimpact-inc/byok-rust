@@ -6,12 +6,15 @@
 // Every executable that includes this uses another part.
 #![allow(clippy::unwrap_used, dead_code)]
 
+pub mod model;
+
 use byok_runtime::testing::{Prompts, ScriptedRuntime};
 use byok_runtime::{Descriptor, Launch, Runtime};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const STAGE: &str = "SCRIPTED_STAGE";
@@ -19,6 +22,9 @@ pub const STAGE: &str = "SCRIPTED_STAGE";
 pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.
 pub const LEAK: &str = "SCRIPTED_LEAK";
+
+/// The file with the frames that the fake pi has read.
+pub const HEARD: &str = "pi.heard";
 
 /// macOS can hold up a new executable for more than a minute.
 pub const LONG: Duration = Duration::from_secs(180);
@@ -36,15 +42,17 @@ impl Stage {
     }
 
     pub fn launch(&self) -> Launch {
-        for name in ["workspace", "scratch", "tmp"] {
+        for name in ["workspace", "scratch", "state", "tmp"] {
             fs::create_dir_all(self.path(name)).unwrap();
         }
         Launch {
             cwd: self.path("workspace"),
             scratch: self.path("scratch"),
+            state: self.path("state"),
             env: self.env(),
             executable: None,
             model: None,
+            provider: None,
             resume: None,
             provider_key: None,
             mcp_servers: Vec::new(),
@@ -67,6 +75,8 @@ impl Stage {
         file.lock().unwrap();
         std::mem::forget(file);
         let mut seen: Vec<String> = std::env::vars_os()
+            // Every macOS program that links CoreFoundation sets this for itself.
+            .filter(|(name, _)| name != "__CF_USER_TEXT_ENCODING")
             .map(|(name, value)| format!("{name:?}={value:?}"))
             .collect();
         seen.sort();
@@ -108,6 +118,47 @@ impl Stage {
         }
         assert!(self.is_dead("worker"), "the worker still runs");
         assert!(self.is_dead("agent"), "the agent still runs");
+    }
+
+    /// Names every file below the stage that holds `marker`.
+    pub fn files_with(&self, marker: &str) -> Vec<String> {
+        fn search(root: &Path, directory: &Path, marker: &str, found: &mut Vec<String>) {
+            let entries = match fs::read_dir(directory) {
+                // An owner of records and an agent replace and remove files at any time.
+                Err(error) if error.kind() == ErrorKind::NotFound => return,
+                entries => entries.unwrap(),
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                assert!(!name.contains(marker), "{name}");
+                // Empty, and Windows lets nobody read a file that is locked.
+                if ["worker", "agent"].contains(&name) {
+                    continue;
+                }
+                let kind = fs::symlink_metadata(&path);
+                if kind.as_ref().is_ok_and(|kind| kind.is_dir()) {
+                    search(root, &path, marker, found);
+                    continue;
+                }
+                if !kind.is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let bytes = match fs::read(&path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    bytes => bytes.unwrap(),
+                };
+                let holds =
+                    |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+                if holds(&bytes) {
+                    found.push(name.replace('\\', "/"));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        search(&self.0, &self.0, marker, &mut found);
+        found.sort();
+        found
     }
 
     /// Kills the worker. The agent stays, because nobody tells it.

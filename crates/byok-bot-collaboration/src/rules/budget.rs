@@ -4,7 +4,8 @@
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
 use super::Refusal;
-use crate::{RunId, TurnId};
+use crate::TurnId;
+use byok_kernel::RunId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;

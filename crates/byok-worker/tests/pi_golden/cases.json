@@ -1,0 +1,1371 @@
+{
+  "source": "@earendil-works/pi-coding-agent 1.9.1",
+  "cases": [
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": "one\ntwo\n"
+      },
+      "failed": false,
+      "text": "one\ntwo\n"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": ""
+      },
+      "failed": false,
+      "text": ""
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": "no end"
+      },
+      "failed": false,
+      "text": "no end"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": "﻿one\r\ntwo\r\n"
+      },
+      "failed": false,
+      "text": "﻿one\r\ntwo\r\n"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "hex": "61ff62e4b8000a63e4b8"
+        }
+      },
+      "failed": false,
+      "text": "a�b�\u0000\nc�"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 2,
+        "limit": 1
+      },
+      "files": {
+        "work/a": "1\n2\n3\n4"
+      },
+      "failed": false,
+      "text": "2\n\n[2 more lines in file. Use offset=3 to continue.]"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 3,
+        "limit": 5
+      },
+      "files": {
+        "work/a": "1\n2\n3\n4\n"
+      },
+      "failed": false,
+      "text": "3\n4\n"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 5
+      },
+      "files": {
+        "work/a": "1\n2\n3\n4\n"
+      },
+      "failed": false,
+      "text": ""
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 6
+      },
+      "files": {
+        "work/a": "1\n2\n3\n4\n"
+      },
+      "failed": true,
+      "text": "Offset 6 is beyond end of file (5 lines total)"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 0,
+        "limit": 0
+      },
+      "files": {
+        "work/a": "1\n2"
+      },
+      "failed": false,
+      "text": "\n\n[2 more lines in file. Use offset=1 to continue.]"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": "2",
+        "limit": null
+      },
+      "files": {
+        "work/a": "1\n2"
+      },
+      "failed": false,
+      "text": "2"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x\n",
+          "times": 2000
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 4000,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x\n",
+          "times": 2001
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 4061,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n\n[Showing lines 1-2000 of 2002. Use offset=2001 to continue.]"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 1500
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x\n",
+          "times": 4000
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 4064,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n\n[Showing lines 1500-3499 of 4001. Use offset=3500 to continue.]"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "limit": 3000
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x\n",
+          "times": 4000
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 4061,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n\n[Showing lines 1-2000 of 4001. Use offset=2001 to continue.]"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n",
+          "times": 1000
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 51128,
+        "start": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\nééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+        "end": "ééééééééééééééééééééééé\néééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\néééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n\n[Showing lines 1-254 of 1001 (50.0KB limit). Use offset=255 to continue.]"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a",
+        "offset": 200,
+        "limit": 600
+      },
+      "files": {
+        "work/a": {
+          "repeat": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n",
+          "times": 1000
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 51130,
+        "start": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\nééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+        "end": "ééééééééééééééééééééé\néééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\néééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n\n[Showing lines 200-453 of 1001 (50.0KB limit). Use offset=454 to continue.]"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x",
+          "times": 51200
+        }
+      },
+      "failed": false,
+      "text": {
+        "bytes": 51200,
+        "start": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "end": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "x",
+          "times": 51201
+        }
+      },
+      "failed": false,
+      "text": "[Line 1 is 50.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' a | head -c 51200]"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "repeat": "é",
+          "times": 1000000
+        }
+      },
+      "failed": false,
+      "text": "[Line 1 is 1.9MB, exceeds 50.0KB limit. Use bash: sed -n '1p' a | head -c 51200]"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "gone"
+      },
+      "files": {},
+      "failed": true,
+      "text": "ENOENT: no such file or directory, access '{stage}/work/gone'"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "."
+      },
+      "files": {},
+      "failed": true,
+      "text": "EISDIR: illegal operation on a directory, read"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a/b"
+      },
+      "files": {
+        "work/a": "a"
+      },
+      "only": "unix",
+      "failed": true,
+      "text": "ENOTDIR: not a directory, access '{stage}/work/a/b'"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "../out/a"
+      },
+      "files": {
+        "out/a": "outside"
+      },
+      "failed": false,
+      "text": "outside"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "{stage}/out/a"
+      },
+      "files": {
+        "out/a": "outside"
+      },
+      "failed": false,
+      "text": "outside"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "~/a"
+      },
+      "files": {
+        "a": "at home"
+      },
+      "failed": false,
+      "text": "at home"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "@a"
+      },
+      "files": {
+        "work/a": "a"
+      },
+      "failed": false,
+      "text": "a"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a b"
+      },
+      "files": {
+        "work/a b": "a"
+      },
+      "failed": false,
+      "text": "a"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "at 1 PM.txt"
+      },
+      "files": {
+        "work/at 1 PM.txt": "narrow"
+      },
+      "failed": false,
+      "text": "narrow"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "d'a"
+      },
+      "files": {
+        "work/d’a": "curly"
+      },
+      "failed": false,
+      "text": "curly"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "file://{stage}/out/a%20b"
+      },
+      "files": {
+        "out/a b": "url"
+      },
+      "only": "unix",
+      "failed": false,
+      "text": "url"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "hex": "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da6364f8cf500f00038601805a347d6b0000000049454e44ae426082"
+        }
+      },
+      "failed": false,
+      "text": "Read image file [image/png]",
+      "image": "image/png"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "hex": "89504e470d0a1a0a0000000d494844520000"
+        }
+      },
+      "failed": false,
+      "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "hex": "424df64b0300000000003600000028000000600900001e00000001001800000000000000000000000000000000000000000000000000",
+          "zeros": 216000
+        }
+      },
+      "failed": false,
+      "text": "Read image file [image/png]\n[Image converted from image/bmp to image/png.]\n[Image: original 2400x30, displayed at 2000x25. Multiply coordinates by 1.20 to map to original image.]",
+      "image": "image/png"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": "a"
+      },
+      "files": {
+        "work/a": {
+          "hex": "424d660700000000000036000000280000001e0000001400000001001800000000000000000000000000000000000000000000000000",
+          "zeros": 1840
+        }
+      },
+      "failed": false,
+      "text": "Read image file [image/png]\n[Image converted from image/bmp to image/png.]",
+      "image": "image/png"
+    },
+    {
+      "tool": "read",
+      "arguments": {},
+      "files": {},
+      "failed": true,
+      "text": "Validation failed for tool \"read\":\n  - path: missing\n\nReceived arguments:\n{}"
+    },
+    {
+      "tool": "read",
+      "arguments": {
+        "path": [
+          "a"
+        ],
+        "offset": "x"
+      },
+      "files": {},
+      "failed": true,
+      "text": "Validation failed for tool \"read\":\n  - path: expected string, got array\n  - offset: expected number, got string\n\nReceived arguments:\n{\n  \"path\": [\n    \"a\"\n  ],\n  \"offset\": \"x\"\n}"
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "new/deep/a",
+        "content": "one\n"
+      },
+      "files": {},
+      "failed": false,
+      "text": "Successfully wrote to new/deep/a",
+      "after": {
+        "work/new/deep/a": "one\n"
+      }
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "a",
+        "content": ""
+      },
+      "files": {
+        "work/a": "old"
+      },
+      "failed": false,
+      "text": "Successfully wrote to a",
+      "after": {
+        "work/a": ""
+      }
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "../out/a",
+        "content": "é\r\n"
+      },
+      "files": {
+        "out/a": "old"
+      },
+      "failed": false,
+      "text": "Successfully wrote to ../out/a",
+      "after": {
+        "out/a": "é\r\n"
+      }
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "~/a",
+        "content": "x"
+      },
+      "files": {
+        "b": ""
+      },
+      "failed": false,
+      "text": "Successfully wrote to ~/a",
+      "after": {
+        "a": "x"
+      }
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "a",
+        "content": 5
+      },
+      "files": {},
+      "failed": false,
+      "text": "Successfully wrote to a",
+      "after": {
+        "work/a": "5"
+      }
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "d",
+        "content": "x"
+      },
+      "files": {
+        "work/d/a": ""
+      },
+      "failed": true,
+      "text": "EISDIR: illegal operation on a directory, open '{stage}/work/d'",
+      "after": {}
+    },
+    {
+      "tool": "write",
+      "arguments": {
+        "path": "a/b",
+        "content": "x"
+      },
+      "files": {
+        "work/a": ""
+      },
+      "failed": true,
+      "text": "EEXIST: file already exists, mkdir '{stage}/work/a'",
+      "after": {}
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two",
+            "newText": "zwei"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\ntwo\nthree\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "one\nzwei\nthree\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two",
+            "newText": "zwei"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\ntwo\ntwo\n"
+      },
+      "failed": true,
+      "text": "Found 2 occurrences of the text in a. The text must be unique. Please provide more context to make it unique.",
+      "after": {
+        "work/a": "one\ntwo\ntwo\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "four",
+            "newText": "vier"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "Could not find the exact text in a. The old text must match exactly including all whitespace and newlines.",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "",
+            "newText": "x"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "oldText must not be empty in a.",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one",
+            "newText": "one"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "No changes made to a. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one",
+            "newText": "x"
+          }
+        ]
+      },
+      "files": {},
+      "failed": true,
+      "text": "Could not edit file: a. Error code: ENOENT.",
+      "after": {}
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": []
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "Edit tool input is invalid. edits must contain at least one replacement.",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": "[{\"oldText\":\"one\",\"newText\":\"1\"}]"
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "1\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": "{\"oldText\":\"one\",\"newText\":\"1\"}"
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "1\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": {
+          "oldText": "one",
+          "newText": "1"
+        }
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "1\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "oldText": "one",
+        "newText": "1"
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "1\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two",
+            "newText": "2"
+          }
+        ],
+        "oldText": "one",
+        "newText": "1"
+      },
+      "files": {
+        "work/a": "one\ntwo\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 2 block(s) in a.",
+      "after": {
+        "work/a": "1\n2\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": "not json"
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "Validation failed for tool \"edit\":\n  - edits.0: expected object, got string\n\nReceived arguments:\n{\n  \"path\": \"a\",\n  \"edits\": \"not json\"\n}",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "Validation failed for tool \"edit\":\n  - edits.0.newText: missing\n\nReceived arguments:\n{\n  \"path\": \"a\",\n  \"edits\": [\n    {\n      \"oldText\": \"one\"\n    }\n  ]\n}",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one\ntwo",
+            "newText": "1"
+          },
+          {
+            "oldText": "two",
+            "newText": "2"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\ntwo\n"
+      },
+      "failed": true,
+      "text": "edits[0] and edits[1] overlap in a. Merge them into one edit or target disjoint regions.",
+      "after": {
+        "work/a": "one\ntwo\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "three",
+            "newText": "3"
+          },
+          {
+            "oldText": "one",
+            "newText": "two"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\ntwo\nthree"
+      },
+      "failed": false,
+      "text": "Successfully replaced 2 block(s) in a.",
+      "after": {
+        "work/a": "two\ntwo\n3"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one",
+            "newText": "1"
+          },
+          {
+            "oldText": "gone",
+            "newText": "2"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\n"
+      },
+      "failed": true,
+      "text": "Could not find edits[1] in a. The oldText must match exactly including all whitespace and newlines.",
+      "after": {
+        "work/a": "one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "x",
+            "newText": "1"
+          },
+          {
+            "oldText": "one",
+            "newText": "2"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "x x one\n"
+      },
+      "failed": true,
+      "text": "Found 2 occurrences of edits[0] in a. Each oldText must be unique. Please provide more context to make it unique.",
+      "after": {
+        "work/a": "x x one\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one",
+            "newText": "one"
+          },
+          {
+            "oldText": "two",
+            "newText": "two"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one two"
+      },
+      "failed": true,
+      "text": "No changes made to a. The replacements produced identical content.",
+      "after": {
+        "work/a": "one two"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two\nthree",
+            "newText": "2\n3"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "﻿one\r\ntwo\r\nthree\r\nfour\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "﻿one\r\n2\r\n3\r\nfour\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two\r\n",
+            "newText": "2\r\n"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\ntwo\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "one\n2\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "two",
+            "newText": "2\n3"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one\rtwo\r"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "one\r2\r3\r"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "b\n",
+            "newText": ""
+          }
+        ]
+      },
+      "files": {
+        "work/a": "a\rb\n\nc"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "a\r\n\nc"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "say \"hi\" - it's",
+            "newText": "say"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "keep “this”  \nsay “hi” — it’s ‘so’  \nend \n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "keep “this”  \nsay 'so'\nend \n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "one\ntwo",
+            "newText": "1\n2"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "one  \r\ntwo\t\r\nthree  \r\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "1\r\n2\r\nthree  \r\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "ﬁne ①",
+            "newText": "ok"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "fine 1 x\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "ok x\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "\"a\"",
+            "newText": "b"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "“a” \"a\"\n"
+      },
+      "failed": true,
+      "text": "Found 2 occurrences of the text in a. The text must be unique. Please provide more context to make it unique.",
+      "after": {
+        "work/a": "“a” \"a\"\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "  ",
+            "newText": "x"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "a\n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 1 block(s) in a.",
+      "after": {
+        "work/a": "xa\n"
+      }
+    },
+    {
+      "tool": "edit",
+      "arguments": {
+        "path": "a",
+        "edits": [
+          {
+            "oldText": "it's",
+            "newText": "is"
+          },
+          {
+            "oldText": "b",
+            "newText": "c"
+          }
+        ]
+      },
+      "files": {
+        "work/a": "it’s b \n’ \n"
+      },
+      "failed": false,
+      "text": "Successfully replaced 2 block(s) in a.",
+      "after": {
+        "work/a": "is c\n’ \n"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "echo one; echo two >&2 2>&1"
+      },
+      "files": {},
+      "failed": false,
+      "text": "one\ntwo\n"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "cat; true"
+      },
+      "files": {},
+      "failed": false,
+      "text": "(no output)"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf \"no end\"; exit 3"
+      },
+      "files": {},
+      "failed": true,
+      "text": "no end\n\nCommand exited with code 3"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "exit 4"
+      },
+      "files": {},
+      "failed": true,
+      "text": "(no output)\n\nCommand exited with code 4"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "cat a"
+      },
+      "files": {
+        "work/a": "here\n"
+      },
+      "failed": false,
+      "text": "here\n"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "kill -9 $$"
+      },
+      "files": {},
+      "only": "unix",
+      "failed": true,
+      "text": "(no output)\n\nCommand exited with code 137"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf \"a\\377b\\n\""
+      },
+      "files": {},
+      "failed": false,
+      "text": "a�b\n"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'x\\n%.0s' {1..2000}"
+      },
+      "files": {},
+      "failed": false,
+      "text": {
+        "bytes": 4000,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'x\\n%.0s' {1..2001}"
+      },
+      "files": {},
+      "failed": false,
+      "text": {
+        "bytes": 4053,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n\n[Showing lines 2-2001 of 2001. Full output: {saved}]"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'x\\n%.0s' {1..3000}; exit 1"
+      },
+      "files": {},
+      "failed": true,
+      "text": {
+        "bytes": 4084,
+        "start": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n",
+        "end": "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\nx\n\n[Showing lines 1001-3000 of 3000. Full output: {saved}]\n\nCommand exited with code 1"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'line of thirty characters 1234\\n%.0s' {1..1900}"
+      },
+      "files": {},
+      "failed": false,
+      "text": {
+        "bytes": 51251,
+        "start": "line of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty",
+        "end": "racters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\nline of thirty characters 1234\n\n[Showing lines 250-1900 of 1900 (50.0KB limit). Full output: {saved}]"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'x%.0s' {1..60000}"
+      },
+      "files": {},
+      "failed": false,
+      "text": {
+        "bytes": 51272,
+        "start": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "end": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[Showing last 50.0KB of line 1 (line is 58.6KB). Full output: {saved}]"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'é%.0s' {1..60000}; printf '\\n\\n'"
+      },
+      "files": {},
+      "failed": false,
+      "text": {
+        "bytes": 51267,
+        "start": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+        "end": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n\n\n[Showing last 50.0KB of line 1 (line is 0B). Full output: {saved}]"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "echo a; sleep 30",
+        "timeout": 1.5
+      },
+      "files": {},
+      "failed": true,
+      "text": "a\n\n\nCommand timed out after 1.5 seconds"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "sleep 30",
+        "timeout": 1
+      },
+      "files": {},
+      "failed": true,
+      "text": "Command timed out after 1 seconds"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "echo a",
+        "timeout": "30"
+      },
+      "files": {},
+      "failed": false,
+      "text": "a\n"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "(sleep 1; /bin/echo late 2>c && echo open >b || echo closed >b) & echo a"
+      },
+      "files": {},
+      "failed": false,
+      "text": "a\n",
+      "next": {
+        "command": "until [ -s b ]; do sleep 0.1; done; cat b",
+        "failed": false,
+        "text": "closed\n"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "echo a",
+        "timeout": 0
+      },
+      "files": {},
+      "failed": true,
+      "text": "Invalid timeout: must be a finite number of seconds"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "echo a",
+        "timeout": 2147484
+      },
+      "files": {},
+      "failed": true,
+      "text": "Invalid timeout: maximum is 2147483.647 seconds"
+    }
+  ]
+}

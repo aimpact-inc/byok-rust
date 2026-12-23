@@ -19,8 +19,12 @@ TS 仓 ADR-0026 提过 `leaseEpoch`，后来没有采用。每个 Attempt 的目
 
 ## 比 TS 版更严的地方
 
-- 完成报告必须在 Start 之后。TS 协调端只检查“还没有终态”，会接受认领后直接完成。TS 设备端总是先发 `task.started`，M3 要用它实跑确认。
-- 认领之后不能再拒绝。
+- 认领之后不能再拒绝，除非 Host 已经取消。TS 协调端接受，记为失败。TS 设备端只在认领没有发出，或协调端拒绝了它的认领时发 `task.decline`（`client/src/daemon/task-runner/reducer-offer-rows.ts` 的 O5、C9、C10），所以碰不到这条。
+
+## 和 TS 版一样的地方
+
+- 认领后可以直接完成：完成就证明开始过。TS 设备端的 `task.started` 只在内存里，重启后只补发终态。如果拒绝它，结果会丢，任务永远停在 `Claimed`。
+- 拒绝不带 executor，所以不和认领比较。认领的答复丢失、Host 又取消时，设备重发的认领会被拒绝，它接着只发 `task.decline`。这证明没有东西在跑，取消到此结束。
 
 ## 代价
 

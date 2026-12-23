@@ -5,14 +5,18 @@
 
 use super::common::{ClientVersion, ConfiguredToolsets, Uuid};
 use super::conn::{HarnessInfo, Inventory, ProtocolVersions, UnavailableHarness};
-use super::format::{base64url_length, is_js_space, length, matches};
+use super::format::{length, matches};
 use super::json::{Json, Object};
 use super::schema::{
     Count, Int, List, Nullable, PayloadError, Positive, Result, Rule, SafeInteger, Wire, closed,
     object, record, text,
 };
+use crate::base64url::decoded_length;
+use crate::scalar::{MAX_SAFE_INTEGER, is_digest, is_trimmed};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+use std::fmt;
+use zeroize::Zeroizing;
 
 /// A body of one HTTP surface.
 pub trait Body: Sized {
@@ -29,7 +33,11 @@ macro_rules! bodies {
             }
 
             fn encode(&self) -> String {
-                self.write().to_text()
+                let tree = self.write();
+                let text = tree.to_text();
+                // The tree of a pairing or token body holds a copy of its secret.
+                tree.wipe();
+                text
             }
         }
     )+};
@@ -40,6 +48,7 @@ bodies!(
     PairResponse,
     PairSupersededResponse,
     PairingCodeInvalidResponse,
+    DeviceNotRegisteredResponse,
     ChallengeRequest,
     ChallengeResponse,
     TokenRequest,
@@ -51,6 +60,37 @@ bodies!(
 
 fn parse(text: &str) -> Result<Json, PayloadError> {
     Json::parse(text).map_err(|error| Rule::Json(error.to_string()).into())
+}
+
+/// A pairing code, an access token or the signature that buys one. `Debug` does not print it, and
+/// the text is wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(Zeroizing<String>);
+
+impl SecretText {
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(Zeroizing::new(secret.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+
+impl Wire for SecretText {
+    fn read(json: Json) -> Result<Self> {
+        String::read(json).map(Self::new)
+    }
+
+    fn write(&self) -> Json {
+        Json::String(self.expose().to_owned())
+    }
 }
 
 /// The rule of every text that a pairing stores. It counts UTF-16 code units.
@@ -66,17 +106,15 @@ text! {
     DeviceId = |text| pairing_text(text, 64);
     TenantId = |text| {
         pairing_text(text, 200)?;
-        let trimmed = !text.starts_with(is_js_space) && !text.ends_with(is_js_space);
-        matches(trimmed, "text without space at its ends")
+        matches(is_trimmed(text), "text without space at its ends")
     };
     /// A lowercase hex SHA-256 of the product and the machine identity.
     MachineId = |text| {
-        let valid = text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        matches(valid, "64 lowercase hexadecimal digits")
+        matches(is_digest(text, ""), "64 lowercase hexadecimal digits")
     };
     /// Names the current device of one machine.
     DeviceDigest = |text| {
-        matches(base64url_length(text) == Some(32), "canonical unpadded base64url of 32 bytes")
+        matches(decoded_length(text) == Some(32), "canonical unpadded base64url of 32 bytes")
     };
     PresenceDetail = |text| length(text, 0, 512);
 }
@@ -84,7 +122,7 @@ text! {
 record! {
     /// `POST /byok/pair`.
     strip PairRequest {
-        pairing_code: String = "pairingCode",
+        pairing_code: SecretText = "pairingCode",
         device_name: DeviceName = "deviceName",
         device_public_key: String = "devicePublicKey",
         machine_id: Option<MachineId> = "machineId",
@@ -96,7 +134,7 @@ record! {
 record! {
     strip PairResponse {
         device_id: DeviceId = "deviceId",
-        access_token: String = "accessToken",
+        access_token: SecretText = "accessToken",
         refresh_hint: Option<String> = "refreshHint",
         /// Seconds from the receipt of this response.
         expires_in: Positive = "expiresIn",
@@ -126,6 +164,18 @@ record! {
     }
 }
 
+closed! { DeviceNotRegisteredCode { NotRegistered = "device_not_registered", } }
+
+record! {
+    /// The one typed `401` of a challenge and a token request: the id names no registration,
+    /// because it never did or because the device was revoked. Any other `401` is not a
+    /// revocation.
+    strip DeviceNotRegisteredResponse {
+        error: String = "error",
+        code: DeviceNotRegisteredCode = "code",
+    }
+}
+
 record! {
     strip ChallengeRequest {
         device_id: String = "deviceId",
@@ -142,13 +192,13 @@ record! {
     strip TokenRequest {
         device_id: String = "deviceId",
         nonce: String = "nonce",
-        signature: String = "signature",
+        signature: SecretText = "signature",
     }
 }
 
 record! {
     strip TokenResponse {
-        access_token: String = "accessToken",
+        access_token: SecretText = "accessToken",
         expires_in: Positive = "expiresIn",
     }
 }
@@ -185,11 +235,16 @@ record! {
     }
 }
 
+impl EventsPollQuery {
+    /// How far `afterSeq` may be ahead of `cursor`: `MAILBOX_READ_AHEAD_MAX_SEQS` of `version.ts`.
+    pub const MAX_AHEAD: u64 = 4096;
+}
+
 record! {
     /// The limits of the deployment on activity.
     strip ActivityIngress {
         activity_max_events: Positive = "activityMaxEvents",
-        activity_max_bytes: Int<2, 9_007_199_254_740_991> = "activityMaxBytes",
+        activity_max_bytes: Int<2, { MAX_SAFE_INTEGER as i64 }> = "activityMaxBytes",
     }
 }
 
@@ -285,7 +340,11 @@ pub struct MessagesSendRequest {
 }
 
 impl MessagesSendRequest {
-    const MAX_MESSAGES: usize = 256;
+    /// `MAX_MESSAGES_PER_BATCH`.
+    pub const MAX_MESSAGES: usize = 256;
+    /// The limit of the encoded body in bytes, `MESSAGES_SEND_MAX_BODY_BYTES`. A server answers 413
+    /// above it, before anything is decoded.
+    pub const MAX_BODY: usize = 2 * 1024 * 1024;
 
     /// Each entry is an object with a positive wire major `v` and a UUID `id`. Another major passes,
     /// so that the server can answer it on its own.
@@ -402,6 +461,6 @@ record! {
         accepted: Count = "accepted",
         rejected: Option<Count> = "rejected",
         ingress: Option<ActivityIngress> = "ingress",
-        outcomes: List<MessageOutcome, 0, 256> = "outcomes",
+        outcomes: List<MessageOutcome, 0, { MessagesSendRequest::MAX_MESSAGES }> = "outcomes",
     }
 }
