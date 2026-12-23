@@ -6,4 +6,6 @@ pub mod home;
 pub mod http;
 pub mod identity;
 pub mod mailbox;
+pub mod restart;
 pub mod worker;
+pub mod workspaces;

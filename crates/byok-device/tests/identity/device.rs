@@ -1,6 +1,7 @@
 //! A device root on disk, and the process that pairs in it and stops where the test says.
 
 use crate::host::PRODUCT;
+use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, IdentityError, Secrets, Settings};
 use byok_platform::key_store::KeyStoreError;
 use byok_wire::v9::http::DeviceName;
@@ -82,7 +83,8 @@ fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, Ident
         fault,
         passed: AtomicUsize::new(0),
     };
-    Identity::open(&place.join("root"), settings, Box::new(secrets))
+    let root = DeviceRoot::open(&place.join("root")).unwrap();
+    Identity::open(&root, settings, Box::new(secrets))
 }
 
 pub struct Device(TempDir);
