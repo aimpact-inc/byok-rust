@@ -412,6 +412,23 @@ async fn the_device_chooses_the_first_runtime_that_can() {
     let chosen = auto(candidates, false).await.unwrap();
     assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
 
+    // A session belongs to one of them, and the Host can begin another.
+    let gone = || {
+        cli(
+            "gone",
+            Some(OpenError::NotResumable("/home/somebody".into())),
+        )
+    };
+    let chosen = auto(vec![gone(), cli("one", None)], false).await.unwrap();
+    assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
+    let refused = auto(vec![built_in(), gone()], false).await;
+    assert!(!format!("{refused:?}").contains("somebody"));
+    let lost = ("reader_session_unavailable".into(), None, false);
+    assert_eq!(why(refused), lost);
+    // The session can be of the one that is absent for now.
+    let refused = why(auto(vec![gone(), absent()], false).await);
+    assert_eq!(refused.0, "runtime_unavailable");
+
     let none = Some("none_available".into());
     let refused = why(auto(vec![built_in(), absent()], false).await);
     assert_eq!(refused, ("runtime_unavailable".into(), none, true));

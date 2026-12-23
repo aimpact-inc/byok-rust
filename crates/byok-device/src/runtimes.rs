@@ -107,15 +107,20 @@ impl Runtimes {
 
     async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
         let mut is_able = false;
+        let mut lost = None;
         for candidate in &self.candidates {
             match candidate.probe(launch.clone(), host_approves).await {
                 Ok(chosen) => return Ok(chosen),
                 Err(OpenError::Unsupported(_) | OpenError::Missing(_)) => {}
+                Err(error @ OpenError::NotResumable(_)) => lost = Some(Refusal::of(&error)),
                 Err(_) => is_able = true,
             }
         }
         if is_able {
             return Err(Refusal::unavailable(RuntimeUnavailableCause::NoneAvailable));
+        }
+        if let Some(lost) = lost {
+            return Err(lost);
         }
         // Another device may have one.
         Err(Refusal {
@@ -229,9 +234,20 @@ impl Refusal {
                 UnavailableCause::Unrecognized => RuntimeUnavailableCause::ProbeFailed,
             }),
             // These may quote what the system or the agent said.
-            OpenError::NotResumable(_) | OpenError::Failed(_) | OpenError::StillRunning(_) => {
+            OpenError::NotResumable(_) => Self::lost_session("the session cannot be resumed"),
+            OpenError::Failed(_) | OpenError::StillRunning(_) => {
                 Self::unavailable(RuntimeUnavailableCause::ProbeFailed)
             }
+        }
+    }
+
+    /// The Host can begin a new session at once.
+    pub(crate) fn lost_session(reason: &str) -> Self {
+        Self {
+            reason: reason.into(),
+            code: Some(DeclineCode::ReaderSessionUnavailable),
+            cause: None,
+            retryable: false,
         }
     }
 
