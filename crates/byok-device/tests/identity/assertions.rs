@@ -8,7 +8,8 @@ use byok_device::identity::{Identity, IdentityError};
 use byok_kernel::AttemptId;
 use byok_wire::proof::{AgentRef, DeviceKeyRow, ExpectedBinding, VerifyError};
 use byok_wire::v9::common::ToolsetId;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const API: &str = "example-api";
@@ -24,7 +25,8 @@ fn tasks(assertions: &Assertions) -> TaskAssertions {
         agent_id: "agent".to_owned(),
         profile_revision: "7".to_owned(),
     };
-    assertions.for_task(&AttemptId::new("task").unwrap(), agent)
+    let task = AttemptId::new("task").unwrap();
+    assertions.for_task(&task, agent).unwrap()
 }
 
 #[tokio::test]
@@ -92,13 +94,34 @@ async fn nothing_is_signed_without_the_right_to_it() {
         let refused = tool.issue(audience).unwrap_err();
         assert!(matches!(refused, AssertionError::Audience));
     }
-    tool.issue(API).unwrap();
+    // Two callers that never let go of the task do not keep it alive.
+    let (signs, signed) = mpsc::channel();
+    let callers = [(); 2].map(|()| {
+        let (tool, signs) = (tool.clone(), signs.clone());
+        thread::spawn(move || {
+            while tool.issue(API).is_ok() {
+                let _ = signs.send(());
+            }
+        })
+    });
+    for _ in 0..10 {
+        signed.recv().unwrap();
+    }
     drop(task);
     let refused = tool.issue(API).unwrap_err();
     assert!(matches!(refused, AssertionError::TaskOver));
+    callers.map(|caller| caller.join().unwrap());
+
+    let task = tasks(&speaker);
+    let earlier = task.toolset(ToolsetId::new("search").unwrap());
+    identity.unpair().await.unwrap();
+    identity.pair(&host.code()).await.unwrap();
+    let refused = earlier.issue(API).unwrap_err();
+    assert!(matches!(refused, AssertionError::OtherPairing));
 
     let task = tasks(&speaker);
     let tool = task.toolset(ToolsetId::new("search").unwrap());
+    tool.issue(API).unwrap();
     host.state().devices.clear();
     renew(&identity).await.unwrap_err();
     for refused in [

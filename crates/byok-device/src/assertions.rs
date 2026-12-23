@@ -10,7 +10,7 @@
 //! has to look at the installation and the task at that moment, and take each `jti` once.
 
 use crate::connection::time;
-use crate::identity::{Identity, IdentityError, StoredPairing};
+use crate::identity::{Identity, IdentityError, Installation, StoredPairing};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_kernel::AttemptId;
@@ -20,7 +20,7 @@ use byok_wire::proof::{
 use byok_wire::v9::common::ToolsetId;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// Nobody who checks one allows for a clock that is ahead or behind.
@@ -33,6 +33,9 @@ pub enum AssertionError {
     Audience,
     #[error("the task of this tool is over")]
     TaskOver,
+    /// The device has paired again. The task belongs to the installation that it was before.
+    #[error("the task of this tool belongs to an earlier pairing")]
+    OtherPairing,
     #[error(transparent)]
     Identity(#[from] IdentityError),
 }
@@ -84,21 +87,30 @@ impl Assertions {
         &self,
         audience: &str,
     ) -> Result<Envelope<DeviceAssertionClaims>, AssertionError> {
-        self.sign(audience, |claims| claims)
+        self.sign(audience, None, |claims| claims)
     }
 
-    /// For the tools of one task. `agent` is the one that the offer named.
-    pub fn for_task(&self, task: &AttemptId, agent: AgentRef) -> TaskAssertions {
-        TaskAssertions(Arc::new(Task {
+    /// For the tools of one task, which belongs to the installation of this moment. `agent` is the
+    /// one that the offer named.
+    pub fn for_task(
+        &self,
+        task: &AttemptId,
+        agent: AgentRef,
+    ) -> Result<TaskAssertions, AssertionError> {
+        let installation = self.0.identity.installation();
+        Ok(TaskAssertions(Arc::new(Task {
             assertions: self.clone(),
+            installation: installation.ok_or(IdentityError::Unpaired)?,
             id: task.as_str().to_owned(),
             agent,
-        }))
+            is_over: Mutex::new(false),
+        })))
     }
 
     fn sign<C: Claims>(
         &self,
         audience: &str,
+        only_as: Option<&Installation>,
         claims: impl FnOnce(DeviceAssertionClaims) -> C,
     ) -> Result<Envelope<C>, AssertionError> {
         if !self.0.audiences.contains(audience) {
@@ -107,8 +119,11 @@ impl Assertions {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| IdentityError::Random)?;
         let now = SystemTime::now();
-        let signed = self.0.identity.sign(|pairing: &StoredPairing| {
-            Valid::new(claims(DeviceAssertionClaims {
+        self.0.identity.sign(|pairing: &StoredPairing| {
+            if only_as.is_some_and(|only| *only != pairing.installation) {
+                return Err(AssertionError::OtherPairing);
+            }
+            let claims = Valid::new(claims(DeviceAssertionClaims {
                 version: 1,
                 issuer: pairing.origin.clone(),
                 product_id: pairing.product_id.clone(),
@@ -117,28 +132,44 @@ impl Assertions {
                 jti: URL_SAFE_NO_PAD.encode(id),
                 issued_at: time(now),
                 expires_at: time(now + LIFETIME),
-            }))
-        });
-        Ok(signed?)
+            }));
+            Ok(claims.map_err(IdentityError::from)?)
+        })
     }
 }
 
 /// The right of one task to assertions. Dropping it ends that right for every tool of the task, so
-/// whoever holds it drops it as soon as the task is cancelled or has its result.
+/// whoever holds it drops it as soon as the task is cancelled or has its result. Nothing is signed
+/// any more when the drop returns.
 #[derive(Debug)]
 pub struct TaskAssertions(Arc<Task>);
 
 #[derive(Debug)]
 struct Task {
     assertions: Assertions,
+    installation: Installation,
     id: String,
     agent: AgentRef,
+    /// Whoever signs holds it until the signature is there.
+    is_over: Mutex<bool>,
+}
+
+impl Task {
+    fn is_over(&self) -> MutexGuard<'_, bool> {
+        self.is_over.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for TaskAssertions {
+    fn drop(&mut self) {
+        *self.0.is_over() = true;
+    }
 }
 
 impl TaskAssertions {
     pub fn toolset(&self, id: ToolsetId) -> ToolAssertions {
         ToolAssertions {
-            task: Arc::downgrade(&self.0),
+            task: self.0.clone(),
             toolset: id,
         }
     }
@@ -147,7 +178,7 @@ impl TaskAssertions {
 /// Speaks for one toolset of one task, for as long as its [`TaskAssertions`] lives.
 #[derive(Clone, Debug)]
 pub struct ToolAssertions {
-    task: Weak<Task>,
+    task: Arc<Task>,
     toolset: ToolsetId,
 }
 
@@ -158,9 +189,14 @@ impl ToolAssertions {
 
     /// Every request needs a new one, also when it repeats another.
     pub fn issue(&self, audience: &str) -> Result<Envelope<TaskAssertionClaims>, AssertionError> {
-        let task = self.task.upgrade().ok_or(AssertionError::TaskOver)?;
+        let task = &self.task;
+        let is_over = task.is_over();
+        if *is_over {
+            return Err(AssertionError::TaskOver);
+        }
+        let only_as = Some(&task.installation);
         task.assertions
-            .sign(audience, |device| TaskAssertionClaims {
+            .sign(audience, only_as, |device| TaskAssertionClaims {
                 version: device.version,
                 issuer: device.issuer,
                 product_id: device.product_id,
