@@ -11,7 +11,7 @@ mod support;
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::*;
 use byok_bot_collaboration::routine::New;
-use byok_bot_collaboration::rules::{Coalesce, Source};
+use byok_bot_collaboration::rules::{Coalesce, Prompt, Source};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
 use serde_json::json;
@@ -149,7 +149,7 @@ fn incoming(message: &str, reply_ms: Option<u64>) -> Incoming {
 }
 
 async fn stage(fake: &Fake) -> Stage {
-    Stage::new(Arc::new(fake.clone()), NOW).await
+    Stage::with(Arc::new(fake.clone()), NOW).await
 }
 
 impl Stage {
@@ -605,7 +605,7 @@ async fn questions_go_out_too_and_other_threads_only_say_that_they_need_the_owne
         id: ThreadId::new("r").unwrap(),
         bot: bot(),
         schedule: serde_json::from_str(r#"{"minute":0,"hour":12,"tz":"UTC"}"#).unwrap(),
-        prompt: "Report".into(),
+        prompt: Prompt::new("Report").unwrap(),
     };
     let routines = stage.routines();
     let made = routines.create(&tenant(), &owner(), &routine, NOW).await;

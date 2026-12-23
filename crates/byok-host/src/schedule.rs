@@ -4,6 +4,7 @@ use jiff::civil::{Date, Weekday as Day};
 use jiff::tz::{TimeZone, TimeZoneDatabase};
 use jiff::{Timestamp, ToSpan as _};
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 
 /// Two yearly dates can be 366 days and a change of the clocks apart.
 const DAYS_AHEAD: i64 = 368;
@@ -17,7 +18,7 @@ pub struct Schedule {
 }
 
 /// A schedule as a person or a model writes it. Without a day it is every day.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fields {
     pub minute: i8,
@@ -35,7 +36,7 @@ pub struct Fields {
     pub tz: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Weekday {
     Mon,
@@ -102,6 +103,13 @@ impl TryFrom<Fields> for Schedule {
         let zone = zone.ok().filter(|zone| !zone.is_unknown());
         let zone = zone.ok_or_else(|| Unfit::Zone(fields.tz.clone()))?;
         Ok(Self { fields, zone })
+    }
+}
+
+impl Hash for Schedule {
+    /// The zone follows from the fields.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fields.hash(state);
     }
 }
 

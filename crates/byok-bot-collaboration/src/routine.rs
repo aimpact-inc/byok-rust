@@ -5,7 +5,9 @@
 //! the Host was down only the latest missed time starts.
 
 use crate::content::{digest_of, name};
-use crate::rules::{Authority, Refusal, Reply, Title};
+use crate::rules::{
+    Authority, Became, Edit, Lifecycle, OpenRoutines, Passed, Prompt, Refusal, Reply, Routine,
+};
 use crate::store::rows::{Record, change};
 use crate::store::{Bots, Call, Error as BotError, Intent, NEWEST_FIRST, Request};
 use crate::table::{self, backend, check, load};
@@ -14,62 +16,10 @@ use byok_host::schedule::Schedule;
 use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{Place, RowChange, RunStore, WakingRow};
-use serde::{Deserialize, Serialize};
 
-/// Routines of one Bot that have not ended.
-pub const OPEN_MAX: usize = 8;
-pub const PROMPT_MAX_CHARS: usize = 500;
 /// A start that comes later than this after its time says so.
 const LATE_MS: u64 = 60_000;
-/// Nobody wants a missed start that is older.
-const MISSED_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_CONFLICTS: usize = 32;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Routine {
-    /// Of its thread too.
-    pub id: ThreadId,
-    pub bot: BotId,
-    pub created_at: u64,
-    pub lifecycle: Lifecycle,
-    pub schedule: Schedule,
-    pub prompt: String,
-    /// Of whoever made it. A change by somebody else does not raise it.
-    pub authority: Authority,
-    /// When it starts next. `None` when it is paused or has ended.
-    pub next: Option<u64>,
-    /// The latest time that has passed.
-    pub last: Option<Passed>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Lifecycle {
-    Active,
-    /// It makes up for nothing that it misses.
-    Paused,
-    /// Final.
-    Ended,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Passed {
-    pub planned: u64,
-    pub became: Became,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "became", rename_all = "snake_case")]
-pub enum Became {
-    Turn {
-        turn: TurnId,
-        is_late: bool,
-    },
-    /// It started nothing, for example because the Bot is paused.
-    Nothing {
-        why: String,
-    },
-}
 
 impl Record for Routine {
     const AREA: &'static str = "bot.routine";
@@ -91,15 +41,7 @@ impl Record for Routine {
     }
 }
 
-/// The routines of a Bot that have not ended. Everybody who opens one writes this row, so two at
-/// the same time cannot go over [`OPEN_MAX`].
-#[derive(Serialize, Deserialize)]
-struct Open {
-    bot: BotId,
-    routines: Vec<ThreadId>,
-}
-
-impl Record for Open {
+impl Record for OpenRoutines {
     const AREA: &'static str = "bot.routines";
 
     fn key(&self) -> String {
@@ -115,12 +57,8 @@ pub enum Error {
     NotTheOwner,
     #[error("the id is already used for something else")]
     IdTaken,
-    #[error("the routine has ended")]
-    Ended,
-    #[error("a Bot has at most {OPEN_MAX} routines")]
+    #[error("the Bot has enough routines")]
     TooMany,
-    #[error("the prompt of a routine has 1 to {PROMPT_MAX_CHARS} characters and is not blank")]
-    Prompt,
     #[error(transparent)]
     Bot(#[from] BotError),
     #[error(transparent)]
@@ -133,18 +71,7 @@ pub struct New {
     pub id: ThreadId,
     pub bot: BotId,
     pub schedule: Schedule,
-    pub prompt: String,
-}
-
-/// It holds for the next start. What runs goes on as it began.
-#[derive(Clone, Debug)]
-pub enum Edit {
-    Schedule(Schedule),
-    Prompt(String),
-    Pause,
-    /// From now on. What it missed is over.
-    Resume,
-    End,
+    pub prompt: Prompt,
 }
 
 /// Whether the thread has a routine that has not ended. Such a thread stays open.
@@ -157,63 +84,11 @@ pub(crate) async fn is_active(
     Ok(routine.is_some_and(|(routine, _)| routine.lifecycle != Lifecycle::Ended))
 }
 
-fn fit(prompt: &str) -> Result<(), Error> {
-    if prompt.trim().is_empty() || prompt.chars().count() > PROMPT_MAX_CHARS {
-        return Err(Error::Prompt);
-    }
-    Ok(())
-}
-
-/// The first line of the prompt, as far as it fits.
-fn title(prompt: &str) -> Result<Title, StoreError> {
-    let line = prompt.trim().lines().next().unwrap_or_default();
-    let title: String = line.chars().take(Title::MAX_CHARS).collect();
-    Title::new(title).map_err(backend)
-}
-
-impl Routine {
-    /// The latest time that has come, when it is not too old.
-    fn missed(&self, now: u64) -> Option<u64> {
-        let oldest = now.saturating_sub(MISSED_MS);
-        let mut time = self.next.filter(|at| *at >= oldest);
-        if time.is_none() {
-            time = self.schedule.next(oldest.saturating_sub(1));
-        }
-        let mut latest = None;
-        while let Some(at) = time.filter(|at| *at <= now) {
-            latest = Some(at);
-            time = self.schedule.next(at);
-        }
-        latest
-    }
-
-    fn edited(&self, edit: &Edit, now: u64) -> Self {
-        let mut next = self.clone();
-        match edit {
-            Edit::Schedule(schedule) if *schedule == self.schedule => return next,
-            Edit::Schedule(schedule) => next.schedule = schedule.clone(),
-            Edit::Prompt(prompt) => {
-                next.prompt.clone_from(prompt);
-                return next;
-            }
-            Edit::Pause => next.lifecycle = Lifecycle::Paused,
-            Edit::Resume if self.lifecycle == Lifecycle::Active => return next,
-            Edit::Resume => next.lifecycle = Lifecycle::Active,
-            Edit::End => next.lifecycle = Lifecycle::Ended,
-        }
-        next.next = match next.lifecycle {
-            Lifecycle::Active => next.schedule.next(now),
-            Lifecycle::Paused | Lifecycle::Ended => None,
-        };
-        next
-    }
-}
-
 /// What the turn is asked. The owner and the Bot both read when it should have started.
 fn request(routine: &Routine, planned: u64, is_late: bool) -> String {
-    let prompt = &routine.prompt;
+    let prompt = routine.prompt.as_str();
     if !is_late {
-        return prompt.clone();
+        return prompt.into();
     }
     let planned = routine.schedule.local(planned);
     format!(
@@ -272,7 +147,6 @@ impl Routines {
         now: u64,
     ) -> Result<(), Error> {
         self.of_owner(tenant, &new.bot, by).await?;
-        fit(&new.prompt)?;
         let New {
             id,
             bot,
@@ -281,35 +155,23 @@ impl Routines {
         } = new;
         let digest = digest_of(&(bot, schedule, prompt));
         for _ in 0..MAX_CONFLICTS {
-            let open = load::<Open>(self.store(), tenant, bot.as_str()).await?;
-            let is_new = load::<Routine>(self.store(), tenant, id.as_str())
-                .await?
-                .is_none();
-            let basis = open.iter().map(|(open, revision)| check(open, *revision));
+            let found = load::<OpenRoutines>(self.store(), tenant, bot.as_str()).await?;
+            let basis = found.iter().map(|(open, revision)| check(open, *revision));
             let basis = basis.collect();
-            let revision = open.as_ref().map(|(_, revision)| *revision);
-            let mut routines = open.map(|(open, _)| open.routines).unwrap_or_default();
-            // A repetition gets its answer from the receipt, however many there are now.
-            if is_new && routines.len() >= OPEN_MAX {
-                return Err(Error::TooMany);
-            }
-            routines.push(id.clone());
-            let routine = Routine {
-                id: id.clone(),
-                bot: bot.clone(),
-                created_at: now,
-                lifecycle: Lifecycle::Active,
-                schedule: schedule.clone(),
-                prompt: prompt.clone(),
-                authority: Authority::Owner,
-                next: schedule.next(now),
-                last: None,
+            let (open, revision) = match found {
+                Some((open, revision)) => (open, Some(revision)),
+                None => (OpenRoutines::none(bot.clone()), None),
             };
-            let bot = bot.clone();
-            let open = Open {
-                bot: bot.clone(),
-                routines,
+            let open = match open.with(id) {
+                Some(open) => open,
+                // A repetition gets its answer from the receipt, however many there are now.
+                None if self.get(tenant, id).await?.is_some() => open,
+                None => return Err(Error::TooMany),
             };
+            let (schedule, prompt) = (schedule.clone(), prompt.clone());
+            let title = prompt.title();
+            let owner = Authority::Owner;
+            let routine = Routine::new(id.clone(), bot.clone(), schedule, prompt, owner, now);
             let call = Call {
                 request: Some(Request {
                     key: format!("routine/{id}"),
@@ -318,10 +180,10 @@ impl Routines {
                 basis,
                 beside: vec![change(&routine, None)?, change(&open, revision)?],
                 intent: Intent::OpenThread {
-                    bot,
+                    bot: bot.clone(),
                     id: id.clone(),
                     routine: true,
-                    title: title(prompt)?,
+                    title,
                     provider: None,
                 },
             };
@@ -346,22 +208,12 @@ impl Routines {
         edit: &Edit,
         now: u64,
     ) -> Result<(), Error> {
-        if let Edit::Prompt(prompt) = edit {
-            fit(prompt)?;
-        }
         for _ in 0..MAX_CONFLICTS {
             let found = load::<Routine>(self.store(), tenant, id.as_str()).await?;
             let (routine, revision) = found.ok_or(Error::NotFound)?;
             self.of_owner(tenant, &routine.bot, by).await?;
-            if routine.lifecycle == Lifecycle::Ended {
-                return match edit {
-                    Edit::End => Ok(()),
-                    Edit::Schedule(_) | Edit::Prompt(_) | Edit::Pause | Edit::Resume => {
-                        Err(Error::Ended)
-                    }
-                };
-            }
-            let next = routine.edited(edit, now);
+            let next = routine.edited(edit, Authority::Owner, now);
+            let next = next.map_err(BotError::Refused)?;
             if next == routine {
                 return Ok(());
             }
@@ -382,11 +234,10 @@ impl Routines {
     ) -> Result<Vec<RowChange>, StoreError> {
         let mut rows = vec![change(next, Some(revision))?];
         if next.lifecycle == Lifecycle::Ended
-            && let Some((mut open, revision)) =
-                load::<Open>(self.store(), tenant, next.bot.as_str()).await?
+            && let Some((open, revision)) =
+                load::<OpenRoutines>(self.store(), tenant, next.bot.as_str()).await?
         {
-            open.routines.retain(|id| *id != next.id);
-            rows.push(change(&open, Some(revision))?);
+            rows.push(change(&open.without(&next.id), Some(revision))?);
         }
         Ok(rows)
     }
@@ -462,7 +313,8 @@ impl Routines {
             });
             // Such a Bot never comes back.
             if refused == Refusal::BotArchived {
-                next = next.edited(&Edit::End, now);
+                let ended = next.edited(&Edit::End, routine.authority, now);
+                next = ended.map_err(BotError::Refused)?;
             }
             let rows = self.rows(tenant, &next, revision).await?;
             if table::write(self.store(), tenant, Vec::new(), rows).await? {

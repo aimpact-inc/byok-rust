@@ -5,11 +5,14 @@
 use crate::register;
 use crate::support::{NoBlobs, offer};
 use async_trait::async_trait;
-use byok_bot_collaboration::channel::{Channel, Channels, send_action};
+use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::routine::Routines;
-use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Turns};
+use byok_bot_collaboration::rules::{
+    Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
+};
+use byok_bot_collaboration::store::Request;
+use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Said, Turns};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::Registry;
 use byok_host::http::{Environment, Failure as Internal};
@@ -17,6 +20,7 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
+use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -78,6 +82,19 @@ impl Product for Fixed {
     }
 }
 
+struct Silent;
+
+#[async_trait]
+impl Channel for Silent {
+    async fn send(&self, _: Outgoing<'_>) -> Sent {
+        unreachable!()
+    }
+
+    async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
+        unreachable!()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Clock(Arc<AtomicU64>);
 
@@ -112,10 +129,17 @@ pub struct Stage {
 /// A run that the device was offered.
 pub struct Work {
     attempt: AttemptId,
+    /// What the agent reads.
+    pub text: String,
 }
 
 impl Stage {
-    pub async fn new(channel: Arc<dyn Channel>, now: u64) -> Self {
+    /// Without a channel.
+    pub async fn new(now: u64) -> Self {
+        Self::with(Arc::new(Silent), now).await
+    }
+
+    pub async fn with(channel: Arc<dyn Channel>, now: u64) -> Self {
         let stage = Self {
             dir: TempDir::new().unwrap(),
             clock: Clock(Arc::new(AtomicU64::new(now))),
@@ -188,6 +212,31 @@ impl Stage {
         Routines::new(self.host().bots().clone())
     }
 
+    /// The owner writes in the main thread.
+    pub async fn say(&self, id: &str, text: &str) -> TurnId {
+        let said = Said {
+            thread: main_thread(),
+            new: TurnId::new(id).unwrap(),
+            message: Message {
+                id: id.into(),
+                text: text.into(),
+                images: Vec::new(),
+                received_at: self.now(),
+            },
+            request: Request {
+                key: id.into(),
+                digest: id.into(),
+            },
+            coalesce: Coalesce::new(10_000, 8, 1024, 32_768).unwrap(),
+        };
+        let (host, tenant) = (self.host(), tenant());
+        let reply = host.say(&tenant, &owner(), said, self.now()).await;
+        let Reply::Turn(turn) = reply.unwrap() else {
+            panic!()
+        };
+        turn
+    }
+
     /// Lets the Host do everything that waits, except for the channel and the routines.
     pub async fn advance(&self) {
         let done = self.host().advance(self.now()).await.unwrap();
@@ -203,7 +252,15 @@ impl Stage {
         for mail in mail.unwrap() {
             self.seen = mail.seq;
             if let attempt::Message::Offer { attempt, .. } = mail.message {
-                work.push(Work { attempt });
+                let offer = self.host().runs().offer(&tenant(), &attempt).await;
+                let Some(Offer::Plain(offer)) = offer.unwrap() else {
+                    panic!()
+                };
+                let Some(Instruction::Text(text)) = &offer.instruction else {
+                    panic!()
+                };
+                let text = text.clone();
+                work.push(Work { attempt, text });
             }
         }
         work

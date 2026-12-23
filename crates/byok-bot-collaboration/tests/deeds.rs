@@ -4,6 +4,7 @@
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use byok_kernel::{InstallationId, RunId};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -175,6 +176,8 @@ impl World {
         let reach = Reach {
             threads: &threads,
             reacted: &reacted,
+            routines: &[],
+            open_routines: None,
             active: more + threads.iter().filter(|it| it.is_active()).count(),
             providers: &["fast".into(), "deep".into()],
             limits,
@@ -416,6 +419,54 @@ impl World {
             .map(|refused| refused.why)
             .collect()
     }
+}
+
+#[test]
+fn only_the_main_thread_plans_routines_and_never_for_words_from_outside() {
+    let id = ThreadId::new("r").unwrap();
+    let schedule = json!({"minute": 0, "hour": 12, "tz": "UTC"});
+    let schedule: Schedule = serde_json::from_value(schedule).unwrap();
+    let plan = Deed::Plan {
+        thread: id.clone(),
+        schedule: schedule.clone(),
+        prompt: Prompt::new("Report").unwrap(),
+    };
+    let planned = |world: &World, thread: &ThreadId| {
+        let end = world.end(thread, vec![plan.clone()], &Limits::DEFAULT);
+        let rows = commit(end.unwrap());
+        let made = rows.iter().any(|row| matches!(row, Row::Routine(_)));
+        (made, World::refused(&rows))
+    };
+    let world = World::asked();
+    assert_eq!(planned(&world, &main_id()), (true, vec![]));
+    let work = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let worker = work.threads.keys().find(|id| **id != main_id()).unwrap();
+    let work = work.step(Step::Run(worker.clone()));
+    assert_eq!(planned(&work, worker), (false, vec![WhyNot::OnlyMain]));
+
+    let event = |mode, authority| {
+        let world = World::new().step(Step::Mode(mode));
+        world
+            .step(Step::Event(authority))
+            .step(Step::Run(main_id()))
+    };
+    let outside = event(Mode::Auto, Authority::Outside);
+    let from_outside = (false, vec![WhyNot::FromOutside]);
+    assert_eq!(planned(&outside, &main_id()), from_outside);
+    let observing = event(Mode::Observe, Authority::Owner);
+    let only_observes = (false, vec![WhyNot::OnlyObserves]);
+    assert_eq!(planned(&observing, &main_id()), only_observes);
+
+    // The words of a Bot do not get the authority of the owner.
+    let bot = BotId::new("bot").unwrap();
+    let prompt = Prompt::new("Report").unwrap();
+    let routine = Routine::new(id, bot, schedule, prompt, Authority::Owner, NOW);
+    let edit = Edit::Change {
+        schedule: None,
+        prompt: Some(Prompt::new("Else").unwrap()),
+    };
+    let edited = routine.edited(&edit, Authority::Bot, NOW).unwrap();
+    assert_eq!(edited.authority, Authority::Bot);
 }
 
 #[test]

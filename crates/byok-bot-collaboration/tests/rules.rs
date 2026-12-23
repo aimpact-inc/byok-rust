@@ -12,6 +12,8 @@ const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
     reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
