@@ -95,7 +95,7 @@ pub const CLAUDE: Agent = Agent {
         // With a directory of its own it also uses its own entry in the keychain of the system.
         let home = rig.stage.path("home/.claude");
         fs::create_dir_all(&home).unwrap();
-        let allow = ["Bash", "PowerShell", "mcp__host__ask"];
+        let allow = ["Bash", "PowerShell"];
         let settings = json!({"permissions": {"allow": allow}});
         fs::write(home.join("settings.json"), settings.to_string()).unwrap();
         launch.env.insert("CLAUDE_CONFIG_DIR".into(), home.into());

@@ -177,6 +177,23 @@ sequenceDiagram
 
 吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
 
+条目里还有产品 id。`byok_device::identity::stored` 不加锁、不联系 Host 就能读出这些，所以设备运行时也能查看。
+
+## 命令行
+
+`byok-cli` 只把各部分装在一起，程序名是 `byok`。
+
+| 命令 | 做什么 |
+| --- | --- |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok status` | 显示本机记录的配对，不问 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+
+- 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
+- 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
+- 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
+- 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
+
 ## 内置 agent 的工具
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit` 和 `write`。它们移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样。`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。
@@ -238,9 +255,10 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
 
-- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里如果有它，现在还不会被换掉。
+- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
 - **定义只读一次。** 工具按名字排序，schema 一字不改。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；工具变了就报 `NotResumable`，要开新会话（I12）。
+- **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，没有声明自己无害的工具会被 Codex 拒绝。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
 

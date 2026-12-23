@@ -3,17 +3,13 @@
 
 use super::SqliteStore;
 use crate::runs::{RunError, RunStore, execute, report, submit};
+use crate::testing::{self, Meter, Work, dump};
 use crate::{Applied, AttemptStore};
 use byok_kernel::attempt::{self, Report};
 use byok_kernel::run::{Command, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, Lane, RunId, TenantId};
-use rusqlite::StatementStatus;
-use rusqlite::trace::{TraceEvent, TraceEventCodes};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tempfile::TempDir;
 
 fn tenant() -> TenantId {
@@ -119,65 +115,6 @@ fn completed() -> Report {
     }
 }
 
-/// The statements of one call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Work {
-    statements: u32,
-    rows_returned: u32,
-    rows_written: u64,
-    /// Steps of the SQLite machine. Every row that a statement visits costs at least one.
-    steps: i32,
-    /// Rows that a statement visited without an index, and rows that it sorted.
-    scanned: i32,
-}
-
-#[derive(Clone)]
-struct Meter {
-    store: SqliteStore,
-    work: Arc<Mutex<Work>>,
-}
-
-impl Meter {
-    fn new(store: SqliteStore) -> Self {
-        let work = Arc::<Mutex<Work>>::default();
-        let counted = work.clone();
-        let count = move |event: TraceEvent<'_>| {
-            let mut work = counted.lock().unwrap();
-            if let TraceEvent::Row(_) = event {
-                work.rows_returned += 1;
-            } else if let TraceEvent::Profile(statement, _) = event {
-                work.statements += 1;
-                work.steps += statement.get_status(StatementStatus::VmStep);
-                work.scanned += statement.get_status(StatementStatus::FullscanStep);
-                work.scanned += statement.get_status(StatementStatus::Sort);
-            }
-        };
-        let mask = TraceEventCodes::SQLITE_TRACE_ROW | TraceEventCodes::SQLITE_TRACE_PROFILE;
-        let mut connection = store.database.connection.lock().unwrap();
-        connection.trace_v2(mask, Some(count)).unwrap();
-        drop(connection);
-        Self { store, work }
-    }
-
-    fn written(&self) -> u64 {
-        self.store
-            .database
-            .connection
-            .lock()
-            .unwrap()
-            .total_changes()
-    }
-
-    async fn measure<T>(&self, call: impl Future<Output = T>) -> (Work, T) {
-        *self.work.lock().unwrap() = Work::default();
-        let before = self.written();
-        let result = call.await;
-        let mut work = *self.work.lock().unwrap();
-        work.rows_written = self.written() - before;
-        (work, result)
-    }
-}
-
 /// This one has lanes of readers only.
 fn readers() -> InstallationId {
     InstallationId::new("installation-2").unwrap()
@@ -201,10 +138,7 @@ async fn past(path: &Path, before: Past) {
         lanes,
     } = before;
     let store = open(path);
-    // Only this preparation does without the disk.
-    let relaxed = "PRAGMA synchronous = OFF";
-    let connection = store.database.connection.clone();
-    connection.lock().unwrap().execute_batch(relaxed).unwrap();
+    testing::relax(&store);
     for number in 0..ended {
         let (first, second) = (format!("old-{number}.1"), format!("old-{number}.2"));
         let steps = [
@@ -273,11 +207,11 @@ async fn costs(before: Past) -> Vec<(String, Work)> {
     ];
     for (step, now) in steps {
         let name = format!("{step:?}");
-        let (work, result) = meter.measure(take(&meter.store, step, now)).await;
+        let (work, result) = meter.measure(take(meter.store(), step, now)).await;
         result.unwrap();
         costs.push((name, work));
     }
-    let store = &meter.store;
+    let store = meter.store();
     let (work, due) = meter.measure(store.due(2_000_000, None, 2)).await;
     assert_eq!(due.unwrap().len(), 2);
     costs.push(("due".into(), work));
@@ -339,10 +273,6 @@ async fn no_command_costs_more_after_ten_times_the_past() {
     }
 }
 
-/// The number of the write at which the child waits for its killer.
-const POINT: &str = "BYOK_STORE_KILL_POINT";
-const REACHED: &str = "KILL_POINT_REACHED";
-
 /// Covers a retry, a successor, and a cancellation before and after a claim.
 fn story() -> Vec<(Step, u64)> {
     vec![
@@ -363,51 +293,9 @@ fn story() -> Vec<(Step, u64)> {
     ]
 }
 
-/// Every row of the store.
-fn dump(path: &Path) -> Vec<String> {
-    let store = SqliteStore::open(path).unwrap();
-    let connection = store.database.connection.lock().unwrap();
-    let mut rows = Vec::new();
-    for table in [
-        "attempts", "runs", "requests", "queues", "streams", "mailbox",
-    ] {
-        let sql = format!("SELECT * FROM {table}");
-        let mut statement = connection.prepare(&sql).unwrap();
-        let columns = statement.column_count();
-        let found = statement.query_map([], |row| {
-            let values = (0..columns).map(|index| row.get::<_, rusqlite::types::Value>(index));
-            Ok(format!("{table} {:?}", values.collect::<Vec<_>>()))
-        });
-        rows.extend(found.unwrap().map(Result::unwrap));
-    }
-    rows
-}
-
-/// Runs the story, and stops for its killer before or after the statement with this number. A
-/// statement that only reads is not counted.
 async fn victim(path: &Path, point: usize) {
     let store = open(path);
-    let mut passed = 0;
-    let stop = move |event: TraceEvent<'_>| {
-        let sql = match &event {
-            TraceEvent::Stmt(statement, _) | TraceEvent::Profile(statement, _) => statement.sql(),
-            _ => return,
-        };
-        if sql.starts_with("SELECT") {
-            return;
-        }
-        if passed == point {
-            let mut out = std::io::stdout();
-            writeln!(out, "{REACHED}").unwrap();
-            out.flush().unwrap();
-            std::thread::sleep(Duration::from_secs(600));
-        }
-        passed += 1;
-    };
-    let mask = TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE;
-    let connection = store.database.connection.clone();
-    let traced = connection.lock().unwrap().trace_v2(mask, Some(stop));
-    traced.unwrap();
+    testing::stop_at_write(&store, point);
     for (step, now) in story() {
         take(&store, step, now).await.unwrap();
     }
@@ -416,8 +304,7 @@ async fn victim(path: &Path, point: usize) {
 #[tokio::test]
 async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
     const FILE: &str = "byok.sqlite";
-    if let Ok(point) = std::env::var(POINT) {
-        let point: usize = point.parse().unwrap();
+    if let Some(point) = testing::point() {
         return victim(Path::new(FILE), point).await;
     }
 
@@ -438,28 +325,7 @@ async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
     for point in 0.. {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(FILE);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &this, "--nocapture"])
-            .env(POINT, point.to_string())
-            .current_dir(dir.path())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = child.stdout.take().unwrap();
-        let (mut text, mut buffer) = (Vec::new(), [0; 256]);
-        let killed = loop {
-            let count = output.read(&mut buffer).unwrap();
-            text.extend_from_slice(&buffer[..count]);
-            if String::from_utf8_lossy(&text).contains(REACHED) {
-                child.kill().unwrap();
-                break true;
-            }
-            if count == 0 {
-                break false;
-            }
-        };
-        let status = child.wait().unwrap();
-        assert_ne!(killed, status.success(), "{status}");
+        let killed = testing::kill_at_write(&this, dir.path(), point);
         if !killed {
             assert_eq!(&dump(&path), complete);
             break;

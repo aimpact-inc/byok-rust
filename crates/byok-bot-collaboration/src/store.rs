@@ -1,0 +1,1414 @@
+//! Bot collaboration in a store, one row for each Bot, thread and turn.
+//!
+//! [`Bots`] loads the rows that a command of [`rules`](crate::rules) reads, and commits the
+//! decision once: its rows, its effects, the receipt of the request, and the run that starts or
+//! ends. After a lost race it reads and decides again. Every method may be repeated after a lost
+//! answer. The number of rows that it reads and writes does not depend on the history.
+//!
+//! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
+//! a turn ends together with its run.
+
+mod rows;
+
+pub use rows::Find;
+
+use crate::rules::{
+    self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
+    Decision, Deed, Effect, Failure, Kind, Limits, Live, Message, Mode, NewAsk, Offer, OnCard,
+    OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal, Reply,
+    Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn,
+    TurnEnd, Usage, Verdict, decide, decide_once,
+};
+use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
+use async_trait::async_trait;
+use byok_kernel::attempt;
+use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
+use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
+use byok_store::runs::{
+    Join, JoinError, Joined, RowCheck, RunError, RunStore, Step, WakingRow, apply, write_rows,
+};
+use byok_store::{Applied, StoreError};
+use rows::{Begin, Outgoing, Record, Rows, Work, change, decode, rule_key, times};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Races that one call can lose. After that the caller repeats it.
+const MAX_CONFLICTS: usize = 32;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the Bot, the thread, the root or the run does not exist")]
+    NotFound,
+    #[error("the new id is already used for something else")]
+    IdTaken,
+    #[error("the id cannot name a queue of runs")]
+    InvalidId,
+    /// See [`Call::basis`].
+    #[error("a row changed that the caller had read")]
+    Outdated,
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Run(#[from] run::Refusal),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<RunError<Self>> for Error {
+    fn from(error: RunError<Self>) -> Self {
+        match error {
+            RunError::NotFound => Self::NotFound,
+            RunError::IdReused => Self::IdTaken,
+            RunError::Refused(refusal) => refusal.into(),
+            RunError::JoinRefused(error) => error,
+            RunError::Store(error) => error.into(),
+        }
+    }
+}
+
+/// One command that changes no run.
+#[derive(Clone, Debug)]
+pub struct Call {
+    /// Without it, a repetition is a second command.
+    pub request: Option<Request>,
+    /// Rows of the caller that made it send this command, such as the settings that offer no model.
+    /// When one of them has changed, the call fails with [`Error::Outdated`].
+    pub basis: Vec<RowCheck>,
+    pub intent: Intent,
+}
+
+/// See [`rules::Request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub key: String,
+    /// Without the ids that the Host makes for this request: a repetition has others.
+    pub digest: String,
+}
+
+/// A [`Command`] with the ids of its rows. The runs of a thread change with [`Bots::start`] and
+/// [`Bots::step`] instead, and an action starts with [`Bots::act`].
+#[derive(Clone, Debug)]
+pub enum Intent {
+    CreateBot {
+        bot: BotId,
+        main: ThreadId,
+        title: Title,
+    },
+    SetStanding {
+        bot: BotId,
+        standing: Standing,
+    },
+    SetMode {
+        bot: BotId,
+        mode: Mode,
+    },
+    OpenThread {
+        bot: BotId,
+        id: ThreadId,
+        routine: bool,
+        title: Title,
+        provider: Option<String>,
+    },
+    Send {
+        thread: ThreadId,
+        new: TurnId,
+        sender: String,
+        message: Message,
+        coalesce: Option<Coalesce>,
+    },
+    Trigger {
+        thread: ThreadId,
+        new: TurnId,
+        request: String,
+        authority: Authority,
+    },
+    Withdraw {
+        thread: ThreadId,
+    },
+    Block {
+        thread: ThreadId,
+        turn: TurnId,
+        reason: String,
+    },
+    CancelTurn {
+        thread: ThreadId,
+        turn: TurnId,
+    },
+    CloseThread {
+        thread: ThreadId,
+        routine_active: bool,
+    },
+    CloseIdleThread {
+        thread: ThreadId,
+        live: Live,
+    },
+    ReopenThread {
+        thread: ThreadId,
+    },
+    RenameThread {
+        thread: ThreadId,
+        title: Title,
+    },
+    ViewThread {
+        thread: ThreadId,
+        result: TurnId,
+    },
+    ReviewThread {
+        thread: ThreadId,
+        live: Live,
+        result: TurnId,
+        choice: Choice,
+    },
+    SetLimits {
+        root: TurnId,
+        limits: Limits,
+    },
+    /// See [`OnCard::Decide`]. In all that follows, `new` is the turn that tells the Bot.
+    DecideCard {
+        card: CardId,
+        new: TurnId,
+        by: PersonId,
+        shown: String,
+        verdict: Verdict,
+    },
+    EndAction {
+        card: CardId,
+        new: TurnId,
+        claim: ClaimId,
+        report: ActionReport,
+    },
+    CancelAction {
+        card: CardId,
+        new: TurnId,
+        by: PersonId,
+    },
+    ExpireCard {
+        card: CardId,
+        new: TurnId,
+    },
+    Answer {
+        question: QuestionId,
+        new: TurnId,
+        by: PersonId,
+        answer: String,
+    },
+    ExpireQuestion {
+        question: QuestionId,
+        new: TurnId,
+    },
+    Allow {
+        by: PersonId,
+        scope: Scope,
+        kind: Kind,
+    },
+    Revoke {
+        by: PersonId,
+        scope: Scope,
+        action: String,
+    },
+}
+
+/// Claims the action of an approved card. See [`OnCard::Start`].
+#[derive(Clone, Debug)]
+pub struct Act {
+    pub card: CardId,
+    /// The turn that tells the Bot when the action cannot start.
+    pub new: TurnId,
+    /// Never used before.
+    pub claim: ClaimId,
+    pub offer: Option<Offer>,
+}
+
+/// What [`Loaded`] loads rows for.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Intent(&'a Intent),
+    Act(&'a Act),
+}
+
+/// Asks for a run of the next turn of a thread. See [`Command::Start`].
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub thread: ThreadId,
+    pub turn: TurnId,
+    /// A repetition names the same run.
+    pub run: RunId,
+    /// Who has to answer what the Bot asks with the result.
+    pub owner: PersonId,
+    pub setup: Setup,
+    pub device: InstallationId,
+    pub device_limit: usize,
+    /// They hold where the owner set nothing for the root.
+    pub limits: Limits,
+    /// See [`Submission::wait`].
+    pub wait: u64,
+    /// See [`Call::basis`].
+    pub basis: Vec<RowCheck>,
+}
+
+impl Start {
+    fn is(&self, work: &Work) -> bool {
+        work.thread == self.thread && work.turn == self.turn
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// The run of this call exists.
+    Run,
+    /// The thread changed instead: its turn is blocked or waits for a slot, or its Bot stopped.
+    Nothing,
+}
+
+/// What a device said about a run that this step ends, as the Host understood it. How the run ended
+/// is the business of the kernel. This adds what the kernel does not know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Ended {
+        /// It counts for a run that completed. For one that failed, only a failure counts.
+        outcome: Outcome,
+        session: Option<String>,
+        used: Option<Usage>,
+        memory_changed: Vec<String>,
+        offered: Offered,
+    },
+    /// The device declined because it does not have the session any more. The turn runs again, with
+    /// a new session, as this run.
+    SessionLost {
+        retry: RunId,
+        /// The content of the new run. It has to tell what the lost session knew.
+        request: String,
+        wait: u64,
+    },
+}
+
+/// What the Host lets a Bot do by itself with the result of a run. See [`Reach`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub providers: Vec<String>,
+    /// They hold where the owner set nothing for the root.
+    pub limits: Limits,
+    /// See [`Call::basis`].
+    pub basis: Vec<RowCheck>,
+}
+
+/// An effect that nobody has carried out yet.
+#[derive(Debug)]
+pub struct Pending {
+    /// Its place in the order of [`Bots::effects`].
+    pub row: WakingRow,
+    /// An error is about this row alone. The others go on.
+    pub effect: Result<Effect, StoreError>,
+    revision: u64,
+}
+
+#[derive(Clone)]
+pub struct Bots {
+    store: Arc<dyn RunStore>,
+}
+
+impl fmt::Debug for Bots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bots").finish_non_exhaustive()
+    }
+}
+
+impl Bots {
+    pub fn new(store: Arc<dyn RunStore>) -> Self {
+        Self { store }
+    }
+
+    async fn get<T: Record>(&self, tenant: &TenantId, key: &str) -> Result<Option<T>, StoreError> {
+        let row = self.store.load_row(tenant, T::AREA, key).await?;
+        row.map(|row| decode(&row.value)).transpose()
+    }
+
+    pub async fn bot(&self, tenant: &TenantId, id: &BotId) -> Result<Option<Bot>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn thread(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+    ) -> Result<Option<Thread>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn turn(&self, tenant: &TenantId, id: &TurnId) -> Result<Option<Turn>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// `None` while the turn waits or runs.
+    pub async fn turn_end(
+        &self,
+        tenant: &TenantId,
+        id: &TurnId,
+    ) -> Result<Option<TurnEnd>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn root(&self, tenant: &TenantId, id: &TurnId) -> Result<Option<Root>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn card(&self, tenant: &TenantId, id: &CardId) -> Result<Option<Card>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// `None` while the thread of the card lists it.
+    pub async fn card_end(
+        &self,
+        tenant: &TenantId,
+        id: &CardId,
+    ) -> Result<Option<CardEnd>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn question(
+        &self,
+        tenant: &TenantId,
+        id: &QuestionId,
+    ) -> Result<Option<Question>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// `None` while the thread of the question lists it.
+    pub async fn question_end(
+        &self,
+        tenant: &TenantId,
+        id: &QuestionId,
+    ) -> Result<Option<QuestionEnd>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn rule(
+        &self,
+        tenant: &TenantId,
+        owner: &PersonId,
+        scope: &Scope,
+        action: &str,
+    ) -> Result<Option<Rule>, StoreError> {
+        self.get(tenant, &rule_key(owner, scope, action)).await
+    }
+
+    /// Threads in the order of their index, after the last one of an earlier page. A thread that
+    /// changed in between may be missing or come again.
+    pub async fn find(
+        &self,
+        tenant: &TenantId,
+        what: Find<'_>,
+        after: Option<&(u64, ThreadId)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, ThreadId)>, StoreError> {
+        let (index, group) = what.index();
+        let after = after.map(|(at, thread)| (*at, thread.to_string()));
+        let found = self
+            .store
+            .places(tenant, Thread::AREA, index, group, after.as_ref(), limit)
+            .await?;
+        let named = found.into_iter().map(|(at, key)| {
+            let thread = ThreadId::new(key).map_err(|error| StoreError::Backend(error.into()))?;
+            Ok((at, thread))
+        });
+        named.collect()
+    }
+
+    /// Threads of all tenants with something whose time has come, by that time. The key of a row is
+    /// the id of the thread. It is one of three things: a card ([`Thread::card_due_at`], for
+    /// [`Intent::ExpireCard`]), a question ([`Thread::question_due_at`], for
+    /// [`Intent::ExpireQuestion`]) or the thread itself ([`Thread::closes_at`], for
+    /// [`Intent::CloseIdleThread`]). A thread stays here until it is done or [`Self::postpone`] is
+    /// called. The first row for all times says when to look again.
+    pub async fn due(
+        &self,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        self.store
+            .waking_rows(Thread::AREA, until, after, limit)
+            .await
+    }
+
+    /// Looks at a thread again at `until`, because what is due cannot happen now: its Bot is
+    /// stopped and takes no answer, or its [`Live`] facts keep it open. Times after `now` stay as
+    /// they are, and the next change of the thread makes all of them count again.
+    pub async fn postpone(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+        now: u64,
+        until: u64,
+    ) -> Result<(), Error> {
+        let row = self
+            .store
+            .load_row(tenant, Thread::AREA, id.as_str())
+            .await?;
+        let row = row.ok_or(Error::NotFound)?;
+        let thread: Thread = decode(&row.value)?;
+        let mut later = change(&thread, Some(row.revision))?;
+        let times = times(&thread).map(|at| if at <= now { until } else { at });
+        later.wake = times.min();
+        match write_rows(&*self.store, tenant, Vec::new(), vec![later]).await {
+            // The thread changed, which decides anew when it is due.
+            Ok(()) | Err(StoreError::Conflict) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Effects of all tenants that wait to be carried out, the oldest first. [`Effect::StartRun`]
+    /// is never here: its run is a part of the commit.
+    pub async fn effects(
+        &self,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<Pending>, StoreError> {
+        let area = Outgoing::AREA;
+        let mut effects = Vec::new();
+        for row in self.store.waking_rows(area, u64::MAX, after, limit).await? {
+            let found = self.store.load_row(&row.tenant, area, &row.key).await?;
+            let Some(found) = found else { continue };
+            let effect = match decode::<Outgoing>(&found.value) {
+                // Somebody carried it out after the search.
+                Ok(outgoing) if outgoing.waits_since.is_none() => continue,
+                Ok(outgoing) => Ok(outgoing.effect),
+                Err(error) => Err(error),
+            };
+            effects.push(Pending {
+                row,
+                effect,
+                revision: found.revision,
+            });
+        }
+        Ok(effects)
+    }
+
+    /// Notes that an effect was carried out. Until then [`Self::effects`] lists it, also one that
+    /// cannot be read, for which this does nothing.
+    pub async fn done(&self, pending: &Pending) -> Result<(), StoreError> {
+        let Ok(effect) = &pending.effect else {
+            return Ok(());
+        };
+        let done = Outgoing {
+            key: pending.row.key.clone(),
+            effect: effect.clone(),
+            waits_since: None,
+        };
+        let row = change(&done, Some(pending.revision))?;
+        match write_rows(&*self.store, &pending.row.tenant, Vec::new(), vec![row]).await {
+            // Nothing else changes this row, so somebody else has noted it.
+            Ok(()) | Err(StoreError::Conflict) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
+        let request = call.request.as_ref();
+        self.commit(
+            tenant,
+            request,
+            &call.basis,
+            What::Intent(&call.intent),
+            now,
+        )
+        .await
+    }
+
+    /// Claims an action. Only the caller that gets [`Reply::Act`] carries it out, and only once.
+    /// There is no request key, because a repetition must not get the same answer. After a
+    /// [`StoreError`] the claim may have been written: read the thread, and when its
+    /// [`Step::Acting`](rules::Step::Acting) has this claim, the action is this caller's.
+    pub async fn act(&self, tenant: &TenantId, act: &Act, now: u64) -> Result<Reply, Error> {
+        self.commit(tenant, None, &[], What::Act(act), now).await
+    }
+
+    async fn commit(
+        &self,
+        tenant: &TenantId,
+        request: Option<&Request>,
+        basis: &[RowCheck],
+        what: What<'_>,
+        now: u64,
+    ) -> Result<Reply, Error> {
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = Rows::new(&*self.store, tenant);
+            let loaded = Loaded::of(&mut rows, what, now).await?;
+            // This is the last read. Whoever answered the same request wrote its receipt together
+            // with the rows above, so what it changed there never looks like somebody else's work.
+            let receipt = match request {
+                Some(request) => rows.read::<Receipt>(&request.key).await?,
+                None => None,
+            };
+            if receipt.is_none() {
+                still(&*self.store, tenant, basis).await?;
+            }
+            let command = loaded.command(what)?;
+            let decision = match request {
+                Some(Request { key, digest }) => {
+                    let receipt = receipt.as_ref();
+                    let request = rules::Request {
+                        key,
+                        digest,
+                        receipt,
+                    };
+                    decide_once(request, command, now)?
+                }
+                None => decide(command, now)?,
+            };
+            let (changed, effects, reply) = match decision {
+                Decision::Commit {
+                    rows,
+                    effects,
+                    reply,
+                } => (rows, effects, reply),
+                Decision::Unchanged(reply) => return Ok(reply),
+            };
+            rows.decided(changed, effects, now)?;
+            if self.write(tenant, rows.finish(basis)).await? {
+                return Ok(reply);
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Starts the next turn of a thread in the commit that submits its run. A refusal writes
+    /// nothing, so a turn without room takes no slot and stays in [`Self::find`]. `request` makes
+    /// the content of the run, once it is certain which session the run gets.
+    pub async fn start(
+        &self,
+        tenant: &TenantId,
+        start: &Start,
+        request: &(dyn Fn(&Plan) -> String + Send + Sync),
+        now: u64,
+    ) -> Result<Started, Error> {
+        let started = self.try_start(tenant, start, request, now).await;
+        if let Err(Error::IdTaken | Error::Refused(Refusal::ThreadBusy)) = started {
+            // Another Host can have made this very start after the reads.
+            let work = self.get::<Work>(tenant, start.run.as_str()).await?;
+            if work.is_some_and(|work| start.is(&work)) {
+                return Ok(Started::Run);
+            }
+        }
+        started
+    }
+
+    async fn try_start(
+        &self,
+        tenant: &TenantId,
+        start: &Start,
+        request: &(dyn Fn(&Plan) -> String + Send + Sync),
+        now: u64,
+    ) -> Result<Started, Error> {
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = Rows::new(&*self.store, tenant);
+            let thread: Thread = rows.need(start.thread.as_str()).await?;
+            // The run is read after its thread: see the receipt in `execute`.
+            if let Some(work) = rows.read::<Work>(start.run.as_str()).await? {
+                return if start.is(&work) {
+                    Ok(Started::Run)
+                } else {
+                    Err(Error::IdTaken)
+                };
+            }
+            still(&*self.store, tenant, &start.basis).await?;
+            let Some(next) = thread.next() else {
+                return Err(match thread.running() {
+                    Some(_) => Refusal::ThreadBusy.into(),
+                    None => Refusal::NothingToStart.into(),
+                });
+            };
+            let bot: Bot = rows.need(thread.bot().as_str()).await?;
+            let root: Root = rows.need(next.root.as_str()).await?;
+            let workers = rows.workers(&thread).await?;
+            let device = rows.slots(SlotsOf::Device(start.device.clone())).await?;
+            let submission = submission(&thread, &start.device, &start.run, start.wait)?;
+            let queue = self.store.queue(tenant, &submission.queue_key()).await?;
+            let queue_taken = queue.is_some_and(|queue| queue.value.holder.is_some());
+            if queue_taken && !thread.is_main() {
+                // Somebody else submitted a run for this thread.
+                return Err(Refusal::ThreadBusy.into());
+            }
+            let command = Command::Start {
+                bot: &bot,
+                thread: &thread,
+                root: &root,
+                turn: start.turn.clone(),
+                run: start.run.clone(),
+                setup: start.setup.clone(),
+                room: Room {
+                    workers: &workers,
+                    device: &device,
+                    device_limit: start.device_limit,
+                    home_taken: queue_taken,
+                },
+                limits: &start.limits,
+            };
+            let Decision::Commit {
+                rows: changed,
+                effects,
+                ..
+            } = decide(command, now)?
+            else {
+                return Ok(Started::Nothing);
+            };
+            let Some(begin) = rows.decided(changed, effects, now)? else {
+                if self.write(tenant, rows.finish(&start.basis)).await? {
+                    return Ok(Started::Nothing);
+                }
+                continue;
+            };
+            let request = request(&begin.session);
+            rows.put(&begin.work(&thread, &start.owner))?;
+            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
+            let step = Step::Submit(submission, request);
+            match apply(&*self.store, tenant, step, now, &join).await {
+                Ok(Applied::Committed) => return Ok(Started::Run),
+                // The run exists without a turn, so it is not one of a thread.
+                Ok(Applied::Replayed) | Err(RunError::IdReused) => return Err(Error::IdTaken),
+                Err(RunError::JoinRefused(Outrun)) => {}
+                Err(RunError::NotFound) => return Err(Error::NotFound),
+                Err(RunError::Refused(refusal)) => return Err(refusal.into()),
+                Err(RunError::Store(error)) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Takes one step of any run, together with what follows from it for the turn of the run.
+    /// `heard` counts only when this step ends the run. A step that submits belongs to a product;
+    /// the runs of threads come from [`Self::start`].
+    pub async fn step(
+        &self,
+        tenant: &TenantId,
+        step: Step,
+        heard: Option<Heard>,
+        now: u64,
+    ) -> Result<Applied, Error> {
+        let join = Follow {
+            store: &*self.store,
+            tenant,
+            claims: matches!(step, Step::Report(_, attempt::Command::Claim { .. })),
+            heard,
+            now,
+        };
+        Ok(apply(&*self.store, tenant, step, now, &join).await?)
+    }
+
+    /// `false` after a lost race.
+    async fn write(&self, tenant: &TenantId, joined: Joined) -> Result<bool, StoreError> {
+        match write_rows(&*self.store, tenant, joined.checks, joined.rows).await {
+            Ok(()) => Ok(true),
+            Err(StoreError::Conflict) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The rows of a caller are as it read them.
+async fn still(store: &dyn RunStore, tenant: &TenantId, basis: &[RowCheck]) -> Result<(), Error> {
+    for check in basis {
+        let row = store.load_row(tenant, &check.area, &check.key).await?;
+        if row.is_none_or(|row| row.revision != check.revision) {
+            return Err(Error::Outdated);
+        }
+    }
+    Ok(())
+}
+
+/// The rows that a command is about.
+#[derive(Default)]
+struct Loaded {
+    bot: Option<Bot>,
+    thread: Option<Thread>,
+    joinable: Option<Turn>,
+    root: Option<Root>,
+    card: Option<Card>,
+    card_end: Option<CardEnd>,
+    question: Option<Question>,
+    question_end: Option<QuestionEnd>,
+    rule: Option<Rule>,
+}
+
+impl Loaded {
+    async fn of(rows: &mut Rows<'_>, what: What<'_>, now: u64) -> Result<Self, Error> {
+        let mut loaded = Self::default();
+        let intent = match what {
+            What::Intent(intent) => intent,
+            What::Act(act) => {
+                loaded.with_card(rows, &act.card, &act.new).await?;
+                loaded.with_approving_rule(rows).await?;
+                return Ok(loaded);
+            }
+        };
+        match intent {
+            Intent::CreateBot { bot, main, .. } => {
+                agent(bot)?;
+                queue(main)?;
+                rows.new_row::<Bot>(bot.as_str()).await?;
+                rows.new_row::<Thread>(main.as_str()).await?;
+            }
+            Intent::SetStanding { bot, .. } | Intent::SetMode { bot, .. } => {
+                loaded.bot = rows.read(bot.as_str()).await?;
+            }
+            Intent::OpenThread { bot, id, .. } => {
+                queue(id)?;
+                loaded.bot = rows.read(bot.as_str()).await?;
+                rows.new_row::<Thread>(id.as_str()).await?;
+            }
+            Intent::Send {
+                thread,
+                new,
+                coalesce,
+                ..
+            } => {
+                loaded.with_bot(rows, thread).await?;
+                rows.new_row::<Turn>(new.as_str()).await?;
+                let thread = loaded.thread.as_ref().filter(|_| coalesce.is_some());
+                if let Some(turn) = thread.and_then(|thread| thread.joinable(now)) {
+                    loaded.joinable = rows.read(turn.as_str()).await?;
+                }
+            }
+            Intent::Trigger { thread, new, .. } => {
+                loaded.with_bot(rows, thread).await?;
+                rows.new_row::<Turn>(new.as_str()).await?;
+            }
+            Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
+            Intent::Block { thread, .. }
+            | Intent::CancelTurn { thread, .. }
+            | Intent::CloseThread { thread, .. }
+            | Intent::CloseIdleThread { thread, .. }
+            | Intent::ReopenThread { thread }
+            | Intent::RenameThread { thread, .. }
+            | Intent::ViewThread { thread, .. }
+            | Intent::ReviewThread { thread, .. } => {
+                loaded.thread = rows.read(thread.as_str()).await?;
+            }
+            Intent::SetLimits { root, .. } => loaded.root = rows.read(root.as_str()).await?,
+            Intent::DecideCard {
+                card,
+                new,
+                by,
+                verdict,
+                ..
+            } => {
+                loaded.with_card(rows, card, new).await?;
+                loaded.with_rule_of(rows, by, *verdict).await?;
+                if !loaded.lists(|ask| matches!(ask, Ask::Card { card: it, .. } if it == card)) {
+                    loaded.card_end = rows.read(card.as_str()).await?;
+                }
+            }
+            Intent::EndAction { card, new, .. }
+            | Intent::CancelAction { card, new, .. }
+            | Intent::ExpireCard { card, new } => loaded.with_card(rows, card, new).await?,
+            Intent::Answer { question, new, .. } => {
+                loaded.with_question(rows, question, new).await?;
+                let is =
+                    |ask: &Ask| matches!(ask, Ask::Question { question: it, .. } if it == question);
+                if !loaded.lists(is) {
+                    loaded.question_end = rows.read(question.as_str()).await?;
+                }
+            }
+            Intent::ExpireQuestion { question, new } => {
+                loaded.with_question(rows, question, new).await?;
+            }
+            Intent::Allow { by, scope, kind } => {
+                loaded.rule = rows.read(&rule_key(by, scope, &kind.action)).await?;
+            }
+            Intent::Revoke { by, scope, action } => {
+                loaded.rule = rows.read(&rule_key(by, scope, action)).await?;
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn lists(&self, is: impl Fn(&Ask) -> bool) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|it| it.asks().iter().any(is))
+    }
+
+    async fn with_card(
+        &mut self,
+        rows: &mut Rows<'_>,
+        card: &CardId,
+        new: &TurnId,
+    ) -> Result<(), Error> {
+        let card: Card = rows.need(card.as_str()).await?;
+        self.with_bot(rows, &card.about.thread).await?;
+        self.card = Some(card);
+        Ok(rows.new_row::<Turn>(new.as_str()).await?)
+    }
+
+    async fn with_question(
+        &mut self,
+        rows: &mut Rows<'_>,
+        question: &QuestionId,
+        new: &TurnId,
+    ) -> Result<(), Error> {
+        let question: Question = rows.need(question.as_str()).await?;
+        self.with_bot(rows, &question.about.thread).await?;
+        self.question = Some(question);
+        rows.new_row::<Turn>(new.as_str()).await?;
+        // The answer of the owner starts a root of its own.
+        Ok(rows.new_row::<Root>(new.as_str()).await?)
+    }
+
+    /// The rule that this verdict can write.
+    async fn with_rule_of(
+        &mut self,
+        rows: &mut Rows<'_>,
+        by: &PersonId,
+        verdict: Verdict,
+    ) -> Result<(), Error> {
+        let (Some(card), Some(bot)) = (&self.card, &self.bot) else {
+            return Ok(());
+        };
+        let kind = match (verdict, &card.proposal) {
+            (Verdict::Approve, Proposal::Rule { kind, .. }) => kind,
+            (Verdict::ApproveAlways, Proposal::Action(action)) => &action.kind,
+            (Verdict::Approve | Verdict::Reject, Proposal::Action(_))
+            | (Verdict::ApproveAlways | Verdict::Reject, Proposal::Rule { .. }) => return Ok(()),
+        };
+        let scope = Scope::Bot(bot.id().clone());
+        self.rule = rows.read(&rule_key(by, &scope, &kind.action)).await?;
+        Ok(())
+    }
+
+    /// The rule that approved the card, when a rule did.
+    async fn with_approving_rule(&mut self, rows: &mut Rows<'_>) -> Result<(), Error> {
+        let (Some(card), Some(thread)) = (&self.card, &self.thread) else {
+            return Ok(());
+        };
+        let scope = thread.asks().iter().find_map(|ask| match ask {
+            Ask::Card {
+                card: it,
+                step: rules::Step::Approved { approval },
+            } if *it == card.id => match &approval.by {
+                Approver::Rule(scope) => Some(scope),
+                Approver::Owner => None,
+            },
+            Ask::Card { .. } | Ask::Question { .. } => None,
+        });
+        if let (Some(scope), Proposal::Action(action)) = (scope, &card.proposal) {
+            let key = rule_key(&card.about.owner, scope, &action.kind.action);
+            self.rule = rows.read(&key).await?;
+        }
+        Ok(())
+    }
+
+    async fn with_bot(&mut self, rows: &mut Rows<'_>, thread: &ThreadId) -> Result<(), Error> {
+        let thread: Thread = rows.need(thread.as_str()).await?;
+        self.bot = rows.read(thread.bot().as_str()).await?;
+        self.thread = Some(thread);
+        Ok(())
+    }
+
+    fn command<'a>(&'a self, what: What<'a>) -> Result<Command<'a>, Error> {
+        let the_bot = || self.bot.as_ref().ok_or(Error::NotFound);
+        let the_thread = || self.thread.as_ref().ok_or(Error::NotFound);
+        let on_card = |new: &TurnId, step| {
+            Ok(Command::Card {
+                thread: the_thread()?,
+                card: self.card.as_ref().ok_or(Error::NotFound)?,
+                new: new.clone(),
+                step,
+            })
+        };
+        let on_question = |new: &TurnId, step| {
+            Ok(Command::Question {
+                bot: the_bot()?,
+                thread: the_thread()?,
+                question: self.question.as_ref().ok_or(Error::NotFound)?,
+                new: new.clone(),
+                step,
+            })
+        };
+        let intent = match what {
+            What::Intent(intent) => intent,
+            What::Act(act) => {
+                let start = OnCard::Start {
+                    bot: the_bot()?,
+                    claim: act.claim.clone(),
+                    offer: act.offer.as_ref(),
+                    rule: self.rule.as_ref(),
+                };
+                return on_card(&act.new, start);
+            }
+        };
+        Ok(match intent {
+            Intent::CreateBot { bot, main, title } => Command::CreateBot {
+                bot: bot.clone(),
+                main: main.clone(),
+                title: title.clone(),
+            },
+            Intent::SetStanding { standing, .. } => Command::SetStanding {
+                bot: the_bot()?,
+                standing: *standing,
+            },
+            Intent::SetMode { mode, .. } => Command::SetMode {
+                bot: the_bot()?,
+                mode: *mode,
+            },
+            Intent::OpenThread {
+                id,
+                routine,
+                title,
+                provider,
+                ..
+            } => Command::OpenThread {
+                bot: the_bot()?,
+                id: id.clone(),
+                routine: *routine,
+                title: title.clone(),
+                provider: provider.clone(),
+            },
+            Intent::Send {
+                new,
+                sender,
+                message,
+                coalesce,
+                ..
+            } => Command::Send {
+                bot: the_bot()?,
+                thread: the_thread()?,
+                joinable: self.joinable.as_ref(),
+                new: new.clone(),
+                sender: sender.clone(),
+                message: message.clone(),
+                coalesce: coalesce.as_ref(),
+            },
+            Intent::Trigger {
+                new,
+                request,
+                authority,
+                ..
+            } => Command::Trigger {
+                bot: the_bot()?,
+                thread: the_thread()?,
+                new: new.clone(),
+                request: request.clone(),
+                authority: *authority,
+            },
+            Intent::Withdraw { .. } => Command::Withdraw {
+                bot: the_bot()?,
+                thread: the_thread()?,
+            },
+            Intent::Block { turn, reason, .. } => Command::Block {
+                thread: the_thread()?,
+                turn: turn.clone(),
+                reason: reason.clone(),
+            },
+            Intent::CancelTurn { turn, .. } => Command::CancelTurn {
+                thread: the_thread()?,
+                turn: turn.clone(),
+            },
+            Intent::CloseThread { routine_active, .. } => Command::CloseThread {
+                thread: the_thread()?,
+                routine_active: *routine_active,
+            },
+            Intent::CloseIdleThread { live, .. } => Command::CloseIdleThread {
+                thread: the_thread()?,
+                live,
+            },
+            Intent::ReopenThread { .. } => Command::ReopenThread {
+                thread: the_thread()?,
+            },
+            Intent::RenameThread { title, .. } => Command::RenameThread {
+                thread: the_thread()?,
+                title: title.clone(),
+            },
+            Intent::ViewThread { result, .. } => Command::ViewThread {
+                thread: the_thread()?,
+                result: result.clone(),
+            },
+            Intent::ReviewThread {
+                live,
+                result,
+                choice,
+                ..
+            } => Command::ReviewThread {
+                thread: the_thread()?,
+                live,
+                result: result.clone(),
+                choice: *choice,
+            },
+            Intent::SetLimits { limits, .. } => Command::SetLimits {
+                root: self.root.as_ref().ok_or(Error::NotFound)?,
+                limits: *limits,
+            },
+            Intent::DecideCard {
+                new,
+                by,
+                shown,
+                verdict,
+                ..
+            } => {
+                let decide = OnCard::Decide {
+                    bot: the_bot()?,
+                    by: by.clone(),
+                    shown: shown.clone(),
+                    verdict: *verdict,
+                    rule: self.rule.as_ref(),
+                    end: self.card_end.as_ref(),
+                };
+                return on_card(new, decide);
+            }
+            Intent::EndAction {
+                new, claim, report, ..
+            } => {
+                let (claim, report) = (claim.clone(), report.clone());
+                return on_card(new, OnCard::End { claim, report });
+            }
+            Intent::CancelAction { new, by, .. } => {
+                return on_card(new, OnCard::Cancel { by: by.clone() });
+            }
+            Intent::ExpireCard { new, .. } => return on_card(new, OnCard::Expire),
+            Intent::Answer {
+                new, by, answer, ..
+            } => {
+                let answer = OnQuestion::Answer {
+                    by: by.clone(),
+                    answer: answer.clone(),
+                    end: self.question_end.as_ref(),
+                };
+                return on_question(new, answer);
+            }
+            Intent::ExpireQuestion { new, .. } => return on_question(new, OnQuestion::Expire),
+            Intent::Allow { by, scope, kind } => Command::Allow {
+                rule: self.rule.as_ref(),
+                by: by.clone(),
+                scope: scope.clone(),
+                kind,
+            },
+            Intent::Revoke { by, .. } => Command::Revoke {
+                rule: self.rule.as_ref().ok_or(Error::NotFound)?,
+                by: by.clone(),
+            },
+        })
+    }
+}
+
+fn agent(bot: &BotId) -> Result<AgentId, Error> {
+    AgentId::new(bot.as_str()).map_err(|_| Error::InvalidId)
+}
+
+/// The queue of the runs of a thread that only read the home.
+fn queue(thread: &ThreadId) -> Result<Lane, Error> {
+    Lane::new(thread.as_str()).map_err(|_| Error::InvalidId)
+}
+
+/// The main thread writes in the home of its Bot. The others only read it, each in a lane of its
+/// own, and the queue does not repeat them: a device that has no room for a reader means that the
+/// slots were counted wrong, and that does not pass by waiting.
+fn submission(
+    thread: &Thread,
+    device: &InstallationId,
+    run: &RunId,
+    wait: u64,
+) -> Result<Submission, Error> {
+    let (home, retry) = if thread.is_main() {
+        (Home::Writer, Retry::default())
+    } else {
+        let (lane, delays, failures) = (queue(thread.id())?, Vec::new(), false);
+        (Home::Reader { lane }, Retry { delays, failures })
+    };
+    Ok(Submission {
+        id: run.clone(),
+        installation: device.clone(),
+        agent: agent(thread.bot())?,
+        home,
+        wait,
+        retry,
+    })
+}
+
+impl Begin {
+    fn work(&self, thread: &Thread, owner: &PersonId) -> Work {
+        Work {
+            run: self.run.clone(),
+            thread: thread.id().clone(),
+            turn: self.turn.clone(),
+            owner: owner.clone(),
+        }
+    }
+}
+
+/// The rows of a start, decided before its run was submitted. They fit only once: after a lost
+/// race, or when another run took the queue in the meantime, the caller decides again.
+struct Prepared(Mutex<Option<Joined>>);
+
+struct Outrun;
+
+#[async_trait]
+impl Join for Prepared {
+    type Refusal = Outrun;
+
+    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Outrun>> {
+        let rows = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let waits = change.runs.iter().any(|run| run.queued_at().is_some());
+        rows.filter(|_| !waits).ok_or(JoinError::Refused(Outrun))
+    }
+}
+
+/// Tells a thread what happened to its run.
+struct Follow<'a> {
+    store: &'a dyn RunStore,
+    tenant: &'a TenantId,
+    /// The step is the claim of an attempt. The kernel accepted it, or this would not be asked.
+    claims: bool,
+    heard: Option<Heard>,
+    now: u64,
+}
+
+#[async_trait]
+impl Join for Follow<'_> {
+    type Refusal = Error;
+
+    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Error>> {
+        self.follow(change).await.map_err(JoinError::Refused)
+    }
+}
+
+impl Follow<'_> {
+    async fn follow(&self, change: &Change) -> Result<Joined, Error> {
+        let told = |run: &&Run| self.claims || run.conclusion().is_some();
+        // The other run of a change can only be the next one in the queue, which just starts.
+        let Some(run) = change.runs.iter().find(told) else {
+            return Ok(Joined::default());
+        };
+        let mut rows = Rows::new(self.store, self.tenant);
+        let Some(work) = rows.read::<Work>(run.id().as_str()).await? else {
+            return Ok(Joined::default());
+        };
+        let thread: Thread = rows.need(work.thread.as_str()).await?;
+        let Some(running) = thread.running().filter(|it| it.run == *run.id()) else {
+            return Ok(Joined::default());
+        };
+        let root: Root = rows.need(running.root.as_str()).await?;
+        let Some(conclusion) = run.conclusion() else {
+            let command = Command::Claimed {
+                thread: &thread,
+                root: &root,
+                run: work.run.clone(),
+            };
+            let decision = decide(command, self.now)?;
+            return self.finish(rows, &[], &thread, &work.owner, decision);
+        };
+        let bot: Bot = rows.need(thread.bot().as_str()).await?;
+        let turn: Turn = rows.need(running.turn.as_str()).await?;
+        let workers = rows.workers(&thread).await?;
+        let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
+        let report = report(conclusion, self.heard.as_ref(), running);
+        let rules = asked(&mut rows, &report, &work.owner, bot.id()).await?;
+        let nothing = Offered {
+            providers: Vec::new(),
+            limits: Limits::DEFAULT,
+            basis: Vec::new(),
+        };
+        let offered = match &self.heard {
+            Some(Heard::Ended { offered, .. }) => offered,
+            Some(Heard::SessionLost { .. }) | None => &nothing,
+        };
+        let touched = Touched::by(&mut rows, &report, &thread).await?;
+        // Only what the Bot does by itself depends on these rows, and the end of a run must not
+        // fail for more.
+        let basis = if touched.nothing {
+            &[]
+        } else {
+            still(self.store, self.tenant, &offered.basis).await?;
+            &offered.basis[..]
+        };
+        let reach = Reach {
+            threads: &touched.threads,
+            active: touched.active,
+            providers: &offered.providers,
+            limits: &offered.limits,
+        };
+        let command = Command::End {
+            bot: &bot,
+            thread: &thread,
+            root: &root,
+            workers: &workers,
+            device: &device,
+            run: work.run.clone(),
+            turn: &turn,
+            owner: &work.owner,
+            rules: &rules,
+            reach: &reach,
+            report,
+        };
+        let decision = decide(command, self.now)?;
+        self.finish(rows, basis, &thread, &work.owner, decision)
+    }
+
+    fn finish(
+        &self,
+        mut rows: Rows<'_>,
+        basis: &[RowCheck],
+        thread: &Thread,
+        owner: &PersonId,
+        decision: Decision,
+    ) -> Result<Joined, Error> {
+        let Decision::Commit {
+            rows: changed,
+            effects,
+            ..
+        } = decision
+        else {
+            return Ok(Joined::default());
+        };
+        let begin = rows.decided(changed, effects, self.now)?;
+        let mut submissions = Vec::new();
+        if let (Some(begin), Some(Heard::SessionLost { request, wait, .. }), Some(running)) =
+            (begin, &self.heard, thread.running())
+        {
+            rows.put(&begin.work(thread, owner))?;
+            let submission = submission(thread, &running.device, &begin.run, *wait)?;
+            submissions.push((submission, request.clone()));
+        }
+        Ok(Joined {
+            submissions,
+            ..rows.finish(basis)
+        })
+    }
+}
+
+/// What the Bot does by itself with a result can change these.
+struct Touched {
+    nothing: bool,
+    threads: Vec<Thread>,
+    /// No more than [`ACTIVE_THREADS_MAX`](rules::ACTIVE_THREADS_MAX) are counted.
+    active: usize,
+}
+
+impl Touched {
+    async fn by(rows: &mut Rows<'_>, report: &Report, own: &Thread) -> Result<Self, Error> {
+        let deeds = match report {
+            Report::Ended {
+                outcome: Outcome::Succeeded { deeds, .. },
+                ..
+            } => &deeds[..],
+            Report::Ended { .. } | Report::SessionLost { .. } => &[],
+        };
+        let (mut named, mut opens) = (BTreeSet::new(), false);
+        for deed in deeds {
+            match deed {
+                Deed::Open { thread, turn, .. } => {
+                    queue(thread)?;
+                    rows.new_row::<Thread>(thread.as_str()).await?;
+                    rows.new_row::<Turn>(turn.as_str()).await?;
+                    opens = true;
+                }
+                Deed::Message { thread, turn, .. } => {
+                    rows.new_row::<Turn>(turn.as_str()).await?;
+                    named.insert(thread);
+                }
+                Deed::Continue { turn, .. } => rows.new_row::<Turn>(turn.as_str()).await?,
+                Deed::Rename { thread, .. } | Deed::Retarget { thread, .. } => {
+                    named.insert(thread);
+                }
+            }
+        }
+        let mut threads = Vec::new();
+        for id in named {
+            if id == own.id() {
+                threads.push(own.clone());
+            } else {
+                threads.extend(rows.read(id.as_str()).await?);
+            }
+        }
+        let active = if opens {
+            rows.count_active(own.bot()).await?
+        } else {
+            0
+        };
+        Ok(Self {
+            nothing: deeds.is_empty(),
+            threads,
+            active,
+        })
+    }
+}
+
+/// Looks up what a result asks for: the new names, and the rules for its actions.
+async fn asked(
+    rows: &mut Rows<'_>,
+    report: &Report,
+    owner: &PersonId,
+    bot: &BotId,
+) -> Result<Vec<Rule>, StoreError> {
+    let mut rules = Vec::new();
+    let Report::Ended {
+        outcome: Outcome::Succeeded { asks, .. },
+        ..
+    } = report
+    else {
+        return Ok(rules);
+    };
+    let mut actions = BTreeSet::new();
+    for ask in asks {
+        match ask {
+            NewAsk::Question { id, .. } => rows.new_row::<Question>(id.as_str()).await?,
+            NewAsk::Rule { id, .. } => rows.new_row::<Card>(id.as_str()).await?,
+            NewAsk::Action { id, action, .. } => {
+                rows.new_row::<Card>(id.as_str()).await?;
+                actions.insert(action.kind.action.as_str());
+            }
+        }
+    }
+    for action in actions {
+        for scope in [Scope::Bot(bot.clone()), Scope::All] {
+            rules.extend(rows.read(&rule_key(owner, &scope, action)).await?);
+        }
+    }
+    Ok(rules)
+}
+
+/// What the end of a run means for its turn.
+fn report(conclusion: &Conclusion, heard: Option<&Heard>, running: &Running) -> Report {
+    let (mut said, mut session, mut used, mut memory_changed) = (None, None, None, Vec::new());
+    match heard.cloned() {
+        Some(Heard::SessionLost { retry, .. }) => {
+            let declined = matches!(conclusion, Conclusion::Declined { .. });
+            if declined && matches!(running.session, Plan::Resume { .. }) {
+                return Report::SessionLost { retry };
+            }
+        }
+        Some(Heard::Ended {
+            outcome,
+            session: of,
+            used: usage,
+            memory_changed: files,
+            offered: _,
+        }) => (said, session, used, memory_changed) = (Some(outcome), of, usage, files),
+        None => {}
+    }
+    let outcome = match conclusion {
+        Conclusion::Completed { .. } => said.unwrap_or(Outcome::Failed(Failure::NoResult)),
+        Conclusion::Failed { reason } => match said {
+            Some(Outcome::Failed(failure)) => Outcome::Failed(failure),
+            Some(Outcome::Succeeded { .. } | Outcome::Cancelled) | None => {
+                Outcome::Failed(Failure::Run {
+                    class: "unknown".into(),
+                    reason: Some(reason.clone()),
+                })
+            }
+        },
+        Conclusion::Declined { .. } => Outcome::Failed(Failure::Declined),
+        Conclusion::Expired => Outcome::Failed(Failure::Expired),
+        Conclusion::Cancelled { .. } => Outcome::Cancelled,
+    };
+    // A device that worked and did not say how much still used the time.
+    let worked = running.claimed_at.map(|_| Usage {
+        ms: None,
+        tokens: 0,
+    });
+    Report::Ended {
+        outcome,
+        session,
+        used: used.or(worked),
+        memory_changed,
+    }
+}

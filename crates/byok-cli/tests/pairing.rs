@@ -1,0 +1,192 @@
+//! The program as a process, against a Host over a real socket of this machine.
+
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../byok-host/tests/support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
+use support::PRODUCT;
+use support::server::Coordinator;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt as _;
+use tokio::process::Command;
+
+struct Machine(TempDir);
+
+struct Said {
+    exit: i32,
+    text: String,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("keys")).unwrap();
+        Self(directory)
+    }
+
+    /// The system may name its temporary directory through a link.
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().canonicalize().unwrap().join(name)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byok-with-files"));
+        command.env("BYOK_TEST_KEYS", self.path("keys"));
+        command.arg("--root").arg(self.path("root"));
+        command
+    }
+
+    async fn byok(&self, arguments: &[&str], input: &str) -> Said {
+        run(self.command().args(arguments), input).await
+    }
+
+    async fn pair(&self, host: &str, code: &str) -> Said {
+        let arguments = ["pair", host, "--product", PRODUCT, "--name", "box"];
+        self.byok(&arguments, &format!("{code}\n")).await
+    }
+
+    fn stored(&self) -> Vec<String> {
+        let entries = fs::read_dir(self.path("keys")).unwrap();
+        entries
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect()
+    }
+}
+
+async fn run(command: &mut Command, input: &str) -> Said {
+    let mut process = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A process that never asks may be gone already.
+    let mut stdin = process.stdin.take().unwrap();
+    let _ = stdin.write_all(input.as_bytes()).await;
+    drop(stdin);
+    let output = process.wait_with_output().await.unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    Said {
+        exit: output.status.code().unwrap(),
+        text: String::from_utf8(text).unwrap(),
+    }
+}
+
+/// A server that takes no connection.
+async fn nobody() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_pairs_shows_it_and_forgets_it() {
+    let (coordinator, machine) = (Coordinator::start().await, Machine::new());
+    let status = machine.byok(&["status"], "").await;
+    assert_eq!(status.exit, 3, "{}", status.text);
+    assert!(!machine.path("root").exists(), "a look leaves nothing");
+
+    let code = coordinator.host.code("a").await;
+    let paired = machine.pair(&coordinator.server, &code).await;
+    assert_eq!(paired.exit, 0, "{}", paired.text);
+    let status = machine.byok(&["status"], "").await;
+    assert_eq!(status.exit, 0, "{}", status.text);
+    let [stored] = machine.stored().try_into().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let enrollment = &stored["enrollment"];
+    for shown in [&coordinator.server, PRODUCT] {
+        assert!(status.text.contains(shown), "{}", status.text);
+    }
+    for said in [&paired, &status] {
+        for shown in [&enrollment["tenantId"], &enrollment["deviceId"]] {
+            assert!(said.text.contains(shown.as_str().unwrap()), "{}", said.text);
+        }
+        assert!(!said.text.contains(&code));
+        assert!(!said.text.contains(enrollment["key"].as_str().unwrap()));
+    }
+
+    // Another code changes nothing when the Host does not know it.
+    let refused = machine.pair(&coordinator.server, "WRONG-CODE").await;
+    assert_eq!(refused.exit, 4, "{}", refused.text);
+    assert!(!refused.text.contains("WRONG-CODE"));
+    assert_eq!(machine.byok(&["status"], "").await.text, status.text);
+
+    // Another key store does not have it, and must not say that it is gone.
+    let elsewhere = machine.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let mut unpair = machine.command();
+    unpair.arg("unpair").env("BYOK_TEST_KEYS", elsewhere);
+    assert_eq!(run(&mut unpair, "").await.exit, 3);
+    assert_eq!(machine.byok(&["status"], "").await.exit, 0);
+
+    assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
+    assert_eq!(machine.stored(), Vec::<String>::new());
+    assert_eq!(machine.byok(&["status"], "").await.exit, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_address_does_not_lose_the_code() {
+    let (coordinator, machine) = (Coordinator::start().await, Machine::new());
+    let (nobody, code) = (nobody().await, coordinator.host.code("a").await);
+    let lost = machine.pair(&nobody, &code).await;
+    assert_eq!(lost.exit, 5, "{}", lost.text);
+    let status = machine.byok(&["status"], "").await;
+    assert_eq!(status.exit, 3);
+    assert!(status.text.contains(&nobody), "{}", status.text);
+
+    let elsewhere = machine.pair(&coordinator.server, &code).await;
+    assert_eq!(elsewhere.exit, 1);
+    assert!(elsewhere.text.contains(&nobody), "{}", elsewhere.text);
+    let arguments = ["pair", &coordinator.server, "--product", PRODUCT];
+    let arguments = [&arguments[..], &["--abandon-other"]].concat();
+    let paired = machine.byok(&arguments, &code).await;
+    assert_eq!(paired.exit, 0, "{}", paired.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_never_an_argument_and_never_repeated() {
+    let machine = Machine::new();
+    let host = ["pair", "https://host.example", "--product", PRODUCT];
+    for wrong in [&["SECRET"][..], &["--code", "SECRET"], &["--code=SECRET"]] {
+        let said = machine.byok(&[&host[..], wrong].concat(), "").await;
+        assert_eq!(said.exit, 2);
+        assert!(!said.text.contains("SECRET"), "{}", said.text);
+        assert!(said.text.contains("pairing code"), "{}", said.text);
+    }
+    let empty = machine.byok(&host, "\n").await;
+    assert_eq!(empty.exit, 2, "{}", empty.text);
+}
+
+/// The shipped program. The other systems have no file for the keys, and there a test would write to
+/// the key store of whoever runs it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_desktop_uses_only_the_file_that_the_operator_names() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (coordinator, machine) = (Coordinator::start().await, Machine::new());
+    let private = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(machine.path("keys"), private).unwrap();
+    let byok = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byok"));
+        command
+            .env_clear()
+            .env("HOME", machine.path(""))
+            .env("XDG_RUNTIME_DIR", machine.path("no-bus"));
+        command
+    };
+    let none = run(byok().arg("status"), "").await;
+    assert_eq!(none.exit, 1, "{}", none.text);
+    assert!(none.text.contains("--key-file"), "{}", none.text);
+
+    let file = machine.path("keys/file");
+    let code = coordinator.host.code("a").await;
+    let pair = ["pair", &coordinator.server, "--product", PRODUCT];
+    let paired = run(byok().args(pair).arg("--key-file").arg(&file), &code).await;
+    assert_eq!(paired.exit, 0, "{}", paired.text);
+    let status = run(byok().arg("status").arg("--key-file").arg(&file), "").await;
+    assert_eq!(status.exit, 0, "{}", status.text);
+}
