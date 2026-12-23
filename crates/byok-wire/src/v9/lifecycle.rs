@@ -198,20 +198,21 @@ impl DeclineCode {
     /// The codes of a device that cannot open the sealed input. Such a device often cannot seal a
     /// reason either, so these codes travel only in the plain form.
     fn is_sealed_refusal(&self) -> bool {
+        // By text: a token of another vocabulary can be put into `Unrecognized`.
         matches!(
-            self,
-            Self::SealedKeyUnavailable
-                | Self::SealedOpenFailed
-                | Self::SealedContentMacMismatch
-                | Self::SealingPolicyMismatch
-                | Self::NativeSessionsUnsupported
+            self.as_str(),
+            "sealed_key_unavailable"
+                | "sealed_open_failed"
+                | "sealed_content_mac_mismatch"
+                | "sealing_policy_mismatch"
+                | "native_sessions_unsupported"
         )
     }
 
     fn is_permanent(&self) -> bool {
         matches!(
-            self,
-            Self::ReaderSessionUnavailable | Self::CoordinatorUnsupported
+            self.as_str(),
+            "reader_session_unavailable" | "coordinator_unsupported"
         )
     }
 }

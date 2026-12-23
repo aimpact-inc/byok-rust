@@ -522,7 +522,8 @@ macro_rules! closed {
 }
 
 /// A vocabulary that a newer peer may extend. A value this version does not know stays readable
-/// as [`UnrecognizedToken`], and only a value it does not know can become one.
+/// as [`UnrecognizedToken`]. A token can be moved to another vocabulary that knows its text, so a
+/// rule compares `as_str()` and not the variant.
 macro_rules! open {
     ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident = $value:literal,)+ }) => {
         $(#[$meta])*
