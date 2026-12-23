@@ -3,8 +3,8 @@
 use super::{claim, installation, tenant};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
-use byok_kernel::run::{self, Change, Command, Conclusion, Phase, Retry, Submission};
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, RunId};
+use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
 use byok_store::runs::{
     Due, Join, JoinError, Joined, RowChange, RunError, RunStore, Step, apply, execute, report,
     submit,
@@ -27,6 +27,7 @@ fn submission(id: &str) -> Submission {
         id: run_id(id),
         installation: installation(),
         agent: AgentId::new("agent-1").unwrap(),
+        home: Home::Writer,
         wait: 1000,
         retry: Retry {
             delays: vec![10],
@@ -140,6 +141,42 @@ pub async fn one_successor<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
             assert_eq!(phase == Phase::Offered, offered, "{id} is {phase:?}");
         }
     }
+}
+
+/// Runs that read a home wait only for their own lane.
+pub async fn lanes<S: RunStore>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let tenant = tenant("a");
+    for (id, lane) in [
+        ("w", None),
+        ("x", None),
+        ("r", Some("1")),
+        ("s", Some("1")),
+        ("t", Some("2")),
+    ] {
+        let mut submission = submission(id);
+        if let Some(lane) = lane {
+            let lane = Lane::new(lane).unwrap();
+            submission.home = Home::Reader { lane };
+        }
+        submit(&store, &tenant, submission, "".into(), 0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(offers(&store, "a").await, ["w.1", "r.1", "t.1"]);
+    // The end of a run starts the next one of its own lane, and no other.
+    for (id, started) in [("r", "s.1"), ("w", "x.1")] {
+        for command in [claim("codex"), complete()] {
+            report(&store, &tenant, &attempt(&format!("{id}.1")), command, 1)
+                .await
+                .unwrap();
+        }
+        assert_eq!(offers(&store, "a").await.last().unwrap(), started);
+    }
+    assert_eq!(offers(&store, "a").await.len(), 5);
+    // Another lane is another request.
+    let reused = submit(&store, &tenant, submission("t"), "".into(), 0).await;
+    assert!(matches!(reused, Err(RunError::IdReused)), "{reused:?}");
 }
 
 pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {

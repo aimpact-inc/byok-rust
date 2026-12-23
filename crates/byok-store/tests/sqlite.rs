@@ -74,6 +74,12 @@ async fn the_end_of_an_attempt_starts_one_successor() {
 }
 
 #[tokio::test]
+async fn readers_of_a_home_wait_only_for_their_own_lane() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::lanes(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_tenant_cannot_reach_the_run_of_another() {
     let dir = TempDir::new().unwrap();
     contract::runs::isolation(async || open(&dir)).await;

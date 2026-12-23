@@ -8,8 +8,8 @@
 use crate::{Applied, AttemptStore, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
-use byok_kernel::run::{self, Change, Command, Decision, Queue, Run, State, Submission};
-use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
+use byok_kernel::run::{self, Change, Command, Decision, Queue, QueueKey, Run, State, Submission};
+use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use std::convert::Infallible;
 
 /// Other writers can win every race for a queue, because submissions never end. A caller may
@@ -29,8 +29,7 @@ pub struct Scope {
 /// One decision, ready to be written. Only this module builds it.
 #[derive(Clone, Debug)]
 pub struct RunChange {
-    installation: InstallationId,
-    agent: AgentId,
+    key: QueueKey,
     change: Change,
     queue: Option<u64>,
     attempt: Option<u64>,
@@ -40,12 +39,11 @@ pub struct RunChange {
 impl RunChange {
     /// The installation of the queue. It receives the messages.
     pub fn installation(&self) -> &InstallationId {
-        &self.installation
+        &self.key.installation
     }
 
-    /// The Agent of the queue.
-    pub fn agent(&self) -> &AgentId {
-        &self.agent
+    pub fn queue_key(&self) -> &QueueKey {
+        &self.key
     }
 
     pub fn change(&self) -> &Change {
@@ -156,8 +154,7 @@ pub trait RunStore: AttemptStore {
     async fn queue(
         &self,
         tenant: &TenantId,
-        installation: &InstallationId,
-        agent: &AgentId,
+        key: &QueueKey,
     ) -> Result<Option<Versioned<Queue>>, StoreError>;
 
     /// Reads one moment of the store. Without an attempt, the scope has [`Run::attempt`].
@@ -344,10 +341,8 @@ async fn decide<R>(
     let Decision::Commit(change) = decision else {
         return Ok(None);
     };
-    let submission = scope.run.submission();
     Ok(Some(RunChange {
-        installation: submission.installation.clone(),
-        agent: submission.agent.clone(),
+        key: scope.run.submission().queue_key(),
         change: *change,
         queue: Some(scope.queue.revision),
         attempt: scope.attempt.map(|attempt| attempt.revision),
@@ -364,22 +359,21 @@ async fn create<R>(
     now: u64,
     earlier: &[RunChange],
 ) -> Result<RunChange, RunError<R>> {
-    let (installation, agent) = (&submission.installation, &submission.agent);
+    let key = submission.queue_key();
     let changed = earlier.iter().rev().find_map(|earlier| {
-        let same = &earlier.installation == installation && &earlier.agent == agent;
-        let queue = earlier.change.queue.clone().filter(|_| same)?;
+        let queue = earlier.change.queue.clone();
+        let queue = queue.filter(|_| earlier.key == key)?;
         Some((Some(earlier.queue.map_or(1, |before| before + 1)), queue))
     });
     let (revision, queue) = match changed {
         Some(changed) => changed,
-        None => match store.queue(tenant, installation, agent).await? {
+        None => match store.queue(tenant, &key).await? {
             Some(queue) => (Some(queue.revision), queue.value),
             None => (None, Queue::default()),
         },
     };
     Ok(RunChange {
-        installation: installation.clone(),
-        agent: agent.clone(),
+        key,
         change: Run::submit(submission.clone(), &queue, now)?,
         queue: revision,
         attempt: None,

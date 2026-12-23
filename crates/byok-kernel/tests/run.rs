@@ -5,13 +5,14 @@
 //! ended, with its attempts, because no later decision about the queue reads them. Before that, it
 //! gives every command to them once more.
 //!
-//! Not covered: several queues, because a decision reads one; other lengths of times and delays;
+//! Not covered: several queues, because a decision reads one and never looks at its key; other lengths of times and delays;
 //! and the text of reasons, which the rules only pass on. `attempt.rs` checks the attempt alone.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_kernel::attempt::{self, Attempt, Message, Report, Settlement};
 use byok_kernel::run::{
-    Change, Command, Conclusion, Decision, Phase, Queue, Refusal, Retry, Run, State, Submission,
+    Change, Command, Conclusion, Decision, Home, Phase, Queue, Refusal, Retry, Run, State,
+    Submission,
 };
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -32,6 +33,7 @@ fn submission(name: &str, failures: bool) -> Submission {
         id: RunId::new(name).unwrap(),
         installation: installation(),
         agent: AgentId::new("agent-1").unwrap(),
+        home: Home::Writer,
         wait: 3,
         retry: Retry {
             delays: vec![0, 1],

@@ -3,7 +3,7 @@
 
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
-use byok_kernel::run::{self, Conclusion, Phase, Retry, Submission};
+use byok_kernel::run::{self, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, RunId, TenantId};
 use byok_store::runs::RunError;
 use byok_store::{AttemptStore, SqliteStore};
@@ -45,6 +45,7 @@ impl Host {
             id: run_id(run),
             installation: installation(),
             agent: AgentId::new(agent).unwrap(),
+            home: Home::Writer,
             wait,
             retry: Retry {
                 delays: vec![10],
