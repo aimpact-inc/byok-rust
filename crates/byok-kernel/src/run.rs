@@ -20,7 +20,8 @@ pub struct Submission {
     pub id: RunId,
     pub installation: InstallationId,
     pub agent: AgentId,
-    /// Milliseconds after the submission in which an attempt can still be claimed. A claimed
+    /// Milliseconds after the submission until [`Command::Wake`] ends the run if nobody claimed an
+    /// attempt. A claim that arrives later, but before that command, is still accepted. A claimed
     /// attempt has no limit here.
     pub wait: u64,
     pub retry: Retry,
@@ -160,11 +161,19 @@ pub enum Refusal {
     Ended,
     #[error("the state lacks the attempt that the run waits for")]
     AttemptMissing,
+    #[error("the run would wait longer than a store can record")]
+    WaitTooLong,
 }
 
 impl Run {
     /// Creates a run, and its first attempt when nobody holds the queue.
-    pub fn submit(submission: Submission, queue: &Queue, now: u64) -> Change {
+    pub fn submit(submission: Submission, queue: &Queue, now: u64) -> Result<Change, Refusal> {
+        // Databases keep signed numbers. A retry never starts after the deadline, so this limits
+        // every time of the run.
+        let deadline = now.checked_add(submission.wait);
+        if deadline.is_none_or(|deadline| i64::try_from(deadline).is_err()) {
+            return Err(Refusal::WaitTooLong);
+        }
         let run = Self {
             submission,
             submitted: now,
@@ -184,7 +193,7 @@ impl Run {
             change.runs.push(run);
         }
         change.queue = Some(queue);
-        change
+        Ok(change)
     }
 
     pub fn id(&self) -> &RunId {
