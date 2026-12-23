@@ -4,11 +4,11 @@ use super::acts::kind;
 use super::{Choice, Product, backend};
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, State, ThreadState, cut, message, name, read_answer,
+    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, Outcome, Plan, Quota, Row, Source,
-    Status, Target, Thread, Turn, TurnEnd, Usage,
+    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan, Quota,
+    Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::rows::{Record, change, decode};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
@@ -704,12 +704,25 @@ pub(super) async fn state(
             });
         }
     }
+    let mut routines = Vec::new();
+    let (open, _) = load::<OpenRoutines>(store, tenant, bot.as_str()).await?;
+    for id in open.into_iter().flat_map(|open| open.routines) {
+        if let (Some(routine), _) = load::<Routine>(store, tenant, id.as_str()).await? {
+            routines.push(RoutineState {
+                id: routine.id,
+                schedule: routine.schedule,
+                prompt: routine.prompt,
+                status: routine.lifecycle,
+            });
+        }
+    }
     // In an order that does not change when one of them does something.
     threads.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(Some(State::Main {
         mode: row.mode(),
         threads,
         models: product.choice(tenant, bot).await?.models,
+        routines,
     }))
 }
 
