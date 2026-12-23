@@ -48,7 +48,7 @@ sequenceDiagram
   participant D as byok-device
   participant W as byok-worker
   P->>H: 提交 Run
-  H->>S: 提交 Attempt(Offered) + Offer 消息
+  H->>S: 提交 Run + Attempt(Offered) + Offer 消息
   D->>H: 取消息
   D->>D: 准入，写入本地账本
   D->>H: Claim
@@ -61,7 +61,7 @@ sequenceDiagram
   D->>D: 终态写入本地账本
   par 上报结果
     D->>H: Settle
-    H->>S: 提交 Settled
+    H->>S: 提交 Settled + 下一个 Attempt 或重试时间
     H-->>D: 确认
   and 停止 worker
     D->>W: close，确认进程树结束
@@ -71,7 +71,7 @@ sequenceDiagram
 
 设备端的每一步由 `byok_kernel::device::decide` 决定：先持久提交，再执行其余动作。上报和停止互不等待，只有“已取消”要等进程确认结束后才上报。
 
-协调端每一步都是同一个动作：读出状态，内核决定，带着期望版本一次提交。版本对不上就重读重算。一次 Attempt 在受理后最多提交 4 次，所以重试有上界。
+协调端每一步都是同一个动作：读出状态，内核决定，带着期望版本一次提交。版本对不上就重读重算。一次 Attempt 在受理后最多提交 4 次，所以它自己的重试有上界。会改变 Run 的命令还要和同一队列的其他写入竞争，上限是 32 次。
 
 ## Attempt 的状态
 
@@ -93,6 +93,30 @@ stateDiagram-v2
 进入 `Cancelling` 时结果就已经是“已取消”。设备确认只说明工作真的停了。
 
 Installation 被吊销时，还没结束的 Attempt 直接进入 `Settled`。
+
+## Run 和队列
+
+一个 Installation 上的一个 Agent 有一个队列。规则见 [ADR-0008](adr/0009-runs-and-queue.md)。
+
+```mermaid
+stateDiagram-v2
+  [*] --> Offered: 队列空着
+  [*] --> Queued: 前面有别的 Run
+  Queued --> Offered: 前一个 Run 让出队列
+  Offered --> Working: 设备认领
+  Offered --> Waiting: 设备拒绝，可重试
+  Working --> Waiting: 失败，可重试
+  Waiting --> Offered: 到时间，新的 Attempt
+  Working --> Stopping: Host 取消
+  Offered --> Ended: 不再重试、取消或过期
+  Working --> Ended: 完成或失败
+  Stopping --> Ended: 设备确认停止
+  Waiting --> Ended: 取消或过期
+  Queued --> Ended: 取消或过期
+  Ended --> [*]
+```
+
+除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
 
 ## 扩展
 
