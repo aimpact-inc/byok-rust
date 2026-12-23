@@ -265,6 +265,29 @@ async fn an_action_whose_answer_was_lost_is_found_and_not_repeated() {
 }
 
 #[tokio::test]
+async fn the_reason_of_the_one_who_sent_it_stands_before_that_of_a_look_at_the_same_moment() {
+    for (blind, ends) in [(0, true), (u32::MAX, false)] {
+        let host = Host::new(Line::Mute, blind);
+        let (clock, actions) = (host.clock.clone(), host.actions.clone());
+        let look = Box::pin(async move {
+            let wake = actions.next_wake().await.unwrap().unwrap();
+            clock.now.store(wake, SeqCst);
+            assert!(actions.advance().await.unwrap().is_empty());
+        });
+        *host.clock.meanwhile.lock().unwrap() = Some((usize::MAX, look));
+        let progress = host.start().await.unwrap();
+        assert_eq!(matches!(progress, Progress::Ended(_)), ends);
+        let stored = host.store.load_action(&tenant(), "card-1").await;
+        let stored = stored.unwrap().unwrap().value;
+        assert!(
+            stored.contains(r#""unclear":"it ran out of time""#),
+            "{stored}"
+        );
+        assert_eq!(host.sent(), 1);
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_end_stays_open_until_a_look_finds_it() {
     let host = Host::new(Line::Mute, 3);
     for _ in 0..2 {

@@ -8,6 +8,7 @@
 //! A device reads the blobs that its own offers name, and no others.
 
 use super::answer::{Answer, Stop, blob, empty, internal, json, read, refuse, unauthorized};
+use super::limits::Open;
 use super::{App, SMALL_BODY};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
@@ -240,6 +241,8 @@ impl App {
         if body.size_hint().lower() > size {
             return Err(BlobError::Mismatch.into());
         }
+        // One device cannot take all places of its tenant.
+        let _place = self.place(Open::Uploads, device.installation.as_str())?;
         let end = self.environment.now() + UPLOAD_MS;
         let mut upload = Upload::begin(&*self.runs.blobs, &device.tenant, id, size).await?;
         while let Some(frame) = self.next_frame(body.as_mut(), end).await? {

@@ -19,8 +19,10 @@ const AREA: &str = "artifacts";
 const COUNTS: &str = "artifact-counts";
 const OWNERS: &str = "blob-owners";
 const BY_RUN: &str = "run";
-/// An artifact can have 64 KiB inline, so a run holds at most 64 MiB of them in the database.
 const MAX_ARTIFACTS: u64 = 1_000;
+/// Of one artifact as JSON. Its name, type and address have no limit of their own. There is room for
+/// a sealed content of 256 KiB in base64, and for 64 KiB of text that needs 6 bytes for each.
+const MAX_BYTES: usize = 512 * 1024;
 /// Only artifacts of the same run compete, and one device sends them.
 const MAX_CONFLICTS: usize = 32;
 
@@ -41,8 +43,8 @@ pub(crate) enum NotKept {
     Refused(#[from] Refusal),
     #[error("the message id is already used for a different artifact")]
     IdReused,
-    #[error("the run has too many artifacts")]
-    TooMany,
+    #[error("the artifact is too large, or the run has too many")]
+    TooMuch,
     #[error(transparent)]
     Blob(#[from] UnknownBlob),
     #[error(transparent)]
@@ -113,6 +115,9 @@ impl Runs {
         let run = attempt.run().ok_or(Refusal::NotClaimed)?;
         let key = format!("{}/{message}", attempt.id());
         let body = Payload::from(artifact.clone()).encode();
+        if body.len() > MAX_BYTES {
+            return Err(NotKept::TooMuch);
+        }
         for _ in 0..MAX_CONFLICTS {
             if let Some(kept) = self.store.load_row(tenant, AREA, &key).await? {
                 return if kept.value == body {
@@ -142,7 +147,7 @@ impl Runs {
             let count = count.map(|count| count.revision);
             let number = count.map_or(1, |count| count + 1);
             if number > MAX_ARTIFACTS {
-                return Err(NotKept::TooMany);
+                return Err(NotKept::TooMuch);
             }
             rows.push(row(COUNTS, run.as_str().into(), count, String::new()));
             rows.push(RowChange {
