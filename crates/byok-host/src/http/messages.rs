@@ -69,9 +69,12 @@ impl From<RunError> for Unapplied {
             RunError::NotFound => Self::Rejected(RefusalReason::NotPermitted),
             RunError::Refused(run::Refusal::Attempt(refusal)) => refusal.into(),
             // No report causes these.
-            RunError::Refused(run::Refusal::Ended | run::Refusal::AttemptMissing)
+            RunError::Refused(
+                run::Refusal::Ended | run::Refusal::AttemptMissing | run::Refusal::WaitTooLong,
+            )
             | RunError::IdReused
             | RunError::Store(_) => Self::Stopped(internal(error)),
+            RunError::JoinRefused(never) => match never {},
         }
     }
 }
