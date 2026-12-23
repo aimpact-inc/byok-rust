@@ -15,11 +15,10 @@
 use crate::rules::{Bot, Live, Origin, Reactions, Routine, Status, Thread, Turn, TurnEnd};
 use crate::store::rows::{Record, Work};
 use crate::store::{Error, Find};
-use crate::table::{backend, load};
+use crate::table::load;
 use crate::turns::{Answer, Profile};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{AttemptId, TenantId};
-use byok_store::StoreError;
 use byok_store::runs::RunStore;
 use std::fmt;
 use std::sync::Arc;
@@ -30,10 +29,17 @@ pub const PAGE_MAX: u32 = 50;
 pub const WORDS_MAX: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Page<T, C> {
+pub struct Page<T, C = Cursor> {
     pub items: Vec<T>,
     /// Where the next page begins. `None` when nothing is left in this direction.
     pub next: Option<C>,
+}
+
+/// The place of an entry in a list. It holds for the list that gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    at: u64,
+    key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,9 +64,6 @@ pub struct ThreadView {
     /// When its routine starts next.
     pub next_run_at: Option<u64>,
 }
-
-/// The place of a thread in [`Views::threads`].
-pub type ThreadPlace = (u64, ThreadId);
 
 /// One turn as it is stored. What it waits for or which run it has stands in its thread, see
 /// [`Thread::queue`] and [`Thread::running`].
@@ -117,14 +120,13 @@ impl Views {
         &self,
         tenant: &TenantId,
         person: &PersonId,
-        after: Option<&BotId>,
+        after: Option<&Cursor>,
         limit: u32,
-    ) -> Result<Page<BotView, BotId>, Error> {
-        let after = after.map(|bot| (0, bot.to_string()));
+    ) -> Result<Page<BotView>, Error> {
         let place = (Profile::OWNER, person.as_str());
         let keys = self.keys::<Profile>(tenant, place, after, limit).await?;
         let mut items = Vec::new();
-        for (_, key) in keys.items {
+        for Cursor { key, .. } in keys.items {
             let profile = self.need::<Profile>(tenant, &key).await?;
             // A crash can leave a profile without its Bot. See `Turns::create`.
             let Some(bot) = self.get::<Bot>(tenant, &key).await? else {
@@ -141,9 +143,10 @@ impl Views {
                 bot,
             });
         }
-        let next = keys.next.map(|(_, key)| BotId::new(key).map_err(backend));
-        let next = next.transpose()?;
-        Ok(Page { items, next })
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
     }
 
     /// The threads of a Bot beside the main one, open and closed. The one in which something
@@ -153,25 +156,22 @@ impl Views {
         tenant: &TenantId,
         person: &PersonId,
         bot: &BotId,
-        after: Option<&ThreadPlace>,
+        after: Option<&Cursor>,
         limit: u32,
-    ) -> Result<Page<ThreadView, ThreadPlace>, Error> {
+    ) -> Result<Page<ThreadView>, Error> {
         self.owned(tenant, person, bot).await?;
-        let after = after.map(|(at, thread)| (*at, thread.to_string()));
         let all = Find::All(bot);
         let keys = self.keys::<Thread>(tenant, all.index(), after, limit);
         let keys = keys.await?;
         let mut items = Vec::new();
-        for (_, key) in keys.items {
+        for Cursor { key, .. } in keys.items {
             let thread = self.need(tenant, &key).await?;
             items.push(self.view(tenant, thread).await?);
         }
-        let next = keys.next.map(|(at, key)| {
-            let thread = ThreadId::new(key).map_err(backend)?;
-            Ok::<_, StoreError>((at, thread))
-        });
-        let next = next.transpose()?;
-        Ok(Page { items, next })
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
     }
 
     pub async fn thread(
@@ -292,9 +292,13 @@ impl Views {
         let mut items = Vec::new();
         if first < until {
             let place = (Turn::THREAD, thread.id().as_str());
-            let after = Some((first, String::new()));
+            let start = Cursor {
+                at: first,
+                key: String::new(),
+            };
             let count = u32::try_from(until - first).unwrap_or(PAGE_MAX);
-            for (_, key) in self.places::<Turn>(tenant, place, after, count).await? {
+            let found = self.places::<Turn>(tenant, place, Some(&start), count);
+            for Cursor { key, .. } in found.await? {
                 items.push(TurnView {
                     turn: self.need(tenant, &key).await?,
                     end: self.get(tenant, &key).await?,
@@ -345,9 +349,9 @@ impl Views {
         &self,
         tenant: &TenantId,
         place: (&str, &str),
-        after: Option<(u64, String)>,
+        after: Option<&Cursor>,
         limit: u32,
-    ) -> Result<Page<(u64, String), (u64, String)>, Error> {
+    ) -> Result<Page<Cursor>, Error> {
         let limit = limit.clamp(1, PAGE_MAX);
         let mut items = self.places::<T>(tenant, place, after, limit + 1).await?;
         let is_full = items.len() > limit as usize;
@@ -360,12 +364,14 @@ impl Views {
         &self,
         tenant: &TenantId,
         (index, group): (&str, &str),
-        after: Option<(u64, String)>,
+        after: Option<&Cursor>,
         limit: u32,
-    ) -> Result<Vec<(u64, String)>, Error> {
+    ) -> Result<Vec<Cursor>, Error> {
+        let after = after.map(|it| (it.at, it.key.clone()));
         let found = self
             .store
             .places(tenant, T::AREA, index, group, after.as_ref(), limit);
-        Ok(found.await?)
+        let cursors = found.await?.into_iter();
+        Ok(cursors.map(|(at, key)| Cursor { at, key }).collect())
     }
 }
