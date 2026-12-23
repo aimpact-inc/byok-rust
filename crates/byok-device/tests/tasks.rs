@@ -205,6 +205,7 @@ impl Admission for Admit {
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
+            tools: None,
         })
     }
 }
@@ -514,7 +515,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
             "steer": true, "resume": true, "approvalInteractive": false,
-            "images": false, "mcpToolsets": false,
+            "images": false, "mcpToolsets": true,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
@@ -755,7 +756,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
         ),
-        (json!({ "requiredToolsets": ["mail"] }), missing),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "egressPolicy": policy, "messageEgress": message }),

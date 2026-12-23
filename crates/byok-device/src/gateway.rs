@@ -189,12 +189,10 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session. An agent that only reads neither sees nor calls a tool that
-    /// changes something. This is the one place that decides it, because the agents do not agree about
-    /// the hints of a tool. `read_only` is that of the launch, see [`byok_runtime::Launch::read_only`].
-    ///
-    /// The caller compares [`Serving::digest`] with that of the first launch before it resumes a
-    /// session.
+    /// Opens a server for one session. `read_only` is that of the launch, see
+    /// [`byok_runtime::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
+    /// first launch before it resumes a session: with other tools, or other words about them, its
+    /// whole history would cost the full price again.
     pub fn serve(
         &self,
         tools: Arc<dyn Tools>,
@@ -202,10 +200,7 @@ impl Gateway {
         read_only: bool,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let mut listed = tools.listed();
-        if read_only {
-            listed = listed.for_read_only(|tool| tools.is_for_read_only(tool))?;
-        }
+        let listed = listed(&*tools, read_only)?;
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
             server: name,
@@ -229,6 +224,16 @@ impl Gateway {
             _session: session,
         })
     }
+}
+
+/// What the agent sees. One that only reads neither sees nor calls a tool that changes something.
+/// This is the one place that decides it, because the agents do not agree about the hints of a tool.
+pub(crate) fn listed(tools: &dyn Tools, read_only: bool) -> Result<Listed, OpenError> {
+    let listed = tools.listed();
+    if !read_only {
+        return Ok(listed);
+    }
+    listed.for_read_only(|tool| tools.is_for_read_only(tool))
 }
 
 /// The tools of one session. Dropping it makes the address worthless and ends the calls that run.

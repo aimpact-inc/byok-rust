@@ -96,6 +96,7 @@ impl Admission for World {
             host_approves: prompt == "tool",
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 }
