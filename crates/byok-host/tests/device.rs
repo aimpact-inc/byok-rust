@@ -23,9 +23,8 @@ use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning,
+    StillRunning, UserInput,
 };
-use byok_store::blobs::put;
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{ClientVersion, ToolsetId};
 use byok_wire::v9::conn::Inventory;
@@ -38,7 +37,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::server::Coordinator;
-use support::{AUDIENCE, PRODUCT, TOOLS, TOOLSET, offer_payload, submit_offer, tenant};
+use support::{AUDIENCE, PRODUCT, START, TOOLS, TOOLSET, offer_payload, submit_offer, tenant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -98,16 +97,15 @@ impl Control for Playing {
         self.control.session_ref()
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
-        let text = match &self.server {
-            Some(server) => call(server, &text).await,
-            None => text,
-        };
-        self.control.prompt(text).await
+    async fn prompt(&self, mut input: UserInput) -> Result<(), ControlError> {
+        if let Some(server) = &self.server {
+            input.text = call(server, &input.text).await;
+        }
+        self.control.prompt(input).await
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.control.steer(text).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        self.control.steer(input).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
@@ -268,7 +266,7 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
                 // Its instruction lies beside the messages.
                 let text = "Say hello, at length.";
                 let owner = tenant("a");
-                let blob = put(host.app.runs.blobs(), &owner, text.as_bytes());
+                let blob = host.app.runs.put(&owner, text.as_bytes(), START);
                 let blob = blob.await.unwrap().to_string();
                 let mut offer = offer_payload("agent");
                 offer["requiredToolsets"] = json!([TOOLSET]);

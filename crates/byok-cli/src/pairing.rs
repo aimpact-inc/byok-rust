@@ -3,13 +3,15 @@
 use crate::config::Config;
 use crate::failure::{Exit, Failure};
 use crate::{has_root, runtime, say, secret};
-use byok_device::connection::{has_files, remove_files};
+use byok_device::connection::{files, has_files, remove_files};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, StoredPairing,
     forget, stored,
 };
 use byok_platform::machine::host_name;
+use byok_store::{Mailbox as _, SqliteMailbox};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -86,6 +88,18 @@ pub(crate) fn pair(
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
 }
 
+/// For what a device does after its pairing.
+pub(crate) fn settings_of(pairing: &StoredPairing) -> Result<Settings, Failure> {
+    let device_name = DeviceName::new("byok")
+        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
+    Ok(Settings {
+        server_url: pairing.origin.clone(),
+        product_id: pairing.product_id.clone(),
+        // Only a new pairing sends it.
+        device_name,
+    })
+}
+
 /// The files of the pairing that `identity` had `before`, when it has another one now.
 pub(crate) fn drop_replaced(root: &Path, before: Option<&StoredPairing>, identity: &Identity) {
     let now = identity.installation();
@@ -135,16 +149,29 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     Ok(text)
 }
 
+const OTHER_FILES: &str = "The files mailbox-* and journal-* that are still in the device root \
+    belong to another pairing. Delete them only if no other key store has it";
+
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
     if !has_root(root)? {
         return Err(not_paired(None));
     }
     let locked = DeviceRoot::open(root)?;
+    let has_files = || has_files(root).map_err(|error| Failure::new(Exit::Failed, error));
     let Some(forgotten) = forget(&locked, secrets)? else {
-        return Err(not_paired(None));
+        let failure = not_paired(None);
+        return Err(if has_files()? {
+            // Also those of an `unpair` that was killed after it had deleted the key.
+            failure.hint(OTHER_FILES)
+        } else {
+            failure
+        });
     };
+    let mut unsent = 0;
     if let Some(ended) = &forgotten.paired {
+        let [mailbox, _] = files(ended);
+        unsent = reports_in(&root.join(mailbox))?;
         remove_files(root, ended).map_err(|error| {
             let why = format!(
                 "the pairing is gone, but its messages are still in the device root: {error}"
@@ -155,11 +182,27 @@ pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";
     let mut text = text.to_owned();
-    if has_files(root).map_err(|error| Failure::new(Exit::Failed, error))? {
-        text.push_str(
-            "The files mailbox-* and journal-* that are still in the device root belong to another \
-             pairing. Delete them only if no other key store has it.\n",
-        );
+    if unsent > 0 {
+        let _ = writeln!(text, "The Host never got {unsent} reports of this device.");
+    }
+    if has_files()? {
+        let _ = writeln!(text, "{OTHER_FILES}.");
     }
     Ok(text)
+}
+
+/// The messages in a mailbox that must not be lost.
+fn reports_in(mailbox: &Path) -> Result<usize, Failure> {
+    // To open it would make it.
+    if !mailbox.exists() {
+        return Ok(0);
+    }
+    let waiting = runtime()?.block_on(async {
+        let mailbox = SqliteMailbox::open(mailbox)?;
+        let all = (usize::from(u16::MAX), 1 << 30);
+        mailbox.waiting(&BTreeSet::new(), all.0, all.1).await
+    });
+    // A mailbox that nobody can read keeps nobody from forgetting it.
+    let waiting = waiting.unwrap_or_default();
+    Ok(waiting.iter().filter(|one| !one.letter.droppable).count())
 }

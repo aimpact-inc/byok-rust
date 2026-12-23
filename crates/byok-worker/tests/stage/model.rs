@@ -193,6 +193,22 @@ fn mcp(mut stream: TcpStream, body: &Value, path: &str) -> io::Result<()> {
     answer(&mut stream, 200, &reply)
 }
 
+/// The images that a request shows to the model, in base64.
+pub fn images(body: &Value) -> Vec<String> {
+    let messages = body["input"].as_array().or(body["messages"].as_array());
+    let messages = messages.into_iter().flatten();
+    let all = messages.flat_map(|message| parts(&message["content"]));
+    let images = all.filter_map(|part| match part["type"].as_str()? {
+        "image" => Some(part["source"]["data"].as_str()?.to_owned()),
+        "input_image" => {
+            let (_, data) = part["image_url"].as_str()?.split_once("base64,")?;
+            Some(data.to_owned())
+        }
+        _ => None,
+    });
+    images.collect()
+}
+
 enum Next {
     Order(String),
     Result(String),

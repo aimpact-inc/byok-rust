@@ -64,7 +64,8 @@ impl Credential {
         found.map(|(_, secret)| secret.as_str())
     }
 
-    fn hide(&self, text: String) -> String {
+    /// The text without the secrets.
+    pub fn hide(&self, text: String) -> String {
         let secrets = self.0.iter().filter(|(_, secret)| !secret.is_empty());
         secrets.fold(text, |text, (_, secret)| {
             let pieces = base64_pieces(secret);

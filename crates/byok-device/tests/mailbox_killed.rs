@@ -7,6 +7,9 @@
 
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
+#[path = "../../byok-kernel/tests/coordinator/mod.rs"]
+mod coordinator;
+
 use async_trait::async_trait;
 use byok_device::executions::{
     self, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
@@ -14,14 +17,14 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
-use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
-use byok_kernel::device::{Execution, Message, Offer, Phase};
+use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
+use byok_kernel::device::{Execution, Message, Offer, Phase, Report};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Launch, Runtime};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, Letter, Mailbox, SqliteJournal, SqliteMailbox,
-    SqliteStore, StoreError, Waiting, execute, offer,
+    AttemptStore, Entry, ExecuteError, Journal, Letter, Mail, Mailbox, SqliteJournal,
+    SqliteMailbox, SqliteStore, StoreError, Waiting, execute, offer,
 };
 use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
@@ -224,10 +227,11 @@ impl Host {
         let deliveries = self.store.deliveries(&tenant, &installation, 0, 9);
         let mut mail = BTreeMap::new();
         for delivery in deliveries.await.unwrap() {
-            let (seq, name) = match delivery.message {
+            let (seq, name) = match delivery.mail {
                 // An offer that is as small as this is no v9 offer. See `Device::take`.
-                attempt::Message::Offer { .. } => (1, "task.offer"),
-                attempt::Message::Cancel { .. } => (3, "task.cancel"),
+                Mail::Attempt(attempt::Message::Offer { .. }) => (1, "task.offer"),
+                Mail::Attempt(attempt::Message::Cancel { .. }) => (3, "task.cancel"),
+                Mail::Row { .. } => unreachable!(),
             };
             mail.insert(seq, frame(name, Some(seq), r#"{"reason":"the user"}"#));
         }
@@ -280,13 +284,11 @@ impl Host {
 
     async fn apply(&self, envelope: &Envelope, text: &str) -> &'static str {
         let accepted = r#""outcome":"accepted""#;
-        let by = installation();
-        let command = match envelope.message_type() {
-            MessageType::TaskClaim => attempt::Command::Claim {
-                by,
+        let message = match envelope.message_type() {
+            MessageType::TaskClaim => Message::Claim {
                 executor: executor(),
             },
-            MessageType::TaskStarted => attempt::Command::Start { by },
+            MessageType::TaskStarted => Message::Start,
             MessageType::TaskAwaitApproval => return accepted,
             MessageType::TaskProgress => {
                 self.stage.note("progress", text);
@@ -301,13 +303,14 @@ impl Host {
                 self.stage.note("reports", text);
                 let (executor, report) = serde_json::from_str(envelope.payload()).unwrap();
                 let executor: Option<Executor> = executor;
-                attempt::Command::Settle {
-                    by,
+                Message::Settle {
                     executor,
                     report,
+                    sealed: false,
                 }
             }
         };
+        let command = coordinator::command(message, installation());
         match execute(&self.store, &tenant(), &attempt(), command).await {
             Ok(_) if envelope.message_type() == MessageType::TaskStarted => {
                 self.stage.note("steered", "");
@@ -379,6 +382,7 @@ impl Workspaces for World {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                images: false,
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
@@ -401,6 +405,7 @@ impl Outbox for World {
         _offer: &str,
         _turn: Option<&Turn>,
         _refusal: Option<&executions::Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
@@ -454,7 +459,7 @@ impl Receiver for Device {
     async fn take(&self, message: Incoming) -> Result<(), Unacknowledged> {
         match message {
             Incoming::Message { envelope, payload } => match payload {
-                Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
+                Payload::TaskCancel(_) => self.executions.cancel(&attempt(), None).await,
                 Payload::TaskSteer(_) => {
                     let steer = Steer {
                         message: envelope.id().into(),
@@ -646,10 +651,11 @@ async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
     let attempt::Phase::Settled { settlement } = attempt.value.phase() else {
         panic!("{attempt:?}")
     };
+    let expected = coordinator::report(report.clone());
     match settlement {
-        Settlement::Installation { report: got, .. } => assert_eq!(*got, report),
+        Settlement::Installation { report: got, .. } => assert_eq!(*got, expected),
         Settlement::Host { closed_by, .. } => {
-            assert_eq!(closed_by, &Closing::Report(report.clone()))
+            assert_eq!(closed_by, &Closing::Report(expected))
         }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }

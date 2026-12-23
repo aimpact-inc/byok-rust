@@ -16,10 +16,10 @@ pub use rows::{Find, NEWEST_FIRST};
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
     Decision, Deed, Effect, Failure, Forwarded, Full, Gone, Kind, Limits, Live, Message, Mode,
-    NewAsk, Offer, OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach,
-    Reacted, Reactions, Receipt, Refusal, Reply, Report, Room, Root, Row, Rule, Running, Scope,
-    Setup, SlotsOf, Standing, Target, Thread, Title, Turn, TurnEnd, Usage, Verdict, decide,
-    decide_once,
+    NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
+    QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Reply, Report, Room, Root, Routine,
+    Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn, TurnEnd,
+    Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -434,7 +434,7 @@ impl Bots {
         Self { runs }
     }
 
-    fn store(&self) -> &dyn RunStore {
+    pub(crate) fn store(&self) -> &dyn RunStore {
         self.runs.store()
     }
 
@@ -742,7 +742,7 @@ impl Bots {
             };
             rows.decided(changed, effects, now)?;
             rows.add(beside.clone());
-            if self.write(tenant, rows.finish(basis)).await? {
+            if self.write(tenant, rows.finish(basis).await?).await? {
                 return Ok(reply);
             }
         }
@@ -773,7 +773,7 @@ impl Bots {
                 Decision::Unchanged(_) => return Ok(None),
             };
             rows.decided(changed, effects, now)?;
-            let Added { checks, rows, .. } = rows.finish(&[]);
+            let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
                 return Ok(Some(Claim { rows, checks }));
             }
@@ -874,7 +874,7 @@ impl Bots {
                         Full::Home => room_of_home(&submission),
                     };
                     rows.wait(&thread, room, next.since)?;
-                    if self.write(tenant, rows.finish(&[])).await? {
+                    if self.write(tenant, rows.finish(&[]).await?).await? {
                         return Ok(Started::Waits(full));
                     }
                     continue;
@@ -882,7 +882,7 @@ impl Bots {
                 Err(refusal) => return Err(refusal.into()),
             };
             let Some(begin) = rows.decided(changed, effects, now)? else {
-                if self.write(tenant, rows.finish(&start.basis)).await? {
+                if self.write(tenant, rows.finish(&start.basis).await?).await? {
                     return Ok(Started::Nothing);
                 }
                 continue;
@@ -890,7 +890,7 @@ impl Bots {
             let offer = offer(&begin.session)?;
             rows.put(&begin.work(&thread, &start.owner))?;
             rows.add(start.beside.clone());
-            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
+            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis).await?)));
             let step = Step::Submit(Box::new(new_run(submission, offer)));
             match self.runs.apply(tenant, step, now, &join).await {
                 Ok(Applied::Committed) => return Ok(Started::Run),
@@ -945,7 +945,7 @@ pub(crate) async fn end_of_action(
     };
     rows.decided(changed, effects, now)?;
     let thread = loaded.thread.ok_or(Error::NotFound)?.id().clone();
-    let rows = rows.finish(&[]).rows;
+    let rows = rows.finish(&[]).await?.rows;
     Ok(Some(EndOfAction {
         rows,
         thread,
@@ -1560,7 +1560,7 @@ impl Follow<'_> {
         }
         Ok(Added {
             work,
-            ..rows.finish(&[])
+            ..rows.finish(&[]).await?
         })
     }
 
@@ -1623,6 +1623,8 @@ impl Follow<'_> {
         let reach = Reach {
             threads: &touched.threads,
             reacted: &touched.reacted,
+            routines: &touched.routines,
+            open_routines: touched.open_routines.as_ref(),
             active: touched.active,
             providers: &offered.providers,
             limits: &offered.limits,
@@ -1705,6 +1707,8 @@ struct Touched {
     nothing: bool,
     threads: Vec<Thread>,
     reacted: Vec<Reacted>,
+    routines: Vec<Routine>,
+    open_routines: Option<OpenRoutines>,
     /// No more than [`ACTIVE_THREADS_MAX`](rules::ACTIVE_THREADS_MAX) are counted.
     active: usize,
 }
@@ -1719,6 +1723,7 @@ impl Touched {
             Report::Ended { .. } | Report::SessionLost { .. } => &[],
         };
         let (mut named, mut to, mut opens) = (BTreeSet::new(), BTreeSet::new(), false);
+        let (mut edited, mut plans) = (BTreeSet::new(), false);
         for deed in deeds {
             match deed {
                 Deed::Open { thread, turn, .. } => {
@@ -1736,8 +1741,26 @@ impl Touched {
                 Deed::Rename { thread, .. } | Deed::Retarget { thread, .. } => {
                     named.insert(thread);
                 }
+                Deed::Plan { thread, .. } => {
+                    queue(thread)?;
+                    rows.new_row::<Thread>(thread.as_str()).await?;
+                    rows.new_row::<Routine>(thread.as_str()).await?;
+                    plans = true;
+                }
+                Deed::EditRoutine { thread, .. } => {
+                    edited.insert(thread);
+                }
             }
         }
+        let mut routines = Vec::new();
+        for id in &edited {
+            routines.extend(rows.read(id.as_str()).await?);
+        }
+        let open_routines = if plans || !edited.is_empty() {
+            rows.read(own.bot().as_str()).await?
+        } else {
+            None
+        };
         let mut threads = Vec::new();
         for id in named {
             if id == own.id() {
@@ -1762,6 +1785,8 @@ impl Touched {
             nothing: deeds.is_empty(),
             threads,
             reacted,
+            routines,
+            open_routines,
             active,
         })
     }

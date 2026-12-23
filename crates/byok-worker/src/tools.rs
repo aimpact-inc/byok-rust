@@ -29,6 +29,7 @@ mod write;
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::{FileRoot, Launch, StillRunning};
 use files::Files;
+pub(crate) use image::attached;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;

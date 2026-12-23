@@ -11,13 +11,14 @@ use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+    Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -30,6 +31,8 @@ use byok_wire::v9::offer::Instruction;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -46,6 +49,8 @@ const KEY: &str = "sk-\"1";
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
 const ABSENT: &str = "absent";
+/// A prompt that changes the memory of the agent, from the directory of a reader.
+const REMEMBER: &str = "remember";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
@@ -66,6 +71,8 @@ struct Agent {
 struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
+    cwd: PathBuf,
+    remembers: Mutex<bool>,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -85,6 +92,8 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             agent: self.clone(),
             gate: launch.tool_gate,
+            cwd: launch.cwd,
+            remembers: Mutex::default(),
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -98,12 +107,13 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
         let mut events = self.agent.events.clone();
         if text == WAIT {
             return Ok(());
         }
+        *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
             let call = ToolCall {
@@ -142,7 +152,7 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
         Ok(())
     }
 
@@ -152,6 +162,10 @@ impl Control for Playing {
 
     async fn close(&self) -> Result<(), StillRunning> {
         self.events.lock().unwrap().take();
+        // The last thing that a process of the agent does.
+        if std::mem::take(&mut *self.remembers.lock().unwrap()) {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
         Ok(())
     }
 }
@@ -160,6 +174,14 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        })
+    }
+
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
@@ -437,6 +459,15 @@ fn policy() -> Value {
     })
 }
 
+/// The offer of a reader. It begins a session.
+fn read(instruction: &str) -> Value {
+    let mut offer = offer(instruction);
+    offer["session"] = json!({ "mode": "fresh" });
+    offer["egressPolicy"] = policy();
+    offer["homeAccess"] = json!("memory-reader");
+    offer
+}
+
 // --- A task -------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -469,6 +500,12 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         started("3", &deepest),
         ended("3", cut),
         Event::Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(1),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        },
+        Event::Usage {
             input_tokens: Some(30),
             output_tokens: Some(4),
             cache_read_tokens: Some(20),
@@ -500,6 +537,15 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             "promptTokens": 30,
             "completionTokens": 4,
             "cachedInputTokens": 20,
+            "stepGranularity": "turn_aggregate",
+            "steps": [
+                { "scope": "root", "inputTokens": 5, "outputTokens": 1 },
+                {
+                    "scope": "root", "inputTokens": 30, "cachedInputTokens": 20,
+                    "outputTokens": 4,
+                },
+            ],
+            "durationMs": 0,
             "clientVersion": "1.2.3",
         },
         "agentRef": agent_ref(),
@@ -535,13 +581,14 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         json!({ "type": "progress", "text": "Let me look." })
     );
     assert_eq!(events[1..3], [used, result]);
-    let usage = json!({
+    let first = json!({ "type": "usage", "inputTokens": 5, "outputTokens": 1 });
+    let last = json!({
         "type": "usage", "inputTokens": 30, "cachedInputTokens": 20, "outputTokens": 4,
     });
-    assert_eq!(events[7], usage);
-    assert_eq!(events[8]["text"], "Done.");
-    assert_eq!(events[9], json!({ "type": "turn_end" }));
-    assert_eq!(events.len(), 10);
+    assert_eq!(events[7..9], [first, last]);
+    assert_eq!(events[9]["text"], "Done.");
+    assert_eq!(events[10], json!({ "type": "turn_end" }));
+    assert_eq!(events.len(), 11);
 
     let spilled = [
         (&events[3], "input", deep.len(), "nests"),
@@ -651,6 +698,30 @@ async fn a_long_value_of_a_tool_lies_at_the_host() {
     assert_eq!(events.len(), 7);
 }
 
+/// Nothing keeps a reader from it on every runtime, so the Host has to know.
+#[tokio::test(start_paused = true)]
+async fn the_report_of_a_reader_says_whether_the_memory_changed() {
+    let path = json!(["MEMORY.md"]);
+    let changed = json!({ "outcome": "reader-attributed", "paths": path });
+    let unchanged = json!({ "outcome": "unchanged" });
+    let events = || vec![say("Done."), end()];
+    for (prompt, change) in [(REMEMBER, changed), ("go", unchanged)] {
+        let device = Device::start(events()).await;
+        device.host.send("task.offer", &read(prompt));
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        assert_eq!(complete["agentHomeMemoryChange"], change);
+    }
+
+    let device = Device::start(events()).await;
+    device.host.send("task.offer", &read(WAIT));
+    device.host.until("task.started", 1).await;
+    device.host.send("task.cancel", &json!({ "reason": "why" }));
+    let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    assert_eq!(cancelled["reason"], "why");
+    let unmeasured = json!({ "outcome": "unmeasured" });
+    assert_eq!(cancelled["agentHomeMemoryChange"], unmeasured);
+}
+
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
 #[tokio::test(start_paused = true)]
 async fn a_result_that_no_request_can_hold_becomes_a_failure() {
@@ -699,7 +770,10 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
             missing,
         ),
-        (json!({ "homeAccess": "memory-reader" }), missing),
+        (
+            json!({ "homeAccess": "memory-reader" }),
+            "reader_session_unavailable",
+        ),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "egressPolicy": policy, "messageEgress": message }),
@@ -998,10 +1072,11 @@ async fn a_cancelled_task_that_was_never_claimed_ends_without_an_executor() {
     device.host.state.lock().unwrap().delay = Duration::from_secs(1);
     device.host.send("task.offer", &offer("go"));
     device.host.until("task.claim", 1).await;
-    device.host.send("task.cancel", &json!({}));
+    device.host.send("task.cancel", &json!({ "reason": "why" }));
     sleep(Duration::from_secs(3600)).await;
-    let named = json!({ "executor": { "id": "pi" }, "agentRef": agent_ref() });
-    let bare = json!({ "agentRef": agent_ref() });
+    let bare = json!({ "reason": "why", "agentRef": agent_ref() });
+    let mut named = bare.clone();
+    named["executor"] = json!({ "id": "pi" });
     assert_eq!(device.host.received("task.cancelled"), [named, bare]);
 }
 

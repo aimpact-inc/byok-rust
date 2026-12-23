@@ -13,8 +13,7 @@ use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
 use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::Report;
-use byok_kernel::device::{Execution, Message, Offer};
+use byok_kernel::device::{Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, AttemptId};
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
@@ -119,6 +118,7 @@ impl Outbox for Post {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }

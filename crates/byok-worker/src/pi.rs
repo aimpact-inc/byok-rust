@@ -21,7 +21,7 @@ use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Provider, Runtime, Session,
-    SessionRef, StillRunning, Unavailable, UnavailableCause, pipe,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
 };
 use serde_json::{Value, json};
 use session::Link;
@@ -77,9 +77,11 @@ fn descriptor() -> Descriptor {
         effort: false,
         instructions: true,
         file_scope: true,
+        usage_per_request: true,
         read_only: true,
         provider: true,
         subscription: false,
+        images: true,
     }
 }
 
@@ -119,7 +121,7 @@ fn pinned(
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
     let now = json!({
-        "service": service::identity(provider),
+        "service": service::identity(provider, launch.images),
         "tools": tools,
         "instructions": launch.instructions,
     });
@@ -204,7 +206,10 @@ fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Resul
 fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let config = service::config(&provider)?;
+    let mut config = service::config(&provider)?;
+    if launch.images {
+        config["inputModalities"] = json!(["text", "image"]);
+    }
     Ok((provider, config))
 }
 
@@ -391,12 +396,14 @@ impl Control for PiControl {
         self.session.clone()
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
-        self.link.prompt(&text)
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
+        self.link.prompt(self.link.content(input).await)
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.link.steer(&text).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        let content = self.link.content(input).await;
+        let content = content.map_err(|_| ControlError::Unsupported)?;
+        self.link.steer(content).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {

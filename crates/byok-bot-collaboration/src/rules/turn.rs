@@ -1,4 +1,4 @@
-use super::{Quote, Refusal, Refused};
+use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,10 @@ pub struct Message {
     /// The name that a quote or a reaction uses.
     pub id: String,
     pub text: String,
-    /// References to stored images. The Host checked them at its border.
+    /// Words of somebody else that the owner sent along: what he forwarded, or what he replied to.
+    /// They are data for the Bot and ask for nothing.
+    pub quoted: Vec<String>,
+    /// The ids of stored blobs. They stay as long as the message.
     pub images: Vec<String>,
     pub received_at: u64,
 }
@@ -167,16 +170,51 @@ impl Coalesce {
     }
 }
 
+impl Message {
+    /// Who sends on the words of somebody else, and says nothing himself, has asked for nothing.
+    pub fn authority(&self) -> Authority {
+        if self.text.trim().is_empty() && !self.quoted.is_empty() {
+            Authority::Outside
+        } else {
+            Authority::Owner
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let quoted = self.quoted.iter().map(String::len);
+        self.text.len() + quoted.sum::<usize>()
+    }
+}
+
 impl Turn {
+    /// The images that its messages name, or the message that it passes on.
+    pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
+        let messages = match &self.source {
+            Source::Owner { messages, .. } => &messages[..],
+            Source::Forward { quote, .. } => match &quote.said {
+                Said::Message { message } => std::slice::from_ref(message),
+                Said::Reply { .. } => &[],
+            },
+            Source::Event { .. }
+            | Source::Bot { .. }
+            | Source::Answer { .. }
+            | Source::Action { .. } => &[],
+        };
+        let images = messages.iter().flat_map(|message| &message.images);
+        images.map(|image| (self.id.clone(), image.clone()))
+    }
+
     /// This turn with one more message, or `None` when the message needs a turn of its own.
     pub(super) fn join(&self, from: &str, message: &Message, limits: &Coalesce) -> Option<Self> {
         let Source::Owner { sender, messages } = &self.source else {
             return None;
         };
         let all = || messages.iter().chain([message]);
-        let bytes: usize = all().map(|m| m.text.len()).sum();
+        let bytes: usize = all().map(Message::bytes).sum();
         let images: usize = all().map(|m| m.images.len()).sum();
+        // Words that weigh nothing do not get weight from the company that they are in.
         if sender != from
+            || message.authority() != self.authority
             || messages.len() >= limits.max_messages
             || bytes > limits.max_bytes
             || images > Coalesce::MAX_IMAGES

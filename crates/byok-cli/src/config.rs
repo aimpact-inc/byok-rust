@@ -17,6 +17,9 @@ pub(crate) struct Config {
     pub host: Option<String>,
     pub product: Option<String>,
     pub agents: Option<Vec<Agent>>,
+    /// Names of variables that a service takes from the shell of the user for the agents.
+    #[serde(default)]
+    pub environment: Vec<String>,
 }
 
 /// An agent that may take tasks.
@@ -65,6 +68,10 @@ impl Config {
         if let Some(relative) = paths.find(|path| !path.is_absolute()) {
             let why = format!("{} is not an absolute path", relative.display());
             return Err(wrong(why));
+        }
+        // Whoever writes a value here gets no line that repeats it.
+        if config.environment.iter().any(|name| name.contains('=')) {
+            return Err(wrong("`environment` takes names without a value".into()));
         }
         if config.agents.as_ref().is_some_and(Vec::is_empty) {
             return Err(wrong("`agents` names none".into()));

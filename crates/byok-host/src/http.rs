@@ -18,6 +18,7 @@ mod answer;
 mod auth;
 mod blobs;
 mod events;
+mod homes;
 mod host;
 mod limits;
 mod live;
@@ -166,7 +167,7 @@ impl App {
     }
 
     async fn route<B: Body>(&self, parts: &Parts, body: B) -> Result<Response<Answer>, Stop> {
-        // Only the paths of a blob have a part that changes. `blob` answers every other one.
+        // Only a few paths have a part that changes. `blob` answers every other one.
         match (&parts.method, parts.uri.path()) {
             (&Method::POST, "/byok/pair") => {
                 self.attempt(parts, Attempt::Pairing)?;
@@ -186,6 +187,9 @@ impl App {
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
             (&Method::GET, "/byok/host/live") => self.live(parts).await,
             (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
+            (&Method::PUT, path) if path.starts_with(homes::PATH) => {
+                self.home_taken(parts, body).await
+            }
             _ => self.blob(parts, body).await,
         }
     }
