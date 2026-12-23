@@ -113,7 +113,7 @@ sequenceDiagram
 
 加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
 
-数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
+数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。device root 里的目录都是 0700，root 本身别人能读时也一样。Windows 上权限来自所在目录，由调用方选只有本用户能读的目录，比如 `%LOCALAPPDATA%` 里的。
 
 ## 准入
 

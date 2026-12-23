@@ -92,6 +92,28 @@ fn a_release_only_returns_its_own_home() {
     let _next_device = DeviceRoot::open(&root).unwrap();
 }
 
+/// The product may have created the root for everybody.
+#[cfg(unix)]
+#[test]
+fn only_the_user_can_read_what_the_device_creates_in_the_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, root) = storage();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
+    let mut home = homes(&root).acquire("one", Access::Writer).unwrap();
+    home.release();
+    let entries = fs::read_dir(&root).unwrap().map(Result::unwrap);
+    let modes = entries.map(|entry| {
+        let mode = entry.metadata().unwrap().permissions().mode();
+        (entry.file_name(), mode & 0o777)
+    });
+    let mut modes: Vec<_> = modes.collect();
+    modes.sort();
+    let private = |name: &str| (name.into(), 0o700);
+    assert_eq!(modes, [private("agents"), private("processes")]);
+}
+
 #[test]
 fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
     const CHILD: &str = "HOME_TEST_LOST_WRITER";
