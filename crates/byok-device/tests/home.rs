@@ -46,6 +46,33 @@ fn wait_for_ready(child: &mut Child, dir: &Path) {
     }
 }
 
+/// Claude Code writes to no path with `\\?\` or `RUNNER~1` in it.
+#[cfg(windows)]
+#[test]
+fn every_spelling_of_a_root_gives_the_agents_the_full_path() {
+    let (_temp, root) = storage();
+    fs::create_dir_all(&root).unwrap();
+    let verbatim = root.canonicalize().unwrap();
+    let full = Path::new(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let short = Command::new("cmd")
+        .args(["/D", "/C", "for %I in (%FULL%) do @echo %~sI"])
+        .env("FULL", full)
+        .output()
+        .unwrap();
+    let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
+    assert!(short.contains('~'), "{short}");
+    let shouted = full.to_str().unwrap().to_uppercase();
+    for given in [&*verbatim, Path::new(&short), Path::new(&shouted)] {
+        let homes = homes(given);
+        let home = homes.acquire("a", Access::Writer).unwrap();
+        assert_eq!(home.path().unwrap(), full.join("agents").join("a"));
+    }
+
+    let long = verbatim.join("x".repeat(100)).join("y".repeat(100));
+    let refused = DeviceRoot::open(&long).unwrap_err().to_string();
+    assert!(refused.contains("more than 160 characters"), "{refused}");
+}
+
 #[test]
 fn only_one_device_can_hold_a_root_and_death_releases_it() {
     const CHILD: &str = "HOME_TEST_CHILD_ROOT";

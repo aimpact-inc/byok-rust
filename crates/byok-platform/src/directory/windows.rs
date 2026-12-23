@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::{DirectoryId, Kind, Open, invalid};
+use super::{DirectoryId, Kind, Open, invalid, name};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -8,7 +8,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Component, Components, Path, Prefix};
+use std::path::{Component, Components, Path, PathBuf, Prefix};
 use std::ptr;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -41,7 +41,7 @@ fn checked(file: File) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
+fn drive(parts: &mut Components<'_>) -> io::Result<String> {
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Err(invalid());
     };
@@ -53,13 +53,31 @@ pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
             "expected a local drive root",
         ));
     };
-    let drive = format!(r"{}:\", char::from(disk));
+    Ok(format!(r"{}:\", char::from(disk)))
+}
+
+pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
+    let drive = drive(parts)?;
     checked(
         OpenOptions::new()
             .access_mode(TRAVERSE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(drive)?,
     )
+}
+
+/// Asks each directory for its own name. The path of the last one would also name what is behind a
+/// drive letter, such as a server.
+pub(super) fn full_path(root: &Path) -> io::Result<PathBuf> {
+    let mut path = PathBuf::from(drive(&mut root.components())?);
+    let mut parts = root.components();
+    let mut current = anchor(&mut parts)?;
+    for part in parts {
+        let part = name(part)?;
+        current = open(&current, part, Open::Directory)?;
+        path.push(stored_name(&current, part)?);
+    }
+    Ok(path)
 }
 
 pub(super) fn follow(path: &Path) -> io::Result<File> {
