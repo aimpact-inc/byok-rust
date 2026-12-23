@@ -210,7 +210,8 @@ pub trait RunStore: AttemptStore + DeviceStore {
         attempt: Option<&AttemptId>,
     ) -> Result<Option<Scope>, StoreError>;
 
-    /// Writes everything in one durable transaction, or fails and writes nothing. Returns
+    /// Writes everything in one durable transaction. After any error but
+    /// [`StoreError::Uncertain`] nothing is written. Returns
     /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
     /// run, an attempt or a row that it creates exists. A row of [`Commit::checks`] keeps its
     /// revision until the transaction ends. A later change of a queue expects the revision that an

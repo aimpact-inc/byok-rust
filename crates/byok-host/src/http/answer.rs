@@ -1,6 +1,7 @@
 //! Bodies: how much of one is read, and what an answer looks like.
 
 use super::{Environment, Failure};
+use async_trait::async_trait;
 use byok_store::blobs::Reader;
 use bytes::{BufMut, Bytes};
 use http::{HeaderValue, Response, StatusCode, header};
@@ -11,26 +12,45 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-/// The body of an answer: JSON, or the bytes of a blob. JSON can hold a token, so `Debug` hides it.
+/// The body of an answer: JSON, or a stream. JSON can hold a token, so `Debug` hides it.
 pub struct Answer(Content);
 
 enum Content {
     Whole(Bytes),
-    Blob { left: u64, next: Next },
+    Stream {
+        /// How many bytes are to come, if somebody knows.
+        left: Option<u64>,
+        next: Next,
+    },
+    Over,
 }
 
-/// The next bytes, and the source of the ones after them.
-type Next = Pin<Box<dyn Future<Output = (Source, Result<Option<Vec<u8>>, Failure>)> + Send>>;
+/// Where the bytes of a stream come from, one piece after the other.
+#[async_trait]
+pub(super) trait Chunks: Send {
+    /// Nothing at the end. No piece is empty.
+    async fn next(&mut self) -> Result<Option<Bytes>, Failure>;
+}
+
+#[async_trait]
+impl Chunks for Reader {
+    async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
+        Ok(Reader::next(self).await?.map(Bytes::from))
+    }
+}
+
+/// The next piece, and the source of the ones after it.
+type Next = Pin<Box<dyn Future<Output = (Source, Result<Option<Bytes>, Failure>)> + Send>>;
 
 struct Source {
-    reader: Reader,
+    chunks: Box<dyn Chunks>,
     environment: Arc<dyn Environment>,
 }
 
 impl Source {
     fn next(mut self) -> Next {
         Box::pin(async move {
-            let chunk = self.reader.next().await.map_err(Failure::from);
+            let chunk = self.chunks.next().await;
             // The status is sent already, so nobody else would tell of it.
             if let Err(failure) = &chunk {
                 self.environment.failed(failure);
@@ -48,15 +68,19 @@ impl Default for Answer {
 
 impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Answer({} bytes)", self.left())
+        match self.left() {
+            Some(left) => write!(f, "Answer({left} bytes)"),
+            None => f.write_str("Answer(..)"),
+        }
     }
 }
 
 impl Answer {
-    fn left(&self) -> u64 {
+    fn left(&self) -> Option<u64> {
         match &self.0 {
-            Content::Whole(all) => all.len() as u64,
-            Content::Blob { left, .. } => *left,
+            Content::Whole(all) => Some(all.len() as u64),
+            Content::Stream { left, .. } => *left,
+            Content::Over => Some(0),
         }
     }
 }
@@ -71,31 +95,30 @@ impl Body for Answer {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Failure>>> {
         let bytes = match &mut self.0 {
-            Content::Whole(all) => std::mem::take(all),
-            Content::Blob { left: 0, .. } => return Poll::Ready(None),
-            Content::Blob { left, next: ready } => {
-                let (source, chunk) = ready!(ready.as_mut().poll(context));
-                let chunk = match chunk {
-                    Ok(chunk) => chunk.unwrap_or_default(),
-                    Err(error) => {
-                        *left = 0;
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                };
-                *ready = source.next();
-                *left = left.saturating_sub(chunk.len() as u64);
-                chunk.into()
+            Content::Whole(all) => Ok(Some(std::mem::take(all)).filter(|all| !all.is_empty())),
+            Content::Stream { left, next } => {
+                let (source, chunk) = ready!(next.as_mut().poll(context));
+                if let (Some(left), Ok(Some(chunk))) = (left, &chunk) {
+                    *left = left.saturating_sub(chunk.len() as u64);
+                }
+                *next = source.next();
+                chunk
             }
+            Content::Over => Ok(None),
         };
-        Poll::Ready((!bytes.is_empty()).then_some(Ok(Frame::data(bytes))))
+        if !matches!(bytes, Ok(Some(_))) {
+            self.0 = Content::Over;
+        }
+        Poll::Ready(bytes.transpose().map(|bytes| bytes.map(Frame::data)))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.left() == 0
+        self.left() == Some(0)
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.left())
+        self.left()
+            .map_or_else(SizeHint::default, SizeHint::with_exact)
     }
 }
 
@@ -140,6 +163,33 @@ pub(super) fn empty(status: StatusCode) -> Response<Answer> {
     answer
 }
 
+fn stream(
+    chunks: impl Chunks + 'static,
+    left: Option<u64>,
+    environment: Arc<dyn Environment>,
+) -> Response<Answer> {
+    let chunks = Box::new(chunks);
+    let source = Source {
+        chunks,
+        environment,
+    };
+    let next = source.next();
+    Response::new(Answer(Content::Stream { left, next }))
+}
+
+/// Server-sent events.
+pub(super) fn events(
+    chunks: impl Chunks + 'static,
+    environment: Arc<dyn Environment>,
+) -> Response<Answer> {
+    let mut answer = stream(chunks, None, environment);
+    let headers = answer.headers_mut();
+    let kind = HeaderValue::from_static("text/event-stream");
+    headers.insert(header::CONTENT_TYPE, kind);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    answer
+}
+
 /// A browser must not take what a user or an agent made for a page of this server.
 pub(super) fn blob(
     reader: Reader,
@@ -147,12 +197,7 @@ pub(super) fn blob(
     environment: Arc<dyn Environment>,
 ) -> Response<Answer> {
     let left = reader.size();
-    let source = Source {
-        reader,
-        environment,
-    };
-    let next = source.next();
-    let mut answer = Response::new(Answer(Content::Blob { left, next }));
+    let mut answer = stream(reader, Some(left), environment);
     let headers = answer.headers_mut();
     for (name, value) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),

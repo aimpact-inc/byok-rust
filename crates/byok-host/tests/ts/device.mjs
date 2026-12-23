@@ -3,6 +3,7 @@
 // neither a keychain nor the CLI of a real agent.
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 
 const processes = createRequire(import.meta.url)('node:child_process');
 for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
@@ -29,9 +30,16 @@ const agent = fakeRuntimeAdapter('pi', {
         sessionRef: 'session-1',
         events: (async function* () {
           yield { type: 'progress', text: 'Hello from the fake agent.' };
+          // Of all events within 250 ms, the client sends only the last one.
+          await pause(400);
           // The client puts its own text before the instruction, and moves a long result into a blob.
           const output = instruction.slice(instruction.indexOf('Say hello.'));
+          yield { type: 'tool_use', tool: 'echo', input: { say: 'hello' } };
+          await pause(400);
           yield { type: 'tool_result', tool: 'echo', output };
+          await pause(400);
+          yield { type: 'usage', inputTokens: 7, outputTokens: 5 };
+          await pause(400);
           yield { type: 'turn_end' };
         })(),
         steer: async () => {},

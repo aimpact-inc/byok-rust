@@ -267,6 +267,10 @@ impl Record for Receipt {
     fn key(&self) -> String {
         self.key.clone()
     }
+
+    fn wake(&self) -> Option<u64> {
+        self.answer.as_ref().map(|answer| answer.look_at)
+    }
 }
 
 impl Record for Work {
