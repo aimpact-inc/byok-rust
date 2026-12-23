@@ -223,7 +223,7 @@ async fn every_answer_is_the_one_of_pi() {
             found["next"] = json!([answer.failed, answer.text]);
             expected["next"] = json!([next["failed"], next["text"]]);
         }
-        tools.close().await.unwrap();
+        tools.close(stage::LONG).await.unwrap();
         if found != expected {
             let arguments = &case["arguments"];
             different.push(format!(
@@ -579,7 +579,7 @@ async fn a_server_that_a_command_leaves_behind_answers_the_next_one_until_the_en
     assert!(text.contains("the server says hello"), "{text}");
     assert!(!scene.stage.is_dead("server"));
 
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["server"]);
 }
 
@@ -608,7 +608,7 @@ async fn only_so_many_commands_leave_processes_behind() {
         let trees = paths.filter(|path| path.extension() == Some("tree".as_ref()));
         assert_eq!(trees.count(), 32);
     }
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -678,7 +678,7 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["parent", "child"]);
 }
 
@@ -686,8 +686,10 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
 async fn closing_ends_every_command_and_refuses_the_next_call() {
     let scene = scene();
     let call = scene.start(pending(), None);
+    // Without the time for it there is no proof, but the end goes on.
+    scene.tools.close(Duration::ZERO).await.unwrap_err();
     let start = Instant::now();
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["parent", "child"]);
     assert!(start.elapsed() < Duration::from_secs(60));
     assert!(call.await.unwrap().failed);
@@ -695,7 +697,7 @@ async fn closing_ends_every_command_and_refuses_the_next_call() {
         .failed("write", json!({ "path": "note", "content": "late" }))
         .await;
     assert!(text == "Operation aborted" && !scene.path("note").exists());
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
 }
 
 #[test]
