@@ -206,6 +206,24 @@ sequenceDiagram
 | 全部 | 数字可以写成 `true`（1）、`""`（0）和 `"0x10"`（16） | 报错；`"10"` 照样接受 | 看不出模型要的是哪个数字 |
 | 全部 | 类型不对时，整数叫 `integer` | 叫 `number` | 不影响含义 |
 
+## 设备启动
+
+顺序由类型保证，跳不过去：
+
+1. `DeviceRoot::open` 拿设备锁。拿不到就是另一台设备还在运行，返回 `Busy`。
+2. `DeviceRoot::recover` 结束上次留下的 agent，确认之后才返回 `Homes`。这一步按整台设备做一次。没确认就一直重试，间隔从 1 秒加倍到 60 秒。
+3. `Executions::open` 收下 `Homes`，读账本，恢复每个没结束的执行。之后才能受理任务。
+
+   已结束的执行只保留最近存入的 8192 条，更早的在启动时删除。重复的 offer 只会来自邮箱游标之后，而邮箱最多比游标多读 4096 条，所以会再来的 offer 一定还能在账本里找到。
+
+第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
+
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
+
+Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
+
 ## 给 agent 的工具
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
