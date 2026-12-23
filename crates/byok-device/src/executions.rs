@@ -49,6 +49,9 @@ pub trait Workspaces: Send + Sync {
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
     /// How the memory of the agent has changed since the admission. `None` when the execution may
     /// change it.
     async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
@@ -837,8 +840,13 @@ async fn run_worker(
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
         usage: None,

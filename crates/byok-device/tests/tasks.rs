@@ -10,7 +10,7 @@ use byok_device::executions::{Declined, Executions, Refusal, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
@@ -145,8 +145,14 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
-    fn is_reader(&self, content: &str) -> bool {
-        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    fn home_use(&self, content: &str) -> HomeUse {
+        let Ok(assignment) = Assignment::read(content) else {
+            return HomeUse::default();
+        };
+        HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        }
     }
 
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {

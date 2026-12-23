@@ -4,7 +4,7 @@ use crate::blobs::{BlobError, Blobs};
 use crate::executions::{Declined, Refusal, Work};
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
-use crate::workspaces::{Admission, Place};
+use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use byok_runtime::{FileRoot, pipe};
@@ -83,8 +83,12 @@ impl fmt::Debug for TaskAdmission {
 
 #[async_trait]
 impl Admission for TaskAdmission {
-    fn is_reader(&self, content: &str) -> bool {
-        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    fn home_use(&self, content: &str) -> HomeUse {
+        let assignment = Assignment::read(content).ok();
+        assignment.map_or_else(HomeUse::default, |assignment| HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        })
     }
 
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {

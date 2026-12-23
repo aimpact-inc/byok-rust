@@ -140,11 +140,6 @@ impl Assignment {
                 return Err(missing(what));
             }
         }
-        let is_reader = home_access.is_some();
-        if is_reader && matches!(session, SessionSelection::Resume { .. }) {
-            let code = DeclineCode::ReaderSessionUnavailable;
-            return Err(never(code, "this device keeps no session of a reader"));
-        }
         let Some(instruction) = instruction else {
             unreachable!("only a prepared offer has no instruction")
         };
@@ -159,7 +154,7 @@ impl Assignment {
                 SessionSelection::Fresh {} => None,
             },
             target,
-            is_reader,
+            is_reader: home_access.is_some(),
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
         })
     }

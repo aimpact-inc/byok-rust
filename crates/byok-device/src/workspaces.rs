@@ -5,7 +5,7 @@ use crate::home::{Access, HomeError, HomeLease, Homes};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
-use byok_runtime::Launch;
+use byok_runtime::{Launch, SessionRef};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
@@ -20,15 +20,22 @@ use tokio::task::spawn_blocking;
 /// Decides whether this device runs an offer, and with what.
 #[async_trait]
 pub trait Admission: Send + Sync {
-    /// Whether the offer only reads the home of its agent. An offer that cannot be read is no
-    /// reader, and [`Self::admit`] refuses it.
-    fn is_reader(&self, _content: &str) -> bool {
-        false
+    /// What the offer needs of the home of its agent. An offer that cannot be read needs nothing
+    /// special, and [`Self::admit`] refuses it.
+    fn home_use(&self, _content: &str) -> HomeUse {
+        HomeUse::default()
     }
 
     /// `place` belongs to the offer. After an error, and after an execution that ended meanwhile, it
     /// goes to somebody else, so nothing that this started may still run in it when it returns.
     async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeUse {
+    /// The work only reads the home, beside its writer.
+    pub is_reader: bool,
+    pub resume: Option<SessionRef>,
 }
 
 /// Where an execution runs.
@@ -99,10 +106,14 @@ struct Held {
 }
 
 impl Held {
-    fn new(homes: &Homes, agent: AgentId, reader: Option<&str>) -> Result<Self, HomeError> {
-        let mut home = match reader {
-            Some(run) => homes.read(agent.as_str(), run)?,
-            None => homes.acquire(agent.as_str(), Access::Writer)?,
+    fn new(homes: &Homes, agent: AgentId, run: &str, needs: &HomeUse) -> Result<Self, HomeError> {
+        let session = needs.resume.as_ref().map(|session| &*session.0);
+        let mut home = if needs.is_reader {
+            homes.read(agent.as_str(), run, session)?
+        } else if session.is_some_and(|session| homes.is_of_reader(agent.as_str(), session)) {
+            return Err(HomeError::NoSession);
+        } else {
+            homes.acquire(agent.as_str(), Access::Writer)?
         };
         let run = home.run_path();
         match (home.path(), home.state(), homes.scratch()) {
@@ -155,7 +166,8 @@ impl AgentWorkspaces {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn hold(&self, offer: &Offer, is_reader: bool) -> Result<Held, Declined> {
+    async fn hold(&self, offer: &Offer, needs: HomeUse) -> Result<Held, Declined> {
+        let is_reader = needs.is_reader;
         let agent = &offer.agent;
         loop {
             let mut changed = pin!(self.changed.notified());
@@ -167,8 +179,8 @@ impl AgentWorkspaces {
             };
             let soon_free = self.held().values().any(ending);
             let (homes, agent) = (self.homes.share(), agent.clone());
-            let run = is_reader.then(|| offer.attempt.as_str().to_owned());
-            let held = move || Held::new(&homes, agent, run.as_deref());
+            let (run, needs) = (offer.attempt.clone(), needs.clone());
+            let held = move || Held::new(&homes, agent, run.as_str(), &needs);
             let error = match spawn_blocking(held).await {
                 Ok(Ok(held)) => return Ok(held),
                 Ok(Err(HomeError::Busy)) if soon_free => {
@@ -178,13 +190,14 @@ impl AgentWorkspaces {
                 Ok(Err(error)) => error,
                 Err(panic) => HomeError::Io(panic.into()),
             };
-            let busy = if is_reader {
-                DeclineCode::AgentHomeReaderBusy
-            } else {
-                DeclineCode::AgentHomeWriterBusy
+            let code = match (&error, is_reader) {
+                (HomeError::Busy, true) => Some(DeclineCode::AgentHomeReaderBusy),
+                (HomeError::Busy, false) => Some(DeclineCode::AgentHomeWriterBusy),
+                (HomeError::NoSession, true) => Some(DeclineCode::ReaderSessionUnavailable),
+                _ => None,
             };
             return Err(Declined::Unable(Refusal {
-                code: matches!(error, HomeError::Busy).then_some(busy),
+                code,
                 cause: None,
                 reason: error.to_string(),
                 retryable: match error {
@@ -192,6 +205,7 @@ impl AgentWorkspaces {
                     HomeError::Collision
                     | HomeError::InvalidAgent
                     | HomeError::InvalidRun
+                    | HomeError::NoSession
                     | HomeError::Unsupported(_) => false,
                 },
             }));
@@ -202,7 +216,7 @@ impl AgentWorkspaces {
 #[async_trait]
 impl Workspaces for AgentWorkspaces {
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined> {
-        let held = self.hold(offer, self.admission.is_reader(content)).await?;
+        let held = self.hold(offer, self.admission.home_use(content)).await?;
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
@@ -213,6 +227,17 @@ impl Workspaces for AgentWorkspaces {
                 held.release(&self.changed).await;
                 Err(declined)
             }
+        }
+    }
+
+    async fn session_opened(&self, attempt: &AttemptId, session: &SessionRef) {
+        let held = self
+            .held()
+            .get(attempt)
+            .map(|held| held.home.remember(&session.0));
+        if let Some(remember) = held.flatten() {
+            // Without it the Host hears later that the session is not here, and begins another one.
+            let _ = spawn_blocking(remember).await;
         }
     }
 
