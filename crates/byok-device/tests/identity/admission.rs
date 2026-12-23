@@ -43,6 +43,7 @@ impl Desk {
                 id: Executor::new(id).unwrap(),
                 resume: can,
                 tool_gate: can,
+                read_only: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -83,6 +84,7 @@ impl Desk {
                 "session": { "mode": "resume", "sessionRef": "earlier" },
                 "target": target,
                 "limits": { "maxDurationMs": 5000 },
+                "coordinator": true,
             },
         });
         let content = content.to_string();
@@ -124,6 +126,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert_eq!(work.runtime.descriptor().id.as_str(), "able");
     assert_eq!((&*work.prompt, work.host_approves), ("go", true));
     assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
+    assert!(work.launch.read_only);
     assert_eq!(work.launch.resume.unwrap().0, "earlier");
     assert_eq!(work.launch.cwd, desk.place.home);
     assert_eq!(work.launch.env.len(), 1);
