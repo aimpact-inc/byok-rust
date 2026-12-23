@@ -7,11 +7,13 @@
 // Only frames may go to stdout.
 #![deny(clippy::print_stdout)]
 
+mod cli;
 mod gate;
 
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
 use byok_runtime::{Control, Descriptor, Event, Launch, OpenError, Runtime, Session};
+pub use cli::drivers;
 use gate::PipeGate;
 use std::io::{self, Read};
 use std::path::Path;

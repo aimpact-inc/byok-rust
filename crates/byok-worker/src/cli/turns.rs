@@ -1,0 +1,292 @@
+//! Which input a turn answers, and what the device hears of it.
+
+use byok_runtime::{ControlError, Event, Evidence, TurnEnd};
+use oar::{
+    EventBody, InputDrop, RawEvent, Record, ResponseBody, TokenTotals, ToolResult, TurnOutcome,
+};
+use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{self, OwnedPermit};
+
+/// The turn that belongs to the last prompt.
+///
+/// An agent can answer an accepted steer in a turn of its own, and it can run turns that nobody
+/// asked for. So a prompt ends when no input is left, and only a turn that took one of the inputs
+/// counts.
+#[derive(Debug)]
+pub(super) struct Turns {
+    state: Mutex<State>,
+    changed: Notify,
+    /// The agent says which inputs a turn took. Another agent puts every input into the turn that
+    /// runs, and runs no turn on its own.
+    names_inputs: bool,
+}
+
+#[derive(Debug)]
+struct State {
+    /// `None` after the end of the session.
+    out: Option<Out>,
+    /// Accepted by the agent, or on their way to it, and in no turn that has ended.
+    inputs: BTreeSet<String>,
+    /// The agent has begun to work on an input.
+    active: bool,
+    /// How the last turn ended while inputs were left.
+    end: Option<TurnEnd>,
+    used: TokenTotals,
+    closing: bool,
+}
+
+#[derive(Debug)]
+struct Out {
+    events: mpsc::Sender<Event>,
+    /// The place for the end of a turn that nothing else can end any more.
+    last: OwnedPermit<Event>,
+}
+
+impl Turns {
+    /// `oar` reads on whether or not anybody takes the events, and it must, because the answer to
+    /// an interrupt comes behind them. A full channel therefore ends the session.
+    pub(super) fn new(names_inputs: bool, places: usize) -> (Self, mpsc::Receiver<Event>) {
+        let (events, received) = mpsc::channel(places + 1);
+        let Ok(last) = events.clone().try_reserve_owned() else {
+            unreachable!("the channel is new")
+        };
+        let state = State {
+            out: Some(Out { events, last }),
+            inputs: BTreeSet::new(),
+            active: false,
+            end: None,
+            used: TokenTotals::default(),
+            closing: false,
+        };
+        let turns = Self {
+            state: Mutex::new(state),
+            changed: Notify::new(),
+            names_inputs,
+        };
+        (turns, received)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called before the agent gets the prompt, because its end can overtake the answer.
+    pub(super) fn begin(&self, input: &str) -> Result<(), ControlError> {
+        let mut state = self.state();
+        if state.out.is_none() || state.closing {
+            return Err(ControlError::Closed);
+        }
+        if !state.inputs.is_empty() {
+            return Err(ControlError::Busy);
+        }
+        state.inputs.insert(input.into());
+        Ok(())
+    }
+
+    /// Waits until the agent works on the turn. `steer` then belongs to it.
+    pub(super) async fn active(&self, steer: Option<&str>) -> Result<(), ControlError> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state();
+                if state.out.is_none() || state.closing {
+                    return Err(ControlError::Closed);
+                }
+                if state.inputs.is_empty() {
+                    return Err(ControlError::NotRunning);
+                }
+                if state.active {
+                    state.inputs.extend(steer.map(Into::into));
+                    return Ok(());
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// The agent will not work on the input. `false` when the input has already ended.
+    pub(super) fn drop_input(&self, input: &str, end: Option<TurnEnd>) -> bool {
+        self.take_out(&mut self.state(), input, end)
+    }
+
+    fn take_out(&self, state: &mut State, input: &str, end: Option<TurnEnd>) -> bool {
+        let taken = state.inputs.remove(input);
+        if taken {
+            state.end = state.end.take().or(end);
+            self.settle(state);
+        }
+        taken
+    }
+
+    pub(super) fn close(&self) {
+        self.state().closing = true;
+        self.changed.notify_waiters();
+    }
+
+    /// Ends the session.
+    pub(super) fn finish(&self, reason: &str) {
+        self.break_off(&mut self.state(), reason);
+    }
+
+    fn break_off(&self, state: &mut State, reason: &str) {
+        let Some(out) = state.out.take() else { return };
+        if !std::mem::take(&mut state.inputs).is_empty() {
+            out.last.send(Event::TurnEnded(if state.closing {
+                TurnEnd::Interrupted
+            } else {
+                failed(reason.into())
+            }));
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn send(&self, state: &mut State, event: Event) {
+        let sent = match &state.out {
+            Some(out) => out.events.try_send(event),
+            None => return,
+        };
+        match sent {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => self.break_off(state, "nobody takes the events"),
+            Err(TrySendError::Closed(_)) => self.break_off(state, "nobody listens"),
+        }
+    }
+
+    /// Ends the turn when no input is left.
+    fn settle(&self, state: &mut State) {
+        if !state.inputs.is_empty() {
+            return;
+        }
+        state.active = false;
+        if let Some(end) = state.end.take() {
+            self.send(state, Event::TurnEnded(end));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Called for every record of the session with the id `root`, in order.
+    pub(super) fn record(&self, root: &str, record: &RawEvent) {
+        // A child of the agent has a turn and tools of its own.
+        if !record.is_root(root) {
+            return;
+        }
+        let mut state = self.state();
+        match &record.record {
+            // The reason can quote the stderr of the agent, and so its secrets.
+            Record::Response {
+                body: ResponseBody::Exited { code, .. },
+                ..
+            } => {
+                let code = code.map_or("without a code".into(), |code| format!("with code {code}"));
+                self.break_off(&mut state, &format!("the agent exited {code}"));
+            }
+            Record::Frame { body } => {
+                // `oar` leaves the result of such a call open.
+                let declined = body.native["item"]["status"] == "declined";
+                for event in &body.events {
+                    self.event(&mut state, event, declined);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn event(&self, state: &mut State, event: &EventBody, declined: bool) {
+        match event {
+            EventBody::TurnActive { input_id } => {
+                state.active = if self.names_inputs {
+                    let input = input_id.as_ref();
+                    state.active || input.is_some_and(|input| state.inputs.contains(input))
+                } else {
+                    !state.inputs.is_empty()
+                };
+                self.changed.notify_waiters();
+            }
+            EventBody::InputDropped {
+                input_id: Some(input),
+                reason,
+                message,
+                ..
+            } => {
+                let end = match reason {
+                    InputDrop::TurnInterrupted => TurnEnd::Interrupted,
+                    InputDrop::RuntimeRefused => failed(message.clone().unwrap_or_default()),
+                };
+                self.take_out(state, input, Some(end));
+            }
+            EventBody::TurnEnded {
+                outcome, input_ids, ..
+            } => {
+                let before = state.inputs.len();
+                if self.names_inputs {
+                    for input in input_ids.iter().flatten() {
+                        state.inputs.remove(input);
+                    }
+                } else {
+                    state.inputs.clear();
+                }
+                if state.inputs.len() < before {
+                    state.active = false;
+                    state.end = Some(match outcome {
+                        TurnOutcome::Completed { .. } => TurnEnd::Completed,
+                        TurnOutcome::Aborted => TurnEnd::Interrupted,
+                        TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                    });
+                    self.settle(state);
+                }
+            }
+            _ if !state.active => {}
+            EventBody::TextDelta { text, .. } if !text.is_empty() => {
+                let delta = text.clone();
+                self.send(state, Event::Text { delta });
+            }
+            EventBody::ToolCallStarted {
+                call_id,
+                tool,
+                server,
+                tool_name,
+                ..
+            } => {
+                let name = match (server, tool_name) {
+                    (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
+                    _ => tool.clone(),
+                };
+                let call = call_id.clone();
+                self.send(state, Event::ToolStarted { call, name });
+            }
+            EventBody::ToolCallEnded {
+                call_id, result, ..
+            } => {
+                let call = call_id.clone();
+                let failed = declined || *result == Some(ToolResult::Failed);
+                self.send(state, Event::ToolEnded { call, failed });
+            }
+            EventBody::Usage { usage } => {
+                // `oar` counts from the start of the session.
+                if let Some(total) = usage.total.or(usage.tokens) {
+                    let new = total - state.used;
+                    state.used = total;
+                    let event = Event::Usage {
+                        input_tokens: new.input.try_into().unwrap_or(0),
+                        output_tokens: new.output.try_into().unwrap_or(0),
+                    };
+                    self.send(state, event);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `oar` takes a failure from the protocol of the agent, never from what the model wrote.
+pub(super) fn failed(message: String) -> TurnEnd {
+    TurnEnd::Failed {
+        message,
+        evidence: Evidence::Structured,
+    }
+}
