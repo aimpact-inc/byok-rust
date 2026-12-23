@@ -177,6 +177,23 @@ sequenceDiagram
 
 吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
 
+条目里还有产品 id。`byok_device::identity::stored` 不加锁、不联系 Host 就能读出这些，所以设备运行时也能查看。
+
+## 命令行
+
+`byok-cli` 只把各部分装在一起，程序名是 `byok`。
+
+| 命令 | 做什么 |
+| --- | --- |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok status` | 显示本机记录的配对，不问 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+
+- 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
+- 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
+- 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
+- 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
+
 ## 内置 agent 的工具
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit` 和 `write`。它们移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样。`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。
