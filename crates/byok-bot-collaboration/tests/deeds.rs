@@ -595,7 +595,7 @@ fn a_forward_keeps_the_words_and_the_authority_of_who_said_them() {
             id: "other",
         },
     ]
-    .map(|what| forward(what));
+    .map(forward);
     assert_eq!(nothing, [(); 3].map(|()| Err(Refusal::NoMessage)));
 }
 

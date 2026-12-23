@@ -486,7 +486,7 @@ impl World {
                     assert_eq!(*rule.owner(), owner());
                     next.rule = Some(rule);
                 }
-                Row::Root(_) | Row::Slots(_) => {}
+                Row::Root(_) | Row::Slots(_) | Row::Reactions(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }
