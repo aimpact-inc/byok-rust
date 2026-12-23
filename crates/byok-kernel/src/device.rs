@@ -102,11 +102,14 @@ pub enum Input {
     },
     /// The coordinator accepted the report, or refused it with `AlreadySettled`. Every other
     /// refusal leaves the attempt open, so it is not this input:
-    /// - `NotClaimed` means that the report overtook the claim. The device gives
-    ///   [`Input::Recover`], which sends the claim again before the report.
+    /// - One for a message that has not arrived yet is [`Input::ReportTooEarly`].
     /// - `WrongInstallation`, `ExecutorMismatch` and `AlreadyClaimed` do not happen between these
     ///   rules and [`crate::attempt`]. The device surfaces them as a defect and keeps the report.
     ReportAnswered,
+    /// The coordinator refused the report, because it overtook a message that it needs. Those
+    /// messages go out again before the report. The worker is left alone, because its stop is
+    /// already on the way.
+    ReportTooEarly,
 
     // Facts of the device.
     Admitted(Runner),
@@ -138,7 +141,7 @@ pub enum Input {
         verdict: Verdict,
     },
     /// The device restarted and loaded this state from its journal. No other input may come before
-    /// this one is decided and persisted. See [`Input::ReportAnswered`] for its other use.
+    /// this one is decided and persisted.
     Recover,
 }
 
@@ -175,7 +178,8 @@ pub enum Effect {
     /// the same input again. While no report is fixed it may give [`Input::Fail`] instead, except
     /// for [`Input::Recover`], which can only be repeated.
     Persist,
-    /// Let the coordinator drop the message that caused this decision.
+    /// Let the coordinator drop the message that caused this decision. Whatever the decision sends
+    /// comes before this.
     Acknowledge,
     /// Check that this device can run the offer, and lock its workspace. The result is
     /// [`Input::Admitted`], [`Input::Fail`] or [`Input::Unopenable`].
@@ -207,11 +211,21 @@ pub enum Effect {
         approval: ApprovalId,
         verdict: Verdict,
     },
-    /// Hand the steer to the runtime. When that fails, skip the acknowledgement after it, so that
-    /// the coordinator sends the steer again.
+    /// Hand the steer to the runtime. When the runtime refuses it, the device does what
+    /// [`Effect::RefuseSteer`] says before it acknowledges the steer. While the runtime has not
+    /// answered, there is no acknowledgement.
     Steer,
     /// Tell the coordinator that the steer did not reach the runtime.
-    RefuseSteer,
+    RefuseSteer(NotSteered),
+}
+
+/// Why a steer did not reach the runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NotSteered {
+    /// The runtime cannot steer.
+    Unsupported,
+    /// No turn runs: not yet, not any more, or this device does not know the execution.
+    NotActive,
 }
 
 /// A message to the coordinator.
@@ -428,7 +442,8 @@ impl Execution {
     }
 
     /// Fixes the report. Every way to end an execution goes through here.
-    fn end<const N: usize>(&self, report: Report, sealed: bool, first: [Effect; N]) -> Decision {
+    /// `then` follows the report.
+    fn end<const N: usize>(&self, report: Report, sealed: bool, then: [Effect; N]) -> Decision {
         let (executor, open) = match &self.phase {
             Phase::Received => (None, Open::Answer),
             Phase::Claiming { runner } => (Some(&runner.executor), Open::Answer),
@@ -443,13 +458,14 @@ impl Execution {
             sealed,
             open,
         };
-        let mut effects = Vec::from(first);
+        let mut effects = Vec::new();
         if open == Open::WorkerAndAnswer {
             effects.push(Effect::RevokeTools);
         }
         if ending.is_reported() {
             effects.push(Effect::Send(ending.settle()));
         }
+        effects.extend(then);
         effects.push(ending.cleanup());
         self.commit(Phase::Ending(ending), effects)
     }
@@ -503,6 +519,18 @@ impl Execution {
         }
     }
 
+    fn report_too_early(&self) -> Decision {
+        match &self.phase {
+            Phase::Ending(ending) if ending.is_reported() => keep(ending.resend()),
+            Phase::Ended { .. } => keep([]),
+            Phase::Received
+            | Phase::Claiming { .. }
+            | Phase::Starting { .. }
+            | Phase::Running { .. }
+            | Phase::Ending(_) => refuse(Refusal::NotReported, []),
+        }
+    }
+
     fn steer(&self, sealed: bool) -> Decision {
         // The coordinator knows no reason code for this refusal, so it gets none.
         if sealed != self.offer.seals_input {
@@ -514,7 +542,10 @@ impl Execution {
             }
             Phase::Running { .. } => refuse(
                 Refusal::SteerUnsupported,
-                [Effect::RefuseSteer, Effect::Acknowledge],
+                [
+                    Effect::RefuseSteer(NotSteered::Unsupported),
+                    Effect::Acknowledge,
+                ],
             ),
             Phase::Received
             | Phase::Claiming { .. }
@@ -522,7 +553,10 @@ impl Execution {
             | Phase::Ending(_)
             | Phase::Ended { .. } => refuse(
                 self.not_running(),
-                [Effect::RefuseSteer, Effect::Acknowledge],
+                [
+                    Effect::RefuseSteer(NotSteered::NotActive),
+                    Effect::Acknowledge,
+                ],
             ),
         }
     }
@@ -557,8 +591,7 @@ impl Execution {
         if approvals.first() != Some(approval) {
             return refuse(Refusal::NotWaiting, [Effect::Acknowledge]);
         }
-        let first = vec![Effect::Acknowledge];
-        self.decided(runner, approvals, 0, verdict, first)
+        self.decided(runner, approvals, 0, verdict, None, [Effect::Acknowledge])
     }
 
     fn device_decided(&self, approval: &ApprovalId, verdict: Verdict) -> Decision {
@@ -573,29 +606,26 @@ impl Execution {
             approval: approval.clone(),
             allowed: verdict == Verdict::Allow,
         });
-        self.decided(
-            runner,
-            approvals,
-            position,
-            verdict,
-            first.into_iter().collect(),
-        )
+        self.decided(runner, approvals, position, verdict, first, [])
     }
 
-    fn decided(
+    fn decided<const N: usize>(
         &self,
         runner: &Runner,
         approvals: &[ApprovalId],
         position: usize,
         verdict: Verdict,
-        mut effects: Vec<Effect>,
+        first: Option<Effect>,
+        last: [Effect; N],
     ) -> Decision {
         let mut rest = approvals.to_vec();
         let approval = rest.remove(position);
+        let mut effects = Vec::from_iter(first);
         effects.push(Effect::Answer { approval, verdict });
         if position == 0 {
             effects.extend(self.ask_host(&rest));
         }
+        effects.extend(last);
         self.commit(
             Phase::Running {
                 runner: runner.clone(),
@@ -621,10 +651,7 @@ impl Execution {
                 self.end(Report::Interrupted, false, [])
             }
             Phase::Ending(ending) => {
-                let mut effects = Vec::new();
-                if ending.is_reported() && ending.open != Open::Worker {
-                    effects.extend(ending.resend().into_iter().map(Effect::Send));
-                }
+                let mut effects = ending.resend();
                 effects.push(ending.cleanup());
                 keep(effects)
             }
@@ -671,8 +698,12 @@ impl Ending {
     }
 
     /// The report, after the messages that it needs. Their first delivery may have been lost with
-    /// the daemon, and the coordinator accepts a repetition.
-    fn resend(&self) -> Vec<Message> {
+    /// the daemon, and the coordinator accepts a repetition. It is empty until the report may go out, and again
+    /// after its answer.
+    fn resend(&self) -> Vec<Effect> {
+        if !self.is_reported() || self.open == Open::Worker {
+            return Vec::new();
+        }
         let claim = self
             .executor
             .clone()
@@ -686,6 +717,7 @@ impl Ending {
             .into_iter()
             .chain(start)
             .chain([self.settle()])
+            .map(Effect::Send)
             .collect()
     }
 
@@ -724,6 +756,7 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::ClaimAccepted => execution.claim_accepted(),
         Input::ClaimRefused { reason } => execution.claim_refused(reason),
         Input::ReportAnswered => execution.report_answered(),
+        Input::ReportTooEarly => execution.report_too_early(),
         Input::Admitted(runner) => execution.claim(runner),
         Input::Fail { reason, retryable } => {
             execution.fail(reason, retryable, execution.offer.seals_output)
@@ -745,11 +778,18 @@ fn unknown(input: Input) -> Decision {
     match input {
         Input::Offer(offer) => commit(offer, Phase::Received, [Effect::Acknowledge, Effect::Admit]),
         Input::Cancel | Input::HostDecided { .. } => refuse(cause, [Effect::Acknowledge]),
-        Input::Steer { .. } => refuse(cause, [Effect::RefuseSteer, Effect::Acknowledge]),
+        Input::Steer { .. } => refuse(
+            cause,
+            [
+                Effect::RefuseSteer(NotSteered::NotActive),
+                Effect::Acknowledge,
+            ],
+        ),
         Input::ApprovalRequested(approval) => deny(cause, approval),
         Input::ClaimAccepted
         | Input::ClaimRefused { .. }
         | Input::ReportAnswered
+        | Input::ReportTooEarly
         | Input::Admitted(_)
         | Input::Fail { .. }
         | Input::Unopenable(_)
