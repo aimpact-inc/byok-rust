@@ -59,6 +59,13 @@ async fn device() {
     }
     let mut device = Desk::open(&stage, homes).await;
     device.offer(&attempt, AGENT, &prompt).await;
+    if prompt == PROMPTS.endless {
+        // From here on nobody answers it. On Windows it can see its worker die and report that, and
+        // the next start would not send a report again that was answered.
+        device.until_started(&attempt).await;
+        fs::write(stage.path("started"), "").unwrap();
+        return std::future::pending().await;
+    }
     let mut open = vec![attempt];
     if stage.path("open").exists() {
         open.push(fs::read_to_string(stage.path("open")).unwrap());
@@ -93,7 +100,9 @@ fn killed() -> (TempDir, Stage) {
     let stage = Stage(stage::real(directory.path()));
     let mut device = start(&stage, "killed", PROMPTS.endless);
     let killed = desk::of(&stage, "killed");
-    stage.until("the agent is up", || killed.is_up("agent"));
+    stage.until("the agent works", || {
+        killed.is_up("agent") && stage.path("started").exists()
+    });
     // It must not see that its worker is gone.
     stage::freeze(&device.id().to_string());
     let busy = DeviceRoot::open(&stage.path("root"));
