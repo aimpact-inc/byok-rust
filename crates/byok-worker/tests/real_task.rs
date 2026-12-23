@@ -326,14 +326,14 @@ impl Agent {
         match self {
             Self::Scripted { stage, .. } => stage.is_up("agent"),
             Self::Real(rig) => {
-                if rig.model.asked().is_empty() {
-                    return false;
-                }
+                let is_at_work = !rig.model.asked().is_empty();
                 #[cfg(unix)]
-                for pid in [rig.worker(), rig.agent_process()] {
-                    stage::note(&rig.stage, "pids", &pid);
+                if is_at_work {
+                    for pid in [rig.worker(), rig.agent_process()] {
+                        stage::note(&rig.stage, "pids", &pid);
+                    }
                 }
-                true
+                is_at_work
             }
         }
     }
