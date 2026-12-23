@@ -63,6 +63,13 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost) {
             let (app, log, lost) = (app.clone(), log.clone(), lost.clone());
             async move {
                 let line = format!("{} {}", request.method(), request.uri().path());
+                if request.method() == http::Method::PUT {
+                    // The bytes of a blob, as they come.
+                    let answer = app.handle(request).await;
+                    let line = format!("{line} {}", answer.status().as_u16());
+                    log.lock().unwrap().push(line);
+                    return Ok::<_, Infallible>(answer);
+                }
                 let (parts, body) = request.into_parts();
                 let body = text(body).await;
                 let mut follows = vec!["task.started", "task.progress", "task.complete"];
@@ -74,7 +81,7 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost) {
                 if lost {
                     let mut answer = http::Response::new(Answer::default());
                     *answer.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
-                    return Ok::<_, Infallible>(answer);
+                    return Ok(answer);
                 }
                 let answer = app.handle(http::Request::from_parts(parts, body)).await;
                 let line = format!("{line} {}", answer.status().as_u16());

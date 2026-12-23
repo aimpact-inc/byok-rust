@@ -26,12 +26,14 @@ use sha2::Sha256;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 const PATH: &str = "/byok/blobs/";
 /// The TypeScript server uses the same time, and its client asks for an address right before it
 /// needs one.
 const ADDRESS_MS: u64 = 15 * 60_000;
+/// How long an upload may take, from its first byte on.
+const UPLOAD_MS: u64 = 15 * 60_000;
 /// How long an upload may send nothing.
 const IDLE_MS: u64 = 30_000;
 const DOMAIN: &str = "byok-blob-address-v1";
@@ -195,7 +197,8 @@ impl App {
         Ok(json(StatusCode::OK, body.encode()))
     }
 
-    /// The upload was already durable when it was answered, so this only confirms it.
+    /// The upload was already durable when it was answered, so this only confirms it. It answers for
+    /// every blob of the tenant: a device that knows a digest can ask whether the content exists.
     async fn finalize_blob(&self, parts: &Parts, name: &str) -> Result<Response<Answer>, Stop> {
         let device = self.authenticate(parts).await?;
         let size = self.runs.blobs.size(&device.tenant, blob_id(name)?).await?;
@@ -232,8 +235,9 @@ impl App {
         if body.size_hint().lower() > size {
             return Err(BlobError::Mismatch.into());
         }
+        let end = self.environment.now() + UPLOAD_MS;
         let mut upload = Upload::begin(&*self.runs.blobs, &device.tenant, id, size).await?;
-        while let Some(frame) = self.next_frame(body.as_mut()).await? {
+        while let Some(frame) = self.next_frame(body.as_mut(), end).await? {
             let interrupted = |_| refuse(StatusCode::BAD_REQUEST, "upload_aborted");
             let bytes = match frame.map_err(interrupted)?.into_data() {
                 Ok(mut data) => data.copy_to_bytes(data.remaining()),
@@ -241,32 +245,38 @@ impl App {
             };
             upload.write(&bytes).await?;
         }
+        // The device may have been revoked in the meantime.
+        let still = self.runs.store.device(&device.installation).await;
+        if still.map_err(internal)?.map(|still| still.tenant) != Some(device.tenant) {
+            return Err(unauthorized().into());
+        }
         upload.finish().await?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
-    /// The next frame. A client that sends nothing for [`IDLE_MS`] loses its place to another one.
+    /// The next frame before `end`. A client that sends nothing for [`IDLE_MS`] loses its place to
+    /// another one.
     async fn next_frame<B: http_body::Body>(
         &self,
         mut body: Pin<&mut B>,
+        end: u64,
     ) -> Result<Option<Result<Frame<B::Data>, B::Error>>, Stop> {
-        let mut idle = None;
+        let until = end.min(self.environment.now() + IDLE_MS);
+        let mut sleep = None;
         poll_fn(|context| {
-            if let Poll::Ready(frame) = body.as_mut().poll_frame(context) {
-                return Poll::Ready(Ok(frame));
-            }
-            let now = self.environment.now();
-            let (until, sleep) =
-                idle.get_or_insert_with(|| (now + IDLE_MS, self.environment.sleep(IDLE_MS)));
-            while sleep.as_mut().poll(context).is_ready() {
-                let now = self.environment.now();
-                if now >= *until {
+            loop {
+                let left = until.saturating_sub(self.environment.now());
+                if left == 0 {
                     let answer = refuse(StatusCode::REQUEST_TIMEOUT, "upload timed out");
                     return Poll::Ready(Err(answer.into()));
                 }
-                *sleep = self.environment.sleep(*until - now);
+                if let Poll::Ready(frame) = body.as_mut().poll_frame(context) {
+                    return Poll::Ready(Ok(frame));
+                }
+                let sleep = sleep.get_or_insert_with(|| self.environment.sleep(left));
+                ready!(sleep.as_mut().poll(context));
+                *sleep = self.environment.sleep(left);
             }
-            Poll::Pending
         })
         .await
     }
