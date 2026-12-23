@@ -16,6 +16,7 @@ const CASES: &str = include_str!("ts/rule-cases.ndjson");
 /// For the turns that touch no other thread.
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
+    reacted: &[],
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -23,11 +24,7 @@ const NOTHING: Reach<'static> = Reach {
 
 /// Cases without a rule here: why, how many, and where the behavior belongs.
 const NOT_PORTED: &[(&str, usize, &str)] = &[
-    (
-        "forwarded messages and reports of threads",
-        12,
-        "next slice of B-1",
-    ),
+    ("reports of threads", 6, "next slice of B-1"),
     (
         "a result that is applied twice",
         2,
@@ -37,6 +34,12 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         "an answer of the owner charged to another root",
         4,
         "a test of TS adds it by hand; no command makes one",
+    ),
+    ("an emoji that is not one", 13, "B-3, at the border"),
+    (
+        "a reply that does not match its digest",
+        2,
+        "the text of a reply comes from the store",
     ),
     ("a card without a row", 1, "a command names a row"),
     (
@@ -127,6 +130,29 @@ const DIFFERENCES: &[Difference] = &[
               authority of the turn that asked.",
     },
     Difference {
+        rule: "applyBotForward",
+        results: &[(2, "no second turn", "a second turn")],
+        why: "TS never forwards the same message to the same thread again. Here only one result \
+              cannot do it twice, and the end of a run is applied once.",
+    },
+    Difference {
+        rule: "ownerForward",
+        results: &[(1, "no second turn", "a second turn")],
+        why: "A repeated request gets its receipt from `decide_once`. A new request is a new turn, \
+              so a new note of the owner is not lost.",
+    },
+    Difference {
+        rule: "settleCardRun",
+        results: &[
+            (1, "unknown: deadline", "done: {\"sent\":true}"),
+            (1, "unknown: deadline", "unknown, then done"),
+            (1, "unknown: cancelled", "unknown, then done"),
+            (1, "unknown: restart", "unknown, then done"),
+        ],
+        why: "Intended (owner, 2026-12-23): what somebody learns about an action is never too late. \
+              It ends a card that still waits for it, and an unknown end takes it once.",
+    },
+    Difference {
         rule: "admitDeviceSlot",
         results: &[(
             1,
@@ -163,7 +189,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 687);
+    assert_eq!(matches, 716);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -202,7 +228,10 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         | "applyMessageThread"
         | "applyContinueThread"
         | "applyRetitleThread"
-        | "applyRetargetThread" => deeds(case),
+        | "applyRetargetThread"
+        | "applyBotForward"
+        | "applyBotReact" => deeds(case),
+        "ownerForward" => owner_forward(case),
         rule => budget(rule, case),
     }
 }
@@ -221,6 +250,10 @@ fn number(value: &Value) -> u64 {
 
 fn rows(table: &Value) -> impl Iterator<Item = &Value> {
     table.as_object().into_iter().flat_map(|rows| rows.values())
+}
+
+fn each(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
 }
 
 fn turn_id(id: &str) -> TurnId {
@@ -467,7 +500,7 @@ fn apply(decision: Decision) -> Applied {
             Row::QuestionEnd(end) => outcome.question_ends.push(end),
             Row::Card(card) => outcome.cards.push(card),
             Row::CardEnd(end) => outcome.card_ends.push(end),
-            Row::Bot(_) | Row::Slots(_) | Row::Rule(_) | Row::Receipt(_) => {}
+            Row::Bot(_) | Row::Slots(_) | Row::Rule(_) | Row::Reactions(_) | Row::Receipt(_) => {}
         }
     }
     outcome
@@ -987,8 +1020,10 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             authority: Authority::Owner,
         },
         "answer" | "action_result" => return Ok(follow_up(case, &row)),
-        "thread_open" | "thread_message" | "continuation" => return Ok(handed(case, &row)),
-        _ => return Err("forwarded messages and reports of threads"),
+        "thread_open" | "thread_message" | "continuation" | "forward" => {
+            return Ok(handed(case, &row));
+        }
+        _ => return Err("reports of threads"),
     };
     let here = match decide(command, 0) {
         Err(refusal) => refused(refusal),
@@ -1550,7 +1585,15 @@ fn say_end(ending: &CardEnding) -> String {
             ActionOutcome::Done { result } => format!("done: {}", result.as_ref().unwrap()),
             ActionOutcome::Failed { error } => format!("failed: {error}"),
             ActionOutcome::NotRun { why } => format!("not run: {}", word(json!(why))),
-            ActionOutcome::Unknown { why } => match why {
+            ActionOutcome::Unknown {
+                later:
+                    Later::Learned {
+                        report: ActionReport::Done { .. },
+                        ..
+                    },
+                ..
+            } => "unknown, then done".into(),
+            ActionOutcome::Unknown { why, .. } => match why {
                 Lost::HostRestarted => "unknown: restart".into(),
                 why => format!("unknown: {}", word(json!(why))),
             },
@@ -1575,11 +1618,15 @@ impl Asked {
                 "authority": turn["authority"], "owner": "owner" },
             "proposal": { "proposal": "action", "summary": action["summary"],
                 "draft": action["draft"].to_string(),
+                "target": Target::NoAccount,
                 "kind": { "action": action["action"], "contract": "1", "repeatable": true } } });
         let approval = json!({ "by": "owner", "at": 0 });
         let ending = match say(card).split(':').next().unwrap() {
             "pending" | "acting until" => None,
             ended @ ("rejected" | "expired") => Some(json!({ "ending": ended })),
+            "unknown" => Some(json!({ "ending": "approved", "approval": approval,
+                "outcome": { "outcome": "unknown", "why": "deadline",
+                    "later": { "later": "open" } } })),
             _ if card["result"].is_null() && card["error"].is_null() => None,
             _ => Some(json!({ "ending": "approved", "approval": approval,
                 "outcome": { "outcome": "done", "result": "" } })),
@@ -1683,13 +1730,7 @@ fn cards(case: &Value) -> (String, String) {
             "done" | "failed" | "unknown" | "not run" => {
                 open["run"] = json!({ "deadlineAt": u64::MAX });
                 let report = report(card);
-                (
-                    OnCard::End {
-                        claim: claim(),
-                        report,
-                    },
-                    1000,
-                )
+                (OnCard::End { report, end: None }, 1000)
             }
             _ => {
                 here.push(String::new());
@@ -1722,6 +1763,7 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         "authority": "owner", "ordinal": 1, "conclusion": "succeeded" });
     state["cards"][text(&card["id"])] = card.clone();
     let asked = Asked::new(&state, card);
+    let end = asked.end.as_ref();
     let after = &case["after"]["card"];
     let active = bot(Standing::Active);
     let outcome = match text(&case["rule"]) {
@@ -1740,11 +1782,11 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         }
         "endCardRun" => {
             assert_eq!(args[0], "restart");
-            let report = ActionReport::HostRestarted;
+            let why = Gone::HostRestarted;
             asked.ask(
-                OnCard::End {
+                OnCard::Lose {
                     claim: claim(),
-                    report,
+                    why,
                 },
                 0,
             )
@@ -1760,28 +1802,19 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         }
         "settleCardCall" => {
             let report = report(after);
-            asked.ask(
-                OnCard::End {
-                    claim: claim(),
-                    report,
-                },
-                0,
-            )
+            asked.ask(OnCard::End { report, end }, 0)
         }
         _ => {
             let report = report(&args[0]);
-            asked.ask(
-                OnCard::End {
-                    claim: claim(),
-                    report,
-                },
-                number(&args[1]),
-            )
+            asked.ask(OnCard::End { report, end }, number(&args[1]))
         }
     };
     let here = match outcome {
         Err(Refusal::CardNotReady) => say(card),
-        outcome => asked.after(&outcome.unwrap()).0.unwrap(),
+        outcome => asked
+            .after(&outcome.unwrap())
+            .0
+            .unwrap_or_else(|| say(card)),
     };
     Ok((say(after), here))
 }
@@ -1854,15 +1887,15 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         let step = json!({ "step": "acting", "claim": "claim", "until": 1, "approval": { "by": "owner", "at": 0 } });
         let ask = json!({ "ask": "card", "card": "c", "step": step });
         let card = json!({ "id": "c", "about": about, "digest": "", "proposal": {
-            "proposal": "action", "summary": "", "draft": "{}",
+            "proposal": "action", "summary": "", "draft": "{}", "target": Target::NoAccount,
             "kind": { "action": "a", "contract": "1", "repeatable": false } } });
         let command = Command::Card {
             thread: &with_asks(row, &[ask]),
             card: &serde_json::from_value(card).unwrap(),
             new: turn_id(id),
             step: OnCard::End {
-                claim: claim(),
                 report: ActionReport::Done { result: None },
+                end: None,
             },
         };
         decide(command, 0)
@@ -2108,6 +2141,7 @@ fn ask(case: &Value) -> (String, String) {
             digest: "digest".into(),
             action: Action {
                 kind: kind(&action["action"]),
+                target: Target::NoAccount,
                 summary: text(&action["summary"]).to_owned(),
                 draft: action["draft"].to_string(),
             },
@@ -2119,6 +2153,7 @@ fn ask(case: &Value) -> (String, String) {
             id: CardId::new("rule").unwrap(),
             digest: "digest".into(),
             kind: kind(&proposal["action"]),
+            target: Target::NoAccount,
             reason: text(&proposal["reason"]).to_owned(),
         });
     }
@@ -2130,7 +2165,8 @@ fn ask(case: &Value) -> (String, String) {
             &proposal["action"],
         ];
         for action in actions.into_iter().filter(|action| !action.is_null()) {
-            let row = json!({ "owner": owner(), "scope": "all", "action": action, "allowed": "1", "changed_at": 0 });
+            let row = json!({ "owner": owner(), "scope": "all", "action": action, "allowed": "1",
+                "target": Target::NoAccount, "changed_at": 0 });
             rules.push(serde_json::from_value(row).unwrap());
         }
     }
@@ -2256,10 +2292,24 @@ fn handed(case: &Value, row: &Thread) -> (String, String) {
     } else {
         let main = json!({ "threads": { "main": { "title": "T", "origin": "main", "createdAt": 0,
             "lastTurnOrdinal": 1 } } });
-        let deed = Deed::Message {
-            thread: to.id().clone(),
-            turn: new,
-            text: request,
+        let thread_id = to.id().clone();
+        let deed = if turn["source"] == "forward" {
+            let message = json!({ "id": "by", "text": request, "images": [], "received_at": 0 });
+            by.source = serde_json::from_value(json!({ "from": "owner", "sender": "owner",
+                "messages": [message] }))
+            .unwrap();
+            Deed::Forward {
+                thread: thread_id,
+                turn: new,
+                message: "by".into(),
+                note: None,
+            }
+        } else {
+            Deed::Message {
+                thread: thread_id,
+                turn: new,
+                text: request,
+            }
         };
         (runs(&thread(&main, "main", &Value::Null), &by), deed)
     };
@@ -2287,11 +2337,20 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     if !args["budget"]["maxCost"].is_null() {
         return Err("cost limits");
     }
+    if after["notes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("invalid_emoji"))
+    {
+        return Err("an emoji that is not one");
+    }
     let new_turns: Vec<&Value> = rows(&after["turns"]).collect();
     let starts = ["applyOpenThread", "applyMessageThread"].contains(&rule);
     if starts && new_turns.is_empty() && after["notes"][0] == "ok" {
         return Err("a result that is applied twice");
     }
+    let said: Vec<&Value> = each(&args["said"]).collect();
+    let by_said = said.iter().find(|row| row["id"] == turn["id"]);
     let by = Turn {
         id: turn_id(text(&turn["id"])),
         thread: ThreadId::new(text(&turn["threadId"])).unwrap(),
@@ -2299,6 +2358,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         ordinal: 1,
         authority: serde_json::from_value(turn["authority"].clone()).unwrap(),
         source: match text(&turn["source"]) {
+            _ if by_said.is_some() => Ok(who_said(by_said.unwrap())),
             "user" => serde_json::from_value(json!({ "from": "owner", "sender": "owner",
                 "messages": [] })),
             "answer" => serde_json::from_value(json!({ "from": "answer", "question": "q" })),
@@ -2319,6 +2379,22 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         })
         .collect();
     let own = threads.iter().find(|row| *row.id() == by.thread).unwrap();
+    let given = |state: &Value, id: &str| {
+        let to = state["reactions"].get(id)?.clone();
+        serde_json::from_value(json!({ "turn": id, "to": to })).unwrap()
+    };
+    let reacted: Vec<Reacted> = said
+        .iter()
+        .map(|row| Reacted {
+            turn: Turn {
+                id: turn_id(text(&row["id"])),
+                thread: ThreadId::new(text(&row["threadId"])).unwrap(),
+                source: who_said(row),
+                ..by.clone()
+            },
+            reactions: given(before, text(&row["id"])),
+        })
+        .collect();
     let budgets = |state: &Value| json!({ "budgets": { by.root.as_str(): state["budget"] } });
     let root = |state: &Value| self::root(&budgets(state), by.root.as_str());
     let policy = &args["budget"];
@@ -2333,6 +2409,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     let providers: Vec<String> = providers.map(|key| text(key).to_owned()).collect();
     let reach = Reach {
         threads: &threads,
+        reacted: &reacted,
         active: number(&args["active"]) as usize,
         providers: &providers,
         limits: &limits,
@@ -2340,7 +2417,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     let items = args["items"].as_array().unwrap();
     let deeds: Vec<Option<Deed>> = (0..)
         .zip(items)
-        .map(|(n, item)| deed(rule, n, item))
+        .map(|(n, item)| deed(rule, n, item, &said))
         .collect();
     let bot = json!({ "id": "bot", "standing": "active",
         "mode": args["autonomy"].as_str().unwrap_or("auto") });
@@ -2354,6 +2431,12 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         given,
         now,
     );
+
+    if rule == "applyBotForward" && after["notes"] == json!(["ok"]) && new_turns.is_empty() {
+        let again = done.iter().any(|row| matches!(row, Row::Turn(_)));
+        let here = if again { "a second turn" } else { "none" };
+        return Ok(("no second turn".into(), here.into()));
+    }
 
     let mut here = Vec::new();
     let refused = done.iter().find_map(|row| match row {
@@ -2392,8 +2475,10 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     for row in &done {
         match row {
             Row::Turn(turn) => {
-                let Source::Bot { request, .. } = &turn.source else {
-                    panic!("{turn:?}")
+                let request = match &turn.source {
+                    Source::Bot { request, .. } => request.clone(),
+                    Source::Forward { quote, note } => passed_on(quote, note.as_deref()),
+                    _ => panic!("{turn:?}"),
                 };
                 let (place, root) = (known(turn.thread.as_str()), &turn.root);
                 let authority = text(&json!(turn.authority)).to_owned();
@@ -2425,7 +2510,10 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         .map(|turn| {
             let place = known(text(&turn["threadId"]));
             let (root, authority) = (text(&turn["root"]), text(&turn["authority"]));
-            let request = text(&turn["request"]);
+            let request = match args["said"] {
+                Value::Null => text(&turn["request"]).to_owned(),
+                _ => framed(turn, &args["said"], items),
+            };
             format!("{place} {} {root} {authority} {request}", turn["ordinal"])
         })
         .collect();
@@ -2436,6 +2524,16 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         }
     }
     ts_rows.push("true".into());
+    if rule == "applyBotReact" {
+        let mut all = before["reactions"].clone();
+        for row in &done {
+            if let Row::Reactions(row) = row {
+                all[row.turn.as_str()] = json!(row.to);
+            }
+        }
+        turns.push(all.to_string());
+        ts_rows.push(after["reactions"].to_string());
+    }
     turns.sort();
     ts_rows.sort();
     here.extend(turns);
@@ -2451,7 +2549,125 @@ fn shown(place: String, thread: &Thread) -> String {
     format!("{place} {title} {provider:?} {reason:?} {by_bot}")
 }
 
-fn deed(rule: &str, place: usize, item: &Value) -> Option<Deed> {
+/// The messages of a turn, or what it quotes.
+fn who_said(row: &Value) -> Source {
+    let source = match (text(&row["source"]), &row["forwardedFrom"]) {
+        ("user", Value::Null) => {
+            let messages = each(&row["messages"]).map(|message| {
+                json!({ "id": message["id"], "text": message["text"], "images": [],
+                    "received_at": 0 })
+            });
+            json!({ "from": "owner", "sender": "owner", "messages": messages.collect::<Value>() })
+        }
+        (_, Value::Null) => json!({ "from": "event", "request": "" }),
+        _ => json!({ "from": "forward", "note": null, "quote": { "turn": "t", "authority": "bot",
+            "said": { "said": "reply", "bot": "bot", "text": "" } } }),
+    };
+    serde_json::from_value(source).unwrap()
+}
+
+fn passed_on(quote: &Quote, note: Option<&str>) -> String {
+    let (what, text) = match &quote.said {
+        Said::Message { message } => (message.id.as_str(), &message.text),
+        Said::Reply { text, .. } => ("its reply", text),
+    };
+    format!("{} of {}: {text:?} {note:?}", what, quote.turn)
+}
+
+/// The same for a turn of TS, which has the texts in frames. Without one of them it says so.
+fn framed(turn: &Value, said: &Value, items: &[Value]) -> String {
+    let from = &turn["forwardedFrom"];
+    let what = from["inputId"].as_str().unwrap_or("its reply");
+    let messages = each(said).filter(|row| row["id"] == from["turnId"]);
+    let messages = messages.flat_map(|row| each(&row["messages"]));
+    let words = messages.filter(|message| message["id"] == from["inputId"]);
+    let words: Vec<&str> = words.map(|message| text(&message["text"])).collect();
+    let to = |item: &&Value| item["threadId"] == turn["threadId"];
+    let note = items.iter().find(to).and_then(|item| item["note"].as_str());
+    let body = |words: &str| text(&turn["request"]).contains(&format!("\n{words}\n---"));
+    assert!(note.is_none_or(body) && words.iter().copied().all(body));
+    format!(
+        "{what} of {}: {:?} {note:?}",
+        text(&from["turnId"]),
+        words[0]
+    )
+}
+
+/// The owner passes on a message, or the reply of a Bot.
+fn owner_forward(case: &Value) -> Result<(String, String), &'static str> {
+    let (args, after) = (&case["args"], &case["after"]);
+    if case["error"] == "content_mismatch" {
+        return Err("a reply that does not match its digest");
+    }
+    let (named, target) = (&args["quoted"][0], &args["target"]);
+    let turn = |row: &Value, source: Source| Turn {
+        id: turn_id(text(&row["id"])),
+        thread: ThreadId::new(text(&row["threadId"])).unwrap(),
+        source,
+        ..asking("t")
+    };
+    let first = turn(named, who_said(named));
+    let end = TurnEnd {
+        turn: first.id.clone(),
+        ending: Ending::Succeeded { note: None },
+        at: 0,
+        refused: Vec::new(),
+    };
+    let main = json!({ "threads": { first.thread.as_str(): { "title": "T", "origin": "main",
+        "createdAt": 0, "lastTurnOrdinal": 1 } } });
+    let main = thread(&main, first.thread.as_str(), &Value::Null);
+    let what = match args["ref"]["inputId"].as_str() {
+        Some(id) => Forwarded::Message { turn: &first, id },
+        None => Forwarded::Reply {
+            thread: &main,
+            turn: &first,
+            end: &end,
+            text: text(&target["body"]["text"]).to_owned(),
+        },
+    };
+    let note = target["note"].as_str().map(str::to_owned);
+    let to = thread(&case["before"], text(&target["threadId"]), &Value::Null);
+    let command = Command::Forward {
+        bot: &bot(Standing::Active),
+        thread: &to,
+        new: turn_id("new"),
+        what,
+        note,
+    };
+    let made = apply(decide(command, 0).unwrap()).turn.unwrap();
+    let Source::Forward { quote, note } = &made.source else {
+        panic!("{made:?}")
+    };
+    let authority = text(&json!(made.authority)).to_owned();
+    let here = format!(
+        "{} {} {authority} {}",
+        made.ordinal,
+        made.root == made.id,
+        passed_on(quote, note.as_deref())
+    );
+    let ts = match rows(&after["turns"]).next() {
+        None => return Ok(("no second turn".into(), "a second turn".into())),
+        Some(turn) => {
+            let request = match &target["body"]["text"] {
+                Value::Null => framed(turn, &args["quoted"], from_ref(target)),
+                body => {
+                    assert!(text(&turn["request"]).contains(text(body)));
+                    let from = text(&turn["forwardedFrom"]["turnId"]);
+                    format!("its reply of {from}: {body} {:?}", target["note"].as_str())
+                }
+            };
+            let own = turn["root"] == turn["id"];
+            format!(
+                "{} {own} {} {request}",
+                turn["ordinal"],
+                text(&turn["authority"])
+            )
+        }
+    };
+    Ok((ts, here))
+}
+
+fn deed(rule: &str, place: usize, item: &Value, said: &[&Value]) -> Option<Deed> {
     let (id, new) = (
         || ThreadId::new(text(&item["threadId"])).unwrap(),
         format!("new {place}"),
@@ -2481,6 +2697,22 @@ fn deed(rule: &str, place: usize, item: &Value) -> Option<Deed> {
             thread: id(),
             title: title()?,
         },
+        "applyBotForward" => Deed::Forward {
+            thread: id(),
+            turn,
+            message: string("messageRef"),
+            note: item["note"].as_str().map(str::to_owned),
+        },
+        "applyBotReact" => {
+            let of = said.iter().find(|row| {
+                each(&row["messages"]).any(|message| message["id"] == item["messageRef"])
+            });
+            Deed::React {
+                turn: turn_id(of.map_or("nobody", |row| text(&row["id"]))),
+                message: string("messageRef"),
+                emoji: string("emoji"),
+            }
+        }
         _ => Deed::Retarget {
             thread: id(),
             provider: string("provider"),
@@ -2501,7 +2733,11 @@ fn not_done(note: &Value) -> String {
         "thread_budget_exhausted"
         | "thread_message_budget_exhausted"
         | "Continuation budget is 4"
-        | "Root continuation budget is 16" => "limit_reached",
+        | "Root continuation budget is 16"
+        | "forward_limit"
+        | "reaction_limit" => "limit_reached",
+        "not_forwardable" | "not_reactable" => "no_message",
+        "thread_open" => "main_thread",
         "invalid_title" => "not_valid",
         same => same,
     }

@@ -3,7 +3,8 @@
 use super::Error;
 use crate::rules::{
     ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
+    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn,
+    TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
@@ -201,20 +202,40 @@ impl Record for QuestionEnd {
     }
 }
 
+impl Record for Reactions {
+    const AREA: &'static str = "bot.reactions";
+
+    fn key(&self) -> String {
+        self.turn.to_string()
+    }
+}
+
 impl Record for Rule {
     const AREA: &'static str = "bot.rule";
 
     fn key(&self) -> String {
-        rule_key(self.owner(), self.scope(), self.action())
+        rule_key(
+            self.owner(),
+            self.scope(),
+            self.action(),
+            self.target().connection(),
+        )
     }
 }
 
 /// The parts can hold any character, so each is quoted.
-pub(super) fn rule_key(owner: &PersonId, scope: &Scope, action: &str) -> String {
-    match scope {
-        Scope::Bot(bot) => format!("{:?}/{:?}/{action:?}", owner.as_str(), bot.as_str()),
-        Scope::All => format!("{:?}/*/{action:?}", owner.as_str()),
-    }
+pub(super) fn rule_key(
+    owner: &PersonId,
+    scope: &Scope,
+    action: &str,
+    connection: Option<&str>,
+) -> String {
+    let scope = match scope {
+        Scope::Bot(bot) => format!("{:?}", bot.as_str()),
+        Scope::All => "*".into(),
+    };
+    let connection = connection.map_or("-".into(), |id| format!("{id:?}"));
+    format!("{:?}/{scope}/{action:?}/{connection}", owner.as_str())
 }
 
 impl Record for Turn {
@@ -418,6 +439,7 @@ impl<'a> Rows<'a> {
                 Row::Card(it) => self.put(it)?,
                 Row::CardEnd(it) => self.put(it)?,
                 Row::Rule(it) => self.put(it)?,
+                Row::Reactions(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.
