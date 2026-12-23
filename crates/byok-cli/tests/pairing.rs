@@ -7,6 +7,7 @@ mod support;
 
 use byok_device::connection::files;
 use byok_device::identity::{Installation, StoredPairing};
+use byok_store::{Letter, Mailbox as _, SqliteMailbox};
 use byok_wire::v9::http::{DeviceId, TenantId};
 use std::fs;
 use std::path::PathBuf;
@@ -152,7 +153,23 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert!(given_up.text.contains("journal-*"), "{}", given_up.text);
     assert!(files.iter().all(|file| file.exists()));
 
+    fs::remove_file(&files[0]).unwrap();
+    let mailbox = SqliteMailbox::open(&files[0]).unwrap();
+    let letter = |id: &str, droppable| Letter {
+        id: id.into(),
+        lane: "a".into(),
+        droppable,
+        body: "{}".into(),
+    };
+    let letters = [letter("report", false), letter("progress", true)];
+    mailbox.commit(&letters, None, 8).await.unwrap();
+    drop(mailbox);
     let unpaired = machine.byok(&["unpair"], "").await;
+    assert!(
+        unpaired.text.contains("never got 1 report"),
+        "{}",
+        unpaired.text
+    );
     assert_eq!(unpaired.exit, 0, "{}", unpaired.text);
     assert!(!unpaired.text.contains("journal-*"), "{}", unpaired.text);
     assert!(!files.iter().any(|file| file.exists()));
