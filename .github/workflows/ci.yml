@@ -33,6 +33,28 @@ jobs:
         run: node crates/byok-kernel/rules/check.mjs
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
+  # The check job has no Secret Service. The tests start one of their own here, on a bus and in a home
+  # directory that end with them.
+  secret-service:
+    strategy:
+      fail-fast: false
+      matrix:
+        # `secret-tool` prints for people, and this reads it. So the oldest one counts too.
+        os: [ubuntu-22.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
+          dpkg-query --show dbus-daemon gnome-keyring libsecret-tools
+      - run: cargo test --package byok-platform --test key_store --locked -- --include-ignored
+
   # The check job covers Linux. Windows compiles other code, so it lints it too. macOS runs by hand,
   # see macos.yml.
   platform:
