@@ -128,35 +128,35 @@ fn provider(base_url: String) -> Provider {
     }
 }
 
-/// Every request has the tools and the system prompt of the one before, and goes on where that one
-/// ended. The bodies keep the order of their keys. Only the marks for the cache move, and a text that
-/// has one is written as a block.
-fn go_on(bodies: &[Value]) {
-    fn plain(value: &Value) -> Value {
-        match value {
-            Value::Object(object) => {
-                let parts = object.iter().filter(|(key, _)| *key != "cache_control");
-                let parts = parts.map(|(key, value)| match value {
-                    Value::String(text) if key == "content" => {
-                        (key.clone(), json!([{"type": "text", "text": text}]))
-                    }
-                    _ => (key.clone(), plain(value)),
-                });
-                Value::Object(parts.collect())
-            }
-            Value::Array(values) => values.iter().map(plain).collect(),
-            _ => value.clone(),
-        }
+/// Without the marks for the cache, which move, and with a block for every text, because only a block
+/// can have a mark. The order of the keys stays.
+fn unmarked(value: &Value) -> Value {
+    if let Some(object) = value.as_object() {
+        let parts = object.iter().filter(|(key, _)| *key != "cache_control");
+        let parts = parts.map(|(key, value)| {
+            let text = value.as_str().filter(|_| key == "content");
+            let block = text.map(|text| json!([{"type": "text", "text": text}]));
+            (key.clone(), block.unwrap_or_else(|| unmarked(value)))
+        });
+        return Value::Object(parts.collect());
     }
-    let bodies: Vec<_> = bodies.iter().map(plain).collect();
+    let values = value.as_array();
+    values.map_or_else(|| value.clone(), |all| all.iter().map(unmarked).collect())
+}
+
+/// Whether a request has the tools and the system prompt of the one before, and goes on where that
+/// one ended.
+fn goes_on(before: &Value, after: &Value) -> bool {
+    let [before, after] = [before, after].map(unmarked);
+    let same = |part: &str| before[part].to_string() == after[part].to_string();
+    let [before, after] = [&before, &after].map(|body| body["messages"].to_string());
+    same("tools") && same("system") && after.starts_with(before.strip_suffix(']').unwrap())
+}
+
+fn go_on(bodies: &[Value]) {
     assert!(bodies.len() > 1);
     for pair in bodies.windows(2) {
-        for part in ["tools", "system"] {
-            assert_eq!(pair[0][part].to_string(), pair[1][part].to_string());
-        }
-        let [before, after] = [0, 1].map(|n| pair[n]["messages"].to_string());
-        let before = before.strip_suffix(']').unwrap();
-        assert!(after.starts_with(before), "{before}\n{after}");
+        assert!(goes_on(&pair[0], &pair[1]), "{pair:#?}");
     }
 }
 
@@ -490,9 +490,16 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(names, [ASK, LOOK]);
     }
-    go_on(&rig.bodies());
+    let bodies = rig.bodies();
+    go_on(&bodies);
+    // The comparison sees what would cost money.
+    let mut dated = bodies[1].clone();
+    dated["system"] = "Today is Wednesday".into();
+    let mut turned = bodies[1].clone();
+    turned["tools"].as_array_mut().unwrap().reverse();
+    assert!(!goes_on(&bodies[0], &dated) && !goes_on(&bodies[0], &turned));
     let marked = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#;
-    assert!(rig.bodies()[0].to_string().contains(marked));
+    assert!(bodies[0].to_string().contains(marked));
     for name in ["workspace", "home"] {
         assert!(is_empty(rig.stage.path(name)), "pi wrote into {name}");
     }

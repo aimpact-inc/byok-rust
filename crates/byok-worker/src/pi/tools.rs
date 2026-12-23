@@ -117,10 +117,10 @@ impl Server {
                 return Err(self.error("it did not list its tools"));
             };
             tools.extend(some);
-            match page["nextCursor"].take() {
-                Value::String(cursor) => params = json!({"cursor": cursor}),
-                _ => return Ok(tools),
-            }
+            let Value::String(cursor) = page["nextCursor"].take() else {
+                return Ok(tools);
+            };
+            params = json!({"cursor": cursor});
         }
     }
 
