@@ -226,6 +226,12 @@ sequenceDiagram
 
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 
+### 任务的结果文档
+
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，它改好可以再交。收下一份以后不再改。
+
+结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；没有结果，任务就是失败。
+
 ## Run 和队列
 
 一个 Installation 上的一个 Agent 有一个写者队列；只读 home 的 Run 每个 lane 一个队列，互不等待。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
