@@ -22,7 +22,7 @@ mod support;
 #[path = "../../byok-cli/tests/stage/with_files.rs"]
 mod with_files;
 
-use byok_host::http::Work;
+use byok_host::runs::Work;
 use byok_kernel::InstallationId;
 use byok_kernel::run::{Home, Retry};
 use byok_store::{Entry, Journal as _, SqliteJournal};
@@ -424,7 +424,8 @@ impl Scene {
             retry: Retry::default(),
         };
         let app = &self.coordinator.host.app;
-        app.submit(&tenant(OWNER), work).await.unwrap();
+        let now = app.environment.now();
+        app.runs.submit(&tenant(OWNER), work, now).await.unwrap();
     }
 
     async fn outcome(&self, run: &str) -> String {
@@ -606,8 +607,7 @@ async fn a_device_that_lost_an_agent_stops() {
     let app = &scene.coordinator.host.app;
     let (owner, run) = (tenant(OWNER), run_id("lost"));
     let now = app.environment.now();
-    let runs = app.runs();
-    let cancelled = runs.cancel(&owner, &run, "enough".into(), now);
+    let cancelled = app.runs.cancel(&owner, &run, "enough".into(), now);
     cancelled.await.unwrap();
     assert_eq!(device.exit(running).await, 6, "{}", device.log());
     stage.until_gone();

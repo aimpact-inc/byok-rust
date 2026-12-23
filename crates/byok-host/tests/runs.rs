@@ -3,19 +3,24 @@
 
 #[path = "../../byok-store/tests/contract/register.rs"]
 mod register;
+mod support;
 
-use byok_host::runs::Runs;
+use async_trait::async_trait;
+use byok_host::runs::{Added, Followed, Follower, Runs, Work};
 use byok_kernel::attempt::{self, Message, Refusal, Report};
-use byok_kernel::run::{self, Conclusion, Home, Phase, Retry, Submission};
-use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, RunId, TenantId};
-use byok_store::runs::RunError;
-use byok_store::{AttemptStore, SqliteStore};
-use std::sync::Arc;
+use byok_kernel::run::{self, Conclusion, Home, Phase, Retry};
+use byok_kernel::{AttemptId, Executor, InstallationId, RunId, TenantId};
+use byok_store::blobs::{BlobId, put};
+use byok_store::runs::{RowChange, RunError, RunStore as _, Step};
+use byok_store::{AttemptStore, FileBlobs, SqliteStore, StoreError};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 struct Host {
     dir: TempDir,
     store: SqliteStore,
+    blobs: Arc<FileBlobs>,
     runs: Runs,
 }
 
@@ -31,12 +36,30 @@ fn installation() -> InstallationId {
     InstallationId::new("installation-1").unwrap()
 }
 
+fn work(run: &str, agent: &str, wait: u64) -> Work {
+    let retry = Retry {
+        delays: vec![10],
+        failures: false,
+    };
+    let mut offer = support::offer_payload(agent);
+    offer["instruction"] = json!(format!("do {run}"));
+    let work = support::work(run, installation().as_str(), &offer, Home::Writer, retry);
+    Work { wait, ..work }
+}
+
 impl Host {
     fn open() -> Self {
         let dir = TempDir::new().unwrap();
         let store = SqliteStore::open(&dir.path().join("byok.sqlite")).unwrap();
-        let runs = Runs::new(Arc::new(store.clone()));
-        Self { dir, store, runs }
+        let blobs = FileBlobs::open(&dir.path().join("blobs"), support::BLOBS).unwrap();
+        let blobs = Arc::new(blobs);
+        let runs = Runs::alone(Arc::new(store.clone()), blobs.clone());
+        Self {
+            dir,
+            store,
+            blobs,
+            runs,
+        }
     }
 
     async fn submit(&self, tenant_id: &str, run: &str, agent: &str, now: u64) {
@@ -44,20 +67,10 @@ impl Host {
     }
 
     async fn submit_for(&self, wait: u64, tenant_id: &str, run: &str, agent: &str, now: u64) {
-        let submission = Submission {
-            id: run_id(run),
-            installation: installation(),
-            agent: AgentId::new(agent).unwrap(),
-            home: Home::Writer,
-            wait,
-            retry: Retry {
-                delays: vec![10],
-                failures: false,
-            },
-        };
+        let work = work(run, agent, wait);
         register::register(&self.store, &tenant(tenant_id), &installation()).await;
         self.runs
-            .submit(&tenant(tenant_id), submission, format!("do {run}"), now)
+            .submit(&tenant(tenant_id), work, now)
             .await
             .unwrap();
     }
@@ -71,7 +84,7 @@ impl Host {
     ) -> Result<byok_store::Applied, RunError> {
         let attempt = AttemptId::new(attempt).unwrap();
         self.runs
-            .report(&tenant(tenant_id), &attempt, command, now)
+            .report(&tenant(tenant_id), &attempt, command, None, now)
             .await
     }
 
@@ -155,8 +168,8 @@ async fn the_clock_starts_retries_and_ends_what_nobody_claimed() {
         ]
     );
     let served = AttemptId::new("r.2").unwrap();
-    let request = host.runs.request(&tenant("a"), &served).await.unwrap();
-    assert_eq!(request.as_deref(), Some("do r"));
+    let offer = host.runs.offer(&tenant("a"), &served).await.unwrap();
+    assert_eq!(offer, Some(work("r", "agent-1", 100).offer));
 }
 
 #[tokio::test]
@@ -262,4 +275,113 @@ async fn a_revoked_installation_leaves_no_open_run() {
     let (tenant, installation) = (tenant("a"), installation());
     let endless = host.runs.retire(&tenant, &installation, "revoked", 4).await;
     assert!(matches!(endless, Err(RunError::Store(_))), "{endless:?}");
+}
+
+/// Counts every step in a row of its own, and once asks for more work.
+struct Counter {
+    steps: Mutex<Vec<&'static str>>,
+    more: Mutex<Option<Work>>,
+}
+
+#[async_trait]
+impl Follower for Counter {
+    async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError> {
+        let kind = match step.step {
+            Step::Submit(..) => "submit",
+            Step::Execute(_, run::Command::Cancel { .. }) => "cancel",
+            Step::Execute(_, run::Command::Wake) => "wake",
+            Step::Execute(_, run::Command::Retire { .. }) => "retire",
+            Step::Report(..) => "report",
+        };
+        self.steps.lock().unwrap().push(kind);
+        let row = step.store.load_row(step.tenant, "counter", "steps").await?;
+        let count = row.as_ref().map_or(0, |row| row.revision);
+        let count = RowChange {
+            area: "counter".into(),
+            key: "steps".into(),
+            expected: row.map(|row| row.revision),
+            body: (count + 1).to_string(),
+            ..RowChange::default()
+        };
+        Ok(Added {
+            rows: vec![count],
+            work: self.more.lock().unwrap().take().into_iter().collect(),
+            ..Added::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn whoever_changes_a_run_the_follower_writes_in_the_same_commit() {
+    let host = Host::open();
+    let counter = Arc::new(Counter {
+        steps: Mutex::default(),
+        more: Mutex::default(),
+    });
+    let store = Arc::new(host.store.clone());
+    let runs = Runs::new(store, host.blobs.clone(), counter.clone());
+    let owner = tenant("a");
+    register::register(&host.store, &owner, &installation()).await;
+    for run in ["r", "s", "t"] {
+        runs.submit(&owner, work(run, run, 100), 0).await.unwrap();
+    }
+    let first = AttemptId::new("r.1").unwrap();
+    for _ in 0..2 {
+        // A replay is no step.
+        runs.report(&owner, &first, claim(), None, 1).await.unwrap();
+    }
+    let cancelled = runs.cancel(&owner, &run_id("s"), "user".into(), 2).await;
+    cancelled.unwrap();
+    assert!(runs.advance(100).await.unwrap().is_empty());
+    let retired = runs.retire(&owner, &installation(), "revoked", 101).await;
+    retired.unwrap();
+    let count = host.store.load_row(&owner, "counter", "steps").await;
+    let steps = std::mem::take(&mut *counter.steps.lock().unwrap());
+    assert_eq!(count.unwrap().unwrap().value, steps.len().to_string());
+    let expected = [
+        "submit", "submit", "submit", "report", "cancel", "wake", "retire",
+    ];
+    assert_eq!(steps, expected);
+}
+
+#[tokio::test]
+async fn work_that_a_follower_adds_passes_the_check_of_its_blobs() {
+    let host = Host::open();
+    let counter = Arc::new(Counter {
+        steps: Mutex::default(),
+        more: Mutex::default(),
+    });
+    let store = Arc::new(host.store.clone());
+    let runs = Runs::new(store, host.blobs.clone(), counter.clone());
+    let owner = tenant("a");
+    register::register(&host.store, &owner, &installation()).await;
+    let id = BlobId::of(b"long");
+    let mut offer = support::offer_payload("next");
+    offer["instruction"] = json!({ "blobRef": {
+        "blobId": id.to_string(),
+        "contentHash": id.to_string(),
+        "size": 4,
+        "contentType": "text/plain",
+    } });
+    let device = installation();
+    let next = support::work(
+        "next",
+        device.as_str(),
+        &offer,
+        Home::Writer,
+        Retry::default(),
+    );
+    *counter.more.lock().unwrap() = Some(next.clone());
+    // The user of this run did not ask for the other one, so this is no refusal.
+    let failed = runs.submit(&owner, work("r", "r", 100), 0).await;
+    assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
+    assert!(runs.get(&owner, &run_id("r")).await.unwrap().is_none());
+
+    put(&*host.blobs, &owner, b"long").await.unwrap();
+    *counter.more.lock().unwrap() = Some(next);
+    runs.submit(&owner, work("r", "r", 100), 0).await.unwrap();
+    assert!(runs.get(&owner, &run_id("next")).await.unwrap().is_some());
+    let key = format!("{device}/{}", id.hex());
+    let row = host.store.load_row(&owner, "blob-readers", &key).await;
+    assert_eq!(row.unwrap().unwrap().value, "text/plain");
 }

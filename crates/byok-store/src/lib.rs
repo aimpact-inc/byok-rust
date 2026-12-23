@@ -12,6 +12,8 @@
 //! Contents that are too large for a row are [`blobs`].
 
 pub mod actions;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod adapter;
 pub mod blobs;
 pub mod devices;
 #[cfg(feature = "files")]
@@ -19,6 +21,8 @@ mod file_blobs;
 mod journal;
 mod mailbox;
 mod members;
+#[cfg(feature = "postgres")]
+mod postgres;
 pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -36,6 +40,8 @@ pub use file_blobs::FileBlobs;
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
 pub use members::MemberStore;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
@@ -89,12 +95,15 @@ pub struct Delivery {
 pub enum StoreError {
     #[error("the state changed after it was read")]
     Conflict,
-    #[error("the store file has format {found}, this build reads only {expected}")]
+    #[error("the store has format {found}, this build reads only {expected}")]
     Format { found: i64, expected: i64 },
     #[error("the file is not a byok store")]
     Foreign,
     #[error("the tenant has no such installation, or it was revoked")]
     NotRegistered,
+    /// The answer to the commit got lost. Repeating the same command tells what became of it.
+    #[error("the commit may have happened")]
+    Uncertain(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -107,7 +116,8 @@ pub trait AttemptStore: Send + Sync {
         id: &AttemptId,
     ) -> Result<Option<Versioned<Attempt>>, StoreError>;
 
-    /// Writes the state and its messages in one durable transaction, or fails and writes nothing.
+    /// Writes the state and its messages in one durable transaction. After any error but
+    /// [`StoreError::Uncertain`] nothing is written.
     /// Returns [`StoreError::Conflict`] when the stored revision differs from the expected one.
     async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError>;
 
