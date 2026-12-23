@@ -151,14 +151,16 @@ impl Admission {
                 let Ok(resolved) = resolved else {
                     return Err(Refusal::unreadable());
                 };
-                let (provider, key) = resolved.map_err(|error| match error {
-                    ProviderError::Refused(refusal) => Refusal {
+                let (provider, key) = resolved.map_err(|error| {
+                    let ProviderError::Refused(refusal) = error else {
+                        return Refusal::unreadable();
+                    };
+                    Refusal {
                         reason: refusal.to_string(),
                         code: DeclineCode::new(refusal.code()).ok(),
                         cause: None,
                         retryable: false,
-                    },
-                    _ => Refusal::unreadable(),
+                    }
                 })?;
                 launch.provider = Some(provider);
                 launch.provider_key = key;
