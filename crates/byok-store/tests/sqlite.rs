@@ -165,6 +165,13 @@ async fn who_listens_to_a_tenant_hears_of_each_change() {
 }
 
 #[tokio::test]
+async fn a_row_is_told_in_its_commit() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    contract::runs::a_row_with_its_message(async || store.clone()).await;
+}
+
+#[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;

@@ -1,6 +1,6 @@
 use super::devices::{lock_registered, to_tenant};
 use super::{
-    ATTEMPT, PostgresStore, Values, begin, deliver, execute, first, one, put_attempt, signed,
+    ATTEMPT, PostgresStore, Values, begin, deliver, execute, first, one, post, put_attempt, signed,
     to_attempt, to_body, unsigned,
 };
 use crate::adapter::{backend, lane};
@@ -155,6 +155,15 @@ async fn put_run(
     one(transaction, sql, values).await?;
     let sql = "INSERT INTO byok.requests (tenant, run, body) VALUES ($1, $2, $3)";
     one(transaction, sql, &[&tenant, &id, &request]).await?;
+    registered(transaction, tenant, installation).await
+}
+
+/// It stays registered until the commit.
+async fn registered(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &str,
+) -> Result<(), StoreError> {
     if lock_registered(transaction, tenant, installation).await? {
         Ok(())
     } else {
@@ -333,6 +342,9 @@ impl RunStore for PostgresStore {
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
+        if let Some((installation, _)) = commit.mail() {
+            registered(&transaction, tenant.as_str(), installation.as_str()).await?;
+        }
         write_queues(&transaction, tenant.as_str(), commit.runs()).await?;
         for change in commit.runs() {
             write_runs(&transaction, tenant.as_str(), change).await?;
@@ -354,7 +366,13 @@ impl RunStore for PostgresStore {
             )
             .await?;
         }
+        if let Some((installation, mail)) = commit.mail() {
+            post(&transaction, tenant.as_str(), installation, mail).await?;
+        }
         self.commit_change(tenant, transaction).await?;
+        if let Some((installation, _)) = commit.mail() {
+            self.news.tell(tenant, installation);
+        }
         for change in commit.runs() {
             if !change.change().messages.is_empty() {
                 self.news.tell(tenant, change.installation());

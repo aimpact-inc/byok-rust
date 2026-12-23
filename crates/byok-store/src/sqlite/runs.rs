@@ -2,7 +2,7 @@
 mod tests;
 
 use super::devices::is_registered;
-use super::{SqliteStore, deliver, put_attempt, read_attempt};
+use super::{SqliteStore, deliver, post, put_attempt, read_attempt};
 use crate::adapter::{backend, lane};
 use crate::runs::{Commit, Due, News, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow};
 use crate::{StoreError, Versioned};
@@ -103,6 +103,9 @@ fn load_run(
 
 fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((installation, _)) = commit.mail() {
+        registered(&transaction, tenant, installation.as_str())?;
+    }
     for change in commit.runs() {
         write_runs(&transaction, tenant, change)?;
     }
@@ -111,6 +114,9 @@ fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(
     }
     for row in commit.rows() {
         put_row(&transaction, tenant, row)?;
+    }
+    if let Some((installation, mail)) = commit.mail() {
+        post(&transaction, tenant, installation, mail)?;
     }
     transaction.commit()?;
     Ok(())
@@ -254,6 +260,14 @@ fn put_run(
         "INSERT INTO requests (tenant, run, body) VALUES (?1, ?2, ?3)",
         params![tenant, id, request],
     )?;
+    registered(transaction, tenant, installation)
+}
+
+fn registered(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &str,
+) -> Result<(), StoreError> {
     if is_registered(transaction, tenant, installation)? {
         Ok(())
     } else {
@@ -390,6 +404,9 @@ impl RunStore for SqliteStore {
                     if !change.change().messages.is_empty() {
                         news.tell(&tenant, change.installation());
                     }
+                }
+                if let Some((installation, _)) = commit.mail() {
+                    news.tell(&tenant, installation);
                 }
                 Ok(())
             })
