@@ -29,7 +29,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use turns::Turns;
+use tokio::time::Instant;
+use turns::{Running, Turns};
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many.
 const EVENTS: usize = 64 * 1024;
@@ -37,6 +38,8 @@ const EVENTS: usize = 64 * 1024;
 const RETAINED_BYTES: usize = 1024 * 1024;
 /// Shorter than the device waits before it ends the process tree.
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
+/// How long the agent may take to begin a turn that a steer or an interrupt is for.
+const BEGIN_WITHIN: Duration = Duration::from_secs(60);
 /// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
@@ -300,6 +303,28 @@ fn is_closed(code: RejectionCode) -> bool {
     matches!(code, RuntimeExited | SessionReleased | Disposed)
 }
 
+impl CliControl {
+    /// Interrupts the turn that runs for `prompt`, or for any prompt. `None` when that has not
+    /// worked in time.
+    async fn stop_turn(&self, mut prompt: Option<u64>) -> Result<Option<Running>, ControlError> {
+        let until = Instant::now() + BEGIN_WITHIN;
+        loop {
+            let Some(turn) = self.turns.active(prompt, until, None).await? else {
+                return Ok(None);
+            };
+            if accepted(self.session.abort().await).is_ok() {
+                return Ok(Some(turn));
+            }
+            // The agent has not begun the turn, or has just ended it.
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            prompt = Some(turn.prompt);
+            tokio::time::sleep(RETRY_EVERY).await;
+        }
+    }
+}
+
 #[async_trait]
 impl Control for CliControl {
     fn session_ref(&self) -> SessionRef {
@@ -328,9 +353,11 @@ impl Control for CliControl {
 
     async fn steer(&self, text: String) -> Result<(), ControlError> {
         let input = oar::new_id();
+        let until = Instant::now() + BEGIN_WITHIN;
         let mut prompt = None;
         loop {
-            let running = self.turns.active(prompt, Some(&input)).await?;
+            let running = self.turns.active(prompt, until, Some(&input)).await?;
+            let running = running.ok_or(ControlError::NotRunning)?;
             prompt = Some(running.prompt);
             let steer = Input::new(text.clone()).id(&input);
             let Err(refusal) = accepted(self.session.steer(steer).await) else {
@@ -338,7 +365,9 @@ impl Control for CliControl {
             };
             self.turns.drop_input(&input, None);
             match refusal.code {
-                RejectionCode::NoActiveTurn => tokio::time::sleep(RETRY_EVERY).await,
+                RejectionCode::NoActiveTurn if Instant::now() < until => {
+                    tokio::time::sleep(RETRY_EVERY).await
+                }
                 code if is_closed(code) => return Err(ControlError::Closed),
                 _ => return Err(ControlError::NotRunning),
             }
@@ -348,22 +377,21 @@ impl Control for CliControl {
     /// Goes on until the prompt ends, because the agent can still have a steer to answer after the
     /// turn that it stops.
     async fn interrupt(&self) -> Result<(), ControlError> {
-        let mut running = self.turns.active(None, None).await?;
-        let mut stopped = false;
+        let (mut prompt, mut stopped) = (None, false);
         loop {
-            match accepted(self.session.abort().await) {
-                Ok(()) => {
-                    stopped = true;
-                    self.turns.ended(running).await;
+            match self.stop_turn(prompt).await {
+                Ok(Some(turn)) => {
+                    (prompt, stopped) = (Some(turn.prompt), true);
+                    self.turns.ended(turn).await;
                 }
-                // The agent has not begun the turn, or has just ended it.
-                Err(_) => tokio::time::sleep(RETRY_EVERY).await,
-            }
-            running = match self.turns.active(Some(running.prompt), None).await {
-                Ok(running) => running,
+                // The device then ends the agent.
+                Ok(None) => {
+                    self.turns.finish("the agent could not be interrupted");
+                    return Err(ControlError::Closed);
+                }
                 Err(_) if stopped => return Ok(()),
                 Err(error) => return Err(error),
-            };
+            }
         }
     }
 
