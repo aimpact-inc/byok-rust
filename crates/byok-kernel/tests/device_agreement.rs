@@ -4,11 +4,13 @@
 //! message overtakes the ones before it.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Report, Settlement};
+mod coordinator;
+
+use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Settlement};
 use byok_kernel::device::{
-    Decision, Effect, Execution, Input, Message, Offer, Phase, Runner, decide,
+    Decision, Effect, Execution, Input, Message, Offer, Phase, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, MessageId};
+use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, MessageId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,10 +85,6 @@ fn runner() -> Runner {
 
 fn said() -> MessageId {
     MessageId::new("message-1").unwrap()
-}
-
-fn result() -> Digest {
-    Digest::new("sha256:a").unwrap()
 }
 
 impl World {
@@ -204,7 +202,7 @@ impl World {
     fn deliver(&self, position: usize) -> (Self, Option<Answer>) {
         let mut world = self.clone();
         let message = world.outbox[position].clone();
-        let Some(mut command) = message.clone().command(installation()) else {
+        let Some(mut command) = coordinator::command(message.clone(), installation()) else {
             // The Host takes it until the attempt ends, and says the same again to a repetition.
             let is_open = !matches!(world.attempt.phase(), attempt::Phase::Settled { .. });
             world.took_message |= is_open;
@@ -214,7 +212,7 @@ impl World {
         // A decline has no executor on the wire.
         if let attempt::Command::Settle {
             executor,
-            report: Report::Declined { .. },
+            report: attempt::Report::Declined { .. },
             ..
         } = &mut command
         {
@@ -351,7 +349,7 @@ impl World {
         let phase = self.journal.as_ref().map(Execution::phase);
         if matches!(phase, Some(Phase::Running { .. })) {
             worlds.extend(self.clone().feed(fail()));
-            worlds.extend(self.clone().feed(Input::Completed { result: result() }));
+            worlds.extend(self.clone().feed(Input::Completed));
             worlds.extend(self.clone().feed(Input::Say(said())));
         }
         if self.stopping {
@@ -431,27 +429,23 @@ impl World {
         if self.said && *report != Report::Cancelled && !self.retired && !self.overtaken {
             assert!(self.took_message, "{self:#?}");
         }
-        if self.said && matches!(report, Report::Completed { .. }) {
+        if self.said && *report == Report::Completed {
             assert!(self.took_message, "{self:#?}");
         }
+        let expected = coordinator::report(report.clone());
         match settlement {
             Settlement::Installation {
                 report: settled, ..
-            } => assert_eq!(settled, report),
+            } => assert_eq!(*settled, expected),
             Settlement::Host { closed_by, .. } => {
                 assert!(
-                    matches!(closed_by, Closing::Report(late) if late == report) || self.retired
+                    matches!(closed_by, Closing::Report(late) if *late == expected) || self.retired
                 );
             }
             Settlement::Retired { .. } => assert!(self.retired),
         }
-        if let Some(Outcome::Completed { result }) = self.attempt.outcome() {
-            assert_eq!(
-                report,
-                &Report::Completed {
-                    result: result.clone()
-                }
-            );
+        if let Some(Outcome::Completed { .. }) = self.attempt.outcome() {
+            assert_eq!(report, &Report::Completed);
         }
     }
 }

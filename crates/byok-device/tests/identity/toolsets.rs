@@ -15,8 +15,7 @@ use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
-use byok_kernel::attempt::Report;
-use byok_kernel::device::{Execution, Message, Offer};
+use byok_kernel::device::{Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, AttemptId, Executor, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -40,16 +39,17 @@ const TOOLSET: &str = "example.orders.v1";
 const LONG: Duration = Duration::from_secs(20);
 
 fn toolset(id: &str, server: &str) -> Toolset {
-    let definition = Definition {
-        name: "find".into(),
-        description: "Finds an order.".into(),
+    let definition = |name: &str, only_reads| Definition {
+        name: name.into(),
+        description: "About an order.".into(),
         input_schema: RawValue::from_string(r#"{"type":"object"}"#.into()).unwrap(),
-        only_reads: true,
-        is_harmless: true,
+        only_reads,
+        is_harmless: only_reads,
     };
+    let definitions = vec![definition("find", true), definition("cancel", false)];
     Toolset {
         id: ToolsetId::new(id).unwrap(),
-        listed: Listed::new(server, vec![definition]),
+        listed: Listed::new(server, definitions),
         audience: AUDIENCE.into(),
         path: SERVICE.into(),
     }
@@ -187,6 +187,7 @@ impl Stage {
                 id: Executor::new(id).unwrap(),
                 mcp_servers,
                 resume: true,
+                read_only: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -209,6 +210,7 @@ impl Stage {
 
     async fn tools(&self, toolset: &str, target: &Value) -> Result<TaskTools, Refusal> {
         let place = Place {
+            reads: None,
             home: "/home".into(),
             scratch: "/scratch".into(),
             state: "/state".into(),
@@ -409,10 +411,16 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
         let (journal, outbox) = (Arc::new(journal), Arc::new(Post(post)));
         let executions = Executions::open(stage.homes, journal, Arc::new(workspaces), outbox);
         let executions = executions.await.unwrap();
-        let (offer, first) = (
-            offer("task-1"),
-            content("task-1", "fresh", &[TOOLSET], &auto()),
-        );
+        // The agent only reads, so it has a part of the tools.
+        let coordinating = |content: String, is_coordinator: bool| {
+            let mut content: Value = serde_json::from_str(&content).unwrap();
+            if is_coordinator {
+                content["payload"]["coordinator"] = json!(true);
+            }
+            content.to_string()
+        };
+        let first = content("task-1", "fresh", &[TOOLSET], &auto());
+        let (offer, first) = (offer("task-1"), coordinating(first, true));
         let attempt = offer.attempt.clone();
         executions.offer(offer, first).await.unwrap();
         let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
@@ -435,13 +443,16 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
         if is_cancelled {
             assert!(matches!(report, Report::Cancelled), "{report:?}");
         } else {
-            assert!(matches!(report, Report::Completed { .. }), "{report:?}");
+            assert!(matches!(report, Report::Completed), "{report:?}");
             assert_eq!(said.unwrap(), "found");
-            // The session goes on with these tools, and not without them.
-            for (task, toolsets, goes_on) in
-                [("task-2", &[][..], false), ("task-3", &[TOOLSET], true)]
-            {
+            // The session goes on with these tools, and with neither less nor more.
+            for (task, toolsets, is_coordinator, goes_on) in [
+                ("task-2", &[][..], true, false),
+                ("task-3", &[TOOLSET], false, false),
+                ("task-4", &[TOOLSET], true, true),
+            ] {
                 let content = content(task, "resume", toolsets, &auto());
+                let content = coordinating(content, is_coordinator);
                 executions.offer(self::offer(task), content).await.unwrap();
                 let (message, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
                 let is_claim = matches!(message, Message::Claim { .. });

@@ -23,6 +23,8 @@ pub struct Assignment {
     /// Without it the task begins a session.
     pub resume: Option<SessionRef>,
     pub target: ExecutionTarget,
+    /// The task works beside a writer of the same agent, and only reads its home.
+    pub is_reader: bool,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
     /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
@@ -42,6 +44,7 @@ impl fmt::Debug for Assignment {
             .field("agent", &self.agent)
             .field("resume", &self.resume)
             .field("target", &self.target)
+            .field("is_reader", &self.is_reader)
             .field("time_limit", &self.time_limit)
             .field("coordinator", &self.coordinator)
             .field("has_result", &self.result.is_some())
@@ -138,12 +141,16 @@ impl Assignment {
         };
         for (is_asked, what) in [
             (images.is_some(), "input images"),
-            (home_access.is_some(), "readers of an agent home"),
             (required_skills.is_some(), "skills"),
         ] {
             if is_asked {
                 return Err(missing(what));
             }
+        }
+        let is_reader = home_access.is_some();
+        if is_reader && matches!(session, SessionSelection::Resume { .. }) {
+            let code = DeclineCode::ReaderSessionUnavailable;
+            return Err(never(code, "this device keeps no session of a reader"));
         }
         let Some(instruction) = instruction else {
             unreachable!("only a prepared offer has no instruction")
@@ -159,6 +166,7 @@ impl Assignment {
                 SessionSelection::Fresh {} => None,
             },
             target,
+            is_reader,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             coordinator: coordinator.is_some(),
             result,

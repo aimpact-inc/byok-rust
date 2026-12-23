@@ -14,14 +14,14 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::Executor;
-use byok_kernel::device::Offer;
+use byok_kernel::device::{Execution, Offer};
+use byok_kernel::{AttemptId, Digest, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
     Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{Entry, Journal, SqliteJournal, SqliteMailbox, StoreError};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
@@ -32,6 +32,9 @@ use byok_wire::v9::offer::Instruction;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -45,12 +48,16 @@ const SUBMIT: &str = "submit ";
 /// The begin of a prompt whose rest the agent sends as its message.
 const SEND: &str = "send ";
 const SEND_TOOL: &str = "send_agent_message";
+/// The begin of a prompt whose rest the agent sends while the disk is full.
+const INSIST: &str = "insist ";
 /// The provider key of every task. JSON writes it in another way.
 const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
 const ABSENT: &str = "absent";
+/// A prompt that changes the memory of the agent, from the directory of a reader.
+const REMEMBER: &str = "remember";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
@@ -65,12 +72,51 @@ const MOST_BATCH: usize = 100_000;
 struct Agent {
     descriptor: Descriptor,
     events: Vec<Event>,
+    disk: Disk,
+}
+
+/// A journal that can take no message for a while.
+#[derive(Clone, Debug)]
+struct Disk {
+    journal: SqliteJournal,
+    is_full: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Journal for Disk {
+    async fn executions(&self) -> Result<Vec<Execution>, StoreError> {
+        self.journal.executions().await
+    }
+
+    async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError> {
+        self.journal.load(attempt).await
+    }
+
+    async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
+        if entry.message.is_some() && self.is_full.load(SeqCst) {
+            return Err(StoreError::Conflict);
+        }
+        self.journal.commit(entry).await
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.journal.remove(attempts).await
+    }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.journal.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.journal.keep_session_tools(session, tools).await
+    }
 }
 
 #[derive(Debug)]
 struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
+    cwd: PathBuf,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -90,6 +136,7 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             agent: self.clone(),
             gate: launch.tool_gate,
+            cwd: launch.cwd,
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -130,6 +177,9 @@ impl Control for Playing {
         if text == WAIT {
             return Ok(());
         }
+        if text == REMEMBER {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
             let result: Value = serde_json::from_str(result).unwrap();
@@ -148,6 +198,20 @@ impl Control for Playing {
                 let answer = self.call(&name, SEND_TOOL, json!({ "body": body })).await;
                 assert_eq!(answer["result"]["isError"] == true, is_wrong, "{answer}");
             }
+        }
+        if let Some(body) = text.strip_prefix(INSIST) {
+            let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
+            let send = || self.call(&name, SEND_TOOL, json!({ "body": body }));
+            let is_full = &self.agent.disk.is_full;
+            is_full.store(true, SeqCst);
+            // A client gives up and asks again, and still nothing is stored.
+            for _ in 0..2 {
+                let early = timeout(Duration::from_millis(200), send()).await;
+                assert!(early.is_err(), "{early:?}");
+            }
+            is_full.store(false, SeqCst);
+            let answer = send().await;
+            assert_ne!(answer["result"]["isError"], true, "{answer}");
         }
         let gate = self.gate.clone().filter(|_| text == ASK);
         let pause = Duration::from_secs(u64::from(text == SLOW));
@@ -188,6 +252,10 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
+    fn is_reader(&self, content: &str) -> bool {
+        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    }
+
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
@@ -209,7 +277,10 @@ impl Admission for Admit {
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch,
-            host_approves: prompt == ASK || prompt.starts_with(SUBMIT) || prompt.starts_with(SEND),
+            host_approves: prompt == ASK
+                || [SUBMIT, SEND, INSIST]
+                    .iter()
+                    .any(|begin| prompt.starts_with(begin)),
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
@@ -404,26 +475,27 @@ impl Device {
             .unwrap()
             .recover()
             .await;
+        let disk = Disk {
+            journal: SqliteJournal::open(&path.join("journal")).unwrap(),
+            is_full: Arc::default(),
+        };
         let agent = Agent {
+            disk: disk.clone(),
             descriptor: Descriptor {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
                 provider_key: true,
                 resume: true,
+                read_only: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
             events,
         };
         let workspaces = AgentWorkspaces::new(&homes, Arc::new(Admit(agent)));
-        let journal = SqliteJournal::open(&path.join("journal")).unwrap();
-        let executions = Executions::open(
-            homes,
-            Arc::new(journal),
-            Arc::new(workspaces),
-            outbox.clone(),
-        );
+        let executions =
+            Executions::open(homes, Arc::new(disk), Arc::new(workspaces), outbox.clone());
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
         let host = Arc::new(Host::default());
         let transport = host.clone();
@@ -471,6 +543,15 @@ fn message_egress(most_bytes: usize) -> Value {
     json!({
         "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": most_bytes,
     })
+}
+
+/// The offer of a reader. It begins a session.
+fn read(instruction: &str) -> Value {
+    let mut offer = offer(instruction);
+    offer["session"] = json!({ "mode": "fresh" });
+    offer["egressPolicy"] = policy();
+    offer["homeAccess"] = json!("memory-reader");
+    offer
 }
 
 // --- A task -------------------------------------------------------------------------------------
@@ -687,6 +768,29 @@ async fn a_long_value_of_a_tool_lies_at_the_host() {
     assert_eq!(events.len(), 7);
 }
 
+/// Nothing keeps a reader from it on every runtime, so the Host has to know.
+#[tokio::test(start_paused = true)]
+async fn the_report_of_a_reader_says_whether_the_memory_changed() {
+    let path = json!(["MEMORY.md"]);
+    let changed = json!({ "outcome": "reader-attributed", "paths": path });
+    let unchanged = json!({ "outcome": "unchanged" });
+    let events = || vec![say("Done."), end()];
+    for (prompt, change) in [(REMEMBER, changed), ("go", unchanged)] {
+        let device = Device::start(events()).await;
+        device.host.send("task.offer", &read(prompt));
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        assert_eq!(complete["agentHomeMemoryChange"], change);
+    }
+
+    let device = Device::start(events()).await;
+    device.host.send("task.offer", &read(WAIT));
+    device.host.until("task.started", 1).await;
+    device.host.send("task.cancel", &json!({}));
+    let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    let unmeasured = json!({ "outcome": "unmeasured" });
+    assert_eq!(cancelled["agentHomeMemoryChange"], unmeasured);
+}
+
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
 #[tokio::test(start_paused = true)]
 async fn a_result_that_no_request_can_hold_becomes_a_failure() {
@@ -732,7 +836,10 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
             missing,
         ),
-        (json!({ "homeAccess": "memory-reader" }), missing),
+        (
+            json!({ "homeAccess": "memory-reader" }),
+            "reader_session_unavailable",
+        ),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
@@ -1105,7 +1212,16 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
             "state_conflict",
             MESSAGE_REFUSED,
         ),
+        (
+            "go",
+            done(),
+            20,
+            "Look. Done.",
+            "unreadable",
+            MESSAGE_REFUSED,
+        ),
         ("go", done(), 20, "Look. Done.", "held", "task.cancelled"),
+        ("insist hi", done(), 20, "hi", "accepted", "task.complete"),
         // The message arrives while the agent works, and a refusal ends its work.
         ("send hi", vec![], 20, "hi", "refused", MESSAGE_REFUSED),
         ("send hi", vec![], 20, "hi", "accepted", "task.cancelled"),

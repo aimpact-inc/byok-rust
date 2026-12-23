@@ -12,9 +12,8 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
 use byok_kernel::{AgentId, AttemptId, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
@@ -328,7 +327,7 @@ impl Outbox for Seams {
                 Report::Cancelled => "cancelled",
                 Report::Interrupted => "interrupted",
                 Report::Failed { .. } => "failed",
-                Report::Completed { .. } => "completed",
+                Report::Completed => "completed",
                 Report::Declined { .. } => "declined",
             });
         }
@@ -595,6 +594,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             reply: text.into(),
             usage,
             failure,
+            memory_change: None,
             document: None,
         };
         Some(format!("{:?}", Some(turn)))

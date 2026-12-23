@@ -42,9 +42,8 @@ use crate::executions::{
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_runtime::{Descriptor, FailureClass, SessionRef, ToolCall};
@@ -65,8 +64,9 @@ use byok_wire::v9::lifecycle::{
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
+    TokenCount,
 };
 use byok_wire::v9::{Checked, Envelope, FailureReason, Int, MessageType, Payload, Positive};
 use offer::Stored;
@@ -189,7 +189,12 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let terms = stored.offer.terms();
+        let mut evidence = evidence(Some(terms.agent_ref.clone()));
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -204,7 +209,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -241,7 +246,7 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => cancelled(executor, usage, evidence).into(),
         }
     }
 
@@ -442,7 +447,7 @@ fn protect(
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
     let is_closed = match report {
-        Report::Completed { .. } => false,
+        Report::Completed => false,
         Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
         Report::Declined { reason, .. } => closed_decline(reason).is_some(),
         // They have no reason of their own.
@@ -536,13 +541,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 fn cancelled(
     executor: Option<ClaimedExecutor>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
         reason: None,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
 }
 
@@ -623,7 +628,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, evidence).into())
     } else {
         None
     }
@@ -859,6 +864,13 @@ impl Tasks {
                 let verdict = Verdict::Deny { reason: trouble };
                 self.decided(&attempt, approval, verdict).await?;
             }
+        } else if message_type == MessageType::AgentMessageDisposition {
+            // The task waits for it, and nobody can say that this was a yes.
+            let payload = json.as_ref().and_then(|json| member(json, "payload"));
+            let message = payload.and_then(|payload| string(payload, "messageId"));
+            if let Some(message) = message.and_then(|message| Uuid::new(message).ok()) {
+                self.message_decided(&attempt, &message, false).await?;
+            }
         } else if message_type == MessageType::TaskSteer {
             let id = json.as_ref().and_then(|json| string(json, "id"));
             if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
@@ -908,8 +920,7 @@ impl Tasks {
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+            self.outbox.post(task, cancelled(None, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"

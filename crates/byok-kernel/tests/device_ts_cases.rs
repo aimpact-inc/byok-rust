@@ -3,11 +3,10 @@
 //! purpose, and the test fails when an entry is missing or no longer needed.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Effect, Execution, Input, Message, Offer, Phase, Runner, Verdict, decide,
+    Decision, Effect, Execution, Input, Message, Offer, Phase, Report, Runner, Verdict, decide,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -400,7 +399,7 @@ fn ts_report(terminal: &Value) -> Option<Report> {
     let reason = text(terminal, "reason").unwrap_or_default().to_owned();
     let retryable = is_true(terminal, "retryable");
     Some(match text(terminal, "kind")? {
-        "complete" => Report::Completed { result: result() },
+        "complete" => Report::Completed,
         "failed" => Report::Failed { reason, retryable },
         "declined" => Report::Declined { reason, retryable },
         "cancelled" => Report::Cancelled,
@@ -408,13 +407,9 @@ fn ts_report(terminal: &Value) -> Option<Report> {
     })
 }
 
-fn result() -> Digest {
-    Digest::new("sha256:a").unwrap()
-}
-
 fn describe(report: &Report) -> (&'static str, String, bool) {
     match report {
-        Report::Completed { .. } => ("completed", String::new(), false),
+        Report::Completed => ("completed", String::new(), false),
         Report::Failed { reason, retryable } => ("failed", reason.clone(), *retryable),
         Report::Declined { reason, retryable } => ("declined", reason.clone(), *retryable),
         Report::Cancelled => ("cancelled", String::new(), false),
@@ -558,7 +553,7 @@ fn state_before(case: &Value) -> Option<Execution> {
         seals_output: is_true(&task["offer"], "sealed"),
     });
     let fail = |report: Option<Report>| match report {
-        Some(Report::Completed { result }) => Input::Completed { result },
+        Some(Report::Completed) => Input::Completed,
         Some(Report::Cancelled) => Input::Cancel,
         Some(Report::Failed { reason, retryable } | Report::Declined { reason, retryable }) => {
             Input::Fail { reason, retryable }
@@ -650,10 +645,8 @@ fn input(case: &Value) -> Input {
         "claim.sent" => Input::ClaimAccepted,
         "claim.refused" => Input::ClaimRefused { reason: reason() },
         "runtime.started" => Input::WorkerStarted,
-        "turn.ended" => Input::Completed { result: result() },
-        "terminal.requested" if text(event, "kind") == Some("complete") => {
-            Input::Completed { result: result() }
-        }
+        "turn.ended" => Input::Completed,
+        "terminal.requested" if text(event, "kind") == Some("complete") => Input::Completed,
         "terminal.close" if is_true(event, "ok") => Input::WorkerStopped,
         "terminal.close" => Input::StopFailed,
         "approval.requested" => Input::ApprovalRequested(approval()),

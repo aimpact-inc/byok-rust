@@ -11,6 +11,7 @@ pub mod home;
 pub mod http;
 pub mod identity;
 pub mod mailbox;
+mod memory;
 pub mod providers;
 pub mod restart;
 pub mod runtimes;

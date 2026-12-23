@@ -6,8 +6,7 @@
 //! not happen and no later effect may run. When a crash cuts the later effects off,
 //! [`Input::Recover`] asks again for those that are still due. It never starts a worker.
 
-use crate::attempt::{Command, Report};
-use crate::{AgentId, ApprovalId, AttemptId, Digest, Executor, InstallationId, MessageId};
+use crate::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use serde::{Deserialize, Serialize};
 
 /// Approval requests of one execution that can wait behind the one that the Host sees.
@@ -62,6 +61,26 @@ pub enum Phase {
     Ending(Ending),
     /// The coordinator answered the report, and no process of the worker is left.
     Ended { report: Report },
+}
+
+/// How the execution ended, as this device tells the coordinator. The result of the work is not in
+/// it: the device stores the encoded report beside the state and sends exactly those bytes. Only the
+/// coordinator has a digest of the result, that of the bytes which arrived.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Report {
+    Completed,
+    Failed {
+        reason: String,
+        retryable: bool,
+    },
+    Declined {
+        reason: String,
+        retryable: bool,
+    },
+    Cancelled,
+    /// The daemon restarted and cannot prove what the runtime did. Never retryable.
+    Interrupted,
 }
 
 /// The runtime that admission chose.
@@ -144,10 +163,7 @@ pub enum Input {
     /// The agent has a message for the Host. The device persists its content with this decision.
     Say(MessageId),
     /// Not before the Host has accepted what the agent said.
-    Completed {
-        /// In an execution that seals its output, the content behind this digest is sealed too.
-        result: Digest,
-    },
+    Completed,
     /// Proof that every process of the worker has ended, in answer to [`Effect::StopWorker`]. A
     /// worker that dies by itself is a [`Input::Fail`] first, and its end is proven after that.
     WorkerStopped,
@@ -270,24 +286,6 @@ pub enum Message {
         /// without content.
         sealed: bool,
     },
-}
-
-impl Message {
-    /// What the message asks of the coordinator. `None` for one that is for the product.
-    pub fn command(self, by: InstallationId) -> Option<Command> {
-        match self {
-            Self::Claim { executor } => Some(Command::Claim { by, executor }),
-            Self::Start => Some(Command::Start { by }),
-            Self::Say(_) => None,
-            Self::Settle {
-                executor, report, ..
-            } => Some(Command::Settle {
-                by,
-                executor,
-                report,
-            }),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,7 +463,7 @@ impl Execution {
         }
     }
 
-    fn completed(&self, result: Digest) -> Decision {
+    fn completed(&self) -> Decision {
         if !matches!(self.phase, Phase::Running { .. }) {
             return refuse(self.not_running(), []);
         }
@@ -476,7 +474,7 @@ impl Execution {
         {
             return refuse(Refusal::MessageOpen, []);
         }
-        self.end(Report::Completed { result }, self.offer.seals_output, [])
+        self.end(Report::Completed, self.offer.seals_output, [])
     }
 
     fn say(&self, message: MessageId) -> Decision {
@@ -823,7 +821,7 @@ impl Ending {
             .clone()
             .map(|executor| Message::Claim { executor });
         let (claim, start) = match &self.report {
-            Report::Completed { .. } => (claim, Some(Message::Start)),
+            Report::Completed => (claim, Some(Message::Start)),
             Report::Failed { .. } => (claim, None),
             Report::Declined { .. } | Report::Cancelled | Report::Interrupted => (None, None),
         };
@@ -880,7 +878,7 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::Unsealable => execution.unsealable(),
         Input::WorkerStarted => execution.worker_started(),
         Input::Say(message) => execution.say(message),
-        Input::Completed { result } => execution.completed(result),
+        Input::Completed => execution.completed(),
         Input::WorkerStopped => execution.worker_stopped(),
         Input::StopFailed => execution.stop_failed(),
         Input::ApprovalRequested(approval) => execution.approval_requested(approval),
@@ -921,7 +919,7 @@ fn unknown(input: Input) -> Decision {
         | Input::Unsealable
         | Input::WorkerStarted
         | Input::Say(_)
-        | Input::Completed { .. }
+        | Input::Completed
         | Input::WorkerStopped
         | Input::StopFailed
         | Input::DeviceDecided { .. }

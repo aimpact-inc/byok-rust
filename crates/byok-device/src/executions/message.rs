@@ -22,8 +22,14 @@ const DESCRIPTION: &str = "Send the one message of this task that its user reads
 pub(crate) struct SendMessage {
     at: At,
     most_bytes: usize,
-    said: Mutex<Option<String>>,
+    said: Mutex<Option<Said>>,
     grant: (GrantHolder, Grant),
+}
+
+struct Said {
+    body: String,
+    /// Tells when the journal has it. `None` after that.
+    pending: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Deserialize)]
@@ -47,8 +53,13 @@ impl SendMessage {
 
     /// Sends the answer of the agent, when it has not sent anything itself. Close the server first.
     pub async fn or(&self, answer: &str) -> Result<(), String> {
-        if self.said.lock().await.is_some() {
-            return Ok(());
+        {
+            let mut said = self.said.lock().await;
+            // A failure says that there is no message.
+            let _ = stored(&mut said).await;
+            if said.is_some() {
+                return Ok(());
+            }
         }
         let answer = answer.trim();
         if answer.is_empty() {
@@ -61,8 +72,10 @@ impl SendMessage {
     /// Returns when the journal has the message.
     async fn say(&self, body: String) -> Result<(), String> {
         let mut said = self.said.lock().await;
+        // Of an earlier call that nobody waited for. If it failed, this one takes its place.
+        let _ = stored(&mut said).await;
         if let Some(first) = &*said {
-            return if *first == body {
+            return if first.body == body {
                 Ok(())
             } else {
                 Err("a message was sent already, and it cannot change".into())
@@ -78,19 +91,34 @@ impl SendMessage {
         let Ok(id) = MessageId::new(Uuid::new_v4().to_string()) else {
             unreachable!("a UUID is not empty")
         };
+        let (acknowledge, pending) = oneshot::channel();
         // First, because the message goes out even when nobody waits for this call any more.
-        *said = Some(body.clone());
-        let (acknowledge, stored) = oneshot::channel();
+        *said = Some(Said {
+            body: body.clone(),
+            pending: Some(pending),
+        });
         self.at.give(Given {
             body: Some(body),
             acknowledge: Some(acknowledge),
             ..Input::Say(id).into()
         });
-        stored.await.map_err(|_| {
-            *said = None;
-            "the task is over, or the Host cannot take the message, so it was not sent".to_owned()
-        })
+        stored(&mut said).await
     }
+}
+
+/// Waits until the journal has the message, or nobody will store it any more. When the caller goes
+/// away, the next one waits on.
+async fn stored(said: &mut Option<Said>) -> Result<(), String> {
+    let Some(first) = said else { return Ok(()) };
+    let Some(pending) = &mut first.pending else {
+        return Ok(());
+    };
+    if pending.await.is_ok() {
+        first.pending = None;
+        return Ok(());
+    }
+    *said = None;
+    Err("the task is over, or the Host cannot take the message, so it was not sent".into())
 }
 
 #[async_trait]
