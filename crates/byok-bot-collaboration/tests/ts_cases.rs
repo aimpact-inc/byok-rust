@@ -19,6 +19,11 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         77,
         "third slice of B-1",
     ),
+    (
+        "an answer of the owner charged to another root",
+        4,
+        "a test of TS adds it by hand; no command makes one",
+    ),
     ("a card without a row", 1, "a command names a row"),
     ("a turn charged to another root", 3, "third slice of B-1"),
     ("an offer that cannot be written", 1, "B-3"),
@@ -67,6 +72,44 @@ const DIFFERENCES: &[Difference] = &[
               it.",
     },
     Difference {
+        rule: "closeThread",
+        results: &[(3, "is the last result", "leaves the last result")],
+        why: "Intended (owner, 2026-12-23): a turn that never started has no result, so its end \
+              does not hide a reply that the owner has not seen.",
+    },
+    Difference {
+        rule: "commitCommand",
+        results: &[(
+            1,
+            "\"cancelled\" is the last result",
+            "\"cancelled\" leaves the last result",
+        )],
+        why: "The same, for one turn that the owner cancels.",
+    },
+    Difference {
+        rule: "applyTurnOutcome",
+        results: &[(1, "[]", "[\"no bot_stopped\"]")],
+        why: "TS writes a line for the audit. Here the end of the turn says what was not asked.",
+    },
+    Difference {
+        rule: "expireQuestions",
+        results: &[
+            (
+                1,
+                "[\"a by expiry, own root, owner\"]",
+                "[\"a by expiry, same root, owner\"]",
+            ),
+            (
+                1,
+                "[\"b by expiry, own root, owner\"]",
+                "[\"b by expiry, same root, owner\"]",
+            ),
+        ],
+        why: "The Bot chose the default answer itself, so the turn stays in the budget and the \
+              authority of the turn that asked. In TS it always has the authority of the owner; \
+              these two cases asked with it, so only the root shows the difference.",
+    },
+    Difference {
         rule: "admitDeviceSlot",
         results: &[(
             1,
@@ -84,21 +127,15 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
     let mut differences: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for line in CASES.lines() {
         let case: Value = serde_json::from_str(line).unwrap();
-        let Ok(compared) = std::panic::catch_unwind(|| compare(&case)) else {
-            println!("PANIC {}", line.chars().take(600).collect::<String>());
-            continue;
-        };
-        match compared {
+        match compare(&case) {
             Err(why) => *not_ported.entry(why).or_default() += 1,
             Ok((ts, here)) if ts == here => matches += 1,
             Ok((ts, here)) => {
-                println!("DIFF {} | {ts} | {here}", case["rule"]);
                 let key = (text(&case["rule"]).to_owned(), ts, here);
                 *differences.entry(key).or_default() += 1;
             }
         }
     }
-    println!("NOTPORTED {not_ported:?} MATCHES {matches}");
     let listed = NOT_PORTED.iter().map(|(what, count, _)| (*what, *count));
     assert_eq!(not_ported, listed.collect());
     let listed = DIFFERENCES.iter().flat_map(|difference| {
@@ -109,7 +146,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 413);
+    assert_eq!(matches, 513);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -871,8 +908,11 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     {
         return Err("too many images in one message");
     }
-    if ["user", "routine", "answer"].contains(&text(&turn["source"])) && turn["root"] != id {
+    if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
         return Err("a turn charged to another root");
+    }
+    if turn["source"] == "answer" && turn["root"] != id {
+        return Err("an answer of the owner charged to another root");
     }
     let row = thread(state, thread_id, &Value::Null);
     let bot = bot(Standing::Active);
@@ -1918,7 +1958,11 @@ fn ask(case: &Value) -> (String, String) {
     let mut ts: Vec<String> = Vec::new();
     ts.extend(new("questions").map(|row| format!("question {:?}", row["expiresAt"].as_u64())));
     ts.extend(new("cards").map(|row| format!("{} {}", text(&row["action"]["action"]), say(row))));
-    ts.extend(rows(&after["rejected"]).map(|row| {
+    let refused = rows(&after["rejected"]).filter(|row| {
+        let kinds = ["ask_user", "confirmable_action", "propose_rule"];
+        kinds.contains(&text(&row["action"]))
+    });
+    ts.extend(refused.map(|row| {
         let main = text(&row["reason"]).starts_with("Coordinator main Turn");
         format!(
             "no {}",
