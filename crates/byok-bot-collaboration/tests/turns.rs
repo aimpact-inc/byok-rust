@@ -276,6 +276,8 @@ struct Stage {
     seen: u64,
     /// What the device does with the introduction of a Bot. `None` when it never answers.
     takes: Option<HomeProjectionOutcome>,
+    /// The device lost the introductions, and nobody knows.
+    has_lost: bool,
 }
 
 impl Stage {
@@ -298,6 +300,7 @@ impl Stage {
             messages: 0,
             seen: 0,
             takes: Some(HomeProjectionOutcome::Applied),
+            has_lost: false,
         };
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
@@ -469,6 +472,11 @@ impl Stage {
         });
         if let Some(document) = document {
             said["document"] = document;
+        }
+        let agent = &of.offer.terms().agent_ref;
+        let home = self.home(agent.agent_id.as_str()).await.unwrap();
+        if home.revision().to_string() == agent.profile_revision.as_str() && !self.has_lost {
+            said["agentHomeProjection"] = support::had(&home, &tenant());
         }
         let result = Digest::new("sha256:a").unwrap();
         let report = Report::Completed { result };
@@ -644,6 +652,27 @@ async fn a_new_session_in_place_of_a_lost_one_was_told_what_it_was_told() {
     assert!(third.text().contains("# State of the Host"));
 }
 
+#[tokio::test]
+async fn a_device_that_lost_the_introduction_gets_it_again() {
+    let mut stage = Stage::new().await;
+    let turn = stage.say("one").await;
+    let first = stage.offer().await;
+    let before = stage.introduction().await;
+    stage.has_lost = true;
+    stage.complete(&first, "answer one", "s1", None).await;
+    assert!(is_success(stage.ending(&turn).await));
+    stage.has_lost = false;
+    for session in [None, Some("s2")] {
+        stage.say("and?").await;
+        let next = stage.offer().await;
+        assert_eq!(next.session(), session);
+        let home = stage.introduction().await;
+        assert!(home.is_there() && home.revision() > before.revision());
+        assert_eq!(home.text(), before.text());
+        stage.complete(&next, "good", "s2", None).await;
+    }
+}
+
 async fn starts_again(said: Value) {
     let mut stage = Stage::new().await;
     stage.say("one").await;
@@ -701,14 +730,22 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
     stage.complete(&first, "answer one", "s1", None).await;
     assert!(is_success(stage.ending(&turn).await));
 
-    let profile = Profile {
+    let mut profile = Profile {
         bot: BotId::new("bot").unwrap(),
         owner: owner(),
         name: "Ada".into(),
-        instructions: "Be long.".into(),
+        instructions: "x".repeat(65_536),
     };
     let described = stage.host().describe(&tenant(), &owner(), &profile).await;
-    described.unwrap();
+    assert!(matches!(described, Err(Error::Unfit(_))), "{described:?}");
+    profile.instructions = "Be long.".into();
+    // The product looks for a place for the next turn at this moment.
+    let (host, new) = (stage.host(), profile.clone());
+    let describes = async move {
+        let described = host.describe(&tenant(), &owner(), &new).await;
+        described.unwrap();
+    };
+    *stage.meanwhile.lock().unwrap() = Some(Box::pin(describes));
     stage.takes = Some(HomeProjectionOutcome::Stale);
     stage.say("two").await;
     assert!(stage.offers().await.is_empty());
@@ -941,14 +978,14 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let other = PersonId::new("other").unwrap();
     let said = said(main_thread(), "m", "text");
     let refused = stage.host().say(&tenant(), &other, said, 1).await;
-    let refused = matches!(refused, Err(Error::Refused(Refusal::NotTheOwner)));
+    let refused = matches!(refused, Err(Error::NotFound));
     assert!(refused);
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
     let host = stage.host();
     let read = host.answers(&tenant(), &other, &main_thread(), 9).await;
-    assert!(matches!(read, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(read, Err(Error::NotFound)));
 }
 
 impl Stage {
@@ -1065,7 +1102,7 @@ async fn a_forwarded_reply_has_the_words_that_the_host_stored() {
     };
     let other = PersonId::new("other").unwrap();
     let refused = stage.command(&other, forward("other")).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.command(&owner(), forward("owner")).await.unwrap();
     let next = stage.offer().await;
     assert!(next.text().contains("what the Bot said"));
@@ -1145,7 +1182,7 @@ async fn an_action_happens_once_as_the_owner_saw_it() {
     let draft = action.draft.clone();
     let other = PersonId::new("other").unwrap();
     let refused = stage.decide(&other, &card).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.decide(&owner(), &card).await.unwrap();
     let approved = stage.advance().await;
     assert_eq!(approved.len(), 1);

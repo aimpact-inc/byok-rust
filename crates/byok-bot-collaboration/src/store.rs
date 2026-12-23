@@ -34,6 +34,7 @@ use byok_store::runs::{
     self, JoinError, RowChange, RowCheck, RunError, RunStore, WakingRow, write_rows,
 };
 use byok_store::{Applied, StoreError};
+use byok_wire::v9::PayloadError;
 use byok_wire::v9::offer::Offer as WireOffer;
 use rows::{
     Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
@@ -59,6 +60,8 @@ pub enum Error {
     /// See [`Call::basis`].
     #[error("a row changed that the caller had read")]
     Outdated,
+    #[error("no device takes the instructions of this Bot: {0}")]
+    Unfit(#[from] PayloadError),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -79,6 +82,7 @@ impl From<Error> for StoreError {
             | Error::IdTaken
             | Error::InvalidId
             | Error::Outdated
+            | Error::Unfit(_)
             | Error::Refused(_)
             | Error::Run(_)
             | Error::Blob(_)

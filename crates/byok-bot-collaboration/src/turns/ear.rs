@@ -19,7 +19,7 @@ use byok_host::extensions::{NotOffered, Registry};
 use byok_host::runs::{Added, Followed, Follower, Home};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
-use byok_store::runs::{Place as Index, RowChange, RunStore};
+use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
 use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
@@ -201,6 +201,8 @@ pub(super) async fn answers(
 /// What the message of a turn is made of.
 pub(super) struct Context {
     pub profile: Profile,
+    /// Nobody described the Bot anew since.
+    pub profile_is: RowCheck,
     role: Role,
     /// `None` when this version cannot say it.
     pub request: Option<String>,
@@ -219,9 +221,15 @@ impl Context {
         thread: &Thread,
         turn: &Turn,
     ) -> Result<Self, StoreError> {
-        let (profile, _) = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
-        let profile =
-            profile.ok_or_else(|| StoreError::Backend("a Bot without a profile".into()))?;
+        let loaded = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
+        let (Some(profile), Some(revision)) = loaded else {
+            return Err(StoreError::Backend("a Bot without a profile".into()));
+        };
+        let profile_is = RowCheck {
+            area: Profile::AREA.into(),
+            key: Record::key(&profile),
+            revision,
+        };
         let cause = match &turn.source {
             Source::Answer { question } => {
                 let (text, _) = load(store, tenant, question.as_str()).await?;
@@ -265,6 +273,7 @@ impl Context {
         });
         Ok(Self {
             profile,
+            profile_is,
             role: if thread.is_main() {
                 Role::Main
             } else {
@@ -509,6 +518,7 @@ impl Listener for Ear {
                 }
             }
         }
+        rows.extend(lost_home(&ended).await?);
         let refused = is_refused.then(|| Item::Refused(ended.turn.id.clone()));
         rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
         let text = match heard {
@@ -679,6 +689,30 @@ impl Ear {
         };
         Ok(Some(heard))
     }
+}
+
+/// Makes the Host introduce the Bot again when the device did not give the introduction to this
+/// run. The next turn has it then, in a new session.
+async fn lost_home(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
+    let Followed {
+        store, tenant, now, ..
+    } = ended.step;
+    let Some(Payload::TaskComplete(complete)) = ended.step.said else {
+        return Ok(None);
+    };
+    let evidence = match &**complete {
+        Complete::Plain(complete) => &complete.evidence,
+        Complete::Sealed(complete) => &complete.evidence,
+    };
+    let agent = store::agent(ended.bot.id())?;
+    let Some((home, check)) = Home::load(store, tenant, &ended.running.device, &agent).await?
+    else {
+        return Ok(None);
+    };
+    let offer = offer(ended).await?;
+    let had = evidence.home_projection.as_ref();
+    let lost = home.lost(tenant, &check, &offer.terms().agent_ref, had, now);
+    lost.map_err(backend)
 }
 
 /// The news in the message of this turn.

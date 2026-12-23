@@ -485,6 +485,8 @@ stateDiagram-v2
 
 agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把它用 `agent.home.projection` 先送到设备，设备存好以后用 `PUT /byok/agent-home-projections/{请求}/completion` 回一次，之后每个 Run 都带着它。说明存成一行，mailbox 里的消息只指向这一行，所以没被读过的旧说明不会再送。修订号只增不减，也不小于时钟，Host 丢了数据也不会落后于设备。`Follower::home` 和这次回答在同一次提交里写自己的行。
 
+设备在 hello 里没有报 `agent-home-projection` 时不送，因为旧程序读不懂这条消息，会一直停在它前面。还没有发过 hello 的设备照常送。Run 完成时设备会报它带着哪份说明，和 offer 里的对不上就用 `Home::lost` 记下，下一次重新送。
+
 | 路径 | 谁调用 | 凭证 |
 | --- | --- | --- |
 | `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |

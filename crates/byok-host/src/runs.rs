@@ -17,7 +17,7 @@ mod work;
 
 pub use artifacts::Made;
 pub(crate) use artifacts::NotKept;
-pub use homes::{Home, HomeError, NotTaken};
+pub use homes::{Home, HomeError, NotTaken, fits};
 pub use readers::UnknownBlob;
 pub use work::Work;
 
