@@ -1217,6 +1217,8 @@ async fn a_question_of_a_sealed_task_goes_out_sealed_or_not_at_all() {
     let mut received = line.received().into_iter();
     assert!(received.all(|it| it.message_type() != MessageType::TaskAwaitApproval));
     assert_silent(&line);
+}
+
 // A device that is killed --------------------------------------------------------------------------
 
 const DIRECTORY: &str = "BYOK_TEST_MEMBER_DIRECTORY";
