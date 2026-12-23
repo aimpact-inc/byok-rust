@@ -78,11 +78,12 @@ impl Stage {
         self.0.join(name)
     }
 
-    /// Adds a line that survives a kill.
+    /// Adds a line that survives a kill. It goes out in one write, so that no kill leaves a part.
     fn note(&self, file: &str, line: &str) {
         let path = self.path(file);
         let mut file = OpenOptions::new().create(true).append(true).open(path);
-        writeln!(file.as_mut().unwrap(), "{line}").unwrap();
+        let line = format!("{line}\n");
+        file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
     }
 
     fn notes(&self, file: &str) -> Vec<String> {

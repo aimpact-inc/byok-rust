@@ -1,4 +1,4 @@
-use super::{Answer, Lost, Receiver, Transport, Trouble, pause};
+use super::{Answer, Lost, Post, Receiver, Transport, Trouble, pause};
 use byok_store::{Mailbox, Waiting};
 use byok_wire::v9::Envelope;
 use byok_wire::v9::http::{
@@ -10,13 +10,14 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
-/// The limits of the Host on one request: `MAX_MESSAGES_PER_BATCH` and
-/// `MESSAGES_SEND_MAX_BODY_BYTES` of `http-api.ts`, without the frame around the messages.
-const MOST_MESSAGES: usize = 256;
-const MOST_BYTES: usize = 2 * 1024 * 1024 - r#"{"messages":[]}"#.len();
+const MOST_MESSAGES: usize = MessagesSendRequest::MAX_MESSAGES;
+/// Without the frame around the messages.
+const MOST_BYTES: usize = MessagesSendRequest::MAX_BODY - r#"{"messages":[]}"#.len();
 
 pub(super) struct Outbox {
+    /// Only for reading.
     store: Arc<dyn Mailbox>,
+    post: Post,
     changed: Arc<Notify>,
     trouble: Trouble,
     /// Up to this position every message goes out in a request of its own.
@@ -38,9 +39,15 @@ impl fmt::Debug for Outbox {
 }
 
 impl Outbox {
-    pub fn new(store: Arc<dyn Mailbox>, changed: Arc<Notify>, trouble: Trouble) -> Self {
+    pub fn new(
+        store: Arc<dyn Mailbox>,
+        post: Post,
+        changed: Arc<Notify>,
+        trouble: Trouble,
+    ) -> Self {
         Self {
             store,
+            post,
             changed,
             trouble,
             alone: 0,
@@ -97,23 +104,26 @@ impl Outbox {
     }
 
     async fn answered(&mut self, waiting: &[Waiting], answers: &[Answer], receiver: &dyn Receiver) {
-        for (Waiting { letter, .. }, answer) in waiting.iter().zip(answers) {
+        for Waiting { letter, .. } in waiting {
             self.refused.remove(&letter.lane);
-            // The receiver hears of it first. When the device dies here, it hears of it again.
-            match Envelope::decode(&letter.body) {
-                Ok(envelope) => {
-                    if let Answer::Rejected(reason) = answer {
-                        let name = envelope.message_type().as_str();
-                        let reason = reason.as_str();
-                        self.trouble
-                            .say(format!("the Host rejected a {name}: {reason}"));
-                    }
-                    receiver.answered(&envelope, *answer);
-                }
-                Err(error) => self.trouble.say(error),
-            }
         }
-        self.remove(waiting).await;
+        let tell = || {
+            for (Waiting { letter, .. }, answer) in waiting.iter().zip(answers) {
+                match Envelope::decode(&letter.body) {
+                    Ok(envelope) => {
+                        if let Answer::Rejected(reason) = answer {
+                            let name = envelope.message_type().as_str();
+                            let reason = reason.as_str();
+                            self.trouble
+                                .say(format!("the Host rejected a {name}: {reason}"));
+                        }
+                        receiver.answered(&envelope, *answer);
+                    }
+                    Err(error) => self.trouble.say(error),
+                }
+            }
+        };
+        self.post.remove(waiting, tell).await;
     }
 
     async fn refused(&mut self, waiting: &[Waiting]) {
@@ -130,14 +140,7 @@ impl Outbox {
         let refused = Refused { tries, until };
         self.refused.insert(letter.lane.clone(), refused);
         if letter.droppable {
-            self.remove(waiting).await;
-        }
-    }
-
-    async fn remove(&self, waiting: &[Waiting]) {
-        let positions: Vec<u64> = waiting.iter().map(|waiting| waiting.position).collect();
-        while let Err(error) = self.store.remove(&positions).await {
-            self.trouble.again(error).await;
+            self.post.remove(waiting, || ()).await;
         }
     }
 }

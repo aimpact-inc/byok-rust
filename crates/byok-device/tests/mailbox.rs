@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use byok_device::executions::Unacknowledged;
 use byok_device::mailbox::{
-    Answer, Connection, Halt, Incoming, Lost, Post, READ_AHEAD, Receiver, Transport,
+    Answer, Connection, Halt, Incoming, Lost, MOST_LIVE_BYTES, Post, Receiver, Transport,
 };
 use byok_store::{Letter, Mailbox, SqliteMailbox, StoreError, Waiting};
 use byok_wire::v9::http::{
@@ -15,7 +15,7 @@ use byok_wire::v9::http::{
 };
 use byok_wire::v9::{Count, Envelope, MessageType};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -136,7 +136,7 @@ impl Transport for Host {
         let _open = Open(&self.polling);
         let cursor = query.cursor.unwrap().get() as u64;
         let after = query.after_seq.map_or(cursor, |after| after.get() as u64);
-        assert!(after >= cursor && after - cursor <= READ_AHEAD);
+        assert!(after >= cursor && after - cursor <= EventsPollQuery::MAX_AHEAD);
         let planned = {
             let mut state = self.state();
             state.polls.push((cursor, after));
@@ -199,6 +199,11 @@ impl Transport for Host {
 struct Flaky {
     store: SqliteMailbox,
     fails: AtomicBool,
+    /// Nothing can be written.
+    full: AtomicBool,
+    /// The bytes of the droppable letters that were written.
+    live_bytes: AtomicU64,
+    taker: Arc<Taker>,
 }
 
 impl Flaky {
@@ -223,6 +228,12 @@ impl Mailbox for Flaky {
         most_droppable: u64,
     ) -> Result<usize, StoreError> {
         self.check()?;
+        if self.full.load(Ordering::Relaxed) {
+            return Err(StoreError::Backend("full".into()));
+        }
+        let live = letters.iter().filter(|letter| letter.droppable);
+        let bytes = live.map(|letter| letter.body.len() as u64).sum();
+        self.live_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.store.commit(letters, cursor, most_droppable).await
     }
 
@@ -238,6 +249,15 @@ impl Mailbox for Flaky {
 
     async fn remove(&self, positions: &[u64]) -> Result<(), StoreError> {
         self.check()?;
+        for Waiting { position, letter } in
+            self.store.waiting(&BTreeSet::new(), 999, 1 << 30).await?
+        {
+            if positions.contains(&position) && !letter.droppable {
+                let answers = self.taker.answers.lock().unwrap();
+                let heard = answers.iter().any(|(id, _)| *id == number(&letter.id));
+                assert!(heard, "removed before the receiver heard");
+            }
+        }
         self.store.remove(positions).await
     }
 }
@@ -253,8 +273,12 @@ struct Taker {
     released: Notify,
     /// These calls fail so often.
     failing: Mutex<BTreeMap<u64, usize>>,
+    /// These calls panic once.
+    panicking: Mutex<BTreeSet<u64>>,
     unreadable: Mutex<Vec<(MessageType, Option<String>)>>,
     answers: Mutex<Vec<(u64, Answer)>>,
+    /// Sent when the Host has rejected a message.
+    again: Mutex<Option<(Post, String)>>,
 }
 
 #[async_trait]
@@ -278,6 +302,8 @@ impl Receiver for Taker {
         while self.slow.lock().unwrap().contains(&seq) {
             self.released.notified().await;
         }
+        let panics = self.panicking.lock().unwrap().remove(&seq);
+        assert!(!panics, "planned");
         if let Some(times) = self.failing.lock().unwrap().get_mut(&seq)
             && *times > 0
         {
@@ -289,6 +315,12 @@ impl Receiver for Taker {
     }
 
     fn answered(&self, message: &Envelope, answer: Answer) {
+        if let (Answer::Rejected(_), Some((post, message))) = (answer, &*self.again.lock().unwrap())
+        {
+            post.send(message.clone()).unwrap();
+            // Whatever does not wait for the end of this call happens now.
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let answer = (number(message.id()), answer);
         self.answers.lock().unwrap().push(answer);
     }
@@ -298,6 +330,7 @@ struct Device {
     directory: TempDir,
     host: Arc<Host>,
     taker: Arc<Taker>,
+    store: Arc<Flaky>,
     post: Post,
     running: JoinHandle<Halt>,
 }
@@ -310,16 +343,21 @@ impl Device {
 
     async fn start_in(directory: TempDir, host: Arc<Host>, taker: Arc<Taker>) -> Self {
         let store = SqliteMailbox::open(&directory.path().join("mailbox")).unwrap();
-        let fails = AtomicBool::new(true);
-        let (post, connection) = Connection::open(Arc::new(Flaky { store, fails }))
-            .await
-            .unwrap();
+        let store = Arc::new(Flaky {
+            store,
+            fails: AtomicBool::new(true),
+            full: AtomicBool::default(),
+            live_bytes: AtomicU64::default(),
+            taker: taker.clone(),
+        });
+        let (post, connection) = Connection::open(store.clone()).await.unwrap();
         let (transport, receiver) = (host.clone(), taker.clone());
         let running = tokio::spawn(async move { connection.run(&*transport, receiver).await });
         Self {
             directory,
             host,
             taker,
+            store,
             post,
             running,
         }
@@ -458,6 +496,9 @@ async fn a_message_that_takes_long_does_not_stop_the_next_and_does_not_start_aga
     let taker = Taker::default();
     taker.slow.lock().unwrap().insert(2);
     let device = Device::start(host, taker).await;
+    device
+        .until("the first is acknowledged", || device.acknowledged() == 1)
+        .await;
     // A new session reads everything after the cursor again.
     device.host.state().losses.push_back((false, away()));
     device
@@ -471,6 +512,7 @@ async fn a_message_that_takes_long_does_not_stop_the_next_and_does_not_start_aga
         .await;
     assert_eq!(device.acknowledged(), 1);
     assert_eq!(device.host.state().connects.len(), 2);
+    assert!(device.host.state().polls.contains(&(1, 1)));
 
     device.taker.slow.lock().unwrap().clear();
     device.taker.released.notify_waiters();
@@ -522,17 +564,39 @@ async fn a_page_that_contradicts_itself_has_no_effect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_page_that_ends_far_after_its_last_message_does_not_end_the_polls() {
+    let host = Host::default();
+    let far = 2 + EventsPollQuery::MAX_AHEAD;
+    let left_out = page(&[&approve(1)], &far.to_string());
+    host.state().pages.push_back(Ok(left_out));
+    let device = Device::start(host, Taker::default()).await;
+    sleep(HOLD).await;
+    device.host.post(far + 1, approve(far + 1));
+    device
+        .until("the next is acknowledged", || {
+            device.acknowledged() == far + 1
+        })
+        .await;
+    assert_eq!(device.taken(), [1, far + 1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_device_reads_only_so_far_ahead_and_loses_nothing_there() {
-    let last = READ_AHEAD + 500;
+    let last = EventsPollQuery::MAX_AHEAD + 500;
     let host = Host::default();
     host.state().mail = (1..=last).map(|seq| (seq, approve(seq))).collect();
     let taker = Taker::default();
     taker.slow.lock().unwrap().insert(1);
+    // It comes again after that.
+    taker.panicking.lock().unwrap().insert(1);
     let device = Device::start(host, taker).await;
     // The Host checks every poll.
     sleep(HOLD * 3).await;
     let taken = device.taken().len() as u64;
-    assert!((READ_AHEAD - 1..last - 1).contains(&taken), "{taken}");
+    assert!(
+        (EventsPollQuery::MAX_AHEAD - 1..last - 1).contains(&taken),
+        "{taken}"
+    );
 
     device.taker.slow.lock().unwrap().clear();
     device.taker.released.notify_waiters();
@@ -592,9 +656,13 @@ async fn a_message_to_the_host_goes_out_with_the_same_bytes_until_it_is_answered
 }
 
 #[tokio::test(start_paused = true)]
-async fn progress_that_the_host_cannot_take_does_not_hold_the_end_of_its_task() {
+async fn a_live_message_that_the_host_cannot_take_does_not_hold_the_end_of_its_task() {
     // The Host says which message it cannot read, or only that it cannot take the request.
-    for whole in [false, true] {
+    for (live, whole) in [
+        ("task.progress", false),
+        ("task.progress", true),
+        ("agent.message.draft", true),
+    ] {
         let host = Host::default();
         let bad = BTreeSet::from([2]);
         if whole {
@@ -604,9 +672,9 @@ async fn progress_that_the_host_cannot_take_does_not_hold_the_end_of_its_task() 
         }
         let device = Device::start(host, Taker::default()).await;
         let messages = [
-            report("task.progress", 1, "task-1"),
-            report("task.progress", 2, "task-1"),
-            report("task.progress", 3, "task-1"),
+            report(live, 1, "task-1"),
+            report(live, 2, "task-1"),
+            report(live, 3, "task-1"),
             report("task.complete", 4, "task-1"),
             report("task.complete", 5, "task-2"),
         ];
@@ -630,6 +698,62 @@ async fn progress_that_the_host_cannot_take_does_not_hold_the_end_of_its_task() 
         let rejected = (2, Answer::Rejected(RefusalReason::PayloadInvalid));
         assert_eq!(answers.contains(&rejected), !whole);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_latest_live_messages_wait_for_the_host_and_for_the_disk() {
+    for full in [false, true] {
+        let device = Device::start(Host::default(), Taker::default()).await;
+        device.host.state().losses = vec![(false, away()); 1000].into();
+        device.store.full.store(full, Ordering::Relaxed);
+        let mut messages = vec![report("task.started", 0, "task-1")];
+        // Eight of them fit.
+        let payload = format!(r#""{}""#, "x".repeat(MOST_LIVE_BYTES as usize / 8 - 1000));
+        for id in 1..=20 {
+            let name = ["task.progress", "agent.message.draft"][id as usize % 2];
+            messages.push(frame(name, id, "task-1", None, &payload));
+        }
+        messages.push(report("task.complete", 21, "task-1"));
+        for message in &messages {
+            device.post.send(message.clone()).unwrap();
+            sleep(Duration::from_secs(1)).await;
+        }
+        device.store.full.store(false, Ordering::Relaxed);
+        device.host.state().losses.clear();
+        device
+            .until("the end is received", || {
+                device.received().last() == messages.last()
+            })
+            .await;
+        messages.drain(1..=12);
+        assert!(device.received() == messages, "{full}");
+        let live_bytes = device.store.live_bytes.load(Ordering::Relaxed);
+        assert_eq!(live_bytes <= MOST_LIVE_BYTES, full);
+    }
+}
+
+/// On two threads, because the receiver and the writer of the store work at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_the_receiver_sends_again_at_its_answer_goes_out_again() {
+    let host = Host::default();
+    host.state().rejects.insert(1);
+    let device = Device::start(host, Taker::default()).await;
+    let message = report("task.complete", 1, "task-1");
+    *device.taker.again.lock().unwrap() = Some((device.post.clone(), message.clone()));
+    device.post.send(message.clone()).unwrap();
+    let waited = timeout(Duration::from_secs(60), async {
+        device
+            .until("it is rejected twice", || {
+                device.host.state().requests.len() > 1
+            })
+            .await;
+        device.host.state().rejects.clear();
+        device
+            .until("it is received", || !device.received().is_empty())
+            .await;
+    });
+    waited.await.unwrap();
+    assert_eq!(device.received(), [message]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,4 +1,4 @@
-use super::{Incoming, Lost, Post, READ_AHEAD, Receiver, Transport, Trouble, count, pause};
+use super::{Incoming, Lost, Post, Receiver, Transport, Trouble, count, pause};
 use crate::executions::Unacknowledged;
 use byok_wire::v9::http::{EventsPollQuery, EventsPollResponse};
 use byok_wire::v9::{Direction, Envelope, MessageType, VERSION};
@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep};
 
 /// The pause after an empty page, for a Host that does not hold a poll.
@@ -16,7 +16,7 @@ const IDLE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    Taking,
+    Taking(Id),
     Taken,
     /// It holds the cursor until it is taken at another reading, or the Host withdraws it.
     Held,
@@ -113,15 +113,16 @@ impl Inbox {
         self.go_back();
         loop {
             let after = self.read.max(self.cursor);
-            if after - self.cursor >= READ_AHEAD {
+            if after - self.cursor >= EventsPollQuery::MAX_AHEAD {
                 self.trouble.say(format!(
-                    "no message is read before message {} is taken",
-                    self.cursor + 1
+                    "no message is read so far ahead of message {}",
+                    self.cursor
                 ));
                 let holds = self.holds();
                 self.rest(pause(self.tries)).await;
-                // What the receiver still works on needs no second reading.
-                if holds {
+                // What the receiver still works on needs no second reading. When there is nothing
+                // of that either, the Host left out everything since the last message.
+                if holds || self.takes.is_empty() {
                     self.tries += 1;
                     self.go_back();
                 }
@@ -183,7 +184,7 @@ impl Inbox {
             *stage != Stage::Held || !missing
         });
         for (seq, (head, entry)) in messages.split_off(&(self.cursor + 1)) {
-            if matches!(self.seen.get(&seq), Some(Stage::Taking | Stage::Taken)) {
+            if matches!(self.seen.get(&seq), Some(Stage::Taking(_) | Stage::Taken)) {
                 continue;
             }
             let stage = if let Some(message_type) = head.message_type() {
@@ -209,10 +210,7 @@ impl Inbox {
             .poll(&mut Context::from_waker(Waker::noop()))
         {
             Poll::Ready((seq, taken)) => self.judge(seq, taken),
-            Poll::Pending => {
-                self.takes.spawn(taking);
-                Stage::Taking
-            }
+            Poll::Pending => Stage::Taking(self.takes.spawn(taking).id()),
         }
     }
 
@@ -223,8 +221,13 @@ impl Inbox {
                 self.seen.insert(seq, stage);
                 self.advance().await;
             }
-            // The message holds the cursor until the device restarts.
-            Err(error) => self.trouble.say(error),
+            Err(error) => {
+                let mut stages = self.seen.values_mut();
+                if let Some(stage) = stages.find(|stage| **stage == Stage::Taking(error.id())) {
+                    *stage = Stage::Held;
+                }
+                self.trouble.say(error);
+            }
         }
     }
 

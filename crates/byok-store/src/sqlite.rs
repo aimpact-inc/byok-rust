@@ -3,6 +3,8 @@ use async_trait::async_trait;
 use byok_kernel::attempt::Attempt;
 use byok_kernel::{AttemptId, InstallationId, TenantId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::fs::OpenOptions;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -65,15 +67,61 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+/// Creates a missing file that only its user can read, before SQLite creates one that follows the
+/// umask. It does not open one that exists: closing it again would release the locks that another
+/// connection of this process has on it.
+fn create(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Takes the rights of everybody else away from a file of this crate, and from the two that SQLite
+/// keeps next to it. It gives new ones the rights of the first.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SQLite follows links before it names the other two.
+        let path = path.canonicalize()?.into_os_string();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone();
+            file.push(suffix);
+            match std::fs::metadata(&file) {
+                Ok(found) if found.permissions().mode() & 0o077 != 0 => {
+                    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600))?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl Database {
     /// Opens or creates a file. One with another format or another owner is refused before anything
     /// is written to it.
+    ///
+    /// On Unix only the user of the file can read it. An older one with wider rights loses them
+    /// rather than being refused: the content is the user's own, and a refusal would stop the device
+    /// without protecting more. On Windows the file has the rights of its directory, which the
+    /// caller chooses.
     pub fn open(path: &Path, format: &Format) -> Result<Self, StoreError> {
         let &Format {
             owner,
             version,
             schema,
         } = format;
+        create(path).map_err(backend)?;
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         // On macOS a plain fsync leaves data in the drive cache. These two settings belong to the
@@ -102,6 +150,8 @@ impl Database {
             _ => return Err(StoreError::Foreign),
         }
         transaction.commit()?;
+        // Only now it is known to be a file of this crate.
+        close_to_others(path).map_err(backend)?;
 
         connection.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self {

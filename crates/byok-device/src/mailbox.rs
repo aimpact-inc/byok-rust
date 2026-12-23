@@ -5,7 +5,8 @@
 //! - One counts as taken when the [`Receiver`] has made its effect durable. The cursor names the
 //!   last message before which everything is taken. It is stored, and the next poll tells it to the
 //!   Host. A device that dies in between gets the message again.
-//! - Later messages are read and taken while an earlier one is not, up to [`READ_AHEAD`].
+//! - Later messages are read and taken while an earlier one is not, up to
+//!   [`EventsPollQuery::MAX_AHEAD`].
 //! - A type that this version does not know is offered to nobody and holds the cursor. A later
 //!   version of the device may know it.
 //! - A known type that cannot be read goes to the receiver as [`Incoming::Unreadable`]. It holds
@@ -14,25 +15,28 @@
 //!
 //! Messages to the Host:
 //! - They are stored before they are sent, and the stored bytes are sent until the Host answers.
-//!   Those of one task stay in order. An answer ends a message, also when it is a rejection.
-//! - Only `task.progress` may be lost, because it is a live view of the work: the oldest when more
-//!   than [`MOST_PROGRESS_BYTES`] wait, and one that the Host cannot take. Nothing is merged.
+//!   Those of one task stay in order. An answer ends a message, also when it is a rejection. Whoever
+//!   sends it again after that has a new message.
+//! - Only `task.progress` and `agent.message.draft` may be lost, because they are a live view of the
+//!   work: the oldest when more than [`MOST_LIVE_BYTES`] wait, and one that the Host cannot take.
+//!   Nothing is merged.
 //! - When the Host refuses a request as a whole, its messages go out one by one. One that is refused
-//!   alone holds back only its own task, and is sent again after a pause. When it is progress, it is
-//!   dropped, and the pause is all that it costs the messages behind it.
+//!   alone holds back only its own task, and is sent again after a pause. When it may be lost, it
+//!   is dropped, and the pause is all that it costs the messages behind it.
 
 mod inbox;
 mod outbox;
 
 use crate::executions::Unacknowledged;
 use async_trait::async_trait;
-use byok_store::{Letter, Mailbox, StoreError};
+use byok_store::{Letter, Mailbox, StoreError, Waiting};
 use byok_wire::v9::http::{
     EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse, RefusalReason,
 };
 use byok_wire::v9::{Count, DecodeError, Envelope, MessageType, Payload};
 use inbox::Inbox;
 use outbox::Outbox;
+use std::collections::VecDeque;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -40,10 +44,9 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 
-/// How far a poll may read ahead of the cursor. The Host refuses more.
-pub const READ_AHEAD: u64 = 4096;
-/// How much progress waits while the Host is away.
-pub const MOST_PROGRESS_BYTES: u64 = 8 * 1024 * 1024;
+/// How many bytes of messages that may be lost wait in the store while the Host is away. In memory
+/// there are at most twice as many, while the store takes nothing.
+pub const MOST_LIVE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The pause before a failed write is repeated.
 const AGAIN: Duration = Duration::from_millis(500);
@@ -112,15 +115,16 @@ pub enum Incoming {
 /// Whoever acts on what the Host says.
 #[async_trait]
 pub trait Receiver: Send + Sync {
-    /// Returns when the effect is durable. After a failure and after a restart the same message can
-    /// come again, but never while this call runs.
+    /// Returns when the effect is durable. After a failure, a panic or a restart the same message
+    /// can come again, but never while this call runs.
     ///
     /// The calls start in the order of the messages, and do not wait for each other. A receiver that
     /// waits before it hands a message on has to keep the messages of one task in order itself.
     async fn take(&self, message: Incoming) -> Result<(), Unacknowledged>;
 
-    /// The Host answered a message of [`Post::send`]. An answer can come twice, and one is lost when
-    /// the device dies with it. Then the message has been sent again or its state is recovered.
+    /// The Host answered a message of [`Post::send`]. An answer can come twice, because the message
+    /// is forgotten only after this call. The same message can be sent again from here on, also
+    /// within this call, and then the Host gets it again.
     fn answered(&self, message: &Envelope, answer: Answer);
 }
 
@@ -134,6 +138,12 @@ pub enum Answer {
 enum Write {
     Letter(Letter),
     Cursor(u64, oneshot::Sender<()>),
+    Removal {
+        positions: Vec<u64>,
+        /// Fails when the receiver did not hear the answers. Then the letters stay.
+        heard: oneshot::Receiver<()>,
+        removed: oneshot::Sender<()>,
+    },
 }
 
 /// Takes the messages to the Host.
@@ -158,7 +168,10 @@ impl Post {
         self.write(Write::Letter(Letter {
             lane: envelope.task_id().unwrap_or(&id).to_owned(),
             id,
-            droppable: envelope.message_type() == MessageType::TaskProgress,
+            droppable: matches!(
+                envelope.message_type(),
+                MessageType::TaskProgress | MessageType::AgentMessageDraft
+            ),
             body: message,
         }));
         Ok(())
@@ -169,6 +182,26 @@ impl Post {
         let (sender, stored) = oneshot::channel();
         self.write(Write::Cursor(cursor, sender));
         if stored.await.is_err() {
+            unreachable!("the writer lives as long as a post")
+        }
+    }
+
+    /// Tells the receiver about the end of these letters, and returns when they are gone.
+    ///
+    /// The removal takes its place before `tell`, and is carried out after it. So a letter with the
+    /// same id that `tell` causes is written after the removal, and stays.
+    async fn remove(&self, letters: &[Waiting], tell: impl FnOnce()) {
+        let (told, heard) = oneshot::channel();
+        let (sender, removed) = oneshot::channel();
+        self.write(Write::Removal {
+            positions: letters.iter().map(|waiting| waiting.position).collect(),
+            heard,
+            removed: sender,
+        });
+        tell();
+        // Without the writer there is nobody to tell, see `write`.
+        let _ = told.send(());
+        if removed.await.is_err() {
             unreachable!("the writer lives as long as a post")
         }
     }
@@ -210,15 +243,19 @@ impl Connection {
         let changed = Arc::new(Notify::new());
         let (sender, writes) = mpsc::unbounded_channel();
         let post = Post(sender);
-        tokio::spawn(write(
-            store.clone(),
+        let writer = Writer {
+            store: store.clone(),
             writes,
-            changed.clone(),
-            trouble.clone(),
-        ));
+            next: VecDeque::new(),
+            live_bytes: 0,
+            dropped: 0,
+            changed: changed.clone(),
+            trouble: trouble.clone(),
+        };
+        tokio::spawn(writer.run());
         let connection = Self {
             inbox: Inbox::new(cursor, post.clone(), trouble.clone()),
-            outbox: Outbox::new(store, changed, trouble.clone()),
+            outbox: Outbox::new(store, post.clone(), changed, trouble.clone()),
             trouble,
         };
         Ok((post, connection))
@@ -270,42 +307,144 @@ impl Connection {
     }
 }
 
-/// The only writer of letters and of the cursor. A write that fails is repeated.
-async fn write(
+/// The only writer of the store. It keeps the order in which the writes came, and repeats one that
+/// fails.
+struct Writer {
     store: Arc<dyn Mailbox>,
-    mut writes: mpsc::UnboundedReceiver<Write>,
+    writes: mpsc::UnboundedReceiver<Write>,
+    /// What came while a write was going on.
+    next: VecDeque<Write>,
+    /// The droppable letters in `next`.
+    live_bytes: u64,
+    /// Since the last word about it.
+    dropped: usize,
     changed: Arc<Notify>,
     trouble: Trouble,
-) {
-    let mut batch = Vec::new();
-    while writes.recv_many(&mut batch, 256).await > 0 {
-        let (mut letters, mut cursor, mut waiting) = (Vec::new(), None, Vec::new());
-        for write in batch.drain(..) {
+}
+
+/// What is written at once: letters and the cursor, and then a removal.
+#[derive(Default)]
+struct Batch {
+    letters: Vec<Letter>,
+    cursor: Option<u64>,
+    acknowledged: Vec<oneshot::Sender<()>>,
+    removal: Option<(Vec<u64>, oneshot::Receiver<()>, oneshot::Sender<()>)>,
+}
+
+impl Writer {
+    async fn run(mut self) {
+        loop {
+            if self.next.is_empty() {
+                let Some(write) = self.writes.recv().await else {
+                    return;
+                };
+                self.keep(write);
+            }
+            while let Ok(write) = self.writes.try_recv() {
+                self.keep(write);
+            }
+            let batch = self.batch();
+            self.write(batch).await;
+        }
+    }
+
+    /// The oldest live letters make room for a new one.
+    fn keep(&mut self, write: Write) {
+        self.live_bytes += live_bytes(&write);
+        self.next.push_back(write);
+        while self.live_bytes > MOST_LIVE_BYTES {
+            let oldest = self.next.iter().position(|write| live_bytes(write) > 0);
+            let Some(oldest) = oldest.and_then(|index| self.next.remove(index)) else {
+                unreachable!("the bytes are those of live letters")
+            };
+            self.live_bytes -= live_bytes(&oldest);
+            self.dropped += 1;
+        }
+    }
+
+    fn batch(&mut self) -> Batch {
+        let mut batch = Batch::default();
+        while batch.removal.is_none()
+            && let Some(write) = self.next.pop_front()
+        {
+            self.live_bytes -= live_bytes(&write);
             match write {
-                Write::Letter(letter) => letters.push(letter),
+                Write::Letter(letter) => batch.letters.push(letter),
                 Write::Cursor(seq, stored) => {
-                    cursor = cursor.max(Some(seq));
-                    waiting.push(stored);
+                    batch.cursor = batch.cursor.max(Some(seq));
+                    batch.acknowledged.push(stored);
                 }
+                Write::Removal {
+                    positions,
+                    heard,
+                    removed,
+                } => batch.removal = Some((positions, heard, removed)),
             }
         }
-        let dropped = loop {
-            match store.commit(&letters, cursor, MOST_PROGRESS_BYTES).await {
-                Ok(dropped) => break dropped,
-                Err(error) => trouble.again(error).await,
-            }
-        };
+        batch
+    }
+
+    async fn write(&mut self, batch: Batch) {
+        let Batch {
+            letters,
+            cursor,
+            acknowledged,
+            removal,
+        } = batch;
+        let store = self.store.clone();
+        if !letters.is_empty() || cursor.is_some() {
+            let commit = || store.commit(&letters, cursor, MOST_LIVE_BYTES);
+            self.dropped += self.until_written(commit).await;
+        }
+        let dropped = std::mem::take(&mut self.dropped);
         if dropped > 0 {
-            trouble.say(format!(
-                "{dropped} batches of progress were dropped, because the Host is away"
+            self.trouble.say(format!(
+                "{dropped} messages with progress or a draft were dropped, because too many wait"
             ));
         }
         if !letters.is_empty() {
-            changed.notify_one();
+            self.changed.notify_one();
         }
-        for stored in waiting {
+        for stored in acknowledged {
             let _ = stored.send(());
         }
+        if let Some((positions, heard, removed)) = removal
+            && heard.await.is_ok()
+        {
+            self.until_written(|| store.remove(&positions)).await;
+            let _ = removed.send(());
+        }
+    }
+
+    /// Repeats a write until it succeeds. In the meantime it goes on to take in what comes, because
+    /// only `next` has a bound.
+    async fn until_written<T, F>(&mut self, write: impl Fn() -> F) -> T
+    where
+        F: Future<Output = Result<T, StoreError>>,
+    {
+        let trouble = self.trouble.clone();
+        let written = async {
+            loop {
+                match write().await {
+                    Ok(written) => return written,
+                    Err(error) => trouble.again(error).await,
+                }
+            }
+        };
+        tokio::pin!(written);
+        loop {
+            tokio::select! {
+                written = &mut written => return written,
+                Some(write) = self.writes.recv() => self.keep(write),
+            }
+        }
+    }
+}
+
+fn live_bytes(write: &Write) -> u64 {
+    match write {
+        Write::Letter(letter) if letter.droppable => letter.body.len() as u64,
+        Write::Letter(_) | Write::Cursor(..) | Write::Removal { .. } => 0,
     }
 }
 
