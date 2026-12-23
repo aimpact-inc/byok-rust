@@ -920,6 +920,22 @@ fn a_blocked_turn_waits_for_a_slot_once_its_budget_is_raised() {
     assert_eq!(again, Err(Refusal::NoSlot(Full::Device)));
 }
 
+/// Its budget can be raised while the other turn has the first place, and nobody tells it again.
+#[test]
+fn a_blocked_turn_is_tried_when_it_is_next_again() {
+    let overtaken = [Step::Trigger, Step::Block, Step::Send(false)];
+    let block = |steps: &[Step]| {
+        let world = played(&[&overtaken, steps].concat());
+        let next = world.thread.next().unwrap().clone();
+        assert_eq!(next.turn, turn("t0"));
+        next.block
+    };
+    assert_eq!(block(&[Step::Start("1", 1), Step::Succeed(false)]), None);
+    assert_eq!(block(&[Step::Cancel(turn("t1"))]), None);
+    let world = played(&[&overtaken[..], &[Step::Cancel(turn("t0"))]].concat());
+    assert_eq!(world.thread.next().unwrap().turn, turn("t1"));
+}
+
 #[test]
 fn a_session_that_its_device_lost_is_not_asked_for_again() {
     let mut world = world();
