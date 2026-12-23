@@ -165,18 +165,52 @@ pub trait ToolGate: fmt::Debug + Send + Sync {
     async fn authorize(&self, call: &ToolCall) -> Verdict;
 }
 
+/// The longest [`ToolText::Whole`] that a worker sends.
+pub const MAX_TOOL_TEXT: usize = 1024 * 1024;
+
+/// What went into a tool or came out of it, in the words of the agent. Only some of it is JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolText {
+    Whole(String),
+    /// The start and the end of a text of `total` bytes.
+    Cut {
+        head: String,
+        tail: String,
+        total: usize,
+    },
+}
+
+impl ToolText {
+    /// A driver gives the whole text. The worker calls this after it has taken out the provider key,
+    /// because nobody finds a key that is cut in two.
+    pub fn bounded(text: String) -> Self {
+        if text.len() <= MAX_TOOL_TEXT {
+            return Self::Whole(text);
+        }
+        let half = MAX_TOOL_TEXT / 2;
+        Self::Cut {
+            head: text[..text.floor_char_boundary(half)].into(),
+            tail: text[text.ceil_char_boundary(text.len() - half)..].into(),
+            total: text.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
     },
+    /// Sent when the whole input is known, and at the latest before the end of the call.
     ToolStarted {
         call: String,
         name: String,
+        input: Option<ToolText>,
     },
     ToolEnded {
         call: String,
         failed: bool,
+        output: Option<ToolText>,
     },
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.

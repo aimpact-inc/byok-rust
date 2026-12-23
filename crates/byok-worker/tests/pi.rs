@@ -20,8 +20,8 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError,
-    Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd,
-    Verdict, open,
+    Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, ToolText,
+    TurnEnd, Verdict, open,
 };
 use serde_json::{Value, json};
 use stage::model::Model;
@@ -505,16 +505,29 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         };
         assert!(text(&events).contains(told), "{events:?}");
         let started = events.iter().find_map(|event| {
-            if let Event::ToolStarted { call, name } = event {
-                Some((call.clone(), name.as_str()))
+            if let Event::ToolStarted { call, name, input } = event {
+                Some((call.clone(), name.as_str(), input.clone()))
             } else {
                 None
             }
         });
-        let (call, name) = started.unwrap();
-        assert_eq!(name, ASK);
-        let failed = !allowed;
-        assert!(events.contains(&Event::ToolEnded { call, failed }));
+        let (call, name, input) = started.unwrap();
+        assert_eq!((name, input), (ASK, Some(ToolText::Whole("{}".into()))));
+        let ended = events.iter().find_map(|event| {
+            if let Event::ToolEnded {
+                call: of,
+                failed,
+                output: Some(ToolText::Whole(output)),
+            } = event
+                && *of == call
+            {
+                Some((*failed, output.as_str()))
+            } else {
+                None
+            }
+        });
+        let (failed, output) = ended.unwrap();
+        assert!(failed != allowed && output.contains(told), "{output}");
         let used = Event::Usage {
             input_tokens: Some(7),
             output_tokens: Some(3),

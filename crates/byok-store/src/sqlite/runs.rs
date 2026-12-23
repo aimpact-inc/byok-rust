@@ -6,8 +6,8 @@ use super::{SqliteStore, backend, deliver, put_attempt, read_attempt, tell};
 use crate::runs::{Commit, Due, News, RowChange, RunChange, RunStore, Scope};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
-use byok_kernel::run::{Queue, Run};
-use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
+use byok_kernel::run::{Home, Queue, QueueKey, Run};
+use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 
 fn read_run(
@@ -22,21 +22,29 @@ fn read_run(
     Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
 }
 
+/// The columns of a queue after the tenant. No lane is empty, so an empty one names the writers.
+fn columns(key: &QueueKey) -> [&str; 3] {
+    let lane = match &key.home {
+        Home::Writer => "",
+        Home::Reader { lane } => lane.as_str(),
+    };
+    [key.installation.as_str(), key.agent.as_str(), lane]
+}
+
 fn read_queue(
     connection: &Connection,
     tenant: &TenantId,
-    installation: &InstallationId,
-    agent: &AgentId,
+    key: &QueueKey,
 ) -> Result<Option<Versioned<Queue>>, StoreError> {
+    let [installation, agent, lane] = columns(key);
     let row: Option<(u64, u64, Option<String>)> = connection
         .prepare_cached(
             "SELECT revision, last, holder FROM queues
-             WHERE tenant = ?1 AND installation = ?2 AND agent = ?3",
+             WHERE tenant = ?1 AND installation = ?2 AND agent = ?3 AND lane = ?4",
         )?
-        .query_row(
-            params![tenant.as_str(), installation.as_str(), agent.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        .query_row(params![tenant.as_str(), installation, agent, lane], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     row.map(|(revision, last, holder)| {
         let holder = holder.map(RunId::new).transpose().map_err(backend)?;
@@ -57,17 +65,19 @@ fn read_scope(
     let Some(run) = load_run(connection, tenant, run)? else {
         return Ok(None);
     };
-    let (installation, agent) = (&run.submission().installation, &run.submission().agent);
-    let Some(queue) = read_queue(connection, tenant, installation, agent)? else {
+    let key = run.submission().queue_key();
+    let Some(queue) = read_queue(connection, tenant, &key)? else {
         // A run is created together with its queue.
         return Err(backend(rusqlite::Error::QueryReturnedNoRows));
     };
+    let [installation, agent, lane] = columns(&key);
     let next = read_run(
         connection,
         "SELECT body FROM runs
-         WHERE tenant = ?1 AND installation = ?2 AND agent = ?3 AND queued_at IS NOT NULL
+         WHERE tenant = ?1 AND installation = ?2 AND agent = ?3 AND lane = ?4
+           AND queued_at IS NOT NULL
          ORDER BY queued_at LIMIT 1",
-        params![tenant.as_str(), installation.as_str(), agent.as_str()],
+        params![tenant.as_str(), installation, agent, lane],
     )?;
     let attempt = match attempt.cloned().or_else(|| run.attempt()) {
         Some(id) => read_attempt(connection, tenant, &id)?,
@@ -112,8 +122,7 @@ fn write_runs(
 ) -> Result<(), StoreError> {
     let (installation, change) = (write.installation(), write.change());
     if let Some(queue) = &change.queue {
-        let key = (tenant, installation.as_str(), write.agent().as_str());
-        put_queue(transaction, key, queue, write.expected_queue())?;
+        put_queue(transaction, tenant, write, queue)?;
     }
     for run in &change.runs {
         put_run(transaction, tenant, run, write.request())?;
@@ -144,21 +153,31 @@ fn put_row(transaction: &Transaction<'_>, tenant: &str, row: &RowChange) -> Resu
 
 fn put_queue(
     transaction: &Transaction<'_>,
-    (tenant, installation, agent): (&str, &str, &str),
+    tenant: &str,
+    write: &RunChange,
     queue: &Queue,
-    expected: Option<u64>,
 ) -> Result<(), StoreError> {
+    let [installation, agent, lane] = columns(write.queue_key());
     let holder = queue.holder.as_ref().map(RunId::as_str);
-    let changed = match expected {
+    let changed = match write.expected_queue() {
         None => transaction.execute(
-            "INSERT INTO queues (tenant, installation, agent, revision, last, holder)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT DO NOTHING",
-            params![tenant, installation, agent, queue.last, holder],
+            "INSERT INTO queues (tenant, installation, agent, lane, revision, last, holder)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6) ON CONFLICT DO NOTHING",
+            params![tenant, installation, agent, lane, queue.last, holder],
         )?,
         Some(expected) => transaction.execute(
-            "UPDATE queues SET revision = revision + 1, last = ?4, holder = ?5
-             WHERE tenant = ?1 AND installation = ?2 AND agent = ?3 AND revision = ?6",
-            params![tenant, installation, agent, queue.last, holder, expected],
+            "UPDATE queues SET revision = revision + 1, last = ?5, holder = ?6
+             WHERE tenant = ?1 AND installation = ?2 AND agent = ?3 AND lane = ?4
+               AND revision = ?7",
+            params![
+                tenant,
+                installation,
+                agent,
+                lane,
+                queue.last,
+                holder,
+                expected
+            ],
         )?,
     };
     one(changed)
@@ -180,12 +199,12 @@ fn put_run(
             params![tenant, id, queued_at, wake, body],
         )?);
     };
-    let submission = run.submission();
-    let (installation, agent) = (submission.installation.as_str(), submission.agent.as_str());
+    let key = run.submission().queue_key();
+    let [installation, agent, lane] = columns(&key);
     one(transaction.execute(
-        "INSERT INTO runs (tenant, id, installation, agent, queued_at, wake, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
-        params![tenant, id, installation, agent, queued_at, wake, body],
+        "INSERT INTO runs (tenant, id, installation, agent, lane, queued_at, wake, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO NOTHING",
+        params![tenant, id, installation, agent, lane, queued_at, wake, body],
     )?)?;
     transaction.execute(
         "INSERT INTO requests (tenant, run, body) VALUES (?1, ?2, ?3)",
@@ -267,12 +286,11 @@ impl RunStore for SqliteStore {
     async fn queue(
         &self,
         tenant: &TenantId,
-        installation: &InstallationId,
-        agent: &AgentId,
+        key: &QueueKey,
     ) -> Result<Option<Versioned<Queue>>, StoreError> {
-        let (tenant, installation, agent) = (tenant.clone(), installation.clone(), agent.clone());
+        let (tenant, key) = (tenant.clone(), key.clone());
         self.database
-            .run(move |connection| read_queue(connection, &tenant, &installation, &agent))
+            .run(move |connection| read_queue(connection, &tenant, &key))
             .await
     }
 
@@ -383,7 +401,7 @@ impl RunStore for SqliteStore {
                 let id = match queued {
                     Some(id) => Some(id),
                     None => first(
-                        "SELECT holder FROM queues
+                        "SELECT holder FROM queues INDEXED BY held_queues
                      WHERE tenant = ?1 AND installation = ?2 AND holder IS NOT NULL LIMIT 1",
                     )?,
                 };

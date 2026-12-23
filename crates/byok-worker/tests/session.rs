@@ -471,6 +471,7 @@ async fn the_gate_of_the_device_decides() {
         let ended = Event::ToolEnded {
             call: "1".into(),
             failed: verdict != Verdict::Allow,
+            output: None,
         };
         assert_eq!(next(&mut events).await, Some(ended));
         if let Verdict::Deny { reason } = verdict {
@@ -510,6 +511,7 @@ async fn a_question_is_dropped_with_its_turn() {
     let ended = Event::ToolEnded {
         call: "1".into(),
         failed: false,
+        output: None,
     };
     while next(&mut events).await.unwrap() != ended {}
     control.close().await.unwrap();

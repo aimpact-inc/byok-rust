@@ -1,16 +1,17 @@
 //! One request of a user, the attempts that serve it, and the queue in front of an Agent.
 //!
-//! An Agent on one installation has one home, and one attempt at a time may write to it. Its runs
-//! therefore form a [`Queue`] in the order of their submission. One run holds the queue until it
-//! ends and nothing of it can still execute; a run that waits for a retry keeps it. In the same
-//! decision that releases the queue, the next run starts.
+//! An Agent on one installation has one home. One attempt at a time may write to it, while others
+//! read it. All runs that write therefore form one [`Queue`] in the order of their submission, and
+//! the runs that read form one for each [`Lane`]. One run holds a queue until it ends and nothing
+//! of it can still execute; a run that waits for a retry keeps it. In the same decision that
+//! releases the queue, the next run starts. How many lanes run at once is not limited here.
 //!
 //! [`State::decide`] and [`State::report`] are the only transition functions. A [`Change`] must
 //! reach the store in one commit. Times are milliseconds since the Unix epoch and come from the
 //! caller. [`Run::wake`] names the next one at which a run needs [`Command::Wake`].
 
 use crate::attempt::{self, Attempt, Message, Outcome, Report, Settlement};
-use crate::{AgentId, AttemptId, Digest, InstallationId, RunId};
+use crate::{AgentId, AttemptId, Digest, InstallationId, Lane, RunId};
 use serde::{Deserialize, Serialize};
 
 /// What the product asks for. A repetition is recognized because it is equal, so it holds no point
@@ -20,10 +21,41 @@ pub struct Submission {
     pub id: RunId,
     pub installation: InstallationId,
     pub agent: AgentId,
-    /// Milliseconds after the submission in which an attempt can still be claimed. A claimed
+    pub home: Home,
+    /// Milliseconds after the submission until [`Command::Wake`] ends the run if nobody claimed an
+    /// attempt. A claim that arrives later, but before that command, is still accepted. A claimed
     /// attempt has no limit here.
     pub wait: u64,
     pub retry: Retry,
+}
+
+/// What a run does with the home of its Agent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "access", rename_all = "snake_case")]
+pub enum Home {
+    Writer,
+    /// Two runs that use the same session must name the same lane.
+    Reader {
+        lane: Lane,
+    },
+}
+
+/// Runs with an equal key share one [`Queue`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QueueKey {
+    pub installation: InstallationId,
+    pub agent: AgentId,
+    pub home: Home,
+}
+
+impl Submission {
+    pub fn queue_key(&self) -> QueueKey {
+        QueueKey {
+            installation: self.installation.clone(),
+            agent: self.agent.clone(),
+            home: self.home.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,7 +130,7 @@ pub enum Conclusion {
     Expired,
 }
 
-/// The queue of one Agent on one installation.
+/// The queue of one [`QueueKey`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Queue {
     pub holder: Option<RunId>,
@@ -160,11 +192,19 @@ pub enum Refusal {
     Ended,
     #[error("the state lacks the attempt that the run waits for")]
     AttemptMissing,
+    #[error("the run would wait longer than a store can record")]
+    WaitTooLong,
 }
 
 impl Run {
     /// Creates a run, and its first attempt when nobody holds the queue.
-    pub fn submit(submission: Submission, queue: &Queue, now: u64) -> Change {
+    pub fn submit(submission: Submission, queue: &Queue, now: u64) -> Result<Change, Refusal> {
+        // Databases keep signed numbers. A retry never starts after the deadline, so this limits
+        // every time of the run.
+        let deadline = now.checked_add(submission.wait);
+        if deadline.is_none_or(|deadline| i64::try_from(deadline).is_err()) {
+            return Err(Refusal::WaitTooLong);
+        }
         let run = Self {
             submission,
             submitted: now,
@@ -184,7 +224,7 @@ impl Run {
             change.runs.push(run);
         }
         change.queue = Some(queue);
-        change
+        Ok(change)
     }
 
     pub fn id(&self) -> &RunId {
