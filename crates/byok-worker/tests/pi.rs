@@ -720,8 +720,7 @@ async fn refuses_servers_whose_tools_it_cannot_have() {
         name: "host".into(),
         url: rig.model.url("nothing"),
     };
-    // TODO(aimpact-inc/pi-runtime#15): it opens when pi takes such a schema.
-    let dialect = "https://json-schema.org/draft/2020-12/schema";
+    let dialect = "https://json-schema.org/draft/2019-09/schema";
     let host = Host::start(&rig, json!({"$schema": dialect, "type": "object"}), None);
     for (server, why) in [
         (nobody, "the MCP server host: 404"),

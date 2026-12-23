@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: aimpact-inc/pi-runtime
-          ref: 249b58ebeee9352116ff2c4a75253d91f9c7fda5
+          ref: 8aa3b18b2e7a61176f4249619721bde9a8077670
           path: pi-runtime
           persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
