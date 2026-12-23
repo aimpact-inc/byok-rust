@@ -64,8 +64,9 @@ fn every_spelling_of_a_root_gives_the_agents_the_full_path() {
     let shouted = full.to_str().unwrap().to_uppercase();
     for given in [&*verbatim, Path::new(&short), Path::new(&shouted)] {
         let homes = homes(given);
-        let home = homes.acquire("a", Access::Writer).unwrap();
+        let mut home = homes.acquire("a", Access::Writer).unwrap();
         assert_eq!(home.path().unwrap(), full.join("agents").join("a"));
+        home.release();
     }
 
     let long = verbatim.join("x".repeat(100)).join("y".repeat(100));

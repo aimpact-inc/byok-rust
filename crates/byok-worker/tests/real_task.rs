@@ -856,9 +856,9 @@ async fn a_device_stops_and_goes_on() {
 }
 
 /// After this nothing proves whom the worker started.
-fn damage_the_record(stage: &Stage) {
-    let agent = format!(".{}.", stage.pid("agent"));
-    let records = fs::read_dir(stage.path("root").join("processes")).unwrap();
+fn damage_the_record(scene: &Scene) {
+    let agent = format!(".{}.", scene.agent.stage().pid("agent"));
+    let records = fs::read_dir(scene.device.root.join("processes")).unwrap();
     let mut records = records.map(|entry| entry.unwrap().path());
     let record = records.find(|path| path.to_str().unwrap().contains(&agent));
     fs::write(record.unwrap(), "seen").unwrap();
@@ -873,7 +873,7 @@ async fn a_stop_before_the_last_agents_ended_says_so() {
     device.until("the agent is up", is_up).await;
     stage::freeze(&stage.pid("worker"));
     device.kill(running);
-    damage_the_record(stage);
+    damage_the_record(&scene);
 
     let running = scene.start();
     let waits = "waiting for the agents of the last run";
@@ -894,7 +894,7 @@ async fn a_device_that_lost_an_agent_stops() {
     let is_up = async || scene.agent.tasks() == 1;
     device.until("the agent is up", is_up).await;
     stage::freeze(&stage.pid("worker"));
-    damage_the_record(stage);
+    damage_the_record(&scene);
     let app = &scene.coordinator.host.app;
     let (owner, run) = (tenant(OWNER), run_id("lost"));
     let now = app.environment.now();
