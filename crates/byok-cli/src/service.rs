@@ -2,12 +2,12 @@
 
 use crate::config::Config;
 use crate::failure::{Exit, Failure};
-use crate::{line, pairing, say};
+use crate::{pairing, say};
 use byok_device::identity::{Secrets, stored};
 use byok_platform::service::{Definition, Service, ServiceError, State};
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,7 +19,6 @@ const STARTS: &str = "service-starts";
 const LOG_BYTES: u64 = 1 << 20;
 /// A device that ran this long, or stopped in order, has come to rest.
 const RESTED_AFTER: Duration = Duration::from_secs(10 * 60);
-const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Tells the process that the preparation is done. No agent gets it, see `environment::of_agents`.
 const PREPARED: &str = "BYOK_SERVICE";
 
@@ -54,7 +53,8 @@ impl From<ServiceError> for Failure {
             ServiceError::Name | ServiceError::Text(_) => Exit::Usage,
             ServiceError::TimedOut => Exit::Undecided,
             ServiceError::NotInstalled => {
-                return Self::new(Exit::Failed, error).hint("Install it with `byok service install`");
+                return Self::new(Exit::Failed, error)
+                    .hint("Install it with `byok service install`");
             }
             ServiceError::Foreign(_) => {
                 return Self::new(Exit::Failed, error).hint("Choose another name with --name");
@@ -129,7 +129,7 @@ pub(crate) fn act(
 fn definition(place: &Place<'_>) -> Result<Definition, Failure> {
     let text = |path: &Path| {
         let text = path.to_str().map(str::to_owned);
-        text.ok_or_else(|| ServiceError::Text("a path that is not UTF-8"))
+        text.ok_or(ServiceError::Text("a path that is not UTF-8"))
     };
     let absolute = |path: &Path| std::path::absolute(path).map_err(failed);
     let mut arguments = vec!["--root".into(), text(place.root)?];
@@ -187,13 +187,16 @@ fn forget_starts(root: &Path) -> Result<(), Failure> {
 }
 
 /// The service manager itself waits ten seconds before each start.
+#[cfg(unix)]
 fn wait_before(start: u32) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(15 * 60);
+
     let doublings = start.saturating_sub(2).min(10);
     let wait = Duration::from_secs(10) * (1 << doublings);
     if start < 2 {
         Duration::ZERO
     } else {
-        wait.min(LONGEST_WAIT)
+        wait.min(LONGEST)
     }
 }
 
@@ -214,13 +217,14 @@ pub(crate) fn prepare(root: &Path, config: &Config) -> Result<(), Failure> {
 
     let path = log(root);
     limit(&path).map_err(failed)?;
-    let mut log = File::options().append(true).create(true).open(&path).map_err(failed)?;
+    let mut log = open_log(&path)?;
     let start = starts(root)?;
     fs::write(root.join(STARTS), start.saturating_add(1).to_string()).map_err(failed)?;
     let wait = wait_before(start);
     if !wait.is_zero() {
         let seconds = wait.as_secs();
-        line(&mut log, &format!("ended early {start} times, so it waits {seconds} seconds"));
+        let why = format!("ended early {start} times, so it waits {seconds} seconds");
+        line(&mut log, why);
         std::thread::sleep(wait);
     }
     let mut command = std::process::Command::new(std::env::current_exe().map_err(failed)?);
@@ -235,7 +239,7 @@ pub(crate) fn prepare(root: &Path, config: &Config) -> Result<(), Failure> {
             }
         }
         // A program that the config file names still works.
-        Err(error) => line(&mut log, &format!("the agents miss your PATH: {error}")),
+        Err(error) => line(&mut log, format!("the agents miss your PATH: {error}")),
     }
     Err(failed(command.stderr(log).exec()))
 }
@@ -245,21 +249,47 @@ pub(crate) fn prepare(_: &Path, _: &Config) -> Result<(), Failure> {
     Err(ServiceError::Unsupported.into())
 }
 
+/// A line of the log. It never holds a secret.
+pub(crate) fn line(log: &mut impl Write, text: impl Display) {
+    // The work goes on also when the disk is full.
+    let _ = writeln!(log, "{:.0} {text}.", jiff::Timestamp::now());
+}
+
+fn open_log(path: &Path) -> Result<File, Failure> {
+    let mut options = File::options();
+    options.append(true).create(true).open(path).map_err(failed)
+}
+
 /// Exit codes that another start would only repeat end as a success, so that the service manager
 /// lets the device rest.
 pub(crate) fn finish(root: &Path, result: Result<String, Failure>) -> Result<String, Failure> {
     match result {
-        Err(Failure { exit, text })
-            if matches!(exit, Exit::Usage | Exit::NotPaired | Exit::Refused) =>
-        {
-            say(text);
-            say("the service stays stopped until `byok service start`");
+        Err(Failure {
+            exit: Exit::Usage | Exit::NotPaired | Exit::Refused,
+            text,
+        }) => {
+            tell(root, text)?;
+            tell(root, "the service stays stopped until `byok service start`")?;
         }
-        Err(failure) => return Err(failure),
+        Err(failure) if is_prepared() => return Err(failure),
+        Err(failure) => {
+            tell(root, &failure.text)?;
+            return Err(failure);
+        }
         Ok(_) => {}
     }
     forget_starts(root)?;
     Ok(String::new())
+}
+
+fn tell(root: &Path, text: impl Display) -> Result<(), Failure> {
+    if is_prepared() {
+        say(text);
+    } else {
+        // Nobody reads the standard error of a service.
+        line(&mut open_log(&log(root))?, text);
+    }
+    Ok(())
 }
 
 /// Never ends.
@@ -296,6 +326,7 @@ fn limit(log: &Path) -> io::Result<()> {
     File::options().write(true).open(log)?.set_len(0)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_device_that_always_ends_early_waits_longer_and_longer() {
     let waits: Vec<_> = (0..12).map(|start| wait_before(start).as_secs()).collect();

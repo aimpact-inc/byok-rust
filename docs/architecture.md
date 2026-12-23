@@ -189,10 +189,14 @@ sequenceDiagram
 | `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
+| `byok service install`、`start`、`stop`、`restart`、`status`、`uninstall` | 把 `byok run` 装成当前用户的后台服务：macOS 用 launchd，Linux 用 systemd 用户单元，Windows 还没有。`--name` 给服务换名字，同一台机器上的第二台设备要用另一个 |
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
 | `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱和账本，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
 - `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
+- 后台服务随用户登录启动，异常退出后 10 秒重启。连续早退时等待时间翻倍，最长 15 分钟，跑满 10 分钟后归零。没有配对、参数错误或被 Host 拒绝时不再重启，等人执行 `byok service start`。停止时最多等 60 秒，让 agent 先结束。
+- 后台服务启动时运行一次用户的登录 shell，只取 `PATH` 和配置文件 `environment` 里列出的变量名，因为其余变量里可能有 agent 不需要的密钥。日志是设备目录里的 `service.log`，超过 1 MiB 就换一次，只留上一份。
+- 服务的定义和启停在 `byok_platform::service`，产品可以用自己的名字和程序调用它。不是 byok 写的同名服务文件不会被改动。
 - 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
 - 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。

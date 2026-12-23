@@ -54,9 +54,9 @@ pub(crate) struct Run {
     agents: Vec<Agent>,
     /// For a service manager, as `byok service install` sets it up: writes to service.log in the
     /// device root, takes the PATH of your login shell, waits longer after each early end, and ends
-    /// with 0 when another start would not help
+    /// with 0 when another start would not help. It needs --root
     #[arg(long)]
-    as_service: bool,
+    pub as_service: bool,
 }
 
 pub(crate) fn run(
@@ -65,21 +65,9 @@ pub(crate) fn run(
     path: &Path,
     open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
-    if !options.as_service {
-        return start(options, config, path, open_keys);
-    }
-    if !service::is_prepared() {
+    if options.as_service && !service::is_prepared() {
         service::prepare(path, config)?;
     }
-    service::finish(path, start(options, config, path, open_keys))
-}
-
-fn start(
-    options: &Run,
-    config: &Config,
-    path: &Path,
-    open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
-) -> Result<String, Failure> {
     let secrets = open_keys()?;
     let known = stored(path, &*secrets)?;
     let Some(pairing) = known.paired else {

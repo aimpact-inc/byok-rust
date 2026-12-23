@@ -83,7 +83,20 @@ pub fn run(open_keys: OpenKeys) -> ExitCode {
         Ok(command) => command,
         Err(error) => return usage(&error),
     };
-    match act(command, open_keys) {
+    let service = match &command.action {
+        Action::Run(options) if options.as_service => command.place.root.clone(),
+        Action::Pair(_)
+        | Action::Status
+        | Action::Run(_)
+        | Action::Service(_)
+        | Action::Provider(_)
+        | Action::Unpair => None,
+    };
+    let mut result = act(command, open_keys);
+    if let Some(root) = service {
+        result = service::finish(&root, result);
+    }
+    match result {
         Ok(text) => {
             // Nobody may be reading any more, and the exit code says enough.
             let _ = std::io::stdout().write_all(text.as_bytes());
@@ -147,17 +160,12 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
 
 /// A line for the person or the log of the service manager. It never holds a secret.
 fn say(text: impl Display) {
-    line(&mut std::io::stderr(), &text);
-}
-
-fn line(to: &mut impl std::io::Write, text: &dyn Display) {
-    // Nobody may be reading any more.
-    let _ = if service::is_prepared() {
-        let now = jiff::Timestamp::now();
-        writeln!(to, "{now:.0} {text}.")
+    if service::is_prepared() {
+        service::line(&mut std::io::stderr(), text);
     } else {
-        writeln!(to, "byok: {text}.")
-    };
+        // Nobody may be reading any more.
+        let _ = writeln!(std::io::stderr(), "byok: {text}.");
+    }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
