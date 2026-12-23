@@ -674,20 +674,22 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
     let control = session.control.clone();
-    // Gives pi the time to read it, and the answer if there is one so early.
-    let steer = async || {
+    let steer = || {
         let control = control.clone();
-        let mut steer = tokio::spawn(async move { control.steer("[[say steered]]".into()).await });
-        let _ = timeout(Duration::from_secs(2), &mut steer).await;
-        steer
+        tokio::spawn(async move { control.steer("[[say steered]]".into()).await })
     };
-    let answer = async |steer: JoinHandle<_>| timeout(LONG, steer).await.unwrap().unwrap();
+    let answer = async |steered: JoinHandle<Result<(), ControlError>>| {
+        timeout(LONG, steered).await.unwrap().unwrap()
+    };
+    // Enough for pi to read it.
+    let a_moment = || tokio::time::sleep(Duration::from_secs(2));
     let nothing = control.steer("[[say steered]]".into()).await;
     assert_eq!(nothing, Err(ControlError::NotRunning));
 
     // At once, so before pi works on the prompt.
     control.prompt("[[hold]]".into()).await.unwrap();
-    let steered = steer().await;
+    let steered = steer();
+    a_moment().await;
     rig.model.release();
     let (events, end) = turn(&mut session.events).await;
     assert_eq!(end, TurnEnd::Completed);
@@ -697,7 +699,8 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
     // The model does not get to it, and the caller learns that.
     control.prompt("[[endless]]".into()).await.unwrap();
     until_text(&mut session.events).await;
-    let steered = steer().await;
+    let steered = steer();
+    a_moment().await;
     control.interrupt().await.unwrap();
     let (_, end) = turn(&mut session.events).await;
     assert_eq!(end, TurnEnd::Interrupted);
