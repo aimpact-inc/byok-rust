@@ -774,6 +774,7 @@ mod tests {
                 env: BTreeMap::new(),
                 executable: None,
                 model: None,
+                effort: None,
                 provider: None,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),

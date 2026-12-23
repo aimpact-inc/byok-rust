@@ -154,6 +154,7 @@ impl Workspaces for Seams {
                 env: [].into(),
                 executable: None,
                 model: None,
+                effort: None,
                 provider: None,
                 resume: None,
                 provider_key: None,

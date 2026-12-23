@@ -108,6 +108,7 @@ pub struct Launch {
     pub state: OsString,
     pub executable: Option<OsString>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub mcp_servers: Vec<McpServer>,

@@ -584,6 +584,7 @@ impl RawWorker {
             state: stage.path("state").into(),
             executable: None,
             model: None,
+            effort: None,
             provider: None,
             resume: None,
             mcp_servers: Vec::new(),
