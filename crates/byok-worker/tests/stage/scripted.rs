@@ -13,7 +13,7 @@ use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, Verdict,
+    StillRunning, ToolCall, ToolGate, UserInput, Verdict,
 };
 use byok_worker::Driver;
 use stage::{BREAK, LEAK, LONG, STAGE, Stage};
@@ -164,12 +164,12 @@ impl Control for ScriptedControl {
         self.control.session_ref()
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
-        self.control.prompt(text).await
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
+        self.control.prompt(input).await
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.control.steer(text).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        self.control.steer(input).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {

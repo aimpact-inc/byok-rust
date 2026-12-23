@@ -54,6 +54,7 @@ impl Place {
             tool_gate: None,
             file_scope: None,
             read_only: false,
+            images: false,
         }
     }
 }
