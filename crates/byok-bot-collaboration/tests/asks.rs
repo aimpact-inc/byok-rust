@@ -730,6 +730,53 @@ fn a_rule_covers_only_what_the_owner_allowed() {
 }
 
 #[test]
+fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
+    let mut world = World::new(Authority::Bot);
+    let rule = json!({ "scope": { "bot": "bot" }, "action": "send", "allowed": "1",
+        "changed_at": 0 });
+    world.rule = Some(serde_json::from_value(rule).unwrap());
+    let decision = world.end_turn(vec![action("c0")], NOW).unwrap();
+    let by_rule = world.after(&Move::Ask("a"), decision);
+    world.rule = None;
+    let decision = world.end_turn(vec![action("c0")], NOW).unwrap();
+    let pending = world.after(&Move::Ask("a"), decision);
+    let approve = Move::Decide(CardId::new("c0").unwrap(), Verdict::Approve);
+    let by_owner = pending.after(&approve, pending.decide(&approve).unwrap());
+    // The Host changed the action after the approval.
+    let kind = Kind {
+        repeatable: false,
+        ..kind("1")
+    };
+    let offer = Offer::new(kind, RUN_MS).unwrap();
+    let start = |world: &World| {
+        let step = OnCard::Start {
+            bot: &world.bot,
+            offer: Some(&offer),
+            rule: world.rule.as_ref(),
+        };
+        let card = CardId::new("c0").unwrap();
+        let Decision::Commit { rows, reply, .. } = world.on_card(&card, step, NOW).unwrap() else {
+            panic!()
+        };
+        let end = rows.into_iter().find_map(|row| match row {
+            Row::CardEnd(end) => Some(end.ending),
+            _ => None,
+        });
+        (end, reply)
+    };
+    let (end, reply) = start(&by_rule);
+    let Some(CardEnding::Approved { outcome, .. }) = end else {
+        panic!("{end:?}")
+    };
+    let why = NotRun::RuleRevoked;
+    assert_eq!(
+        (outcome, reply),
+        (ActionOutcome::NotRun { why }, Reply::Done)
+    );
+    assert!(matches!(start(&by_owner), (None, Reply::Act { .. })));
+}
+
+#[test]
 fn a_repeated_start_does_not_act_again() {
     let mut world = World::new(Authority::Bot);
     let card = CardId::new("c0").unwrap();

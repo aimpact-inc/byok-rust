@@ -106,8 +106,7 @@ const DIFFERENCES: &[Difference] = &[
             ),
         ],
         why: "The Bot chose the default answer itself, so the turn stays in the budget and the \
-              authority of the turn that asked. In TS it always has the authority of the owner; \
-              these two cases asked with it, so only the root shows the difference.",
+              authority of the turn that asked.",
     },
     Difference {
         rule: "admitDeviceSlot",

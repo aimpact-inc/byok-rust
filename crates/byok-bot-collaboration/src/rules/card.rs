@@ -337,6 +337,12 @@ pub(super) fn decide(
                 Some(offer) if offer.kind.contract != action.kind.contract => {
                     Err(NotRun::ContractChanged)
                 }
+                // The Host now wants the owner to be asked every time, and here nobody was.
+                Some(offer)
+                    if !offer.kind.repeatable && matches!(approval.by, Approver::Rule(_)) =>
+                {
+                    Err(NotRun::RuleRevoked)
+                }
                 Some(offer) => Ok(now.saturating_add(offer.run_ms)),
             };
             match ready {
