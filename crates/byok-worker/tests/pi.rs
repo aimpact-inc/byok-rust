@@ -19,9 +19,9 @@ use async_trait::async_trait;
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    CacheRetention, ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol,
-    Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict,
-    open,
+    CacheRetention, ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError,
+    Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd,
+    Verdict, open,
 };
 use serde_json::{Value, json};
 use stage::model::Model;
@@ -657,10 +657,19 @@ async fn remembers_after_a_resume() {
 async fn fails_only_when_the_provider_does() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
-    for status in [401, 500] {
+    for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
         let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
-        let structured = |end: &TurnEnd| matches!(end, TurnEnd::Failed { evidence, .. } if *evidence == Evidence::Structured);
-        assert!(structured(&end), "{status}: {end:?}");
+        let TurnEnd::Failed {
+            evidence, class, ..
+        } = end
+        else {
+            panic!("{status}: {end:?}");
+        };
+        assert_eq!(
+            (evidence, class),
+            (Evidence::Structured, expected),
+            "{status}"
+        );
     }
     let words = "http error 401: unauthorized";
     let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
@@ -976,6 +985,7 @@ mod with_a_fake {
         let hung = TurnEnd::Failed {
             message: "pi did not end the turn in time".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Unknown,
         };
         assert_eq!(end, hung);
         assert_eq!(next(&mut session.events).await, None);
@@ -1143,6 +1153,7 @@ mod on_unix {
         let died = TurnEnd::Failed {
             message: "pi exited".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::RuntimeExited,
         };
         assert_eq!(end, died);
         assert_eq!(next(&mut session.events).await, None);

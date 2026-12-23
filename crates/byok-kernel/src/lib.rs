@@ -11,5 +11,6 @@ mod ids;
 pub mod run;
 
 pub use ids::{
-    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, RunId, TenantId,
+    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, Lane, RunId,
+    TenantId,
 };

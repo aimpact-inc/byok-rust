@@ -66,6 +66,8 @@ fn descriptor() -> Descriptor {
         mcp_servers: true,
         tool_gate: true,
         provider_key: true,
+        // pi passes on any word, also to a service that ignores it, so nobody could tell.
+        effort: false,
         provider: true,
     }
 }

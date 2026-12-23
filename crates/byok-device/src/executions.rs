@@ -13,8 +13,8 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, Launch, OpenError, Runtime, Session, SessionRef, StillRunning,
-    ToolCall, ToolGate, TurnEnd, Verdict, open,
+    Control, ControlError, Event, FailureClass, Launch, OpenError, Runtime, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use byok_store::{Entry, Journal, StoreError};
 use sha2::{Digest as _, Sha256};
@@ -100,6 +100,8 @@ pub struct Turn {
     pub text: String,
     /// `None` when the runtime has reported nothing.
     pub usage: Option<Usage>,
+    /// Why the turn failed. `None` when it did not, or when the device ended it.
+    pub failure: Option<FailureClass>,
 }
 
 /// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
@@ -701,6 +703,7 @@ async fn run_worker(
         session: control.session_ref(),
         text: String::new(),
         usage: None,
+        failure: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
@@ -733,6 +736,11 @@ async fn run_worker(
             Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {}
             None => break None,
         }
+    };
+    lock(&turn).failure = match &end {
+        Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
+        Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
+        None => Some(FailureClass::RuntimeExited),
     };
     at.give(match end {
         Some(TurnEnd::Completed) => {
