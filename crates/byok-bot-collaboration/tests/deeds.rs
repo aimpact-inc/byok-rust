@@ -616,3 +616,88 @@ fn the_main_thread_does_not_count_as_active() {
     let main = &world.threads[&main_id()];
     assert!(main.running().is_some() && !main.is_active());
 }
+
+/// The main thread opened a thread, whose turn a device works on now.
+fn worker() -> (World, ThreadId) {
+    let world = World::asked();
+    let world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let mut others = world.threads.keys().filter(|id| **id != main_id());
+    let id = others.next().unwrap().clone();
+    (world.step(Step::Run(id.clone())), id)
+}
+
+fn stand(world: &World, standing: Standing, now: u64) -> World {
+    let bot = &world.bot;
+    let rows = commit(decide(Command::SetStanding { bot, standing }, now).unwrap());
+    world.after(&Step::Stop, rows)
+}
+
+/// The stop of a turn, as the owner sees it in its conversation.
+fn cancel(world: &World, of: &ThreadId, id: &TurnId) -> World {
+    let command = Command::CancelTurn {
+        thread: &world.threads[of],
+        turn: id.clone(),
+    };
+    world.after(&Step::Stop, commit(decide(command, NOW).unwrap()))
+}
+
+#[test]
+fn after_a_stop_a_result_starts_nothing_and_says_what_it_wanted() {
+    let paused = |world: &World| stand(world, Standing::Suspended, NOW);
+    let works_again = |world: &World| stand(&paused(world), Standing::Active, NOW + 1);
+    let (own, id) = worker();
+    let main = World::asked();
+    for (world, id, deeds) in [
+        (&own, &id, vec![own.goes_on()]),
+        (&main, &main_id(), vec![main.open(0)]),
+    ] {
+        let running = world.threads[id].running().unwrap().turn.clone();
+        for (stopped, why) in [
+            (paused(world), WhyNot::BotStopped),
+            (works_again(world), WhyNot::BotStopped),
+            (cancel(world, id, &running), WhyNot::TurnStopped),
+        ] {
+            let rows = commit(stopped.end(id, deeds.clone(), &Limits::DEFAULT).unwrap());
+            let started = |row: &Row| matches!(row, Row::Turn(_));
+            assert!(!rows.iter().any(started), "{rows:?}");
+            let end = rows.iter().find_map(|row| match row {
+                Row::TurnEnd(end) => Some(end),
+                _ => None,
+            });
+            let end = end.unwrap();
+            assert_eq!(end.ending, Ending::Succeeded { note: None });
+            let wanted = Wanted::Deed(deeds[0].clone());
+            assert_eq!(end.refused, [Refused { wanted, why }]);
+        }
+    }
+}
+
+#[test]
+fn a_stop_after_the_end_leaves_nothing_that_starts_later() {
+    let (world, id) = worker();
+    let world = world.step(Step::End(id.clone(), vec![world.goes_on()]));
+    let next = world.threads[&id].next().unwrap().turn.clone();
+
+    // The owner pressed it for the turn that has just ended.
+    let ended = world.threads[&id].last().unwrap().turn.clone();
+    let cancelled = cancel(&world, &id, &ended);
+    assert!(cancelled.ended.contains(&next));
+    let running = world.step(Step::Run(id.clone()));
+    let running = cancel(&running, &id, &ended);
+    assert!(running.threads[&id].running().unwrap().cancelling);
+
+    // The Bot works again before anybody ended what waits.
+    let stopped = stand(&world, Standing::Suspended, NOW);
+    let mut again = stand(&stopped, Standing::Active, NOW + 1);
+    let start = commit(again.decide(&Step::Run(id.clone())).unwrap());
+    let end = |row: &Row| matches!(row, Row::TurnEnd(end) if end.turn == next);
+    assert!(start.iter().any(end), "{start:?}");
+    let command = Command::Withdraw {
+        bot: &again.bot,
+        thread: &again.threads[&id],
+    };
+    let rows = commit(decide(command, NOW + 2).unwrap());
+    again = again.after(&Step::Stop, rows);
+    assert!(again.ended.contains(&next));
+    assert_eq!(again.threads[&id].next(), None);
+}

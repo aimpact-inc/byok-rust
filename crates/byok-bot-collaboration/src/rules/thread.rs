@@ -7,7 +7,7 @@
 use super::card::{CardEnd, Lost, NotRun, Step, stop};
 use super::turn::{Authority, Ending, Failure, Quota, Source, Turn, TurnEnd};
 use super::{
-    ASKS_MAX, Ask, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
+    ASKS_MAX, Ask, Bot, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
 };
 use crate::{BotId, CardId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
@@ -201,6 +201,8 @@ pub struct Last {
     pub turn: TurnId,
     pub at: u64,
     pub ending: Ending,
+    /// The turn with which the thread goes on by itself.
+    pub next: Option<TurnId>,
     pub seen: bool,
     pub reset: Option<Reset>,
     /// Files of the Bot's memory that a worker changed although it may only read them.
@@ -777,13 +779,31 @@ impl Thread {
 
     /// Ends everything that waits. The last result stays: what never started has none.
     pub(super) fn drain(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
-        let queue = std::mem::take(&mut self.open()?.queue);
-        let mut rows = Vec::new();
-        for queued in queue {
+        self.drain_if(|_| true, now)
+    }
+
+    fn drain_if(&mut self, ends: impl Fn(&Queued) -> bool, now: u64) -> Result<Vec<Row>, Refusal> {
+        let queue = &mut self.open()?.queue;
+        let next = queue.first().map(|queued| queued.turn.clone());
+        let ended = queue.extract_if(.., |queued| ends(queued));
+        let rows: Vec<Row> = ended
+            .map(|queued| end(queued.turn, Ending::Cancelled, now))
+            .collect();
+        if !rows.is_empty() {
+            if queue.first().map(|queued| &queued.turn) != next.as_ref() {
+                self.unblock();
+            }
+            self.stop_joining_when_idle();
             self.rest(now);
-            rows.push(end(queued.turn, Ending::Cancelled, now));
         }
         Ok(rows)
+    }
+
+    /// Notes which turn continues the one that just ended.
+    pub(super) fn goes_on_in(&mut self, next: Option<TurnId>) {
+        if let Some(last) = &mut self.last {
+            last.next = next;
+        }
     }
 
     /// Ends one turn that waits, and leaves the last result as it is. `None` when it does not
@@ -797,13 +817,14 @@ impl Thread {
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
 
-    /// Ends everything that no device works on, because the Bot stopped.
-    pub(super) fn withdraw(&mut self, now: u64) -> (Vec<Row>, Vec<Effect>) {
-        let ended = self.drain(now).unwrap_or_default();
+    /// Ends everything from before the stop of the Bot that no device works on.
+    pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
+        let old = |queued: &Queued| bot.has_stopped_since(queued.since);
+        let ended = self.drain_if(old, now).unwrap_or_default();
         let offered = self
             .running
             .as_ref()
-            .filter(|running| running.claimed_at.is_none())
+            .filter(|running| running.claimed_at.is_none() && bot.has_stopped_since(running.since))
             .map(|running| running.turn.clone());
         let cancelled = offered.and_then(|turn| self.cancel_running(&turn));
         (ended, cancelled.into_iter().collect())
@@ -1127,6 +1148,7 @@ impl Thread {
             turn,
             at: now,
             ending,
+            next: None,
             seen: false,
             reset: None,
             memory_changed: Vec::new(),
