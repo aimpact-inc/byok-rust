@@ -1,0 +1,865 @@
+//! Members and sealed contents against the vectors and verdicts of the
+//! TypeScript SDK.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use byok_wire::hpke::P256PublicKey;
+use byok_wire::member::{
+    AnchorError, ChainError, ChainFailure, Change, MAX_CHAIN_ENTRIES, MAX_CHAIN_ENTRY_BYTES,
+    MemberBundle, MemberChain, MemberError, MemberId, MemberKeys, PairingVerification,
+    approval_code,
+};
+use byok_wire::proof::{AgentRef, canonical_json};
+use byok_wire::sealed::{
+    Binding, BlobSeal, IdentityValue, KemRecipient, OpenError, Opener, PackageError, ScopeEpoch,
+    ScopeKey, ScopeKeyPackage, SealError, SealedContent, SealedDirection, Sealer, Target,
+};
+use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
+use byok_wire::v9::json::{Json, Object};
+use byok_wire::v9::sealed::{
+    Ciphertext, ContentMac, PaddedLength, SealedCategory, SealedChainHead, SealedFields,
+    SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+};
+use byok_wire::v9::{Int, Positive};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use support::{ScriptedRng, SeededRng, hex};
+
+macro_rules! golden {
+    ($($name:ident = $file:literal;)+) => {$(
+        static $name: LazyLock<Value> = LazyLock::new(|| {
+            serde_json::from_str(include_str!(concat!("golden/", $file))).unwrap()
+        });
+    )+};
+}
+
+golden! {
+    PAYLOAD = "sealed-payload-v1.json";
+    RULES = "member-rules-v1.json";
+    CASES = "sealed-cases-v1.json";
+}
+
+fn list(value: &Value) -> &Vec<Value> {
+    value.as_array().unwrap()
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+fn size(value: &Value) -> usize {
+    usize::try_from(value.as_u64().unwrap()).unwrap()
+}
+
+fn unbase64(value: &Value) -> Vec<u8> {
+    URL_SAFE_NO_PAD.decode(text(value)).unwrap()
+}
+
+fn non_empty(value: &str) -> NonEmpty {
+    NonEmpty::new(value).unwrap()
+}
+
+fn positive(value: i64) -> Positive {
+    Positive::new(value).unwrap()
+}
+
+fn named<'a>(items: &'a Value, name: &Value) -> &'a Value {
+    list(items)
+        .iter()
+        .find(|item| item["name"] == *name)
+        .unwrap()
+}
+
+fn public_key(jwk: &Value) -> P256PublicKey {
+    P256PublicKey::from_bytes(&[vec![4], unbase64(&jwk["x"]), unbase64(&jwk["y"])].concat())
+        .unwrap()
+}
+
+fn head(value: &Value) -> SealedChainHead {
+    SealedChainHead {
+        seq: positive(value["seq"].as_i64().unwrap()),
+        hash: ContentHash::new(text(&value["hash"])).unwrap(),
+    }
+}
+
+/// The keys of a member of the vectors, through the record text of a credential store.
+fn vector_keys(member: &Value, tenant_id: &str, device_id: Option<&str>, epoch: i64) -> MemberKeys {
+    let jwk = |key: &Value| {
+        let mut key = key.clone();
+        key["kty"] = json!("EC");
+        key["crv"] = json!("P-256");
+        key
+    };
+    let mut record = json!({
+        "v": 1,
+        "tenantId": tenant_id,
+        "signingJwk": jwk(&member["signing"]),
+        "kemEpoch": epoch,
+        "kemJwk": jwk(&member["kem"]),
+    });
+    if let Some(device_id) = device_id {
+        record["deviceId"] = json!(device_id);
+    }
+    MemberKeys::from_record(&canonical_json(&record).unwrap()).unwrap()
+}
+
+fn case_keys(name: &str) -> MemberKeys {
+    MemberKeys::from_record(text(&CASES["records"][name])).unwrap()
+}
+
+fn scope_key(bytes: &Value) -> ScopeKey {
+    ScopeKey::generate(&mut ScriptedRng::new(&[&hex(text(bytes))]))
+}
+
+/// `None` when a type of the crate already refuses the binding.
+fn binding(value: &Value) -> Option<Binding> {
+    let identity = value["identity"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(field, value)| {
+            let value = match value.as_str() {
+                Some(text) => IdentityValue::Text(NonEmpty::new(text).ok()?),
+                None => IdentityValue::Number(value.as_u64().unwrap()),
+            };
+            Some((field.clone(), value))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    let target = match (&value["deviceId"], &value["notAfter"]) {
+        (Value::String(device), Value::Null) => Target::Device(NonEmpty::new(device).ok()?),
+        (Value::Null, Value::String(at)) => Target::RoutineTemplate {
+            not_after: UtcMilliseconds::new(at).ok()?,
+        },
+        // `Target` has no value for both or for neither.
+        _ => return None,
+    };
+    let agent_ref = value["agentRef"].as_object().map(|agent| AgentRef {
+        agent_id: text(&agent["agentId"]).to_owned(),
+        profile_revision: text(&agent["profileRevision"]).to_owned(),
+    });
+    let categories = list(&value["categories"])
+        .iter()
+        .map(|category| SealedCategory::new(text(category)).ok())
+        .collect::<Option<_>>()?;
+    Some(Binding {
+        tenant_id: NonEmpty::new(text(&value["tenantId"])).ok()?,
+        family: text(&value["family"]).to_owned(),
+        direction: match text(&value["direction"]) {
+            "server-to-daemon" => SealedDirection::ServerToDaemon,
+            _ => SealedDirection::DaemonToServer,
+        },
+        identity,
+        target,
+        agent_ref,
+        categories,
+    })
+}
+
+fn fields(header: &Value, ciphertext: String) -> SealedFields {
+    let scope = &header["scope"];
+    SealedFields {
+        version: Int::new(header["v"].as_i64().unwrap()).unwrap(),
+        suite: SealedSuite::new(text(&header["suite"])).unwrap(),
+        category: SealedCategory::new(text(&header["category"])).unwrap(),
+        scope: SealedScope {
+            id: non_empty(text(&scope["id"])),
+            epoch: positive(scope["epoch"].as_i64().unwrap()),
+            key_id: SealedKeyId::new(text(&scope["keyId"])).unwrap(),
+        },
+        chain_head: head(&header["chainHead"]),
+        sender: SealedSender::new(text(&header["sender"])).unwrap(),
+        salt: SealedSalt::new(text(&header["salt"])).unwrap(),
+        nonce: SealedNonce::new(text(&header["nonce"])).unwrap(),
+        padded_length: PaddedLength::new(header["paddedLength"].as_i64().unwrap()).unwrap(),
+        content_mac: ContentMac::new(text(&header["contentMac"])).unwrap(),
+        ciphertext: Ciphertext::Inline(ciphertext),
+    }
+}
+
+fn verdict(name: &Value) -> OpenError {
+    match text(name) {
+        "sealing_policy_mismatch" => OpenError::PolicyMismatch,
+        "sealed_key_unavailable" => OpenError::KeyUnavailable,
+        "sealed_open_failed" => OpenError::OpenFailed,
+        "sealed_content_mac_mismatch" => OpenError::ContentMacMismatch,
+        other => panic!("{other}"),
+    }
+}
+
+/// Opens `{ header, ciphertext, binding, sealing, maxContentLength }` and gives the content.
+fn open(key: &ScopeKey, case: &Value, ciphertext: String) -> Result<String, OpenError> {
+    let Some(binding) = binding(&case["binding"]) else {
+        return Err(OpenError::PolicyMismatch);
+    };
+    let sealing = &case["sealing"];
+    let opener = Opener {
+        scope_key: key,
+        scope_id: &non_empty(text(&sealing["scopeId"])),
+        min_epoch: positive(sealing["epoch"].as_i64().unwrap()),
+        binding: &binding,
+    };
+    opener
+        .open(
+            &fields(&case["header"], ciphertext),
+            None,
+            size(&case["maxContentLength"]),
+        )
+        .map(|opened| opened.as_json().to_owned())
+}
+
+fn object(text: &str) -> Object {
+    let Json::Object(object) = Json::parse(text).unwrap() else {
+        panic!("not an object");
+    };
+    object
+}
+
+fn set(target: &mut Value, pointer: &str, value: &Value) {
+    let (parent, name) = pointer.rsplit_once('/').unwrap();
+    target.pointer_mut(parent).unwrap()[name] = value.clone();
+}
+
+fn plaintext(case: &Value) -> Value {
+    match case.get("plaintextFill") {
+        Some(fill) => {
+            let run = text(&fill["unit"]).repeat(size(&fill["count"]));
+            json!({ text(&fill["key"]): run })
+        }
+        None => case["plaintext"].clone(),
+    }
+}
+
+fn assert_bytes(actual: &[u8], case: &Value) {
+    match case.get("ciphertext") {
+        Some(expected) => assert_eq!(actual, hex(text(expected))),
+        None => {
+            let digest = Sha256::digest(actual).to_vec();
+            assert_eq!(digest, hex(text(&case["ciphertextSha256"])));
+        }
+    }
+}
+
+// Contents -----------------------------------------------------------------
+
+/// The tag of a ciphertext covers the associated data, so equal bytes prove those too.
+#[test]
+fn contents_and_blobs_are_those_of_the_vectors() {
+    let key = scope_key(&PAYLOAD["scopeKey"]["key"]);
+    assert_eq!(key.id().as_str(), text(&PAYLOAD["scopeKey"]["keyId"]));
+    for case in list(&PAYLOAD["sealed"]) {
+        let binding = binding(&case["binding"]).unwrap();
+        let scope_id = non_empty(text(&case["scope"]["id"]));
+        let sender = MemberId::new(text(&case["header"]["sender"])).unwrap();
+        let sealer = Sealer {
+            scope_key: &key,
+            scope_id: &scope_id,
+            epoch: positive(case["scope"]["epoch"].as_i64().unwrap()),
+            chain_head: &head(&case["chainHead"]),
+            sender: &sender,
+            category: SealedCategory::new(text(&case["category"])).unwrap(),
+            binding: &binding,
+        };
+        let content = plaintext(case).to_string();
+        let max = size(&case["maxContentLength"]);
+        let mut rng = ScriptedRng::new(&[&hex(text(&case["salt"])), &hex(text(&case["nonce"]))]);
+        let SealedContent::Inline(sealed) = sealer.seal(&object(&content), max, &mut rng).unwrap()
+        else {
+            panic!("{}", case["name"]);
+        };
+        let Ciphertext::Inline(ciphertext) = &sealed.ciphertext else {
+            panic!("{}", case["name"]);
+        };
+        assert_bytes(&URL_SAFE_NO_PAD.decode(ciphertext).unwrap(), case);
+        assert_eq!(sealed, fields(&case["header"], ciphertext.clone()));
+
+        let opener = Opener {
+            scope_key: &key,
+            scope_id: &scope_id,
+            min_epoch: positive(case["sealing"]["epoch"].as_i64().unwrap()),
+            binding: &binding,
+        };
+        let opened = opener.open(&sealed, None, max).unwrap();
+        assert_eq!(object(opened.as_json()), object(&content));
+
+        for blob in list(&PAYLOAD["blobs"])
+            .iter()
+            .filter(|blob| blob["outer"] == case["name"])
+        {
+            let bytes = match blob.get("bytes") {
+                Some(bytes) => hex(text(bytes)),
+                None => (0..size(&blob["bytesLength"]))
+                    .map(|index| ((index * 31 + 7) & 0xff) as u8)
+                    .collect(),
+            };
+            let (path, max) = (text(&blob["fieldPath"]), size(&blob["maxContentLength"]));
+            let mut rng =
+                ScriptedRng::new(&[&hex(text(&blob["salt"])), &hex(text(&blob["nonce"]))]);
+            let sealed = sealer.seal_blob(path, &bytes, max, &mut rng).unwrap();
+            assert_bytes(&sealed.ciphertext, blob);
+            let params: Value = serde_json::from_str(&sealed.seal.to_json()).unwrap();
+            assert_eq!(params, blob["params"]);
+            let seal = BlobSeal::from_json(&blob["params"].to_string()).unwrap();
+            let reopened = opened.open_blob(path, &seal, &sealed.ciphertext, max);
+            assert_eq!(*reopened.unwrap(), bytes);
+        }
+    }
+    for case in ["craftedOpenFailures", "policyOpenFailures"]
+        .iter()
+        .flat_map(|name| list(&PAYLOAD[*name]))
+    {
+        let ciphertext = URL_SAFE_NO_PAD.encode(hex(text(&case["ciphertext"])));
+        let result = open(&key, case, ciphertext);
+        assert_eq!(result, Err(verdict(&case["expect"])), "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_change_of_any_field_opens_nothing() {
+    let key = scope_key(&CASES["scopeKey"]);
+    for case in list(&CASES["contents"]) {
+        let mut changed = CASES["contentBases"][text(&case["base"])].clone();
+        set(&mut changed, text(&case["pointer"]), &case["value"]);
+        let ciphertext = text(&changed["ciphertext"]).to_owned();
+        let result = open(&key, &changed, ciphertext).map(|_| ());
+        let expected = match text(&case["verdict"]) {
+            "opened" => Ok(()),
+            _ => Err(verdict(&case["verdict"])),
+        };
+        assert_eq!(result, expected, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_content_has_one_canonical_text() {
+    let key = scope_key(&CASES["scopeKey"]);
+    for case in list(&CASES["plaintexts"]) {
+        let mut sealed = CASES["contentBases"]["task"].clone();
+        sealed["header"] = case["header"].clone();
+        let result = open(&key, &sealed, text(&case["ciphertext"]).to_owned());
+        // TypeScript takes these two. A Rust string holds no lone surrogate, and `Json` stops at
+        // 130 levels.
+        let own_limit = ["lone surrogate", "140 levels"].contains(&text(&case["name"]));
+        if text(&case["verdict"]) == "opened" && !own_limit {
+            assert_eq!(result.unwrap(), text(&case["content"]));
+        } else {
+            assert_eq!(result, Err(OpenError::OpenFailed), "{}", case["name"]);
+        }
+    }
+}
+
+/// Seals a content with the fields of a header, so that an opened content has them.
+fn with_opened<T>(
+    header: &Value,
+    binding: &Binding,
+    then: impl FnOnce(&byok_wire::sealed::Opened<'_>) -> T,
+) -> T {
+    let key = scope_key(&CASES["scopeKey"]);
+    let scope_id = non_empty(text(&header["scope"]["id"]));
+    let epoch = positive(header["scope"]["epoch"].as_i64().unwrap());
+    let sender = MemberId::new(text(&header["sender"])).unwrap();
+    let sealer = Sealer {
+        scope_key: &key,
+        scope_id: &scope_id,
+        epoch,
+        chain_head: &head(&header["chainHead"]),
+        sender: &sender,
+        category: SealedCategory::new(text(&header["category"])).unwrap(),
+        binding,
+    };
+    let content = sealer.seal(&object(r#"{"a":1}"#), 100, &mut SeededRng(1, 0));
+    let SealedContent::Inline(sealed) = content.unwrap() else {
+        panic!("a short content is inline");
+    };
+    let opener = Opener {
+        scope_key: &key,
+        scope_id: &scope_id,
+        min_epoch: epoch,
+        binding,
+    };
+    then(&opener.open(&sealed, None, 100).unwrap())
+}
+
+#[test]
+fn a_blob_opens_in_its_own_place_only() {
+    for case in list(&CASES["blobs"]) {
+        let mut changed = CASES["blobBase"].clone();
+        set(&mut changed, text(&case["pointer"]), &case["value"]);
+        let binding = binding(&changed["binding"]).unwrap();
+        let result = with_opened(&changed["header"], &binding, |opened| {
+            opened.open_blob(
+                text(&changed["fieldPath"]),
+                &BlobSeal::from_json(&changed["params"].to_string())?,
+                &unbase64(&changed["ciphertext"]),
+                size(&changed["maxContentLength"]),
+            )
+        });
+        if text(&case["verdict"]) == "opened" {
+            assert_eq!(result.unwrap().as_slice(), b"blob bytes");
+        } else {
+            assert_eq!(result, Err(verdict(&case["verdict"])), "{}", case["name"]);
+        }
+    }
+}
+
+#[test]
+fn a_long_content_travels_as_a_blob() {
+    let key = scope_key(&CASES["scopeKey"]);
+    let base = &CASES["contentBases"]["task"];
+    let binding = binding(&base["binding"]).unwrap();
+    let scope_id = non_empty("scope-1");
+    let sender = case_keys("client").id().clone();
+    let chain_head = head(&base["header"]["chainHead"]);
+    let sealer = Sealer {
+        scope_key: &key,
+        scope_id: &scope_id,
+        epoch: positive(2),
+        chain_head: &chain_head,
+        sender: &sender,
+        category: SealedCategory::TaskInput,
+        binding: &binding,
+    };
+    let max = 2 * 1024 * 1024;
+    let seal = |length: usize, max| {
+        // `{"a":""}` has 8 bytes and the length before it 4.
+        let content = format!(r#"{{"a":"{}"}}"#, "x".repeat(length - 12));
+        sealer.seal(&object(&content), max, &mut SeededRng(2, 0))
+    };
+    let inline = seal(256 * 1024, max).unwrap();
+    assert!(matches!(inline, SealedContent::Inline(_)));
+    let SealedContent::Blob(upload) = seal(256 * 1024 + 1, max).unwrap() else {
+        panic!("over the inline limit");
+    };
+    let ciphertext = upload.ciphertext().to_vec();
+    let sealed = upload.finish("blob-1".to_owned(), "application/octet-stream".to_owned());
+    byok_wire::v9::sealed::SealedInput::new(sealed.clone()).unwrap();
+
+    let opener = Opener {
+        scope_key: &key,
+        scope_id: &scope_id,
+        min_epoch: positive(1),
+        binding: &binding,
+    };
+    assert!(opener.open(&sealed, Some(&ciphertext), max).is_ok());
+    for downloaded in [None, Some(&ciphertext[1..])] {
+        let result = opener.open(&sealed, downloaded, max).map(|_| ());
+        assert_eq!(result, Err(OpenError::OpenFailed));
+    }
+
+    assert!(matches!(seal(100, 87), Err(SealError::TooLarge)));
+    // The header has no length for a frame of this size.
+    let over = max + 128 * 1024;
+    assert!(matches!(seal(over, over), Err(SealError::TooLarge)));
+    let empty = sealer.seal(&Object::default(), max, &mut SeededRng(2, 0));
+    assert_eq!(empty, Err(SealError::Content));
+    let blob = sealer.seal_blob("a", b"", 1, &mut SeededRng(2, 0));
+    assert_eq!(blob, Err(SealError::FieldPath));
+    let unlisted = Sealer {
+        category: SealedCategory::MemoryProjection,
+        ..sealer
+    };
+    let result = unlisted.seal_blob("/a", b"", 1, &mut SeededRng(2, 0));
+    assert_eq!(result, Err(SealError::Category));
+}
+
+// Key packages -------------------------------------------------------------
+
+fn package_error(name: &Value) -> PackageError {
+    match text(name) {
+        "key_package_invalid" => PackageError::Invalid,
+        "key_package_signature_invalid" => PackageError::Signature,
+        "key_package_open_failed" => PackageError::Open,
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn key_packages_open_as_in_the_vectors() {
+    for case in list(&PAYLOAD["keyPackages"]) {
+        let expected = &case["expected"];
+        let recipient = named(&PAYLOAD["members"], &case["recipient"]);
+        let epoch = case["recipientKemEpoch"].as_i64().unwrap_or(1);
+        let recipient = vector_keys(recipient, "tenant-1", None, epoch);
+        let sender = named(&PAYLOAD["members"], &case["sender"]);
+        let scope = ScopeEpoch {
+            tenant_id: non_empty(text(&expected["tenantId"])),
+            scope_id: non_empty(text(&expected["scopeId"])),
+            epoch: positive(expected["epoch"].as_i64().unwrap()),
+        };
+        let result = ScopeKeyPackage::from_json(&case["package"].to_string())
+            .unwrap()
+            .open(
+                &scope,
+                recipient.id(),
+                recipient.kem(),
+                &public_key(&sender["signing"]),
+            )
+            .map(|key| key.id().as_str().to_owned());
+        if case["expect"] == "ok" {
+            assert_eq!(result.unwrap(), text(&PAYLOAD["scopeKey"]["keyId"]));
+        } else {
+            assert_eq!(
+                result,
+                Err(package_error(&case["expect"])),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+}
+
+fn scope_epoch() -> ScopeEpoch {
+    ScopeEpoch {
+        tenant_id: non_empty("tenant-1"),
+        scope_id: non_empty("scope-1"),
+        epoch: positive(1),
+    }
+}
+
+#[test]
+fn a_key_package_that_breaks_one_rule_opens_nothing() {
+    let (client, device) = (case_keys("client"), case_keys("device"));
+    let key = scope_key(&CASES["scopeKey"]);
+    let open = |text: &str| {
+        ScopeKeyPackage::from_json(text)?
+            .open(
+                &scope_epoch(),
+                device.id(),
+                device.kem(),
+                client.bundle().signing_key(),
+            )
+            .map(|key| key.id())
+    };
+    for case in list(&CASES["packages"]) {
+        let expected = match case.get("failure") {
+            Some(failure) => Err(package_error(failure)),
+            None => Ok(key.id()),
+        };
+        assert_eq!(open(text(&case["text"])), expected, "{}", case["name"]);
+    }
+    let own = key
+        .wrap(
+            &scope_epoch(),
+            KemRecipient::from(&device.bundle()),
+            &client,
+            &mut SeededRng(3, 0),
+        )
+        .unwrap();
+    assert_eq!(open(&own.to_json()), Ok(key.id()));
+}
+
+// Members ------------------------------------------------------------------
+
+#[test]
+fn bundles_and_key_records_are_read_as_in_typescript() {
+    for case in list(&CASES["bundles"]) {
+        let result = MemberBundle::from_json(text(&case["text"]));
+        assert_eq!(result.is_ok(), case["accepted"], "{}", case["name"]);
+    }
+    for case in list(&CASES["keyRecords"]) {
+        let raw = text(&case["text"]);
+        let result = MemberKeys::from_record(raw);
+        // TypeScript refuses this one a step later, when it makes the bundle.
+        let later = text(&case["name"]) == "one key for both uses";
+        let accepted = case["accepted"] == true && !later;
+        assert_eq!(result.is_ok(), accepted, "{}", case["name"]);
+        if let Ok(keys) = result {
+            assert_eq!(*keys.to_record(), raw);
+        }
+    }
+}
+
+#[test]
+fn a_kem_rotation_resumes_and_finishes_once() {
+    let mut rng = SeededRng(4, 0);
+    let mut keys = MemberKeys::generate(non_empty("tenant-1"), None, &mut rng);
+    let first = keys.kem().key().public_key();
+    assert_eq!(
+        keys.finish_kem_rotation(positive(2)),
+        Err(MemberError::Rotation)
+    );
+    keys.finish_kem_rotation(positive(1)).unwrap();
+
+    keys.begin_kem_rotation(&mut rng).unwrap();
+    let mut keys = MemberKeys::from_record(&keys.to_record()).unwrap();
+    let pending = keys.next_kem().unwrap().key().public_key();
+    keys.begin_kem_rotation(&mut rng).unwrap();
+    assert_eq!(keys.next_kem().unwrap().key().public_key(), pending);
+    assert_eq!(
+        keys.finish_kem_rotation(positive(1)),
+        Err(MemberError::Rotation)
+    );
+    assert_eq!(keys.kem().key().public_key(), first);
+
+    keys.finish_kem_rotation(positive(2)).unwrap();
+    keys.finish_kem_rotation(positive(2)).unwrap();
+    assert_eq!(keys.kem().epoch(), positive(2));
+    assert_eq!(keys.kem().key().public_key(), pending);
+    assert!(keys.next_kem().is_none());
+}
+
+#[test]
+fn private_values_print_nothing() {
+    let keys = case_keys("device");
+    let input = text(&CASES["pairingInputs"][0]["text"]);
+    let (_, pairing) = PairingVerification::from_input(input).unwrap();
+    let key = scope_key(&CASES["scopeKey"]);
+    assert!(
+        !format!("{keys:?}").contains("[") && format!("{keys:?}").contains("P256PrivateKey(..)")
+    );
+    assert_eq!(format!("{pairing:?}"), "PairingVerification(Secret(..))");
+    assert_eq!(format!("{key:?}"), "ScopeKey(Secret(..))");
+}
+
+fn chain_failure(name: &Value) -> ChainFailure {
+    match text(name) {
+        "member_chain_entry_invalid" => ChainFailure::Entry,
+        "member_chain_link_invalid" => ChainFailure::Link,
+        "member_chain_signer_invalid" => ChainFailure::Signer,
+        "member_chain_signature_invalid" => ChainFailure::Signature,
+        "member_chain_subject_invalid" => ChainFailure::Subject,
+        other => panic!("{other}"),
+    }
+}
+
+fn apply(chain: &MemberChain, entries: &[String]) -> Result<MemberChain, ChainError> {
+    chain.apply(&entries.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn texts(entries: &Value) -> Vec<String> {
+    list(entries)
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map_or_else(|| entry.to_string(), str::to_owned)
+        })
+        .collect()
+}
+
+fn vector_chain(sections: &[&str]) -> MemberChain {
+    let empty = MemberChain::empty(non_empty(text(&RULES["tenantId"])));
+    sections.iter().fold(empty, |chain, section| {
+        apply(&chain, &texts(&RULES[*section]["entries"])).unwrap()
+    })
+}
+
+#[test]
+fn chains_are_those_of_the_vectors() {
+    let hashes = |sections: &[&str]| {
+        let last = list(&RULES[*sections.last().unwrap()]["hashes"]).last();
+        text(last.unwrap()).to_owned()
+    };
+    for sections in [
+        &["chain"][..],
+        &["chain", "scopeSigners"],
+        &["chain", "scopeSigners", "shred"],
+    ] {
+        let chain = vector_chain(sections);
+        assert_eq!(chain.head().unwrap().hash.as_str(), hashes(sections));
+    }
+    for (sections, section) in [
+        (&["chain", "scopeSigners"][..], "scopeSigners"),
+        (&["chain", "scopeSigners", "shred"], "shred"),
+    ] {
+        let chain = vector_chain(sections);
+        for case in list(&RULES[section]["cases"]) {
+            let result = apply(&chain, &[case["entry"].to_string()]);
+            if case["outcome"] == "ok" {
+                let head = result.unwrap().head().unwrap().hash.clone();
+                assert_eq!(head.as_str(), text(&case["hash"]));
+            } else {
+                let failure = result.unwrap_err().failure;
+                assert_eq!(failure, chain_failure(&case["outcome"]), "{}", case["name"]);
+            }
+        }
+    }
+    let anchor = &RULES["chain"]["anchor"];
+    let bundle = |name: &Value| {
+        MemberBundle::from_json(&named(&RULES["members"], name)["bundle"].to_string()).unwrap()
+    };
+    let entries = texts(&RULES["chain"]["entries"]);
+    let anchored = MemberChain::from_anchor(
+        non_empty(text(&RULES["tenantId"])),
+        &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+        &bundle(&anchor["self"]),
+        bundle(&anchor["approver"]).signing_key(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        anchored.anchor_seq.get(),
+        anchor["anchorSeq"].as_i64().unwrap()
+    );
+}
+
+#[test]
+fn an_entry_that_breaks_one_rule_refuses_the_batch() {
+    let empty = MemberChain::empty(non_empty("tenant-1"));
+    for case in list(&CASES["chains"]) {
+        let start = &CASES["chainStates"][text(&case["after"])];
+        let start = apply(&empty, &texts(start)).unwrap();
+        let result = apply(&start, &texts(&case["entries"]));
+        if let Some(failure) = case.get("failure") {
+            let expected = ChainError {
+                index: size(&case["index"]),
+                failure: chain_failure(failure),
+            };
+            assert_eq!(result.unwrap_err(), expected, "{}", case["name"]);
+        } else {
+            let chain = result.unwrap();
+            assert_eq!(chain.head(), Some(&head(&case["head"])), "{}", case["name"]);
+            let members: Vec<_> = chain.members().map(|member| member.id().as_str()).collect();
+            assert_eq!(json!(members), case["members"]);
+        }
+    }
+}
+
+#[test]
+fn a_member_trusts_a_chain_through_its_approver_only() {
+    for case in list(&CASES["anchors"]) {
+        let entries = texts(&case["entries"]);
+        let head = case.get("authenticatedHead").map(head);
+        let result = MemberChain::from_anchor(
+            non_empty(text(&case["tenantId"])),
+            &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+            &MemberBundle::from_json(&case["self"].to_string()).unwrap(),
+            &public_key(&case["approver"]),
+            head.as_ref(),
+        );
+        match case.get("failure") {
+            None => {
+                let seq = result.unwrap().anchor_seq.get();
+                assert_eq!(Some(seq), case["anchorSeq"].as_i64());
+            }
+            Some(failure) => match (text(failure), result.unwrap_err()) {
+                ("member_chain_anchor_missing", AnchorError::Missing)
+                | ("member_chain_head_mismatch", AnchorError::HeadMismatch) => {}
+                (_, AnchorError::Chain(error)) => {
+                    assert_eq!(error.failure, chain_failure(failure), "{}", case["name"]);
+                }
+                (_, other) => panic!("{}: {other}", case["name"]),
+            },
+        }
+    }
+}
+
+#[test]
+fn own_entries_apply_and_the_limits_hold() {
+    let (client, mut device) = (case_keys("client"), case_keys("device"));
+    let (client_bundle, device_bundle) = (client.bundle(), device.bundle());
+    let scope_id = non_empty("scope-1");
+    let mut members = vec![client.id().clone(), device.id().clone()];
+    members.sort();
+    let chain = MemberChain::empty(non_empty("tenant-1"));
+    let (genesis, chain) = chain.append(Change::Add(&client_bundle), &client).unwrap();
+    let (_, chain) = chain.append(Change::Add(&device_bundle), &client).unwrap();
+    let policy = Change::ScopePolicy {
+        scope_id: &scope_id,
+        categories: &[SealedCategory::TaskInput],
+        members: &members,
+    };
+    let (_, chain) = chain.append(policy, &client).unwrap();
+    device.begin_kem_rotation(&mut SeededRng(5, 0)).unwrap();
+    let next = device.next_kem().unwrap();
+    let (_, chain) = chain.append(Change::Rotate(next), &device).unwrap();
+    assert_eq!(chain.member(device.id()).unwrap().kem_epoch(), positive(2));
+    assert_eq!(chain.recipients("scope-1").count(), 2);
+    let (_, chain) = chain.append(Change::Remove(device.id()), &client).unwrap();
+    assert_eq!(chain.scope("scope-1").unwrap().members, members);
+    let recipients: Vec<_> = chain.recipients("scope-1").map(MemberBundle::id).collect();
+    assert_eq!(recipients, [client.id()]);
+    let shred = Change::Shred {
+        scope_id: &scope_id,
+    };
+    let (_, shredded) = chain.append(shred, &client).unwrap();
+    assert!(shredded.scope("scope-1").is_none());
+    let refused = shredded.append(policy, &client).unwrap_err();
+    assert_eq!(refused.failure, ChainFailure::Subject);
+
+    let long = format!(
+        "{genesis}{}",
+        " ".repeat(MAX_CHAIN_ENTRY_BYTES - genesis.len())
+    );
+    let empty = MemberChain::empty(non_empty("tenant-1"));
+    assert!(empty.apply(&[&long]).is_ok());
+    let failure = |entries: &[&str]| empty.apply(entries).unwrap_err();
+    let too_long = ChainFailure::TooLong;
+    assert_eq!(failure(&[&format!("{long} ")]).failure, too_long);
+    let error = failure(&vec!["{}"; MAX_CHAIN_ENTRIES + 1]);
+    assert_eq!((error.index, error.failure), (MAX_CHAIN_ENTRIES, too_long));
+    let nested = format!("{}{}", r#"{"a":"#.repeat(200), "}".repeat(200));
+    assert_eq!(failure(&[&nested]).failure, ChainFailure::Entry);
+}
+
+#[test]
+fn approval_codes_are_those_of_the_vectors() {
+    let key = |name: &Value| public_key(&named(&RULES["members"], name)["signing"]);
+    for case in list(&RULES["approvalCodes"]) {
+        let tenant_id = non_empty(text(&case["tenantId"]));
+        let [first, second] = [0, 1].map(|index| key(&case["members"][index]));
+        for (first, second) in [(&first, &second), (&second, &first)] {
+            let code = approval_code(&tenant_id, first, second).unwrap();
+            assert_eq!(code, text(&case["code"]));
+        }
+        let same = approval_code(&tenant_id, &first, &first);
+        assert_eq!(same, Err(MemberError::SameMember));
+    }
+}
+
+#[test]
+fn pairing_verifies_both_bundles() {
+    let vectors = &RULES["pairing"];
+    let bundle = |name: &Value| {
+        MemberBundle::from_json(&named(&RULES["members"], name)["bundle"].to_string()).unwrap()
+    };
+    let pairing = |hex_text: &Value| {
+        PairingVerification::generate(&mut ScriptedRng::new(&[&hex(text(hex_text))]))
+    };
+    let (device, client) = (bundle(&vectors["device"]), bundle(&vectors["client"]));
+    let secret = pairing(&vectors["pv"]);
+    let device_mac = secret.device_mac(&non_empty(text(&RULES["tenantId"])), &device);
+    assert_eq!(device_mac.unwrap(), text(&vectors["deviceMac"]));
+    let client_mac = secret.client_mac(&client, &head(&vectors["chainHead"]));
+    assert_eq!(client_mac.unwrap(), text(&vectors["clientMac"]));
+    let wrong_side = secret.client_mac(&device, &head(&vectors["chainHead"]));
+    assert_eq!(wrong_side, Err(MemberError::PairingSide));
+    let wrong_side = secret.device_mac(&non_empty("tenant-1"), &client);
+    assert_eq!(wrong_side, Err(MemberError::PairingSide));
+
+    for case in list(&CASES["pairingInputs"]) {
+        let input = text(&case["text"]);
+        match (PairingVerification::from_input(input), case.get("pv")) {
+            (Ok((code, secret)), Some(pv)) => {
+                assert_eq!(code.as_str(), text(&case["pairingCode"]));
+                let canonical = pairing(pv).to_input(&code);
+                assert_eq!(secret.to_input(&code), canonical);
+                assert!(canonical.eq_ignore_ascii_case(input));
+            }
+            (result, expected) => {
+                assert_eq!(result.is_ok(), expected.is_some(), "{input}");
+            }
+        }
+    }
+    let secret = pairing(&CASES["pv"]);
+    for case in list(&CASES["macs"]) {
+        let member = MemberBundle::from_json(&case["member"].to_string()).unwrap();
+        let mac = text(&case["mac"]);
+        let accepted = match case.get("chainHead") {
+            Some(chain_head) => secret.verify_client_mac(&member, &head(chain_head), mac),
+            None => secret.verify_device_mac(
+                &non_empty(text(&case["tenantId"])),
+                text(&case["deviceId"]),
+                &member,
+                mac,
+            ),
+        };
+        assert_eq!(accepted, case["accepted"], "{}", case["name"]);
+    }
+}

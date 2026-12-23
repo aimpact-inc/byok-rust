@@ -25,7 +25,8 @@ pub(crate) fn padded_length(length: u64) -> Option<u64> {
     length.checked_next_multiple_of(step)
 }
 
-fn frame_length(content: usize) -> Option<usize> {
+/// The length of the one frame for a content of this length.
+pub(crate) fn frame_length(content: usize) -> Option<usize> {
     let length = u64::try_from(content)
         .ok()?
         .checked_add(LENGTH_BYTES as u64)?;
@@ -85,6 +86,25 @@ mod tests {
         overlong[..4].copy_from_slice(&253_u32.to_be_bytes());
         for bad in [&dirty[..], &longer, &overlong, &good[..200], &[0; 3], &[]] {
             assert_eq!(unpad(bad, MAX), Err(FrameError::Malformed));
+        }
+    }
+
+    #[test]
+    fn frames_are_those_of_the_vectors() {
+        let vectors = include_str!("../tests/golden/sealed-payload-v1.json");
+        let vectors: serde_json::Value = serde_json::from_str(vectors).unwrap();
+        for case in vectors["padding"].as_array().unwrap() {
+            let length = case["frameLength"].as_u64().unwrap();
+            assert_eq!(padded_length(length), case["paddedLength"].as_u64());
+        }
+        for case in vectors["frames"].as_array().unwrap() {
+            let bytes = |name: &str| {
+                let hex = case[name].as_str().unwrap();
+                (0..hex.len() / 2)
+                    .map(|index| u8::from_str_radix(&hex[2 * index..][..2], 16).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(*pad(&bytes("content"), MAX).unwrap(), bytes("frame"));
         }
     }
 }

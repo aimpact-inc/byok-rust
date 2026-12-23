@@ -5,8 +5,22 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use zeroize::Zeroizing;
 
 use crate::hpke::P256PublicKey;
+
+pub(crate) fn encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Decodes a private key without a copy that stays behind.
+pub(crate) fn decode_secret<const N: usize>(text: &str) -> Option<Zeroizing<[u8; N]>> {
+    let mut bytes = Zeroizing::new([0; N]);
+    let length = URL_SAFE_NO_PAD
+        .decode_slice(text, bytes.as_mut_slice())
+        .ok()?;
+    (length == N).then_some(bytes)
+}
 
 /// Bytes as base64url without padding. The decoder takes the canonical form only.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +63,12 @@ impl<'de, const N: usize> Deserialize<'de> for Base64<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bytes(pub Vec<u8>);
 
+impl Bytes {
+    pub fn decode(text: &str) -> Option<Self> {
+        URL_SAFE_NO_PAD.decode(text).ok().map(Self)
+    }
+}
+
 impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&URL_SAFE_NO_PAD.encode(&self.0))
@@ -57,10 +77,8 @@ impl Serialize for Bytes {
 
 impl<'de> Deserialize<'de> for Bytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        URL_SAFE_NO_PAD
-            .decode(String::deserialize(deserializer)?)
-            .map(Self)
-            .map_err(de::Error::custom)
+        Self::decode(&String::deserialize(deserializer)?)
+            .ok_or_else(|| de::Error::custom("not canonical base64url"))
     }
 }
 
