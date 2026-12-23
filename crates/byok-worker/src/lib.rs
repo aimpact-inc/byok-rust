@@ -15,7 +15,7 @@ mod redact;
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::{Control, Descriptor, Event, Launch, OpenError, Runtime, Session};
-use gate::PipeGate;
+use gate::{DeviceGate, PipeGate};
 use redact::Redactor;
 use std::io::{self, Read};
 use std::path::Path;
@@ -188,6 +188,13 @@ async fn session(
     let mut redactor = Redactor::new(provider_key.clone());
     let opening = async {
         let runtime = find(&drivers, &launch)?;
+        let gate = launch.tool_gate.then(|| {
+            let (questions, redactor) = (gate.clone(), Redactor::new(provider_key.clone()));
+            Arc::new(DeviceGate {
+                questions,
+                redactor,
+            }) as _
+        });
         let launch = Launch {
             cwd: launch.cwd.into(),
             scratch: launch.scratch.into(),
@@ -199,7 +206,7 @@ async fn session(
             resume: launch.resume,
             provider_key,
             mcp_servers: launch.mcp_servers,
-            tool_gate: launch.tool_gate.then(|| gate.clone() as _),
+            tool_gate: gate,
         };
         byok_runtime::open(&*runtime, launch).await
     };
