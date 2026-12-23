@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use super::files::{MARK, ask, plain, refused, run, text};
-use super::{Definition, Result, STOP_WITHIN_SECONDS, ServiceError, State};
+use super::{Definition, Installed, Result, STOP_WITHIN_SECONDS, ServiceError, State};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const LAUNCHCTL: &str = "/bin/launchctl";
 /// `launchctl print` ends with it when the domain has no such service.
 const ABSENT: i32 = 113;
+/// The user has no graphical login, so launchd runs nothing for it.
+const NO_DOMAIN: i32 = 112;
 
 pub(super) fn directory(home: &Path) -> PathBuf {
     home.join("Library/LaunchAgents")
@@ -68,6 +70,24 @@ fn escape(text: &str) -> String {
     text.replace('<', "&lt;").replace('>', "&gt;")
 }
 
+fn unescape(text: &str) -> String {
+    let text = text.replace("&lt;", "<").replace("&gt;", ">");
+    text.replace("&amp;", "&")
+}
+
+pub(super) fn parse_definition(text: &str) -> Option<Installed> {
+    let after = |key: &str| {
+        let (_, rest) = text.split_once(&format!("<key>{key}</key>"))?;
+        let (_, rest) = rest.split_once("<string>")?;
+        let (value, _) = rest.split_once("</string>")?;
+        Some(PathBuf::from(unescape(value)))
+    };
+    Some(Installed {
+        program: after("ProgramArguments")?,
+        directory: after("WorkingDirectory")?,
+    })
+}
+
 fn domain() -> String {
     // SAFETY: the call has no conditions and cannot fail.
     format!("gui/{}", unsafe { libc::getuid() })
@@ -84,18 +104,27 @@ fn print(name: &str) -> Result<Option<String>> {
     let output = ask(LAUNCHCTL, &arguments)?;
     match output.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned())),
-        Some(ABSENT) => Ok(None),
+        Some(ABSENT | NO_DOMAIN) => Ok(None),
         Some(_) | None => Err(refused(LAUNCHCTL, &arguments, &output)),
     }
 }
 
+pub(super) fn reach() -> Result<()> {
+    run(LAUNCHCTL, &["print", &domain()])
+}
+
+pub(super) fn loaded_from(name: &str) -> Result<Option<PathBuf>> {
+    let unknown = "a service without a file";
+    Ok(print(name)?.map(|said| value(&said, "path").unwrap_or(unknown).into()))
+}
+
 pub(super) fn load(name: &str, file: &Path) -> Result<()> {
-    unload(name)?;
+    unload(name, file)?;
     start(name, file)
 }
 
 /// `bootout` can return before the program has ended, and a `bootstrap` fails until then.
-pub(super) fn unload(name: &str) -> Result<()> {
+pub(super) fn unload(name: &str, _: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(STOP_WITHIN_SECONDS.into()) * 2;
     let target = target(name);
     let arguments = ["bootout", &target];
@@ -130,8 +159,8 @@ pub(super) fn start(name: &str, file: &Path) -> Result<()> {
 }
 
 /// Nothing else keeps launchd from starting the program again.
-pub(super) fn stop(name: &str) -> Result<()> {
-    unload(name)
+pub(super) fn stop(name: &str, file: &Path) -> Result<()> {
+    unload(name, file)
 }
 
 pub(super) fn forget() -> Result<()> {
@@ -143,18 +172,18 @@ pub(super) fn state(name: &str) -> Result<State> {
 }
 
 /// The settings of the service itself have one tab before them, those of its parts more.
+fn value<'s>(said: &'s str, name: &str) -> Option<&'s str> {
+    let lines = said.lines().filter_map(|line| line.strip_prefix('\t'));
+    let mut settings = lines.filter_map(|line| line.split_once(" = "));
+    let (_, value) = settings.find(|(key, _)| *key == name)?;
+    Some(value)
+}
+
 fn parse(said: &str) -> State {
-    let value = |name: &str| {
-        let lines = said.lines().filter_map(|line| line.strip_prefix('\t'));
-        lines
-            .filter_map(|line| line.split_once(" = "))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
-    };
-    if let Some(process) = value("pid").and_then(|pid| pid.parse().ok()) {
+    if let Some(process) = value(said, "pid").and_then(|pid| pid.parse().ok()) {
         return State::Running(process);
     }
-    match value("state") {
+    match value(said, "state") {
         Some("spawn scheduled") => State::Waiting,
         Some(_) | None => State::Stopped,
     }
@@ -183,7 +212,13 @@ mod tests {
             directory: "/tmp/a&b".into(),
         };
         let file = directory.path().join(file_name("dev.byok.test"));
-        super::super::files::write(&file, &render("dev.byok.test", &definition).unwrap()).unwrap();
+        let text = render("dev.byok.test", &definition).unwrap();
+        super::super::files::write(&file, &text).unwrap();
+        let installed = Installed {
+            program: definition.program.clone(),
+            directory: definition.directory.clone(),
+        };
+        assert_eq!(parse_definition(&text), Some(installed));
         let read = |key: &str| {
             let mut plutil = Command::new("/usr/bin/plutil");
             let output = plutil.args(["-extract", key, "raw", "-o", "-"]).arg(&file);

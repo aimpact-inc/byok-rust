@@ -263,15 +263,14 @@ impl Providers {
         Ok(true)
     }
 
-    /// In the order of their refs.
-    pub fn list(&self) -> Result<Vec<Profile>> {
+    /// In the order of their refs. An error in the list is about one profile, and the others work.
+    pub fn list(&self) -> Result<Vec<Result<Profile>>> {
         let directory = self.directory();
         let (index, _) = Index::read(&directory)?;
         let mut profiles = Vec::new();
         for profile_ref in index.entries.keys() {
-            if let Some(entry) = self.read(&index, profile_ref)? {
-                profiles.push(entry.checked_profile()?);
-            }
+            let entry = self.read(&index, profile_ref).transpose();
+            profiles.extend(entry.map(|entry| entry?.checked_profile()));
         }
         Ok(profiles)
     }

@@ -60,8 +60,9 @@ use byok_wire::v9::lifecycle::{
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
+    TokenCount,
 };
 use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
 use offer::Stored;
@@ -182,7 +183,12 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let terms = stored.offer.terms();
+        let mut evidence = evidence(Some(terms.agent_ref.clone()));
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -234,7 +240,7 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => cancelled(executor, usage, evidence).into(),
         }
     }
 
@@ -491,13 +497,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 fn cancelled(
     executor: Option<ClaimedExecutor>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
         reason: None,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
 }
 
@@ -572,7 +578,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, evidence).into())
     } else {
         None
     }
@@ -834,8 +840,7 @@ impl Tasks {
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+            self.outbox.post(task, cancelled(None, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"
