@@ -32,6 +32,8 @@ use tokio::time::timeout;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const HELPER: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
+#[cfg(unix)]
+const START: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/start.sh");
 /// The key that the agent finds in its own configuration.
 const OWN_KEY: &str = "sk-own-0000000000000000";
 /// Includes the start of a program that the system has not seen before.
@@ -173,18 +175,11 @@ impl Rig {
     fn program(&self) -> PathBuf {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            let (link, script) = (self.stage.path("byok-worker"), self.stage.path("start"));
+            use std::os::unix::fs::symlink;
+            let script = self.stage.path("start");
             if !script.exists() {
-                symlink(PROGRAM, &link).unwrap();
-                let stderr = self.stage.path("stderr");
-                let text = format!(
-                    "#!/bin/sh\nexec '{}' 2>>'{}'\n",
-                    link.display(),
-                    stderr.display()
-                );
-                fs::write(&script, text).unwrap();
-                fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+                symlink(PROGRAM, self.stage.path("byok-worker")).unwrap();
+                symlink(START, &script).unwrap();
             }
             script
         }
