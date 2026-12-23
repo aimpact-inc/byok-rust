@@ -1,4 +1,4 @@
-//! Compares a result with the schema of its offer. [`ResultSchema::new`] has admitted the schema, so
+//! Compares a result with the schema of its offer. [`super::ResultSchema::new`] has admitted the schema, so
 //! nothing here looks for mistakes in it.
 
 use super::super::json::Json;
@@ -30,10 +30,13 @@ impl fmt::Display for Mismatch {
 }
 
 impl ResultSchema {
-    /// The result, when it follows the schema. The error is never empty.
-    ///
-    /// A large list against a large `oneOf` or `enum` can take a second.
-    pub fn admit(&self, result: Json) -> Result<ResultDocument, Vec<Mismatch>> {
+    /// Looks for more only when the result follows the schema, so `rules` can rely on it. The error is
+    /// never empty.
+    pub(super) fn admit(
+        &self,
+        result: Json,
+        rules: impl FnOnce(&Json, &mut Found),
+    ) -> Result<ResultDocument, Vec<Mismatch>> {
         let mut found = Found::new(false);
         if result.to_text().len() > MAX_BYTES {
             found.add(&At::Root, || format!("it has more than {MAX_BYTES} bytes"));
@@ -43,6 +46,9 @@ impl ResultSchema {
             });
         } else {
             compare(&self.0, &result, &At::Root, &mut found);
+            if found.mismatches.is_empty() {
+                rules(&result, &mut found);
+            }
         }
         if found.mismatches.is_empty() {
             let document = ResultDocument::new(result);
@@ -56,7 +62,7 @@ impl ResultSchema {
 }
 
 /// A place in the result. Its pointer is only made for a mismatch.
-enum At<'a> {
+pub(super) enum At<'a> {
     Root,
     Member(&'a At<'a>, &'a str),
     Item(&'a At<'a>, usize),
@@ -72,7 +78,7 @@ impl At<'_> {
     }
 }
 
-struct Found {
+pub(super) struct Found {
     mismatches: Vec<Mismatch>,
     bytes: usize,
     /// Nothing more is taken, so nobody has to look for it.
@@ -91,7 +97,7 @@ impl Found {
         }
     }
 
-    fn add(&mut self, at: &At<'_>, problem: impl FnOnce() -> String) {
+    pub(super) fn add(&mut self, at: &At<'_>, problem: impl FnOnce() -> String) {
         if self.is_full || self.is_yes_or_no {
             self.is_full = true;
             return;
