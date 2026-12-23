@@ -18,7 +18,7 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 | --- | --- | --- |
 | `v9.outputs.ndjson` | `bcd69e6bbaed8b98ab25812dc935f739f5d34340b142ae9fd32027e244e88de0` | `payloads.rs` |
 | `v9.http-outputs.ndjson` | `a0a0755fccef5a2b3a8be379d6640fc6d1f156942ae9af2ed789415f3f5b257f` | `payloads.rs` |
-| `v9.cases.ndjson` | `6c95b9265a7679d10bde4e9ac8b6acd71806e0bca78a7bd0556071f4d36c6eab` | `payloads.rs` |
+| `v9.cases.ndjson` | `041a5727795daad4ef4193285c7871e56c875552b9e434b6c92ee201390271b0` | `payloads.rs` |
 
 - `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each golden envelope. Of 562 lines, 233 are `unchanged` and 329 have the same values in schema key order.
 - `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 46 lines, 38 are `unchanged` and 8 are in schema key order.

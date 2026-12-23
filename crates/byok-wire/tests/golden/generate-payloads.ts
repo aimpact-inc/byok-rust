@@ -303,6 +303,9 @@ const bases: Record<string, [type: string, payload: any]> = {
   'poll-response': ['EventsPollResponse', { events: [{ any: 1 }, 'text', null], cursor: -1, ingress }],
   'send-request': ['MessagesSendRequest', { messages: [{ v: 9, id: uuid, type: 'anything' }] }],
   'send-response': ['MessagesSendResponse', { accepted: 1, rejected: 1, ingress, outcomes: [{ id: uuid, outcome: 'rejected', reason: 'not_permitted' }] }],
+  'blob-request': ['CreateBlobRequest', { size: 5, contentType: 'text/plain', contentHash: hash }],
+  'blob-response': ['CreateBlobResponse', { blobId: 'b', uploadUrl: '/byok/blobs/b/content?sig=s' }],
+  'blob-url': ['BlobDownloadUrlResponse', { downloadUrl: '/byok/blobs/b/content?sig=s' }],
 };
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1181,12 @@ longest('response.reason', 'send-response', 'outcomes.0.reason', 64, 'Length', '
 for (const name of ['payload_invalid', 'limit_exceeded', 'state_conflict', 'unsupported', 'protocol_version_unsupported', 'type_unsupported']) {
   accept(`response.reason-${name}`, 'send-response', ['outcomes.0.reason', name]);
 }
+
+range('create-blob.size', 'blob-request', 'size', 0, MAX_SAFE);
+accept('create-blob.type-is-free', 'blob-request', ['contentType', '']);
+refuseEach('create-blob.hash', 'blob-request', 'Format', 'contentHash', {
+  bare: 'a'.repeat(64), short: `sha256:${'a'.repeat(63)}`, long: `sha256:${'a'.repeat(65)}`, upper: `sha256:${'A'.repeat(64)}`, algorithm: `sha512:${'a'.repeat(64)}`,
+});
 
 // ---------------------------------------------------------------------------
 // tool_use.input and tool_result.output sit three levels deep
