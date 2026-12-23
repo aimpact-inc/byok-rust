@@ -299,7 +299,7 @@ async fn a_connector_that_hangs_stops_nobody_else() {
         let body = serde_json::json!({
             "request": request,
             "begun": START,
-            "state": {"state": "open", "looks": 0, "wake": START},
+            "state": {"state": "open", "looks": 0, "all_looks": 0, "wake": START},
         });
         let open = ActionChange {
             key: request.key,

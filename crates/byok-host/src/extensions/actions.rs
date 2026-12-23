@@ -39,6 +39,9 @@ const AWAY_MS: u64 = 10 * 60_000;
 /// So many looks since the Host was away last come before it gives up. With their pauses they take
 /// more than 40 minutes, because a computer that starts may have no network yet.
 const MIN_LOOKS: u32 = 10;
+/// So many looks are enough in any case, because a Host whose timer always comes late seems to be
+/// away before each of them. One that is never late takes less than half as many.
+const MAX_LOOKS: u32 = 100;
 
 /// The pause after so many tries.
 fn pause(tries: u32) -> u64 {
@@ -288,6 +291,7 @@ enum State {
     Open {
         /// Since the Host was away last.
         looks: u32,
+        all_looks: u32,
         wake: u64,
     },
     /// The end is known, and the asker could not take it yet.
@@ -304,12 +308,19 @@ enum State {
 impl Record {
     /// The state after `outcome` was learned. Only an open action learns something.
     fn learn(&self, outcome: &Outcome, now: u64) -> State {
-        let State::Open { looks, wake } = self.state else {
+        let State::Open {
+            looks,
+            all_looks,
+            wake,
+        } = self.state
+        else {
             return self.state.clone();
         };
         let is_back = now > wake.saturating_add(AWAY_MS);
         let looks = if is_back { 1 } else { looks.saturating_add(1) };
-        let is_over = now >= self.begun.saturating_add(GIVE_UP_MS) && looks >= MIN_LOOKS;
+        let all_looks = all_looks.saturating_add(1);
+        let is_enough = looks >= MIN_LOOKS || all_looks >= MAX_LOOKS;
+        let is_over = now >= self.begun.saturating_add(GIVE_UP_MS) && is_enough;
         let ending = match outcome {
             Outcome::Done { receipt } => Ending::Done {
                 receipt: receipt.clone(),
@@ -318,7 +329,11 @@ impl Record {
             Outcome::Unknown { .. } if is_over => Ending::Unknown,
             Outcome::Unknown { .. } => {
                 let wake = now.saturating_add(pause(looks - 1));
-                return State::Open { looks, wake };
+                return State::Open {
+                    looks,
+                    all_looks,
+                    wake,
+                };
             }
         };
         let (tries, wake) = (0, now);
@@ -371,8 +386,11 @@ impl fmt::Debug for Actions {
 impl Actions {
     /// Carries a confirmed action out, and returns when its end is known or the action has run out
     /// of time. `rows` are those of the asker that say that it started, written in the same commit
-    /// as the action. [`StoreError::Conflict`] means that one of them changed and nothing was
-    /// sent, so the asker decides again.
+    /// as the action.
+    ///
+    /// After a [`StoreError`] the action can have started or not. [`StoreError::Conflict`] mostly
+    /// means that one of the rows changed and nothing was sent, but it can also come after the
+    /// action ran. The asker reads its rows again: if they say that it started, it did.
     ///
     /// Repeating the call is safe at any time: it tells what is known and sends nothing. Dropping
     /// it is safe as well, and [`Actions::advance`] then finds out how the action ended.
@@ -402,6 +420,7 @@ impl Actions {
         let until = begun.saturating_add(offered.definition.limit_ms);
         let state = State::Open {
             looks: 0,
+            all_looks: 0,
             wake: until,
         };
         let record = Record {
@@ -711,26 +730,41 @@ mod tests {
                 }
             }
         }
-        for (looks, now, late) in [0, 1, 8, 9, 10, 11, 12, u32::MAX]
+        for (looks, now, late) in [0, 1, 8, 9, 10, 11, 98, 99, u32::MAX]
             .into_iter()
             .flat_map(|looks| [BEGUN, OVER - 1, OVER, u64::MAX].map(|now| (looks, now)))
             .flat_map(|(looks, now)| [0, AWAY_MS, AWAY_MS + 1].map(|late| (looks, now, late)))
         {
             let wake = now.saturating_sub(late);
             let is_back = now - wake > AWAY_MS;
-            let open = record(State::Open { looks, wake });
+            let all_looks = looks;
+            let open = record(State::Open {
+                looks,
+                all_looks,
+                wake,
+            });
             for (outcome, expected) in outcomes.iter().zip(&endings) {
                 let is_known = !matches!(outcome, Outcome::Unknown { .. });
-                let is_over = now >= OVER && looks >= MIN_LOOKS - 1 && !is_back;
+                let is_enough = if is_back {
+                    all_looks >= MAX_LOOKS - 1
+                } else {
+                    looks >= MIN_LOOKS - 1
+                };
+                let is_over = now >= OVER && is_enough;
                 match open.learn(outcome, now) {
                     State::Known { ending, tries, .. } => {
                         assert!(is_known || is_over);
                         assert_eq!((&ending, tries), (expected, 0));
                     }
-                    State::Open { looks: next, wake } => {
+                    State::Open {
+                        looks: next,
+                        all_looks: all,
+                        wake,
+                    } => {
                         assert!(!is_known && !is_over);
                         let before = if is_back { 0 } else { looks };
                         assert_eq!(next, before.saturating_add(1));
+                        assert_eq!(all, all_looks.saturating_add(1));
                         assert!(wake > now || now == u64::MAX);
                         assert!(wake - now <= PAUSE_MAX_MS);
                     }

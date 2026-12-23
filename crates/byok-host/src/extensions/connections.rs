@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use byok_kernel::TenantId;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use zeroize::Zeroizing;
@@ -113,31 +114,102 @@ const PIECE_MIN: usize = 8;
 /// Every client escapes other characters, and some texts are escaped twice. So this compares
 /// character by character, each as it is or in any escape, instead of listing the spellings.
 fn hide_escaped(text: &str, secret: &str) -> String {
+    let escaped = Escaped::new(text.as_bytes());
     let mut hidden = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        if let Some(length) = spelled(rest.as_bytes(), secret) {
+    let mut at = 0;
+    while let Some(first) = text[at..].chars().next() {
+        if let Some(end) = escaped.end_of(secret, at) {
             hidden += REDACTED;
-            rest = &rest[length..];
+            at = end;
         } else {
             hidden.push(first);
-            rest = &rest[first.len_utf8()..];
+            at += first.len_utf8();
         }
     }
     hidden
 }
 
-/// The length of the secret at the start of the text. Backslashes do not count on either side,
-/// because one level of escapes doubles them.
-fn spelled(text: &[u8], secret: &str) -> Option<usize> {
-    let mut at = 0;
-    for wanted in secret.chars().filter(|wanted| *wanted != '\\') {
-        while let Some(length) = backslash(&text[at..]) {
-            at += length;
+/// A text from outside can be long and hold anything, so no part of it is read again for every
+/// place at which the secret could start.
+struct Escaped<'a> {
+    text: &'a [u8],
+    /// For every place the end of the backslashes that start there.
+    after: Vec<usize>,
+}
+
+impl<'a> Escaped<'a> {
+    fn new(text: &'a [u8]) -> Self {
+        let mut after: Vec<_> = (0..=text.len()).collect();
+        for at in (0..text.len()).rev() {
+            if let Some(length) = backslash(&text[at..]) {
+                after[at] = after[at + length];
+            }
         }
-        at += character(&text[at..], wanted)?;
+        Self { text, after }
     }
-    (at > 0).then_some(at)
+
+    /// The end of the secret that starts at this place. Backslashes do not count on either side,
+    /// because one level of escapes doubles them.
+    fn end_of(&self, secret: &str, start: usize) -> Option<usize> {
+        let mut secret = secret.chars().filter(|wanted| *wanted != '\\');
+        // `%2525` can be one `%` that was escaped twice, or an escaped `%25`.
+        let mut ends: BTreeSet<_> = self.ends_of(secret.next()?, start).collect();
+        for wanted in secret {
+            if ends.is_empty() {
+                return None;
+            }
+            let next = ends.iter().flat_map(|at| self.ends_of(wanted, *at));
+            ends = next.collect();
+        }
+        ends.pop_last()
+    }
+
+    /// Where one character of a secret can end, after its backslashes.
+    fn ends_of(&self, wanted: char, at: usize) -> impl Iterator<Item = usize> {
+        let at = self.after[at];
+        let text = &self.text[at..];
+        let mut raw = [0; 4];
+        let raw = wanted.encode_utf8(&mut raw).as_bytes();
+        let short = match wanted {
+            ' ' => Some(b'+'),
+            '\n' => Some(b'n'),
+            '\r' => Some(b'r'),
+            '\t' => Some(b't'),
+            '\u{8}' => Some(b'b'),
+            '\u{c}' => Some(b'f'),
+            '\0' => Some(b'0'),
+            _ => None,
+        };
+        let short = short.is_some_and(|short| text.first() == Some(&short));
+        let one = [
+            text.starts_with(raw).then_some(at + raw.len()),
+            short.then_some(at + 1),
+            percent(text, raw).map(|length| at + length),
+            self.end_of_code(wanted, at),
+        ];
+        let levels = if wanted == '%' { levels(text) } else { 0 };
+        let percents = (1..=levels).map(move |level| at + 1 + 2 * level);
+        one.into_iter().flatten().chain(percents)
+    }
+
+    /// `\u001b` of JSON, which writes some characters as two codes, or `\u{1b}` of Rust.
+    fn end_of_code(&self, wanted: char, at: usize) -> Option<usize> {
+        if let Some(code) = self.text[at..].strip_prefix(b"u{") {
+            let length = code.iter().take(7).position(|byte| *byte == b'}')?;
+            return (hex(&code[..length])? == u32::from(wanted)).then_some(at + length + 3);
+        }
+        let mut units = [0; 2];
+        let mut end = at;
+        for unit in wanted.encode_utf16(&mut units) {
+            let start = self.after[end];
+            let code = self.text[start..].strip_prefix(b"u")?.get(..4)?;
+            if hex(code)? != u32::from(*unit) {
+                return None;
+            }
+            end = start + 5;
+        }
+        Some(end)
+    }
 }
 
 fn backslash(text: &[u8]) -> Option<usize> {
@@ -147,50 +219,27 @@ fn backslash(text: &[u8]) -> Option<usize> {
     percent(text, b"\\")
 }
 
-/// The length of one character of a secret, after its backslashes.
-fn character(text: &[u8], wanted: char) -> Option<usize> {
-    let mut raw = [0; 4];
-    let raw = wanted.encode_utf8(&mut raw).as_bytes();
-    if let Some(length) = percent(text, raw) {
-        return Some(length);
-    }
-    if text.starts_with(raw) {
-        return Some(raw.len());
-    }
-    let short = match wanted {
-        ' ' => b'+',
-        '\n' => b'n',
-        '\r' => b'r',
-        '\t' => b't',
-        '\u{8}' => b'b',
-        '\u{c}' => b'f',
-        '\0' => b'0',
-        _ => b'u',
-    };
-    if short != b'u' && text.first() == Some(&short) {
-        return Some(1);
-    }
-    // `\u001b` of JSON or `\u{1b}` of Rust.
-    let code = text.strip_prefix(b"u")?;
-    let (digits, length) = match code.strip_prefix(b"{") {
-        Some(code) => {
-            let end = code.iter().position(|byte| *byte == b'}')?;
-            (&code[..end], end + 3)
+/// The length of these bytes in a URL. Each further level of escapes puts one more `25` between
+/// the `%` and the digits.
+fn percent(text: &[u8], raw: &[u8]) -> Option<usize> {
+    let mut length = 0;
+    for byte in raw {
+        let text = &text[length..];
+        let start = 1 + 2 * levels(text);
+        let digits = text.get(start..start + 2)?;
+        if text[0] != b'%' || hex(digits)? != u32::from(*byte) {
+            return None;
         }
-        None => (code.get(..4)?, 5),
-    };
-    (hex(digits)? == u32::from(wanted)).then_some(length)
+        length += start + 2;
+    }
+    Some(length)
 }
 
-/// The length of these bytes in a URL.
-fn percent(text: &[u8], raw: &[u8]) -> Option<usize> {
-    let mut codes = text.as_chunks::<3>().0.iter();
-    let is_same = raw.iter().all(|byte| {
-        let code = codes.next();
-        let digits = code.and_then(|code| code.strip_prefix(b"%"));
-        digits.and_then(hex) == Some(u32::from(*byte))
-    });
-    is_same.then_some(3 * raw.len())
+/// How often a `%` at the start of the text can have been escaped.
+fn levels(text: &[u8]) -> usize {
+    let codes = text.strip_prefix(b"%").unwrap_or_default();
+    let codes = codes.as_chunks::<2>().0.iter();
+    codes.take_while(|code| *code == b"25").count()
 }
 
 fn hex(digits: &[u8]) -> Option<u32> {
@@ -222,7 +271,7 @@ fn base64_pieces(secret: &str) -> Vec<Zeroizing<String>> {
 mod tests {
     use super::*;
 
-    const SECRET: &str = "p\"a\\s\n+/ %é\u{1b}<k>";
+    const SECRET: &str = "p\"a\\s\n+/ %é\u{1b}😀<k>";
 
     fn hide(text: &str) -> String {
         Credential::new([("key".into(), SECRET.into())]).hide(text.into())
@@ -234,6 +283,7 @@ mod tests {
         let debug = format!("{SECRET:?}");
         let bytes = SECRET.bytes();
         let url: String = bytes.map(|byte| format!("%{byte:02X}")).collect();
+        let form = "p%22a%5Cs%0A%2B%2F+%25%C3%A9%1B%F0%9F%98%80%3Ck%3E";
         for text in [
             SECRET.to_owned(),
             json.clone(),
@@ -244,11 +294,16 @@ mod tests {
             format!("{debug:?}"),
             // A client of another language escapes more of it.
             json.replace('<', "\\u003c").replace('é', "\\u00E9"),
+            json.replace('😀', "\\ud83d\\uDE00"),
+            serde_json::to_string(&json.replace('😀', "\\ud83d\\ude00")).unwrap(),
             url.clone(),
             url.to_lowercase(),
             // The query of a form, and the path of a URL.
-            "p%22a%5Cs%0A%2B%2F+%25%C3%A9%1B%3Ck%3E".into(),
-            "p%22a%5Cs%0A+/%20%25%C3%A9%1B%3Ck%3E".into(),
+            form.into(),
+            "p%22a%5Cs%0A+/%20%25%C3%A9%1B%F0%9F%98%80%3Ck%3E".into(),
+            // A URL that is a parameter of another URL, and of one more.
+            form.replace('%', "%25"),
+            form.replace('%', "%2525"),
         ] {
             let hidden = hide(&format!("é <{text}> \\n"));
             let hidden = hidden.replace(['"', '\\'], "");
@@ -263,5 +318,28 @@ mod tests {
         }
         let other = r#"{"text":"pass\n","url":"/a%20b?c=%"}"#;
         assert_eq!(hide(other), other);
+    }
+
+    #[test]
+    fn a_percent_sign_is_read_in_every_way() {
+        let credential = Credential::new([("key".into(), "%25\"5C".into())]);
+        for text in [r#"%25\"5C"#, "%2525%225C", "%252525%25225C"] {
+            assert_eq!(credential.hide(text.into()), REDACTED, "{text}");
+        }
+        // The end of what stands before the secret can look like a part of it.
+        let credential = Credential::new([("key".into(), "5C\"x".into())]);
+        assert_eq!(credential.hide("%255C%22x".into()), "%25[redacted]");
+    }
+
+    /// An answer from outside must not hold the thread up. Quadratic work takes minutes here.
+    #[test]
+    fn long_escapes_take_linear_time() {
+        let credential = Credential::new([("key".into(), "C%25u\"5C%".into())]);
+        let start = std::time::Instant::now();
+        for part in ["\\", "%5C", "%255C", "%25", "25", "u{", "\\u{", "C%5C", "%"] {
+            let text = format!("C%{}", part.repeat(400_000 / part.len()));
+            assert_eq!(credential.hide(text.clone()), text);
+        }
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 }

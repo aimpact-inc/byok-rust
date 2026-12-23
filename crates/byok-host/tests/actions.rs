@@ -317,6 +317,21 @@ async fn a_host_that_was_away_looks_more_than_once_before_it_gives_up() {
 }
 
 #[tokio::test]
+async fn a_host_that_always_looks_late_gives_up_too() {
+    let host = Host::new(Line::Mute, u32::MAX);
+    host.start().await.unwrap();
+    let mut looks = 1;
+    while let Some(wake) = host.actions.next_wake().await.unwrap() {
+        host.clock.now.store(wake + 11 * 60_000, SeqCst);
+        assert!(host.actions.advance().await.unwrap().is_empty());
+        looks += 1;
+        assert!(looks <= 150, "it never gives up");
+    }
+    assert!(host.clock.now() >= START + GIVE_UP_MS);
+    assert_eq!(host.shown().await, "Unknown");
+}
+
+#[tokio::test]
 async fn a_receipt_is_kept_while_its_asker_fails() {
     let mut host = Host::new(Line::Good, 0);
     host.actions.asker = Arc::new(Cards {
