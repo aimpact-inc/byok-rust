@@ -3,7 +3,7 @@
 use super::tenant;
 use byok_store::StoreError;
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
-use byok_store::runs::{RowChange, RunStore};
+use byok_store::runs::{RowChange, RowCheck, RunStore};
 
 fn change(key: &str, expected: Option<u64>, body: &str, wake: Option<u64>) -> ActionChange {
     ActionChange {
@@ -12,6 +12,7 @@ fn change(key: &str, expected: Option<u64>, body: &str, wake: Option<u64>) -> Ac
         body: body.into(),
         wake,
         rows: vec![],
+        checks: vec![],
     }
 }
 
@@ -28,15 +29,32 @@ fn card(expected: Option<u64>, body: &str) -> RowChange {
 pub async fn one_commit_with_rows<S: ActionStore + RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
     let (a, b) = (tenant("a"), tenant("b"));
+    let other = RowChange {
+        key: "card-2".into(),
+        ..card(None, "new")
+    };
     let mut begin = change("k", None, "open", Some(5));
     begin.rows = vec![card(None, "acting")];
     store.commit_action(&a, begin.clone()).await.unwrap();
-    // The key, the revision of the action and the revision of a row: each stops the whole commit.
+    // The key, the revision of the action, the revision of a row and the one of a row that was only
+    // read, also when there is none: each stops the whole commit.
     let mut stale = change("k", Some(1), "ended", None);
     stale.rows = vec![card(Some(2), "ended")];
     let late = change("k", Some(2), "ended", None);
     begin.rows.clear();
-    for lost in [begin, stale, late] {
+    let check = |key: &str, revision| RowCheck {
+        area: "cards".into(),
+        key: key.into(),
+        revision,
+    };
+    let read = |check| {
+        let mut read = change("k", Some(1), "ended", None);
+        read.rows = vec![other.clone()];
+        read.checks = vec![check];
+        read
+    };
+    let (changed, missing) = (read(check("card-1", 2)), read(check("card-2", 1)));
+    for lost in [begin, stale, late, changed, missing] {
         let lost = store.commit_action(&a, lost).await;
         assert!(matches!(lost, Err(StoreError::Conflict)), "{lost:?}");
     }
@@ -44,7 +62,8 @@ pub async fn one_commit_with_rows<S: ActionStore + RunStore>(open: impl AsyncFn(
     assert_eq!((stored.revision, stored.value.as_str()), (1, "open"));
 
     let mut end = change("k", Some(1), "ended", None);
-    end.rows = vec![card(Some(1), "ended")];
+    end.rows = vec![card(Some(1), "ended"), other];
+    end.checks = vec![check("card-1", 1)];
     store.commit_action(&a, end).await.unwrap();
     let stored = store.load_action(&a, "k").await.unwrap().unwrap();
     let row = store.load_row(&a, "cards", "card-1").await.unwrap();

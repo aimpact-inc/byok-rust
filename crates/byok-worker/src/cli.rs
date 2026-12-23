@@ -12,6 +12,7 @@
 
 mod subscription;
 mod turns;
+mod without_proxy;
 
 use crate::Driver;
 use async_trait::async_trait;
@@ -25,8 +26,7 @@ use oar::{
     ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,12 +34,12 @@ use std::time::Duration;
 use subscription::Account;
 use tokio::time::{Instant, timeout};
 use turns::{Running, Turns};
+use without_proxy::WithoutProxy;
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many.
 const EVENTS: usize = 64 * 1024;
 /// How much of the raw frames `oar` keeps.
 const RETAINED_BYTES: usize = 1024 * 1024;
-const LOOPBACK: &str = "127.0.0.1,localhost";
 /// Shorter than the device waits before it ends the process tree.
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
 /// How long the agent may take to begin a turn that a steer or an interrupt is for.
@@ -78,6 +78,7 @@ struct Agent {
     /// The arguments after which the agent runs every tool of these MCP servers without asking. The
     /// device asks for those itself. What the user forbids stays forbidden.
     allow_servers: fn(&[&str]) -> Vec<String>,
+    without_proxy: WithoutProxy,
     /// See [`Turns`].
     names_inputs: bool,
     account: Account,
@@ -94,6 +95,10 @@ const CODEX: Agent = Agent {
     // Codex has a setting for this, but `oar` replaces every other setting of a server that it adds.
     // So Codex asks for a tool that does not say of itself that it is harmless, and is refused.
     allow_servers: |_| Vec::new(),
+    without_proxy: WithoutProxy {
+        files: without_proxy::env_file,
+        settings: None,
+    },
     names_inputs: false,
     account: Account::AppServer,
     reports_mcp: true,
@@ -111,6 +116,10 @@ const CLAUDE: Agent = Agent {
         let servers = names.iter().map(|name| format!("mcp__{name}"));
         let servers = servers.collect::<Vec<_>>().join(",");
         vec![format!("--allowedTools={servers}")]
+    },
+    without_proxy: WithoutProxy {
+        files: without_proxy::claude_settings,
+        settings: Some("--settings"),
     },
     names_inputs: true,
     account: Account::AuthStatus,
@@ -196,7 +205,11 @@ impl Agent {
         Ok(found)
     }
 
-    fn options(&self, launch: Launch) -> SessionOptions {
+    fn options(&self, launch: Launch) -> Result<SessionOptions, OpenError> {
+        let exempt = match &launch.mcp_servers[..] {
+            [] => None,
+            _ => Some(self.without_proxy.of(&launch)?),
+        };
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
         options.effort = launch.effort;
@@ -206,42 +219,19 @@ impl Agent {
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
         let args = self.args.iter().chain(key_args.into_iter().flatten());
         options.launch_args = args.map(ToString::to_string).collect();
-        if !launch.mcp_servers.is_empty() {
+        if let Some((env, args)) = exempt {
             let names = launch.mcp_servers.iter().map(|server| &*server.name);
             let allowed = (self.allow_servers)(&names.collect::<Vec<_>>());
             options.launch_args.extend(allowed);
-            let exempt = without_proxy(&launch.env);
-            options.env = NO_PROXY
-                .map(|name| (name.to_owned(), Some(exempt.clone())))
-                .into();
+            options.launch_args.extend(args);
+            options.env = env;
         }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
             .map(|server| McpServer::http(server.name, server.url))
             .collect();
-        options
+        Ok(options)
     }
-}
-
-const NO_PROXY: [&str; 2] = ["NO_PROXY", "no_proxy"];
-
-/// What the agent reaches without the proxy of the user: what the user has there, and this machine. A
-/// proxy would learn the addresses of the MCP servers.
-fn without_proxy(env: &BTreeMap<OsString, OsString>) -> String {
-    let mut hosts: Vec<&str> = Vec::new();
-    let users = NO_PROXY.iter().filter_map(|name| env.get(OsStr::new(name)));
-    let users = users.filter_map(|hosts| hosts.to_str());
-    for host in users.chain([LOOPBACK]).flat_map(|hosts| hosts.split(',')) {
-        let host = host.trim();
-        // For some programs it means every host only when it is alone.
-        if host == "*" {
-            return host.into();
-        }
-        if !host.is_empty() && !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    hosts.join(",")
 }
 
 #[derive(Debug)]
@@ -294,7 +284,7 @@ impl Runtime for Cli {
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
-        let options = self.agent.options(launch);
+        let options = self.agent.options(launch)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
@@ -510,26 +500,5 @@ impl Control for CliControl {
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the agent did not end in time".into(),
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_hosts_of_the_user_stay_without_a_proxy() {
-        for (own, expected) in [
-            (&[][..], LOOPBACK),
-            (&[("no_proxy", "")], LOOPBACK),
-            (
-                &[("no_proxy", ".corp, localhost"), ("NO_PROXY", "10.0.0.1")],
-                "10.0.0.1,.corp,localhost,127.0.0.1",
-            ),
-            (&[("NO_PROXY", "*")], "*"),
-        ] {
-            let env = own.iter().map(|(name, value)| (name.into(), value.into()));
-            assert_eq!(without_proxy(&env.collect()), expected);
-        }
     }
 }

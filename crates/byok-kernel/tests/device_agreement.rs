@@ -4,7 +4,7 @@
 //! message overtakes the ones before it.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::{self, Attempt, Outcome, Report, Settlement};
+use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Report, Settlement};
 use byok_kernel::device::{
     Decision, Effect, Execution, Input, Message, Offer, Phase, Runner, decide,
 };
@@ -403,8 +403,10 @@ impl World {
             Settlement::Installation {
                 report: settled, ..
             } => assert_eq!(settled, report),
-            Settlement::Host { late_report, .. } => {
-                assert!(late_report.as_ref() == Some(report) || self.retired);
+            Settlement::Host { closed_by, .. } => {
+                assert!(
+                    matches!(closed_by, Closing::Report(late) if late == report) || self.retired
+                );
             }
             Settlement::Retired { .. } => assert!(self.retired),
         }
