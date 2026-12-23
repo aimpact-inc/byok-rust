@@ -5,12 +5,14 @@
 //! asked for.
 
 mod actions;
+mod connections;
 mod tools;
 
 pub use actions::{
     Action, ActionDefinition, Actions, Asker, Call, Ending, GIVE_UP_MS, Nobody, Offered, Outcome,
     Progress, Request, StartError,
 };
+pub use connections::{Connector, Credential, Unavailable};
 pub use tools::{Caller, ListedToolset, Tool, ToolError, Tools};
 
 use serde_json::value::RawValue;
@@ -57,6 +59,7 @@ pub struct NotOffered(pub String);
 
 #[derive(Default)]
 pub struct Registry {
+    connectors: BTreeMap<String, Arc<dyn Connector>>,
     toolsets: BTreeMap<String, Arc<Toolset>>,
     actions: BTreeMap<String, Offered>,
 }
@@ -64,6 +67,7 @@ pub struct Registry {
 impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registry")
+            .field("connectors", &self.connectors.keys())
             .field("toolsets", &self.toolsets.keys())
             .field("actions", &self.actions.keys())
             .finish()
@@ -71,9 +75,41 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
+    /// Adds another system that connections lead to. It comes before the tools and actions that
+    /// need it.
+    pub fn add_connector(
+        &mut self,
+        name: &str,
+        connector: Arc<dyn Connector>,
+    ) -> Result<(), Unfit> {
+        if name.is_empty() || self.connectors.contains_key(name) {
+            return Err(unfit(name, "a connector needs a name of its own"));
+        }
+        self.connectors.insert(name.to_owned(), connector);
+        Ok(())
+    }
+
+    /// The connector that `name` needs, if any.
+    fn connector(
+        &self,
+        name: &str,
+        needs: Option<&str>,
+    ) -> Result<Option<Arc<dyn Connector>>, Unfit> {
+        let Some(needs) = needs else { return Ok(None) };
+        let connector = self.connectors.get(needs).cloned();
+        let connector = connector.ok_or_else(|| unfit(name, "it needs an unknown connector"));
+        connector.map(Some)
+    }
+
     /// Adds tools that change nothing. An agent sees a toolset as one MCP server, and its tools as
-    /// `mcp__<name>__<tool>`.
-    pub fn add_toolset(&mut self, name: &str, tools: Vec<Box<dyn Tool>>) -> Result<(), Unfit> {
+    /// `mcp__<name>__<tool>`. With a connector, every session names the connection that they work
+    /// with.
+    pub fn add_toolset(
+        &mut self,
+        name: &str,
+        connector: Option<&str>,
+        tools: Vec<Box<dyn Tool>>,
+    ) -> Result<(), Unfit> {
         // Codex writes `-` as `_`, so it would take two such toolsets for one.
         let plain = |name: &str| name.replace('-', "_");
         if self
@@ -84,18 +120,20 @@ impl Registry {
             let why = "there is a toolset with this name, or it differs only in - and _";
             return Err(unfit(name, why));
         }
-        let toolset = Toolset::new(name, tools)?;
+        let connector = self.connector(name, connector)?;
+        let toolset = Toolset::new(name, connector, tools)?;
         self.toolsets.insert(name.to_owned(), Arc::new(toolset));
         Ok(())
     }
 
-    /// The tools of one session. Neither the order of the names nor that of the registration
-    /// matters.
-    pub fn tools(&self, toolsets: &[&str]) -> Result<Tools, NotOffered> {
-        let found = toolsets.iter().map(|name| {
+    /// The tools of one session: the name of each toolset, with its connection if it needs one.
+    /// Neither the order of the names nor that of the registration matters.
+    pub fn tools(&self, toolsets: &[(&str, Option<&str>)]) -> Result<Tools, NotOffered> {
+        let found = toolsets.iter().map(|(name, connection)| {
             let toolset = self.toolsets.get(*name);
             let toolset = toolset.ok_or_else(|| NotOffered((*name).to_owned()))?;
-            Ok(((*name).to_owned(), toolset.clone()))
+            let connection = connection.map(str::to_owned);
+            Ok(((*name).to_owned(), (toolset.clone(), connection)))
         });
         Ok(Tools::new(found.collect::<Result<_, _>>()?))
     }
@@ -103,8 +141,10 @@ impl Registry {
     /// Adds an action that changes something. No agent can call it: it can only be proposed, and
     /// [`Actions::start`] carries it out once somebody confirmed it.
     pub fn add_action(&mut self, action: Box<dyn Action>) -> Result<(), Unfit> {
-        let offered = Offered::new(action)?;
-        let name = offered.definition().about.name.clone();
+        let definition = action.definition();
+        let name = definition.about.name.clone();
+        let connector = self.connector(&name, definition.connector.as_deref())?;
+        let offered = Offered::new(action, definition, connector)?;
         if self.actions.contains_key(&name) {
             return Err(unfit(&name, "there is an action with this name"));
         }
