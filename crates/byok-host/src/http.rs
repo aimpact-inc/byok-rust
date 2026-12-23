@@ -88,7 +88,8 @@ pub trait Environment: Send + Sync {
     /// another process.
     async fn sleep(&self, at_most: u64);
 
-    /// The request that caused it got a 500, or the answer broke off.
+    /// The request that caused it got a 500, or the answer broke off. It also hears
+    /// of a report that counts although it names a blob that is not here.
     fn failed(&self, failure: &Failure);
 }
 

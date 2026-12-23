@@ -7,7 +7,7 @@
 use super::Runs;
 use byok_kernel::attempt::Attempt;
 use byok_kernel::run::Submission;
-use byok_kernel::{InstallationId, TenantId};
+use byok_kernel::{AttemptId, InstallationId, TenantId};
 use byok_store::StoreError;
 use byok_store::blob_rows::{self, Namer, names};
 use byok_store::blobs::BlobId;
@@ -31,6 +31,15 @@ fn key(device: &InstallationId, id: BlobId) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the tenant has no such blob: {0:?}")]
 pub struct UnknownBlob(pub String);
+
+/// A report was accepted without a blob that it names. Its id is absent when it is no digest: such
+/// a text comes from the device and belongs in no log.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the report of attempt {attempt} names a blob that is not here: {blob:?}")]
+pub(crate) struct Unkept {
+    attempt: AttemptId,
+    blob: Option<BlobId>,
+}
 
 /// What a message says about a blob.
 pub(super) struct Reference<'a> {
@@ -206,6 +215,34 @@ impl Runs {
         let found = blob_rows::find(&*self.store, tenant, id).await?;
         let found = found.filter(|found| i64::try_from(found.size) == Ok(blob.size));
         Ok((id, found.ok_or_else(unknown)?.check))
+    }
+
+    /// What the commit of this report did not keep.
+    pub(crate) async fn unkept(
+        &self,
+        tenant: &TenantId,
+        attempt: &Attempt,
+        said: &Payload,
+    ) -> Result<Vec<Unkept>, StoreError> {
+        let Some(run) = attempt.run() else {
+            return Ok(Vec::new());
+        };
+        let mut unkept = Vec::new();
+        for blob in reported(said) {
+            let id = BlobId::parse(blob.blob);
+            if let Some(id) = id {
+                let name = names(id, Namer::Artifact(run));
+                let kept = self.store.load_row(tenant, &name.area, &name.key).await?;
+                if kept.is_some() {
+                    continue;
+                }
+            }
+            unkept.push(Unkept {
+                attempt: attempt.id().clone(),
+                blob: id,
+            });
+        }
+        Ok(unkept)
     }
 
     /// The content type of a blob that the device may read.
