@@ -1,12 +1,11 @@
 name: TypeScript server
 
 on:
-  pull_request:
   push:
     branches: [main]
 
 concurrency:
-  group: ts-server-${{ github.event.pull_request.number || github.ref }}
+  group: ts-server-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
