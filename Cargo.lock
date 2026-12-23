@@ -336,6 +336,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "hmac",
  "http",
  "http-body",
  "hyper",
@@ -347,6 +348,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

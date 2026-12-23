@@ -9,15 +9,29 @@ use byok_kernel::{InstallationId, RunId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::slice::from_ref;
 
 const CASES: &str = include_str!("ts/rule-cases.ndjson");
+
+/// For the turns that touch no other thread.
+const NOTHING: Reach<'static> = Reach {
+    threads: &[],
+    active: 0,
+    providers: &[],
+    limits: &Limits::DEFAULT,
+};
 
 /// Cases without a rule here: why, how many, and where the behavior belongs.
 const NOT_PORTED: &[(&str, usize, &str)] = &[
     (
-        "turns that a Bot starts, and reports",
-        77,
-        "third slice of B-1",
+        "forwarded messages and reports of threads",
+        12,
+        "next slice of B-1",
+    ),
+    (
+        "a result that is applied twice",
+        2,
+        "`Command::End` finds no run",
     ),
     (
         "an answer of the owner charged to another root",
@@ -25,7 +39,11 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         "a test of TS adds it by hand; no command makes one",
     ),
     ("a card without a row", 1, "a command names a row"),
-    ("a turn charged to another root", 3, "third slice of B-1"),
+    (
+        "a turn charged to another root",
+        3,
+        "a test of TS adds it by hand; no command makes one",
+    ),
     ("an offer that cannot be written", 1, "B-3"),
     ("a sealed routine, whose offer the Host makes", 2, "B-3"),
     ("too many images in one message", 1, "B-3, at the border"),
@@ -34,7 +52,7 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     ("a turn that does not wait", 3, "`Command::Start` took it"),
     ("a run that holds its slot", 1, "`Refusal::ThreadBusy`"),
     ("a run that starts twice", 1, "`Refusal::ThreadBusy`"),
-    ("cost limits", 4, "dropped: nothing reports a cost"),
+    ("cost limits", 5, "dropped: nothing reports a cost"),
     (
         "a message with the authority of a Bot",
         2,
@@ -156,7 +174,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 509);
+    assert_eq!(matches, 683);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -191,6 +209,11 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         "expireQuestions" => Ok(expire_questions(case)),
         "questionDue" => Ok(questions_due(case)),
         "recordQuestionAnswer" => Ok(answer(case, &case["args"], &case["args"]["question"])),
+        "applyOpenThread"
+        | "applyMessageThread"
+        | "applyContinueThread"
+        | "applyRetitleThread"
+        | "applyRetargetThread" => deeds(case),
         rule => budget(rule, case),
     }
 }
@@ -216,7 +239,7 @@ fn turn_id(id: &str) -> TurnId {
 }
 
 fn bot(standing: Standing) -> Bot {
-    serde_json::from_value(json!({ "id": "bot", "standing": standing })).unwrap()
+    serde_json::from_value(json!({ "id": "bot", "standing": standing, "mode": "auto" })).unwrap()
 }
 
 /// Work that nobody waits for: `isAutonomous` in `rules/priority.ts`.
@@ -301,7 +324,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     let row = json!({
         "id": id, "bot": "bot", "origin": origin, "title": row["title"],
         "created_at": row["createdAt"], "turns": turns_so_far,
-        "provider": row["provider"], "state": state, "running": running,
+        "provider": row["provider"], "provider_reason": row["reason"], "state": state, "running": running,
         "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since,
     });
     serde_json::from_value(row).unwrap()
@@ -834,8 +857,25 @@ fn root(state: &Value, id: &str) -> Root {
         "spent": { "ms": budget["spentDurationMs"].as_u64().unwrap_or(0),
             "tokens": budget["spentTokens"].as_u64().unwrap_or(0) },
         "limits": { "ms": policy["maxDurationMs"], "tokens": policy["maxTokens"] },
+        "opened": budget["thread"].as_u64().unwrap_or(0),
+        "messages": budget["threadMessage"].as_u64().unwrap_or(0),
+        "continued": continued(budget),
     });
     serde_json::from_value(root).unwrap()
+}
+
+/// How often each thread went on by itself. TS counts the whole root beside this, and some tests set
+/// only that.
+fn continued(budget: &Value) -> BTreeMap<String, u64> {
+    let threads = budget["threadContinuations"].as_object();
+    let count = |(id, times): (&String, &Value)| (id.clone(), number(times));
+    let mut each: BTreeMap<String, u64> = threads.into_iter().flatten().map(count).collect();
+    let all = budget["continuation"].as_u64().unwrap_or(0);
+    let rest = all.saturating_sub(each.values().sum());
+    if rest > 0 {
+        each.insert("others".into(), rest);
+    }
+    each
 }
 
 fn owner() -> PersonId {
@@ -864,10 +904,12 @@ fn late_session(case: &Value) -> (String, String) {
         turn: &asking(run.turn.as_str()),
         owner: &owner(),
         rules: &[],
+        reach: &NOTHING,
         report: Report::Ended {
             outcome: Outcome::Succeeded {
                 note: None,
                 asks: Vec::new(),
+                deeds: Vec::new(),
             },
             session: session.as_str().map(str::to_owned),
             used: None,
@@ -901,6 +943,7 @@ fn lost_session(case: &Value) -> (String, String) {
         turn: &asking(run.turn.as_str()),
         owner: &owner(),
         rules: &[],
+        reach: &NOTHING,
         report: Report::SessionLost {
             retry: RunId::new("retry").unwrap(),
         },
@@ -955,7 +998,8 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             authority: Authority::Owner,
         },
         "answer" | "action_result" => return Ok(follow_up(case, &row)),
-        _ => return Err("turns that a Bot starts, and reports"),
+        "thread_open" | "thread_message" | "continuation" => return Ok(handed(case, &row)),
+        _ => return Err("forwarded messages and reports of threads"),
     };
     let here = match decide(command, 0) {
         Err(refusal) => refused(refusal),
@@ -1011,6 +1055,7 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
             turn: &asking(id),
             owner: &owner(),
             rules: &[],
+            reach: &NOTHING,
             report: Report::Ended {
                 outcome,
                 session: None,
@@ -1268,6 +1313,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
         turn: &asking("busy"),
         owner: &owner(),
         rules: &[],
+        reach: &NOTHING,
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             session: None,
@@ -2118,8 +2164,13 @@ fn ask(case: &Value) -> (String, String) {
         turn: &asking,
         owner: &owner(),
         rules: &rules,
+        reach: &NOTHING,
         report: Report::Ended {
-            outcome: Outcome::Succeeded { note: None, asks },
+            outcome: Outcome::Succeeded {
+                note: None,
+                asks,
+                deeds: Vec::new(),
+            },
             session: None,
             used: None,
             memory_changed: Vec::new(),
@@ -2145,6 +2196,324 @@ fn ask(case: &Value) -> (String, String) {
     here.extend(refused.map(|refused| format!("no {}", text(&json!(refused.why)))));
     here.sort();
     (ts, format!("{here:?}"))
+}
+
+// What a turn does by itself.
+
+/// The end of the turn `by`, which runs in `own`, with these deeds.
+fn end_with(
+    (bot, own, by): (&Bot, &Thread, &Turn),
+    root: &Root,
+    reach: &Reach<'_>,
+    deeds: Vec<Deed>,
+    now: u64,
+) -> Vec<Row> {
+    let command = Command::End {
+        bot,
+        thread: own,
+        root,
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
+        run: own.running().unwrap().run.clone(),
+        turn: by,
+        owner: &owner(),
+        rules: &[],
+        reach,
+        report: Report::Ended {
+            outcome: Outcome::Succeeded {
+                note: None,
+                asks: Vec::new(),
+                deeds,
+            },
+            session: None,
+            used: None,
+            memory_changed: Vec::new(),
+        },
+    };
+    match decide(command, now).unwrap() {
+        Decision::Commit { rows, .. } => rows,
+        Decision::Unchanged(_) => panic!(),
+    }
+}
+
+/// The same thread with this turn running in it.
+fn runs(thread: &Thread, by: &Turn) -> Thread {
+    let mut row = serde_json::to_value(thread).unwrap();
+    row["running"] = json!({ "turn": by.id, "root": by.root, "run": by.id, "since": 0,
+        "claimed_at": 0, "device": "device", "setup": { "provider": "p", "runtime": "r",
+            "account": "default", "opening": "1", "can_resume": true },
+        "session": { "plan": "fresh", "reset": null }, "cancelling": false });
+    serde_json::from_value(row).unwrap()
+}
+
+/// A turn that another turn puts into a thread. TS adds it by hand, so only its place counts.
+fn handed(case: &Value, row: &Thread) -> (String, String) {
+    let turn = &case["args"];
+    let mut to = serde_json::to_value(row).unwrap();
+    to["origin"] = json!({ "kind": "owner" });
+    let to: Thread = serde_json::from_value(to).unwrap();
+    let mut by = asking("by");
+    by.root = turn_id(text(&turn["root"]));
+    let root = root(&Value::Null, by.root.as_str());
+    let (new, request) = (
+        turn_id(text(&turn["id"])),
+        text(&turn["request"]).to_owned(),
+    );
+    let (own, deed) = if turn["source"] == "continuation" {
+        (runs(&to, &by), Deed::Continue { turn: new, request })
+    } else {
+        let main = json!({ "threads": { "main": { "title": "T", "origin": "main", "createdAt": 0,
+            "lastTurnOrdinal": 1 } } });
+        let deed = Deed::Message {
+            thread: to.id().clone(),
+            turn: new,
+            text: request,
+        };
+        (runs(&thread(&main, "main", &Value::Null), &by), deed)
+    };
+    let reach = Reach {
+        threads: from_ref(&to),
+        ..NOTHING
+    };
+    let bot = bot(Standing::Active);
+    let rows = end_with((&bot, &own, &by), &root, &reach, vec![deed], 0);
+    let turn = rows.into_iter().find_map(|row| match row {
+        Row::Turn(turn) => Some(turn),
+        _ => None,
+    });
+    let turn = turn.unwrap();
+    let added = &case["after"]["turns"][turn.id.as_str()];
+    (
+        format!("{} {}", added["ordinal"], text(&added["root"])),
+        format!("{} {}", turn.ordinal, turn.root),
+    )
+}
+
+fn deeds(case: &Value) -> Result<(String, String), &'static str> {
+    let (args, before, after) = (&case["args"], &case["before"], &case["after"]);
+    let (turn, rule) = (&args["turn"], text(&case["rule"]));
+    if !args["budget"]["maxCost"].is_null() {
+        return Err("cost limits");
+    }
+    let new_turns: Vec<&Value> = rows(&after["turns"]).collect();
+    let starts = ["applyOpenThread", "applyMessageThread"].contains(&rule);
+    if starts && new_turns.is_empty() && after["notes"][0] == "ok" {
+        return Err("a result that is applied twice");
+    }
+    let by = Turn {
+        id: turn_id(text(&turn["id"])),
+        thread: ThreadId::new(text(&turn["threadId"])).unwrap(),
+        root: turn_id(text(&turn["root"])),
+        ordinal: 1,
+        authority: serde_json::from_value(turn["authority"].clone()).unwrap(),
+        source: match text(&turn["source"]) {
+            "user" => serde_json::from_value(json!({ "from": "owner", "sender": "owner",
+                "messages": [] })),
+            "answer" => serde_json::from_value(json!({ "from": "answer", "question": "q" })),
+            _ => serde_json::from_value(json!({ "from": "bot", "thread": "t", "turn": "t",
+                "request": "" })),
+        }
+        .unwrap(),
+    };
+    let threads: Vec<Thread> = rows(&before["threads"])
+        .map(|row| {
+            let mut thread = thread(before, text(&row["id"]), &Value::Null);
+            if row["botId"] != turn["botId"] {
+                let mut other = serde_json::to_value(&thread).unwrap();
+                other["bot"] = row["botId"].clone();
+                thread = serde_json::from_value(other).unwrap();
+            }
+            thread
+        })
+        .collect();
+    let own = threads.iter().find(|row| *row.id() == by.thread).unwrap();
+    let budgets = |state: &Value| json!({ "budgets": { by.root.as_str(): state["budget"] } });
+    let root = |state: &Value| self::root(&budgets(state), by.root.as_str());
+    let policy = &args["budget"];
+    let limits = match policy {
+        Value::Null => Limits::DEFAULT,
+        policy => Limits {
+            ms: policy["maxDurationMs"].as_u64().and_then(NonZeroU64::new),
+            tokens: policy["maxTokens"].as_u64(),
+        },
+    };
+    let providers = args["providers"].as_array().unwrap().iter();
+    let providers: Vec<String> = providers.map(|key| text(key).to_owned()).collect();
+    let reach = Reach {
+        threads: &threads,
+        active: number(&args["active"]) as usize,
+        providers: &providers,
+        limits: &limits,
+    };
+    let items = args["items"].as_array().unwrap();
+    let deeds: Vec<Option<Deed>> = (0..)
+        .zip(items)
+        .map(|(n, item)| deed(rule, n, item))
+        .collect();
+    let bot = json!({ "id": "bot", "standing": "active",
+        "mode": args["autonomy"].as_str().unwrap_or("auto") });
+    let bot = serde_json::from_value(bot).unwrap();
+    let given = deeds.iter().flatten().cloned().collect();
+    let now = args["now"].as_u64().unwrap_or(0);
+    let done = end_with(
+        (&bot, &runs(own, &by), &by),
+        &root(before),
+        &reach,
+        given,
+        now,
+    );
+
+    let mut here = Vec::new();
+    let refused = done.iter().find_map(|row| match row {
+        Row::TurnEnd(end) => Some(&end.refused),
+        _ => None,
+    });
+    for deed in &deeds {
+        let why = refused
+            .unwrap()
+            .iter()
+            .find_map(|refused| match &refused.wanted {
+                Wanted::Deed(not_done) => (Some(not_done) == deed.as_ref()).then_some(refused.why),
+                _ => None,
+            });
+        here.push(match (deed, why) {
+            (None, _) => "not_valid".to_owned(),
+            (Some(_), None) => "ok".to_owned(),
+            (Some(_), Some(why)) => text(&json!(why)).to_owned(),
+        });
+    }
+    let mut ts: Vec<String> = after["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(not_done)
+        .collect();
+    let known = |id: &str| {
+        if before["threads"][id].is_null() {
+            "new"
+        } else {
+            id
+        }
+        .to_owned()
+    };
+    let mut turns: Vec<String> = Vec::new();
+    for row in &done {
+        match row {
+            Row::Turn(turn) => {
+                let Source::Bot { request, .. } = &turn.source else {
+                    panic!("{turn:?}")
+                };
+                let (place, root) = (known(turn.thread.as_str()), &turn.root);
+                let authority = text(&json!(turn.authority)).to_owned();
+                turns.push(format!(
+                    "{place} {} {root} {authority} {request}",
+                    turn.ordinal
+                ));
+            }
+            Row::Thread(row) => {
+                turns.push(shown(known(row.id().as_str()), row));
+            }
+            Row::Root(row) => {
+                let after = root(after);
+                turns.push(format!("{}", *row == after));
+            }
+            _ => {}
+        }
+    }
+    // The commit always writes the thread of the turn, and other threads only when they change.
+    let written: BTreeSet<&str> = done
+        .iter()
+        .filter_map(|row| match row {
+            Row::Thread(row) => Some(row.id().as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut ts_rows: Vec<String> = new_turns
+        .iter()
+        .map(|turn| {
+            let place = known(text(&turn["threadId"]));
+            let (root, authority) = (text(&turn["root"]), text(&turn["authority"]));
+            let request = text(&turn["request"]);
+            format!("{place} {} {root} {authority} {request}", turn["ordinal"])
+        })
+        .collect();
+    for (id, row) in after["threads"].as_object().unwrap() {
+        let place = known(id);
+        if place == "new" || before["threads"][id] != *row || written.contains(id.as_str()) {
+            ts_rows.push(shown(place, &thread(after, id, &Value::Null)));
+        }
+    }
+    ts_rows.push("true".into());
+    turns.sort();
+    ts_rows.sort();
+    here.extend(turns);
+    ts.extend(ts_rows);
+    Ok((format!("{ts:?}"), format!("{here:?}")))
+}
+
+/// What the owner sees of a thread that a turn changed.
+fn shown(place: String, thread: &Thread) -> String {
+    let (title, provider) = (thread.title().as_str(), thread.provider());
+    let by_bot = matches!(thread.origin(), Origin::Bot { .. });
+    let reason = thread.provider_reason();
+    format!("{place} {title} {provider:?} {reason:?} {by_bot}")
+}
+
+fn deed(rule: &str, place: usize, item: &Value) -> Option<Deed> {
+    let (id, new) = (
+        || ThreadId::new(text(&item["threadId"])).unwrap(),
+        format!("new {place}"),
+    );
+    let string = |name: &str| text(&item[name]).to_owned();
+    let title = || Title::new(text(&item["title"])).ok();
+    let turn = turn_id(&new);
+    Some(match rule {
+        "applyOpenThread" => Deed::Open {
+            thread: ThreadId::new(new).unwrap(),
+            turn,
+            title: title()?,
+            provider: string("provider"),
+            reason: string("reason"),
+            request: string("request"),
+        },
+        "applyMessageThread" => Deed::Message {
+            thread: id(),
+            turn,
+            text: string("text"),
+        },
+        "applyContinueThread" => Deed::Continue {
+            turn,
+            request: string("request"),
+        },
+        "applyRetitleThread" => Deed::Rename {
+            thread: id(),
+            title: title()?,
+        },
+        _ => Deed::Retarget {
+            thread: id(),
+            provider: string("provider"),
+            reason: string("reason"),
+        },
+    })
+}
+
+/// The words of TS for a deed that was not done, as the words here.
+fn not_done(note: &Value) -> String {
+    match text(note) {
+        "observed" => "only_observes",
+        "not_main_thread" => "only_main",
+        "Coordinator main Turn cannot continue its thread" => "main_thread",
+        "thread_bot_mismatch" => "no_thread",
+        "provider_unavailable" => "no_provider",
+        "bot_active_thread_limit" => "too_many_threads",
+        "thread_budget_exhausted"
+        | "thread_message_budget_exhausted"
+        | "Continuation budget is 4"
+        | "Root continuation budget is 16" => "limit_reached",
+        "invalid_title" => "not_valid",
+        same => same,
+    }
+    .to_owned()
 }
 
 // Budgets.
@@ -2232,6 +2601,7 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
                 turn: &asking("busy"),
                 owner: &owner(),
                 rules: &[],
+                reach: &NOTHING,
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
                     session: None,

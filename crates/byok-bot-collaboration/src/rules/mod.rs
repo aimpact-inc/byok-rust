@@ -11,19 +11,24 @@ mod ask;
 mod bot;
 mod budget;
 mod card;
+mod deed;
 mod question;
 mod rule;
 mod slots;
 mod thread;
 mod turn;
 
-pub use ask::{ASKS_MAX, About, Ask, NewAsk, NoAsk, Refused, Wanted};
-pub use bot::{Bot, Standing};
+pub use ask::{ASKS_MAX, About, Ask, NewAsk, Refused, Wanted, WhyNot};
+pub use bot::{Bot, Mode, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
 pub use card::{
     APPROVAL_MS, Action, ActionOutcome, ActionReport, Approval, Approver, CARD_MS, Card, CardEnd,
     CardEnding, ERROR_MAX_CHARS, Gone, Later, Lost, NotRun, Offer, OfferError, OnCard, Proposal,
     Step, Verdict,
+};
+pub use deed::{
+    ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, MESSAGES_PER_ROOT,
+    OPENED_PER_ROOT, Reach,
 };
 pub use question::{
     AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
@@ -44,6 +49,7 @@ use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use ask::Asking;
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
+use thread::New;
 
 /// How long "later" puts a result off.
 pub const LATER_MS: u64 = 24 * 60 * 60 * 1000;
@@ -59,6 +65,12 @@ pub enum Command<'a> {
     SetStanding {
         bot: &'a Bot,
         standing: Standing,
+    },
+    /// Whether the Bot starts work by itself. What it only wanted to do before does not happen
+    /// later.
+    SetMode {
+        bot: &'a Bot,
+        mode: Mode,
     },
     OpenThread {
         bot: &'a Bot,
@@ -137,6 +149,7 @@ pub enum Command<'a> {
         /// The rules of this owner for the actions that the Bot asks for: for each action and
         /// connection at most one for this Bot and one for all.
         rules: &'a [Rule],
+        reach: &'a Reach<'a>,
         report: Report,
     },
     Card {
@@ -239,6 +252,7 @@ pub enum Outcome {
     Succeeded {
         note: Option<String>,
         asks: Vec<NewAsk>,
+        deeds: Vec<Deed>,
     },
     Failed(Failure),
     Cancelled,
@@ -449,6 +463,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let bot = Bot {
                 id: bot,
                 standing: Standing::Active,
+                mode: Mode::Auto,
             };
             Ok(commit(vec![Row::Bot(bot), Row::Thread(thread)], reply))
         }
@@ -459,8 +474,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             if bot.standing == Standing::Archived {
                 return Err(Refusal::BotArchived);
             }
-            let id = bot.id.clone();
-            let next = Bot { id, standing };
+            let mut next = bot.clone();
+            next.standing = standing;
             let bot = next.id.clone();
             let stops = next.takes_work().is_err();
             Ok(Decision::Commit {
@@ -471,6 +486,17 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                     .collect(),
                 reply: Reply::Done,
             })
+        }
+        Command::SetMode { bot, mode } => {
+            if bot.mode == mode {
+                return Ok(Decision::Unchanged(Reply::Done));
+            }
+            if bot.standing == Standing::Archived {
+                return Err(Refusal::BotArchived);
+            }
+            let mut next = bot.clone();
+            next.mode = mode;
+            Ok(commit(vec![Row::Bot(next)], Reply::Done))
         }
         Command::OpenThread {
             bot,
@@ -510,17 +536,16 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 }
             }
             let window = coalesce.filter(|_| thread.is_busy());
-            let queued = Queued {
-                turn: new.clone(),
-                root: new,
-                since: now,
-                lane: Lane::Foreground,
-                joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
-                block: None,
-            };
             let messages = vec![message];
-            let source = Source::Owner { sender, messages };
-            new_root(next, queued, Authority::Owner, source, Vec::new())
+            let new = New {
+                root: new.clone(),
+                id: new,
+                lane: Lane::Foreground,
+                authority: Authority::Owner,
+                source: Source::Owner { sender, messages },
+                joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
+            };
+            new_root(next, new, now, Vec::new())
         }
         Command::Trigger {
             bot,
@@ -533,16 +558,15 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             bot.takes_work()?;
             let mut next = thread.clone();
             let superseded = next.supersede(now)?;
-            let queued = Queued {
-                turn: new.clone(),
-                root: new,
-                since: now,
+            let new = New {
+                root: new.clone(),
+                id: new,
                 lane: Lane::Background,
+                authority,
+                source: Source::Event { request },
                 joins_until: None,
-                block: None,
             };
-            let source = Source::Event { request };
-            new_root(next, queued, authority, source, superseded)
+            new_root(next, new, now, superseded)
         }
         Command::Withdraw { bot, thread } => {
             thread.belongs_to(&bot.id)?;
@@ -633,6 +657,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             turn,
             owner,
             rules,
+            reach,
             report,
         } => {
             thread.belongs_to(&bot.id)?;
@@ -652,6 +677,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 turn,
                 owner,
                 rules,
+                reach,
             };
             end(&asking, thread.clone(), root, free, &run, report, now)
         }
@@ -774,20 +800,12 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
 /// Queues a turn that starts a root of its own.
 fn new_root(
     mut thread: Thread,
-    queued: Queued,
-    authority: Authority,
-    source: Source,
+    new: New,
+    now: u64,
     mut rows: Vec<Row>,
 ) -> Result<Decision, Refusal> {
-    let id = queued.turn.clone();
-    let turn = Turn {
-        id: id.clone(),
-        thread: thread.id.clone(),
-        root: queued.root.clone(),
-        ordinal: thread.enqueue(queued)?,
-        authority,
-        source,
-    };
+    let turn = thread.add(new, now)?;
+    let id = turn.id.clone();
     rows.extend([
         Row::Thread(thread),
         Row::Turn(turn),
@@ -860,16 +878,19 @@ fn end(
             memory_changed,
         } => (outcome, session, used, memory_changed),
     };
-    let asks = match &mut outcome {
-        Outcome::Succeeded { asks, .. } => std::mem::take(asks),
-        Outcome::Failed(_) | Outcome::Cancelled => Vec::new(),
+    let mut settled = root.settle(run, used, now);
+    effects.extend(retry_blocked(root, &settled, now));
+    let (asks, deeds) = match &mut outcome {
+        Outcome::Succeeded { asks, deeds, .. } => (std::mem::take(asks), std::mem::take(deeds)),
+        Outcome::Failed(_) | Outcome::Cancelled => (Vec::new(), Vec::new()),
     };
-    let (asked, refused) = asking.open(&mut thread, asks, now);
+    let (asked, mut refused) = asking.open(&mut thread, asks, now);
+    let (done, not_done) = asking.carry_out(&mut thread, &mut settled, deeds, now);
+    refused.extend(not_done);
     let (mut rows, more) = thread.end(outcome, refused, session, memory_changed, now);
     effects.extend(more);
-    let settled = root.settle(run, used, now);
-    effects.extend(retry_blocked(root, &settled, now));
     rows.extend(asked);
+    rows.extend(done);
     rows.extend([Row::Thread(thread), Row::Root(settled)]);
     rows.extend(free);
     Ok(Decision::Commit {

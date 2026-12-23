@@ -2,9 +2,10 @@
 //! back to the Bot.
 
 use super::card::Step;
+use super::thread::New;
 use super::{
-    Action, Answers, Authority, Bot, Card, Kind, Lane, Proposal, Question, Queued, Refusal, Row,
-    Rule, Source, Target, Thread, Turn,
+    Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
+    Row, Rule, Source, Target, Thread, Turn,
 };
 use crate::{CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -67,12 +68,12 @@ pub enum NewAsk {
     },
 }
 
-/// Something that the Bot asked for and that nobody will see. The next turn of the thread tells
-/// the Bot, so this says what it was.
+/// Something that the Bot asked for or wanted to do, and that did not happen. The next turn of
+/// the thread tells the Bot, so this says what it was.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refused {
     pub wanted: Wanted,
-    pub why: NoAsk,
+    pub why: WhyNot,
 }
 
 /// What a refused request was about, in the words of the Bot.
@@ -82,15 +83,30 @@ pub enum Wanted {
     Question { text: String },
     Action { action: String, summary: String },
     Rule { action: String, reason: String },
+    Deed(Deed),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoAsk {
+pub enum WhyNot {
     BotStopped,
     ThreadClosed,
-    /// The main thread coordinates. It hands actions to other threads.
+    /// The main thread directs the others. It does not act itself and nobody directs it.
     MainThread,
+    /// Only the main thread directs other threads.
+    OnlyMain,
+    /// The Bot only observes, and the owner did not ask for this.
+    OnlyObserves,
+    /// The Bot has no such thread.
+    NoThread,
+    /// The Bot cannot use this model now.
+    NoProvider,
+    /// The Bot has enough threads with open work.
+    TooManyThreads,
+    /// The root did this as often as it may.
+    LimitReached,
+    BudgetExhausted,
+    QueueFull,
     /// The turn works on content from outside, which can ask but cannot act.
     FromOutside,
     /// The owner has enough to answer in this thread.
@@ -139,6 +155,7 @@ pub(super) struct Asking<'a> {
     pub turn: &'a Turn,
     pub owner: &'a PersonId,
     pub rules: &'a [Rule],
+    pub reach: &'a Reach<'a>,
 }
 
 impl Asking<'_> {
@@ -162,30 +179,30 @@ impl Asking<'_> {
         (rows, refused)
     }
 
-    fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), NoAsk> {
+    fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), WhyNot> {
         if self.bot.takes_work().is_err() {
-            return Err(NoAsk::BotStopped);
+            return Err(WhyNot::BotStopped);
         }
         if !thread.is_open() {
-            return Err(NoAsk::ThreadClosed);
+            return Err(WhyNot::ThreadClosed);
         }
         match new {
             NewAsk::Question { .. } => {}
             NewAsk::Action { .. } | NewAsk::Rule { .. } if thread.is_main() => {
-                return Err(NoAsk::MainThread);
+                return Err(WhyNot::MainThread);
             }
             NewAsk::Action { .. } | NewAsk::Rule { .. }
                 if self.turn.authority == Authority::Outside =>
             {
-                return Err(NoAsk::FromOutside);
+                return Err(WhyNot::FromOutside);
             }
-            NewAsk::Rule { kind, .. } if !kind.repeatable => return Err(NoAsk::AlwaysAsk),
+            NewAsk::Rule { kind, .. } if !kind.repeatable => return Err(WhyNot::AlwaysAsk),
             NewAsk::Action { .. } | NewAsk::Rule { .. } => {}
         }
         if thread.can_ask() {
             Ok(())
         } else {
-            Err(NoAsk::TooMany)
+            Err(WhyNot::TooMany)
         }
     }
 
@@ -262,22 +279,15 @@ pub(super) fn follow(
     now: u64,
     rows: &mut Vec<Row>,
 ) -> Result<(), Refusal> {
-    let ordinal = thread.enqueue(Queued {
-        turn: new.clone(),
-        root: about.root.clone(),
-        since: now,
-        lane: Lane::Foreground,
-        joins_until: None,
-        block: None,
-    })?;
-    rows.push(Row::Turn(Turn {
+    let new = New {
         id: new,
-        thread: thread.id().clone(),
         root: about.root.clone(),
-        ordinal,
+        lane: Lane::Foreground,
         authority: about.authority,
         source,
-    }));
+        joins_until: None,
+    };
+    rows.push(Row::Turn(thread.add(new, now)?));
     rows.push(Row::Thread(thread));
     Ok(())
 }

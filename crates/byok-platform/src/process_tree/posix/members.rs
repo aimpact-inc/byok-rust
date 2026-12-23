@@ -192,6 +192,13 @@ impl Members {
         }
     }
 
+    /// Adds what a record tells. Nothing shows that its numbers are still the same.
+    pub(super) fn learn(&mut self, seen: &[Seen]) {
+        self.numbers.extend(seen.iter().flat_map(Seen::numbers));
+        self.seen.extend_from_slice(seen);
+        self.looked = None;
+    }
+
     pub(super) fn find(&self, table: &Table) -> Found {
         let marks = || {
             let marks = self.seen.iter().map(|seen| seen.mark);
