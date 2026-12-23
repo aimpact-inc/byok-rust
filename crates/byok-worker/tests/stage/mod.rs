@@ -186,10 +186,15 @@ impl Stage {
 }
 
 pub fn kill(pid: &str) {
+    assert!(try_kill(pid));
+}
+
+/// `false` when nobody has this id any more.
+pub fn try_kill(pid: &str) -> bool {
     if cfg!(windows) {
-        run("taskkill", &["/F", "/PID", pid]);
+        runs("taskkill", &["/F", "/PID", pid])
     } else {
-        run("kill", &["-9", pid]);
+        runs("kill", &["-9", pid])
     }
 }
 
@@ -197,13 +202,13 @@ pub fn kill(pid: &str) {
 /// kills a worker together with its device.
 pub fn freeze(pid: &str) {
     if !cfg!(windows) {
-        run("kill", &["-STOP", pid]);
+        assert!(runs("kill", &["-STOP", pid]));
     }
 }
 
-fn run(program: &str, args: &[&str]) {
+fn runs(program: &str, args: &[&str]) -> bool {
     let status = std::process::Command::new(program).args(args).status();
-    assert!(status.unwrap().success());
+    status.unwrap().success()
 }
 
 /// Adds a line that survives a kill. One write, or a kill could leave a part of the line.
