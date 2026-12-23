@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod admission;
+mod assertions;
 mod connection;
 mod device;
 mod host;
@@ -473,17 +474,19 @@ async fn a_token_is_renewed_before_it_expires_and_after_a_refusal() {
 }
 
 fn sign(identity: &Identity) -> Result<(), IdentityError> {
-    let claims = DeviceAssertionClaims {
-        version: 1,
-        issuer: "issuer".to_owned(),
-        product_id: host::PRODUCT.to_owned(),
-        device_id: device_id(identity),
-        audience: "audience".to_owned(),
-        jti: "a".repeat(22),
-        issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
-        expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+    let claims = |pairing: &StoredPairing| {
+        Valid::new(DeviceAssertionClaims {
+            version: 1,
+            issuer: pairing.origin.clone(),
+            product_id: pairing.product_id.clone(),
+            device_id: pairing.installation.device_id.as_str().to_owned(),
+            audience: "audience".to_owned(),
+            jti: "a".repeat(22),
+            issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
+            expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+        })
     };
-    identity.sign(Valid::new(claims).unwrap()).map(|_| ())
+    identity.sign(claims).map(|_| ())
 }
 
 #[tokio::test]
