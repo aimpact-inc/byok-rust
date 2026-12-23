@@ -37,7 +37,7 @@ pub use offer::Assignment;
 use crate::blobs::Upload;
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
+    Admitted, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
@@ -46,17 +46,17 @@ use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
-use byok_runtime::{FailureClass, ToolCall};
+use byok_runtime::{Descriptor, FailureClass, ToolCall};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
-    UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeCapabilities, RuntimeId,
+    RuntimeUnavailable, Timestamp, UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::lifecycle::{
-    ApprovalDecision, ApprovalResolved, ApprovalResolver, AwaitApproval, Claim, Decline,
-    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, Started, Steer as WireSteer,
-    SteerRefusalReason, SteerRefused,
+    AdmissionMillis, AdmissionTimings, ApprovalDecision, ApprovalResolved, ApprovalResolver,
+    AwaitApproval, Claim, Decline, DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline,
+    Started, Steer as WireSteer, SteerRefusalReason, SteerRefused,
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
@@ -96,6 +96,26 @@ const AROUND_MESSAGE: usize = 64;
 
 /// How much of a tool call a person sees who has to approve it.
 const MOST_SUMMARY_BYTES: usize = 4096;
+
+/// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
+/// The Host steers only a task whose claim says that it can. See
+/// [`Work::host_approves`](crate::executions::Work::host_approves).
+pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        steer: Some(runtime.steer),
+        // This device refuses an offer with images, and one with tools of the Host.
+        images: Some(false),
+        mcp_toolsets: Some(false),
+        resume: Some(runtime.resume),
+        approval_interactive: Some(runtime.tool_gate && host_approves),
+        skills: None,
+        message_draft: None,
+        tool_authorization_auto: None,
+        durable_lane: None,
+        prepared_lane: None,
+        isolation: None,
+    }
+}
 
 /// Turns what the executions say into messages to the Host.
 pub struct TaskOutbox {
@@ -238,13 +258,26 @@ impl TaskOutbox {
         })
     }
 
-    fn claim(&self, executor: &Executor, stored: &Stored) -> Claim {
+    fn claim(&self, executor: &Executor, stored: &Stored, admitted: Option<&Admitted>) -> Claim {
+        // The Host takes no longer time, and a shorter one would be wrong.
+        let took = admitted.and_then(|admitted| {
+            let ms = i64::try_from(admitted.took.as_millis()).ok()?;
+            AdmissionMillis::new(ms).ok()
+        });
         Claim {
             device_id: self.speaker.device_id.clone(),
             agent_ref: Some(stored.offer.terms().agent_ref.clone()),
             executor: claimed(executor),
-            capabilities: None,
-            admission: None,
+            capabilities: admitted
+                .map(|admitted| capabilities(&admitted.runtime, admitted.host_approves)),
+            admission: took.map(|total_ms| AdmissionTimings {
+                total_ms,
+                agent_home_wait_ms: None,
+                message_helper_preflight_ms: None,
+                result_helper_preflight_ms: None,
+                toolset_probe_ms: None,
+                runtime_launch_ms: None,
+            }),
         }
     }
 
@@ -293,11 +326,12 @@ impl Outbox for TaskOutbox {
                 message,
                 offer,
                 report,
+                admitted,
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
                     self.streams.open(attempt, &stored.offer);
-                    self.post(task, self.claim(&executor, &stored));
+                    self.post(task, self.claim(&executor, &stored, admitted.as_ref()));
                 }
                 Message::Start => {
                     self.post(task, Started {});
