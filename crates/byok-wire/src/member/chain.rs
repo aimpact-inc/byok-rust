@@ -234,7 +234,9 @@ impl MemberChain {
 
     /// Verifies the whole chain of a member that joined later. `approver` is the signing key the
     /// member pinned out of band, and `authenticated_head` the head its approver authenticated,
-    /// when the pairing had one.
+    /// when the pairing had one. `own` is the bundle exactly as it was approved, so a device keeps
+    /// its first bundle: after a KEM rotation [`MemberKeys::bundle`] is another one, and the result
+    /// is [`AnchorError::Missing`].
     pub fn from_anchor(
         tenant_id: NonEmpty,
         entries: &[&str],
@@ -495,7 +497,7 @@ impl Change<'_> {
             Self::Add(member) => ("add", json!({ "member": member.to_value() })),
             Self::Remove(member) => ("remove", json!({ "memberId": member.as_str() })),
             Self::Rotate(kem) => {
-                let kem_key = kem.key().public_key();
+                let kem_key = kem.public_key();
                 let rotate = Rotate {
                     member_id: signer.id().clone(),
                     kem_sig: sign_kem(signer.signing_key(), &kem_key, kem.epoch()),

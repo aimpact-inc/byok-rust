@@ -68,7 +68,7 @@ The rust-hpke file was made by the TypeScript SDK with the `hpke` crate 0.15.2.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `sealed-cases-v1.json` | `294ac74a16cef9518ca25ad66c975006e4333bd35c071dd8b8d545be26c34c7e` | `sealed.rs` |
+| `sealed-cases-v1.json` | `e44f13aa180689d5464b4e44cc3a999149211d18f3d42c137381da925b06b271` | `sealed.rs` |
 
 It has inputs that the TypeScript SDK made and takes, and inputs that break one rule each, with the TypeScript verdict.
 Every other part of such an input is signed and sealed like a valid one, so only that rule can refuse it.

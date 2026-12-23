@@ -292,6 +292,7 @@ fn contents_and_blobs_are_those_of_the_vectors() {
         };
         let opened = opener.open(&sealed, None, max).unwrap();
         assert_eq!(object(opened.as_json()), object(&content));
+        assert_eq!(opened.claimed_sender(), sender);
 
         for blob in list(&PAYLOAD["blobs"])
             .iter()
@@ -584,7 +585,7 @@ fn bundles_and_key_records_are_read_as_in_typescript() {
 fn a_kem_rotation_resumes_and_finishes_once() {
     let mut rng = SeededRng(4, 0);
     let mut keys = MemberKeys::generate(non_empty("tenant-1"), None, &mut rng);
-    let first = keys.kem().key().public_key();
+    let first = keys.kem().public_key();
     assert_eq!(
         keys.finish_kem_rotation(positive(2)),
         Err(MemberError::Rotation)
@@ -593,19 +594,19 @@ fn a_kem_rotation_resumes_and_finishes_once() {
 
     keys.begin_kem_rotation(&mut rng).unwrap();
     let mut keys = MemberKeys::from_record(&keys.to_record()).unwrap();
-    let pending = keys.next_kem().unwrap().key().public_key();
+    let pending = keys.next_kem().unwrap().public_key();
     keys.begin_kem_rotation(&mut rng).unwrap();
-    assert_eq!(keys.next_kem().unwrap().key().public_key(), pending);
+    assert_eq!(keys.next_kem().unwrap().public_key(), pending);
     assert_eq!(
         keys.finish_kem_rotation(positive(1)),
         Err(MemberError::Rotation)
     );
-    assert_eq!(keys.kem().key().public_key(), first);
+    assert_eq!(keys.kem().public_key(), first);
 
     keys.finish_kem_rotation(positive(2)).unwrap();
     keys.finish_kem_rotation(positive(2)).unwrap();
     assert_eq!(keys.kem().epoch(), positive(2));
-    assert_eq!(keys.kem().key().public_key(), pending);
+    assert_eq!(keys.kem().public_key(), pending);
     assert!(keys.next_kem().is_none());
 }
 

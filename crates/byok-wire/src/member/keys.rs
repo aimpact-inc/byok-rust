@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use super::{MemberBundle, MemberError, MemberId};
 use crate::base64url::{Base64, decode_secret, encode};
-use crate::hpke::P256PrivateKey;
+use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
 use crate::typed::{Version, next, optional_text, positive, public_jwk, text};
 use crate::v9::Positive;
@@ -42,7 +42,11 @@ impl KemKey {
         self.epoch
     }
 
-    pub fn key(&self) -> &P256PrivateKey {
+    pub fn public_key(&self) -> P256PublicKey {
+        self.key.public_key()
+    }
+
+    pub(crate) fn key(&self) -> &P256PrivateKey {
         &self.key
     }
 }

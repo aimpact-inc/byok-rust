@@ -98,7 +98,11 @@ await bundleCase('signature of another member', edit('/kemSig', client.bundle.ke
 await bundleCase('signature of 63 bytes', edit('/kemSig', b64(new Uint8Array(63))));
 await bundleCase('another epoch than signed', edit('/kemEpoch', 2));
 await bundleCase('epoch 0', { ...device.bundle, kemEpoch: 0, kemSig: await kemSig(device, device.kem.publicJwk, 0) });
-await bundleCase('epoch over the safe integers', { ...device.bundle, kemEpoch: 2 ** 53 });
+// The canonicalizer refuses 2 ** 53, so its digits go into the signed text by hand.
+const unsafeEpoch = canonical({ memberId: device.id, kemPublicKey: { x: device.kem.publicJwk.x, y: device.kem.publicJwk.y }, kemEpoch: 1 }).replace('"kemEpoch":1', `"kemEpoch":${2 ** 53}`);
+await bundleCase('epoch over the safe integers', {
+  ...device.bundle, kemEpoch: 2 ** 53, kemSig: await ecdsaSign(device.signing.publicJwk, device.signing.privateKey, utf8(`byok-member-kem-v1\n${unsafeEpoch}`)),
+});
 await bundleCase('empty device id', edit('/deviceId', ''));
 await bundleCase('device id null', edit('/deviceId', null));
 await bundleCase('private member in a key', edit('/kemPublicJwk/d', device.kem.jwk.d));
@@ -297,17 +301,21 @@ const pairingInputs = [
 const head = { seq: 2, hash: entryHash(added) };
 const deviceMac = await pairing.computeDevicePairingMac(pv, { tenantId: 'tenant-1', deviceId: 'device-1', member: device.bundle });
 const clientMac = await pairing.computeClientPairingMac(pv, { member: client.bundle, chainHead: head });
+// The SDK refuses to write a MAC for the wrong side, so these are written here.
+const macRaw = async (domain: string, input: unknown): Promise<string> => b64(await hmacSha256(pv, utf8(domain + canonical(input))));
+const wrongDevice = (deviceId: string, of: Member) => macRaw(pairing.DEVICE_PAIRING_MAC_DOMAIN, { tenantId: 'tenant-1', deviceId, member: of.bundle });
+if (await wrongDevice('device-1', device) !== deviceMac) throw new Error('the forged MAC has another input than the SDK');
 const macCases: any[] = [];
 for (const [name, change] of Object.entries<any>({
-  device: {}, 'device: tenant': { tenantId: 'tenant-2' }, 'device: id': { deviceId: 'device-2' }, 'device: bundle': { member: stranger.bundle, deviceId: 'device-2' },
-  'device: client bundle': { member: client.bundle }, 'device: MAC of the client': { mac: clientMac }, 'device: loose bits': { mac: loose(deviceMac) }, 'device: short MAC': { mac: deviceMac.slice(1) },
+  device: {}, 'device: tenant': { tenantId: 'tenant-2' }, 'device: id': { deviceId: 'device-2', mac: await wrongDevice('device-2', device) }, 'device: bundle': { member: stranger.bundle, deviceId: 'device-2' },
+  'device: client bundle': { member: client.bundle, mac: await wrongDevice('device-1', client) }, 'device: MAC of the client': { mac: clientMac }, 'device: loose bits': { mac: loose(deviceMac) }, 'device: short MAC': { mac: deviceMac.slice(1) },
 })) {
   const { mac, ...input } = { tenantId: 'tenant-1', deviceId: 'device-1', member: device.bundle, mac: deviceMac, ...change };
   macCases.push({ name, ...input, mac, accepted: await pairing.verifyDevicePairingMac(pv, input, mac) });
 }
 for (const [name, change] of Object.entries<any>({
   client: {}, 'client: bundle': { member: { ...client.bundle, kemEpoch: 2, kemSig: await kemSig(client, client.kem.publicJwk, 2) } }, 'client: seq': { chainHead: { ...head, seq: 3 } },
-  'client: hash': { chainHead: { ...head, hash: hash('another') } }, 'client: device bundle': { member: device.bundle }, 'client: MAC of the device': { mac: deviceMac },
+  'client: hash': { chainHead: { ...head, hash: hash('another') } }, 'client: device bundle': { member: device.bundle, mac: await macRaw(pairing.CLIENT_PAIRING_MAC_DOMAIN, { member: device.bundle, chainHead: head }) }, 'client: MAC of the device': { mac: deviceMac },
 })) {
   const { mac, ...input } = { member: client.bundle, chainHead: head, mac: clientMac, ...change };
   macCases.push({ name, ...input, mac, accepted: await pairing.verifyClientPairingMac(pv, input, mac) });

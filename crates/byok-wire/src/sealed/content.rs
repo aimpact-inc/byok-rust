@@ -251,8 +251,9 @@ pub struct Opener<'a> {
     pub binding: &'a Binding,
 }
 
-/// An opened content. Its text is wiped on drop and prints nothing. The header it came with is
-/// authentic now, so its sender and chain head may be checked against the verified chain.
+/// An opened content. Its text is wiped on drop and prints nothing. Opening proves only that a
+/// holder of the scope key wrote the content and its header. Such a holder can name any sender and
+/// any chain head, so check both against the verified chain before you use the content.
 pub struct Opened<'a> {
     pub(super) opener: Opener<'a>,
     pub(super) fields: &'a SealedFields,
@@ -269,6 +270,11 @@ impl Opened<'_> {
     /// The canonical JSON text of the object with the moved fields.
     pub fn as_json(&self) -> &str {
         &self.content
+    }
+
+    /// The sender that the writer named. No signature backs it.
+    pub fn claimed_sender(&self) -> MemberId {
+        MemberId::new(self.fields.sender.as_str()).expect("the form of a member id")
     }
 }
 
