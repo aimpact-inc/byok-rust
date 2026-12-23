@@ -27,7 +27,6 @@ use byok_runtime::{
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::ResultDocument;
 use servers::Servers;
 use sha2::{Digest as _, Sha256};
@@ -529,20 +528,17 @@ impl Shared {
                 Err(error) => self.again(error).await,
             }
         };
-        let (reason, code) = match Servers::new(work).digest() {
+        let refusal = match Servers::new(work).digest() {
             Ok(tools) if tools == began_with => return Ok(()),
-            Ok(_) => (
-                "the session began with other tools".into(),
-                Some(DeclineCode::ReaderSessionUnavailable),
-            ),
-            Err(error) => (error.to_string(), None),
+            Ok(_) => Refusal::lost_session("the session began with other tools"),
+            Err(error) => Refusal {
+                reason: error.to_string(),
+                code: None,
+                cause: None,
+                retryable: false,
+            },
         };
-        Err(Declined::Unable(Refusal {
-            reason,
-            code,
-            cause: None,
-            retryable: false,
-        }))
+        Err(Declined::Unable(refusal))
     }
 
     async fn serve(
@@ -918,6 +914,13 @@ impl Task {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
     let admitted = match at.shared.workspaces.admit(&offer, &content).await {
@@ -1030,7 +1033,7 @@ async fn run_worker(
         return;
     }
     // Before the agent reads the tools: later nobody knows what the session began with.
-    if let Some(tools) = servers::digest(served.iter().map(Serving::digest)) {
+    if let Some(tools) = of_session(served.iter().map(Serving::digest)) {
         let session = control.session_ref();
         let journal = &at.shared.journal;
         while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {

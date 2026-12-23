@@ -1287,6 +1287,11 @@ mod with_a_fake {
         launch.resume = Some(began.control.session_ref());
         let mut launches = [(); 6].map(|()| launch.clone());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
+        // Known before anybody claims the task.
+        let runtime = rig.runtime(&launch).await;
+        assert!(runtime.probe(launch.clone()).await.is_ok());
+        let gone = runtime.probe(launches[0].clone()).await.unwrap_err();
+        assert!(matches!(gone, OpenError::NotResumable(_)), "{gone}");
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
         launches[2].instructions = Some("be brief".into());

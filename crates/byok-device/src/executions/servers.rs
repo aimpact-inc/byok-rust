@@ -1,6 +1,6 @@
 //! The MCP servers that the device itself gives the agent of a task.
 
-use super::Work;
+use super::{Work, of_session};
 use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, listed};
 use async_trait::async_trait;
 use byok_kernel::Digest;
@@ -59,11 +59,11 @@ impl Servers {
         self.all.iter().map(open).collect()
     }
 
-    /// The [`digest`] of what [`Self::open`] would serve.
+    /// The [`of_session`] of what [`Self::open`] would serve.
     pub fn digest(&self) -> Result<Option<Digest>, OpenError> {
         let listed = |(tools, _): &Server| listed(&**tools, self.read_only);
         let listed: Vec<_> = self.all.iter().map(listed).collect::<Result<_, _>>()?;
-        Ok(digest(listed.iter().map(|listed| &listed.digest)))
+        Ok(of_session(listed.iter().map(|listed| &listed.digest)))
     }
 
     /// What no tool may take out of the session. Call it before the agent starts.
@@ -75,12 +75,6 @@ impl Servers {
         let secrets = secrets.map(|secret| Zeroizing::new(secret.to_owned()));
         let _ = self.secrets.set(secrets.collect());
     }
-}
-
-/// Stands for the tools of all servers of a session. `None` when there is none.
-pub(super) fn digest<'a>(servers: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
-    let all: Vec<_> = servers.map(Digest::as_str).collect();
-    Digest::new(all.join(" ")).ok()
 }
 
 /// Tools whose arguments leave the device. The worker, which keeps secrets out of everything else,
