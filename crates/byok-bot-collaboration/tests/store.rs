@@ -657,7 +657,6 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             }),
             10,
         ),
-        (Do::Call(None, passes_on("t0", "f1")), 10),
         (Do::Call(None, send("main", "t3")), 10),
         (Do::Start(start("main", "t3", "r3")), 10),
         (
@@ -674,6 +673,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             Do::Execute("r3", run::Command::Cancel { reason: "x".into() }),
             10,
         ),
+        (Do::Call(None, passes_on("t0", "f1")), 10),
         (
             Do::Call(
                 None,
