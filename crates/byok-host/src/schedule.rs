@@ -144,6 +144,16 @@ impl Schedule {
         first
     }
 
+    /// A time as a person in the zone of the schedule reads it.
+    pub fn local(&self, at: u64) -> String {
+        let at = i64::try_from(at).map(Timestamp::from_millisecond);
+        let Ok(Ok(at)) = at else {
+            return "an unknown time".into();
+        };
+        let local = self.zone.to_datetime(at).strftime("%Y-%m-%d %H:%M");
+        format!("{local} {}", self.fields.tz)
+    }
+
     fn has(&self, date: Date) -> bool {
         let Fields {
             days_of_week,

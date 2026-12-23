@@ -435,7 +435,7 @@ impl Bots {
         Self { runs }
     }
 
-    fn store(&self) -> &dyn RunStore {
+    pub(crate) fn store(&self) -> &dyn RunStore {
         self.runs.store()
     }
 
