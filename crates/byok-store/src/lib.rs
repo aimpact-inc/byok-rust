@@ -4,19 +4,26 @@
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
 //! [`execute`] are the only ways to change an attempt, so every backend gets the same rules.
 //!
-//! An installation keeps its executions in a [`Journal`].
+//! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
+//! in a [`Mailbox`].
 
 mod journal;
+mod mailbox;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
 mod sqlite_journal;
+#[cfg(feature = "sqlite")]
+mod sqlite_mailbox;
 
 pub use journal::{Entry, Journal};
+pub use mailbox::{Letter, Mailbox, Waiting};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite_journal::SqliteJournal;
+#[cfg(feature = "sqlite")]
+pub use sqlite_mailbox::SqliteMailbox;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
