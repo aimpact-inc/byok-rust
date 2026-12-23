@@ -147,7 +147,7 @@ pub struct Change {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Commit(Change),
+    Commit(Box<Change>),
     /// There is nothing to do, or it was already done. Nothing is written.
     Replay,
 }
@@ -314,7 +314,7 @@ impl State<'_> {
                     // Only a waiting run is due before its deadline.
                     let mut change = self.change();
                     self.run.clone().start(now, now, &mut change);
-                    return Ok(Decision::Commit(change));
+                    return Ok(Decision::Commit(change.into()));
                 }
                 if self.run.attempt().is_none() {
                     return Ok(self.end(Conclusion::Expired, now));
@@ -353,7 +353,7 @@ impl State<'_> {
             self.follow(&next, conclusion, now, &mut change);
         }
         change.attempt = Some(next);
-        Ok(Decision::Commit(change))
+        Ok(Decision::Commit(change.into()))
     }
 
     fn follow(
@@ -399,7 +399,7 @@ impl State<'_> {
     fn end(&self, conclusion: Conclusion, now: u64) -> Decision {
         let mut change = Change::default();
         self.finish(conclusion, now, &mut change);
-        Decision::Commit(change)
+        Decision::Commit(change.into())
     }
 
     /// Ends the run. If it held the queue, the next run takes over.

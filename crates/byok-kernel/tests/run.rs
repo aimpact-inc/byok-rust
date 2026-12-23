@@ -62,11 +62,10 @@ impl World {
     fn take(&self, step: &Step) -> Result<Decision, Refusal> {
         match step {
             Step::Tick => unreachable!("time is no command"),
-            Step::Submit(submission) => Ok(Decision::Commit(Run::submit(
-                submission.clone(),
-                &self.queue,
-                self.now,
-            ))),
+            Step::Submit(submission) => {
+                let change = Run::submit(submission.clone(), &self.queue, self.now);
+                Ok(Decision::Commit(change.into()))
+            }
             Step::Decide(id, command) => {
                 let run = &self.runs[id];
                 let attempt = run.attempt();
@@ -188,7 +187,7 @@ fn walk(runs: usize, failures: bool, check: impl Fn(&World, &Step, &Change, &Wor
             } else {
                 match world.take(&step) {
                     Ok(Decision::Commit(change)) => {
-                        let next = world.write(change.clone());
+                        let next = world.write((*change).clone());
                         check(&world, &step, &change, &next);
                         next
                     }
@@ -364,7 +363,7 @@ fn an_attempt_starts_before_the_deadline_and_repeats_only_what_may_be_repeated()
 fn a_retry_waits_for_its_delay_unless_the_deadline_comes_first() {
     let mut world = World::default();
     let apply = |world: &mut World, step: Step| match world.take(&step).unwrap() {
-        Decision::Commit(change) => *world = world.write(change),
+        Decision::Commit(change) => *world = world.write(*change),
         Decision::Replay => {}
     };
     let run = |world: &World| world.runs.values().next().unwrap().clone();

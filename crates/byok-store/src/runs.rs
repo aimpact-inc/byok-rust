@@ -324,7 +324,7 @@ async fn decide(
     Ok(Some(RunChange {
         installation: submission.installation.clone(),
         agent: submission.agent.clone(),
-        change,
+        change: *change,
         queue: Some(scope.queue.revision),
         attempt: scope.attempt.map(|attempt| attempt.revision),
         request: None,
