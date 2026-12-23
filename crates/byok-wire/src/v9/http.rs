@@ -235,6 +235,11 @@ record! {
     }
 }
 
+impl EventsPollQuery {
+    /// How far `afterSeq` may be ahead of `cursor`: `MAILBOX_READ_AHEAD_MAX_SEQS` of `version.ts`.
+    pub const MAX_AHEAD: u64 = 4096;
+}
+
 record! {
     /// The limits of the deployment on activity.
     strip ActivityIngress {
@@ -335,7 +340,11 @@ pub struct MessagesSendRequest {
 }
 
 impl MessagesSendRequest {
-    const MAX_MESSAGES: usize = 256;
+    /// `MAX_MESSAGES_PER_BATCH`.
+    pub const MAX_MESSAGES: usize = 256;
+    /// The limit of the encoded body in bytes, `MESSAGES_SEND_MAX_BODY_BYTES`. A server answers 413
+    /// above it, before anything is decoded.
+    pub const MAX_BODY: usize = 2 * 1024 * 1024;
 
     /// Each entry is an object with a positive wire major `v` and a UUID `id`. Another major passes,
     /// so that the server can answer it on its own.
@@ -452,6 +461,6 @@ record! {
         accepted: Count = "accepted",
         rejected: Option<Count> = "rejected",
         ingress: Option<ActivityIngress> = "ingress",
-        outcomes: List<MessageOutcome, 0, 256> = "outcomes",
+        outcomes: List<MessageOutcome, 0, { MessagesSendRequest::MAX_MESSAGES }> = "outcomes",
     }
 }

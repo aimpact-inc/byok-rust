@@ -8,7 +8,8 @@
 pub mod attempt;
 pub mod device;
 mod ids;
+pub mod run;
 
 pub use ids::{
-    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, TenantId,
+    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, RunId, TenantId,
 };

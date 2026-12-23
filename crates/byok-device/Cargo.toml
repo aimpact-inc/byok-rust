@@ -27,8 +27,11 @@ url.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+byok-runtime = { workspace = true, features = ["testing"] }
+byok-store = { workspace = true, features = ["sqlite"] }
 log.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

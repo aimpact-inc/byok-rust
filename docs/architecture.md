@@ -54,7 +54,7 @@ sequenceDiagram
   participant D as byok-device
   participant W as byok-worker
   P->>H: 提交 Run
-  H->>S: 提交 Attempt(Offered) + Offer 消息
+  H->>S: 提交 Run + Attempt(Offered) + Offer 消息
   D->>H: 取消息
   D->>D: 准入，写入本地账本
   D->>H: Claim
@@ -67,7 +67,7 @@ sequenceDiagram
   D->>D: 终态写入本地账本
   par 上报结果
     D->>H: Settle
-    H->>S: 提交 Settled
+    H->>S: 提交 Settled + 下一个 Attempt 或重试时间
     H-->>D: 确认
   and 停止 worker
     D->>W: close，确认进程树结束
@@ -77,7 +77,21 @@ sequenceDiagram
 
 设备端的每一步由 `byok_kernel::device::decide` 决定：先持久提交，再执行其余动作。上报和停止互不等待，只有“已取消”要等进程确认结束后才上报。
 
-协调端每一步都是同一个动作：读出状态，内核决定，带着期望版本一次提交。版本对不上就重读重算。一次 Attempt 在受理后最多提交 4 次，所以重试有上界。
+协调端每一步都是同一个动作：读出状态，内核决定，带着期望版本一次提交。版本对不上就重读重算。一次 Attempt 在受理后最多提交 4 次，所以它自己的重试有上界。会改变 Run 的命令还要和同一队列的其他写入竞争，上限是 32 次。
+
+## 设备的收件和发件
+
+`byok_device::mailbox` 和 Host 交换消息，规则写在它的模块文档里。
+
+- 收件：`Receiver` 把效果写成持久状态后才算收下。游标只越过连续收下的消息，落盘后由下一次轮询告诉 Host。
+- 不认识的类型不交给任何人，一直挡住游标，等能读懂它的版本。认识类型但读不了的消息交给 `Receiver`，由它答复后再确认。两种情况都不影响后面的消息。
+- 发件：消息先落盘再发，Host 答复之前一直重发同样的字节。同一个任务的消息保持顺序。
+- 只有 `task.progress` 和 `agent.message.draft` 可以丢：积压超过 8 MiB 时丢最早的；Host 读不了的那一条也丢掉，后面的终态照常发出。
+- Host 的答复先告诉 `Receiver`，再删消息。`Receiver` 听到答复后又发同一个 id，算一条新消息，会再发一次。
+
+游标和发件在同一个文件里，因为答复要不晚于确认落盘。账本是另一个文件：两者之间断开时，要么 Host 再发一次，要么账本把终态再交一次。
+
+数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 
 ## Attempt 的状态
 
@@ -162,6 +176,55 @@ sequenceDiagram
 | `bash` | Windows 上找不到 Git Bash 时会用 WSL | 不用 WSL，提示安装 Git | WSL 的进程在虚拟机里，取消时结束不了 |
 | `bash` | 设置 `PI_SESSION_ID` 等变量 | 不设 | 它们描述的是 TS 版的会话文件 |
 | 全部 | 参数不对时，按模型给的顺序回显 | 按字母顺序回显 | 不影响含义 |
+
+## Run 和队列
+
+一个 Installation 上的一个 Agent 有一个队列。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
+
+```mermaid
+stateDiagram-v2
+  [*] --> Offered: 队列空着
+  [*] --> Queued: 前面有别的 Run
+  Queued --> Offered: 前一个 Run 让出队列
+  Offered --> Working: 设备认领
+  Offered --> Waiting: 设备拒绝，可重试
+  Working --> Waiting: 失败，可重试
+  Waiting --> Offered: 到时间，新的 Attempt
+  Working --> Stopping: Host 取消
+  Offered --> Ended: 不再重试、取消或过期
+  Working --> Ended: 完成或失败
+  Stopping --> Ended: 设备确认停止
+  Waiting --> Ended: 取消或过期
+  Queued --> Ended: 取消或过期
+  Ended --> [*]
+```
+
+除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
+
+## HTTP 应用
+
+`byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。Run、Attempt、设备、配对码和 token 都在 Host 的同一个库里。产品在自己的进程里用 `App::submit` 提交 Run。
+
+| 路径 | 谁调用 | 凭证 |
+| --- | --- | --- |
+| `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
+| `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
+| `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
+
+- 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
+- 别的租户的任务和不存在的任务得到同一个应答。
+- 配对码和 token 在库里只有 SHA-256。
+- 吊销立即生效，等待中的 poll 也会结束。删除凭证和记下“待关闭”是同一次提交；接着每个没结束的 Run 提交一次；最后删除登记行。
+- 新的 Run 在自己的提交里检查设备已登记、没有被吊销，所以“待关闭”的 Run 只会变少。
+- 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
+- poll 先开始监听，再读，最后等待。读和等待之间写入的消息或吊销会立刻结束等待。监听由 store 提供（`RunStore::listen`），任何入口写入的消息都算，产品不用另外通知。别的进程写入的可能听不到，要靠 `Environment::sleep` 提前返回再读一次。
+
+部署方要做三件事：
+
+- **限速。** TLS、限速和请求超时由前面的服务器负责，其中 `/byok/pair` 必须按来源地址限速。没有配对码的人也能猜中某个码的前 4 位（共 2^20 种），猜中 5 次就让它作废。每个地址每分钟最多 10 次时，它在 10 分钟内废掉某一个码的机会约为 1/52000。请求经隧道或代理进来、看不到可信的来源地址时，改为限制总数。
+- **定时器。** 启动时和之后每隔几秒调用 `finish_revocations` 和 `Runs::advance`。替换旧设备的配对请求如果中途断开，不会有人重复它，旧设备的 Run 只能靠定时器关闭。没有要做的事时，两者各查一次索引。
+- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。
 
 ## 扩展
 

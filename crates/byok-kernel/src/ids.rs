@@ -55,6 +55,8 @@ id! {
     InstallationId;
     /// The Agent that owns the home and the sessions.
     AgentId;
+    /// One request of a user. The product chooses it, so a repeated request names the same run.
+    RunId;
     /// One dispatch of work to one installation. Wire v9 calls it `taskId`.
     AttemptId;
     /// The runtime that claimed an attempt, for example `codex`.
@@ -63,4 +65,11 @@ id! {
     Digest;
     /// One question of a runtime to the Host, unique within its attempt.
     ApprovalId;
+}
+
+impl AttemptId {
+    /// The attempt of a run with this number. No two runs of a tenant share one.
+    pub(crate) fn of_run(run: &RunId, number: u32) -> Self {
+        Self(format!("{run}.{number}"))
+    }
 }

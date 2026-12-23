@@ -279,6 +279,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "byok-bot-collaboration"
+version = "0.0.0"
+dependencies = [
+ "byok-kernel",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "byok-device"
 version = "0.0.0"
 dependencies = [
@@ -304,6 +314,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-host"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "byok-kernel",
+ "byok-store",
+ "byok-wire",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "byok-kernel"
 version = "0.0.0"
 dependencies = [
@@ -320,6 +355,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2542,7 +2578,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
