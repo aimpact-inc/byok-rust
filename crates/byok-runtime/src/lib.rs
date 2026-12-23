@@ -165,9 +165,16 @@ pub enum Event {
         call: String,
         failed: bool,
     },
+    /// What the requests to the model used. `None` is a number that the agent does not know, which is
+    /// not the same as zero.
     Usage {
-        input_tokens: u64,
-        output_tokens: u64,
+        /// Everything that the model read, with the parts that a cache gave or took.
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        /// The part of the input that came from the cache of the service.
+        cache_read_tokens: Option<u64>,
+        /// The part of the input that the service put into its cache.
+        cache_write_tokens: Option<u64>,
     },
     /// Sent exactly once for every accepted prompt.
     TurnEnded(TurnEnd),

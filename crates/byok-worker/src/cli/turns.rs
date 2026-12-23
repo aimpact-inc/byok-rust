@@ -309,9 +309,12 @@ impl Turns {
                 if let Some(total) = usage.total.or(usage.tokens) {
                     let new = total - state.used;
                     state.used = total;
+                    let count = |tokens: Option<i64>| tokens?.try_into().ok();
                     let event = Event::Usage {
-                        input_tokens: new.input.try_into().unwrap_or(0),
-                        output_tokens: new.output.try_into().unwrap_or(0),
+                        input_tokens: count(Some(new.input)),
+                        output_tokens: count(Some(new.output)),
+                        cache_read_tokens: count(new.cache_read),
+                        cache_write_tokens: count(new.cache_write),
                     };
                     self.send(state, event);
                 }
