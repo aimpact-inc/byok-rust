@@ -20,6 +20,7 @@ test = false
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
