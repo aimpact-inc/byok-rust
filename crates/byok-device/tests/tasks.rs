@@ -1026,6 +1026,8 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     });
     let images = json!([{ "blob": blob, "mediaType": "image/png" }]);
     host.send("task.steer", &json!({ "text": "look", "images": images }));
+    // The session refuses this one and the receiver the next, so nothing orders the two.
+    host.until("task.steer_refused", 1).await;
     host.send("task.steer", &json!({ "text": 7 }));
     let refused = host.until("task.steer_refused", 2).await;
     let expected = [(2, "steer_unsupported"), (3, "invalid_request")];
