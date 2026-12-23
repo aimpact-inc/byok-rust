@@ -219,6 +219,7 @@ impl World {
                 message: Message {
                     id: "m".into(),
                     text: "Do it".into(),
+                    quoted: Vec::new(),
                     images: Vec::new(),
                     received_at: NOW,
                 },
@@ -725,6 +726,7 @@ fn another_model_unblocks_every_turn_that_waits() {
         message: Message {
             id: "mine".into(),
             text: "And this".into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: NOW,
         },

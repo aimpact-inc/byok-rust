@@ -2,7 +2,7 @@
 
 use super::route::{Kept, Push};
 use super::{
-    Allowed, Channel, Delivery, Found, Outgoing, Received, Reply, SEND, SEND_MS, Sent, To,
+    Allowed, Channel, Delivery, Found, Outgoing, Received, Reply, SEND, SEND_MS, Sent, To, Token,
 };
 use crate::BotId;
 use crate::content::name;
@@ -13,7 +13,7 @@ use crate::store::rows::{Record, change};
 use crate::table::{backend, check, load};
 use async_trait::async_trait;
 use byok_host::extensions::{
-    Action, ActionDefinition, Call, Definition, Ending as ActionEnding, Outcome,
+    Action, ActionDefinition, Call, Credential, Definition, Ending as ActionEnding, Outcome,
     Request as ActionRequest,
 };
 use byok_kernel::TenantId;
@@ -141,6 +141,13 @@ impl Way {
         }
     }
 
+    fn token(&self) -> Option<&Token> {
+        match self {
+            Self::Reply(_, reply, _) => Some(&reply.token),
+            Self::Push(..) => None,
+        }
+    }
+
     pub fn check(self) -> RowCheck {
         match self {
             Self::Reply(_, _, check) | Self::Push(_, check) => check,
@@ -259,12 +266,22 @@ impl Attempts {
             to: way.to(),
             content: &delivery.content,
         });
-        Ok(match sent.await {
-            Sent::Taken { message } => Outcome::Done { receipt: message },
-            Sent::Refused { code, words, again } => {
-                not_sent(&Failed::Platform { code, words, again })
-            }
-            Sent::Unknown { why } => Outcome::Unknown { why },
+        let sent = sent.await;
+        // An adapter can quote its request, and all of this is stored.
+        let token = way.token().map(|token| ("token".into(), token.0.clone()));
+        let secret = Credential::new(token);
+        Ok(match sent {
+            Sent::Taken { message } => Outcome::Done {
+                receipt: secret.hide(message),
+            },
+            Sent::Refused { code, words, again } => not_sent(&Failed::Platform {
+                code: secret.hide(code),
+                words: secret.hide(words),
+                again,
+            }),
+            Sent::Unknown { why } => Outcome::Unknown {
+                why: secret.hide(why),
+            },
         })
     }
 

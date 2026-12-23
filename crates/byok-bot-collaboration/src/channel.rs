@@ -109,7 +109,12 @@ pub struct Incoming {
     /// It stands in a group, and this is the id of the group.
     pub group: Option<String>,
     pub sender: Sender,
+    /// The words of the sender himself, and nothing that he forwarded or quoted.
     pub text: String,
+    /// Texts of others that came with it: a message that he forwarded, or one that he replied to.
+    /// An adapter must never put them into `text`, because that is what the owner asks for. A
+    /// message with only these starts a turn that can answer and ask, and nothing more.
+    pub quoted: Vec<String>,
     /// With what it can be answered.
     pub reply: Option<Reply>,
 }
@@ -259,6 +264,7 @@ impl Channels {
             message: Message {
                 id: key.clone(),
                 text: incoming.text,
+                quoted: incoming.quoted,
                 images: Vec::new(),
                 received_at: now,
             },

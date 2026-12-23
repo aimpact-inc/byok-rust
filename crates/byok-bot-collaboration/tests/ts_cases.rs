@@ -437,6 +437,7 @@ fn message(input: &Value, at: u64) -> Message {
     Message {
         id: text(&input["key"]).to_owned(),
         text: text(&input["request"]).to_owned(),
+        quoted: Vec::new(),
         images: images.map(Value::to_string).collect(),
         received_at: at,
     }
@@ -1015,6 +1016,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             message: Message {
                 id: id.to_owned(),
                 text: text(&turn["request"]).to_owned(),
+                quoted: Vec::new(),
                 images: Vec::new(),
                 received_at: 0,
             },

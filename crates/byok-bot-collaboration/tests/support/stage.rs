@@ -235,6 +235,7 @@ impl Stage {
             message: Message {
                 id: id.into(),
                 text: text.into(),
+                quoted: Vec::new(),
                 images: Vec::new(),
                 received_at: self.now(),
             },

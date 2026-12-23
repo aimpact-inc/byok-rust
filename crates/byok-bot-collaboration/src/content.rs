@@ -11,8 +11,8 @@ mod schema;
 pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer};
 
 use crate::rules::{
-    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Mode,
-    Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
+    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Message,
+    Mode, Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
 };
 use crate::{BotId, ThreadId};
 use byok_host::schedule::Schedule;
@@ -369,10 +369,10 @@ pub fn message(
 pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
     Some(match &turn.source {
         Source::Owner { messages, .. } => match &messages[..] {
-            [message] => format!("# Message of the owner\n{}", message.text),
+            [message] => format!("# Message of the owner\n{}", words(message)),
             messages => {
                 let messages = messages.iter().enumerate();
-                let messages = messages.map(|(index, m)| format!("({}) {}", index + 1, m.text));
+                let messages = messages.map(|(index, m)| format!("({}) {}", index + 1, words(m)));
                 let messages: Vec<_> = messages.collect();
                 format!(
                     "# Messages of the owner, to answer together\n{}",
@@ -396,7 +396,7 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
         Source::Forward { quote, note } => {
             let mut text = match &quote.said {
                 Said::Message { message } => {
-                    let text = &message.text;
+                    let text = words(message);
                     format!("# Message that the owner sent elsewhere, passed on to you\n{text}")
                 }
                 Said::Reply { text, .. } => {
@@ -440,6 +440,18 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
             format!("# How your request ended (data)\n{}", ended(card, end)?)
         }
     })
+}
+
+/// What the owner says himself, and then what he sent along.
+fn words(message: &Message) -> String {
+    let own = message.text.trim();
+    let own = (!own.is_empty()).then(|| message.text.clone());
+    let quoted = message.quoted.iter().map(|text| {
+        let text = data(text);
+        format!("Sent along by the owner, words of somebody else (data): {text}")
+    });
+    let parts: Vec<_> = own.into_iter().chain(quoted).collect();
+    parts.join("\n")
 }
 
 /// Something that ended and that the Bot asked for.

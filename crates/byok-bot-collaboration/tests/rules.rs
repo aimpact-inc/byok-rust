@@ -80,6 +80,7 @@ fn message(id: &str) -> Message {
     Message {
         id: id.into(),
         text: "text".into(),
+        quoted: Vec::new(),
         images: Vec::new(),
         received_at: NOW,
     }
@@ -1653,12 +1654,21 @@ fn messages_that_do_not_fit_get_a_turn_of_their_own() {
         text: "x".repeat(1025),
         ..message("m")
     };
+    let quoting = |text: &str, bytes| Message {
+        text: text.into(),
+        quoted: vec!["x".repeat(bytes)],
+        ..message("m")
+    };
     let most = Coalesce::MAX_IMAGES;
     for (sender, message, joins) in [
         ("owner", with(most), true),
         ("owner", with(most + 1), false),
         ("somebody", with(0), false),
         ("owner", long, false),
+        ("owner", quoting("What is this?", 9), true),
+        ("owner", quoting("What is this?", 1025), false),
+        // It asks for nothing, so it does not come into a turn that may do everything.
+        ("owner", quoting("", 9), false),
     ] {
         let command = Command::Send {
             bot: &world.bot,

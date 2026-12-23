@@ -229,6 +229,7 @@ fn said(thread: ThreadId, id: &str, text: &str) -> Said {
         message: Message {
             id: id.into(),
             text: text.into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: 1,
         },
