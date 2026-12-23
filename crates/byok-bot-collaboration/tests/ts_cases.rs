@@ -133,7 +133,10 @@ fn autonomous(turn: &Value) -> bool {
 
 /// The thread row that the tables of TS stand for.
 fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
+    // Some cases of TS name a thread that their state does not hold.
+    let missing = json!({ "title": "T", "origin": "main", "createdAt": 0, "lastTurnOrdinal": 0 });
     let row = &state["threads"][id];
+    let row = if row.is_null() { &missing } else { row };
     let of = |table: &str| {
         rows(&state[table])
             .filter(|row| row["threadId"] == id)
@@ -171,7 +174,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
         (_, session) => json!({ "held": "idle", "setup": setup, "session": session }),
     };
     let last = turns.iter().filter(|turn| !turn["conclusion"].is_null());
-    let last = last.max_by_key(|turn| number(&turn["endSeq"])).copied();
+    let last = last.max_by_key(|turn| turn["endSeq"].as_u64()).copied();
     let viewed = state["threadViews"][id]["owner"].as_u64().unwrap_or(0);
     let quiet_since = last.map(|last| {
         let at = last["endedAt"].as_u64().unwrap_or(0);
@@ -212,7 +215,7 @@ fn queued(turn: &Value) -> Value {
 
 fn ended(turn: &Value, viewed: u64) -> Value {
     json!({ "turn": turn["id"], "at": turn["endedAt"].as_u64().unwrap_or(0),
-        "ending": ending(turn), "seen": number(&turn["endSeq"]) <= viewed,
+        "ending": ending(turn), "seen": turn["endSeq"].as_u64().unwrap_or(0) <= viewed,
         "reset": turn["sessionReset"],
         "memory_changed": turn["memoryWarning"].as_array().cloned().unwrap_or_default() })
 }
