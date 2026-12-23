@@ -180,7 +180,7 @@ impl Output {
                 "last {} of line {first} (line is {whole})",
                 size(text.len())
             )
-        } else if by == Some(Limit::Bytes) {
+        } else if by.map_or(self.length > MAX_BYTES, |by| by == Limit::Bytes) {
             let most = size(MAX_BYTES);
             format!("lines {first}-{total} of {total} ({most} limit)")
         } else {
@@ -305,14 +305,10 @@ impl Call for Bash {
             .map_err(|error| error.to_string())?;
         let (tree, pipes) = session
             .trees
-            .spawn(root)
+            .spawn_without_input(root)
             .map_err(|error| error.to_string())?;
-        drop(pipes.stdin);
         let mut output = Output::new(session.scratch.clone());
-        let mut running = Leftover {
-            tree,
-            pipes: Pipes::new(pipes.stdout, pipes.stderr),
-        };
+        let mut running = Leftover { tree, pipes };
 
         let start = Instant::now();
         let mut exit = None;

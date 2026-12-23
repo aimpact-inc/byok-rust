@@ -4,7 +4,7 @@ use super::text::size;
 use super::{Answer, Image, MAX_FILE, Stop};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
 use std::io::Cursor;
 
 const MAX_SIDE: u32 = 2000;
@@ -103,6 +103,8 @@ pub(super) fn answer(bytes: &[u8], kind: ImageFormat, stop: &Stop) -> Result<Ans
 fn decoded(bytes: &[u8], kind: ImageFormat) -> ImageResult<DynamicImage> {
     let mut decoder = ImageReader::with_format(Cursor::new(bytes), kind).into_decoder()?;
     let orientation = decoder.orientation()?;
+    // `from_decoder` does not look at the limits. A small file can hold a huge image.
+    Limits::default().reserve(decoder.total_bytes())?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(image)
@@ -168,4 +170,21 @@ fn smaller(
         }
         to = ((to.0 * 3 / 4).max(1), (to.1 * 3 / 4).max(1));
     }
+}
+
+#[test]
+fn an_image_that_takes_too_much_memory_is_refused_before_it_is_decoded() {
+    let mut bmp = vec![0; 54];
+    bmp[..2].copy_from_slice(b"BM");
+    for (at, value) in [
+        (10, 54),
+        (14, 40),
+        (18, 20_000),
+        (22, 20_000),
+        (26, 0x18_0001),
+    ] {
+        bmp[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+    }
+    let error = decoded(&bmp, ImageFormat::Bmp).unwrap_err();
+    assert!(matches!(error, image::ImageError::Limits(_)), "{error}");
 }
