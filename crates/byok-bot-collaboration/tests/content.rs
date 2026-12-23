@@ -19,8 +19,6 @@ fn opening(role: Role) -> Opening {
     Opening {
         bot: BotId::new("bot").unwrap(),
         role,
-        name: "Ada".into(),
-        instructions: "Be short.".into(),
         target: sample("model", "one").terms().target.clone(),
         toolsets: None,
         tools_version: "1".into(),
@@ -60,7 +58,7 @@ fn instruction(offer: &Offer) -> &str {
 const FRESH: Plan = Plan::Fresh { reset: None };
 
 #[test]
-fn a_session_gets_its_fixed_part_once_and_always_the_same() {
+fn a_message_says_the_role_and_nothing_else_that_stays_the_same() {
     for role in [Role::Main, Role::Worker] {
         let envelope = envelope("1", "one");
         let fixed = opening(role).offer(&FRESH, &[], "", &envelope).unwrap();
@@ -74,7 +72,7 @@ fn a_session_gets_its_fixed_part_once_and_always_the_same() {
             let fresh = opening.offer(&FRESH, &[], said, &envelope).unwrap();
             assert_eq!(instruction(&fresh), format!("{fixed}{said}"));
             let next = opening.offer(&resume, &[], said, &envelope).unwrap();
-            assert_eq!(instruction(&next), said);
+            assert_eq!(instruction(&next), format!("{fixed}{said}"));
             assert!(matches!(
                 next.terms().session,
                 SessionSelection::Resume { .. }
@@ -92,7 +90,7 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
     let digest = |opening: &Opening, envelope: &Envelope| opening.digest(envelope).unwrap();
     let same = envelope("1", "one");
     let first = digest(&opening(Role::Worker), &same);
-    assert_eq!(first, digest(&opening(Role::Worker), &envelope("2", "two")));
+    assert_eq!(first, digest(&opening(Role::Worker), &envelope("1", "two")));
     let change = |change: fn(&mut Opening)| {
         let mut opening = opening(Role::Worker);
         change(&mut opening);
@@ -100,8 +98,8 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
     };
     for other in [
         digest(&opening(Role::Main), &same),
-        change(|opening| opening.name = "Bob".into()),
-        change(|opening| opening.instructions = "Be long.".into()),
+        // Another introduction of the Bot.
+        digest(&opening(Role::Worker), &envelope("2", "one")),
         change(|opening| opening.target = sample("other", "one").terms().target.clone()),
         change(|opening| {
             let toolsets = vec![byok_wire::v9::common::ToolsetId::new("notes").unwrap()];

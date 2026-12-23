@@ -1,7 +1,7 @@
 //! What an agent reads in a turn, and what it answers.
 //!
 //! A vendor charges the cached price only for a request that starts exactly like the one before.
-//! So a session has one [`Opening`], which is sent when the session starts and never again, and
+//! So a session has one [`introduction`] and one [`Opening`], which never change in it, and
 //! everything that changes is in the message of the turn. What a turn may not do now is written
 //! there too, and the rules refuse it: the text of the tools and the schema stay as they are.
 
@@ -43,15 +43,12 @@ pub enum Role {
     Worker,
 }
 
-/// Everything that stands before the first message of a session. The same values give the same
+/// Everything of a session that does not change while it goes on. The same values give the same
 /// bytes.
 #[derive(Clone, Debug)]
 pub struct Opening {
     pub bot: BotId,
     pub role: Role,
-    pub name: String,
-    /// What the owner and the product always want from this Bot.
-    pub instructions: String,
     pub target: ExecutionTarget,
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
     /// Changes when the definition of a tool in one of the toolsets changes.
@@ -82,9 +79,10 @@ pub enum OfferError {
     Schema(#[from] serde_json::Error),
 }
 
-/// The parts of an offer that no agent reads.
+/// The parts of an offer that no agent reads there.
 #[derive(Clone, Debug)]
 pub struct Envelope {
+    /// Of the [`introduction`] that the device has. A session cannot go on with another one.
     pub profile_revision: AgentProfileRevision,
     pub egress: EgressPolicy,
 }
@@ -99,15 +97,15 @@ impl Opening {
         };
         let mut parts = vec![self.tools_version.clone()];
         for (name, value) in offer.iter() {
-            if !matches!(name, "agentRef" | "egressPolicy") {
+            if name != "egressPolicy" {
                 parts.push(format!("{name}={}", value.to_text()));
             }
         }
         Ok(digest(&parts))
     }
 
-    /// The offer of a turn. A new session gets the opening and what happened before in the thread.
-    /// A session that goes on has both already.
+    /// The offer of a turn. A new session gets what happened before in the thread. A session that
+    /// goes on has it already.
     pub fn offer(
         &self,
         plan: &Plan,
@@ -117,12 +115,10 @@ impl Opening {
     ) -> Result<Offer, OfferError> {
         let (session, instruction) = match plan {
             Plan::Fresh { .. } => {
-                let mut text = self.text();
+                let mut text = String::new();
                 if !earlier.is_empty() {
-                    text.push_str("\n\n");
-                    text.push_str(&history(earlier));
+                    text = format!("{}\n\n", history(earlier));
                 }
-                text.push_str("\n\n");
                 text.push_str(message);
                 (SessionSelection::Fresh {}, text)
             }
@@ -131,6 +127,11 @@ impl Opening {
                 (SessionSelection::Resume { session_ref }, message.to_owned())
             }
         };
+        let role = match self.role {
+            Role::Main => "the main thread",
+            Role::Worker => "another thread",
+        };
+        let instruction = format!("You are {role}.\n\n{instruction}");
         let terms = OfferTerms {
             agent_ref: AgentRef {
                 agent_id: AgentId::new(self.bot.as_str())?,
@@ -161,30 +162,30 @@ impl Opening {
             terms,
         })?))
     }
+}
 
-    fn text(&self) -> String {
-        let role = match self.role {
-            Role::Main => MAIN,
-            Role::Worker => WORKER,
-        };
-        let actions = match self.role {
-            Role::Worker if !self.actions.is_empty() => ACTIONS,
-            Role::Worker | Role::Main => "",
-        };
-        let name = quoted(&self.name);
-        let mut text = format!("{role}\n{actions}{EVERYONE}\n\nYour name is {name}.");
-        let instructions = self.instructions.trim();
-        if !instructions.is_empty() {
-            text.push_str("\n\n# Standing instructions of the owner\n");
-            text.push_str(instructions);
-        }
-        text
+/// What a device puts before every run of a Bot, see
+/// [`Runs::give_home`](byok_host::runs::Runs::give_home). All threads of the Bot have the same text,
+/// so it describes both roles, and each message says which one it has.
+pub fn introduction(name: &str, instructions: &str) -> String {
+    let name = quoted(name);
+    let mut text = format!(
+        "You are a Bot with a main thread and other threads. Every message of the Host begins with \
+         the role that you have in it.\n\n\
+         # As the main thread\n{MAIN}\n\n\
+         # As another thread\n{WORKER}\n\n\
+         # In both roles\n{EVERYONE}\n\nYour name is {name}."
+    );
+    let instructions = instructions.trim();
+    if !instructions.is_empty() {
+        text.push_str("\n\n# Standing instructions of the owner\n");
+        text.push_str(instructions);
     }
+    text
 }
 
 const MAIN: &str = "\
-You are the main thread of a Bot. You talk with its owner and direct its other threads: understand \
-what the owner needs, point out gaps, make suggestions, and hand work out. You never edit files or \
+You talk with the owner and direct the other threads: understand what the owner needs, point out gaps, make suggestions, and hand work out. You never edit files or \
 do a task yourself. Your final answer is your reply to the owner. Keep it short.
 Answer yourself only from what you know, from your memory, or after one quick lookup. Everything \
 else is a task: call submit_result with open_thread before you use any other tool, and say in one \
@@ -199,19 +200,15 @@ Use retitle_thread when the topic of a thread becomes clearer, and retarget_thre
 next turns to another model.";
 
 const WORKER: &str = "\
-You are a thread of a Bot and work on one task. Do the work and report the result clearly, with \
+You work on one task. Do the work and report the result clearly, with \
 everything that is worth remembering, so that the main thread can save it. Your final answer is \
 your report.
 When the work needs another turn, say in short what you did, and ask for the turn with \
-continue_thread. A thread can do that four times for one request.";
-
-/// Ends its line, because it can be missing.
-const ACTIONS: &str = "\
-Ask for an effect outside of this conversation with confirmable_action. The owner sees `summary` \
+continue_thread. A thread can do that four times for one request.
+When submit_result has confirmable_action, use it to ask for an effect outside of this conversation. The owner sees `summary` \
 and the draft, and nothing happens before he agrees. An `account` is an id from the accounts of \
 the Host. You hear in a later turn how it ended.
-Use propose_rule only after the owner agreed to the same action on the same account at least twice.
-";
+Use propose_rule only after the owner agreed to the same action on the same account at least twice.";
 
 const EVERYONE: &str = "\
 Use submit_result only for these requests to the Host. Without it nothing is requested. The Host \

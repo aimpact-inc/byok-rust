@@ -9,7 +9,7 @@ use crate::rules::{
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::Added;
 use byok_kernel::run::Submission;
-use byok_kernel::{RunId, TenantId};
+use byok_kernel::{AgentId, InstallationId, RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
@@ -222,12 +222,14 @@ fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
 /// the thread changes.
 pub(super) const WAITS: &str = "waits";
 
-/// A slot came free, and there are threads that wait for it.
+/// Something came free that threads can wait for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Freeing {
     /// See [`WAITS`].
     pub key: String,
     pub freed_at: Option<u64>,
+    /// The blocked turns of this Bot can start now too.
+    pub unblocks: Option<BotId>,
 }
 
 impl Record for Freeing {
@@ -249,6 +251,11 @@ pub(super) fn room_of(slots: &SlotsOf) -> String {
 /// The home that this run writes in.
 pub(super) fn room_of_home(run: &Submission) -> String {
     format!("home/{}/{}", run.installation, run.agent)
+}
+
+/// Until the device has the introduction of the Bot.
+pub(super) fn room_of_introduction(device: &InstallationId, agent: &AgentId) -> String {
+    format!("introduction/{device}/{agent}")
 }
 
 impl Record for Card {
@@ -530,10 +537,17 @@ impl<'a> Rows<'a> {
     }
 
     /// Lets a thread wait for a slot, without a time at which to try again.
-    pub fn wait(&mut self, thread: &Thread, room: String, since: u64) -> Result<(), StoreError> {
+    /// It is due again at `until` when nothing comes free.
+    pub fn wait(
+        &mut self,
+        thread: &Thread,
+        room: String,
+        since: u64,
+        until: Option<u64>,
+    ) -> Result<(), StoreError> {
         self.replace(thread)?;
         if let Some(row) = self.written.last_mut() {
-            row.wake = deadlines(thread).min();
+            row.wake = deadlines(thread).chain(until).min();
             row.places.push(Place {
                 index: WAITS.into(),
                 group: room,
@@ -555,7 +569,11 @@ impl<'a> Rows<'a> {
             if !first.await?.is_empty() {
                 self.read::<Freeing>(&key).await?;
                 let freed_at = Some(now);
-                self.replace(&Freeing { key, freed_at })?;
+                self.replace(&Freeing {
+                    key,
+                    freed_at,
+                    unblocks: None,
+                })?;
             }
         }
         Ok(())
