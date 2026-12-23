@@ -6,7 +6,7 @@ mod contract;
 
 use byok_kernel::TenantId;
 use byok_store::FileBlobs;
-use byok_store::blobs::{BlobId, BlobStore, CHUNK, Limits, put, read};
+use byok_store::blobs::{BlobId, BlobStore, CHUNK, Limits, Upload, put, read};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,21 @@ async fn exchanged_content_is_refused_before_any_byte_of_it_is_seen() {
 }
 
 #[tokio::test]
+async fn a_repaired_blob_counts_once() {
+    let dir = TempDir::new().unwrap();
+    let exchange = async |_: &TenantId, id: BlobId, bytes: &[u8]| {
+        fs::write(file(dir.path(), id), bytes).unwrap();
+    };
+    contract::a_repair_counts_once(open(&dir), exchange).await;
+}
+
+#[tokio::test]
+async fn a_reader_goes_on_after_a_load_that_failed_or_was_dropped() {
+    let dir = TempDir::new().unwrap();
+    contract::interrupted_reader(open(&dir)).await;
+}
+
+#[tokio::test]
 async fn an_upload_with_other_bytes_leaves_nothing() {
     let dir = TempDir::new().unwrap();
     contract::wrong_uploads(open(&dir)).await;
@@ -68,6 +83,7 @@ async fn a_tenant_does_not_see_the_blobs_of_another() {
 const ROOMY: Limits = Limits {
     blob: 1 << 30,
     tenant: 1 << 40,
+    uploads: 100,
 };
 
 #[test]
@@ -103,17 +119,25 @@ fn content(round: usize, number: usize) -> Vec<u8> {
 }
 
 /// Not a test of its own: the process that the next test kills. It tells of every blob after its
-/// upload returned.
+/// upload returned. In every second round it stops for ever inside of the upload after the third.
 #[tokio::test]
 async fn victim() {
     let Ok(place) = std::env::var(VICTIM) else {
         return;
     };
     let (round, dir) = place.split_once(' ').unwrap();
+    let round = round.parse().unwrap();
     let store = FileBlobs::open(Path::new(dir), ROOMY).unwrap();
     let tenant = TenantId::new("a").unwrap();
     for number in 0..10_000 {
-        let bytes = content(round.parse().unwrap(), number);
+        let bytes = content(round, number);
+        if round % 2 == 0 && number == 3 {
+            let (id, size) = (BlobId::of(&bytes), bytes.len() as u64);
+            let mut upload = Upload::begin(&store, &tenant, id, size).await.unwrap();
+            upload.write(&bytes[..CHUNK + 1]).await.unwrap();
+            println!("\nstored 2");
+            std::future::pending::<()>().await;
+        }
         put(&store, &tenant, &bytes).await.unwrap();
         println!("\nstored {number}");
     }
@@ -123,7 +147,6 @@ async fn victim() {
 async fn a_kill_leaves_every_stored_blob_and_no_part_of_another() {
     let dir = TempDir::new().unwrap();
     let tenant = TenantId::new("a").unwrap();
-    let mut interrupted = 0;
     for round in 0..ROUNDS {
         let mut victim = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "victim", "--nocapture"])
@@ -136,13 +159,19 @@ async fn a_kill_leaves_every_stored_blob_and_no_part_of_another() {
             .map(Result::unwrap)
             .filter_map(|line| line.strip_prefix("stored ")?.parse::<usize>().ok());
         assert_eq!(told.by_ref().take(3).last(), Some(2));
-        // The kills fall on different steps of an upload.
-        std::thread::sleep(Duration::from_micros(499 * round as u64));
+        let inside = round % 2 == 0;
+        if inside {
+            assert_eq!(told.next(), Some(2));
+        } else {
+            // These kills fall on different steps, also of the commit.
+            std::thread::sleep(Duration::from_micros(499 * round as u64));
+        }
         victim.kill().unwrap();
         victim.wait().unwrap();
         let last = told.last().unwrap_or(2);
 
-        interrupted += fs::read_dir(dir.path().join("staged")).unwrap().count();
+        let staged = fs::read_dir(dir.path().join("staged")).unwrap().count();
+        assert!(staged == 1 || !inside && staged == 0, "{round}: {staged}");
         let store = FileBlobs::open(dir.path(), ROOMY).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("staged")).unwrap().count(), 0);
         for number in 0..=last {
@@ -153,8 +182,8 @@ async fn a_kill_leaves_every_stored_blob_and_no_part_of_another() {
         // The next one is there as a whole or not at all, and can be sent again.
         let next = content(round, last + 1);
         let stored = read(&store, &tenant, BlobId::of(&next), usize::MAX).await;
-        assert!(stored.unwrap().is_none_or(|bytes| bytes == next));
+        let stored = stored.unwrap();
+        assert!(stored.is_none() || !inside && stored.as_ref() == Some(&next));
         put(&store, &tenant, &next).await.unwrap();
     }
-    assert!(interrupted > 0, "no kill fell into an upload");
 }
