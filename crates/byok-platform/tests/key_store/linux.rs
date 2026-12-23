@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
 const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
 const ROUNDS: u8 = 40;
@@ -117,6 +118,14 @@ impl Stage {
     }
 }
 
+pub fn private_directory() -> TempDir {
+    let mode = PermissionsExt::from_mode(0o700);
+    tempfile::Builder::new()
+        .permissions(mode)
+        .tempdir()
+        .unwrap()
+}
+
 pub fn open(file: &Path) -> Result<KeyStore, KeyStoreError> {
     if std::env::var_os(BUS).is_some() {
         KeyStore::open()
@@ -192,7 +201,7 @@ fn a_secret_service_that_is_missing_empty_or_locked_is_an_error() {
 
 #[test]
 fn a_key_file_that_somebody_else_could_use_is_refused() {
-    let base = tempfile::tempdir().unwrap();
+    let base = private_directory();
     let base = base.path().canonicalize().unwrap();
     let mode = |path: &Path, mode| {
         fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
@@ -244,7 +253,7 @@ fn a_key_file_that_somebody_else_could_use_is_refused() {
 
 #[test]
 fn two_writers_of_one_key_file_lose_nothing() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let keys = directory.path().canonicalize().unwrap().join("keys");
     let names = ["one", "two", "three"];
     // Each has an open file of its own, as a process has.

@@ -30,7 +30,10 @@ struct Stage {
 
 impl Stage {
     fn new() -> Self {
+        #[cfg(not(target_os = "linux"))]
         let directory = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let directory = linux::private_directory();
         let name = format!(
             "byok-test-{}",
             directory.path().file_name().unwrap().display()
@@ -103,7 +106,7 @@ fn actor() {
         KeyStore::open()
     };
     #[cfg(target_os = "linux")]
-    let open = |file: &str| linux::open(&place.join(file));
+    let open = |file: &str| -> Result<KeyStore, KeyStoreError> { linux::open(&place.join(file)) };
     #[cfg(target_os = "linux")]
     if linux::act(&role, &name) {
         std::process::exit(0);
