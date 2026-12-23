@@ -7,29 +7,31 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
 | `v9.envelopes.ndjson` | `b550aae26b88e95929cc94e4ec422c24dcf7fdd2a139b64a62b0ea7ffd4a7955` | `golden_v9.rs` |
-| `v9.http.ndjson` | `d266c84a91805691101494e1a705d0f83a0190f91329a9f94bc9a95ac98a6451` | M1, not read yet |
+| `v9.http.ndjson` | `d266c84a91805691101494e1a705d0f83a0190f91329a9f94bc9a95ac98a6451` | `payloads.rs` |
 | `wire-v9.schema.json` | `8d2429ae4610a2f9ae4ed2ea45c77626853ac42e549b285c2aa0156abb847c7c` | M1, not read yet |
 
-## Task payloads
+## Payloads and HTTP bodies
 
-`generate-task-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.4.5.
+`generate-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.4.5.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.task-outputs.ndjson` | `346ec123cd7f2f31e7fcb4d1b05f7a88828dd40fd0de516c41f6f9989a39c67d` | `task_payloads.rs` |
-| `v9.task-cases.ndjson` | `d45064fae74328ed92d9f8fdd656d5626d8aff631441be612709cbcf07c2e75a` | `task_payloads.rs` |
+| `v9.outputs.ndjson` | `bcd69e6bbaed8b98ab25812dc935f739f5d34340b142ae9fd32027e244e88de0` | `payloads.rs` |
+| `v9.http-outputs.ndjson` | `a0a0755fccef5a2b3a8be379d6640fc6d1f156942ae9af2ed789415f3f5b257f` | `payloads.rs` |
+| `v9.cases.ndjson` | `6c95b9265a7679d10bde4e9ac8b6acd71806e0bca78a7bd0556071f4d36c6eab` | `payloads.rs` |
 
-- `v9.task-outputs.ndjson` has the payload that the TypeScript codec writes for each `task.*` golden line. Of 472 lines, 174 are `unchanged` and 298 have the same values in schema key order.
-- `v9.task-cases.ndjson` has valid payloads, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
+- `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each golden envelope. Of 562 lines, 233 are `unchanged` and 329 have the same values in schema key order.
+- `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 46 lines, 38 are `unchanged` and 8 are in schema key order.
+- `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
-The frame has its own deliberate differences: TypeScript accepts `"v":9.0`, `"seq":1.0` and a repeated frame field, where the last one wins; this crate refuses them.
+An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritten: it keeps the received bytes. TypeScript writes such an entry from its parsed value, and in `MessagesSendRequest` it puts `v` and `id` first. The bytes differ only when the sender did not write them that way.
 
-To replace both files, export the TypeScript sources, link their packages, and run the script:
+To replace these files, export the TypeScript sources, link their packages, and run the script:
 
 ```bash
 git -C <byok-sdk> archive ed772a78e packages/protocol | tar x -C <export>
 ln -s <byok-sdk>/packages/protocol/node_modules <export>/packages/protocol/node_modules
-bun crates/byok-wire/tests/golden/generate-task-payloads.ts <export>
+bun crates/byok-wire/tests/golden/generate-payloads.ts <export>
 ```
 
 # Golden fixtures of the signed bytes
