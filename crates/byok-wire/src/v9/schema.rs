@@ -169,10 +169,10 @@ pub struct Nullable<T>(pub Option<T>);
 
 impl<T: Wire> Wire for Nullable<T> {
     fn read(json: Json) -> Result<Self> {
-        match json {
-            Json::Null => Ok(Self(None)),
-            value => T::read(value).map(Some).map(Self),
+        if json == Json::Null {
+            return Ok(Self(None));
         }
+        T::read(json).map(Some).map(Self)
     }
 
     fn write(&self) -> Json {
