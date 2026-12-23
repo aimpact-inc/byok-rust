@@ -184,7 +184,7 @@ sequenceDiagram
 
 ## Run 和队列
 
-一个 Installation 上的一个 Agent 有一个队列。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
+一个 Installation 上的一个 Agent 有一个写者队列；只读 home 的 Run 每个 lane 一个队列，互不等待。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
 
 ```mermaid
 stateDiagram-v2

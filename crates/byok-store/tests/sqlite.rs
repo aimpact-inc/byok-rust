@@ -75,6 +75,12 @@ async fn the_end_of_an_attempt_starts_one_successor() {
 }
 
 #[tokio::test]
+async fn readers_of_a_home_wait_only_for_their_own_lane() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::lanes(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_tenant_cannot_reach_the_run_of_another() {
     let dir = TempDir::new().unwrap();
     contract::runs::isolation(async || open(&dir)).await;
@@ -98,6 +104,12 @@ async fn an_attempt_does_not_end_without_its_successor() {
 async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
     let dir = TempDir::new().unwrap();
     contract::runs::joined_rows(async || open(&dir)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_reads_one_moment() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::one_moment(async || open(&dir)).await;
 }
 
 #[tokio::test]

@@ -9,8 +9,9 @@ use crate::devices::DeviceStore;
 use crate::{Applied, AttemptStore, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
-use byok_kernel::run::{self, Change, Command, Decision, Queue, Run, State, Submission};
-use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
+use byok_kernel::run::{self, Change, Command, Decision, Queue, QueueKey, Run, State, Submission};
+use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use std::convert::Infallible;
 use std::pin::Pin;
 
 /// Other writers can win every race for a queue, because submissions never end. A caller may
@@ -30,8 +31,7 @@ pub struct Scope {
 /// One decision, ready to be written. Only this module builds it.
 #[derive(Clone, Debug)]
 pub struct RunChange {
-    installation: InstallationId,
-    agent: AgentId,
+    key: QueueKey,
     change: Change,
     queue: Option<u64>,
     attempt: Option<u64>,
@@ -41,12 +41,11 @@ pub struct RunChange {
 impl RunChange {
     /// The installation of the queue. It receives the messages.
     pub fn installation(&self) -> &InstallationId {
-        &self.installation
+        &self.key.installation
     }
 
-    /// The Agent of the queue.
-    pub fn agent(&self) -> &AgentId {
-        &self.agent
+    pub fn queue_key(&self) -> &QueueKey {
+        &self.key
     }
 
     pub fn change(&self) -> &Change {
@@ -109,9 +108,20 @@ pub struct Joined {
 
 #[async_trait]
 pub trait Join: Send + Sync {
+    /// Why the other aggregate can refuse a step.
+    type Refusal: Send;
+
     /// Sees what the step is about to write. A lost race calls it again, so it reads its rows
-    /// inside of this call. It is not called for a replay.
-    async fn join(&self, change: &Change) -> Result<Joined, StoreError>;
+    /// inside of this call. It is not called for a replay. After a refusal nothing is written.
+    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Self::Refusal>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError<R> {
+    #[error("the other aggregate refused the step")]
+    Refused(R),
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// The runs change alone.
@@ -120,7 +130,9 @@ pub struct Alone;
 
 #[async_trait]
 impl Join for Alone {
-    async fn join(&self, _change: &Change) -> Result<Joined, StoreError> {
+    type Refusal = Infallible;
+
+    async fn join(&self, _change: &Change) -> Result<Joined, JoinError<Infallible>> {
         Ok(Joined::default())
     }
 }
@@ -148,8 +160,7 @@ pub trait RunStore: AttemptStore + DeviceStore {
     async fn queue(
         &self,
         tenant: &TenantId,
-        installation: &InstallationId,
-        agent: &AgentId,
+        key: &QueueKey,
     ) -> Result<Option<Versioned<Queue>>, StoreError>;
 
     /// Reads one moment of the store. Without an attempt, the scope has [`Run::attempt`].
@@ -200,14 +211,17 @@ pub trait RunStore: AttemptStore + DeviceStore {
     ) -> Result<Option<RunId>, StoreError>;
 }
 
+/// `R` is [`Join::Refusal`]. A step without a [`Join`] has none.
 #[derive(Debug, thiserror::Error)]
-pub enum RunError {
+pub enum RunError<R = Infallible> {
     #[error("the run or the attempt does not exist")]
     NotFound,
     #[error("the run id is already used for a different request")]
     IdReused,
     #[error(transparent)]
     Refused(#[from] run::Refusal),
+    #[error("the other aggregate refused the step")]
+    JoinRefused(R),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -263,19 +277,23 @@ pub async fn report(
 }
 
 /// Takes one step, together with what `join` adds. A lost race reads and decides again.
-pub async fn apply(
+pub async fn apply<J: Join + ?Sized>(
     store: &dyn RunStore,
     tenant: &TenantId,
     step: Step,
     now: u64,
-    join: &dyn Join,
-) -> Result<Applied, RunError> {
+    join: &J,
+) -> Result<Applied, RunError<J::Refusal>> {
     let mut lost = RunError::from(StoreError::Conflict);
     'again: for _ in 0..MAX_CONFLICTS {
         let Some(change) = decide(store, tenant, &step, now).await? else {
             return Ok(Applied::Replayed);
         };
-        let joined = join.join(change.change()).await?;
+        let joined = join.join(change.change()).await;
+        let joined = joined.map_err(|error| match error {
+            JoinError::Refused(refusal) => RunError::JoinRefused(refusal),
+            JoinError::Store(error) => error.into(),
+        })?;
         let mut runs = vec![change];
         for (submission, request) in joined.submissions {
             if store.load_run(tenant, &submission.id).await?.is_some() {
@@ -297,12 +315,12 @@ pub async fn apply(
 }
 
 /// The change of a step, or nothing when it was already taken.
-async fn decide(
+async fn decide<R>(
     store: &dyn RunStore,
     tenant: &TenantId,
     step: &Step,
     now: u64,
-) -> Result<Option<RunChange>, RunError> {
+) -> Result<Option<RunChange>, RunError<R>> {
     let (run, attempt) = match step {
         Step::Submit(submission, request) => {
             let Some(existing) = store.load_run(tenant, &submission.id).await? else {
@@ -340,10 +358,8 @@ async fn decide(
     let Decision::Commit(change) = decision else {
         return Ok(None);
     };
-    let submission = scope.run.submission();
     Ok(Some(RunChange {
-        installation: submission.installation.clone(),
-        agent: submission.agent.clone(),
+        key: scope.run.submission().queue_key(),
         change: *change,
         queue: Some(scope.queue.revision),
         attempt: scope.attempt.map(|attempt| attempt.revision),
@@ -352,31 +368,30 @@ async fn decide(
 }
 
 /// A new run, after the changes that come `earlier` in the same commit.
-async fn create(
+async fn create<R>(
     store: &dyn RunStore,
     tenant: &TenantId,
     submission: &Submission,
     request: &str,
     now: u64,
     earlier: &[RunChange],
-) -> Result<RunChange, StoreError> {
-    let (installation, agent) = (&submission.installation, &submission.agent);
+) -> Result<RunChange, RunError<R>> {
+    let key = submission.queue_key();
     let changed = earlier.iter().rev().find_map(|earlier| {
-        let same = &earlier.installation == installation && &earlier.agent == agent;
-        let queue = earlier.change.queue.clone().filter(|_| same)?;
+        let queue = earlier.change.queue.clone();
+        let queue = queue.filter(|_| earlier.key == key)?;
         Some((Some(earlier.queue.map_or(1, |before| before + 1)), queue))
     });
     let (revision, queue) = match changed {
         Some(changed) => changed,
-        None => match store.queue(tenant, installation, agent).await? {
+        None => match store.queue(tenant, &key).await? {
             Some(queue) => (Some(queue.revision), queue.value),
             None => (None, Queue::default()),
         },
     };
     Ok(RunChange {
-        installation: installation.clone(),
-        agent: agent.clone(),
-        change: Run::submit(submission.clone(), &queue, now),
+        key,
+        change: Run::submit(submission.clone(), &queue, now)?,
         queue: revision,
         attempt: None,
         request: Some(request.into()),
