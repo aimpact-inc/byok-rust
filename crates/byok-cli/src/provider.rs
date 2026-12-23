@@ -1,12 +1,12 @@
 //! `byok provider`: the model services of an agent that has no configuration of its own.
 
-use crate::failure::{ANOTHER_STORE, Exit, Failure};
+use crate::failure::{Exit, Failure};
 use crate::{has_root, say, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
-    CacheRetention, Capabilities, KeyChange, KeyState, Profile, Protocol, Provider, ProviderKey,
-    ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
+    CacheRetention, Capabilities, KeyChange, KeyState, Place, Profile, Protocol, Provider,
+    ProviderKey, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
 };
 use clap::ValueEnum;
 use std::path::Path;
@@ -90,9 +90,19 @@ pub(crate) fn act(
         }
         Action::Remove { name } => {
             let name = profile_ref(name)?;
-            if !has_root(root)? || !open(root, secrets)?.remove(&name)? {
-                let why = format!("there is no profile `{}`", name.as_str());
-                return Err(Failure::new(Exit::Failed, why).maybe_in_another_store());
+            let absent = format!("this key store has no profile `{}`", name.as_str());
+            let absent = Failure::new(Exit::Failed, absent);
+            if !has_root(root)? {
+                return Err(absent);
+            }
+            let providers = open(root, secrets)?;
+            let is_removed = providers.remove(&name)?;
+            let elsewhere = elsewhere(&providers, &name)?;
+            match (is_removed, elsewhere) {
+                (true, Some(elsewhere)) => say(elsewhere),
+                (true, None) => {}
+                (false, Some(elsewhere)) => return Err(absent.hint(elsewhere)),
+                (false, None) => return Err(absent),
             }
             Ok(String::new())
         }
@@ -137,18 +147,26 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
         ))
     };
     let profile = providers.put(&name, provider, &capabilities, key)?;
-    if providers.may_be_elsewhere(&name)? {
-        let mut note = format!(
-            "another key store may still hold a profile `{}` with its old key, and this command \
-             did not change that one",
-            name.as_str()
-        );
-        if let Some(hint) = ANOTHER_STORE {
-            note = format!("{note}. {hint}");
-        }
-        say(note);
+    if let Some(elsewhere) = elsewhere(&providers, &name)? {
+        say(elsewhere);
     }
     Ok(describe(&profile))
+}
+
+/// No command changes a key store that it did not open.
+fn elsewhere(providers: &Providers, name: &ProviderProfileRef) -> Result<Option<String>, Failure> {
+    let places = providers.elsewhere(name)?;
+    let places = places.iter().map(|place| match place {
+        Place::System => "the one of the system (the same command without --key-file)".to_owned(),
+        Place::File(file) => format!("the file {file} (the same command with it as --key-file)"),
+    });
+    let places: Vec<_> = places.collect();
+    Ok((!places.is_empty()).then(|| {
+        let (name, places) = (name.as_str(), places.join(", "));
+        format!(
+            "Another key store may still have a profile `{name}` with a key of its own: {places}"
+        )
+    }))
 }
 
 fn open(root: &Path, secrets: Box<dyn Secrets>) -> Result<Providers, Failure> {

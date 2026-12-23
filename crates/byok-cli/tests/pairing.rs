@@ -197,7 +197,7 @@ async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     assert_eq!(moved.exit, 2, "{}", moved.text);
     let kept = set(service, &["--keep-key"], "").await;
     assert_eq!(kept.exit, 0, "{}", kept.text);
-    assert!(!kept.text.contains("another key store"), "{}", kept.text);
+    assert!(!kept.text.contains("key store"), "{}", kept.text);
     assert!(machine.stored()[0].contains(KEY));
 
     let remove = ["provider", "remove", "mine"];
@@ -208,9 +208,14 @@ async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     let other = [&arguments[..], &[service]].concat();
     let other = machine.with_another_store(&other, "sk-test-2222").await;
     assert_eq!(other.exit, 0, "{}", other.text);
-    assert!(other.text.contains("another key store"), "{}", other.text);
+    let keys = format!("{:?}", machine.path("keys"));
+    assert!(other.text.contains(&keys), "{}", other.text);
     let removed = machine.with_another_store(&remove, "").await;
     assert_eq!(removed.exit, 0, "{}", removed.text);
+    assert!(removed.text.contains(&keys), "{}", removed.text);
+    let again = machine.with_another_store(&remove, "").await;
+    assert_eq!(again.exit, 1, "{}", again.text);
+    assert!(again.text.contains(&keys), "{}", again.text);
     let left = machine.byok(&["provider", "list"], "").await;
     assert_eq!(left.text, here.text);
     assert!(machine.stored()[0].contains(KEY));

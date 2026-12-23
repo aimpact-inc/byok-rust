@@ -36,13 +36,6 @@ impl From<Exit> for ExitCode {
     }
 }
 
-/// How to open the other key store. The one of the desktop and a file do not know of each other.
-pub(crate) const ANOTHER_STORE: Option<&str> = if cfg!(target_os = "linux") {
-    Some("If you gave --key-file before, name the same file here, and if you did not, leave it out")
-} else {
-    None
-};
-
 #[derive(Debug)]
 pub(crate) struct Failure {
     pub exit: Exit,
@@ -63,11 +56,16 @@ impl Failure {
         self
     }
 
-    /// For something that the open key store does not have.
+    /// For something that the open key store does not have. The one of the desktop and a file do not
+    /// know of each other.
     pub fn maybe_in_another_store(self) -> Self {
-        match ANOTHER_STORE {
-            Some(hint) => self.hint(hint),
-            None => self,
+        if cfg!(target_os = "linux") {
+            self.hint(
+                "If you gave --key-file before, name the same file here, and if you did not, \
+                 leave it out",
+            )
+        } else {
+            self
         }
     }
 }

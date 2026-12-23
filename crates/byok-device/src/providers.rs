@@ -8,14 +8,14 @@
 //!
 //! - [`Providers::put`] writes the file and then the entry. Dead between the two: the profile is
 //!   what it was, and one revision is never used.
-//! - [`Providers::remove`] marks the name, deletes the entry and then the name. Dead in between: the
-//!   mark says that the next call finishes this, although the entry may be gone already.
+//! - [`Providers::remove`] deletes the entry and then its name. Dead between the two: the profile
+//!   is gone, and the next call removes the name.
 //!
 //! The other order would leave a key that nobody finds again.
 //!
 //! One root can be used with several key stores in turn, such as the one of the desktop and a file.
-//! They do not know of each other, so the file counts how many of them may have the entry, and its
-//! name stays until the last one is gone.
+//! They do not know of each other, so the file says which of them may have the entry, and its name
+//! stays until each of them was asked to delete it.
 
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
@@ -27,7 +27,7 @@ use byok_wire::v9::common::{ContentHash, ProviderProfileRevision};
 use byok_wire::v9::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, btree_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
 use std::io::{self, Read as _};
 use std::net::IpAddr;
@@ -135,6 +135,15 @@ pub struct Profile {
     pub key: KeyState,
 }
 
+/// A key store, as a person knows it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Place {
+    System,
+    /// Its path in quotes.
+    File(String),
+}
+
 /// Every call blocks while the key store answers.
 pub struct Providers {
     directory: Mutex<Directory>,
@@ -173,12 +182,9 @@ impl Providers {
         check_address(&provider.base_url)?;
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
-        let (is_here, previous) = match self.read(&index, profile_ref.as_str()) {
-            Err(ProviderError::Entry(_)) if !matches!(key, KeyChange::Keep) => (true, None),
-            previous => {
-                let previous = previous?;
-                (previous.is_some(), previous)
-            }
+        let previous = match self.read(&index, profile_ref.as_str()) {
+            Err(ProviderError::Entry(_)) if !matches!(key, KeyChange::Keep) => None,
+            previous => previous?,
         };
         let (needs_key, key) = match key {
             KeyChange::Set(key) => (true, Some(checked(&key)?)),
@@ -217,28 +223,27 @@ impl Providers {
         }
         let slot = index.slot_or_new(profile_ref.as_str())?;
         let name = slot.name();
-        let is_marked = std::mem::take(&mut slot.is_going);
-        if !is_here && !is_marked {
-            slot.stores += 1;
-        }
-        if is_changed || is_marked {
+        let is_new_here = slot.stores.insert(self.place());
+        if is_changed || is_new_here {
             index.write(&directory, seen)?;
         }
         self.secrets.write(&name, &bytes)?;
         Ok(profile)
     }
 
-    /// `true` when a profile of this name was also put with another key store. That one is as it was,
-    /// so whoever opens it gets another key. Also after a [`Providers::put`] that died.
-    pub fn may_be_elsewhere(&self, profile_ref: &ProviderProfileRef) -> Result<bool> {
-        let (index, _) = Index::read(&self.directory())?;
-        let slot = index.entries.get(profile_ref.as_str());
-        Ok(slot.is_some_and(|slot| slot.stores > 1))
+    /// The other key stores that may have a profile of this name. It is not the one of this value,
+    /// and whoever opens such a store gets another key.
+    pub fn elsewhere(&self, profile_ref: &ProviderProfileRef) -> Result<BTreeSet<Place>> {
+        let (mut index, _) = Index::read(&self.directory())?;
+        let slot = index.entries.remove(profile_ref.as_str());
+        let mut stores = slot.map(|slot| slot.stores).unwrap_or_default();
+        stores.remove(&self.place());
+        Ok(stores)
     }
 
-    /// `false` when the key store of this value has no such profile. Its name stays then, because
-    /// another key store may have it. After an error it may be gone or not, and the next call with
-    /// the same key store finishes this.
+    /// `false` when the key store of this value has no such profile. Its name stays for as long as
+    /// [`Providers::elsewhere`] names a store. After an error the profile may be gone or not, and the
+    /// next call with the same key store finishes this.
     pub fn remove(&self, profile_ref: &ProviderProfileRef) -> Result<bool> {
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
@@ -247,22 +252,13 @@ impl Providers {
         };
         let name = slot.name();
         let is_here = self.secrets.read(&name)?.map(Zeroizing::new).is_some();
-        if !is_here && !slot.is_going {
+        if !slot.stores.remove(&self.place()) && !is_here {
             return Ok(false);
         }
-        if !slot.is_going {
-            slot.is_going = true;
-            index.write(&directory, seen)?;
+        self.secrets.delete(&name)?;
+        if slot.stores.is_empty() {
+            index.entries.remove(profile_ref.as_str());
         }
-        if is_here {
-            self.secrets.delete(&name)?;
-        }
-        let (mut index, seen) = Index::read(&directory)?;
-        if let Some(slot) = index.entries.get_mut(profile_ref.as_str()) {
-            slot.is_going = false;
-            slot.stores = slot.stores.saturating_sub(1);
-        }
-        index.entries.retain(|_, slot| slot.stores > 0);
         index.write(&directory, seen)?;
         Ok(true)
     }
@@ -312,6 +308,12 @@ impl Providers {
         }
         let key = entry.key.map(|key| ProviderKey::new(key.to_string()));
         Ok((own.provider, key))
+    }
+
+    fn place(&self) -> Place {
+        let file = self.secrets.file();
+        // Two paths never look the same in this form, also when they are not Unicode.
+        file.map_or(Place::System, |file| Place::File(format!("{file:?}")))
     }
 
     fn directory(&self) -> MutexGuard<'_, Directory> {
@@ -407,10 +409,8 @@ struct Index {
 struct Slot {
     /// A part of the name of the entry, because the roots of one machine share a key store.
     random: String,
-    /// How many key stores may have the entry.
-    stores: u32,
-    /// Somebody began to remove the entry from one of them.
-    is_going: bool,
+    /// Those that may have the entry.
+    stores: BTreeSet<Place>,
 }
 
 impl Slot {
@@ -454,8 +454,7 @@ impl Index {
                 getrandom::fill(&mut random).map_err(|_| ProviderError::Random)?;
                 free.insert(Slot {
                     random: format!("{:032x}", u128::from_be_bytes(random)),
-                    stores: 0,
-                    is_going: false,
+                    stores: BTreeSet::new(),
                 })
             }
         })

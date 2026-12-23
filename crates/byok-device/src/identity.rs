@@ -63,6 +63,10 @@ pub trait Secrets: Send + Sync {
     /// Replaces the secret in one step.
     fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
     fn delete(&self, name: &str) -> Result<(), KeyStoreError>;
+    /// `None` when it is the store of the system, and else the file that it is.
+    fn file(&self) -> Option<&Path> {
+        None
+    }
 }
 
 impl Secrets for KeyStore {
@@ -76,6 +80,10 @@ impl Secrets for KeyStore {
 
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         self.delete(name)
+    }
+
+    fn file(&self) -> Option<&Path> {
+        self.file()
     }
 }
 

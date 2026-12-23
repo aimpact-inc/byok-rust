@@ -225,7 +225,8 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
             Fault::AfterEntry,
         ),
         ("replace", replace, vec![new], Fault::AfterEntry),
-        ("remove", remove, vec![], Fault::AfterEntry),
+        // The entry goes first, so a dead file step comes after it.
+        ("remove", remove, vec![], Fault::File),
     ];
     for (what, change, after, first_done) in changes {
         for fault in [Fault::File, Fault::BeforeEntry, Fault::AfterEntry] {
