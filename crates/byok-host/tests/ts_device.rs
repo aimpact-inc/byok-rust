@@ -167,6 +167,10 @@ impl Coordinator {
         Session { process, lines }
     }
 
+    fn logged(&self, line: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|entry| entry == line)
+    }
+
     async fn completed(&self, attempt: &str) {
         let outcome = async {
             loop {
@@ -208,8 +212,7 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     let kept = host.contents.kept.lock().unwrap().clone();
     assert_eq!(kept.len(), 2);
     assert!(kept[0].1.contains("Hello from the fake agent."));
-    let log = coordinator.log.lock().unwrap().clone();
-    assert!(log.iter().any(|line| line == "POST /byok/token 200"));
+    assert!(coordinator.logged("POST /byok/token 200"));
 
     let installation = InstallationId::new(&*id).unwrap();
     assert!(host.app.revoke(&tenant("a"), &installation).await.unwrap());
@@ -237,11 +240,17 @@ async fn a_typescript_device_delivers_after_a_restart_what_it_finished_before() 
     coordinator.lost.store(true, SeqCst);
     host.offer("a", "task", paired["deviceId"].as_str().unwrap())
         .await;
-    next(&mut device.lines, "completed").await;
+    // It sends a result only after it kept the result in its journal.
+    let finished = async {
+        while !coordinator.logged("task.complete lost") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(30), finished).await;
+    finished.unwrap_or_else(|_| panic!("{:#?}", coordinator.log.lock().unwrap()));
     device.process.kill().await.unwrap();
     assert_eq!(host.phase("a", "task").await, Phase::Working);
-    let log = coordinator.log.lock().unwrap().clone();
-    assert!(log.contains(&"task.started lost".into()), "{log:#?}");
+    assert!(coordinator.logged("task.started lost"));
 
     coordinator.lost.store(false, SeqCst);
     let device = coordinator.device(state.path(), "");
@@ -249,7 +258,6 @@ async fn a_typescript_device_delivers_after_a_restart_what_it_finished_before() 
     let kept = host.contents.kept.lock().unwrap().clone();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].1.contains("Hello from the fake agent."));
-    let log = coordinator.log.lock().unwrap().clone();
-    assert!(!log.contains(&"task.started arrived".into()), "{log:#?}");
+    assert!(!coordinator.logged("task.started arrived"));
     drop(device);
 }
