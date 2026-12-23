@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 files = ["dep:tokio"]
-postgres = ["dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres"]
+postgres = ["dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres", "tokio/time"]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
 
 [dependencies]

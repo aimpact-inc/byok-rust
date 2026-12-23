@@ -5,13 +5,13 @@
 
 mod contract;
 
-use byok_kernel::InstallationId;
+use byok_kernel::{AgentId, InstallationId};
 use byok_store::actions::ActionStore;
 use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
-use byok_store::runs::{Place, RowChange, RowCheck, RunStore, submit, write_rows};
-use byok_store::{PostgresStore, StoreError};
+use byok_store::runs::{News, Place, RowChange, RowCheck, RunStore, submit, write_rows};
+use byok_store::{AttemptStore, PostgresStore, StoreError};
 use tokio_postgres::{Client, Config, NoTls};
 
 async fn client(config: &Config) -> Client {
@@ -385,4 +385,78 @@ async fn concurrent_pairings_follow_each_other() {
         .await;
     assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
     assert_eq!(second, Enrolled::CodeRefused);
+}
+
+/// The second process of the next test, which starts this binary again. Alone it does nothing.
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn another_process() {
+    let Ok(url) = std::env::var(OTHER_DATABASE) else {
+        return;
+    };
+    let store = PostgresStore::connect(&url, NoTls, 1).await.unwrap();
+    let run = std::env::var(OTHER_RUN).unwrap();
+    let mut submission = contract::runs::submission(&run);
+    // A queue of its own, so that its offer goes out at once.
+    submission.agent = AgentId::new(run).unwrap();
+    submit(&store, &contract::tenant("a"), submission, "".into(), 0)
+        .await
+        .unwrap();
+}
+
+const OTHER_DATABASE: &str = "BYOK_TEST_OTHER_DATABASE";
+const OTHER_RUN: &str = "BYOK_TEST_OTHER_RUN";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_listener_hears_another_process_also_after_a_lost_connection() {
+    let database = Database::new("news").await;
+    let store = database.open().await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    let control = database.control().await;
+    let listening = async || {
+        let sql = "SELECT pid FROM pg_stat_activity
+                   WHERE datname = current_database() AND query = 'LISTEN byok'";
+        let row = control.query_opt(sql, &[]).await.unwrap();
+        row.map(|row| row.get::<_, i32>(0))
+    };
+    let submit_elsewhere = |run: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "another_process"])
+            .env(OTHER_DATABASE, &database.url)
+            .env(OTHER_RUN, run)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let heard = async |news: News| {
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, news).await.unwrap();
+        let mail = store.deliveries(&tenant, &id, 0, 9).await.unwrap();
+        mail.len()
+    };
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("first");
+    assert_eq!(heard(news).await, 1);
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    let lost = listening().await.unwrap();
+    let sql = "SELECT pg_terminate_backend($1)";
+    control.execute(sql, &[&lost]).await.unwrap();
+    submit_elsewhere("second");
+    assert_eq!(
+        listening().await,
+        None,
+        "it committed too late for this test"
+    );
+    assert_eq!(heard(news).await, 2);
+
+    while listening().await.is_none() {
+        tokio::task::yield_now().await;
+    }
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("third");
+    assert_eq!(heard(news).await, 3);
 }

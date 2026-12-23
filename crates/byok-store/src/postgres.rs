@@ -1,5 +1,6 @@
 mod actions;
 mod devices;
+mod news;
 mod runs;
 mod schema;
 
@@ -38,6 +39,7 @@ WHERE current_setting('synchronous_commit') = 'off';
 pub struct PostgresStore {
     pool: Pool,
     news: Listeners,
+    _following: news::Following,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -115,7 +117,8 @@ impl PostgresStore {
     /// Connects to the database of `url`, and creates the schema `byok` when it is missing. A
     /// schema with another format or another owner is refused and stays unchanged.
     ///
-    /// The store keeps at most `connections` open. A server on another machine needs a `tls` that
+    /// The store keeps at most `connections` open, and one more that hears of the commits of other
+    /// processes. A server on another machine needs a `tls` that
     /// checks its certificate, and `sslmode=require` in the URL: without it, a server that offers
     /// no TLS gets the password and the data in the clear. The connections cannot go through a
     /// proxy that gives each transaction another session.
@@ -133,7 +136,7 @@ impl PostgresStore {
                 done.map_err(HookError::Backend)
             })
         });
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = Pool::builder(Manager::new(config.clone(), tls.clone()))
             .max_size(connections)
             .post_create(setup)
             .build()
@@ -141,9 +144,11 @@ impl PostgresStore {
         let mut client = pool.get().await?;
         schema::prepare(&mut client).await?;
         drop(client);
+        let news = Listeners::new();
         Ok(Self {
             pool,
-            news: Listeners::new(),
+            _following: news::follow(config, tls, news.clone()).await?,
+            news,
         })
     }
 
@@ -217,7 +222,8 @@ async fn deliver(
                        RETURNING last_seq
                    )
                    INSERT INTO byok.mailbox (tenant, installation, seq, body)
-                   SELECT $1, $2, last_seq, $3 FROM stream";
+                   SELECT $1, $2, last_seq, $3 FROM stream
+                   RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
         let body = serde_json::to_string(message)?;
         one(transaction, sql, &[&tenant, &installation, &body]).await?;
     }
