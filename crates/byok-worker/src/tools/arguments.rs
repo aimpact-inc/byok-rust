@@ -2,6 +2,10 @@
 
 use serde_json::{Map, Value, json};
 
+/// Of a text in the arguments that a refused call shows again.
+const MOST_OF_A_TEXT: usize = 200;
+const MOST_OF_A_REFUSAL: usize = 8 * 1024;
+
 /// Returns arguments that match the schema, or what the model is told.
 pub(super) fn checked(tool: &str, schema: &Value, arguments: Value) -> Result<Value, String> {
     let received = if tool == "edit" {
@@ -14,10 +18,43 @@ pub(super) fn checked(tool: &str, schema: &Value, arguments: Value) -> Result<Va
     if errors.is_empty() {
         return Ok(value);
     }
-    Err(format!(
+    let mut received = received;
+    shorten_texts(&mut received);
+    let mut refusal = format!(
         "Validation failed for tool \"{tool}\":\n{}\n\nReceived arguments:\n{received:#}",
         errors.join("\n")
-    ))
+    );
+    shorten(&mut refusal, MOST_OF_A_REFUSAL);
+    Err(refusal)
+}
+
+/// The model has just written the arguments, and every token of them would be paid for again.
+fn shorten_texts(value: &mut Value) {
+    match value {
+        Value::String(text) => shorten(text, MOST_OF_A_TEXT),
+        Value::Array(items) => items.iter_mut().for_each(shorten_texts),
+        Value::Object(fields) => fields.values_mut().for_each(shorten_texts),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn shorten(text: &mut String, most: usize) {
+    if text.len() > most {
+        let left_out = text.split_off(text.floor_char_boundary(most));
+        text.push_str(&format!("… ({} more bytes)", left_out.len()));
+    }
+}
+
+#[test]
+fn a_refused_call_shows_only_the_start_of_what_it_got() {
+    let schema = json!({ "type": "object", "required": ["path"], "properties": {} });
+    let long = "é".repeat(500_000);
+    let texts = json!({ "content": long, "paht": "a" });
+    let refusal = checked("write", &schema, texts).unwrap_err();
+    assert!(refusal.contains("é… (999800 more bytes)") && refusal.contains("\"paht\": \"a\""));
+    let many = json!({ "content": vec!["a"; 100_000] });
+    let refusal = checked("write", &schema, many).unwrap_err();
+    assert!(refusal.contains("path: missing") && refusal.len() < 9 * 1024);
 }
 
 /// Some models send `edits` as a JSON string, or a single edit in place of the array, or the fields
