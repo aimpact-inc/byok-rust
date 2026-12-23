@@ -34,13 +34,13 @@ impl fmt::Debug for Candidate {
     }
 }
 
-/// See [`Admission::admit`].
-pub struct Admission {
+/// See [`Runtimes::choose`].
+pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
 }
 
-impl fmt::Debug for Admission {
+impl fmt::Debug for Runtimes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(&self.candidates).finish()
     }
@@ -48,14 +48,14 @@ impl fmt::Debug for Admission {
 
 /// What an offer runs with.
 #[derive(Clone)]
-pub struct Admitted {
+pub struct Chosen {
     pub runtime: Arc<dyn Runtime>,
     pub launch: Launch,
 }
 
-impl fmt::Debug for Admitted {
+impl fmt::Debug for Chosen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Admitted")
+        f.debug_struct("Chosen")
             .field("runtime", self.runtime.descriptor())
             .field("launch", &self.launch)
             .finish()
@@ -74,7 +74,7 @@ pub struct Refusal {
     pub retryable: bool,
 }
 
-impl Admission {
+impl Runtimes {
     /// An offer that leaves the choice to the device gets the first of the `candidates` that can
     /// run it.
     pub fn new(candidates: Vec<Candidate>, providers: Arc<Providers>) -> Self {
@@ -86,12 +86,12 @@ impl Admission {
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
     /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
-    pub async fn admit(
+    pub async fn choose(
         &self,
         target: &ExecutionTarget,
         launch: Launch,
         host_approves: bool,
-    ) -> Result<Admitted, Refusal> {
+    ) -> Result<Chosen, Refusal> {
         let ExecutionTarget::Harness(target) = target else {
             return self.first(&launch, host_approves).await;
         };
@@ -101,15 +101,15 @@ impl Admission {
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
         let launch = self.fill(launch, target).await?;
-        let admitted = candidate.probe(launch, host_approves).await;
-        admitted.map_err(|error| Refusal::of(&error))
+        let chosen = candidate.probe(launch, host_approves).await;
+        chosen.map_err(|error| Refusal::of(&error))
     }
 
-    async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Admitted, Refusal> {
+    async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
         let mut is_able = false;
         for candidate in &self.candidates {
             match candidate.probe(launch.clone(), host_approves).await {
-                Ok(admitted) => return Ok(admitted),
+                Ok(chosen) => return Ok(chosen),
                 Err(OpenError::Unsupported(_) | OpenError::Missing(_)) => {}
                 Err(_) => is_able = true,
             }
@@ -174,7 +174,7 @@ impl Admission {
 }
 
 impl Candidate {
-    async fn probe(&self, mut launch: Launch, host_approves: bool) -> Result<Admitted, OpenError> {
+    async fn probe(&self, mut launch: Launch, host_approves: bool) -> Result<Chosen, OpenError> {
         launch.executable.clone_from(&self.executable);
         let gate = || Arc::new(NotYet) as Arc<dyn ToolGate>;
         let probed = Launch {
@@ -183,7 +183,7 @@ impl Candidate {
         };
         let found = probe(&*self.runtime, probed).await?;
         launch.executable = Some(found.executable);
-        Ok(Admitted {
+        Ok(Chosen {
             runtime: self.runtime.clone(),
             launch,
         })

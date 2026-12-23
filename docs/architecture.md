@@ -107,7 +107,7 @@ sequenceDiagram
 
 ## 准入
 
-`byok_device::admission` 在认领之前选好 runtime，填好 `Launch`。做不到的在这里拒绝，任务还能去别的设备。
+`byok_device::runtimes` 在认领之前选好 runtime，填好 `Launch`。做不到的在这里拒绝，任务还能去别的设备。
 
 - Host 点名了 runtime，就用那一个。让设备自己选时，按产品给的顺序取第一个能跑的。
 - 用 agent 自己的登录：`device-default` 什么都不改，`subscription` 指定模型，并要求登录的确是订阅，免得改走按量付费的 key。

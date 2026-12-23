@@ -1,6 +1,5 @@
 //! One installation of a product on a machine.
 
-pub mod admission;
 pub mod connection;
 pub mod executions;
 pub mod home;
@@ -8,4 +7,5 @@ pub mod http;
 pub mod identity;
 pub mod mailbox;
 pub mod providers;
+pub mod runtimes;
 pub mod worker;

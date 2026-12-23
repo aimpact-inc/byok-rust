@@ -3,10 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::admission::{Admission, Admitted, Candidate, Refusal};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
+use byok_device::runtimes::{Candidate, Chosen, Refusal, Runtimes};
 use byok_kernel::Executor;
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
@@ -138,8 +138,8 @@ impl Device {
         }
     }
 
-    fn admission(&self, candidates: Vec<Candidate>) -> Admission {
-        Admission::new(candidates, self.providers.clone())
+    fn runtimes(&self, candidates: Vec<Candidate>) -> Runtimes {
+        Runtimes::new(candidates, self.providers.clone())
     }
 }
 
@@ -190,13 +190,13 @@ fn model(name: &str) -> ModelId {
     ModelId::new(name).unwrap()
 }
 
-async fn admit(admission: &Admission, target: HarnessTarget) -> Result<Admitted, Refusal> {
+async fn choose(runtimes: &Runtimes, target: HarnessTarget) -> Result<Chosen, Refusal> {
     let target = ExecutionTarget::Harness(Checked::new(target).unwrap());
-    admission.admit(&target, launch(), false).await
+    runtimes.choose(&target, launch(), false).await
 }
 
 /// The code, the cause and whether another try can help.
-fn why(refused: Result<Admitted, Refusal>) -> (String, Option<String>, bool) {
+fn why(refused: Result<Chosen, Refusal>) -> (String, Option<String>, bool) {
     let refusal = refused.unwrap_err();
     let code = refusal
         .code
@@ -215,10 +215,10 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
     let device = Device::new();
     let no_plan = Some(OpenError::Missing("subscription".into()));
     let candidates = vec![cli("cli", None), cli("no-plan", no_plan), built_in()];
-    let admission = device.admission(candidates);
+    let runtimes = device.runtimes(candidates);
 
-    let admitted = admit(&admission, of("no-plan", DeviceDefault {})).await;
-    let launch = admitted.unwrap().launch;
+    let chosen = choose(&runtimes, of("no-plan", DeviceDefault {})).await;
+    let launch = chosen.unwrap().launch;
     assert_eq!(
         launch.executable.unwrap(),
         PathBuf::from("/installed/no-plan")
@@ -233,7 +233,7 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
             },
         )
     };
-    let launch = admit(&admission, plan("cli")).await.unwrap().launch;
+    let launch = choose(&runtimes, plan("cli")).await.unwrap().launch;
     assert_eq!(
         (launch.model, launch.subscription),
         (Some("m".into()), true)
@@ -249,10 +249,10 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
             },
         )
     };
-    let admitted = admit(&admission, profile("built-in", &device.profile, None)).await;
-    let admitted = admitted.unwrap();
-    assert!(!format!("{admitted:?}").contains(MARKER));
-    let launch = admitted.launch;
+    let chosen = choose(&runtimes, profile("built-in", &device.profile, None)).await;
+    let chosen = chosen.unwrap();
+    assert!(!format!("{chosen:?}").contains(MARKER));
+    let launch = chosen.launch;
     assert_eq!(
         launch.executable.unwrap(),
         PathBuf::from("/product/built-in")
@@ -297,7 +297,7 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
     ] {
         let what = format!("{target:?}");
         assert_eq!(
-            why(admit(&admission, target).await),
+            why(choose(&runtimes, target).await),
             lasting(code),
             "{what}"
         );
@@ -307,15 +307,15 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
 #[tokio::test]
 async fn an_option_that_the_runtime_would_ignore_is_refused() {
     let device = Device::new();
-    let admission = device.admission(vec![cli("cli", None)]);
+    let runtimes = device.runtimes(vec![cli("cli", None)]);
     let plain = || of("cli", HarnessSelection::DeviceDefault {});
     let effort = ReasoningEffort::new("high").unwrap();
     let target = HarnessTarget {
         effort: Some(effort),
         ..plain()
     };
-    let admitted = admit(&admission, target).await.unwrap();
-    assert_eq!(admitted.launch.effort.as_deref(), Some("high"));
+    let chosen = choose(&runtimes, target).await.unwrap();
+    assert_eq!(chosen.launch.effort.as_deref(), Some("high"));
 
     for target in [
         HarnessTarget {
@@ -327,12 +327,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             ..plain()
         },
     ] {
-        let refused = why(admit(&admission, target).await);
+        let refused = why(choose(&runtimes, target).await);
         assert_eq!(refused, lasting("offer_capability_missing"));
     }
 
     let target = ExecutionTarget::Harness(Checked::new(plain()).unwrap());
-    let refused = admission.admit(&target, launch(), true).await;
+    let refused = runtimes.choose(&target, launch(), true).await;
     assert_eq!(why(refused), lasting("tool_authorization_unsupported"));
     let scoped = Launch {
         file_scope: Some(vec![FileRoot {
@@ -341,7 +341,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         }]),
         ..launch()
     };
-    let refused = admission.admit(&target, scoped, false).await;
+    let refused = runtimes.choose(&target, scoped, false).await;
     assert_eq!(why(refused), lasting("file_scope_unsupported"));
 }
 
@@ -385,14 +385,14 @@ async fn a_refusal_names_the_cause_but_no_path() {
             true,
         ),
     ] {
-        let admission = device.admission(vec![cli("cli", lacks)]);
-        let refused = admit(&admission, of("cli", HarnessSelection::DeviceDefault {})).await;
+        let runtimes = device.runtimes(vec![cli("cli", lacks)]);
+        let refused = choose(&runtimes, of("cli", HarnessSelection::DeviceDefault {})).await;
         assert!(!format!("{refused:?}").contains("somebody"));
         let expected = ("runtime_unavailable".into(), Some(cause.into()), retryable);
         assert_eq!(why(refused), expected);
     }
-    let admission = device.admission(vec![cli("cli", None)]);
-    let refused = admit(&admission, of("other", HarnessSelection::DeviceDefault {})).await;
+    let runtimes = device.runtimes(vec![cli("cli", None)]);
+    let refused = choose(&runtimes, of("other", HarnessSelection::DeviceDefault {})).await;
     let cause = Some("runtime_not_configured".into());
     assert_eq!(why(refused), ("runtime_unavailable".into(), cause, false));
 }
@@ -402,15 +402,15 @@ async fn the_device_chooses_the_first_runtime_that_can() {
     let device = Device::new();
     let absent = || cli("absent", unavailable(UnavailableCause::NotInstalled));
     let auto = |candidates, host_approves| {
-        let admission = device.admission(candidates);
+        let runtimes = device.runtimes(candidates);
         async move {
             let target = ExecutionTarget::Auto;
-            admission.admit(&target, launch(), host_approves).await
+            runtimes.choose(&target, launch(), host_approves).await
         }
     };
     let candidates = vec![built_in(), absent(), cli("one", None), cli("two", None)];
-    let admitted = auto(candidates, false).await.unwrap();
-    assert_eq!(admitted.runtime.descriptor().id.as_str(), "one");
+    let chosen = auto(candidates, false).await.unwrap();
+    assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
 
     let none = Some("none_available".into());
     let refused = why(auto(vec![built_in(), absent()], false).await);
