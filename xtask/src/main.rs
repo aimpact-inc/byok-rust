@@ -79,6 +79,13 @@ fn violations(architecture: &Architecture, metadata: &Metadata) -> Vec<String> {
             found.push(format!("{name} is not in architecture.toml"));
             continue;
         };
+        // ADR-0004: the built-in agent runs as its own executable. Cargo reports the name of the
+        // package here even when the dependency is renamed.
+        for dependency in &package.dependencies {
+            if dependency.name == "pi-runtime" || dependency.name.starts_with("rpi-") {
+                found.push(format!("{name} must not link {}", dependency.name));
+            }
+        }
         for dependency in package.dependencies.iter().filter(|d| d.kind.is_none()) {
             let dependency = dependency.name.as_str();
             let allowed = if architecture.crates.contains_key(dependency) {
@@ -199,11 +206,19 @@ mod tests {
         };
         assert_eq!(violations(&architecture, &clean), Vec::<String>::new());
 
+        let mut architecture = architecture;
+        architecture
+            .crates
+            .insert("worker".into(), rule(Status::Active, &[], None));
         let drifted = Metadata {
             packages: vec![
                 package("kernel", &[("tokio", None), ("device", None)]),
                 package("host", &[]),
                 package("extra", &[]),
+                package(
+                    "worker",
+                    &[("rpi-example", Some("dev")), ("pi-runtime", None)],
+                ),
             ],
         };
         assert_eq!(
@@ -214,6 +229,8 @@ mod tests {
                 "extra is not in architecture.toml",
                 "kernel must not depend on tokio",
                 "kernel must not depend on device",
+                "worker must not link rpi-example",
+                "worker must not link pi-runtime",
             ]
         );
     }

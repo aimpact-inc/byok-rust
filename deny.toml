@@ -5,6 +5,8 @@ deny = [
     { crate = "pi-runtime", reason = "ADR-0004: the built-in agent runs as its own executable" },
     { crate = "rpi-agent", reason = "ADR-0004: the built-in agent runs as its own executable" },
     { crate = "rpi-ai", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-cli", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-harness", reason = "ADR-0004: the built-in agent runs as its own executable" },
 ]
 
 [advisories]
