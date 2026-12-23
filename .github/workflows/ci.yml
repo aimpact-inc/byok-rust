@@ -77,3 +77,35 @@ jobs:
           echo "BYOK_TEST_CODEX=$codex" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
+
+  # The same for pi-runtime, which has no release yet, so this builds one commit of it.
+  # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
+  pi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: aimpact-inc/pi-runtime
+          ref: 249b58ebeee9352116ff2c4a75253d91f9c7fda5
+          path: pi-runtime
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Build pi-runtime
+        working-directory: pi-runtime
+        run: |
+          cargo build --package pi-runtime --bin pi-runtime --locked
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
+      - run: cargo test --package byok-worker --test pi --locked -- --ignored --test-threads=1
