@@ -445,6 +445,15 @@ async fn killed_at(point: usize, past: &Path) -> bool {
     let killed = testing::kill_at_write(KILLED, dir.path(), point);
     let host = Host::open(dir.path());
     testing::relax(&host.store);
+    for content in [&b"idle"[..], b"ended", b"both", b"again", b"new"] {
+        let id = BlobId::of(content);
+        let found = blob_rows::find(&host.store, &owner(), id).await.unwrap();
+        // Else a run could name it now and would have nothing.
+        assert!(
+            found.is_none() || host.is_whole(content).await,
+            "commit {point}: {id}"
+        );
+    }
     let named = [("again", &b"again"[..]), ("new", b"new")];
     let mut exist = Vec::new();
     for (run, content) in PAST.into_iter().chain(named) {
