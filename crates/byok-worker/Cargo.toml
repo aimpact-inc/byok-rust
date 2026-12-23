@@ -22,6 +22,9 @@ test = false
 async-trait.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+regex = { workspace = true, features = ["unicode"] }
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]

@@ -183,6 +183,9 @@ dependencies = [
  "byok-platform",
  "byok-runtime",
  "byok-worker",
+ "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
