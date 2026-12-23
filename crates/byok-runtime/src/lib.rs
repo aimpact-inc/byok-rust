@@ -29,6 +29,8 @@ pub struct Descriptor {
     pub tool_gate: bool,
     /// The runtime takes its provider key from byok and not from its own login.
     pub provider_key: bool,
+    /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
+    pub effort: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -51,6 +53,9 @@ pub struct Launch {
     pub executable: Option<PathBuf>,
     /// A model of the agent's own configuration. A [`Provider`] names its model itself.
     pub model: Option<String>,
+    /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
+    /// the agent decides.
+    pub effort: Option<String>,
     pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
@@ -192,7 +197,37 @@ pub enum Event {
 pub enum TurnEnd {
     Completed,
     Interrupted,
-    Failed { message: String, evidence: Evidence },
+    Failed {
+        /// For people. No decision may depend on it.
+        message: String,
+        evidence: Evidence,
+        class: FailureClass,
+    },
+}
+
+/// Why a turn failed, as far as the agent says it outside of its text. These are the classes that a
+/// Host can be told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureClass {
+    Auth,
+    /// `resets_at` is in the words of the agent, and nobody has checked it.
+    Quota {
+        resets_at: Option<String>,
+    },
+    RateLimited,
+    Billing,
+    ModelUnavailable,
+    InputTooLarge,
+    InvalidRequest,
+    Overloaded,
+    /// The model service failed.
+    Provider,
+    /// The agent or its worker ended inside the turn.
+    RuntimeExited,
+    LimitReached,
+    OutputSchema,
+    /// The agent gave no cause, or one that has no class here.
+    Unknown,
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
@@ -288,6 +323,7 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             can.provider_key,
             "provider_key",
         ),
+        (launch.effort.is_some(), can.effort, "effort"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
