@@ -8,6 +8,7 @@
 //! opened again must have the same words, see [`Gateway::serve`].
 
 mod server;
+mod submit_result;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -25,6 +26,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
+pub use submit_result::SubmitResult;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};

@@ -363,6 +363,7 @@ impl Workspaces for World {
                 effort: None,
                 instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
