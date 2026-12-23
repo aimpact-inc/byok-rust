@@ -3,11 +3,13 @@
 //! No type of `oar` and no frame of the pi-rust RPC crosses this boundary. The drivers live in the
 //! `byok-worker` process and translate into these types.
 
+pub mod pipe;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use async_trait::async_trait;
 use byok_kernel::Executor;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// What a runtime can do. The device reads this; it never compares runtime names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub id: Executor,
     pub steer: bool,
@@ -48,11 +50,11 @@ pub struct Launch {
 }
 
 /// The native session of a runtime. It never leaves the device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRef(pub String);
 
 /// A loopback MCP server. The URL holds the capability, so it is redacted in logs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,
     pub url: String,
@@ -87,13 +89,13 @@ impl fmt::Debug for ProviderKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub name: String,
     pub arguments: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     Allow,
     Deny { reason: String },
@@ -104,7 +106,7 @@ pub trait ToolGate: fmt::Debug + Send + Sync {
     async fn authorize(&self, call: &ToolCall) -> Verdict;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
@@ -125,7 +127,7 @@ pub enum Event {
     TurnEnded(TurnEnd),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnEnd {
     Completed,
     Interrupted,
@@ -133,7 +135,7 @@ pub enum TurnEnd {
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Evidence {
     Structured,
     Text,
@@ -147,9 +149,12 @@ pub enum OpenError {
     Unavailable(String),
     #[error("the runtime did not start: {0}")]
     Failed(String),
+    /// The start failed, and what it had started may still run.
+    #[error(transparent)]
+    StillRunning(#[from] StillRunning),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ControlError {
     #[error("no turn is running")]
     NotRunning,
@@ -171,9 +176,14 @@ pub trait Runtime: Send + Sync {
     fn descriptor(&self) -> &Descriptor;
 
     /// Starts a session. Call [`open`], which first checks the launch against the descriptor.
+    ///
+    /// A start has no time limit of its own. A caller that drops it gets no proof that everything
+    /// has ended, so the workspace must stay locked.
     async fn start(&self, launch: Launch) -> Result<Session, OpenError>;
 }
 
+/// No call waits until somebody takes an event, so a caller that does not read can still interrupt
+/// and close.
 #[async_trait]
 pub trait Control: fmt::Debug + Send + Sync {
     fn session_ref(&self) -> SessionRef;
@@ -187,7 +197,7 @@ pub trait Control: fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct Session {
     pub control: Arc<dyn Control>,
-    /// Bounded and ordered. It ends after [`Control::close`].
+    /// Bounded and ordered. It ends after [`Control::close`], or when the session breaks.
     pub events: mpsc::Receiver<Event>,
 }
 

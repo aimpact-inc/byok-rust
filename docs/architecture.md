@@ -32,7 +32,7 @@ flowchart TB
   device -. 启动进程 .-> worker
 ```
 
-`byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
+`byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。两边说的帧和编解码在 `byok_runtime::pipe`，因为它就是合约跨进程的形式。对设备来说，worker 只是一个普通的 `Runtime`。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
 
 worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
 

@@ -8,13 +8,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-testing = ["tokio/rt", "tokio/time"]
+testing = ["tokio/macros", "tokio/rt", "tokio/time"]
 
 [dependencies]
 async-trait.workspace = true
 byok-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["io-util", "sync"] }
 
 [dev-dependencies]
 byok-runtime = { path = ".", features = ["testing"] }

@@ -1,0 +1,546 @@
+//! The test process is the device. Every session has a real worker, and the worker a real agent.
+
+#![allow(clippy::unwrap_used)]
+
+mod stage;
+
+use async_trait::async_trait;
+use byok_device::worker::{WorkerRuntime, Workers};
+use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
+use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
+use byok_runtime::testing::check_runtime;
+use byok_runtime::{
+    ControlError, Event, Evidence, Launch, OpenError, ProviderKey, Runtime, Session, ToolCall,
+    ToolGate, TurnEnd, Verdict, open,
+};
+use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::mpsc::Receiver;
+use tokio::time::timeout;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
+const MARKER: &str = "sk-marker-7f3a";
+
+fn stage() -> (TempDir, Stage) {
+    let directory = tempfile::tempdir().unwrap();
+    let stage = Stage(directory.path().to_owned());
+    (directory, stage)
+}
+
+async fn runtime(stage: &Stage, launch: &Launch) -> Result<WorkerRuntime, OpenError> {
+    let workers = Workers::open(PROGRAM.into(), &stage.path("records")).unwrap();
+    let mut runtimes = workers.runtimes(launch.env.clone()).await?;
+    assert_eq!(runtimes.len(), 1);
+    Ok(runtimes.remove(0))
+}
+
+async fn session(stage: &Stage, launch: Launch) -> Session {
+    let runtime = runtime(stage, &launch).await.unwrap();
+    open(&runtime, launch).await.unwrap()
+}
+
+async fn next(events: &mut Receiver<Event>) -> Option<Event> {
+    timeout(LONG, events.recv())
+        .await
+        .expect("the events went silent")
+}
+
+/// Everything until the channel ends.
+async fn rest(events: &mut Receiver<Event>) -> Vec<Event> {
+    let mut rest = Vec::new();
+    while let Some(event) = next(events).await {
+        rest.push(event);
+    }
+    rest
+}
+
+/// The one end of a turn that is the last event, when it failed.
+fn failure(events: &[Event]) -> &str {
+    let ends = events.iter().filter(|e| matches!(e, Event::TurnEnded(_)));
+    assert_eq!(ends.count(), 1, "{events:?}");
+    match events.last() {
+        Some(Event::TurnEnded(TurnEnd::Failed {
+            message,
+            evidence: Evidence::Structured,
+        })) => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_worker_process_passes_the_checks_of_a_driver() {
+    let (_directory, stage) = stage();
+    let launch = stage.launch();
+    let runtime = runtime(&stage, &launch).await.unwrap();
+    assert_eq!(runtime.descriptor(), &stage::descriptor());
+    check_runtime(&runtime, launch, PROMPTS).await;
+    stage.assert_gone();
+}
+
+// --- The key ------------------------------------------------------------------------------------
+
+/// Names every file below the stage that holds the marker.
+fn leaks(stage: &Stage) -> Vec<String> {
+    fn search(root: &Path, directory: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            assert!(!name.contains(MARKER), "{name}");
+            // Empty, and Windows lets nobody read a file that is locked.
+            if ["worker", "agent"].contains(&name) {
+                continue;
+            }
+            if path.is_dir() {
+                search(root, &path, found);
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                // An owner replaces and removes its records at any time.
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound && directory == root.join("records") =>
+                {
+                    continue;
+                }
+                bytes => bytes.unwrap(),
+            };
+            if String::from_utf8_lossy(&bytes).contains(MARKER) {
+                found.push(name.replace('\\', "/"));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    search(&stage.0, &stage.0, &mut found);
+    found.sort();
+    found
+}
+
+/// The agent writes the key down backwards, so that the search does not find it.
+fn assert_agent_has_the_key(stage: &Stage) {
+    let backwards: String = MARKER.chars().rev().collect();
+    let got = fs::read_to_string(stage.path("agent.got")).unwrap();
+    assert_eq!(got, backwards);
+}
+
+/// Speaks the protocol itself, to see the stderr that a device throws away.
+async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, Stage, TempDir) {
+    let (directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.extend(more_env.iter().cloned());
+    let expected = launch.env.clone();
+
+    let mut worker = RawWorker::start(&stage, &launch).await;
+    worker.greet().await;
+    worker.launch(&stage, true, false).await;
+    worker.prompt("hello").await;
+    while !matches!(worker.next().await, ToDevice::Event(Event::Text { .. })) {}
+    let mut env: Vec<String> = expected
+        .iter()
+        .map(|(name, value)| format!("{name:?}={value:?}"))
+        .collect();
+    env.sort();
+    for actor in ["worker", "agent"] {
+        let seen = fs::read_to_string(stage.path(&format!("{actor}.env"))).unwrap();
+        assert_eq!(seen, env.join("\n"), "{actor}");
+    }
+    let mut early = leaks(&stage);
+
+    let mut stderr = Vec::new();
+    drop(worker.stdin);
+    worker.stderr.read_to_end(&mut stderr).await.unwrap();
+    fs::write(stage.path("stderr"), &stderr).unwrap();
+    assert!(!stderr.is_empty());
+    stage.until_gone();
+    early.extend(leaks(&stage));
+    early.sort();
+    early.dedup();
+    (early, stage, directory)
+}
+
+#[tokio::test]
+async fn the_key_reaches_the_agent_and_nothing_else() {
+    let (found, stage, _directory) = leaks_of_a_session(&[]).await;
+    assert_agent_has_the_key(&stage);
+    assert_eq!(found, Vec::<String>::new());
+
+    let (found, ..) = leaks_of_a_session(&[(LEAK.into(), MARKER.into())]).await;
+    assert_eq!(
+        found,
+        [
+            "agent.args",
+            "agent.env",
+            "scratch/leak",
+            "stderr",
+            "tmp/leak",
+            "worker.env",
+            "workspace/leak",
+        ],
+        "the search finds a key that leaks"
+    );
+}
+
+/// The same with the real device, which chooses the arguments and the environment of the worker.
+#[tokio::test]
+async fn a_device_does_not_leak_the_key() {
+    let (_directory, stage) = stage();
+    let key = Some(ProviderKey::new(MARKER.into()));
+    let launch = Launch {
+        provider_key: key,
+        ..stage.launch()
+    };
+    let Session { control, .. } = session(&stage, launch).await;
+    assert_agent_has_the_key(&stage);
+    assert!(!format!("{control:?}").contains(MARKER));
+    assert_eq!(leaks(&stage), Vec::<String>::new());
+    let args = fs::read_to_string(stage.path("worker.args")).unwrap();
+    assert_eq!(args, format!("{:?}", [PROGRAM]));
+    control.close().await.unwrap();
+    assert_eq!(leaks(&stage), Vec::<String>::new());
+}
+
+// --- A session that breaks ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_worker_of_another_build_is_refused() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(BREAK.into(), "build".into());
+    let refused = runtime(&stage, &launch).await.unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::Failed(reason) if reason.contains("another build")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_frame_of_the_worker_ends_the_session() {
+    for (way, reason) in [
+        ("long", "longer than"),
+        ("malformed", "malformed"),
+        ("unexpected", "unexpected frame"),
+        ("questions", "too many questions"),
+    ] {
+        let (_directory, stage) = stage();
+        let mut launch = Launch {
+            tool_gate: Some(Arc::new(Undecided)),
+            ..stage.launch()
+        };
+        launch.env.insert(BREAK.into(), way.into());
+        let Session {
+            control,
+            mut events,
+        } = session(&stage, launch).await;
+        control.prompt("hello".into()).await.unwrap();
+        let events = rest(&mut events).await;
+        assert!(failure(&events).contains(reason), "{way}: {events:?}");
+        assert_eq!(control.interrupt().await, Err(ControlError::Closed));
+        control.close().await.unwrap();
+    }
+}
+
+/// The worker ends the turn of the first prompt, and dies before it has replied to anything.
+#[tokio::test]
+async fn every_accepted_prompt_has_one_end_when_an_end_overtakes_its_reply() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(BREAK.into(), "overtake".into());
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, launch).await;
+    let (first, second) = tokio::join!(control.prompt("first".into()), async {
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(next(&mut events).await, Some(end));
+        control.prompt("second".into()).await
+    });
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    failure(&rest(&mut events).await);
+    control.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_prompt_that_is_too_long_ends_the_session() {
+    let (_directory, stage) = stage();
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, stage.launch()).await;
+    let _ = control.prompt("x".repeat(pipe::MAX_FRAME)).await;
+    let events = rest(&mut events).await;
+    assert!(failure(&events).contains("longer than"), "{events:?}");
+    control.close().await.unwrap();
+    stage.assert_gone();
+}
+
+#[tokio::test]
+async fn a_worker_that_is_killed_in_a_turn_fails_it_once() {
+    let (_directory, stage) = stage();
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, stage.launch()).await;
+    control.prompt("endless".into()).await.unwrap();
+    next(&mut events).await.unwrap();
+
+    stage.kill_worker();
+    failure(&rest(&mut events).await);
+    assert_eq!(
+        control.prompt("hello".into()).await,
+        Err(ControlError::Closed)
+    );
+    control.close().await.unwrap();
+    stage.assert_gone();
+}
+
+// --- Backpressure -------------------------------------------------------------------------------
+
+async fn session_that_nobody_reads(stage: &Stage) -> Session {
+    let session = session(stage, stage.launch()).await;
+    session.control.prompt("endless".into()).await.unwrap();
+    let mut before = 0;
+    // The agent is stuck when no more events come.
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = session.events.len();
+        if now > 0 && now == before {
+            return session;
+        }
+        before = now;
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_does_not_wait_for_a_reader_and_no_event_is_lost() {
+    let (_directory, stage) = stage();
+    let Session {
+        control,
+        mut events,
+    } = session_that_nobody_reads(&stage).await;
+    timeout(LONG, control.interrupt()).await.unwrap().unwrap();
+
+    let mut count = 0;
+    let end = loop {
+        let event = next(&mut events).await.unwrap();
+        let Event::Text { delta } = event else {
+            break event;
+        };
+        assert_eq!(delta, count.to_string());
+        count += 1;
+    };
+    assert_eq!(end, Event::TurnEnded(TurnEnd::Interrupted));
+    // What the channels on both sides hold, and not what an agent could write in that time.
+    assert!(count < 100, "{count}");
+    control.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_does_not_wait_for_a_reader() {
+    let (_directory, stage) = stage();
+    let Session {
+        control,
+        mut events,
+    } = session_that_nobody_reads(&stage).await;
+    timeout(LONG, control.close()).await.unwrap().unwrap();
+    stage.assert_gone();
+    let events = rest(&mut events).await;
+    assert_eq!(
+        events.last(),
+        Some(&Event::TurnEnded(TurnEnd::Interrupted)),
+        "the turn ends although the worker could not say it"
+    );
+}
+
+// --- The tool gate ------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Undecided;
+
+#[async_trait]
+impl ToolGate for Undecided {
+    async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        std::future::pending().await
+    }
+}
+
+#[derive(Debug)]
+struct Always(Verdict);
+
+#[async_trait]
+impl ToolGate for Always {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        assert_eq!(call.name, "write");
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn the_gate_of_the_device_decides() {
+    let reason = String::from("not today");
+    for verdict in [Verdict::Allow, Verdict::Deny { reason }] {
+        let (_directory, stage) = stage();
+        let launch = Launch {
+            tool_gate: Some(Arc::new(Always(verdict.clone()))),
+            ..stage.launch()
+        };
+        let Session {
+            control,
+            mut events,
+        } = session(&stage, launch).await;
+        control.prompt("tool".into()).await.unwrap();
+        next(&mut events).await.unwrap();
+        let ended = Event::ToolEnded {
+            call: "1".into(),
+            failed: verdict != Verdict::Allow,
+        };
+        assert_eq!(next(&mut events).await, Some(ended));
+        if let Verdict::Deny { reason } = verdict {
+            let told = Event::Text { delta: reason };
+            assert_eq!(next(&mut events).await, Some(told));
+        }
+        control.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_question_is_denied_when_the_pipe_breaks() {
+    let (_directory, stage) = stage();
+    let mut worker = RawWorker::start(&stage, &stage.launch()).await;
+    worker.greet().await;
+    worker.launch(&stage, false, true).await;
+    worker.prompt("tool").await;
+    while !matches!(worker.next().await, ToDevice::Ask { .. }) {}
+    drop(worker.stdin);
+
+    stage.until_gone();
+    let verdict = fs::read_to_string(stage.path("verdict")).unwrap();
+    assert!(verdict.starts_with("Deny"), "{verdict}");
+}
+
+// --- A device that is broken --------------------------------------------------------------------
+
+/// The test in the place of the device.
+struct RawWorker {
+    _tree: OwnedTree,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+impl RawWorker {
+    async fn start(stage: &Stage, launch: &Launch) -> Self {
+        let root = Root {
+            program: PROGRAM.into(),
+            args: Vec::new(),
+            env: launch.env.clone(),
+            cwd: launch.cwd.clone(),
+        };
+        let trees = ProcessTrees::open(&stage.path("records")).unwrap();
+        let (tree, pipes) = trees.spawn(root).unwrap();
+        Self {
+            _tree: tree,
+            stdin: ChildStdin::from_std(pipes.stdin).unwrap(),
+            stdout: ChildStdout::from_std(pipes.stdout).unwrap(),
+            stderr: ChildStderr::from_std(pipes.stderr).unwrap(),
+        }
+    }
+
+    async fn write(&mut self, frame: &ToWorker) {
+        pipe::write(&mut self.stdin, frame).await.unwrap();
+    }
+
+    async fn next(&mut self) -> ToDevice {
+        let frame = timeout(LONG, pipe::read(&mut self.stdout)).await.unwrap();
+        frame.unwrap().expect("the worker ended")
+    }
+
+    async fn greet(&mut self) {
+        let hello = Hello::new(pipe::BUILD);
+        pipe::write(&mut self.stdin, &hello).await.unwrap();
+        let hello: Option<Hello> = pipe::read(&mut self.stdout).await.unwrap();
+        hello.unwrap().check().unwrap();
+        assert!(matches!(self.next().await, ToDevice::Runtimes(_)));
+    }
+
+    async fn launch(&mut self, stage: &Stage, provider_key: bool, tool_gate: bool) {
+        let launch = pipe::Launch {
+            runtime: stage::descriptor().id,
+            records: stage.path("records").into(),
+            cwd: stage.path("workspace").into(),
+            scratch: stage.path("scratch").into(),
+            executable: None,
+            model: None,
+            resume: None,
+            mcp_servers: Vec::new(),
+            tool_gate,
+            provider_key,
+        };
+        self.write(&ToWorker::Launch(launch)).await;
+        if provider_key {
+            let key = ToWorker::Key(ProviderKey::new(MARKER.into()));
+            assert!(!format!("{key:?}").contains(MARKER));
+            self.write(&key).await;
+        }
+        // The noise of the worker is more than its pipe holds.
+        let mut noise = vec![0; 600_000];
+        self.stderr.read_exact(&mut noise).await.unwrap();
+        assert!(matches!(self.next().await, ToDevice::Opened(_)));
+    }
+
+    async fn prompt(&mut self, text: &str) {
+        let call = Call::Prompt(text.into());
+        self.write(&ToWorker::Call { id: 1, call }).await;
+        for _ in 0..8 {
+            self.write(&ToWorker::Room).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_of_another_build_is_refused() {
+    let (_directory, stage) = stage();
+    let mut worker = RawWorker::start(&stage, &stage.launch()).await;
+    let hello = Hello::new("another build");
+    pipe::write(&mut worker.stdin, &hello).await.unwrap();
+    let _: Hello = pipe::read(&mut worker.stdout).await.unwrap().unwrap();
+    let after: Option<ToDevice> = pipe::read(&mut worker.stdout).await.unwrap();
+    assert!(after.is_none(), "{after:?}");
+    let mut stderr = String::new();
+    worker.stderr.read_to_string(&mut stderr).await.unwrap();
+    assert!(stderr.contains("another build"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_bad_frame_of_the_device_ends_the_session() {
+    let key = format!("{{\"Prompt\":\"{MARKER}\"}}");
+    let key = [&(key.len() as u32).to_le_bytes()[..], key.as_bytes()].concat();
+    for (bytes, reason) in [
+        (u32::MAX.to_le_bytes().to_vec(), "longer than"),
+        (key, "malformed"),
+        (
+            pipe::encode(&ToWorker::Key(ProviderKey::new(MARKER.into()))).unwrap(),
+            "unexpected frame",
+        ),
+    ] {
+        let (_directory, stage) = stage();
+        let mut worker = RawWorker::start(&stage, &stage.launch()).await;
+        worker.greet().await;
+        worker.launch(&stage, false, false).await;
+        worker.stdin.write_all(&bytes).await.unwrap();
+        worker.stdin.flush().await.unwrap();
+        let ToDevice::Failed(message) = worker.next().await else {
+            panic!("the worker goes on");
+        };
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains(MARKER), "{message}");
+        stage.until_gone();
+        let end: Result<Option<ToDevice>, PipeError> = pipe::read(&mut worker.stdout).await;
+        assert!(end.unwrap().is_none());
+    }
+}

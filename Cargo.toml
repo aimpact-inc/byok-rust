@@ -10,10 +10,13 @@ repository = "https://github.com/aimpact-inc/byok-rust"
 publish = false
 
 [workspace.dependencies]
+byok-device = { path = "crates/byok-device" }
 byok-kernel = { path = "crates/byok-kernel" }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+byok-platform = { path = "crates/byok-platform" }
+byok-runtime = { path = "crates/byok-runtime" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }

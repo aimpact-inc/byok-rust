@@ -1,0 +1,196 @@
+//! What a device and a worker process say to each other over the worker's stdin and stdout.
+//!
+//! A frame is its length in four little-endian bytes and then JSON. The order is:
+//!
+//! ```text
+//! worker  Hello  Runtimes                          Opened | Refused  Event | Ask | Reply ...
+//! device         Hello     Launch [Key]                              Room | Call | Verdict ... Close
+//! ```
+//!
+//! Both programs come from one release, so a frame has no compatibility rules. A frame that is too
+//! long, malformed or out of order ends the session. The worker sends [`ToDevice::Failed`] before it
+//! exits. The device closes the pipes.
+//!
+//! The end of its stdin tells the worker that the device is gone. It then ends its session and
+//! everything it started.
+
+use crate::{
+    ControlError, Descriptor, Event, McpServer, ProviderKey, SessionRef, ToolCall, Verdict,
+};
+use byok_kernel::Executor;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The version of the release that both programs belong to.
+pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+
+/// The longest frame without its length.
+pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+
+/// The first frame in both directions. Everything after it may differ between two builds.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Hello {
+    build: String,
+}
+
+impl Hello {
+    pub fn new(build: &str) -> Self {
+        Self {
+            build: build.into(),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), PipeError> {
+        if self.build == BUILD {
+            Ok(())
+        } else {
+            Err(PipeError::Build(self.build.clone()))
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ToWorker {
+    Launch(Launch),
+    Key(#[serde(with = "key")] ProviderKey),
+    Call {
+        id: u64,
+        call: Call,
+    },
+    /// The answer to [`ToDevice::Ask`].
+    Verdict {
+        id: u64,
+        verdict: Verdict,
+    },
+    /// The device has a place for one more event. The worker never sends an event without one, so
+    /// the device can always read on and find the replies behind the events.
+    Room,
+    /// End the session, send the events that are left, and exit.
+    Close,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ToDevice {
+    /// What this worker can run.
+    Runtimes(Vec<Descriptor>),
+    Opened(SessionRef),
+    Refused(Refusal),
+    Event(Event),
+    Reply {
+        id: u64,
+        result: Result<(), ControlError>,
+    },
+    Ask {
+        id: u64,
+        call: ToolCall,
+    },
+    /// The last frame of a worker that gives up.
+    Failed(String),
+}
+
+/// A [`crate::Launch`] without what must not be in it: the key has a frame of its own, the gate stays
+/// on the device, and the environment is the one that the worker was started with.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Launch {
+    pub runtime: Executor,
+    /// The directory that the device passes to `ProcessTrees`.
+    pub records: OsString,
+    pub cwd: OsString,
+    pub scratch: OsString,
+    pub executable: Option<OsString>,
+    pub model: Option<String>,
+    pub resume: Option<SessionRef>,
+    pub mcp_servers: Vec<McpServer>,
+    pub tool_gate: bool,
+    /// The next frame is [`ToWorker::Key`].
+    pub provider_key: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Call {
+    Prompt(String),
+    Steer(String),
+    Interrupt,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Refusal {
+    Unavailable(String),
+    Failed(String),
+}
+
+/// No message quotes a frame, because the frame can hold the key.
+#[derive(Debug, thiserror::Error)]
+pub enum PipeError {
+    #[error("the device and the worker are not the same build: {BUILD} here, {0} there")]
+    Build(String),
+    #[error("a frame of {0} bytes is longer than {MAX_FRAME}")]
+    TooLong(usize),
+    #[error("a frame is malformed at byte {0}")]
+    Malformed(usize),
+    #[error("unexpected frame: {0}")]
+    Unexpected(&'static str),
+    #[error("the pipe ended before the session was open")]
+    Ended,
+    #[error("the pipe broke: {0}")]
+    Broken(#[from] io::Error),
+}
+
+pub fn encode(frame: &impl Serialize) -> Result<Vec<u8>, PipeError> {
+    let mut bytes = vec![0; 4];
+    serde_json::to_writer(&mut bytes, frame)
+        .map_err(|error| PipeError::Malformed(error.column()))?;
+    let length = bytes.len() - 4;
+    if length > MAX_FRAME {
+        return Err(PipeError::TooLong(length));
+    }
+    bytes[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    Ok(bytes)
+}
+
+pub async fn write(
+    pipe: &mut (impl AsyncWrite + Unpin),
+    frame: &impl Serialize,
+) -> Result<(), PipeError> {
+    pipe.write_all(&encode(frame)?).await?;
+    Ok(pipe.flush().await?)
+}
+
+/// `None` when the pipe ended between two frames. Do not drop the future before it is ready: the
+/// bytes that it has read would be lost.
+pub async fn read<T: DeserializeOwned>(
+    pipe: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<T>, PipeError> {
+    let mut length = [0; 4];
+    if pipe.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
+    }
+    pipe.read_exact(&mut length[1..]).await?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME {
+        return Err(PipeError::TooLong(length));
+    }
+    let mut frame = vec![0; length];
+    pipe.read_exact(&mut frame).await?;
+    match serde_json::from_slice(&frame) {
+        Ok(frame) => Ok(Some(frame)),
+        Err(error) => Err(PipeError::Malformed(error.column())),
+    }
+}
+
+/// [`ProviderKey`] itself cannot be serialized, so that it does not get into a file by accident.
+mod key {
+    use crate::ProviderKey;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &ProviderKey, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(key.expose())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<ProviderKey, D::Error> {
+        String::deserialize(from).map(ProviderKey::new)
+    }
+}
