@@ -9,12 +9,14 @@
 
 mod cli;
 mod gate;
+mod redact;
 
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
 use byok_runtime::{Control, Descriptor, Event, Launch, OpenError, Runtime, Session};
 pub use cli::drivers;
 use gate::PipeGate;
+use redact::Redactor;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
@@ -176,6 +178,7 @@ async fn session(
         None
     };
 
+    let mut redactor = Redactor::new(provider_key.clone());
     let opening = async {
         let runtime = find(&drivers, &launch)?;
         let launch = Launch {
@@ -201,7 +204,7 @@ async fn session(
     let Session { control, events } = match session {
         Ok(session) => session,
         Err(error) => {
-            send(out, ToDevice::Refused(refusal(error))).await;
+            send(out, ToDevice::Refused(refusal(error, &redactor))).await;
             return Ok(());
         }
     };
@@ -209,7 +212,7 @@ async fn session(
     send(out, ToDevice::Opened(control.session_ref())).await;
 
     let room = Arc::new(Semaphore::new(0));
-    let sending = send_events(events, room.clone(), out);
+    let sending = send_events(events, &mut redactor, room.clone(), out);
     tokio::pin!(sending);
     loop {
         let frame = tokio::select! {
@@ -254,13 +257,13 @@ fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, O
     Ok((driver.runtime)(Arc::new(trees)))
 }
 
-fn refusal(error: OpenError) -> Refusal {
+fn refusal(error: OpenError, redactor: &Redactor) -> Refusal {
     match error {
-        OpenError::Unavailable(reason) => Refusal::Unavailable(reason),
-        OpenError::Failed(reason) => Refusal::Failed(reason),
+        OpenError::Unavailable(reason) => Refusal::Unavailable(redactor.text(reason)),
+        OpenError::Failed(reason) => Refusal::Failed(redactor.text(reason)),
         // The device has checked the options, and it ends whatever still runs.
         OpenError::Unsupported(_) | OpenError::StillRunning(_) => {
-            Refusal::Failed(error.to_string())
+            Refusal::Failed(redactor.text(error.to_string()))
         }
     }
 }
@@ -272,14 +275,26 @@ async fn send(out: &mpsc::Sender<ToDevice>, frame: ToDevice) {
 
 async fn send_events(
     mut events: mpsc::Receiver<Event>,
+    redactor: &mut Redactor,
     room: Arc<Semaphore>,
     out: &mpsc::Sender<ToDevice>,
 ) {
-    while let Some(event) = events.recv().await {
-        let Ok(place) = room.acquire().await else {
-            unreachable!("nobody closes the semaphore")
+    loop {
+        let event = events.recv().await;
+        let last = event.is_none();
+        let heard = match event {
+            Some(event) => redactor.event(event),
+            None => redactor.rest().into_iter().collect(),
         };
-        place.forget();
-        send(out, ToDevice::Event(event)).await;
+        for event in heard {
+            let Ok(place) = room.acquire().await else {
+                unreachable!("nobody closes the semaphore")
+            };
+            place.forget();
+            send(out, ToDevice::Event(event)).await;
+        }
+        if last {
+            return;
+        }
     }
 }
