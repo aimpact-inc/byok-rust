@@ -225,7 +225,10 @@ async fn a_worker_that_never_opens_its_session_is_given_up_and_ended() {
     let (_directory, stage) = stage();
     let mut launch = stage.launch();
     launch.env.insert(BREAK.into(), "silent".into());
-    let runtime = runtime(&stage, &launch).await.unwrap();
+    let runtime = timeout(LONG * 2, runtime(&stage, &launch)).await;
+    let runtime = runtime
+        .expect("the worker did not describe itself")
+        .unwrap();
     let opening = tokio::spawn(async move { open(&runtime, launch).await });
     let deadline = Instant::now() + LONG;
     while !stage.is_up("worker") {
@@ -233,9 +236,12 @@ async fn a_worker_that_never_opens_its_session_is_given_up_and_ended() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(!opening.is_finished() && !stage.is_dead("worker"));
-    // The time of the device now flies until its limit. The end of the worker takes real time.
+    // Moved by hand: on Windows a thread waits for the pipe, and a paused clock stands still then.
+    // The end of the worker takes real time.
     tokio::time::pause();
-    let refused = timeout(LONG * 4, opening).await.expect("no limit");
+    tokio::time::advance(LONG * 2).await;
+    tokio::time::resume();
+    let refused = timeout(LONG, opening).await.expect("no limit");
     let refused = refused.unwrap().unwrap_err();
     assert!(
         matches!(&refused, OpenError::Failed(reason) if reason.contains("in time")),
