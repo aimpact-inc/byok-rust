@@ -651,7 +651,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
                 vec![
                     hands_out("side", "b1"),
                     tells("idle-001", "b2"),
-                    forwards("idle-000", "b3", "t0"),
+                    forwards("ready-000", "b3", "t0"),
                     reacts("t0", "1"),
                 ]
             }),
