@@ -7,12 +7,15 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, REPORT_UNSEALABLE, Steer, Turn, Unacknowledged,
+    Unsealable, Usage, Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::attempt::Report;
-use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
+use byok_kernel::device::{
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+};
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -73,6 +76,10 @@ struct Plan {
     start_unproven: bool,
     /// The answer to every steer.
     refusal: Option<ControlError>,
+    /// Admission finds that the sealed input does not open.
+    unopenable: Option<OpenFault>,
+    /// Why each report that has to be sealed is not, the first one first.
+    unsealable: Vec<Unsealable>,
     /// The session opens only when its execution has its report.
     slow_start: bool,
     /// The call that panics.
@@ -153,6 +160,9 @@ impl fmt::Debug for Seams {
 impl Workspaces for Seams {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         self.0.enter("admit");
+        if let Some(fault) = self.0.plan.unopenable {
+            return Err(Declined::Unopenable(fault));
+        }
         Ok(Work {
             runtime: Arc::new(self.clone()),
             launch: Launch {
@@ -247,9 +257,22 @@ impl Control for Seams {
 }
 
 impl Outbox for Seams {
-    fn encode(&self, _execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         self.0.enter("encode");
-        format!("{turn:?}")
+        if !execution.offer().seals_output {
+            return Ok(format!("{turn:?}"));
+        }
+        let tries = self.0.count("encode");
+        self.0.note("encode");
+        match self.0.plan.unsealable.get(tries) {
+            Some(why) => Err(*why),
+            None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
+        }
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -563,6 +586,68 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
     assert_eq!(device.next_with_report().await.1, turn("", None, None));
     let mut device = Device::open(Some(running()), Plan::default()).await;
     assert_eq!(device.next_with_report().await.1, Some("None".into()));
+}
+
+/// TypeScript settles with the same codes, see `sealed-payload-daemon.test.ts:671` and `:717`.
+#[tokio::test(start_paused = true)]
+async fn a_report_that_cannot_be_sealed_gives_way_to_one_that_says_nothing() {
+    use Unsealable::{Key, Report as TooLong};
+    for (unsealable, reason, is_sealed) in [
+        (vec![TooLong], REPORT_UNSEALABLE, true),
+        (vec![Key], "sealed_key_unavailable", false),
+        (vec![TooLong, Key], "sealed_key_unavailable", false),
+    ] {
+        let plan = Plan {
+            unsealable,
+            ..Plan::default()
+        };
+        let mut device = Device::open(None, plan).await;
+        let offer = Offer {
+            seals_output: true,
+            ..offer()
+        };
+        let offered = device.executions.offer(offer, "terms".into()).await;
+        offered.unwrap();
+        device.next().await;
+        device.executions.claim_accepted(&attempt());
+        device.next().await;
+        device.complete().await;
+        let (settle, bytes) = device.next_with_report().await;
+        let expected = Report::Failed {
+            reason: reason.into(),
+            retryable: false,
+        };
+        assert_eq!(bytes, Some(format!("terms: {expected:?}")));
+        let Message::Settle { report, sealed, .. } = settle else {
+            panic!("{settle:?}")
+        };
+        assert_eq!((report, sealed), (expected, is_sealed));
+        device.script.until("released").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_that_does_not_open_is_declined_with_a_code() {
+    let plan = Plan {
+        unopenable: Some(OpenFault::PolicyMismatch),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offer = Offer {
+        seals_input: true,
+        ..offer()
+    };
+    let offered = device.executions.offer(offer, String::new()).await;
+    offered.unwrap();
+    let declined = Message::Settle {
+        executor: None,
+        report: Report::Declined {
+            reason: "sealing_policy_mismatch".into(),
+            retryable: false,
+        },
+        sealed: false,
+    };
+    assert_eq!(device.next().await, declined);
 }
 
 #[tokio::test(start_paused = true)]

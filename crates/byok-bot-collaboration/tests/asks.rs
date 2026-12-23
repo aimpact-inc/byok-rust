@@ -9,6 +9,12 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const NOW: u64 = 1_000;
+const NOTHING: Reach<'static> = Reach {
+    threads: &[],
+    active: 0,
+    providers: &[],
+    limits: &Limits::DEFAULT,
+};
 /// The time of every card, approval, action and question of the walk is over.
 const LATE: u64 = NOW + CARD_MS;
 const RUN_MS: u64 = 30_000;
@@ -124,7 +130,7 @@ enum Move {
 impl World {
     /// A thread in which the turn `t0` runs.
     fn new(authority: Authority) -> Self {
-        let row = json!({ "id": "bot", "standing": "active" });
+        let row = json!({ "id": "bot", "standing": "active", "mode": "auto" });
         let bot: Bot = serde_json::from_value(row).unwrap();
         let open = Command::OpenThread {
             bot: &bot,
@@ -299,8 +305,13 @@ impl World {
             turn: &self.turns[&running.turn],
             owner: &owner(),
             rules: &rules,
+            reach: &NOTHING,
             report: Report::Ended {
-                outcome: Outcome::Succeeded { note: None, asks },
+                outcome: Outcome::Succeeded {
+                    note: None,
+                    asks,
+                    deeds: Vec::new(),
+                },
                 session: None,
                 used: None,
                 memory_changed: Vec::new(),
@@ -579,7 +590,7 @@ impl World {
 
 fn root(id: &TurnId) -> Root {
     let row = json!({ "id": id, "spent": { "ms": 0, "tokens": 0 }, "running": {},
-        "limits": { "ms": null, "tokens": null } });
+        "limits": { "ms": null, "tokens": null }, "opened": 0, "messages": 0, "continued": {} });
     serde_json::from_value(row).unwrap()
 }
 
@@ -665,7 +676,7 @@ fn content_from_outside_can_ask_but_not_act() {
     });
     let outside = |wanted| Refused {
         wanted,
-        why: NoAsk::FromOutside,
+        why: WhyNot::FromOutside,
     };
     let send = Wanted::Action {
         action: "send".into(),
@@ -905,7 +916,7 @@ fn an_open_ask_keeps_a_place_for_its_answer() {
         _ => None,
     });
     let wanted = Wanted::Question { text: "Go?".into() };
-    let why = NoAsk::TooMany;
+    let why = WhyNot::TooMany;
     assert_eq!(refused.unwrap(), [Refused { wanted, why }]);
     world = world.after(&Move::Ask("q"), decision);
     assert_eq!(world.thread.asks().len(), ASKS_MAX);

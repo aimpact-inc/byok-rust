@@ -5,7 +5,7 @@
 mod desk;
 mod stage;
 
-use byok_device::executions::Workspaces;
+use byok_device::executions::{Declined, Workspaces};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::Message;
 use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
@@ -115,7 +115,13 @@ async fn nobody_waits_for_a_home_whose_worker_does_not_end() {
         device.workspaces.expect_release(&first.attempt, false);
     };
     let (declined, ()) = tokio::join!(device.workspaces.admit(&second, ""), not_ending);
-    assert!(declined.unwrap_err().retryable);
+    let retryable =
+        |declined| matches!(declined, Err(Declined::Unable { retryable, .. }) if retryable);
+    assert!(retryable(declined));
+    // A start that panicked is cancelled later, and gets its report then.
+    device.workspaces.expect_release(&first.attempt, true);
+    let declined = timeout(LONG, device.workspaces.admit(&second, "")).await;
+    assert!(retryable(declined.unwrap()));
     device.workspaces.release(&first).await;
     device.workspaces.admit(&second, "").await.unwrap();
     device.workspaces.release(&second).await;
