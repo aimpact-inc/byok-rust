@@ -188,3 +188,12 @@ fn an_image_that_takes_too_much_memory_is_refused_before_it_is_decoded() {
     let error = decoded(&bmp, ImageFormat::Bmp).unwrap_err();
     assert!(matches!(error, image::ImageError::Limits(_)), "{error}");
 }
+
+#[test]
+fn an_image_that_is_too_large_for_a_frame_is_encoded_again() {
+    let mut png = encoded(&DynamicImage::new_rgb8(3, 2), ImageFormat::Png).unwrap();
+    // A decoder does not look at what comes after the end.
+    png.resize(MAX_IMAGE + 1, 0);
+    let answer = answer(&png, ImageFormat::Png, &Stop::default()).unwrap();
+    assert!(answer.image.unwrap().bytes.len() <= MAX_IMAGE);
+}
