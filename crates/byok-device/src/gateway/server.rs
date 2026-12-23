@@ -1,20 +1,18 @@
 //! What one MCP server hears and answers. Every answer is one JSON body: without streams there is
 //! nothing that a client could come back for, so a call ends with its connection.
 
-use super::{Grant, Limits, Permission, Tools};
-use byok_kernel::Digest;
+use super::{Grant, Limits, Listed, Permission, Tools};
 use byok_runtime::{OpenError, ToolCall};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{ALLOW, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use std::collections::VecDeque;
 use std::collections::hash_map::{Entry, HashMap};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Notify, Semaphore};
@@ -61,23 +59,9 @@ struct Calls {
 /// An agent can connect more than once, and each connection counts its requests from the start.
 type CallId = (Option<HeaderValue>, String);
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Listed<'a> {
-    name: &'a str,
-    description: &'a str,
-    input_schema: &'a RawValue,
-    annotations: Hints,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Hints {
-    read_only_hint: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    destructive_hint: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    open_world_hint: Option<bool>,
+#[derive(Deserialize)]
+struct Named {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -114,16 +98,18 @@ impl Message {
 
 impl Server {
     pub(super) fn new(
-        name: &str,
+        listed: &Listed,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
         limits: Limits,
         session: Grant,
     ) -> Result<Self, OpenError> {
-        let mut definitions = tools.definitions();
-        // A product that keeps its tools in a hash map would name them in another order every time.
-        definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        let names: Vec<_> = definitions.iter().map(|tool| tool.name.clone()).collect();
+        let name = &listed.server;
+        let named: Result<Vec<Named>, _> = serde_json::from_str(&listed.tools);
+        let named = named.map_err(|error| {
+            OpenError::Failed(format!("the tools of {name} are no list: {error}"))
+        })?;
+        let names: Vec<_> = named.into_iter().map(|tool| tool.name).collect();
         for tool in &names {
             let full = full_name(name, tool);
             let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
@@ -136,46 +122,22 @@ impl Server {
                 return Err(OpenError::Failed(reason));
             }
         }
-        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            let full = full_name(name, &pair[0]);
+        if let Some(tool) = (1..names.len()).find(|at| names[..*at].contains(&names[*at])) {
+            let full = full_name(name, &names[tool]);
             return Err(OpenError::Failed(format!("two tools have the name {full}")));
         }
-        let listed = definitions.iter().map(|tool| Listed {
-            name: &tool.name,
-            description: &tool.description,
-            input_schema: &tool.input_schema,
-            annotations: Hints {
-                read_only_hint: tool.only_reads,
-                // Without them a client takes the worst for granted.
-                destructive_hint: tool.is_harmless.then_some(false),
-                open_world_hint: tool.is_harmless.then_some(false),
-            },
-        });
-        let list = serde_json::to_string(&listed.collect::<Vec<_>>());
-        let list = list.map_err(|error| OpenError::Failed(error.to_string()))?;
         Ok(Self {
-            name: name.into(),
+            name: name.clone(),
             tools,
             permission,
             limits,
-            list: format!(r#"{{"tools":{list}}}"#),
+            list: format!(r#"{{"tools":{}}}"#, listed.tools),
             names,
             session,
             places: Semaphore::new(limits.calls as usize),
             calls: Mutex::default(),
             clients: AtomicU64::default(),
         })
-    }
-
-    pub(super) fn digest(&self) -> Result<Digest, OpenError> {
-        let mut hash = Sha256::new();
-        hash.update(&self.name);
-        hash.update(&self.list);
-        let mut text = String::new();
-        for byte in hash.finalize() {
-            let _ = write!(text, "{byte:02x}");
-        }
-        Digest::new(text).map_err(|error| OpenError::Failed(error.to_string()))
     }
 
     /// Every call gives its place back when its tool has ended.

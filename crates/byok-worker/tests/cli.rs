@@ -23,8 +23,9 @@ use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 #[cfg(unix)]
 use real::processes;
@@ -275,7 +276,7 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let grants = Arc::new(OneGrant::new());
-    let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+    let first = gateway.serve(Arc::new(Ask), grants.clone(), None);
     let first = first.unwrap();
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
@@ -300,7 +301,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     session.control.close().await.unwrap();
 
     let grants = Arc::new(OneGrant::new());
-    let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+    let second = gateway.serve(Arc::new(Ask), grants, Some(first.digest()));
     let second = second.unwrap();
     let addresses = [first.address().clone(), second.address().clone()];
     first.close().await;
@@ -334,8 +335,10 @@ async fn submits_a_result(rig: Rig) {
     }
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
-    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
-    let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
+    let contract = TerminalContract::new("report.v1").unwrap();
+    let contract = ResultContract::new(&contract, schema).unwrap();
+    let submit = Arc::new(SubmitResult::new(contract));
+    let serving = gateway.serve(submit.clone(), submit, None).unwrap();
     launch.mcp_servers = vec![serving.address().clone()];
     let mut session = rig.open(launch).await.unwrap();
     let (events, end) = ask(&mut session, "[[ask]]").await;

@@ -16,7 +16,7 @@ byok-runtime.workspace = true
 byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }
 ed25519-dalek.workspace = true
-getrandom.workspace = true
+getrandom = { workspace = true, features = ["sys_rng"] }
 http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "server"] }

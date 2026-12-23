@@ -23,13 +23,13 @@ line.
 
 | File | Cases | SHA-256 | Used by |
 | --- | ---: | --- | --- |
-| `rule-cases.ndjson` | 744 | `5627f576bfbb3ae61e1b1c7cd57b478be2be4cabda23493e49fd287d737cf4c1` | `ts_cases.rs` |
+| `rule-cases.ndjson` | 789 | `4590573abbf343d87018c8c67c9723d3c37fb530b790ea13d2553f53b199aa8d` | `ts_cases.rs` |
 
 [The comparison](../ts_cases.rs) builds the rows of Rust from the tables of a case, asks `decide`
 and compares what a user or the Host can observe. It counts each group.
 
 | Category | Cases | List in the test |
 | --- | ---: | --- |
-| Same result | 683 | |
-| Documented difference | 17 | `DIFFERENCES`, with both results and the reason |
-| No rule here | 44 | `NOT_PORTED`, with the place where the behavior belongs |
+| Same result | 716 | |
+| Documented difference | 20 | `DIFFERENCES`, with both results and the reason |
+| No rule here | 53 | `NOT_PORTED`, with the place where the behavior belongs |
