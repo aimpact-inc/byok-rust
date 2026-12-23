@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+byok-host = { path = "../byok-host" }
 byok-kernel.workspace = true
 byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }

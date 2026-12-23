@@ -6,9 +6,10 @@ use crate::rules::{
     QuestionEnd, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::runs::Added;
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
-use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +36,26 @@ pub(super) struct Work {
     pub turn: TurnId,
     /// Who has to answer what the Bot asks with the result.
     pub owner: PersonId,
+}
+
+impl Work {
+    pub fn name(run: &RunId) -> Name {
+        Name {
+            area: Self::AREA,
+            key: run.to_string(),
+        }
+    }
+}
+
+pub(super) struct Name {
+    area: &'static str,
+    pub key: String,
+}
+
+impl Name {
+    pub fn is(&self, row: &RowChange) -> bool {
+        row.area == self.area && row.key == self.key
+    }
 }
 
 /// An effect until somebody carried it out, and after.
@@ -318,6 +339,9 @@ pub(super) struct Rows<'a> {
     /// Names of new rows that exist already.
     taken: BTreeSet<(&'static str, String)>,
     written: Vec<RowChange>,
+    /// Rows of a caller that must be unchanged too.
+    basis: Vec<RowCheck>,
+    beside: Vec<RowChange>,
 }
 
 impl<'a> Rows<'a> {
@@ -328,7 +352,18 @@ impl<'a> Rows<'a> {
             seen: BTreeMap::new(),
             taken: BTreeSet::new(),
             written: Vec::new(),
+            basis: Vec::new(),
+            beside: Vec::new(),
         }
+    }
+
+    pub fn depend_on(&mut self, basis: &[RowCheck]) {
+        self.basis.extend_from_slice(basis);
+    }
+
+    /// Rows that no rule decides. They stand behind the decided ones, see [`Self::decided`].
+    pub fn add(&mut self, rows: Vec<RowChange>) {
+        self.beside.extend(rows);
     }
 
     pub async fn read<T: Record>(&mut self, key: &str) -> Result<Option<T>, StoreError> {
@@ -345,8 +380,14 @@ impl<'a> Rows<'a> {
         self.read(key).await?.ok_or(Error::NotFound)
     }
 
+    /// The row as this command left it.
     pub async fn slots(&mut self, of: SlotsOf) -> Result<Slots, StoreError> {
-        let found = self.read(&slots_key(&of)).await?;
+        let key = slots_key(&of);
+        let is = |row: &&RowChange| row.area == Slots::AREA && row.key == key;
+        if let Some(written) = self.written.iter().find(is) {
+            return decode(&written.body);
+        }
+        let found = self.read(&key).await?;
         Ok(found.unwrap_or_else(|| Slots::new(of)))
     }
 
@@ -390,6 +431,16 @@ impl<'a> Rows<'a> {
         }
         let change = change(value, self.seen.get(&name).copied().flatten())?;
         self.written.push(change);
+        Ok(())
+    }
+
+    /// Like [`Self::put`], for a row that this command may have written before.
+    pub fn replace<T: Record>(&mut self, value: &T) -> Result<(), StoreError> {
+        let key = value.key();
+        let expected = self.seen.get(&(T::AREA, key.clone())).copied().flatten();
+        self.written
+            .retain(|row| row.area != T::AREA || row.key != key);
+        self.written.push(change(value, expected)?);
         Ok(())
     }
 
@@ -440,8 +491,9 @@ impl<'a> Rows<'a> {
     }
 
     /// What the commit writes, and what must be unchanged. `basis` holds rows of the caller.
-    pub fn finish(self, basis: &[RowCheck]) -> Joined {
-        let written = self.written;
+    pub fn finish(self, basis: &[RowCheck]) -> Added {
+        let mut written = self.written;
+        written.extend(self.beside);
         let read = self.seen.into_iter().filter_map(|((area, key), revision)| {
             Some(RowCheck {
                 area: area.into(),
@@ -449,14 +501,15 @@ impl<'a> Rows<'a> {
                 revision: revision?,
             })
         });
-        let mut checks: Vec<RowCheck> = basis.to_vec();
+        let mut checks = self.basis;
+        checks.extend_from_slice(basis);
         checks.extend(read);
         let is = |check: &RowCheck, row: &RowChange| check.area == row.area && check.key == row.key;
         checks.retain(|check| !written.iter().any(|row| is(check, row)));
-        Joined {
+        Added {
             checks,
             rows: written,
-            submissions: Vec::new(),
+            work: Vec::new(),
         }
     }
 }

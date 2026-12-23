@@ -283,6 +283,7 @@ name = "byok-bot-collaboration"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "byok-host",
  "byok-kernel",
  "byok-store",
  "byok-wire",

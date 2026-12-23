@@ -21,17 +21,19 @@ use crate::rules::{
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
+use byok_host::runs::{Added, Followed, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun};
 use byok_kernel::attempt;
 use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
 use byok_store::runs::{
-    Join, JoinError, Joined, RowCheck, RunError, RunStore, Step, WakingRow, apply, write_rows,
+    self, JoinError, RowChange, RowCheck, RunError, RunStore, WakingRow, write_rows,
 };
 use byok_store::{Applied, StoreError};
+use byok_wire::v9::offer::Offer as WireOffer;
 use rows::{Begin, Outgoing, Record, Rows, Work, change, decode, rule_key, times};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 /// Races that one call can lose. After that the caller repeats it.
 const MAX_CONFLICTS: usize = 32;
@@ -52,17 +54,22 @@ pub enum Error {
     #[error(transparent)]
     Run(#[from] run::Refusal),
     #[error(transparent)]
+    Blob(#[from] UnknownBlob),
+    #[error(transparent)]
     Store(#[from] StoreError),
 }
 
-impl From<RunError<Self>> for Error {
-    fn from(error: RunError<Self>) -> Self {
+impl From<Error> for StoreError {
+    fn from(error: Error) -> Self {
         match error {
-            RunError::NotFound => Self::NotFound,
-            RunError::IdReused => Self::IdTaken,
-            RunError::Refused(refusal) => refusal.into(),
-            RunError::JoinRefused(error) => error,
-            RunError::Store(error) => error.into(),
+            Error::Store(error) => error,
+            error @ (Error::NotFound
+            | Error::IdTaken
+            | Error::InvalidId
+            | Error::Outdated
+            | Error::Refused(_)
+            | Error::Run(_)
+            | Error::Blob(_)) => Self::Backend(error.into()),
         }
     }
 }
@@ -87,7 +94,7 @@ pub struct Request {
 }
 
 /// A [`Command`] with the ids of its rows. The runs of a thread change with [`Bots::start`] and
-/// [`Bots::step`] instead, and an action starts with [`Bots::act`].
+/// [`follow`] instead, and an action starts with [`Bots::act`].
 #[derive(Clone, Debug)]
 pub enum Intent {
     CreateBot {
@@ -263,7 +270,7 @@ pub enum Started {
 
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
 /// is the business of the kernel. This adds what the kernel does not know.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Heard {
     Ended {
         /// It counts for a run that completed. For one that failed, only a failure counts.
@@ -277,10 +284,29 @@ pub enum Heard {
     /// a new session, as this run.
     SessionLost {
         retry: RunId,
-        /// The content of the new run. It has to tell what the lost session knew.
-        request: String,
+        /// It has to tell what the lost session knew.
+        offer: Box<WireOffer>,
         wait: u64,
     },
+}
+
+/// The run of a turn that ends with a step.
+#[derive(Clone, Copy, Debug)]
+pub struct Ended<'a> {
+    pub step: Followed<'a>,
+    pub bot: &'a Bot,
+    pub thread: &'a Thread,
+    pub running: &'a Running,
+    pub turn: &'a Turn,
+    pub conclusion: &'a Conclusion,
+}
+
+/// Understands what the device said at the end of a run.
+#[async_trait]
+pub trait Listener: Send + Sync {
+    /// Reads and changes nothing. `None` when the device said nothing. The rows are written in the
+    /// commit of the step.
+    async fn heard(&self, ended: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError>;
 }
 
 /// What the Host lets a Bot do by itself with the result of a run. See [`Reach`].
@@ -305,7 +331,7 @@ pub struct Pending {
 
 #[derive(Clone)]
 pub struct Bots {
-    store: Arc<dyn RunStore>,
+    runs: Runs,
 }
 
 impl fmt::Debug for Bots {
@@ -315,12 +341,17 @@ impl fmt::Debug for Bots {
 }
 
 impl Bots {
-    pub fn new(store: Arc<dyn RunStore>) -> Self {
-        Self { store }
+    /// The follower of these runs has to call [`follow`].
+    pub fn new(runs: Runs) -> Self {
+        Self { runs }
+    }
+
+    fn store(&self) -> &dyn RunStore {
+        self.runs.store()
     }
 
     async fn get<T: Record>(&self, tenant: &TenantId, key: &str) -> Result<Option<T>, StoreError> {
-        let row = self.store.load_row(tenant, T::AREA, key).await?;
+        let row = self.store().load_row(tenant, T::AREA, key).await?;
         row.map(|row| decode(&row.value)).transpose()
     }
 
@@ -405,7 +436,7 @@ impl Bots {
         let (index, group) = what.index();
         let after = after.map(|(at, thread)| (*at, thread.to_string()));
         let found = self
-            .store
+            .store()
             .places(tenant, Thread::AREA, index, group, after.as_ref(), limit)
             .await?;
         let named = found.into_iter().map(|(at, key)| {
@@ -427,7 +458,7 @@ impl Bots {
         after: Option<&WakingRow>,
         limit: u32,
     ) -> Result<Vec<WakingRow>, StoreError> {
-        self.store
+        self.store()
             .waking_rows(Thread::AREA, until, after, limit)
             .await
     }
@@ -443,7 +474,7 @@ impl Bots {
         until: u64,
     ) -> Result<(), Error> {
         let row = self
-            .store
+            .store()
             .load_row(tenant, Thread::AREA, id.as_str())
             .await?;
         let row = row.ok_or(Error::NotFound)?;
@@ -451,7 +482,7 @@ impl Bots {
         let mut later = change(&thread, Some(row.revision))?;
         let times = times(&thread).map(|at| if at <= now { until } else { at });
         later.wake = times.min();
-        match write_rows(&*self.store, tenant, Vec::new(), vec![later]).await {
+        match write_rows(self.store(), tenant, Vec::new(), vec![later]).await {
             // The thread changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error.into()),
@@ -467,8 +498,12 @@ impl Bots {
     ) -> Result<Vec<Pending>, StoreError> {
         let area = Outgoing::AREA;
         let mut effects = Vec::new();
-        for row in self.store.waking_rows(area, u64::MAX, after, limit).await? {
-            let found = self.store.load_row(&row.tenant, area, &row.key).await?;
+        for row in self
+            .store()
+            .waking_rows(area, u64::MAX, after, limit)
+            .await?
+        {
+            let found = self.store().load_row(&row.tenant, area, &row.key).await?;
             let Some(found) = found else { continue };
             let effect = match decode::<Outgoing>(&found.value) {
                 // Somebody carried it out after the search.
@@ -497,7 +532,7 @@ impl Bots {
             waits_since: None,
         };
         let row = change(&done, Some(pending.revision))?;
-        match write_rows(&*self.store, &pending.row.tenant, Vec::new(), vec![row]).await {
+        match write_rows(self.store(), &pending.row.tenant, Vec::new(), vec![row]).await {
             // Nothing else changes this row, so somebody else has noted it.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error),
@@ -533,7 +568,7 @@ impl Bots {
         now: u64,
     ) -> Result<Reply, Error> {
         for _ in 0..MAX_CONFLICTS {
-            let mut rows = Rows::new(&*self.store, tenant);
+            let mut rows = Rows::new(self.store(), tenant);
             let loaded = Loaded::of(&mut rows, what, now).await?;
             // This is the last read. Whoever answered the same request wrote its receipt together
             // with the rows above, so what it changed there never looks like somebody else's work.
@@ -542,7 +577,7 @@ impl Bots {
                 None => None,
             };
             if receipt.is_none() {
-                still(&*self.store, tenant, basis).await?;
+                still(self.store(), tenant, basis).await?;
             }
             let command = loaded.command(what)?;
             let decision = match request {
@@ -574,16 +609,16 @@ impl Bots {
     }
 
     /// Starts the next turn of a thread in the commit that submits its run. A refusal writes
-    /// nothing, so a turn without room takes no slot and stays in [`Self::find`]. `request` makes
-    /// the content of the run, once it is certain which session the run gets.
+    /// nothing, so a turn without room takes no slot and stays in [`Self::find`]. `offer` makes the
+    /// content of the run, once it is certain which session the run gets.
     pub async fn start(
         &self,
         tenant: &TenantId,
         start: &Start,
-        request: &(dyn Fn(&Plan) -> String + Send + Sync),
+        offer: &(dyn Fn(&Plan) -> Result<WireOffer, StoreError> + Send + Sync),
         now: u64,
     ) -> Result<Started, Error> {
-        let started = self.try_start(tenant, start, request, now).await;
+        let started = self.try_start(tenant, start, offer, now).await;
         if let Err(Error::IdTaken | Error::Refused(Refusal::ThreadBusy)) = started {
             // Another Host can have made this very start after the reads.
             let work = self.get::<Work>(tenant, start.run.as_str()).await?;
@@ -598,11 +633,11 @@ impl Bots {
         &self,
         tenant: &TenantId,
         start: &Start,
-        request: &(dyn Fn(&Plan) -> String + Send + Sync),
+        offer: &(dyn Fn(&Plan) -> Result<WireOffer, StoreError> + Send + Sync),
         now: u64,
     ) -> Result<Started, Error> {
         for _ in 0..MAX_CONFLICTS {
-            let mut rows = Rows::new(&*self.store, tenant);
+            let mut rows = Rows::new(self.store(), tenant);
             let thread: Thread = rows.need(start.thread.as_str()).await?;
             // The run is read after its thread: see the receipt in `execute`.
             if let Some(work) = rows.read::<Work>(start.run.as_str()).await? {
@@ -612,7 +647,7 @@ impl Bots {
                     Err(Error::IdTaken)
                 };
             }
-            still(&*self.store, tenant, &start.basis).await?;
+            still(self.store(), tenant, &start.basis).await?;
             let Some(next) = thread.next() else {
                 return Err(match thread.running() {
                     Some(_) => Refusal::ThreadBusy.into(),
@@ -624,7 +659,7 @@ impl Bots {
             let workers = rows.workers(&thread).await?;
             let device = rows.slots(SlotsOf::Device(start.device.clone())).await?;
             let submission = submission(&thread, &start.device, &start.run, start.wait)?;
-            let queue = self.store.queue(tenant, &submission.queue_key()).await?;
+            let queue = self.store().queue(tenant, &submission.queue_key()).await?;
             let queue_taken = queue.is_some_and(|queue| queue.value.holder.is_some());
             if queue_taken && !thread.is_main() {
                 // Somebody else submitted a run for this thread.
@@ -659,15 +694,16 @@ impl Bots {
                 }
                 continue;
             };
-            let request = request(&begin.session);
+            let offer = offer(&begin.session)?;
             rows.put(&begin.work(&thread, &start.owner))?;
             let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
-            let step = Step::Submit(submission, request);
-            match apply(&*self.store, tenant, step, now, &join).await {
+            let step = Step::Submit(Box::new(new_run(submission, offer)));
+            match self.runs.apply(tenant, step, now, &join).await {
                 Ok(Applied::Committed) => return Ok(Started::Run),
                 // The run exists without a turn, so it is not one of a thread.
                 Ok(Applied::Replayed) | Err(RunError::IdReused) => return Err(Error::IdTaken),
-                Err(RunError::JoinRefused(Outrun)) => {}
+                Err(RunError::JoinRefused(Refused::Join(Outrun))) => {}
+                Err(RunError::JoinRefused(Refused::Blob(unknown))) => return Err(unknown.into()),
                 Err(RunError::NotFound) => return Err(Error::NotFound),
                 Err(RunError::Refused(refusal)) => return Err(refusal.into()),
                 Err(RunError::Store(error)) => return Err(error.into()),
@@ -676,29 +712,9 @@ impl Bots {
         Err(StoreError::Conflict.into())
     }
 
-    /// Takes one step of any run, together with what follows from it for the turn of the run.
-    /// `heard` counts only when this step ends the run. A step that submits belongs to a product;
-    /// the runs of threads come from [`Self::start`].
-    pub async fn step(
-        &self,
-        tenant: &TenantId,
-        step: Step,
-        heard: Option<Heard>,
-        now: u64,
-    ) -> Result<Applied, Error> {
-        let join = Follow {
-            store: &*self.store,
-            tenant,
-            claims: matches!(step, Step::Report(_, attempt::Command::Claim { .. })),
-            heard,
-            now,
-        };
-        Ok(apply(&*self.store, tenant, step, now, &join).await?)
-    }
-
     /// `false` after a lost race.
-    async fn write(&self, tenant: &TenantId, joined: Joined) -> Result<bool, StoreError> {
-        match write_rows(&*self.store, tenant, joined.checks, joined.rows).await {
+    async fn write(&self, tenant: &TenantId, joined: Added) -> Result<bool, StoreError> {
+        match write_rows(self.store(), tenant, joined.checks, joined.rows).await {
             Ok(()) => Ok(true),
             Err(StoreError::Conflict) => Ok(false),
             Err(error) => Err(error),
@@ -1124,6 +1140,17 @@ fn submission(
     })
 }
 
+fn new_run(submission: Submission, offer: WireOffer) -> NewRun {
+    NewRun {
+        run: submission.id,
+        installation: submission.installation,
+        offer,
+        home: submission.home,
+        wait: submission.wait,
+        retry: submission.retry,
+    }
+}
+
 impl Begin {
     fn work(&self, thread: &Thread, owner: &PersonId) -> Work {
         Work {
@@ -1137,7 +1164,7 @@ impl Begin {
 
 /// The rows of a start, decided before its run was submitted. They fit only once: after a lost
 /// race, or when another run took the queue in the meantime, the caller decides again.
-struct Prepared(Mutex<Option<Joined>>);
+struct Prepared(Mutex<Option<Added>>);
 
 struct Outrun;
 
@@ -1145,46 +1172,89 @@ struct Outrun;
 impl Join for Prepared {
     type Refusal = Outrun;
 
-    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Outrun>> {
+    async fn join(&self, change: &Change) -> Result<Added, JoinError<Outrun>> {
         let rows = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let waits = change.runs.iter().any(|run| run.queued_at().is_some());
         rows.filter(|_| !waits).ok_or(JoinError::Refused(Outrun))
     }
 }
 
-/// Tells a thread what happened to its run.
-struct Follow<'a> {
-    store: &'a dyn RunStore,
-    tenant: &'a TenantId,
-    /// The step is the claim of an attempt. The kernel accepted it, or this would not be asked.
-    claims: bool,
-    heard: Option<Heard>,
-    now: u64,
+/// Tells the rest what happened to a run, whoever changed it: its thread, or the slots of its
+/// device when no thread has it. A [`Follower`](byok_host::runs::Follower) calls this for every
+/// step.
+pub async fn follow(step: Followed<'_>, listener: &dyn Listener) -> Result<Added, Error> {
+    for _ in 0..MAX_CONFLICTS {
+        match (Follow { step, listener }).follow().await {
+            // Something changed that the listener had read.
+            Err(Error::Outdated) => {}
+            done => return done,
+        }
+    }
+    Err(StoreError::Conflict.into())
 }
 
-#[async_trait]
-impl Join for Follow<'_> {
-    type Refusal = Error;
-
-    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Error>> {
-        self.follow(change).await.map_err(JoinError::Refused)
-    }
+struct Follow<'a> {
+    step: Followed<'a>,
+    listener: &'a dyn Listener,
 }
 
 impl Follow<'_> {
-    async fn follow(&self, change: &Change) -> Result<Joined, Error> {
-        let told = |run: &&Run| self.claims || run.conclusion().is_some();
-        // The other run of a change can only be the next one in the queue, which just starts.
-        let Some(run) = change.runs.iter().find(told) else {
-            return Ok(Joined::default());
-        };
-        let mut rows = Rows::new(self.store, self.tenant);
-        let Some(work) = rows.read::<Work>(run.id().as_str()).await? else {
-            return Ok(Joined::default());
-        };
+    async fn follow(&self) -> Result<Added, Error> {
+        let Followed {
+            store,
+            tenant,
+            step,
+            change,
+            added,
+            ..
+        } = self.step;
+        let mut rows = Rows::new(store, tenant);
+        // The kernel accepted the claim, or this would not be asked.
+        let claims = matches!(step, runs::Step::Report(_, attempt::Command::Claim { .. }));
+        let mut of_thread = None;
+        let mut others = Vec::new();
+        for run in &change.runs {
+            let work = Work::name(run.id());
+            // A start writes this row in the same commit.
+            if added.rows.iter().any(|row| work.is(row)) {
+                continue;
+            }
+            match rows.read::<Work>(&work.key).await? {
+                Some(work) if claims || run.conclusion().is_some() => {
+                    // One step tells something about one run. The other one of a change can only
+                    // be the next in the queue, which just starts.
+                    of_thread.get_or_insert((run, work));
+                }
+                Some(_) => {}
+                None => others.push(run),
+            }
+        }
+        let mut work = Vec::new();
+        if let Some((run, of)) = of_thread {
+            work = self.turn(&mut rows, run, &of).await?;
+        }
+        for run in others {
+            hold(&mut rows, run).await?;
+        }
+        Ok(Added {
+            work,
+            ..rows.finish(&[])
+        })
+    }
+
+    /// Tells a thread about its run, and gives the run that repeats a turn.
+    async fn turn(
+        &self,
+        rows: &mut Rows<'_>,
+        run: &Run,
+        work: &Work,
+    ) -> Result<Vec<NewRun>, Error> {
+        let Followed {
+            store, tenant, now, ..
+        } = self.step;
         let thread: Thread = rows.need(work.thread.as_str()).await?;
         let Some(running) = thread.running().filter(|it| it.run == *run.id()) else {
-            return Ok(Joined::default());
+            return Ok(Vec::new());
         };
         let root: Root = rows.need(running.root.as_str()).await?;
         let Some(conclusion) = run.conclusion() else {
@@ -1193,33 +1263,44 @@ impl Follow<'_> {
                 root: &root,
                 run: work.run.clone(),
             };
-            let decision = decide(command, self.now)?;
-            return self.finish(rows, &[], &thread, &work.owner, decision);
+            let decision = decide(command, now)?;
+            return finish(rows, None, &thread, &work.owner, decision, now);
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
         let turn: Turn = rows.need(running.turn.as_str()).await?;
         let workers = rows.workers(&thread).await?;
         let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
-        let report = report(conclusion, self.heard.as_ref(), running);
-        let rules = asked(&mut rows, &report, &work.owner, bot.id()).await?;
+        let (heard, said) = self
+            .listener
+            .heard(Ended {
+                step: self.step,
+                bot: &bot,
+                thread: &thread,
+                running,
+                turn: &turn,
+                conclusion,
+            })
+            .await?;
+        rows.add(said);
+        let heard = heard.as_ref();
+        let report = report(conclusion, heard, running);
+        let rules = asked(rows, &report, &work.owner, bot.id()).await?;
         let nothing = Offered {
             providers: Vec::new(),
             limits: Limits::DEFAULT,
             basis: Vec::new(),
         };
-        let offered = match &self.heard {
+        let offered = match heard {
             Some(Heard::Ended { offered, .. }) => offered,
             Some(Heard::SessionLost { .. }) | None => &nothing,
         };
-        let touched = Touched::by(&mut rows, &report, &thread).await?;
+        let touched = Touched::by(rows, &report, &thread).await?;
         // Only what the Bot does by itself depends on these rows, and the end of a run must not
         // fail for more.
-        let basis = if touched.nothing {
-            &[]
-        } else {
-            still(self.store, self.tenant, &offered.basis).await?;
-            &offered.basis[..]
-        };
+        if !touched.nothing {
+            still(store, tenant, &offered.basis).await?;
+            rows.depend_on(&offered.basis);
+        }
         let reach = Reach {
             threads: &touched.threads,
             active: touched.active,
@@ -1239,40 +1320,58 @@ impl Follow<'_> {
             reach: &reach,
             report,
         };
-        let decision = decide(command, self.now)?;
-        self.finish(rows, basis, &thread, &work.owner, decision)
+        let decision = decide(command, now)?;
+        finish(rows, heard, &thread, &work.owner, decision, now)
     }
+}
 
-    fn finish(
-        &self,
-        mut rows: Rows<'_>,
-        basis: &[RowCheck],
-        thread: &Thread,
-        owner: &PersonId,
-        decision: Decision,
-    ) -> Result<Joined, Error> {
-        let Decision::Commit {
-            rows: changed,
-            effects,
-            ..
-        } = decision
-        else {
-            return Ok(Joined::default());
-        };
-        let begin = rows.decided(changed, effects, self.now)?;
-        let mut submissions = Vec::new();
-        if let (Some(begin), Some(Heard::SessionLost { request, wait, .. }), Some(running)) =
-            (begin, &self.heard, thread.running())
-        {
-            rows.put(&begin.work(thread, owner))?;
-            let submission = submission(thread, &running.device, &begin.run, *wait)?;
-            submissions.push((submission, request.clone()));
-        }
-        Ok(Joined {
-            submissions,
-            ..rows.finish(basis)
-        })
+/// Lets a run without a thread take the room of its device while it is there. It never waits for
+/// room: the product decides when it submits one.
+async fn hold(rows: &mut Rows<'_>, run: &Run) -> Result<(), Error> {
+    let offered = run.attempts().next().is_some();
+    if !offered {
+        return Ok(());
     }
+    let device = run.submission().installation.clone();
+    // The end of a turn can have changed the same row.
+    let slots = rows.slots(SlotsOf::Device(device)).await?;
+    let next = if run.conclusion().is_some() {
+        Some(slots.free(run.id().clone()))
+    } else {
+        slots.take(run.id().clone(), usize::MAX)
+    };
+    match next {
+        Some(next) if next != slots => Ok(rows.replace(&next)?),
+        Some(_) | None => Ok(()),
+    }
+}
+
+fn finish(
+    rows: &mut Rows<'_>,
+    heard: Option<&Heard>,
+    thread: &Thread,
+    owner: &PersonId,
+    decision: Decision,
+    now: u64,
+) -> Result<Vec<NewRun>, Error> {
+    let Decision::Commit {
+        rows: changed,
+        effects,
+        ..
+    } = decision
+    else {
+        return Ok(Vec::new());
+    };
+    let begin = rows.decided(changed, effects, now)?;
+    let mut work = Vec::new();
+    if let (Some(begin), Some(Heard::SessionLost { offer, wait, .. }), Some(running)) =
+        (begin, heard, thread.running())
+    {
+        rows.put(&begin.work(thread, owner))?;
+        let submission = submission(thread, &running.device, &begin.run, *wait)?;
+        work.push(new_run(submission, (**offer).clone()));
+    }
+    Ok(work)
 }
 
 /// What the Bot does by itself with a result can change these.

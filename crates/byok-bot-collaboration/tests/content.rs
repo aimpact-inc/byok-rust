@@ -1,45 +1,18 @@
 //! What an agent reads, and how its result becomes requests to the rules.
 #![allow(clippy::unwrap_used)]
 
+mod support;
+
 use byok_bot_collaboration::content::*;
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, ThreadId, TurnId};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::offer::{Instruction, Offer, SessionSelection};
 use byok_wire::v9::terminal::ResultDocument;
-use byok_wire::v9::{MessageType, Payload};
 use serde_json::json;
 
-/// The target and the policy of a product.
 fn sample(model: &str, policy: &str) -> Offer {
-    let limit = json!(1024);
-    let offer = json!({
-        "instruction": "",
-        "agentRef": {"agentId": "bot", "profileRevision": "1"},
-        "session": {"mode": "fresh"},
-        "target": {
-            "lane": "harness",
-            "harnessId": "codex",
-            "selection": {"mode": "subscription", "modelId": model},
-        },
-        "egressPolicy": {
-            "policyRevision": policy,
-            "activity": {"delivery": "latest-value", "maxCoalesceMs": limit, "maxEventBytes": limit},
-            "reliable": {
-                "maxPendingEventsPerAgent": limit,
-                "maxPendingBytesPerAgent": limit,
-                "maxPendingBytesPerTenant": limit,
-            },
-            "transfers": {
-                "workspace": "disabled", "transcript": "disabled", "artifact": "disabled",
-            },
-        },
-    });
-    let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string()).unwrap();
-    let Payload::TaskOffer(offer) = offer else {
-        panic!()
-    };
-    *offer
+    support::offer("", model, policy)
 }
 
 fn opening(role: Role) -> Opening {
