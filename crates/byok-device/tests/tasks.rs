@@ -567,13 +567,14 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         json!({ "type": "progress", "text": "Let me look." })
     );
     assert_eq!(events[1..3], [used, result]);
-    let usage = json!({
+    let first = json!({ "type": "usage", "inputTokens": 5, "outputTokens": 1 });
+    let last = json!({
         "type": "usage", "inputTokens": 30, "cachedInputTokens": 20, "outputTokens": 4,
     });
-    assert_eq!(events[7], usage);
-    assert_eq!(events[8]["text"], "Done.");
-    assert_eq!(events[9], json!({ "type": "turn_end" }));
-    assert_eq!(events.len(), 10);
+    assert_eq!(events[7..9], [first, last]);
+    assert_eq!(events[9]["text"], "Done.");
+    assert_eq!(events[10], json!({ "type": "turn_end" }));
+    assert_eq!(events.len(), 11);
 
     let spilled = [
         (&events[3], "input", deep.len(), "nests"),
