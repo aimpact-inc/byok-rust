@@ -128,17 +128,16 @@ async fn systemd_keeps_the_device_running_until_it_may_rest() {
     assert!(killed.unwrap().success());
     let second = service.until_running(2).await;
     assert_ne!(first, second);
-    // It keeps the one that runs.
-    service.service("start");
-    assert_eq!(service.until_running(2).await, second);
-
     // The next one waits, and a person does not have to.
     let killed = Command::new("kill").args(["-KILL", &second]).status();
     assert!(killed.unwrap().success());
     let waits = || service.service("status").contains("It waits");
     service.until("the device waits", waits).await;
     service.service("start");
-    service.until_running(3).await;
+    let third = service.until_running(3).await;
+    // It keeps the one that runs.
+    service.service("start");
+    assert_eq!(service.until_running(3).await, third);
 
     service.service("stop");
     assert!(service.log().contains(" stopping"), "{}", service.log());
