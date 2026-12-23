@@ -90,6 +90,7 @@ fn attempt_name() -> String {
 
 /// The device as it is on main. A silent one is killed after 20 seconds.
 #[test]
+#[allow(clippy::zombie_processes)]
 fn probe() {
     let (mut silent, mut both) = (0, 0);
     for round in 0..40 {
