@@ -93,6 +93,7 @@ impl Admission for World {
             prompt: prompt.into(),
             host_approves: prompt == "tool",
             time_limit: None,
+            result: None,
         })
     }
 }

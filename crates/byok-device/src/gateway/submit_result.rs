@@ -18,8 +18,8 @@ const DESCRIPTION: &str = "Submit the structured outcome of this execution, at m
 
 const ACCEPTED: &str = "the outcome is accepted";
 
-/// Takes one result that follows the contract and the schema of the offer. It lives as long as the task and is lost
-/// with it: only the terminal of the task is a durable result.
+/// Takes one result that follows the contract and the schema of the offer. It lives as long as the
+/// task and is lost with it: only the terminal of the task is a durable result.
 #[derive(Debug)]
 pub struct SubmitResult {
     contract: Arc<ResultContract>,
@@ -36,6 +36,9 @@ enum State {
 }
 
 impl SubmitResult {
+    /// What an agent calls the tool.
+    pub const NAME: &str = "mcp__byokagentresult__submit_result";
+
     pub fn new(contract: ResultContract) -> Self {
         Self {
             contract: Arc::new(contract),

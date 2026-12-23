@@ -42,7 +42,7 @@ use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ProviderProfileRef;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::terminal::Complete;
+use byok_wire::v9::terminal::{Complete, PlainComplete};
 use byok_wire::v9::{Envelope, List, MessageType, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -346,7 +346,13 @@ impl Host {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
+        self.submit_with(run, prompt, json!({ "mode": "none" }))
+            .await;
+    }
+
+    async fn submit_with(&self, run: &str, prompt: &str, projection: Value) {
         let mut offer = offer_payload("agent-1");
+        offer["terminalProjection"] = projection;
         offer["instruction"] = prompt.into();
         offer["target"]["harnessId"] = self.agent.runtime.as_str().into();
         offer["target"]["selection"] = self.selection.clone();
@@ -420,6 +426,10 @@ impl Host {
 
     /// The Host has what the agent said.
     async fn assert_completed(&self, run: &str, answer: &str) {
+        assert_eq!(self.completed(run).await.summary, answer);
+    }
+
+    async fn completed(&self, run: &str) -> PlainComplete {
         let phase = self.phase(run).await;
         let run::Phase::Ended {
             conclusion: Conclusion::Completed { result },
@@ -437,8 +447,8 @@ impl Host {
         let Complete::Plain(complete) = *complete else {
             panic!("nothing is sealed")
         };
-        assert_eq!(complete.summary, answer);
         assert!(!complete.session_ref.is_empty());
+        complete
     }
 }
 
@@ -589,6 +599,21 @@ macro_rules! real_agent {
                 completes(&rig.stage, host, "[[say hi]]", "hi").await;
                 let keys = rig.model.asked().into_iter().map(|(key, _)| key);
                 assert_eq!(keys.collect::<Vec<_>>(), [real::OWN_KEY]);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            #[ignore = $why]
+            async fn a_result_document_comes_back_to_the_host() {
+                let (rig, host) = scene().await;
+                let projection = json!({
+                    "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+                });
+                host.submit_with(RUN, "[[ask]]", projection).await;
+                host.play(&rig.stage, |_| {}).await;
+                let document = host.completed(RUN).await.document.unwrap();
+                assert_eq!(document.json().to_text(), "{}");
+                let log = format!("{:?}", rig.model.asked());
+                assert!(log.contains("the outcome is accepted"), "{log}");
             }
 
             #[tokio::test(flavor = "multi_thread")]
