@@ -13,6 +13,7 @@ use byok_bot_collaboration::store::{Call, Error, Find, Intent, PassOn, Request};
 use byok_bot_collaboration::turns::{
     Approved, Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
+use byok_bot_collaboration::views::{UNCLEAR_MS, Views};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::{
     self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
@@ -29,6 +30,7 @@ use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::future::pending;
 use std::pin::Pin;
+use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::NoBlobs;
@@ -1029,6 +1031,18 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
     acted.unwrap();
     let ended = stage.ended(&card).await;
     assert!(matches!(ended, Some(ActionOutcome::Unknown { .. })));
+    let views = Views::new(stage.store());
+    let unclear = async |now| {
+        let (tenant, owner, bot) = (tenant(), owner(), BotId::new("bot").unwrap());
+        let page = views.unclear(&tenant, &owner, &bot, now, None, 9).await;
+        let bots = views.bots(&tenant, &owner, now, None, 9).await.unwrap();
+        let ids = page.unwrap().items.into_iter().map(|shown| shown.card.id);
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(bots.items[0].needs_you, !ids.is_empty());
+        ids
+    };
+    assert_eq!(unclear(stage.now).await, slice::from_ref(&card.id));
+    assert_eq!(unclear(stage.now + UNCLEAR_MS + 1).await, []);
     let next = stage.offer().await;
     assert!(next.text().contains("it may have happened"));
 
@@ -1040,6 +1054,7 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
         panic!()
     };
     assert!(matches!(later, Later::Learned { .. }));
+    assert_eq!(unclear(stage.now).await, []);
     stage.complete(&next, "I wait", "s2", None).await;
     assert!(stage.offers().await.is_empty());
 

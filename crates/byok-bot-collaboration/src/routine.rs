@@ -19,6 +19,11 @@ use byok_store::runs::{Place, RowChange, RunStore, WakingRow};
 
 const MAX_CONFLICTS: usize = 32;
 
+impl Routine {
+    /// The index of the routines of a Bot, the newest first.
+    pub(crate) const BOT: &'static str = "bot";
+}
+
 impl Record for Routine {
     const AREA: &'static str = "bot.routine";
 
@@ -28,7 +33,7 @@ impl Record for Routine {
 
     fn places(&self) -> Vec<Place> {
         vec![Place {
-            index: "bot".into(),
+            index: Self::BOT.into(),
             group: self.bot.to_string(),
             at: NEWEST_FIRST.saturating_sub(self.created_at),
         }]
@@ -133,7 +138,7 @@ impl Routines {
         bot: &BotId,
         limit: u32,
     ) -> Result<Vec<Routine>, StoreError> {
-        table::newest(self.store(), tenant, "bot", bot.as_str(), limit).await
+        table::newest(self.store(), tenant, Routine::BOT, bot.as_str(), limit).await
     }
 
     /// Makes a routine and its thread. Repeating the call changes nothing.
