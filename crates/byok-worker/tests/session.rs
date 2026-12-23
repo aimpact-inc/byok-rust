@@ -10,8 +10,9 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
-    ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    ControlError, Event, Evidence, FailureClass, Found, Launch, OpenError, Protocol, Provider,
+    ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, UnavailableCause, Verdict, open,
+    probe,
 };
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
@@ -127,27 +128,116 @@ async fn an_agent_that_cannot_run_is_not_available() {
             output_tokens: 1,
             cache_retention: None,
         });
-        for (executable, reason) in [
-            (None, "names no absolute executable"),
-            (Some(stage.path("nothing")), "does not exist"),
-            // Some other program.
-            (std::env::current_exe().ok(), descriptor.id.as_str()),
+        // Only a probe searches.
+        let refused = open(runtime, launch.clone()).await.map(drop);
+        assert_eq!(refused, Err(OpenError::Missing("executable".into())));
+        let other = std::env::current_exe().unwrap();
+        for (executable, cause) in [
+            (stage.path("nothing"), UnavailableCause::NotInstalled),
+            (other, UnavailableCause::Unrecognized),
         ] {
             let launch = Launch {
-                executable,
+                executable: Some(executable),
                 ..launch.clone()
             };
+            let found = probe(runtime, launch.clone()).await.map(drop);
+            let refused = open(runtime, launch).await.map(drop);
             // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
             // also be a pi that does not like its configuration.
-            let unknown = descriptor.provider && reason == descriptor.id.as_str();
-            let refused = open(runtime, launch).await.unwrap_err();
-            let (OpenError::Unavailable(why) | OpenError::Failed(why)) = &refused else {
+            if descriptor.provider && cause == UnavailableCause::Unrecognized {
+                assert_eq!(found, Ok(()));
+                assert!(matches!(refused, Err(OpenError::Failed(_))), "{refused:?}");
+                continue;
+            }
+            assert_eq!(found, refused);
+            let Err(OpenError::Unavailable(why)) = refused else {
                 panic!("{refused:?}");
             };
-            assert!(why.contains(reason), "{refused}");
-            let failed = matches!(&refused, OpenError::Failed(_));
-            assert_eq!(failed, unknown, "{refused}");
+            assert_eq!(why.cause, cause, "{why}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_probe_finds_the_agent_and_its_subscription() {
+    use std::os::unix::fs::symlink;
+    const AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/agent.sh");
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    let bin = stage.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    launch.env.insert("PATH".into(), path.into());
+    launch
+        .env
+        .insert("HOME".into(), stage.path("workspace").into());
+    let program = env!("CARGO_BIN_EXE_byok-worker").into();
+    let workers = Workers::open(program, &stage.path("records")).unwrap();
+    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
+
+    let unknown = |found: Result<Found, OpenError>| match found {
+        Err(OpenError::Unavailable(why)) => why.cause == UnavailableCause::Unrecognized,
+        _ => false,
+    };
+    for (id, version, plan, others, silent) in [
+        (
+            "codex",
+            "codex-cli 0.180.0",
+            r#"{"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#,
+            [
+                r#"{"id":1,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}"#,
+                // The configuration names another service.
+                r#"{"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":false}}"#,
+            ],
+            r#"{"id":1,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        ),
+        (
+            "claude",
+            "2.1.353 (Claude Code)",
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+            [
+                r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+                // A key goes first.
+                r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            ],
+            "error: unknown command",
+        ),
+    ] {
+        let of_agent = |runtime: &&WorkerRuntime| runtime.descriptor().id.as_str() == id;
+        let runtime = runtimes.iter().find(of_agent).unwrap();
+        let program = bin.join(id);
+        symlink(AGENT, &program).unwrap();
+        fs::write(bin.join("version"), version).unwrap();
+        let found = probe(runtime, launch.clone()).await.unwrap();
+        assert_eq!(found.executable, program);
+        assert!(version.contains(&found.version.unwrap()));
+
+        let subscription = Launch {
+            subscription: true,
+            ..launch.clone()
+        };
+        let account = bin.join("account");
+        fs::write(&account, plan).unwrap();
+        assert!(probe(runtime, subscription.clone()).await.is_ok());
+        for other in others {
+            fs::write(&account, other).unwrap();
+            let refused = probe(runtime, subscription.clone()).await;
+            let missing = OpenError::Missing("subscription".into());
+            assert_eq!(refused, Err(missing), "{other}");
+        }
+        fs::write(&account, silent).unwrap();
+        assert!(unknown(probe(runtime, subscription).await), "{silent}");
+
+        fs::write(bin.join("version"), version.replace(['1', '2'], "0")).unwrap();
+        let old = Launch {
+            executable: Some(program),
+            ..launch.clone()
+        };
+        let Err(OpenError::Unavailable(why)) = probe(runtime, old).await else {
+            panic!("an old agent was accepted");
+        };
+        assert_eq!(why.cause, UnavailableCause::TooOld, "{why}");
     }
 }
 
@@ -589,6 +679,7 @@ impl RawWorker {
             effort: None,
             instructions: None,
             provider: None,
+            subscription: false,
             resume: None,
             mcp_servers: Vec::new(),
             tool_gate,

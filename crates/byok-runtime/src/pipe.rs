@@ -15,7 +15,7 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, FileRoot, McpServer, OpenError, Provider, ProviderKey,
+    ControlError, Descriptor, Event, FileRoot, Found, McpServer, OpenError, Provider, ProviderKey,
     SessionRef, ToolCall, Verdict,
 };
 use byok_kernel::Executor;
@@ -62,6 +62,8 @@ impl Hello {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToWorker {
     Launch(Box<Launch>),
+    /// In place of a launch: tell whether it could start, and exit. The key is not in it.
+    Probe(Box<Launch>),
     Key(#[serde(with = "key")] ProviderKey),
     Call {
         id: u64,
@@ -83,6 +85,8 @@ pub enum ToWorker {
 pub enum ToDevice {
     /// What this worker can run.
     Runtimes(Vec<Descriptor>),
+    /// The answer to [`ToWorker::Probe`], and the last frame then.
+    Found(Found),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),
@@ -113,6 +117,7 @@ pub struct Launch {
     pub effort: Option<String>,
     pub instructions: Option<String>,
     pub provider: Option<Provider>,
+    pub subscription: bool,
     pub resume: Option<SessionRef>,
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,

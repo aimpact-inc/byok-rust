@@ -12,7 +12,7 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Launch, OpenError, Runtime, Session, SessionRef,
+    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
     StillRunning, ToolCall, ToolGate, Verdict,
 };
 use byok_worker::Driver;
@@ -80,6 +80,10 @@ struct Scripted {
 impl Runtime for Scripted {
     fn descriptor(&self) -> &Descriptor {
         self.runtime.descriptor()
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        self.runtime.probe(launch).await
     }
 
     async fn start(&self, mut launch: Launch) -> Result<Session, OpenError> {

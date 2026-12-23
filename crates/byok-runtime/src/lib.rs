@@ -39,6 +39,8 @@ pub struct Descriptor {
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
+    pub subscription: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -65,6 +67,9 @@ pub struct Launch {
     /// names the same text. Whatever changes, such as the date, belongs into a prompt.
     pub instructions: Option<String>,
     pub provider: Option<Provider>,
+    /// The agent must be signed in with a subscription of its user. Otherwise it does not start, so
+    /// that nothing goes to an account that pays by use.
+    pub subscription: bool,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
     pub mcp_servers: Vec<McpServer>,
@@ -296,6 +301,7 @@ pub enum Evidence {
 pub enum OpenError {
     #[error("the runtime cannot honor `{0}`")]
     Unsupported(String),
+    /// The launch does not name it, or the agent does not have it.
     #[error("the runtime needs `{0}`")]
     Missing(String),
     /// Another try cannot help. The session began with something that this launch does not have, such
@@ -303,12 +309,42 @@ pub enum OpenError {
     #[error("the session cannot be resumed: {0}")]
     NotResumable(String),
     #[error("the runtime is not available: {0}")]
-    Unavailable(String),
+    Unavailable(Unavailable),
     #[error("the runtime did not start: {0}")]
     Failed(String),
     /// The start failed, and what it had started may still run.
     #[error(transparent)]
     StillRunning(#[from] StillRunning),
+}
+
+/// Why the agent cannot run on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{reason}")]
+pub struct Unavailable {
+    pub cause: UnavailableCause,
+    /// May name a path of the user, so only the cause may leave the device.
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnavailableCause {
+    NotInstalled,
+    /// The system does not start it.
+    NotExecutable,
+    TooOld,
+    /// It did not answer in time. Another try can help.
+    TimedOut,
+    /// It gave another answer than the agent does.
+    Unrecognized,
+}
+
+/// The agent that a launch would start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    /// Absolute. It belongs into [`Launch::executable`].
+    #[serde(with = "pipe::path")]
+    pub executable: PathBuf,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -333,6 +369,10 @@ pub struct StillRunning(pub String);
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn descriptor(&self) -> &Descriptor;
+
+    /// Looks for the agent without starting a session or changing anything. Call [`probe`], which
+    /// first checks the launch against the descriptor.
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError>;
 
     /// Starts a session. Call [`open`], which first checks the launch against the descriptor.
     ///
@@ -364,7 +404,18 @@ pub struct Session {
 
 /// Starts a session, and refuses an option that the runtime would ignore or that it misses.
 pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, OpenError> {
-    let can = runtime.descriptor();
+    check(runtime.descriptor(), &launch)?;
+    runtime.start(launch).await
+}
+
+/// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without
+/// [`Launch::executable`] it searches where the user could have installed the agent.
+pub async fn probe(runtime: &dyn Runtime, launch: Launch) -> Result<Found, OpenError> {
+    check(runtime.descriptor(), &launch)?;
+    runtime.probe(launch).await
+}
+
+fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     for (requested, supported, option) in [
         (launch.resume.is_some(), can.resume, "resume"),
         (
@@ -391,6 +442,11 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             false,
             "model",
         ),
+        (
+            launch.subscription,
+            can.subscription && launch.provider_key.is_none(),
+            "subscription",
+        ),
     ] {
         if requested && !supported {
             return Err(OpenError::Unsupported(option.into()));
@@ -402,5 +458,5 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
     if launch.file_scope.is_some() && launch.tool_gate.is_none() {
         return Err(OpenError::Missing("tool_gate".into()));
     }
-    runtime.start(launch).await
+    Ok(())
 }
