@@ -78,15 +78,15 @@ id! {
     /// Runs that only read the home of their Agent and must follow each other, for example those of
     /// one conversation. The caller chooses it.
     Lane <= 128 bytes;
-    /// One dispatch of work to one installation. Wire v9 calls it `taskId`,
-    /// and does not limit it.
+    /// One dispatch of work to one installation. Wire v9 calls it `taskId`, and
+    /// does not limit it.
     AttemptId;
     /// The runtime that claimed an attempt, for example `codex`.
     Executor <= 128 bytes;
     /// Digest of content that is stored elsewhere: at most `sha256:` and 64 digits.
     Digest <= 71 bytes;
-    /// One question of a runtime to the Host, unique within its attempt. Wire v9 does not
-    /// limit it.
+    /// One question of a runtime to the Host, unique within its attempt. Wire v9 does not limit
+    /// it.
     ApprovalId;
 }
 
