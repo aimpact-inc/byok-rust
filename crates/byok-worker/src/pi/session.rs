@@ -841,6 +841,7 @@ mod tests {
                 effort: None,
                 instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
                 mcp_servers: Vec::new(),
