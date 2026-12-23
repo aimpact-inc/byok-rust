@@ -721,10 +721,6 @@ async fn a_cancellation_ends_the_task_even_when_its_reason_cannot_be_read() {
 
 #[tokio::test(start_paused = true)]
 async fn what_this_device_cannot_do_is_declined_with_a_code() {
-    let blob = json!({
-        "blobId": "b", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
-        "contentType": "image/png",
-    });
     let sealing = |categories: &[&str]| {
         json!({
             "scopeId": id(1), "epoch": 1, "categories": categories,
