@@ -1424,6 +1424,71 @@ async fn threads_that_end_together_cost_the_main_thread_one_turn() {
     assert_eq!(main.unwrap().queue().len(), 1);
 }
 
+/// The owner cancels the second of two turns that the main thread handed to one thread.
+#[tokio::test]
+async fn a_result_is_told_when_the_work_after_it_is_cancelled() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    let deeds = vec![hands_out("a", "a1"), tells("a", "a2")];
+    assert_eq!(directs(&bots, "m1", "m1.1", deeds).await, []);
+    for what in [
+        Do::Start(start("a", "a1", "a1")),
+        claim("a1.1"),
+        complete("a1.1", "a"),
+    ] {
+        act(&bots, what, 1).await.unwrap();
+    }
+    assert_eq!(bots.reports_due(u64::MAX, None, 9).await.unwrap().len(), 0);
+    let cancel = Intent::CancelTurn {
+        thread: thread("a"),
+        turn: turn("a2"),
+    };
+    call(&bots, None, cancel, 2).await.unwrap();
+    let at = 2 + REPORT_MS;
+    call(&bots, None, news("m1", "n1"), at).await.unwrap();
+    let told = bots.turn(&tenant(), &turn("n1")).await.unwrap().unwrap();
+    assert_eq!(
+        told.source,
+        Source::Reports {
+            of: vec![turn("a1")]
+        }
+    );
+}
+
+/// The turn with the news waits since before a stop of the Bot, so it takes no more of them.
+#[tokio::test]
+async fn a_report_needs_a_free_id_when_the_last_one_is_too_old() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    let deeds = vec![hands_out("a", "a1")];
+    assert_eq!(directs(&bots, "m1", "m1.1", deeds).await, []);
+    let later = 1 + DEFAULT_AFTER;
+    let expire = Intent::ExpireQuestion {
+        question: QuestionId::new("q1").unwrap(),
+        new: turn("a2"),
+    };
+    for (what, now) in [
+        (Do::Start(start("a", "a1", "a1")), 1),
+        (claim("a1.1"), 1),
+        (ask("a1.1", "a", vec![question("q1")]), 1),
+        (Do::Call(None, news("m1", "n1")), 1 + REPORT_MS),
+        (standing("stop", Standing::Suspended), 2 + REPORT_MS),
+        (standing("go", Standing::Active), 3 + REPORT_MS),
+        (Do::Call(None, expire), later),
+        (Do::Start(start("a", "a2", "a2")), later),
+        (claim("a2.1"), later),
+        (complete("a2.1", "a"), later),
+    ] {
+        act(&bots, what, now).await.unwrap();
+    }
+    let taken = call(&bots, None, news("m1", "a1"), later + REPORT_MS).await;
+    assert!(matches!(taken, Err(Error::IdTaken)), "{taken:?}");
+    let told = call(&bots, None, news("m1", "n2"), later + REPORT_MS).await;
+    assert_eq!(told.unwrap(), Reply::Turn(turn("n2")));
+}
+
 #[tokio::test]
 async fn one_effect_that_nobody_can_read_does_not_hide_the_others() {
     let dir = TempDir::new().unwrap();

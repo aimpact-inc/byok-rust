@@ -5,6 +5,7 @@
 //! [`Thread::status`] need this one row, however long the conversation is.
 
 use super::card::{CardEnd, Lost, NotRun, Step, stop};
+use super::report::Untold;
 use super::turn::{Authority, Ending, Failure, Quota, Source, Turn, TurnEnd};
 use super::{
     ASKS_MAX, Ask, Bot, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
@@ -12,6 +13,7 @@ use super::{
 use crate::{BotId, CardId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Turns that can wait in one thread, together with the open asks: the end of an ask becomes a
 /// turn. It bounds the rows of every command.
@@ -45,6 +47,8 @@ pub struct Thread {
     /// Since when the thread can have been idle. A thread in which no turn has ended has no
     /// time.
     quiet_since: Option<u64>,
+    /// Each of them has work for its root here, and the limits of a root bound that.
+    pub(super) untold: Vec<Untold>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -356,6 +360,7 @@ impl Thread {
             running: None,
             last: None,
             quiet_since: None,
+            untold: Vec::new(),
         }
     }
 
@@ -419,6 +424,12 @@ impl Thread {
             State::Open(open) => &open.asks,
             State::Closed { .. } => &[],
         }
+    }
+
+    /// The roots with results that the main thread has not heard of. A command that can end their
+    /// work needs their rows.
+    pub fn untold_roots(&self) -> BTreeSet<&TurnId> {
+        self.untold.iter().map(|it| &it.root).collect()
     }
 
     /// When the first open question takes its default answer. While the Bot is stopped it does
@@ -822,6 +833,7 @@ impl Thread {
     /// Ends everything from before the stop of the Bot that no device works on.
     pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
         let old = |queued: &Queued| bot.has_stopped_since(queued.since);
+        self.untold.retain(|it| !bot.has_stopped_since(it.at));
         let ended = self.drain_if(old, now).unwrap_or_default();
         let offered = self
             .running

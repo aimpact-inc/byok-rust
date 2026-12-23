@@ -816,6 +816,8 @@ struct Loaded {
     said_end: Option<TurnEnd>,
     said_in: Option<Thread>,
     root: Option<Root>,
+    /// Of [`Thread::untold_roots`].
+    roots: Vec<Root>,
     card: Option<Card>,
     card_end: Option<CardEnd>,
     question: Option<Question>,
@@ -888,8 +890,7 @@ impl Loaded {
                 let reports = root.reports().ok_or(Refusal::NotDue)?;
                 let bot: Bot = rows.need(reports.bot.as_str()).await?;
                 let main: Thread = rows.need(bot.main().as_str()).await?;
-                let waits = |id: &&TurnId| main.queue().iter().any(|it| it.turn == **id);
-                match root.told_in().filter(waits) {
+                match root.takes_news(&bot, &main) {
                     Some(id) => loaded.joinable = rows.read(id.as_str()).await?,
                     None => rows.new_row::<Turn>(new.as_str()).await?,
                 }
@@ -900,8 +901,14 @@ impl Loaded {
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
             | Intent::CancelTurn { thread, .. }
-            | Intent::CloseThread { thread, .. }
-            | Intent::CloseIdleThread { thread, .. }
+            | Intent::CloseThread { thread, .. } => {
+                let thread: Thread = rows.need(thread.as_str()).await?;
+                for root in thread.untold_roots() {
+                    loaded.roots.push(rows.need(root.as_str()).await?);
+                }
+                loaded.thread = Some(thread);
+            }
+            Intent::CloseIdleThread { thread, .. }
             | Intent::ReopenThread { thread }
             | Intent::RenameThread { thread, .. }
             | Intent::ViewThread { thread, .. }
@@ -1174,15 +1181,18 @@ impl Loaded {
                 thread: the_thread()?,
             },
             Intent::Block { turn, reason, .. } => Command::Block {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
                 reason: reason.clone(),
             },
             Intent::CancelTurn { turn, .. } => Command::CancelTurn {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
             },
             Intent::CloseThread { routine_active, .. } => Command::CloseThread {
+                roots: &self.roots,
                 thread: the_thread()?,
                 routine_active: *routine_active,
             },

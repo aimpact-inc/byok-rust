@@ -317,6 +317,7 @@ impl World {
                 run: self.working.as_ref().unwrap().0.clone(),
             },
             Step::Block => Command::Block {
+                roots: &[],
                 thread,
                 turn: thread.next().ok_or(Refusal::NothingToStart)?.turn.clone(),
                 reason: "no model".into(),
@@ -327,10 +328,12 @@ impl World {
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
             Step::Stopped => ended(Outcome::Cancelled, false),
             Step::Cancel(turn) => Command::CancelTurn {
+                roots: &[],
                 thread,
                 turn: turn.clone(),
             },
             Step::Close => Command::CloseThread {
+                roots: &[],
                 thread,
                 routine_active: false,
             },

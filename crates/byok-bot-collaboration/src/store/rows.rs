@@ -3,8 +3,8 @@
 use super::Error;
 use crate::rules::{
     ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Reactions, Receipt, Reports, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread,
-    Turn, TurnEnd,
+    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn,
+    TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
@@ -262,7 +262,7 @@ impl Record for Root {
     }
 
     fn wake(&self) -> Option<u64> {
-        self.reports().map(Reports::due_at)
+        self.reports().map(|reports| reports.due_at)
     }
 }
 
