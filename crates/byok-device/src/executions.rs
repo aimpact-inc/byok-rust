@@ -447,7 +447,7 @@ impl Task {
                         });
                     }
                 }
-                Effect::RefuseSteer => shared.outbox.send(&at.attempt, Outgoing::RefuseSteer),
+                Effect::RefuseSteer(_) => shared.outbox.send(&at.attempt, Outgoing::RefuseSteer),
             }
         }
     }

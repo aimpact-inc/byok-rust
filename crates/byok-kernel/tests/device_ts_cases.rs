@@ -65,8 +65,8 @@ const NOT_PORTED: &[NotPorted] = &[
     NotPorted {
         events: &["steer.failed"],
         count: 12,
-        owner: "M2-3b",
-        why: "It changes nothing. The device does not acknowledge a steer that failed.",
+        owner: "M2-3a",
+        why: "It changes nothing. The device refuses the steer and acknowledges it.",
     },
     NotPorted {
         events: &[
@@ -510,7 +510,7 @@ fn observe(before: Option<&Execution>, decision: &Decision) -> Observed {
             | Effect::Send(Message::Settle { .. })
             | Effect::RevokeTools
             | Effect::StopWorker
-            | Effect::RefuseSteer => None,
+            | Effect::RefuseSteer(_) => None,
         })
         .collect();
     Observed {
