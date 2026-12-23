@@ -3,10 +3,11 @@
 
 use async_trait::async_trait;
 use byok_bot_collaboration::store::Bots;
-use byok_host::runs::Runs;
+use byok_host::runs::{Home, Runs};
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
 use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version};
+use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::json;
@@ -77,5 +78,20 @@ impl BlobStore for NoBlobs {
         _: usize,
     ) -> Result<Option<Unchecked>, BlobError> {
         unreachable!()
+    }
+}
+
+/// What a device says about the introduction of a Bot.
+pub fn answer(
+    home: &Home,
+    tenant: &TenantId,
+    outcome: HomeProjectionOutcome,
+) -> HomeProjectionCompletion {
+    let asked = home.message(tenant).unwrap();
+    HomeProjectionCompletion {
+        request_id: asked.request_id,
+        agent_ref: asked.agent_ref,
+        projection_hash: asked.projection_hash,
+        outcome,
     }
 }

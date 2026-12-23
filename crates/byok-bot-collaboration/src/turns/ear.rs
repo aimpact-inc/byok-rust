@@ -16,7 +16,7 @@ use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::{NotOffered, Registry};
-use byok_host::runs::{Added, Followed, Follower};
+use byok_host::runs::{Added, Followed, Follower, Home};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RunStore};
@@ -40,7 +40,7 @@ pub struct Profile {
     /// The one person who talks with it, and who answers what it asks. It never changes.
     pub owner: PersonId,
     pub name: String,
-    /// See [`Opening::instructions`].
+    /// What the owner and the product always want from this Bot.
     pub instructions: String,
 }
 
@@ -172,7 +172,6 @@ pub(super) async fn answers(
 /// What the message of a turn is made of.
 pub(super) struct Context {
     pub profile: Profile,
-    revision: u64,
     role: Role,
     /// `None` when this version cannot say it.
     pub request: Option<String>,
@@ -189,10 +188,9 @@ impl Context {
         thread: &Thread,
         turn: &Turn,
     ) -> Result<Self, StoreError> {
-        let (profile, revision) = load(store, tenant, thread.bot().as_str()).await?;
-        let (Some(profile), Some(revision)) = (profile, revision) else {
-            return Err(StoreError::Backend("a Bot without a profile".into()));
-        };
+        let (profile, _) = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
+        let profile =
+            profile.ok_or_else(|| StoreError::Backend("a Bot without a profile".into()))?;
         let cause = match &turn.source {
             Source::Answer { question } => {
                 let (text, _) = load(store, tenant, question.as_str()).await?;
@@ -237,7 +235,6 @@ impl Context {
         });
         Ok(Self {
             profile,
-            revision,
             role: if thread.is_main() {
                 Role::Main
             } else {
@@ -281,22 +278,20 @@ impl Context {
         Opening {
             bot: self.profile.bot.clone(),
             role: self.role,
-            name: self.profile.name.clone(),
-            instructions: self.profile.instructions.clone(),
             target: target.clone(),
             toolsets: toolsets.clone(),
             tools_version,
             actions,
         }
     }
+}
 
-    pub fn envelope(&self, egress: EgressPolicy) -> Result<Envelope, StoreError> {
-        let revision = AgentProfileRevision::new(self.revision.to_string());
-        Ok(Envelope {
-            profile_revision: revision.map_err(backend)?,
-            egress,
-        })
-    }
+pub(super) fn envelope(home: &Home, egress: EgressPolicy) -> Result<Envelope, StoreError> {
+    let revision = AgentProfileRevision::new(home.revision().to_string());
+    Ok(Envelope {
+        profile_revision: revision.map_err(backend)?,
+        egress,
+    })
 }
 
 async fn load_card(
@@ -342,6 +337,16 @@ pub(super) struct Ear {
 impl Follower for Ear {
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError> {
         Ok(store::follow(step, self).await?)
+    }
+
+    async fn home(
+        &self,
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        home: &Home,
+        now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        store::introduced(store, tenant, home, now).await
     }
 }
 
@@ -518,6 +523,12 @@ impl Ear {
         let terms = before.terms();
         let egress = terms.egress_policy.clone();
         let egress = egress.ok_or_else(|| StoreError::Backend("not an offer of a Bot".into()))?;
+        // The device declines also when it got another introduction since the offer.
+        let agent = store::agent(ended.bot.id())?;
+        let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
+        let Some((home, _)) = home else {
+            return Ok(None);
+        };
         let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
         let (told, _) = load::<Told>(store, tenant, ended.thread.id().as_str()).await?;
         let actions = told.map(|told| told.actions).unwrap_or_default();
@@ -530,12 +541,7 @@ impl Ear {
         let (target, toolsets) = (&terms.target, &terms.required_toolsets);
         let opening = context.opening(target, toolsets, String::new(), actions);
         let plan = Plan::Fresh { reset: None };
-        let offer = opening.offer(
-            &plan,
-            &context.earlier,
-            &message,
-            &context.envelope(egress)?,
-        );
+        let offer = opening.offer(&plan, &context.earlier, &message, &envelope(&home, egress)?);
         let Ok(offer) = offer else { return Ok(None) };
         let run = change
             .runs
@@ -684,7 +690,9 @@ fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
         Some(DeclineCode::RuntimeUnavailable) => {
             matches!(cause, Some(RuntimeUnavailableCause::ProbeFailed))
         }
-        Some(_) | None => false,
+        // It has another introduction of the Bot than the session, or no such session.
+        None => details.retryable == Some(false),
+        Some(_) => false,
     };
     is_lost && matches!(ended.running.session, Plan::Resume { .. })
 }

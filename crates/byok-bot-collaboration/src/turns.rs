@@ -14,20 +14,20 @@ mod ear;
 pub use acts::Approved;
 pub use ear::{Answer, Profile};
 
-use crate::content::{Account, Model, name};
+use crate::content::{self, Account, Model, name};
 use crate::routine;
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
 use crate::store::rows::{Record as _, change};
-use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
+use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started, agent};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
 use async_trait::async_trait;
 use byok_host::extensions::{Actions, Registry};
 use byok_host::http::Environment;
-use byok_host::runs::Runs;
+use byok_host::runs::{Home, HomeError, Runs};
 use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
@@ -49,6 +49,9 @@ const TAKE_MS: u64 = 60 * 1000;
 /// [`Actions`] look for the end of an action themselves when its time is over. That end is worth more
 /// than a card that says that nobody knows.
 const GRACE_MS: u64 = 60 * 1000;
+/// The pause before a device gets an introduction again that it refused. It ends a loop with a device
+/// that refuses every one.
+const ASK_AGAIN_MS: u64 = 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long something waits that cannot happen now for a reason that no row tells.
 const LATER_MS: u64 = 60 * 60 * 1000;
@@ -79,9 +82,7 @@ pub enum Placed {
 #[derive(Clone, Debug)]
 pub struct Place {
     pub device: InstallationId,
-    /// How many runs of Bots the device takes at once. One place is kept for main threads, so with
-    /// less than two no other thread ever starts.
-    pub device_limit: usize,
+    pub device_limit: DeviceLimit,
     pub provider: String,
     pub runtime: String,
     pub account: SignIn,
@@ -95,10 +96,30 @@ pub struct Place {
     pub actions: Vec<String>,
     pub egress: EgressPolicy,
     pub limits: Limits,
-    /// How long the device has to take the run.
+    /// How long the device has to take the introduction of the Bot, and then the run.
     pub wait: u64,
     /// See [`Call::basis`].
     pub basis: Vec<RowCheck>,
+}
+
+/// How many runs of Bots a device takes at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceLimit(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a device takes at least 2 runs of Bots at once, not {0}: one place is kept for main threads"
+)]
+pub struct TooFew(pub usize);
+
+impl DeviceLimit {
+    /// With less than two no other thread than the main one would ever start.
+    pub fn new(limit: usize) -> Result<Self, TooFew> {
+        if limit < 2 {
+            return Err(TooFew(limit));
+        }
+        Ok(Self(limit))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -248,6 +269,18 @@ impl Turns {
             ..Call::of_host(Intent::CreateBot { bot, main, title })
         };
         self.bots.execute(tenant, &call, now).await?;
+        Ok(())
+    }
+
+    /// Gives a Bot another name or other instructions. The next turn of each thread waits until the
+    /// device has them, and starts a new session. The owner of a Bot never changes.
+    pub async fn describe(&self, tenant: &TenantId, profile: &Profile) -> Result<(), Error> {
+        let store = self.runs.store();
+        let (found, revision) = ear::load::<Profile>(store, tenant, profile.bot.as_str()).await?;
+        if found.ok_or(Error::NotFound)?.owner != profile.owner {
+            return Err(Refusal::NotTheOwner.into());
+        }
+        write_rows(store, tenant, Vec::new(), vec![change(profile, revision)?]).await?;
         Ok(())
     }
 
@@ -476,6 +509,19 @@ impl Turns {
                 break;
             }
         }
+        let mut last = None;
+        loop {
+            let cleaned = self.runs.clean(self.keep, now, last.as_ref(), PAGE).await?;
+            failed.extend(cleaned.failed.into_iter().map(|(due, error)| Trouble {
+                tenant: due.tenant,
+                what: format!("content of the run {}", due.run),
+                error: error.into(),
+            }));
+            last = cleaned.next;
+            if last.is_none() {
+                break;
+            }
+        }
         self.clean_at.store(now.saturating_add(DAY_MS), Relaxed);
         Ok(())
     }
@@ -604,6 +650,16 @@ impl Turns {
                             }
                         }
                     }
+                }
+                if let Some(bot) = &room.unblocks
+                    && let Err(error) = self.retry(tenant, bot, now).await
+                {
+                    is_used = false;
+                    failed.push(Trouble {
+                        tenant: tenant.clone(),
+                        what: format!("blocked turns of {bot}"),
+                        error,
+                    });
                 }
                 // A thread that waits has nothing else that wakes it.
                 if is_used {
@@ -804,6 +860,16 @@ impl Turns {
             Ok(actions) => actions,
             Err(error) => return block(error.to_string(), basis).await,
         };
+        let to = (&place.device, place.wait);
+        let introduced = self.introduce(tenant, &thread, to, &context.profile, now);
+        let home = match introduced.await? {
+            Introduced::There(home, is_the_newest) => {
+                basis.push(is_the_newest);
+                home
+            }
+            Introduced::Waits => return Ok(None),
+            Introduced::Never(reason) => return block(reason, basis).await,
+        };
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &actions);
         let (before, revision) = ear::load::<Told>(store, tenant, id.as_str()).await?;
@@ -816,7 +882,7 @@ impl Turns {
         });
         let tools_version = place.tools_version;
         let opening = context.opening(&place.target, &place.toolsets, tools_version, actions);
-        let envelope = context.envelope(place.egress)?;
+        let envelope = ear::envelope(&home, place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,
             Err(error) => return block(error.to_string(), basis).await,
@@ -834,7 +900,7 @@ impl Turns {
                 can_resume: place.can_resume && !ear::may_have_broken(&thread),
             },
             device: place.device,
-            device_limit: place.device_limit,
+            device_limit: place.device_limit.0,
             limits: place.limits,
             wait: place.wait,
             basis,
@@ -860,6 +926,61 @@ impl Turns {
             Started::Waits(full) => Ok(Some(full)),
             Started::Run | Started::Nothing => Ok(None),
         }
+    }
+}
+
+/// Whether a device has the introduction of a Bot.
+enum Introduced {
+    There(Home, RowCheck),
+    /// Its answer wakes the thread.
+    Waits,
+    /// Why not, for the owner.
+    Never(String),
+}
+
+impl Turns {
+    async fn introduce(
+        &self,
+        tenant: &TenantId,
+        thread: &Thread,
+        (device, wait): (&InstallationId, u64),
+        profile: &Profile,
+        now: u64,
+    ) -> Result<Introduced, Error> {
+        let Some(next) = thread.next() else {
+            return Err(Refusal::NothingToStart.into());
+        };
+        let text = content::introduction(&profile.name, &profile.instructions);
+        let agent = agent(&profile.bot)?;
+        let before = Home::load(self.runs.store(), tenant, device, &agent).await?;
+        if let Some((home, _)) = before
+            && home.text() == text
+            && home
+                .refused_at()
+                .is_some_and(|at| now < at.saturating_add(ASK_AGAIN_MS))
+        {
+            let reason = "the device does not take the instructions of this Bot";
+            return Ok(Introduced::Never(reason.into()));
+        }
+        let given = self.runs.give_home(tenant, device, &agent, &text, now);
+        let (home, check) = match given.await {
+            Ok(given) => given,
+            Err(HomeError::Unfit(why)) => return Ok(Introduced::Never(why.to_string())),
+            Err(HomeError::Store(error)) => return Err(error.into()),
+        };
+        let Some(asked) = home.waits_since() else {
+            return Ok(Introduced::There(home, check));
+        };
+        let until = asked.max(next.since).saturating_add(wait);
+        if until <= now {
+            let reason = "the device did not say in time that it has the instructions of this Bot";
+            return Ok(Introduced::Never(reason.into()));
+        }
+        let waits = self
+            .bots
+            .wait_for(tenant, thread.id(), (&home, check), until);
+        waits.await?;
+        Ok(Introduced::Waits)
     }
 }
 
