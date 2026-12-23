@@ -142,11 +142,6 @@ pub fn act(role: &str, name: &str) -> bool {
     };
     match role {
         "find the keyring" => drop(KeyStore::open().unwrap()),
-        "probe" => {
-            for _ in 0..5000 {
-                drop(KeyStore::open().unwrap());
-            }
-        }
         "miss the bus" => unavailable("no session bus"),
         "miss the service" => unavailable("no program on the session bus"),
         "miss the keyring" => unavailable("no default keyring"),
@@ -297,36 +292,4 @@ fn two_writers_of_one_key_file_lose_nothing() {
         assert_eq!(store.read(name).unwrap(), None);
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
-#[test]
-#[ignore = "temporary"]
-fn probe() {
-    let mut stage = Stage::with_bus();
-    stage.start_keyring(true);
-    stage.until("find the keyring");
-    let mut openers: Vec<_> = (0..4).map(|_| stage.start("probe")).collect();
-    let mut kills = 0;
-    while openers
-        .iter_mut()
-        .any(|one| one.try_wait().unwrap().is_none())
-    {
-        let mut writer = stage.start("write for ever");
-        thread::sleep(Duration::from_millis(30 + kills % 40));
-        writer.kill().unwrap();
-        writer.wait().unwrap();
-        kills += 1;
-    }
-    let good = openers.iter_mut().all(|one| one.wait().unwrap().success());
-    eprintln!("PROBE 20000 opens, {kills} killed writers, all good: {good}");
-    assert!(good);
-}
-
-#[test]
-#[ignore = "temporary"]
-fn probe_killed_writers() {
-    for _ in 0..100 {
-        a_killed_writer_leaves_a_whole_secret_in_the_secret_service();
-    }
-    eprintln!("PROBE the test of the killed writer passed 100 times");
 }
