@@ -8,7 +8,7 @@
 
 use crate::blobs::BlobId;
 use crate::devices::DeviceStore;
-use crate::{Applied, AttemptStore, Mail, StoreError, Versioned};
+use crate::{Applied, AttemptStore, Mail, StoreError, Versioned, without_nul};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
 use byok_kernel::retention::Keep;
@@ -96,6 +96,15 @@ pub struct Place {
     pub at: u64,
 }
 
+/// See [`StoreError::Nul`].
+pub(crate) fn check_texts(checks: &[RowCheck], rows: &[RowChange]) -> Result<(), StoreError> {
+    let checks = checks.iter().flat_map(|row| [&row.area, &row.key]);
+    let places = rows.iter().flat_map(|row| &row.places);
+    let places = places.flat_map(|place| [&place.index, &place.group]);
+    let rows = rows.iter().flat_map(|row| [&row.area, &row.key, &row.body]);
+    without_nul(checks.chain(places).chain(rows).map(String::as_str))
+}
+
 /// A row that a decision read and does not write, although it depends on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowCheck {
@@ -115,6 +124,22 @@ pub struct Commit {
 }
 
 impl Commit {
+    fn new(
+        runs: Vec<RunChange>,
+        checks: Vec<RowCheck>,
+        rows: Vec<RowChange>,
+        mail: Option<(InstallationId, Mail)>,
+    ) -> Result<Self, StoreError> {
+        without_nul(runs.iter().filter_map(RunChange::request))?;
+        check_texts(&checks, &rows)?;
+        Ok(Self {
+            runs,
+            checks,
+            rows,
+            mail,
+        })
+    }
+
     pub fn runs(&self) -> &[RunChange] {
         &self.runs
     }
@@ -378,12 +403,7 @@ pub async fn write_rows(
     checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
 ) -> Result<(), StoreError> {
-    let commit = Commit {
-        runs: Vec::new(),
-        checks,
-        rows,
-        mail: None,
-    };
+    let commit = Commit::new(Vec::new(), checks, rows, None)?;
     store.commit_runs(tenant, commit).await
 }
 
@@ -401,12 +421,8 @@ pub async fn tell(
         key: row.key.clone(),
         version,
     };
-    let commit = Commit {
-        runs: Vec::new(),
-        checks: Vec::new(),
-        rows: vec![row],
-        mail: Some((installation.clone(), mail)),
-    };
+    let mail = Some((installation.clone(), mail));
+    let commit = Commit::new(Vec::new(), Vec::new(), vec![row], mail)?;
     store.commit_runs(tenant, commit).await
 }
 
@@ -485,12 +501,7 @@ pub async fn apply<J: Join + ?Sized>(
             let change = create(store, tenant, &submission, &request, now, &runs).await?;
             runs.push(change);
         }
-        let commit = Commit {
-            runs,
-            checks: joined.checks,
-            rows: joined.rows,
-            mail: None,
-        };
+        let commit = Commit::new(runs, joined.checks, joined.rows, None)?;
         match store.commit_runs(tenant, commit).await {
             Ok(()) => return Ok(Applied::Committed),
             Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),

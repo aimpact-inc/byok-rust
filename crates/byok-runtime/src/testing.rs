@@ -101,6 +101,7 @@ impl ScriptedRuntime {
             effort: false,
             instructions: false,
             file_scope: false,
+            read_only: false,
             provider: false,
             subscription: false,
         })

@@ -13,6 +13,11 @@ use crate::v9::common::{AgentId, AgentProfileRevision, ToolsetId};
 /// The hard ceiling on `issuedAt` to `expiresAt`, whoever minted the envelope.
 pub const DEVICE_ASSERTION_MAX_TTL_MS: u64 = 300_000;
 
+/// Both kinds. A verifier serves no audience with spaces around it, either.
+pub fn is_audience(text: &str) -> bool {
+    is_exact(text) && text.len() <= AUDIENCE_MAX_BYTES
+}
+
 const AUDIENCE_MAX_BYTES: usize = 256;
 const JTI_CHARS: usize = 22;
 const SIGNATURE_CHARS: usize = 86;
@@ -85,17 +90,17 @@ macro_rules! common {
     };
 }
 
-fn is_audience(text: &str) -> bool {
-    !text.is_empty() && text.len() <= AUDIENCE_MAX_BYTES
-}
-
 impl Common<'_> {
     fn check(&self) -> Result<(), ClaimError> {
         require(self.version == 1, "version")?;
         require(!self.issuer.is_empty(), "issuer")?;
         require(!self.product_id.is_empty(), "productId")?;
         require(!self.device_id.is_empty(), "deviceId")?;
-        require(is_audience(self.audience), "audience")?;
+        let audience = self.audience;
+        require(
+            !audience.is_empty() && audience.len() <= AUDIENCE_MAX_BYTES,
+            "audience",
+        )?;
         require(self.jti.len() == JTI_CHARS && is_base64url(self.jti), "jti")?;
         require(unix_ms(self.issued_at).is_some(), "issuedAt")?;
         require(unix_ms(self.expires_at).is_some(), "expiresAt")
@@ -154,7 +159,6 @@ fn verify_common(
     ensure(
         is_exact(expected.issuer)
             && is_exact(expected.product_id)
-            && is_exact(expected.audience)
             && is_audience(expected.audience),
         VerifyError::Expected,
     )?;

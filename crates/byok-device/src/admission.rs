@@ -90,9 +90,12 @@ impl Admission for TaskAdmission {
             resume,
             target,
             time_limit,
+            coordinator,
+            result,
         } = Assignment::read(content)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
+        launch.read_only = coordinator;
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let chosen = chosen.await.map_err(Declined::Unable)?;
         let prompt = match instruction {
@@ -105,6 +108,7 @@ impl Admission for TaskAdmission {
             prompt,
             host_approves: self.host_approves,
             time_limit,
+            result,
         })
     }
 }
