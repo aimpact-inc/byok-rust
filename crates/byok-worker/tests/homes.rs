@@ -8,11 +8,12 @@ mod stage;
 use byok_device::executions::Workspaces;
 use byok_device::restart::RestartNeeded;
 use byok_kernel::attempt::Report;
+use byok_kernel::device::Message;
 use byok_runtime::open;
-use desk::{DECLINE, Desk, WAIT, attempt, offer};
+use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
 use stage::{LONG, PROMPTS, Stage};
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 
@@ -65,6 +66,28 @@ async fn the_end_of_an_execution_touches_no_other_one() {
         device.executions.cancel(&attempt(id)).await.unwrap();
         assert_eq!(device.report(id).await, Report::Cancelled);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancellation_does_not_wait_for_a_start_that_hangs() {
+    let (_directory, stage) = stage();
+    let mut device = device(&stage).await;
+    device.offer("1", "a", SILENT).await;
+    let hanging = desk::of(&stage, "1");
+    let claimed = device.next().await;
+    assert!(matches!(claimed.1, Message::Claim { .. }), "{claimed:?}");
+    while !hanging.is_up("worker") {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!hanging.is_dead("worker"));
+    let cancelled = Instant::now();
+    device.executions.cancel(&attempt("1")).await.unwrap();
+    assert_eq!(device.report("1").await, Report::Cancelled);
+    assert!(cancelled.elapsed() < LONG / 6, "{:?}", cancelled.elapsed());
+    if cfg!(windows) {
+        hanging.until("the worker is gone", || hanging.is_dead("worker"));
+    }
+    assert!(hanging.is_dead("worker"));
 }
 
 /// The agent takes a while to end after its report, and the Host does not wait for that.

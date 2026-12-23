@@ -4,7 +4,7 @@
 // Every executable that includes this uses another part.
 #![allow(dead_code)]
 
-use crate::stage::{LONG, Stage};
+use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
 use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work};
 use byok_device::home::{DeviceRoot, Homes};
@@ -26,6 +26,9 @@ use tokio::time::timeout;
 pub const WAIT: &str = "wait";
 /// The same, and then it declines.
 pub const DECLINE: &str = "decline";
+
+/// The worker takes the launch and then never opens the session.
+pub const SILENT: &str = "silent";
 
 pub fn attempt(id: &str) -> AttemptId {
     AttemptId::new(id).unwrap()
@@ -86,7 +89,10 @@ impl Admission for Admit {
         writeln!(past.unwrap(), "{id}").unwrap();
         let stage = Stage(self.stage.join(id));
         fs::create_dir_all(&stage.0).unwrap();
-        let launch = place.launch(stage.env());
+        let mut launch = place.launch(stage.env());
+        if prompt == SILENT {
+            launch.env.insert(BREAK.into(), SILENT.into());
+        }
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
             runtime: Arc::new(runtimes.remove(0)),

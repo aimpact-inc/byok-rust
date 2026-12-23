@@ -16,7 +16,7 @@ use byok_kernel::device::{
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
     Control, ControlError, Event, Launch, OpenError, Runtime, Session, SessionRef, StillRunning,
-    ToolCall, ToolGate, TurnEnd, Verdict, open,
+    ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use sha2::{Digest as _, Sha256};
@@ -51,7 +51,7 @@ pub trait Workspaces: Send + Sync {
 
 /// What admission decided to run.
 pub struct Work {
-    /// A cancellation waits for its start, so a start must come to an end by itself.
+    /// A cancellation waits for the end of its start, see [`Runtime::start_unless`].
     pub runtime: Arc<dyn Runtime>,
     pub launch: Launch,
     pub prompt: String,
@@ -407,6 +407,8 @@ struct Task {
 
 struct Worker {
     tools: Arc<Tools>,
+    /// The report is fixed, so nothing more has to start.
+    ended: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
     steers: mpsc::UnboundedSender<Waiting>,
 }
@@ -487,9 +489,12 @@ impl Task {
                     });
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
-                    at.spawn(run_worker(at.clone(), work, tools.clone(), sender, queue));
+                    let (ended, end) = watch::channel(false);
+                    let tools_of = tools.clone();
+                    at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
+                        ended,
                         started,
                         steers,
                     });
@@ -497,6 +502,7 @@ impl Task {
                 Effect::RevokeTools => {
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &self.worker {
+                        worker.ended.send_replace(true);
                         worker.tools.revoke();
                     }
                 }
@@ -601,6 +607,7 @@ async fn run_worker(
     at: At,
     work: Work,
     tools: Arc<Tools>,
+    ended: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
@@ -616,7 +623,7 @@ async fn run_worker(
     let Session {
         control,
         mut events,
-    } = match open(&*runtime, launch).await {
+    } = match open_unless(&*runtime, launch, ended).await {
         Ok(session) => session,
         Err(error) => {
             at.give(fail(

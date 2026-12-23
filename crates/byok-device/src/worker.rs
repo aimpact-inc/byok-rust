@@ -272,6 +272,15 @@ impl Runtime for WorkerRuntime {
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let (_never, ended) = watch::channel(false);
+        self.start_unless(launch, ended).await
+    }
+
+    async fn start_unless(
+        &self,
+        launch: Launch,
+        mut ended: watch::Receiver<bool>,
+    ) -> Result<Session, OpenError> {
         let Launch {
             cwd,
             scratch,
@@ -296,7 +305,11 @@ impl Runtime for WorkerRuntime {
             tool_gate: tool_gate.is_some(),
             provider_key: provider_key.is_some(),
         };
-        match worker.open(launch, provider_key, &self.descriptor).await {
+        let opened = tokio::select! {
+            opened = worker.open(launch, provider_key, &self.descriptor) => opened,
+            _ = ended.wait_for(|ended| *ended) => Err(failed("the start was given up")),
+        };
+        match opened {
             Ok(session) => Ok(WorkerControl::start(worker, session, tool_gate)),
             Err(error) => {
                 worker.tree.end().await?;
