@@ -23,7 +23,7 @@ pub struct State {
     pub devices: Vec<(String, String, Value)>,
     pub registrations: usize,
     pub requests: usize,
-    /// Answers that go out in place of the next ones.
+    /// Answers that go out in place of the next ones. `ID` stands for the id of the first message.
     pub forced: Vec<(u16, String)>,
     /// Every answer has these headers, each with its line end.
     pub headers: String,
@@ -38,6 +38,8 @@ pub struct State {
     pub unauthorized: usize,
     /// The answer to a poll.
     pub page: Option<String>,
+    /// A poll gets no answer.
+    pub holds: bool,
     nonces: HashSet<String>,
     /// Where the next pairing stops for ever: before or after the registration.
     pub stop: Option<(Stop, Sender<()>)>,
@@ -146,14 +148,17 @@ impl Host {
         let mut state = self.state();
         state.requests += 1;
         if !state.forced.is_empty() {
-            return Some(state.forced.remove(0));
+            let (status, text) = state.forced.remove(0);
+            let id = body["messages"][0]["id"].as_str().unwrap_or("ID");
+            return Some((status, text.replace("\"ID\"", &format!("{id:?}"))));
         }
         if path.starts_with("/byok/events") || path == "/byok/messages" {
             if state.unauthorized > 0 {
                 state.unauthorized -= 1;
                 return Some((401, json!({"error": "unauthorized"}).to_string()));
             }
-            return Some((200, state.page.clone().unwrap_or_default()));
+            let held = state.holds && path != "/byok/messages";
+            return (!held).then(|| (200, state.page.clone().unwrap_or_default()));
         }
         if path == "/byok/pair" {
             let stop = state.stop.take();
