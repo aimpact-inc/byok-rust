@@ -93,7 +93,7 @@ pub enum Command {
     },
     Settle {
         by: InstallationId,
-        /// The executor that the installation echoes. Absent only before a claim.
+        /// The executor that the installation echoes. Absent before a claim, and always in a decline.
         executor: Option<Executor>,
         report: Report,
     },
@@ -131,9 +131,7 @@ pub enum Refusal {
     ExecutorMismatch,
     #[error("the attempt has not been claimed")]
     NotClaimed,
-    #[error("the attempt has not started")]
-    NotStarted,
-    #[error("an attempt can be declined only before its claim")]
+    #[error("a claimed attempt can be declined only after its cancellation")]
     AlreadyClaimed,
     #[error("the Host cancelled the attempt")]
     Cancelled,
@@ -277,17 +275,9 @@ impl Attempt {
                     report,
                 }
             }
-            Phase::Claimed { executor: holder } => {
-                check_claim(Some(holder), executor.as_ref())?;
-                match report {
-                    Report::Completed { .. } => return Err(Refusal::NotStarted),
-                    Report::Declined { .. } => return Err(Refusal::AlreadyClaimed),
-                    Report::Failed { .. } | Report::Cancelled | Report::Interrupted => {}
-                }
-                Settlement::Installation { executor, report }
-            }
-            Phase::Running { executor: holder } => {
-                check_claim(Some(holder), executor.as_ref())?;
+            // A completion proves that the work started, also when the Start was lost.
+            Phase::Claimed { executor: holder } | Phase::Running { executor: holder } => {
+                check_claim(Some(holder), executor.as_ref(), &report)?;
                 if matches!(report, Report::Declined { .. }) {
                     return Err(Refusal::AlreadyClaimed);
                 }
@@ -297,7 +287,7 @@ impl Attempt {
                 executor: holder,
                 reason,
             } => {
-                check_claim(holder.as_ref(), executor.as_ref())?;
+                check_claim(holder.as_ref(), executor.as_ref(), &report)?;
                 Settlement::Host {
                     executor: holder.clone(),
                     reason: reason.clone(),
@@ -317,7 +307,7 @@ impl Attempt {
                 if recorded != Some(&report) {
                     return Err(Refusal::AlreadySettled);
                 }
-                check_claim(holder.as_ref(), executor.as_ref())?;
+                check_claim(holder.as_ref(), executor.as_ref(), &report)?;
                 return Ok(Decision::Replay);
             }
         };
@@ -382,9 +372,14 @@ impl Attempt {
     }
 }
 
-fn check_claim(holder: Option<&Executor>, echoed: Option<&Executor>) -> Result<(), Refusal> {
-    // Without a claim, an echoed executor is not evidence of ownership.
-    if holder.is_none() || holder == echoed {
+fn check_claim(
+    holder: Option<&Executor>,
+    echoed: Option<&Executor>,
+    report: &Report,
+) -> Result<(), Refusal> {
+    // Without a claim, an echoed executor is not evidence of ownership. A decline names none: its
+    // installation started nothing, for example because a cancellation refused its repeated claim.
+    if holder.is_none() || holder == echoed || matches!(report, Report::Declined { .. }) {
         Ok(())
     } else {
         Err(Refusal::ExecutorMismatch)

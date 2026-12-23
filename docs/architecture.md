@@ -40,8 +40,6 @@ worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行�
 
 `byok-bot-collaboration` 建在 `byok-host` 上面，Host 不认识它，不用 Bot 的产品不链接它，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。
 
-`byok-bot-collaboration` 建在 `byok-host` 上面，Host 不认识它，不用 Bot 的产品不链接它，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。
-
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
 ## 一次任务
@@ -123,7 +121,7 @@ sequenceDiagram
 | 写入 1 和写入 2 之间 | 旧登记和未完成的配对 | `Identity::resume` 重发同一个请求。Host 按配对码和公钥认出它，只登记一次。用户拿新配对码来，也先把这一次做完 |
 | 写入 2 之后 | 新登记 | 用密钥换一个令牌 |
 
-未完成的配对只发给它自己的 origin。换一个 URL 打开时，登记仍可以换令牌：换到了，说明是同一个 Host 搬了家，新 origin 随即写入条目；对方说不认识这台设备，不算吊销。吊销只认 Host 带 `device_not_registered` 的 401，没有原因的 401 可能来自网关，隔一段时间再试，间隔逐次加倍。
+未完成的配对只发给它自己的 origin。登记也只在自己的 origin 上换令牌，换一个 URL 打开时什么都不发：别的服务器可以随便回一个令牌，或者把请求转给真的 Host，自己留下令牌。Host 搬家后要重新配对。吊销只认 Host 带 `device_not_registered` 的 401，没有原因的 401 可能来自网关，隔一段时间再试，间隔逐次加倍。
 
 配对、换令牌各在自己的 task 里跑完，调用方丢掉 future 也不会让密钥库比内存新。
 

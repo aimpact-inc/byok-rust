@@ -1,0 +1,28 @@
+name: macOS
+
+# By hand only: the free macOS runners keep every pull request waiting for hours. The plan asks for a
+# green run on both processors before the first product switches.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
+      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked

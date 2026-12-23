@@ -22,6 +22,9 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -52,14 +55,10 @@ jobs:
           dpkg-query --show dbus-daemon gnome-keyring libsecret-tools
       - run: cargo test --package byok-platform --test key_store --locked -- --include-ignored
 
-  # The check job covers Linux. Other systems compile other code, so they lint it too.
+  # The check job covers Linux. Windows compiles other code, so it lints it too. macOS runs by hand,
+  # see macos.yml.
   platform:
-    strategy:
-      fail-fast: false
-      matrix:
-        # GitHub often has no arm64 macOS runner for hours. The code has no part for one CPU only.
-        os: [macos-26-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -67,6 +66,9 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
       - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked
 
@@ -83,4 +85,7 @@ jobs:
           bun-version: 1.5.0
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: interop/run.sh

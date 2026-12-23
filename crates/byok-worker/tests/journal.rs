@@ -8,15 +8,12 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Unacknowledged, Work, Workspaces,
-};
-use byok_device::worker::Workers;
+use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work, Workspaces};
+use byok_device::worker::{WorkerRuntime, Workers};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
 use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Launch, OpenError, Runtime, Session, StillRunning};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
@@ -76,8 +73,6 @@ fn journal(stage: &Stage) -> SqliteJournal {
 struct World {
     stage: Stage,
     journal: SqliteJournal,
-    /// Instead of the worker program.
-    runtime: Option<Descriptor>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
 }
 
@@ -94,17 +89,12 @@ impl Workspaces for World {
         assert_eq!(stored.execution.offer(), offer);
         assert_eq!(stored.execution.phase(), &Phase::Received);
         let launch = self.stage.launch();
-        let runtime: Box<dyn Runtime> = if let Some(descriptor) = &self.runtime {
-            Box::new(ScriptedRuntime::new(descriptor.clone()))
-        } else {
-            let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
-            let workers = Workers::open(program.into(), &self.stage.path("records")).unwrap();
-            let mut runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-            Box::new(runtimes.remove(0))
-        };
+        let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
+        let workers = Workers::open(program.into(), &self.stage.path("records")).unwrap();
+        let mut runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
             runtime: Arc::new(Counted {
-                runtime,
+                runtime: runtimes.remove(0),
                 stage: Stage(self.stage.0.clone()),
                 journal: self.journal.clone(),
             }),
@@ -140,9 +130,10 @@ impl Workspaces for World {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, result: &str) -> String {
+    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+        let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        format!("{now} {:?} {result:?}", execution.report().unwrap())
+        format!("{now} {:?} {text:?}", execution.report().unwrap())
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -152,7 +143,7 @@ impl Outbox for World {
 
 /// Writes down every start of a session.
 struct Counted {
-    runtime: Box<dyn Runtime>,
+    runtime: WorkerRuntime,
     stage: Stage,
     journal: SqliteJournal,
 }
@@ -181,12 +172,11 @@ struct Device {
 }
 
 impl Device {
-    async fn open(stage: &Stage, journal: Arc<dyn Journal>, runtime: Option<Descriptor>) -> Self {
+    async fn open(stage: &Stage, journal: Arc<dyn Journal>) -> Self {
         let (sender, outgoing) = mpsc::unbounded_channel();
         let world = Arc::new(World {
             stage: Stage(stage.0.clone()),
             journal: self::journal(stage),
-            runtime,
             outgoing: sender,
         });
         let opened = Executions::open(journal, world.clone(), world.clone()).await;
@@ -302,7 +292,7 @@ impl Device {
                     .await;
                 decided.unwrap();
             }
-            Outgoing::TellHost { .. } | Outgoing::RefuseSteer => panic!("{outgoing:?}"),
+            Outgoing::TellHost { .. } | Outgoing::RefuseSteer { .. } => panic!("{outgoing:?}"),
         }
     }
 }
@@ -366,7 +356,7 @@ async fn device() {
         writes: AtomicUsize::new(0),
     });
     let refused = journal.point.as_deref() == Some(REFUSED);
-    let device = Device::open(&stage, journal, None).await;
+    let device = Device::open(&stage, journal).await;
     if refused {
         play_refused(&stage, device, &prompt).await;
     } else {
@@ -545,35 +535,4 @@ async fn nothing_happens_before_a_write_that_failed_has_succeeded() {
     check(&stage, "tool", None, &ended).await;
     // Offer, admission, claim, start, request, decision, completion, its answer, the stop.
     assert!(notes(&stage, "refused").len() >= 9);
-}
-
-#[tokio::test]
-async fn a_steer_that_the_runtime_does_not_take_is_not_acknowledged() {
-    let directory = tempfile::tempdir().unwrap();
-    let stage = Stage(directory.path().to_owned());
-    // It says that it can steer, and then refuses.
-    let runtime = Descriptor {
-        steer: true,
-        ..stage::descriptor()
-    };
-    let journal = Arc::new(journal(&stage));
-    let mut device = Device::open(&stage, journal, Some(runtime)).await;
-    device.submit("endless").await;
-    loop {
-        match device.outgoing.recv().await.unwrap() {
-            Outgoing::Execution {
-                message: Message::Start,
-                ..
-            } => break,
-            outgoing @ (Outgoing::Execution { .. }
-            | Outgoing::AskHost { .. }
-            | Outgoing::TellHost { .. }
-            | Outgoing::RefuseSteer) => device.receive(outgoing, "endless").await,
-        }
-    }
-    let steered = device
-        .executions
-        .steer(&attempt(), false, "left".into())
-        .await;
-    assert_eq!(steered, Err(Unacknowledged));
 }

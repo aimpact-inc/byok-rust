@@ -229,24 +229,20 @@ async fn an_unfinished_pairing_goes_to_no_other_host() {
 }
 
 #[tokio::test]
-async fn only_the_host_of_an_installation_can_revoke_it() {
+async fn an_installation_renews_only_at_its_own_host() {
     let (host, other, device) = (Host::start(), Host::start(), Device::new());
     let identity = device.open(&host.url);
     identity.pair(&host.code()).await.unwrap();
     drop(identity);
 
     let identity = device.open(&other.url);
-    let unknown = identity.access_token().await.unwrap_err();
-    assert!(matches!(unknown, IdentityError::UnknownHere(origin) if origin == host.url));
+    let refused = identity.access_token().await.unwrap_err();
+    assert!(matches!(refused, IdentityError::InstalledElsewhere(origin) if origin == host.url));
     assert!(!identity.is_revoked());
+    assert_eq!(other.state().requests, 0);
     drop(identity);
 
-    // A Host that moved proves itself by its token, and can revoke from then on.
-    let moved = host.moved();
-    let identity = device.open(&moved.url);
-    identity.access_token().await.unwrap();
-    drop(identity);
-    let identity = device.open(&moved.url);
+    let identity = device.open(&host.url);
     host.state().devices.clear();
     let revoked = identity.access_token().await;
     assert!(matches!(revoked, Err(IdentityError::Revoked)));
