@@ -44,11 +44,24 @@ pub struct Profile {
     pub instructions: String,
 }
 
+impl Profile {
+    /// The index of the Bots of a person, by their ids.
+    pub(crate) const OWNER: &'static str = "owner";
+}
+
 impl Record for Profile {
     const AREA: &'static str = "bot.profile";
 
     fn key(&self) -> String {
         self.bot.to_string()
+    }
+
+    fn places(&self) -> Vec<Index> {
+        vec![Index {
+            index: Self::OWNER.into(),
+            group: self.owner.to_string(),
+            at: 0,
+        }]
     }
 }
 

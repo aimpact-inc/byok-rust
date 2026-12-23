@@ -411,6 +411,24 @@ impl Thread {
         self.created_at
     }
 
+    /// The turns that ever came here. The newest one has this [`Turn::ordinal`].
+    pub fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    /// When a turn last came, began or ended here, or the thread closed.
+    pub fn moved_at(&self) -> u64 {
+        let closed = match &self.state {
+            State::Closed { at } => Some(*at),
+            State::Open(_) => None,
+        };
+        let running = self.running.as_ref().map(|running| running.since);
+        let ended = self.last.as_ref().map(|last| last.at);
+        let queued = self.queue().iter().map(|queued| queued.since);
+        let times = queued.chain(closed).chain(running).chain(ended);
+        times.fold(self.created_at, u64::max)
+    }
+
     pub fn is_main(&self) -> bool {
         matches!(self.origin, Origin::Main)
     }
