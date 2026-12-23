@@ -5,11 +5,13 @@ use crate::executions::{Declined, Refusal, Work};
 use crate::profiles::Profiles;
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
+use crate::toolsets::{TaskTools, Toolsets, not_here};
 use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
+use byok_kernel::AttemptId;
 use byok_kernel::device::Offer;
-use byok_runtime::{FileRoot, pipe};
-use byok_wire::v9::common::BlobRef;
+use byok_runtime::{FileRoot, McpServer, pipe};
+use byok_wire::v9::common::{AgentRef, BlobRef, ToolsetId};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
@@ -27,6 +29,7 @@ pub struct TaskAdmission {
     host_approves: bool,
     blobs: Blobs,
     profiles: Arc<Profiles>,
+    toolsets: Option<Toolsets>,
 }
 
 impl TaskAdmission {
@@ -45,7 +48,31 @@ impl TaskAdmission {
             host_approves,
             blobs,
             profiles,
+            toolsets: None,
         }
+    }
+
+    /// Say it to the Host too, with
+    /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets).
+    pub fn with_toolsets(mut self, toolsets: Toolsets) -> Self {
+        self.toolsets = Some(toolsets);
+        self
+    }
+
+    fn tools(
+        &self,
+        ids: &[ToolsetId],
+        task: &AttemptId,
+        agent: &AgentRef,
+    ) -> Result<Option<TaskTools>, Refusal> {
+        let Some(first) = ids.first() else {
+            return Ok(None);
+        };
+        let toolsets = self
+            .toolsets
+            .as_ref()
+            .ok_or_else(|| not_here(first.as_str()))?;
+        toolsets.of_task(ids, task, agent).map(Some)
     }
 
     /// Before the claim, so a task without its instruction is offered again, here or elsewhere.
@@ -106,14 +133,26 @@ impl Admission for TaskAdmission {
             is_reader: _,
             coordinator,
             result,
+            toolsets,
         } = Assignment::read(content)?;
+        let tools = self.tools(&toolsets, &offer.attempt, &agent);
+        let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         let mut brief = self.profiles.brief(&agent).await?;
         launch.instructions = brief.instructions.take();
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
+        if tools.is_some() || result.is_some() {
+            // Stands for the servers that the execution opens after the claim, so that an agent that
+            // takes none is refused here.
+            launch.mcp_servers.push(McpServer {
+                name: String::new(),
+                url: String::new(),
+            });
+        }
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let mut chosen = chosen.await.map_err(Declined::Unable)?;
+        chosen.launch.mcp_servers.clear();
         // A scope needs somebody who decides about the commands, because it does not hold for them.
         if let Some(home) = &place.reads
             && self.host_approves
@@ -142,6 +181,7 @@ impl Admission for TaskAdmission {
             host_approves: self.host_approves,
             time_limit,
             result,
+            tools,
         })
     }
 }

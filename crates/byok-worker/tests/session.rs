@@ -103,6 +103,27 @@ async fn a_worker_gets_the_environment_of_the_launch_but_no_settings_of_its_libr
     assert!(env.contains(&format!("\"TMPDIR\"={scratch:?}")), "{env}");
 }
 
+#[tokio::test]
+async fn an_image_needs_a_model_that_sees_it() {
+    let (_directory, stage) = stage();
+    let picture = stage.picture("hello", 2);
+    for images in [false, true] {
+        let launch = Launch {
+            images,
+            ..stage.launch()
+        };
+        let session = session(&stage, launch).await;
+        let taken = session.control.prompt(picture.clone()).await;
+        let expected = if images {
+            Ok(())
+        } else {
+            Err(ControlError::Unsupported)
+        };
+        assert_eq!(taken, expected);
+        session.control.close().await.unwrap();
+    }
+}
+
 /// The program that ships, without any agent on the machine.
 #[tokio::test]
 async fn an_agent_that_cannot_run_is_not_available() {
@@ -404,7 +425,7 @@ async fn a_prompt_that_is_too_long_ends_the_session() {
         control,
         mut events,
     } = session(&stage, stage.launch()).await;
-    let _ = control.prompt("x".repeat(pipe::MAX_FRAME)).await;
+    let _ = control.prompt("x".repeat(pipe::MAX_FRAME).into()).await;
     let events = rest(&mut events).await;
     assert!(failure(&events).contains("longer than"), "{events:?}");
     control.close().await.unwrap();
@@ -683,6 +704,7 @@ impl RawWorker {
             tool_gate,
             file_scope: None,
             read_only: false,
+            images: false,
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

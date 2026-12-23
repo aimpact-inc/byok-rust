@@ -5,7 +5,7 @@ mod runs;
 mod schema;
 
 use crate::adapter::{Listeners, backend};
-use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use crate::{AttemptStore, Change, Delivery, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
@@ -73,7 +73,7 @@ WHERE current_setting('synchronous_commit') = 'off';
 pub struct PostgresStore {
     pool: Pool,
     news: Listeners,
-    _following: news::Following,
+    following: news::Following,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -180,8 +180,8 @@ impl PostgresStore {
     /// the same machine. The mode `prefer` is refused, also when it is only the default: a server
     /// that says that it has no TLS would get the password and the data in the clear.
     ///
-    /// The store keeps at most `connections` open, and one more that hears of the commits of other
-    /// processes. They cannot go through a proxy that gives each transaction another session.
+    /// The store keeps at most `connections` open, and one more that tells the commits to other
+    /// processes and hears of theirs. They cannot go through a proxy that gives each transaction another session.
     pub async fn connect<T>(url: &str, tls: T, connections: usize) -> Result<Self, StoreError>
     where
         T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
@@ -214,13 +214,27 @@ impl PostgresStore {
         let news = Listeners::new();
         Ok(Self {
             pool,
-            _following: news::follow(config, tls, news.clone()).await?,
+            following: news::follow(config, tls, news.clone()).await?,
             news,
         })
     }
 
     async fn client(&self) -> Result<Object, StoreError> {
         Ok(self.pool.get().await?)
+    }
+
+    /// Commits a change that [`RunStore::listen_tenant`](crate::runs::RunStore::listen_tenant) tells.
+    async fn commit_change(
+        &self,
+        tenant: &TenantId,
+        transaction: Transaction<'_>,
+    ) -> Result<(), StoreError> {
+        let done = commit(transaction).await;
+        if matches!(done, Ok(()) | Err(StoreError::Uncertain(_))) {
+            self.news.tell_tenant(tenant);
+            self.following.tell_others(tenant);
+        }
+        done
     }
 
     async fn rows(&self, sql: &str, values: Values<'_>) -> Result<Vec<Row>, StoreError> {
@@ -277,23 +291,34 @@ async fn deliver(
     installation: &InstallationId,
     messages: &[Message],
 ) -> Result<(), StoreError> {
-    let installation = installation.as_str();
     for message in messages {
-        let sql = "WITH stream AS (
-                       INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
-                       VALUES ($1, $2, 1)
-                       ON CONFLICT (tenant, installation)
-                       DO UPDATE SET last_seq = stream.last_seq + 1
-                       RETURNING last_seq
-                   )
-                   INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
-                   SELECT $1, $2, last_seq, $3, $4 FROM stream
-                   RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
-        let (attempt, body) = (message.attempt().as_str(), serde_json::to_string(message)?);
-        let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
-        one(transaction, sql, values).await?;
+        let mail = Mail::Attempt(message.clone());
+        post(transaction, tenant, installation, &mail).await?;
     }
     Ok(())
+}
+
+/// See [`deliver`].
+async fn post(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    mail: &Mail,
+) -> Result<(), StoreError> {
+    let sql = "WITH stream AS (
+                   INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
+                   VALUES ($1, $2, 1)
+                   ON CONFLICT (tenant, installation)
+                   DO UPDATE SET last_seq = stream.last_seq + 1
+                   RETURNING last_seq
+               )
+               INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
+               SELECT $1, $2, last_seq, $3, $4 FROM stream
+               RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
+    let attempt = mail.attempt().map(AttemptId::as_str);
+    let (installation, body) = (installation.as_str(), serde_json::to_string(mail)?);
+    let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
+    one(transaction, sql, values).await
 }
 
 #[async_trait]
@@ -341,7 +366,7 @@ impl AttemptStore for PostgresStore {
             .map(|row| {
                 Ok(Delivery {
                     seq: unsigned(row, "seq")?,
-                    message: serde_json::from_str(row.try_get("body")?)?,
+                    mail: serde_json::from_str(row.try_get("body")?)?,
                 })
             })
             .collect()

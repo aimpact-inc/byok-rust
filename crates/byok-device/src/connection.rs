@@ -19,6 +19,7 @@ use crate::mailbox::{Halt, Lost, Transport};
 use crate::profiles::Profiles;
 use crate::runtimes::Scan;
 use crate::tasks::CAPABILITIES;
+use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
 use byok_store::ProfileStore;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
@@ -128,6 +129,19 @@ fn file(kind: &str, origin: &str, installation: &Installation) -> String {
     let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
     let digest = Sha256::digest(name.to_string());
     format!("{kind}{}{DATABASE}", hex(&digest[..16]))
+}
+
+impl Introduction {
+    /// The Host sends a task that needs a toolset only to a device that names it.
+    pub fn with_toolsets(self, toolsets: &Toolsets) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
+            configured_toolsets: Some(toolsets.ids().clone()),
+            ..self
+        })
+    }
 }
 
 /// Asks in the name of one installation, and of no later one of the same identity.

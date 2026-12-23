@@ -3,10 +3,11 @@
 
 mod support;
 
-use byok_host::http::{AddressKey, Answer};
+use byok_host::http::{AddressKey, Answer, App};
 use byok_kernel::InstallationId;
+use byok_kernel::retention::Keep;
 use byok_store::Applied;
-use byok_store::blobs::{BlobId, Upload, put, read};
+use byok_store::blobs::{BlobError, BlobId, Upload, read};
 use byok_store::runs::RunError;
 use byok_wire::v9::lifecycle::Artifact;
 use bytes::Bytes;
@@ -28,6 +29,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 const MINUTE: u64 = 60_000;
+const WEEK: u64 = 7 * 24 * 60 * MINUTE;
 /// More than two chunks of the store.
 const LONG: usize = 600_000;
 
@@ -118,6 +120,11 @@ async fn declare(host: &Host, device: &Device, body: &Value) -> (StatusCode, Val
     host.send(request.body(body.to_string()).unwrap()).await
 }
 
+async fn put(host: &Host, owner: &str, bytes: &[u8]) -> Result<BlobId, BlobError> {
+    let now = host.clock.now.load(SeqCst);
+    host.app.runs.put(&tenant(owner), bytes, now).await
+}
+
 /// Nobody sends a token to an address.
 async fn upload(host: &Host, address: &str, bytes: &[u8]) -> StatusCode {
     let pieces = bytes.chunks(65_000).map(Bytes::copy_from_slice).collect();
@@ -142,9 +149,7 @@ async fn address(host: &Host, device: &Device, id: BlobId) -> Result<String, Sta
 
 /// Offers a blob of the product as the instruction of a new run.
 async fn instruct(host: &Host, owner: &str, run: &str, device: &Device, bytes: &[u8]) -> BlobId {
-    let id = put(host.app.runs.blobs(), &tenant(owner), bytes)
-        .await
-        .unwrap();
+    let id = put(host, owner, bytes).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": reference(bytes) });
     let submitted = submit_offer(&host.app, owner, run, &device.id, &payload);
@@ -200,9 +205,7 @@ async fn a_device_uploads_what_it_declared_and_nothing_else() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let part = BLOBS.blob as usize;
     for filler in 2..4 {
-        put(host.app.runs.blobs(), &tenant("a"), &vec![filler; part])
-            .await
-            .unwrap();
+        put(&host, "a", &vec![filler; part]).await.unwrap();
     }
     let (status, body) = declare(&host, &device, &declaration(&vec![4; part])).await;
     assert_eq!(
@@ -247,9 +250,7 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
 
     // The same answer as for a blob that does not exist, also when the tenant of the stranger has
     // the same bytes.
-    put(host.app.runs.blobs(), &tenant("b"), &vec![1; LONG])
-        .await
-        .unwrap();
+    put(&host, "b", &vec![1; LONG]).await.unwrap();
     for (other, id) in [
         (&neighbour, id),
         (&stranger, id),
@@ -259,9 +260,7 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
         assert_eq!(refused, Err(StatusCode::NOT_FOUND));
     }
     // Images count as well.
-    let image = put(host.app.runs.blobs(), &tenant("a"), b"image")
-        .await
-        .unwrap();
+    let image = put(&host, "a", b"image").await.unwrap();
     assert!(address(&host, &neighbour, image).await.is_err());
     let mut payload = offer_payload("agent");
     let mut blob = reference(b"image");
@@ -277,12 +276,8 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
 async fn an_offer_with_a_blob_that_the_tenant_lacks_is_refused() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    put(host.app.runs.blobs(), &tenant("a"), b"content")
-        .await
-        .unwrap();
-    put(host.app.runs.blobs(), &tenant("b"), b"foreign")
-        .await
-        .unwrap();
+    put(&host, "a", b"content").await.unwrap();
+    put(&host, "b", b"foreign").await.unwrap();
     let mut renamed = reference(b"content");
     renamed["blobId"] = json!("blob_1");
     let mut resized = reference(b"content");
@@ -457,6 +452,78 @@ async fn an_upload_ends_in_time_and_only_for_a_device_that_is_still_there() {
     assert_eq!(stored.unwrap(), None);
 }
 
+/// Lets time pass, and gives the device a new token after it.
+async fn wait(host: &Host, device: &mut Device, ms: u64) {
+    host.advance(ms);
+    let body = json!({ "deviceId": device.id });
+    let (_, challenge) = host.post("/byok/challenge", body).await;
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let (status, renewed) = host.post("/byok/token", device.signed(nonce)).await;
+    assert_eq!(status, StatusCode::OK);
+    device.token = renewed["accessToken"].as_str().unwrap().to_owned();
+}
+
+/// Every page of both clean-ups. Nothing fails.
+async fn clean(app: &App, now: u64) {
+    let runs = app.runs.clean(Keep::DEFAULT, now, None, 100).await;
+    let blobs = app.runs.clean_blobs(now, None, 100).await.unwrap();
+    assert!(runs.unwrap().failed.is_empty() && blobs.failed.is_empty());
+}
+
+#[tokio::test]
+async fn an_upload_stays_for_a_week_and_what_a_run_made_for_ever() {
+    let host = Host::new();
+    let mut device = host.pair("a", 1).await;
+    let content = vec![1; LONG];
+    let finalize = format!("/byok/blobs/{}/finalize", BlobId::of(&content));
+    // The time of the first upload is over in every round. The clean-up comes in between the bytes
+    // of the next one, at every look of the server at its clock.
+    for looks in 0..30 {
+        let (_, body) = declare(&host, &device, &declaration(&content)).await;
+        let to = body["uploadUrl"].as_str().unwrap();
+        let app = host.app.clone();
+        let now = host.clock.now.load(SeqCst);
+        let cleaning = Box::pin(async move { clean(&app, now).await });
+        *host.clock.meanwhile.lock().unwrap() = Some((looks, cleaning));
+        assert_eq!(upload(&host, to, &content).await, StatusCode::NO_CONTENT);
+        let overtaken = host.clock.meanwhile.lock().unwrap().take().is_none();
+        let (status, _) = call(&host, &device, Method::POST, &finalize).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{looks}");
+        if !overtaken {
+            assert!(looks > 9, "{looks}");
+            break;
+        }
+        wait(&host, &mut device, WEEK).await;
+    }
+    wait(&host, &mut device, WEEK - 1).await;
+    let now = || host.clock.now.load(SeqCst);
+    clean(&host.app, now()).await;
+    host.offer("a", "task", &device.id).await;
+    let claim = message(1, "task.claim", "task.1", json!({ "deviceId": device.id }));
+    assert_eq!(host.outcome_of(&device, claim).await, "accepted -");
+    let artifact = made(2, "task.1", &content);
+    assert_eq!(host.outcome_of(&device, artifact).await, "accepted -");
+    let (_, body) = declare(&host, &device, &declaration(b"result")).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    assert_eq!(upload(&host, to, b"result").await, StatusCode::NO_CONTENT);
+    // The device never sent the last one. The work counts, as in TypeScript.
+    let refs = [&content[..], b"result", b"nobody has it"].map(reference);
+    let done = json!({ "summary": "done", "sessionRef": "session-1", "artifactRefs": refs });
+    let done = message(3, "task.complete", "task.1", done);
+    assert_eq!(host.outcome_of(&device, done).await, "accepted -");
+    host.advance(2 * WEEK);
+    clean(&host.app, now()).await;
+    let (owner, task) = (tenant("a"), support::run_id("task"));
+    assert_eq!(
+        host.app.runs.store().request(&owner, &task).await.unwrap(),
+        None
+    );
+    for kept in [&content[..], b"result"] {
+        let stored = read(host.app.runs.blobs(), &owner, BlobId::of(kept), LONG).await;
+        assert!(stored.unwrap().unwrap() == kept);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bytes_arrive_over_a_socket_as_they_come() {
     let coordinator = Coordinator::start().await;
@@ -576,7 +643,7 @@ async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
         runs.artifacts(&owner, &task, 1, 10).await.unwrap(),
         all[1..]
     );
-    // A clean-up finds the blob from the run, and the run from the blob.
+    // The clean-up finds the blob from the run, and the run from the blob.
     let mine = BlobId::of(b"mine").hex();
     let used = format!("{mine}/task/artifact");
     for (index, group) in [("run", "task/artifact"), ("blob", &*mine)] {

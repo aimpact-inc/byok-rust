@@ -12,7 +12,7 @@ use byok_runtime::pipe::{
 };
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
+    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -369,6 +369,7 @@ impl WorkerRuntime {
             tool_gate,
             file_scope,
             read_only,
+            images,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -391,6 +392,7 @@ impl WorkerRuntime {
             tool_gate: tool_gate.is_some(),
             file_scope,
             read_only,
+            images,
             provider_key: provider_key.is_some(),
         };
         Parts {
@@ -677,12 +679,12 @@ impl Control for WorkerControl {
         self.session.clone()
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
-        self.link.call(Call::Prompt(text)).await
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
+        self.link.call(Call::Prompt(input)).await
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.link.call(Call::Steer(text)).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        self.link.call(Call::Steer(input)).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {

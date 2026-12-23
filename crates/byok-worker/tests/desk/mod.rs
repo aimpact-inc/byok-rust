@@ -104,6 +104,7 @@ impl Admission for Admit {
             host_approves: false,
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 }
@@ -117,6 +118,7 @@ impl Outbox for Post {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
