@@ -16,8 +16,8 @@ pub mod tools;
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::{
-    Control, Descriptor, Event, Found, Launch, OpenError, Runtime, Session, Unavailable,
-    UnavailableCause,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
+    Unavailable, UnavailableCause,
 };
 use gate::{DeviceGate, PipeGate};
 use redact::Redactor;
@@ -196,6 +196,7 @@ async fn session(
     };
 
     let mut redactor = Redactor::new(provider_key.as_ref(), &launch.mcp_servers);
+    let sees_images = launch.images;
     let opening = async {
         let runtime = find(&drivers, &launch)?;
         let gate = launch.tool_gate.then(|| {
@@ -225,6 +226,7 @@ async fn session(
             tool_gate: gate,
             file_scope: launch.file_scope,
             read_only: launch.read_only,
+            images: launch.images,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -271,8 +273,13 @@ async fn session(
                 let (control, out) = (control.clone(), out.clone());
                 tokio::spawn(async move {
                     let result = match call {
-                        Call::Prompt(text) => control.prompt(text).await,
-                        Call::Steer(text) => control.steer(text).await,
+                        Call::Prompt(input) | Call::Steer(input)
+                            if !input.images.is_empty() && !sees_images =>
+                        {
+                            Err(ControlError::Unsupported)
+                        }
+                        Call::Prompt(input) => control.prompt(input).await,
+                        Call::Steer(input) => control.steer(input).await,
                         Call::Interrupt => control.interrupt().await,
                     };
                     send(&out, ToDevice::Reply { id, result }).await;

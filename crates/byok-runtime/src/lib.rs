@@ -42,8 +42,12 @@ pub struct Descriptor {
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime sends an [`Event::Usage`] for each request to its model, and not one for the turn.
+    pub usage_per_request: bool,
     /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
     pub subscription: bool,
+    /// The runtime takes the images of a [`UserInput`], see [`Launch::images`].
+    pub images: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -87,6 +91,10 @@ pub struct Launch {
     /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
     /// not look. A launch that resumes a session names the same value.
     pub read_only: bool,
+    /// The model sees images, so a [`UserInput`] may have some. A launch that resumes a session names
+    /// the same value, whether or not it brings an image, because it can change how earlier images are
+    /// sent.
+    pub images: bool,
 }
 
 /// A directory that a task may use, with everything below it.
@@ -145,6 +153,31 @@ pub enum Protocol {
 /// The native session of a runtime. It never leaves the device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRef(pub String);
+
+/// What a user says to the agent at one time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInput {
+    pub text: String,
+    /// Absolute paths of PNG, JPEG, GIF or WebP files, each with the extension of its type. They stay
+    /// until the session is closed, because an agent can read one after it has taken the input.
+    #[serde(with = "pipe::paths")]
+    pub images: Vec<PathBuf>,
+}
+
+impl From<String> for UserInput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for UserInput {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
 
 /// A loopback MCP server. The URL holds the capability, so it is redacted in logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,7 +399,8 @@ pub enum ControlError {
     Busy,
     #[error("the session is closed")]
     Closed,
-    #[error("the runtime cannot steer")]
+    /// It cannot steer, or it cannot take this image.
+    #[error("the runtime does not support it")]
     Unsupported,
     #[error("the text is too long for the runtime")]
     TooLong,
@@ -409,10 +443,10 @@ pub trait Runtime: Send + Sync {
 #[async_trait]
 pub trait Control: fmt::Debug + Send + Sync {
     fn session_ref(&self) -> SessionRef;
-    async fn prompt(&self, text: String) -> Result<(), ControlError>;
-    /// `Ok` when the agent has the text for good, which can take until a running tool has ended.
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError>;
+    /// `Ok` when the agent has the input for good, which can take until a running tool has ended.
     /// [`ControlError::NotRunning`] also when the turn has ended without it.
-    async fn steer(&self, text: String) -> Result<(), ControlError>;
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError>;
     async fn interrupt(&self) -> Result<(), ControlError>;
     /// `Ok` proves that every process of the session has ended. The call can be repeated.
     async fn close(&self) -> Result<(), StillRunning>;
@@ -481,6 +515,7 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             can.subscription && launch.provider_key.is_none(),
             "subscription",
         ),
+        (launch.images, can.images, "images"),
     ] {
         if requested && !supported {
             return Err(OpenError::Unsupported(option.into()));

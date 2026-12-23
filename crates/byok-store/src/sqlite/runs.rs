@@ -2,7 +2,7 @@
 mod tests;
 
 use super::devices::is_registered;
-use super::{SqliteStore, deliver, put_attempt, read_attempt};
+use super::{SqliteStore, deliver, post, put_attempt, read_attempt};
 use crate::adapter::{backend, lane};
 use crate::runs::{Commit, Due, News, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow};
 use crate::{StoreError, Versioned};
@@ -103,6 +103,9 @@ fn load_run(
 
 fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((installation, _)) = commit.mail() {
+        registered(&transaction, tenant, installation.as_str())?;
+    }
     for change in commit.runs() {
         write_runs(&transaction, tenant, change)?;
     }
@@ -111,6 +114,9 @@ fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(
     }
     for row in commit.rows() {
         put_row(&transaction, tenant, row)?;
+    }
+    if let Some((installation, mail)) = commit.mail() {
+        post(&transaction, tenant, installation, mail)?;
     }
     transaction.commit()?;
     Ok(())
@@ -254,6 +260,14 @@ fn put_run(
         "INSERT INTO requests (tenant, run, body) VALUES (?1, ?2, ?3)",
         params![tenant, id, request],
     )?;
+    registered(transaction, tenant, installation)
+}
+
+fn registered(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &str,
+) -> Result<(), StoreError> {
     if is_registered(transaction, tenant, installation)? {
         Ok(())
     } else {
@@ -269,7 +283,12 @@ pub(super) fn one(changed: usize) -> Result<(), StoreError> {
     }
 }
 
-fn forget(connection: &mut Connection, tenant: &str, run: &Run) -> Result<(), StoreError> {
+fn forget(
+    connection: &mut Connection,
+    tenant: &str,
+    run: &Run,
+    rows: &[RowChange],
+) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = run.id().as_str();
     one(transaction.execute(
@@ -288,6 +307,9 @@ fn forget(connection: &mut Connection, tenant: &str, run: &Run) -> Result<(), St
              WHERE tenant = ?1 AND attempt = ?2",
             params![tenant, attempt.as_str()],
         )?;
+    }
+    for row in rows {
+        put_row(&transaction, tenant, row)?;
     }
     transaction.commit()?;
     Ok(())
@@ -385,10 +407,14 @@ impl RunStore for SqliteStore {
         self.database
             .run(move |connection| {
                 write(connection, tenant.as_str(), &commit)?;
+                news.tell_tenant(&tenant);
                 for change in commit.runs() {
                     if !change.change().messages.is_empty() {
                         news.tell(&tenant, change.installation());
                     }
+                }
+                if let Some((installation, _)) = commit.mail() {
+                    news.tell(&tenant, installation);
                 }
                 Ok(())
             })
@@ -506,10 +532,15 @@ impl RunStore for SqliteStore {
             .await
     }
 
-    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError> {
-        let (tenant, run) = (tenant.clone(), run.clone());
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError> {
+        let (tenant, run, rows) = (tenant.clone(), run.clone(), rows.to_vec());
         self.database
-            .run(move |connection| forget(connection, tenant.as_str(), &run))
+            .run(move |connection| forget(connection, tenant.as_str(), &run, &rows))
             .await
     }
 
@@ -529,6 +560,10 @@ impl RunStore for SqliteStore {
         installation: &InstallationId,
     ) -> Result<News, StoreError> {
         Ok(self.news.listen(tenant, installation))
+    }
+
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError> {
+        Ok(self.news.listen_tenant(tenant))
     }
 
     async fn open_run(
