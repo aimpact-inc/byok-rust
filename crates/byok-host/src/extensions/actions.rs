@@ -42,6 +42,8 @@ const MIN_LOOKS: u32 = 10;
 /// So many looks are enough in any case, because a Host whose timer always comes late seems to be
 /// away before each of them. One that is never late takes less than half as many.
 const MAX_LOOKS: u32 = 100;
+/// So much of the reason why an end was not known at once is kept.
+const WHY_MAX_CHARS: usize = 1024;
 
 /// The pause after so many tries.
 fn pause(tries: u32) -> u64 {
@@ -276,6 +278,14 @@ impl Asker for Nobody {
     }
 }
 
+/// Why an end was not known at once.
+enum Unclear {
+    /// By the one who carried it out.
+    Told(String),
+    /// Whoever looked for the action. The other one can still tell.
+    NobodyTold,
+}
+
 /// What the store keeps of an action.
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -458,7 +468,7 @@ impl Actions {
         let mut outcome = hidden(credential.as_ref(), outcome);
         let mut unclear = None;
         if let Outcome::Unknown { why } = &outcome {
-            unclear = Some(why.clone());
+            unclear = Some(Unclear::Told(why.chars().take(WHY_MAX_CHARS).collect()));
             self.log(&record.request, &outcome);
             outcome = self.look(tenant, &record.request).await;
         }
@@ -497,10 +507,9 @@ impl Actions {
         let found = self.load(tenant, key).await?;
         let Record { request, state, .. } = found.ok_or(StoreError::Conflict)?.value;
         let (outcome, unclear) = match state {
-            // The one who carried it out would have noted another reason.
             State::Open { .. } => {
-                let unclear = "it was interrupted".into();
-                (self.look(tenant, &request).await, Some(unclear))
+                let outcome = self.look(tenant, &request).await;
+                (outcome, Some(Unclear::NobodyTold))
             }
             // Nobody has to look again, and nothing more is learned.
             State::Known { .. } => (Outcome::Unknown { why: String::new() }, None),
@@ -551,16 +560,23 @@ impl Actions {
         tenant: &TenantId,
         request: &Request,
         outcome: &Outcome,
-        unclear: Option<String>,
+        unclear: Option<Unclear>,
     ) -> Result<Progress, StoreError> {
         for conflicts in 0..2 * MAX_CONFLICTS {
             let found = self.load(tenant, &request.key).await?;
             let Versioned { revision, value } = found.ok_or(StoreError::Conflict)?;
             let now = self.environment.now();
             let mut failure = None;
+            let told = match &unclear {
+                Some(Unclear::Told(why)) => Some(why),
+                Some(Unclear::NobodyTold) | None => None,
+            };
             let (state, rows) = match value.learn(outcome, now) {
-                State::Ended { ending } => return Ok(Progress::Ended(ending)),
-                state @ State::Open { .. } => (state, Vec::new()),
+                // A look at the same moment can end it before the one who knows why.
+                State::Ended { ending } if told.is_none() || told == value.unclear.as_ref() => {
+                    return Ok(Progress::Ended(ending));
+                }
+                state @ (State::Open { .. } | State::Ended { .. }) => (state, Vec::new()),
                 State::Known { ending, tries, .. } => {
                     let rows = if conflicts < MAX_CONFLICTS {
                         self.asker.ended(tenant, request, &ending).await
@@ -585,7 +601,10 @@ impl Actions {
                 }
             };
             let next = Record {
-                unclear: value.unclear.or_else(|| unclear.clone()),
+                unclear: told.cloned().or(value.unclear).or_else(|| {
+                    let is_unclear = unclear.is_some();
+                    is_unclear.then(|| "it was interrupted".into())
+                }),
                 state,
                 ..value
             };
