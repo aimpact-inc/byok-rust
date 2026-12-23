@@ -598,14 +598,14 @@ fn time(step: usize, what: &Do) -> u64 {
 
 async fn victim(point: usize) {
     let (store, bots) = open(Path::new(FILE)).await;
-    testing::stop_at_write(&store, point);
+    testing::stop_at_commit(&store, point);
     for (step, what) in story().into_iter().enumerate() {
         let now = time(step, &what);
         act(&bots, what, now).await.unwrap();
     }
 }
 
-/// Kills a process at one write and goes on after it. `None` when the process came to its end.
+/// Kills a process at one commit and goes on after it. `None` when the process came to its end.
 async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize> {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);
@@ -615,7 +615,7 @@ async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize>
     }
     let left = dump(&path);
     let reached = states.iter().position(|state| state == &left);
-    let reached = reached.unwrap_or_else(|| panic!("half a step at write {point}: {left:#?}"));
+    let reached = reached.unwrap_or_else(|| panic!("half a step at commit {point}: {left:#?}"));
     let (_, bots) = open(&path).await;
     // Nobody knows which answers were lost, so everything is said again. None of it counts twice.
     for (step, what) in story().into_iter().enumerate() {
@@ -630,19 +630,19 @@ async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize>
                 Err(Error::Refused(Refusal::CardNotReady)) if acts => {}
                 Err(Error::Refused(Refusal::NotDue)) if tells => {}
                 Ok(()) | Err(Error::Run(_)) if !acts => {}
-                Ok(()) => panic!("write {point}: the action was given out again"),
-                Err(error) => panic!("write {point}, step {step} again: {error}"),
+                Ok(()) => panic!("commit {point}: the action was given out again"),
+                Err(error) => panic!("commit {point}, step {step} again: {error}"),
             }
-            assert_eq!(dump(&path), left, "write {point}, step {step} again");
+            assert_eq!(dump(&path), left, "commit {point}, step {step} again");
         }
     }
-    assert_eq!(&dump(&path), states.last().unwrap(), "after write {point}");
+    assert_eq!(&dump(&path), states.last().unwrap(), "after commit {point}");
     Some(reached)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
-    const TEST: &str = "a_kill_at_any_write_loses_no_turn_and_repeats_none";
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_kill_at_any_commit_loses_no_turn_and_repeats_none() {
+    const TEST: &str = "a_kill_at_any_commit_loses_no_turn_and_repeats_none";
     if let Some(point) = testing::point() {
         return victim(point).await;
     }
@@ -710,7 +710,7 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
     let states = Arc::new(states);
     let next = Arc::new(AtomicUsize::new(0));
     let mut killers = JoinSet::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let (states, next) = (states.clone(), next.clone());
         killers.spawn(async move {
             let mut reached = Vec::new();
@@ -722,6 +722,8 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
         });
     }
     let reached = killers.join_all().await.concat();
+    // Each step commits once, and a kill comes before or after that.
+    assert_eq!(reached.len(), 2 * story().len());
     for state in 0..states.len() {
         assert!(reached.contains(&state), "no kill left state {state}");
     }

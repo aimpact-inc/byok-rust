@@ -66,3 +66,11 @@ wildcard_enum_match_arm = "warn"
 # must show the speed that ships.
 [profile.dev.package.byok-platform]
 opt-level = 3
+
+# The tests of the Bots walk every state that their rules can reach, and write each one as JSON.
+# Without this it takes minutes.
+[profile.dev.package.byok-bot-collaboration]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3

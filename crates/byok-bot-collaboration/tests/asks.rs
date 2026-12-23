@@ -7,6 +7,7 @@ use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, Threa
 use byok_kernel::{InstallationId, RunId};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::thread;
 
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
@@ -728,35 +729,57 @@ fn slots(taken: bool) -> [Slots; 2] {
     })
 }
 
+/// Checks one state and each step from it, and returns where the steps lead.
+fn after_each_step(world: &World, bounds: Bounds) -> Vec<World> {
+    world.check();
+    let mut after = Vec::new();
+    for step in world.steps(bounds) {
+        let decision = world.decide(&step);
+        // What the wrong person says, or what the owner says about something else or too late,
+        // changes nothing in any state.
+        let wrong = match &step {
+            Move::Wrong(..) | Move::WrongAnswer(..) | Move::Meddle(_) => true,
+            Move::CancelCard(_, by) => *by != "owner",
+            _ => false,
+        };
+        let Ok(decision) = decision else { continue };
+        if wrong {
+            let quiet = matches!(decision, Decision::Unchanged(_));
+            let late = matches!(
+                &step,
+                Move::Wrong(_, _, "time") | Move::WrongAnswer(_, "time")
+            );
+            assert!(quiet && late, "{step:?} {world:?}");
+            continue;
+        }
+        let next = world.after(&step, decision);
+        if next.turns.len() <= bounds.turns && next != *world {
+            after.push(next);
+        }
+    }
+    after
+}
+
+/// Goes from all states of one distance to those of the next, on several threads.
 fn walk(start: World, bounds: Bounds) -> usize {
     let mut seen = HashSet::from([start.clone()]);
     let mut open = vec![start];
-    while let Some(world) = open.pop() {
-        world.check();
-        for step in world.steps(bounds) {
-            let decision = world.decide(&step);
-            // What the wrong person says, or what the owner says about something else or too late,
-            // changes nothing in any state.
-            let wrong = match &step {
-                Move::Wrong(..) | Move::WrongAnswer(..) | Move::Meddle(_) => true,
-                Move::CancelCard(_, by) => *by != "owner",
-                _ => false,
+    while !open.is_empty() {
+        let part = open.len().div_ceil(8);
+        let after: Vec<Vec<World>> = thread::scope(|scope| {
+            let walk_part = |part: &[World]| {
+                let after = part.iter().flat_map(|world| after_each_step(world, bounds));
+                after.collect::<HashSet<_>>().into_iter().collect()
             };
-            let Ok(decision) = decision else { continue };
-            if wrong {
-                let quiet = matches!(decision, Decision::Unchanged(_));
-                let late = matches!(
-                    &step,
-                    Move::Wrong(_, _, "time") | Move::WrongAnswer(_, "time")
-                );
-                assert!(quiet && late, "{step:?} {world:?}");
-                continue;
-            }
-            let next = world.after(&step, decision);
-            if next.turns.len() <= bounds.turns && seen.insert(next.clone()) {
-                open.push(next);
-            }
-        }
+            let walkers: Vec<_> = open
+                .chunks(part)
+                .map(|part| scope.spawn(move || walk_part(part)))
+                .collect();
+            let after = walkers.into_iter().map(|walker| walker.join().unwrap());
+            after.collect()
+        });
+        open = after.into_iter().flatten().collect();
+        open.retain(|world| seen.insert(world.clone()));
     }
     seen.len()
 }
