@@ -29,7 +29,11 @@ const facts = (state: any, source: any) => {
 };
 
 /** Only the rows that a case is about, so that the file stays readable. */
-interface Case { args: unknown; state?: any; thread?: string; root?: string; open?: boolean; card?: any }
+interface Case { args: unknown; state?: any; thread?: string; root?: string; open?: boolean; card?: any;
+  /** The rows of a case that is about more than one thread. */
+  look?: () => unknown;
+  /** The arguments to call the rule with, when they have to be watched too. */
+  call?: unknown[] }
 type Read = (...args: any[]) => Case | false;
 const plain: Read = (...args) => ({ args });
 const onRoot: Read = (state, root, ...args) => ({ state, root, args: { root, rest: args } });
@@ -46,6 +50,28 @@ const askedIn = (state: any, command: any) => {
 const onCard: Read = (card, ...args) => ({ card, args });
 /** A step for all rows states nothing when no row is asked about. */
 const onAsks = (table: string): Read => (state, ...args) => Object.keys(state[table] ?? {}).length > 0 && ({ state, args });
+/** What a turn does to other threads, or how it goes on. One item, because each stands for itself except for its place. */
+const onDeeds = (kind: string, given: (args: any[]) => { now?: number; gate?: any; available?: any; runtimeOf?: any; budget?: any; accept: number; outcome: number }): Read => (...args) => {
+  const [state, turn] = args, { now, gate, available, runtimeOf, budget, accept, outcome } = given(args);
+  const items = [args[outcome][kind] ?? []].flat();
+  if (!items.length || !state.budgets) return false;
+  const named = new Set([turn.threadId, ...items.map((item: any) => item.threadId)]), known = new Set(Object.keys(state.turns)), all = new Set(Object.keys(state.threads));
+  const notes: unknown[] = [];
+  const call = [...args];
+  // The index says which item a refusal is about: the rules ask about them in order.
+  call[accept] = (action: string, work: () => void) => args[accept](action, () => {
+    try { work(); notes.push('ok'); } catch (error: any) { notes.push(error.code ?? error.message); throw error; }
+  });
+  if (gate) call[args.indexOf(gate)] = { ...gate, record: (...rest: any[]) => { notes.push('observed'); gate.record(...rest); } };
+  const look = () => ({ notes: [...notes], budget: state.budgets[turn.root],
+    threads: Object.fromEntries(Object.entries<any>(state.threads).filter(([id]) => named.has(id) || !all.has(id))),
+    turns: Object.fromEntries(Object.entries<any>(state.turns).filter(([id]) => !known.has(id))) });
+  return { look, call, args: { items, now, budget, autonomy: gate?.autonomy,
+    turn: { id: turn.id, root: turn.root, source: turn.source, authority: turn.authority, threadId: turn.threadId, botId: turn.botId },
+    providers: items.map((item: any) => item.provider).filter(provider => provider && available?.(turn.botId, provider)),
+    active: activeThreads(state, turn.botId, runtimeOf).length } };
+};
+const { activeThreads } = await import(join(rules, 'threads.ts'));
 const { inactive } = await import(join(rules, 'team.ts'));
 const activeBots = (state: any) => Object.keys(state.team.bots).filter(id => !inactive(state.team.bots[id]));
 const WATCHED: Record<string, Record<string, Read>> = {
@@ -59,6 +85,11 @@ const WATCHED: Record<string, Record<string, Read>> = {
   },
   threads: { threadStatus: (thread, given) => ({ args: { thread, facts: given } }) },
   'thread-actions': {
+    applyOpenThread: onDeeds('open_thread', a => ({ outcome: 3, now: a[4], accept: 5, gate: a[6], available: a[7], runtimeOf: a[8], budget: a[9] })),
+    applyMessageThread: onDeeds('message_thread', a => ({ outcome: 3, accept: 4, now: a[5], budget: a[6] })),
+    applyContinueThread: onDeeds('continue_thread', a => ({ outcome: 3, now: a[4], accept: 5, budget: a[6] })),
+    applyRetitleThread: onDeeds('retitle_thread', () => ({ outcome: 2, accept: 3 })),
+    applyRetargetThread: onDeeds('retarget_thread', a => ({ outcome: 2, accept: 3, available: a[4] })),
     reopenThread: onThread, renameThread: onThread, markThreadViewed: onThread, applyThreadReview: onThread,
     autoCloseDue: state => ({ state, args: {} }),
     closeThread: (state, thread, now, source, _publish, routineOpen) =>
@@ -101,7 +132,8 @@ const WATCHED: Record<string, Record<string, Read>> = {
       args: { command, now: ports.now?.(), facts: facts(state, { ...ports.intents, submitted: ports.submitted }) } }),
   },
 };
-const rows = ({ state, thread, root, open, card }: Case) => {
+const rows = ({ state, thread, root, open, card, look }: Case) => {
+  if (look !== undefined) return sorted(look());
   if (card !== undefined) return sorted({ card });
   if (state === undefined) return undefined;
   const pick = (table: any, keep: (row: any) => boolean) => table && Object.fromEntries(Object.entries(table).filter(([, row]) => keep(row)));
@@ -126,8 +158,8 @@ for (const [name, functions] of Object.entries(WATCHED)) {
     if (typeof original !== 'function') throw new Error(`No function ${name}.${key}`);
     module[key] = (...args: unknown[]) => {
       if (depth > 0) return original(...args);
-      // The rules that an outcome calls are cases of their own.
-      const nested = key === 'applyTurnOutcome' ? 0 : 1;
+      // The rules that an outcome or one of its actions calls are cases of their own.
+      const nested = key.startsWith('apply') && key !== 'applyThreadReview' ? 0 : 1;
       depth += nested;
       try {
         const call = read(...args);
@@ -135,7 +167,7 @@ for (const [name, functions] of Object.entries(WATCHED)) {
         const before = rows(call), given = sorted(call.args);
         const write = (rest: object) => appendFileSync(out, JSON.stringify(sorted({ rule: key, args: given, before, after: rows(call), ...rest })) + '\n');
         try {
-          const result = original(...args);
+          const result = original(...(call.call ?? args));
           // Most turns that are looked at do not end. Those calls state nothing.
           if (!(key === 'syncTurn' && !ended(call.state, args[1])) && !(key === 'retryDeclinedResume' && args[2] === undefined)) write({ result: result ?? null });
           return result;
