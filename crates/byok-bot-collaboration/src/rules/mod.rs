@@ -419,8 +419,6 @@ pub enum Refusal {
     NothingToStart,
     #[error("no slot is free")]
     NoSlot(Full),
-    #[error("a run that did not continue a session cannot lose one")]
-    NoSession,
     #[error("the root has used up its budget")]
     BudgetExhausted,
     #[error("it is not time for this yet")]

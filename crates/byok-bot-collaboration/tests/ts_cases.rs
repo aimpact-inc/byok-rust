@@ -174,6 +174,12 @@ const DIFFERENCES: &[Difference] = &[
               It ends a card that still waits for it, and an unknown end takes it once.",
     },
     Difference {
+        rule: "retryDeclinedResume",
+        results: &[(1, "false", "true")],
+        why: "A thread that was closed and opened again is open. The run did not start, so the turn \
+              waits there again and the request is not lost.",
+    },
+    Difference {
         rule: "admitDeviceSlot",
         results: &[(
             1,
@@ -210,7 +216,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 729);
+    assert_eq!(matches, 728);
 }
 
 /// The two results in the same words, or why there is nothing to compare.

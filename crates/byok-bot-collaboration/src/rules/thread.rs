@@ -1120,10 +1120,11 @@ impl Thread {
     /// later turn asks for it.
     pub(super) fn forget_session(&mut self) -> Option<Effect> {
         let running = self.running.as_mut()?;
-        let fresh = Plan::Fresh { reset: None };
-        let Plan::Resume { session } = std::mem::replace(&mut running.session, fresh) else {
+        let Plan::Resume { session } = &running.session else {
             return None;
         };
+        let session = session.clone();
+        running.session = Plan::Fresh { reset: None };
         if let State::Open(open) = &mut self.state
             && open.session == SessionSlot::Lent
         {
