@@ -1,7 +1,9 @@
 //! Which input a turn answers, and what the device hears of it.
 
-use byok_runtime::{ControlError, Event, Evidence, TurnEnd};
-use oar::{EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolResult, TurnOutcome};
+use byok_runtime::{ControlError, Event, Evidence, FailureClass, ToolText, TurnEnd};
+use oar::{
+    EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolOutputPart, ToolResult, TurnOutcome,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -42,6 +44,8 @@ struct State {
     /// How the last turn ended while inputs were left.
     end: Option<TurnEnd>,
     used: TokenTotals,
+    /// The names of the calls whose input is not known yet.
+    calls: BTreeMap<String, String>,
     closing: bool,
 }
 
@@ -79,6 +83,7 @@ impl Turns {
             now: Running::default(),
             end: None,
             used: TokenTotals::default(),
+            calls: BTreeMap::new(),
             closing: false,
         };
         let turns = Self {
@@ -173,19 +178,24 @@ impl Turns {
 
     /// Ends the session.
     pub(super) fn finish(&self, reason: &str) {
-        self.break_off(&mut self.state(), reason);
+        self.break_off(&mut self.state(), reason, FailureClass::Unknown);
     }
 
-    fn break_off(&self, state: &mut State, reason: &str) {
+    fn break_off(&self, state: &mut State, reason: &str, class: FailureClass) {
         let Some(out) = state.out.take() else { return };
         if !std::mem::take(&mut state.inputs).is_empty() {
             out.last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
-                failed(reason.into())
+                failed(reason.into(), class)
             }));
         }
         self.changed.notify_waiters();
+    }
+
+    /// Ends a session that this process cannot follow any more.
+    fn lose(&self, state: &mut State, reason: &str) {
+        self.break_off(state, reason, FailureClass::Unknown);
     }
 
     fn send(&self, state: &mut State, event: Event) {
@@ -200,8 +210,16 @@ impl Turns {
                     out.last.send(end);
                 }
             }
-            Err(TrySendError::Full(_)) => self.break_off(state, "nobody takes the events"),
-            Err(TrySendError::Closed(_)) => self.break_off(state, "nobody listens"),
+            Err(TrySendError::Full(_)) => self.lose(state, "nobody takes the events"),
+            Err(TrySendError::Closed(_)) => self.lose(state, "nobody listens"),
+        }
+    }
+
+    /// Claude Code names a call before the model has written its input.
+    fn start_call(&self, state: &mut State, call: &str, input: Option<String>) {
+        if let Some(name) = state.calls.remove(call) {
+            let (call, input) = (call.into(), input.map(ToolText::Whole));
+            self.send(state, Event::ToolStarted { call, name, input });
         }
     }
 
@@ -210,6 +228,8 @@ impl Turns {
         if !state.inputs.is_empty() {
             return;
         }
+        // These never ran.
+        state.calls.clear();
         state.now.turn += 1;
         if let Some(end) = state.end.take() {
             self.send(state, Event::TurnEnded(end));
@@ -231,7 +251,8 @@ impl Turns {
                 ..
             } => {
                 let code = code.map_or("without a code".into(), |code| format!("with code {code}"));
-                self.break_off(&mut state, &format!("the agent exited {code}"));
+                let reason = format!("the agent exited {code}");
+                self.break_off(&mut state, &reason, FailureClass::RuntimeExited);
             }
             Record::Frame { body } => {
                 if body.ty == "command_lifecycle" {
@@ -266,7 +287,7 @@ impl Turns {
             }
             // Not the end, because the result of the turn can come later.
             Some("queued" | "completed") => {}
-            _ => self.break_off(state, "the agent reported an unknown state of an input"),
+            _ => self.lose(state, "the agent reported an unknown state of an input"),
         }
     }
 
@@ -289,13 +310,13 @@ impl Turns {
                     if ours.peek().is_none() {
                         // Nobody asked for this turn, or the agent does not name inputs any more.
                         if state.is_active() {
-                            self.break_off(state, "a turn ended without the name of its input");
+                            self.lose(state, "a turn ended without the name of its input");
                         }
                         return;
                     }
                     let completed = matches!(outcome, TurnOutcome::Completed { .. });
                     if completed && !ours.all(|started| *started) {
-                        self.break_off(state, "a turn completed for an input that never started");
+                        self.lose(state, "a turn completed for an input that never started");
                         return;
                     }
                     for input in named() {
@@ -312,7 +333,12 @@ impl Turns {
                 state.note(match outcome {
                     TurnOutcome::Completed { .. } => TurnEnd::Completed,
                     TurnOutcome::Aborted => TurnEnd::Interrupted,
-                    TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                    TurnOutcome::Failed {
+                        reason,
+                        failure,
+                        resets_at,
+                        ..
+                    } => failed(reason.clone(), class(*failure, resets_at.clone())),
                 });
                 self.settle(state);
             }
@@ -326,21 +352,36 @@ impl Turns {
                 tool,
                 server,
                 tool_name,
-                ..
+                input,
             } => {
                 let name = match (server, tool_name) {
                     (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
                     _ => tool.clone(),
                 };
-                let call = call_id.clone();
-                self.send(state, Event::ToolStarted { call, name });
+                state.calls.insert(call_id.clone(), name);
+                if input.is_some() {
+                    self.start_call(state, call_id, input.clone());
+                }
+            }
+            EventBody::ToolCallInput { call_id, input } => {
+                self.start_call(state, call_id, Some(input.clone()));
             }
             EventBody::ToolCallEnded {
-                call_id, result, ..
+                call_id,
+                content,
+                result,
+                ..
             } => {
+                self.start_call(state, call_id, None);
                 let call = call_id.clone();
                 let failed = declined || *result == Some(ToolResult::Failed);
-                self.send(state, Event::ToolEnded { call, failed });
+                let output = content.as_deref().map(output);
+                let ended = Event::ToolEnded {
+                    call,
+                    failed,
+                    output,
+                };
+                self.send(state, ended);
             }
             EventBody::Usage { usage } => {
                 // `oar` counts from the start of the session.
@@ -362,11 +403,41 @@ impl Turns {
     }
 }
 
+fn output(parts: &[ToolOutputPart]) -> ToolText {
+    let parts = parts.iter().map(|part| match part {
+        ToolOutputPart::Text { text } => text.clone(),
+        ToolOutputPart::Image { media_type, .. } => format!("[{media_type}]"),
+        ToolOutputPart::Other { value } => value.to_string(),
+    });
+    ToolText::Whole(parts.collect::<Vec<_>>().join("\n"))
+}
+
 /// `oar` takes a failure from the protocol of the agent, never from what the model wrote.
-pub(super) fn failed(message: String) -> TurnEnd {
+pub(super) fn failed(message: String, class: FailureClass) -> TurnEnd {
     TurnEnd::Failed {
         message,
         evidence: Evidence::Structured,
+        class,
+    }
+}
+
+fn class(failure: oar::FailureClass, resets_at: Option<String>) -> FailureClass {
+    use oar::FailureClass as Oar;
+    match failure {
+        Oar::Auth => FailureClass::Auth,
+        Oar::Quota => FailureClass::Quota { resets_at },
+        Oar::RateLimited => FailureClass::RateLimited,
+        Oar::Billing => FailureClass::Billing,
+        Oar::ModelUnavailable => FailureClass::ModelUnavailable,
+        Oar::InputTooLarge => FailureClass::InputTooLarge,
+        Oar::InvalidRequest => FailureClass::InvalidRequest,
+        Oar::Overloaded => FailureClass::Overloaded,
+        Oar::Provider => FailureClass::Provider,
+        Oar::RuntimeExited => FailureClass::RuntimeExited,
+        Oar::LimitReached => FailureClass::LimitReached,
+        Oar::OutputSchema => FailureClass::OutputSchema,
+        // A Host has no word for a refusal of the model.
+        Oar::ModelRefused | Oar::Unknown => FailureClass::Unknown,
     }
 }
 
@@ -407,7 +478,7 @@ mod tests {
 
     /// The end that a session gets when it is broken off in the prompt "a".
     fn assert_broken_off(turns: &Turns, events: &mut mpsc::Receiver<Event>, reason: &str) {
-        let end = Event::TurnEnded(failed(reason.into()));
+        let end = Event::TurnEnded(failed(reason.into(), FailureClass::Unknown));
         assert_eq!(sent(events), [end]);
         assert!(events.is_closed());
         assert_eq!(turns.begin("b"), Err(ControlError::Closed));
@@ -563,13 +634,44 @@ mod tests {
         turns.begin("a").unwrap();
         let native = json!({"item": {"status": "declined"}});
         frame(&turns, native, vec![ACTIVE, E::tool_end("1", None, None)]);
-        let call = "1".into();
-        assert_eq!(sent(&mut events), [Event::ToolEnded { call, failed: true }]);
+        let ended = Event::ToolEnded {
+            call: "1".into(),
+            failed: true,
+            output: None,
+        };
+        assert_eq!(sent(&mut events), [ended]);
+    }
+
+    #[test]
+    fn a_call_starts_with_its_input() {
+        let (turns, mut events) = Turns::new(false, 8);
+        turns.begin("a").unwrap();
+        let named = |call: &str| E::tool_start(call, "Bash", None);
+        frame(&turns, Value::Null, vec![ACTIVE, named("1"), named("2")]);
+        assert_eq!(sent(&mut events), []);
+        let (call_id, input) = ("1".into(), "{}".into());
+        let known = E::ToolCallInput { call_id, input };
+        let output = vec![ToolOutputPart::Text { text: "hi".into() }];
+        let ended = E::tool_end("2", Some(output), Some(ToolResult::Ok));
+        frame(&turns, Value::Null, vec![known, ended]);
+        let whole = |text: &str| Some(ToolText::Whole(text.into()));
+        let started = |call: &str, input| Event::ToolStarted {
+            call: call.into(),
+            name: "Bash".into(),
+            input,
+        };
+        let ended = Event::ToolEnded {
+            call: "2".into(),
+            failed: false,
+            output: whole("hi"),
+        };
+        let expected = [started("1", whole("{}")), started("2", None), ended];
+        assert_eq!(sent(&mut events), expected);
     }
 
     #[test]
     fn events_that_nobody_takes_end_the_session() {
-        let broken = failed("nobody takes the events".into());
+        let broken = failed("nobody takes the events".into(), FailureClass::Unknown);
         for (last, end) in [(E::text("3"), broken), (ended(&[]), TurnEnd::Completed)] {
             let (turns, mut events) = Turns::new(false, 2);
             turns.begin("a").unwrap();

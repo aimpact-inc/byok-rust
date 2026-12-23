@@ -13,6 +13,8 @@
 //! 2. The new enrollment, in place of both. Dead before the write: as above. Dead after it: paired.
 //!
 //! A new pairing never reuses a key. The access token is never written: the key gets another one.
+//! The code of the last finished pairing stays in memory, so that a caller who repeats it gets the
+//! installation and not a refusal. A restart forgets it.
 //!
 //! The entry names the origin of the Host. An unfinished pairing goes to no other one, and an
 //! installation renews only at its own Host: a wrong one could answer any token, or pass the nonce
@@ -29,6 +31,7 @@ use byok_platform::machine::machine_id;
 use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, SecretText, TenantId};
+pub(crate) use entry::hex;
 use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
@@ -95,8 +98,8 @@ pub enum IdentityError {
     /// The Host may have registered the new pairing already. [`Identity::resume`] finds out.
     #[error("a pairing has begun and is not finished")]
     PairingUnfinished,
-    /// Only that Host can finish it. Open the identity with its URL, or give the pairing up with
-    /// [`Identity::unpair`].
+    /// Only that Host can finish it. Open the identity with its URL, or, if that address was wrong,
+    /// give the pairing up with [`Identity::abandon_pairing_elsewhere`].
     #[error("a pairing with {0} has begun and is not finished")]
     PairingElsewhere(String),
     #[error("the pairing code is unknown, expired or used")]
@@ -114,9 +117,17 @@ pub enum IdentityError {
     #[error("the server answered 401 and gave no reason")]
     Refused { retry_after: Duration },
     #[error("the server answered {path} with status {status}")]
-    Status { path: &'static str, status: u16 },
+    Status {
+        path: &'static str,
+        status: u16,
+        /// The pause that the server asks for.
+        retry_after: Option<Duration>,
+    },
     #[error("the answer of the server to {0} breaks the protocol")]
     Answer(&'static str),
+    /// The call may or may not have taken effect: a pairing may be unfinished.
+    #[error("the tokio runtime shut down before the call had a result")]
+    ShutDown,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -141,8 +152,8 @@ pub struct Installation {
 
 /// The identity of the installation in one device root.
 ///
-/// `pair`, `resume`, `access_token` and `unpair` run in a task of their own, one at a time. To drop
-/// their future does not stop them: what the Host has said is still written. Until then the device
+/// `pair`, `resume`, `access_token`, `abandon_pairing_elsewhere` and `unpair` run in a task of their
+/// own, one at a time. To drop their future does not stop them: what the Host has said is still written. Until then the device
 /// root stays locked.
 pub struct Identity(Arc<Inner>);
 
@@ -163,6 +174,8 @@ struct State {
     token: Option<Held>,
     revoked: bool,
     refused: Option<Pause>,
+    /// The code that made the enrollment, if this process saw that pairing finish. Never written.
+    paired_with: Option<SecretText>,
 }
 
 /// After a 401 without a reason.
@@ -208,6 +221,7 @@ impl Identity {
                 token: None,
                 revoked: false,
                 refused: None,
+                paired_with: None,
             }),
         })))
     }
@@ -220,6 +234,15 @@ impl Identity {
         let state = self.0.state();
         let enrollment = state.entry.as_ref()?.enrollment.as_ref()?;
         Some(enrollment.installation.clone())
+    }
+
+    /// To the only Host that this identity speaks to.
+    pub(crate) fn client(&self) -> &Client {
+        self.0.host.client()
+    }
+
+    pub(crate) fn product_id(&self) -> &str {
+        &self.0.settings.product_id
     }
 
     /// Whether [`Self::resume`] has something to do. Ask before using the installation.
@@ -238,6 +261,9 @@ impl Identity {
 
     /// Exchanges a code that the user got from the Host. It replaces any earlier installation of this
     /// root, and the Host drops the one that it knows of this machine.
+    ///
+    /// The code of the last pairing that this process saw finish answers with that installation and
+    /// asks the Host nothing.
     ///
     /// An unfinished pairing with another code is finished first, because the Host may have
     /// registered it. After an error other than [`IdentityError::CodeRejected`] a pairing may be
@@ -294,6 +320,26 @@ impl Identity {
         Ok(Envelope::sign(claims, &key)?)
     }
 
+    /// Gives up an unfinished pairing that goes to another Host than the one of this identity, as
+    /// after a mistyped address. The enrollment stays. Call it only when the user says that the
+    /// other address was wrong: if a Host there did register the pairing, its key is gone.
+    ///
+    /// A pairing with this Host stays, and the error is [`IdentityError::PairingUnfinished`]:
+    /// [`Self::resume`] can still decide it.
+    pub async fn abandon_pairing_elsewhere(&self) -> Result<()> {
+        self.converse(|inner| async move {
+            let attempt = inner.state().entry()?.attempt.clone();
+            match attempt {
+                Some(attempt) if attempt.origin == inner.host.origin() => {
+                    Err(IdentityError::PairingUnfinished)
+                }
+                Some(_) => inner.drop_attempt().await,
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Forgets the key, the pairing and an unfinished one. The Host is not told: only it can revoke.
     pub async fn unpair(&self) -> Result<()> {
         self.converse(|inner| async move { inner.save(Entry::default(), State::forget).await })
@@ -315,11 +361,14 @@ impl Identity {
     }
 }
 
-/// These tasks are never aborted, so one that has no result panicked.
-async fn finished<T>(task: JoinHandle<T>) -> T {
+/// Nothing here aborts these tasks, so one without a result panicked, or its runtime shut down.
+async fn finished<T>(task: JoinHandle<Result<T>>) -> Result<T> {
     match task.await {
         Ok(result) => result,
-        Err(error) => resume_unwind(error.into_panic()),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => resume_unwind(panic),
+            Err(_) => Err(IdentityError::ShutDown),
+        },
     }
 }
 
@@ -338,6 +387,10 @@ impl Inner {
                 Ok(_) | Err(IdentityError::CodeRejected) if !is_same => {}
                 decided => return decided,
             }
+        }
+        // After the unfinished one: if that one finished, its code is the last one now.
+        if let Some(installation) = self.state().paired(&code) {
+            return Ok(installation);
         }
         let attempt = self.stage(code).await?;
         self.finish(attempt).await
@@ -391,11 +444,7 @@ impl Inner {
                 Paired::Registered(answer) => return self.enroll(attempt, answer).await,
                 Paired::Superseded(current) => request.expected_device_digest = current,
                 Paired::CodeRejected => {
-                    let entry = Entry {
-                        enrollment: self.state().entry()?.enrollment.clone(),
-                        attempt: None,
-                    };
-                    self.save(entry, |_| {}).await?;
+                    self.drop_attempt().await?;
                     return Err(IdentityError::CodeRejected);
                 }
             }
@@ -414,6 +463,7 @@ impl Inner {
         };
         let token = Held::new(answer.access_token, answer.expires_in.get())
             .ok_or(IdentityError::Answer(host::PAIR))?;
+        let code = attempt.request.pairing_code;
         let entry = Entry {
             enrollment: Some(Enrollment {
                 origin: attempt.origin,
@@ -425,6 +475,7 @@ impl Inner {
         let then = |state: &mut State| {
             state.forget();
             state.token = Some(token);
+            state.paired_with = Some(code);
         };
         self.save(entry, then).await?;
         Ok(installation)
@@ -480,6 +531,15 @@ impl Inner {
         }
     }
 
+    /// Keeps the enrollment.
+    async fn drop_attempt(self: &Arc<Self>) -> Result<()> {
+        let entry = Entry {
+            enrollment: self.state().entry()?.enrollment.clone(),
+            attempt: None,
+        };
+        self.save(entry, |_| {}).await
+    }
+
     async fn save(
         self: &Arc<Self>,
         entry: Entry,
@@ -510,6 +570,16 @@ impl State {
         self.token = None;
         self.revoked = false;
         self.refused = None;
+        self.paired_with = None;
+    }
+
+    /// The installation that `code` made.
+    fn paired(&self, code: &SecretText) -> Option<Installation> {
+        if self.paired_with.as_ref() != Some(code) {
+            return None;
+        }
+        let enrollment = self.enrollment().ok()?;
+        Some(enrollment.installation.clone())
     }
 
     fn entry(&self) -> Result<&Entry> {

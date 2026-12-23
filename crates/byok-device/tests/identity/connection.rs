@@ -1,0 +1,236 @@
+//! The requests of the mailbox, and what it hears about every answer.
+
+use crate::device::Device;
+use crate::host::{Host, PRODUCT};
+use byok_device::connection::{HttpTransport, Introduction};
+use byok_device::identity::Identity;
+use byok_device::mailbox::{Halt, Lost, Transport};
+use byok_wire::v9::conn::Inventory;
+use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
+use byok_wire::v9::{Count, List};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn transport(identity: &Arc<Identity>) -> HttpTransport {
+    let introduction = Introduction {
+        capabilities: List::new(vec![]).unwrap(),
+        client_version: None,
+        harnesses: Inventory::new(vec![]).unwrap(),
+        runtime_unavailable: None,
+        configured_toolsets: None,
+    };
+    HttpTransport::new(identity.clone(), introduction).unwrap()
+}
+
+fn count(seq: i64) -> Count {
+    Count::new(seq).unwrap()
+}
+
+fn query() -> EventsPollQuery {
+    EventsPollQuery {
+        cursor: Some(count(7)),
+        after_seq: Some(count(9)),
+    }
+}
+
+fn message() -> MessagesSendRequest {
+    let text = r#"{"v":9,"id":"00000000-0000-4000-8000-000000000001"}"#;
+    MessagesSendRequest::new(vec![Entry::new(text).unwrap()]).unwrap()
+}
+
+/// `refused`, `halted`, or `later` with the pause in seconds.
+fn kind(lost: &Lost) -> String {
+    match lost {
+        Lost::Refused(_) => "refused".to_owned(),
+        Lost::Halt(halt) => format!("{halt:?}"),
+        Lost::Unavailable { retry_after, .. } => {
+            let pause = retry_after.map_or(0, |pause| pause.as_secs());
+            format!("later {pause}")
+        }
+    }
+}
+
+fn error(code: &str) -> String {
+    json!({ "error": code }).to_string()
+}
+
+async fn paired(host: &Host, device: &Device) -> Arc<Identity> {
+    let identity = Arc::new(device.open(&host.url));
+    identity.pair(&host.code()).await.unwrap();
+    identity
+}
+
+#[tokio::test]
+async fn every_answer_of_the_host_has_one_meaning() {
+    let (host, device) = (Host::start(), Device::new());
+    let transport = transport(&paired(&host, &device).await);
+    host.state().headers = "retry-after: 7\r\n".to_owned();
+
+    let page =
+        r#"{"events":[],"cursor":9,"ingress":{"activityMaxEvents":50,"activityMaxBytes":65536}}"#;
+    let outcomes = r#"{"accepted":0,"outcomes":[]}"#;
+    host.state().forced = vec![(200, page.to_owned()), (200, outcomes.to_owned())];
+    assert_eq!(transport.events(query()).await.unwrap().cursor.get(), 9);
+    let (first, bearer) = host.state().last.clone();
+    assert_eq!(first, "GET /byok/events?cursor=7&afterSeq=9 HTTP/1.1\r\n");
+    assert_eq!(bearer, "Bearer secret-token-0");
+    transport.messages(&message()).await.unwrap();
+    assert_eq!(host.state().last.0, "POST /byok/messages HTTP/1.1\r\n");
+
+    // The status, the body, and what a hello hears when it hears something else.
+    let hello_refused = "HelloRefused";
+    for (status, body, expected, hello) in [
+        (409, error("storage_entitlement_missing"), "later 7", None),
+        (429, error("rate limit exceeded"), "later 7", None),
+        (507, error("storage_quota_exceeded"), "later 7", None),
+        (503, "<html>".to_owned(), "later 7", None),
+        (302, String::new(), "later 7", None),
+        (409, error("cursor_too_old"), "CursorTooOld", None),
+        (
+            409,
+            error("cursor exceeds delivered watermark"),
+            "refused",
+            None,
+        ),
+        (
+            400,
+            error("invalid message batch"),
+            "refused",
+            Some(hello_refused),
+        ),
+        (404, String::new(), "refused", Some(hello_refused)),
+        (403, "<html>".to_owned(), "refused", None),
+        (413, error("request body too large"), "refused", None),
+        (500, error("internal error"), "refused", None),
+        // A server that does not speak the protocol.
+        (200, "<html>".to_owned(), "refused", None),
+    ] {
+        host.state().forced = vec![(status, body); 3];
+        let poll = transport.events(query()).await.unwrap_err();
+        assert_eq!(kind(&poll), expected, "poll {status}");
+        let report = transport.messages(&message()).await.unwrap_err();
+        assert_eq!(kind(&report), expected, "report {status}");
+        let heard = kind(&transport.connect(count(0)).await.unwrap_err());
+        let hello = hello.unwrap_or(expected);
+        assert!(heard.starts_with(hello), "hello {status}: {heard}");
+    }
+    // The refusal says what the Host said.
+    host.state().forced = vec![(409, error("cursor exceeds delivered watermark"))];
+    let refused = transport.events(query()).await.unwrap_err();
+    assert!(format!("{refused:?}").contains("409 cursor exceeds"));
+}
+
+#[tokio::test]
+async fn a_pause_can_also_be_a_date() {
+    let (host, device) = (Host::start(), Device::new());
+    let transport = transport(&paired(&host, &device).await);
+    for (header, expected) in [
+        ("Fri, 31 Dec 9999 23:59:59 GMT", true),
+        ("Sun, 06 Nov 1994 08:49:37 GMT", false),
+        ("soon", false),
+    ] {
+        host.state().headers = format!("retry-after: {header}\r\n");
+        host.state().forced = vec![(429, String::new())];
+        let lost = transport.events(query()).await.unwrap_err();
+        let Lost::Unavailable { retry_after, .. } = lost else {
+            panic!("{lost:?}")
+        };
+        let pause = retry_after.unwrap_or_default();
+        assert_eq!(pause > Duration::from_secs(1), expected, "{header}");
+    }
+}
+
+#[tokio::test]
+async fn the_hello_names_the_device_and_a_host_can_refuse_it() {
+    let (host, device) = (Host::start(), Device::new());
+    let identity = paired(&host, &device).await;
+    let transport = transport(&identity);
+    let answer = |outcome: Value| {
+        let mut outcome = outcome;
+        outcome["id"] = json!("00000000-0000-4000-8000-000000000001");
+        (
+            200,
+            json!({ "accepted": 0, "outcomes": [outcome] }).to_string(),
+        )
+    };
+    host.state().forced = vec![
+        answer(json!({ "outcome": "accepted" })),
+        answer(json!({ "outcome": "rejected", "reason": "protocol_version_unsupported" })),
+    ];
+    transport.connect(count(5)).await.unwrap();
+    let hello = host.state().body["messages"][0].clone();
+    assert_eq!(hello["type"], "conn.hello");
+    let id = identity.installation().unwrap().device_id;
+    let expected = json!({
+        "protocolVersions": [9],
+        "capabilities": [],
+        "deviceId": id.as_str(),
+        "productId": PRODUCT,
+        "harnesses": [],
+        "cursor": 5,
+    });
+    assert_eq!(hello["payload"], expected);
+
+    let refused = Halt::HelloRefused("protocol_version_unsupported".to_owned());
+    let heard = transport.connect(count(5)).await;
+    assert_eq!(heard, Err(Lost::Halt(refused)));
+}
+
+#[tokio::test]
+async fn a_refused_token_is_renewed_once_and_a_revocation_ends_everything() {
+    let (host, device) = (Host::start(), Device::new());
+    let identity = paired(&host, &device).await;
+    let transport = transport(&identity);
+    let page =
+        r#"{"events":[],"cursor":9,"ingress":{"activityMaxEvents":50,"activityMaxBytes":65536}}"#;
+
+    // The Host answers with its own renewal between the two.
+    host.state().unauthorized = 1;
+    host.state().page = Some(page.to_owned());
+    transport.events(query()).await.unwrap();
+    assert_eq!(host.state().last.1, "Bearer secret-token-1");
+
+    // Something in between refuses every token. That is no revocation.
+    host.state().unauthorized = 2;
+    let lost = transport.events(query()).await.unwrap_err();
+    assert_eq!(kind(&lost), "later 0");
+    transport.events(query()).await.unwrap();
+
+    host.state().devices.clear();
+    host.state().unauthorized = 1;
+    let revoked = Err(Lost::Halt(Halt::Revoked));
+    assert_eq!(transport.connect(count(0)).await, revoked);
+    let requests = host.state().requests;
+    assert_eq!(transport.connect(count(0)).await, revoked);
+    assert_eq!(host.state().requests, requests, "it asks nobody any more");
+}
+
+#[tokio::test]
+async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() {
+    let (host, other, device) = (Host::start(), Host::start(), Device::new());
+    let identity = paired(&host, &device).await;
+    let first = transport(&identity);
+    let file = first.mailbox_file();
+
+    identity.pair(&host.code()).await.unwrap();
+    let requests = host.state().requests;
+    let lost = first.connect(count(0)).await.unwrap_err();
+    assert!(matches!(lost, Lost::Halt(Halt::Identity(_))), "{lost:?}");
+    assert_eq!(host.state().requests, requests);
+    let second = transport(&identity);
+    assert_ne!(second.mailbox_file(), file);
+    let file = second.mailbox_file();
+    drop((first, second, identity));
+
+    let identity = Arc::new(device.open(&other.url));
+    let elsewhere = transport(&identity);
+    assert_ne!(elsewhere.mailbox_file(), file);
+    let lost = elsewhere.connect(count(0)).await.unwrap_err();
+    assert!(matches!(lost, Lost::Halt(Halt::Identity(_))), "{lost:?}");
+    assert_eq!(other.state().requests, 0);
+    drop((elsewhere, identity));
+
+    let identity = Arc::new(device.open(&host.url));
+    assert_eq!(transport(&identity).mailbox_file(), file);
+}

@@ -13,6 +13,8 @@ fn launch() -> Launch {
         env: [("PATH".into(), "/usr/bin".into())].into(),
         executable: None,
         model: None,
+        effort: None,
+        instructions: None,
         provider: None,
         resume: None,
         provider_key: None,
@@ -48,7 +50,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 5] = [
+    let cases: [(&str, Launch); 7] = [
         (
             "resume",
             Launch {
@@ -74,6 +76,20 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "provider_key",
             Launch {
                 provider_key: Some(ProviderKey::new("sk-secret".into())),
+                ..launch()
+            },
+        ),
+        (
+            "effort",
+            Launch {
+                effort: Some("high".into()),
+                ..launch()
+            },
+        ),
+        (
+            "instructions",
+            Launch {
+                instructions: Some("be brief".into()),
                 ..launch()
             },
         ),
