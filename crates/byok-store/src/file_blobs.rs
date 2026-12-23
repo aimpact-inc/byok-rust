@@ -15,9 +15,9 @@ const PART: &str = "part";
 /// Blobs as files: `tenants/<SHA-256 of the tenant id>/<hexadecimal digest>`.
 ///
 /// An upload is a file in `staged` that gets its name after its bytes are durable, so a file with
-/// a name is complete whenever the process dies. The files are the only record. What a tenant uses
-/// is their sum, which this process counts once and then keeps in memory. Therefore a directory
-/// belongs to one process at a time.
+/// a name is complete whenever the process dies. The files are the only record. This process reads
+/// the sizes of a tenant once and then keeps them in memory. Therefore a directory belongs to one
+/// process at a time.
 #[derive(Clone, Debug)]
 pub struct FileBlobs(Arc<Files>);
 
@@ -27,8 +27,95 @@ struct Files {
     limits: Limits,
     lock: File,
     next: AtomicU64,
-    /// By the directory of the tenant. It includes the room of uploads.
-    used: Mutex<HashMap<PathBuf, u64>>,
+    /// By the directory of the tenant.
+    rooms: Mutex<HashMap<PathBuf, Arc<Mutex<Room>>>>,
+}
+
+/// What a tenant uses.
+#[derive(Debug, Default)]
+struct Room {
+    /// The directory was read.
+    counted: bool,
+    used: u64,
+    uploads: u32,
+    blobs: HashMap<BlobId, Share>,
+}
+
+/// What one blob counts, with all its uploads: the largest of the sizes.
+#[derive(Debug, Default)]
+struct Share {
+    stored: Option<u64>,
+    /// The largest size that a running upload declared.
+    declared: u64,
+    uploads: u32,
+}
+
+impl Share {
+    fn size(&self) -> u64 {
+        self.stored.unwrap_or(0).max(self.declared)
+    }
+}
+
+impl Room {
+    fn count(&mut self, tenant: &Path) -> io::Result<()> {
+        let mut blobs = HashMap::new();
+        let mut used = 0;
+        for entry in fs::read_dir(tenant)? {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().and_then(BlobId::from_hex) else {
+                continue;
+            };
+            let size = entry.metadata()?.len();
+            let share = Share {
+                stored: Some(size),
+                ..Share::default()
+            };
+            blobs.insert(id, share);
+            used += size;
+        }
+        (self.blobs, self.used, self.counted) = (blobs, used, true);
+        Ok(())
+    }
+
+    fn begin(&mut self, id: BlobId, size: u64, limits: &Limits) -> Result<(), BlobError> {
+        if self.uploads >= limits.uploads {
+            return Err(BlobError::Busy);
+        }
+        let more = size.saturating_sub(self.blobs.get(&id).map_or(0, Share::size));
+        let after = self.used.saturating_add(more);
+        if more > 0 && after > limits.tenant {
+            return Err(BlobError::NoRoom);
+        }
+        let share = self.blobs.entry(id).or_default();
+        share.declared = share.declared.max(size);
+        share.uploads += 1;
+        self.used = after;
+        self.uploads += 1;
+        Ok(())
+    }
+
+    /// `stored` is the size of the blob if the upload was committed.
+    fn end(&mut self, id: BlobId, stored: Option<u64>) {
+        let Some(share) = self.blobs.get_mut(&id) else {
+            return;
+        };
+        let before = share.size();
+        share.stored = stored.or(share.stored);
+        share.uploads -= 1;
+        if share.uploads == 0 {
+            share.declared = 0;
+        }
+        self.used = self.used - before + share.size();
+        self.uploads -= 1;
+        if share.uploads == 0 && share.stored.is_none() {
+            self.blobs.remove(&id);
+        }
+    }
+}
+
+/// No change of a room can panic halfway.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Files {
@@ -75,7 +162,13 @@ impl FileBlobs {
     /// them. It fails while another process has the directory. On Unix only the user can enter it.
     /// On Windows it has the rights of the directory above, which the caller chooses.
     pub fn open(root: &Path, limits: Limits) -> Result<Self, BlobError> {
+        let root = &std::path::absolute(root)?;
+        let new = |directory: &&Path| !directory.exists();
+        let new: Vec<_> = root.ancestors().take_while(new).collect();
         fs::create_dir_all(root)?;
+        for parent in new.into_iter().filter_map(Path::parent) {
+            sync_names(parent)?;
+        }
         #[cfg(unix)]
         fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let lock = File::create(root.join("lock"))?;
@@ -101,7 +194,7 @@ impl FileBlobs {
             limits,
             lock,
             next: AtomicU64::new(0),
-            used: Mutex::default(),
+            rooms: Mutex::default(),
         })))
     }
 }
@@ -117,47 +210,32 @@ impl Files {
         self.tenant(tenant).join(id.hex())
     }
 
-    fn used(&self) -> MutexGuard<'_, HashMap<PathBuf, u64>> {
-        // No change of the sums can panic halfway.
-        self.used.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn stage(self: Arc<Self>, tenant: PathBuf, id: BlobId, size: u64) -> Result<Staged, BlobError> {
         if size > self.limits.blob {
             return Err(BlobError::TooLarge(self.limits.blob));
         }
-        let blob = tenant.join(id.hex());
-        let room = {
-            let mut all = self.used();
-            let used = match all.get_mut(&tenant) {
-                Some(used) => used,
-                None => {
-                    fs::create_dir_all(&tenant)?;
-                    sync_names(&self.root.join(TENANTS))?;
-                    let mut sum = 0;
-                    for entry in fs::read_dir(&tenant)? {
-                        sum += entry?.metadata()?.len();
-                    }
-                    all.entry(tenant.clone()).or_insert(sum)
-                }
-            };
-            let room = if blob.try_exists()? { 0 } else { size };
-            let after = used.checked_add(room);
-            *used = after
-                .filter(|after| room == 0 || *after <= self.limits.tenant)
-                .ok_or(BlobError::NoRoom)?;
-            room
-        };
+        let room = lock(&self.rooms).entry(tenant.clone()).or_default().clone();
+        {
+            // Other tenants do not wait for the count of this one.
+            let mut room = lock(&room);
+            if !room.counted {
+                fs::create_dir_all(&tenant)?;
+                sync_names(&self.root.join(TENANTS))?;
+                room.count(&tenant)?;
+            }
+            room.begin(id, size, &self.limits)?;
+        }
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         // From here on, dropping it gives the room back.
         let mut staged = Staged {
             path: self.root.join(STAGED).join(format!("{number}.{PART}")),
-            files: self,
             tenant,
-            blob,
+            id,
             size,
             room,
+            stored: false,
             file: None,
+            _files: self,
         };
         let mut options = OpenOptions::new();
         staged.file = Some(options.write(true).create_new(true).open(&staged.path)?);
@@ -166,15 +244,17 @@ impl Files {
 }
 
 struct Staged {
-    files: Arc<Files>,
     path: PathBuf,
     tenant: PathBuf,
-    blob: PathBuf,
+    id: BlobId,
     size: u64,
-    /// What the upload holds of the room of its tenant.
-    room: u64,
+    room: Arc<Mutex<Room>>,
+    /// The file has its name.
+    stored: bool,
     /// Missing while a write runs, so that a cancelled one ends the upload.
     file: Option<File>,
+    /// Keeps the directory locked.
+    _files: Arc<Files>,
 }
 
 impl Staged {
@@ -187,16 +267,8 @@ impl Staged {
         let file = self.file()?;
         file.sync_all()?;
         drop(file);
-        {
-            let files = self.files.clone();
-            let mut all = files.used();
-            let before = found(fs::metadata(&self.blob))?.map_or(0, |file| file.len());
-            fs::rename(&self.path, &self.blob)?;
-            if let Some(used) = all.get_mut(&self.tenant) {
-                *used = (*used + self.size).saturating_sub(self.room + before);
-            }
-            self.room = 0;
-        }
+        fs::rename(&self.path, self.tenant.join(self.id.hex()))?;
+        self.stored = true;
         Ok(sync_names(&self.tenant)?)
     }
 }
@@ -207,9 +279,8 @@ impl Drop for Staged {
         self.file = None;
         // After a commit the name is gone. After a failure the next start removes it.
         let _ = fs::remove_file(&self.path);
-        if let Some(used) = self.files.used().get_mut(&self.tenant) {
-            *used = used.saturating_sub(self.room);
-        }
+        let stored = self.stored.then_some(self.size);
+        lock(&self.room).end(self.id, stored);
     }
 }
 

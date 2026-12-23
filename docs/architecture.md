@@ -103,6 +103,16 @@ sequenceDiagram
 
 身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。
 
+换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
+
+- 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
+- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
+- Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾。
+
+加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
+
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 
 ## 准入
@@ -206,6 +216,24 @@ sequenceDiagram
 | 全部 | 数字可以写成 `true`（1）、`""`（0）和 `"0x10"`（16） | 报错；`"10"` 照样接受 | 看不出模型要的是哪个数字 |
 | 全部 | 类型不对时，整数叫 `integer` | 叫 `number` | 不影响含义 |
 
+## 设备启动
+
+顺序由类型保证，跳不过去：
+
+1. `DeviceRoot::open` 拿设备锁。拿不到就是另一台设备还在运行，返回 `Busy`。
+2. `DeviceRoot::recover` 结束上次留下的 agent，确认之后才返回 `Homes`。这一步按整台设备做一次。没确认就一直重试，间隔从 1 秒加倍到 60 秒。
+3. `Executions::open` 收下 `Homes`，读账本，恢复每个没结束的执行。之后才能受理任务。
+
+   已结束的执行只保留最近存入的 8192 条，更早的在启动时删除。重复的 offer 只会来自邮箱游标之后，而邮箱最多比游标多读 4096 条，所以会再来的 offer 一定还能在账本里找到。
+
+第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
+
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
+
+Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
+
 ## 给 agent 的工具
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
@@ -225,6 +253,12 @@ sequenceDiagram
 `Serving::close` 等所有调用都停下才返回，之后才能释放 workspace。默认上限是请求 4 MiB、答案 1 MiB、一个会话同时 64 次调用、每次 120 秒，等用户点头的时间也算在内。
 
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
+
+### 任务的结果文档
+
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，它改好可以再交。收下一份以后不再改。
+
+结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；没有结果，任务就是失败。
 
 ## Run 和队列
 
@@ -259,6 +293,8 @@ stateDiagram-v2
 | `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
 | `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
 | `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/blobs`、`/byok/blobs/<id>/finalize`，`GET /byok/blobs/<id>/url` | 设备 | access token |
+| `PUT`、`GET /byok/blobs/<id>/content` | 拿到地址的人 | 地址里的签名，15 分钟内有效 |
 | `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
 
 - 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
@@ -269,11 +305,19 @@ stateDiagram-v2
 - 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
 - poll 先开始监听，再读，最后等待。读和等待之间写入的消息或吊销会立刻结束等待。监听由 store 提供（`RunStore::listen`），任何入口写入的消息都算，产品不用另外通知。别的进程写入的可能听不到，要靠 `Environment::sleep` 提前返回再读一次。
 
-部署方要做三件事：
+长的指令、图片和设备的产物作为 blob 单独传。
+
+- blob 的 id 就是内容的 SHA-256，每个租户各存各的。读取方拿到的每个字节都比对过摘要：`byok_store::blobs` 的类型不让没比对过的内容出去，流式读取也一样。内容被换掉时，设备得到错误或中断的应答，同一份内容重新上传一次就修好。
+- 产品先把 blob 放进 `App::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
+- 地址只允许一种操作：读这个 blob，或写入它。签名绑定方法、租户、设备、blob、大小和到期时间。租户每次都从设备的登记行来，所以吊销后没到期的地址也失效。
+- 上传 30 秒没有新数据就中断。每个租户同时能有几个上传，由 `Limits::uploads` 决定。
+
+部署方要做四件事：
 
 - **限速。** TLS、限速和请求超时由前面的服务器负责，其中 `/byok/pair` 必须按来源地址限速。没有配对码的人也能猜中某个码的前 4 位（共 2^20 种），猜中 5 次就让它作废。每个地址每分钟最多 10 次时，它在 10 分钟内废掉某一个码的机会约为 1/52000。请求经隧道或代理进来、看不到可信的来源地址时，改为限制总数。
 - **定时器。** 启动时和之后每隔几秒调用 `finish_revocations` 和 `Runs::advance`。替换旧设备的配对请求如果中途断开，不会有人重复它，旧设备的 Run 只能靠定时器关闭。没有要做的事时，两者各查一次索引。
-- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。
+- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。`FileBlobs` 的目录同时只能给一个进程用。
+- **地址的签名密钥。** `App::address_key` 是 32 个保密的随机字节，应答同一批设备的每个进程要用同一个。换掉它，已发出的地址就失效，设备会重新要。
 
 ## 扩展
 
@@ -283,8 +327,36 @@ stateDiagram-v2
 
 **工具**（`Tool`）什么都不改，agent 不用问人就能调用，也可以并行调用或重跑。会改变东西的不能登记成工具。
 
-- 一个工具集对 agent 来说是一个 MCP server，定义就是 `tools/list` 答复里的那段 JSON。登记时生成一次，之后原样发送。工具按名字排序，和登记的先后无关。
+- 一个工具集对 agent 来说是一个 MCP server，定义就是 `tools/list` 答复里的那段 JSON。这段字节由登记表在登记时生成一次，`Tools::definitions` 连同摘要一起给出（`ListedToolset`），agent 读到的必须和它一字不差。工具按名字排序，和登记的先后无关。
+- wire v9 的 offer 只带工具集的名字（`requiredToolsets`），不带定义，也没有让设备回头调用 Host 工具的消息。所以这些工具现在只能给 Host 和设备在同一个进程里的产品用，由组合两者的程序把登记表接到网关。
 - `Tools::digest` 是这个会话全部定义的摘要。会话要存下它。产品升级后摘要变了，就得开新会话，因为厂商只对没变过的开头按缓存价计费（I12）。
-- 租户来自会话，不来自模型写的参数。
+- 工具从 `Caller` 知道谁在调用：租户、Agent、Run 和 Attempt。这些来自会话，不来自模型写的参数。Run 的 id 是产品自己起的，Bot 协作用它找到自己的回合和线程。
 - 工具出错时，模型只看到“the tool failed”，原因留给日志。
-- 名字不合厂商要求、schema 不是 object 或者重名，登记时就报错，不等到第一次请求被厂商整个拒绝。
+- 工具集的名字是小写字母和数字，中间用 `-` 或 `_` 隔开。wire v9 还允许点，这里不允许，因为厂商不接受名字里有点的工具。只差 `-` 和 `_` 的两个名字算重名，因为 Codex 会把它们写成一样。
+- 名字不合要求、schema 不是 object 或者重名，登记时就报错，不等到第一次请求被厂商整个拒绝。
+
+**动作**（`Action`）会改变外面的东西，例如发消息、建文档。agent 不能调用，只能提出；人或免确认规则同意之后，由 `Actions::start` 执行。
+
+```mermaid
+stateDiagram-v2
+  [*] --> Open: 提交“已开始”，和提出方的行一起
+  Open --> Ended: 执行完，或查到了结果
+  Open --> Open: 还查不到，过一会儿再查
+  Open --> Ended: 24 小时都查不到，记为未知
+  Ended --> [*]
+```
+
+- 每个动作有一个由提出方给的键，例如卡片的 id。同一个键永远是同一个动作：重复提交只返回已知的结果，内容不同就拒绝。
+- `Action::run` 对一个键最多调用一次。回执丢了、超时了、进程被杀了，都改为调用只读的 `Action::find` 去查，不会重做。“已开始”提交之后、发出之前被杀，动作就没有执行，`find` 能确定时记为没有执行，由人决定要不要再来一次。
+- `find` 没找到不等于没发生，请求可能还在路上，所以拿不准就要答 `Unknown`。
+- 扩展拿到的 `Call::id` 在所有租户里唯一，可以当作对方系统的幂等键，或者写进新建的对象里，供 `find` 查找。
+- 回执和提出方的行（`Asker::ended`）在同一次提交里写入，所以卡片和回执不会说法不同。
+- 确认时记下 `Offered::contract`，它是名字、说明和 schema 的摘要。产品升级后含义变了，旧的确认就作废。
+- 部署方在启动时和 `Actions::next_wake` 给出的时间调用 `Actions::advance`。几个进程共用一个库时，它们的时钟要对准：执行的期限和别人开始查的时间是同一个时刻。
+
+**连接**（`Connector`）通向另一个系统的账号。登录、保存和刷新凭据都归产品，Host 的库里只有连接的 id。
+
+- 一个 id 永远是同一个账号，换账号登录就是新的 id。动作记下确认时的连接，之后查结果也只用它，不会换成另一个账号。
+- 每次调用前都向 `Connector` 要一次凭据。连接收回后，下一次工具调用被拒绝，新的动作不会开始；已经发出的动作不中断，等连接恢复再查，最多等 24 小时。
+- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。只认 `Credential::new` 列出的原文，编码过的（例如 base64）认不出来，扩展自己不要写进文字。
+- 读不到凭据时只说读不到（`Unavailable`），原因由 `Connector` 自己记，因为那段文字里可能有 Host 不认识的密钥。

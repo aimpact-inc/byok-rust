@@ -8,6 +8,7 @@ mod host;
 mod http;
 mod ts;
 
+use byok_device::home::DeviceRoot;
 use byok_device::http::{Client, HttpError, Request};
 use byok_device::identity::{Identity, IdentityError, Settings};
 use byok_platform::machine::machine_id;
@@ -257,7 +258,9 @@ fn a_runtime_that_shuts_down_gives_a_waiting_caller_an_error() {
     assert!(matches!(result, Err(IdentityError::ShutDown)), "{result:?}");
 }
 
-#[tokio::test]
+/// The pairing still runs when the root is opened again, which blocks this thread. So the pairing
+/// needs another one to end on.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_pairing_is_finished_and_known() {
     let (host, device) = (Host::start(), Device::new());
     let identity = device.open(&host.url);
@@ -578,7 +581,7 @@ fn the_code_goes_only_to_a_server_with_tls_or_on_this_machine() {
             product_id: host::PRODUCT.to_owned(),
             device_name: DeviceName::new("device").unwrap(),
         };
-        let root = directory.path().canonicalize().unwrap();
+        let root = DeviceRoot::open(&directory.path().canonicalize().unwrap()).unwrap();
         Identity::open(&root, settings, Box::new(device::Nothing))
     };
     for url in [

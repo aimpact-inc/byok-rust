@@ -82,6 +82,7 @@ fn read(message_type: MessageType, head: &Head, text: &str) -> Incoming {
             .and_then(|id| id.as_str())
             .map(Into::into),
         reason,
+        text: text.to_owned(),
     })
 }
 

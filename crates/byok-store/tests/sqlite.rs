@@ -106,6 +106,18 @@ async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
     contract::runs::joined_rows(async || open(&dir)).await;
 }
 
+#[tokio::test]
+async fn a_row_that_was_only_read_must_be_unchanged() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::checked_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn rows_are_found_where_their_last_write_put_them() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::indexed_rows(async || open(&dir)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decision_reads_one_moment() {
     let dir = TempDir::new().unwrap();
@@ -134,6 +146,18 @@ async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn an_action_and_the_rows_of_its_asker_commit_together() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::one_commit_with_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn due_actions_come_in_order_and_page_by_page() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::due_in_order(async || open(&dir)).await;
 }
 
 #[test]

@@ -15,17 +15,20 @@ byok-store = { path = "../byok-store" }
 byok-wire = { path = "../byok-wire" }
 bytes = "1"
 ed25519-dalek.workspace = true
+hmac.workspace = true
 http = "1"
 http-body = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 byok-device.workspace = true
 byok-platform.workspace = true
-byok-store = { path = "../byok-store", features = ["sqlite"] }
+byok-runtime = { workspace = true, features = ["testing"] }
+byok-store = { path = "../byok-store", features = ["files", "sqlite"] }
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
