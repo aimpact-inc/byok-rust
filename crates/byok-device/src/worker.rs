@@ -12,7 +12,7 @@ use byok_runtime::{
     SessionRef, StillRunning, ToolGate, TurnEnd,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -77,9 +77,10 @@ impl Workers {
 
     async fn start(
         &self,
-        env: BTreeMap<OsString, OsString>,
+        mut env: BTreeMap<OsString, OsString>,
         cwd: PathBuf,
     ) -> Result<Worker, OpenError> {
+        env.retain(|name, _| !configures_a_driver(name));
         let trees = self.trees.clone();
         let root = Root {
             program: self.program.clone(),
@@ -104,6 +105,13 @@ impl Workers {
             }
         }
     }
+}
+
+/// The agent library of a worker reads its own settings there, such as another executable or no
+/// approvals. The worker is too late to remove them: changing its own environment is unsafe.
+fn configures_a_driver(name: &OsStr) -> bool {
+    let prefix = name.as_encoded_bytes().get(..4);
+    prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"OAR_"))
 }
 
 fn failed(error: impl fmt::Display) -> OpenError {
@@ -223,7 +231,7 @@ impl Runtime for WorkerRuntime {
         let Launch {
             cwd,
             scratch,
-            env,
+            mut env,
             executable,
             model,
             resume,
@@ -231,6 +239,10 @@ impl Runtime for WorkerRuntime {
             mcp_servers,
             tool_gate,
         } = launch;
+        // What the agent and its driver leave there goes away with the session.
+        let temporary = ["TMPDIR", "TEMP", "TMP"];
+        env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
+        env.extend(temporary.map(|name| (name.into(), scratch.clone().into())));
         let mut worker = self.workers.start(env, cwd.clone()).await?;
         let launch = pipe::Launch {
             runtime: self.descriptor.id.clone(),

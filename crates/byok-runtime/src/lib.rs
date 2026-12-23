@@ -35,7 +35,7 @@ pub struct Descriptor {
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub cwd: PathBuf,
-    /// Removed after [`Control::close`] succeeds.
+    /// The temporary directory of the agent. Removed after [`Control::close`] succeeds.
     pub scratch: PathBuf,
     /// The complete environment of the agent, not an overlay. The device decides what the agent
     /// inherits from the user.
