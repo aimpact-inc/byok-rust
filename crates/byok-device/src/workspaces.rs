@@ -48,7 +48,6 @@ impl Place {
             instructions: None,
             subscription: false,
             provider: None,
-            subscription: false,
             resume: None,
             provider_key: None,
             mcp_servers: Vec::new(),

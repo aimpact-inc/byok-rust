@@ -24,20 +24,20 @@ required-features = ["testing"]
 test = false
 
 [dependencies]
+async-trait.workspace = true
 byok-device.workspace = true
+byok-kernel.workspace = true
 byok-platform.workspace = true
+byok-store = { workspace = true, features = ["sqlite"] }
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 zeroize.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 base64.workspace = true
 byok-cli = { path = ".", features = ["testing"] }
 byok-host = { path = "../byok-host" }
-byok-kernel.workspace = true
-byok-store = { workspace = true, features = ["sqlite"] }
 byok-wire = { path = "../byok-wire" }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
@@ -48,7 +48,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "process"] }
 
 [lints]
 workspace = true

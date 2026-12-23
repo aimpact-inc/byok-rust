@@ -1,6 +1,7 @@
 //! One installation of a product on a machine.
 
 pub mod connection;
+pub mod environment;
 pub mod executions;
 pub mod gateway;
 pub mod home;

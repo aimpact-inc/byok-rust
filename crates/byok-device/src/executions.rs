@@ -24,9 +24,10 @@ use byok_wire::v9::http::EventsPollQuery;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::sleep;
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
@@ -247,6 +248,8 @@ impl Executions {
             workspaces,
             outbox,
             tasks: Mutex::default(),
+            task_ended: Notify::new(),
+            stops: watch::Sender::new(false),
             trouble: watch::Sender::default(),
         });
         // Nothing is held for one that has ended, because this process is new.
@@ -254,6 +257,25 @@ impl Executions {
             shared.give(&execution.offer().attempt, Given::from(Input::Recover));
         }
         Ok(Self(shared))
+    }
+
+    /// Ends the work of every execution, because the device stops. When it returns, no worker is left
+    /// and the outbox has the reports. It waits for a worker that cannot be proven ended, so limit
+    /// the time.
+    ///
+    /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
+    /// in the journal for the next start.
+    pub async fn stop(&self) {
+        let shared = &self.0;
+        shared.stops.send_replace(true);
+        loop {
+            let mut ended = pin!(shared.task_ended.notified());
+            ended.as_mut().enable();
+            if lock(&shared.tasks).is_empty() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// The latest reason why a write or a stop has to be repeated. Every failure is a change. What
@@ -378,6 +400,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Returns when it is `true`, or when nobody can say so any more.
+async fn until(is_true: &mut watch::Receiver<bool>) {
+    let _ = is_true.wait_for(|is_true| *is_true).await;
+}
+
 struct Shared {
     /// Keeps the lock of the device for as long as a worker may live.
     homes: Homes,
@@ -386,6 +413,9 @@ struct Shared {
     outbox: Arc<dyn Outbox>,
     /// At most one task for an execution. It removes itself under this lock, when nothing waits.
     tasks: Mutex<BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>>,
+    task_ended: Notify,
+    /// Becomes `true` once, in [`Executions::stop`].
+    stops: watch::Sender<bool>,
     trouble: watch::Sender<String>,
 }
 
@@ -394,6 +424,10 @@ impl Shared {
     /// an answer.
     fn give(self: &Arc<Self>, attempt: &AttemptId, given: Given) {
         let mut tasks = lock(&self.tasks);
+        let begins = matches!(given.input, Input::Offer(_) | Input::Admitted(_));
+        if begins && *self.stops.borrow() {
+            return;
+        }
         let task = tasks.entry(attempt.clone()).or_insert_with(|| {
             let (task, inputs) = mpsc::unbounded_channel();
             let at = At {
@@ -469,12 +503,28 @@ impl At {
             work: None,
             worker: None,
         };
-        while let Some(given) = inputs.recv().await {
+        let mut stops = task.at.shared.stops.subscribe();
+        let mut is_told = false;
+        loop {
+            let is_working = task.work.is_some() || task.worker.is_some();
+            let given = tokio::select! {
+                biased;
+                () = until(&mut stops), if is_working && !is_told => {
+                    is_told = true;
+                    // An agent that was started may have done something.
+                    fail("the device was stopped", task.worker.is_none())
+                }
+                given = inputs.recv() => match given {
+                    Some(given) => given,
+                    None => return,
+                },
+            };
             task.take(given).await;
             if task.work.is_none() && task.worker.is_none() {
                 let mut tasks = lock(&task.at.shared.tasks);
                 if inputs.is_empty() {
                     tasks.remove(&task.at.attempt);
+                    task.at.shared.task_ended.notify_waiters();
                     return;
                 }
             }
@@ -747,8 +797,7 @@ async fn admit(at: At, offer: Offer, content: String) {
 
 async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
     tokio::select! {
-        // It fails when nothing of the worker is left.
-        _ = ended.wait_for(|ended| *ended) => {}
+        () = until(&mut ended) => {}
         () = sleep(limit) => at.give(fail(
             format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
             false,

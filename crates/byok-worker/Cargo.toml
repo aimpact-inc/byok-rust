@@ -18,6 +18,11 @@ path = "tests/stage/scripted.rs"
 required-features = ["testing"]
 test = false
 
+# It is the program `byok` itself too, under that name.
+[[test]]
+name = "byok"
+harness = false
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
@@ -35,15 +40,22 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+byok-cli = { path = "../byok-cli" }
 byok-device.workspace = true
 byok-host = { path = "../byok-host" }
 byok-store = { workspace = true, features = ["sqlite"] }
 byok-wire = { path = "../byok-wire" }
 byok-worker = { path = ".", features = ["testing"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+http = "1"
+http-body = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["net", "test-util"] }
 
 [lints]
 workspace = true
