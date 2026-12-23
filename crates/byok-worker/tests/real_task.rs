@@ -24,15 +24,16 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_host::runs::Runs;
+use byok_host::runs::{self, Runs};
 use byok_kernel::attempt::{self, Refusal, Report};
 use byok_kernel::device::{self, Execution, Message, Phase};
-use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
+use byok_kernel::run::{self, Conclusion, Home, Retry};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_runtime::{Launch, Runtime};
+use byok_store::blobs::Limits;
 use byok_store::runs::RunError;
 use byok_store::{
-    Applied, AttemptStore, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
+    Applied, AttemptStore, FileBlobs, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
 };
 use byok_wire::v9::common::{AgentRef, ClaimedExecutor, HarnessId};
 use byok_wire::v9::http::{
@@ -99,8 +100,14 @@ struct Host {
 impl Host {
     fn open(stage: &Stage) -> Self {
         let store = SqliteStore::open(&stage.path("store")).unwrap();
+        let limits = Limits {
+            blob: 1 << 20,
+            tenant: 1 << 20,
+            uploads: 1,
+        };
+        let blobs = FileBlobs::open(&stage.path("blobs"), limits).unwrap();
         Self {
-            runs: Runs::new(Arc::new(store.clone())),
+            runs: Runs::alone(Arc::new(store.clone()), Arc::new(blobs)),
             store,
             results: Mutex::default(),
         }
@@ -136,18 +143,19 @@ impl Host {
                 },
             },
         });
-        let submission = Submission {
-            id: run_id(),
+        let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
+        let Payload::TaskOffer(offer) = offer.unwrap() else {
+            unreachable!()
+        };
+        let work = runs::Work {
+            run: run_id(),
             installation: installation(),
-            agent: AgentId::new(AGENT).unwrap(),
+            offer: *offer,
             home: Home::Writer,
             wait: 60_000,
             retry: Retry::default(),
         };
-        let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string()).unwrap();
-        let tenant = tenant();
-        let submitted = self.runs.submit(&tenant, submission, offer.encode(), 0);
-        submitted.await.unwrap();
+        self.runs.submit(&tenant(), work, 0).await.unwrap();
     }
 
     async fn mail(&self, after: u64) -> Vec<(u64, String)> {
@@ -157,10 +165,8 @@ impl Host {
         for delivery in page.await.unwrap() {
             let (attempt, payload) = match delivery.message {
                 attempt::Message::Offer { attempt, .. } => {
-                    let request = self.runs.request(&tenant, &attempt).await;
-                    let request = request.unwrap().unwrap();
-                    let offer = Payload::decode(MessageType::TaskOffer, &request).unwrap();
-                    (attempt, offer)
+                    let offer = self.runs.offer(&tenant, &attempt).await;
+                    (attempt, Payload::from(offer.unwrap().unwrap()))
                 }
                 attempt::Message::Cancel { attempt, reason } => {
                     let reason = Some(reason);
@@ -208,7 +214,11 @@ impl Host {
             }
             other => panic!("{other:?}"),
         };
-        match self.runs.report(&tenant(), &attempt, command, 0).await {
+        match self
+            .runs
+            .report(&tenant(), &attempt, command, None, 0)
+            .await
+        {
             Ok(Applied::Committed) => r#""outcome":"accepted""#,
             Ok(Applied::Replayed) => r#""outcome":"duplicate""#,
             Err(RunError::Refused(run::Refusal::Attempt(Refusal::AlreadySettled))) => {

@@ -109,7 +109,7 @@ async fn a_cancelled_offer_is_not_delivered_and_its_cancellation_is() {
     let device = host.pair("a", 1).await;
     host.offer("a", "task", &device.id).await;
     let reason = "not needed".to_owned();
-    let runs = host.app.runs();
+    let runs = &host.app.runs;
     runs.cancel(&tenant("a"), &run_id("task"), reason, START)
         .await
         .unwrap();
@@ -406,13 +406,13 @@ async fn work_that_a_dead_pairing_left_open_is_closed_later() {
                 BEGIN SELECT RAISE(ABORT, 'stopped'); END;";
     file.execute_batch(stop).unwrap();
     assert_eq!(host.app.finish_revocations().await.unwrap().len(), 1);
-    assert_eq!(host.app.store.revocations().await.unwrap().len(), 1);
+    assert_eq!(host.app.runs.store().revocations().await.unwrap().len(), 1);
     file.execute_batch("DROP TRIGGER stop").unwrap();
     assert!(host.app.finish_revocations().await.unwrap().is_empty());
     let reason = Some("device_superseded".into());
     let conclusion = Conclusion::Cancelled { reason };
     assert_eq!(host.phase("a", "task").await, Phase::Ended { conclusion });
-    assert_eq!(host.app.store.revocations().await.unwrap(), []);
+    assert_eq!(host.app.runs.store().revocations().await.unwrap(), []);
 }
 
 /// Something happens between two steps of a poll, wherever that is.
@@ -483,10 +483,10 @@ async fn a_failure_that_may_be_repeated_brings_the_next_attempt() {
     }
     let until = START + MINUTE;
     assert_eq!(host.phase("a", "task").await, Phase::Waiting { until });
-    assert_eq!(host.app.runs().next_wake().await.unwrap(), Some(until));
+    assert_eq!(host.app.runs.next_wake().await.unwrap(), Some(until));
 
     host.advance(MINUTE);
-    assert!(host.app.runs().advance(until).await.unwrap().is_empty());
+    assert!(host.app.runs.advance(until).await.unwrap().is_empty());
     let second = offers("cursor=1").await;
     assert_eq!(second.len(), 1);
     assert_eq!(second[0]["task_id"], "task.2");
@@ -527,7 +527,7 @@ async fn a_decline_is_repeated_when_the_device_says_so() {
         assert_eq!(waits, repeats, "{run}: {phase:?}");
         if waits {
             // It holds the queue, and the next case needs it.
-            let runs = host.app.runs();
+            let runs = &host.app.runs;
             let reason = "next case".to_owned();
             runs.cancel(&tenant("a"), &run_id(run), reason, START)
                 .await

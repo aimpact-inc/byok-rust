@@ -83,7 +83,7 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     }
     // This instruction is a blob. The agent gives it back, which the client makes another blob of.
     let long = "Say hello. ".repeat(60_000);
-    let blobs = &*host.app.blobs;
+    let blobs = host.app.runs.blobs();
     let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": {
