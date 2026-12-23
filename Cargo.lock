@@ -100,6 +100,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-bot-collaboration"
+version = "0.0.0"
+dependencies = [
+ "byok-kernel",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "byok-device"
 version = "0.0.0"
 dependencies = [

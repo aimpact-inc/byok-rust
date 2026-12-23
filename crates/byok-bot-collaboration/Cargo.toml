@@ -1,0 +1,19 @@
+[package]
+name = "byok-bot-collaboration"
+description = "Bots, their threads and turns: the rules of Bot collaboration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+byok-kernel.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
