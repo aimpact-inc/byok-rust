@@ -94,6 +94,31 @@ stateDiagram-v2
 
 Installation 被吊销时，还没结束的 Attempt 直接进入 `Settled`。
 
+## 设备身份
+
+一次登记的全部长期状态是系统密钥库里的一个条目：当前的登记（租户、设备 id、密钥），加上还没完成的配对（新密钥、完整的请求）。条目的名字是随机数，写在 device root 的 `identity-slot` 文件里；`DeviceRoot` 的锁保证同一时间只有一个进程读写它们。
+
+```mermaid
+sequenceDiagram
+  participant D as byok-device
+  participant K as 系统密钥库
+  participant H as Host
+  D->>K: 写入 1：新密钥和请求，旧登记保留
+  D->>H: /byok/pair
+  H-->>D: 租户、设备 id、访问令牌
+  D->>K: 写入 2：新登记，替换前面两样
+  Note over D: 令牌只在内存里
+  D->>H: 到期前：/byok/challenge，/byok/token
+```
+
+| 进程死在 | 留下什么 | 再启动 |
+| --- | --- | --- |
+| 写入 1 之前 | 和没开始一样 | 重新配对 |
+| 写入 1 和写入 2 之间 | 旧登记和未完成的配对 | `Identity::resume` 重发同一个请求。Host 按配对码和公钥认出它，只登记一次 |
+| 写入 2 之后 | 新登记 | 用密钥换一个令牌 |
+
+吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
+
 ## 扩展
 
 第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。用户和第三方用进程外的 MCP server 加一份声明。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。

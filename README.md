@@ -21,7 +21,7 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 | `byok-wire` | wire v9 信封帧，562 行 TS golden 逐字节往返；全部 payload 和 46 行 HTTP body 都有类型 |
 | `byok-runtime` | 与 coding agent 的合约，每个 driver 都要过的检查，以及设备与 worker 之间的帧 |
 | `byok-worker` | 每个 session 一个的 worker 进程；还没有真实 agent 的 driver |
-| `byok-device` | 目前只有启动 worker 的部分 |
+| `byok-device` | 启动 worker，独占 device root 和 Agent home，与 Host 配对、换令牌；还不能收发消息 |
 
 ## 开发
 
