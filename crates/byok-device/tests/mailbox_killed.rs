@@ -391,6 +391,7 @@ struct World {
 impl Workspaces for World {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         Ok(Work {
+            images: None,
             runtime: Arc::new(ScriptedRuntime::new(Descriptor {
                 tool_gate: true,
                 mcp_servers: true,
@@ -510,6 +511,7 @@ impl Receiver for Device {
                         message: envelope.id().into(),
                         sealed: false,
                         text: "left".into(),
+                        images: None,
                     };
                     self.executions.steer(&attempt(), steer).await
                 }
@@ -517,7 +519,9 @@ impl Receiver for Device {
                     let message = decided.identity.message_id.as_str();
                     let message = MessageId::new(message).unwrap();
                     let attempt = attempt();
-                    let decided = self.executions.message_decided(&attempt, message, true);
+                    let decided = self
+                        .executions
+                        .message_decided(&attempt, Some(message), true);
                     decided.await
                 }
                 other => panic!("{other:?}"),

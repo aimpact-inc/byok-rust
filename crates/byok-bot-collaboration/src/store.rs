@@ -8,6 +8,7 @@
 //! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
 //! a turn ends together with its run.
 
+pub(crate) mod news;
 mod retention;
 pub(crate) mod rows;
 
@@ -34,7 +35,9 @@ use byok_store::runs::{
     self, JoinError, RowChange, RowCheck, RunError, RunStore, WakingRow, write_rows,
 };
 use byok_store::{Applied, StoreError};
+use byok_wire::v9::PayloadError;
 use byok_wire::v9::offer::Offer as WireOffer;
+use news::News;
 use rows::{
     Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
     room_of_home, rule_key,
@@ -59,6 +62,8 @@ pub enum Error {
     /// See [`Call::basis`].
     #[error("a row changed that the caller had read")]
     Outdated,
+    #[error("no device takes the instructions of this Bot: {0}")]
+    Unfit(#[from] PayloadError),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -79,6 +84,7 @@ impl From<Error> for StoreError {
             | Error::IdTaken
             | Error::InvalidId
             | Error::Outdated
+            | Error::Unfit(_)
             | Error::Refused(_)
             | Error::Run(_)
             | Error::Blob(_)
@@ -370,6 +376,7 @@ impl Freed {
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
 /// is the business of the kernel. This adds what the kernel does not know.
 #[derive(Clone, Debug)]
+#[expect(clippy::large_enum_variant, reason = "a step has one")]
 pub enum Heard {
     Ended {
         /// It counts for a run that completed. For one that failed, only a failure counts.
@@ -383,15 +390,8 @@ pub enum Heard {
         unfit: Vec<String>,
         offered: Offered,
     },
-    /// The device declined because it does not have the session any more. The turn runs again, with
-    /// a new session, as this run.
-    SessionLost {
-        retry: RunId,
-        /// It has to tell what the lost session knew.
-        offer: Box<WireOffer>,
-        wait: u64,
-        beside: Vec<RowChange>,
-    },
+    /// See [`Report::NotStarted`]. It counts for a run that the device declined.
+    NotStarted { session_lost: bool },
 }
 
 /// The run of a turn that ends with a step.
@@ -858,6 +858,7 @@ impl Bots {
                 } => (rows, effects, reply),
                 Decision::Unchanged(reply) => return Ok(reply),
             };
+            rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
             rows.decided(changed, effects, now)?;
             rows.add(beside.clone());
             if self.write(tenant, rows.finish(basis).await?).await? {
@@ -890,6 +891,7 @@ impl Bots {
                 } => (rows, effects, reply),
                 Decision::Unchanged(_) => return Ok(None),
             };
+            rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
             rows.decided(changed, effects, now)?;
             let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
@@ -1056,7 +1058,8 @@ pub(crate) async fn introduced(
 }
 
 /// The rows that change when somebody learned how the action of a card ended. `None` when there is
-/// nothing to change. `new` is the turn that tells the Bot.
+/// nothing to change. `new` is the turn that tells the Bot, unless the card had ended before or the
+/// Bot was stopped. Then the next message of the thread does.
 pub(crate) async fn end_of_action(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -1064,7 +1067,7 @@ pub(crate) async fn end_of_action(
     new: &TurnId,
     report: ActionReport,
     now: u64,
-) -> Result<Option<EndOfAction>, Error> {
+) -> Result<Option<Vec<RowChange>>, Error> {
     let mut rows = Rows::new(store, tenant);
     let intent = Intent::EndAction {
         card: card.clone(),
@@ -1073,7 +1076,6 @@ pub(crate) async fn end_of_action(
     };
     let what = What::Intent(&intent);
     let loaded = Loaded::of(&mut rows, what, now).await?;
-    let is_late = loaded.card_end.is_some();
     let Decision::Commit {
         rows: changed,
         effects,
@@ -1082,21 +1084,23 @@ pub(crate) async fn end_of_action(
     else {
         return Ok(None);
     };
+    rows.add(untold(store, tenant, &loaded, &changed).await?);
     rows.decided(changed, effects, now)?;
-    let thread = loaded.thread.ok_or(Error::NotFound)?.id().clone();
-    let rows = rows.finish(&[]).await?.rows;
-    Ok(Some(EndOfAction {
-        rows,
-        thread,
-        is_late,
-    }))
+    Ok(Some(rows.finish(&[]).await?.rows))
 }
 
-pub(crate) struct EndOfAction {
-    pub rows: Vec<RowChange>,
-    pub thread: ThreadId,
-    /// The card had ended before, so no new turn tells the Bot.
-    pub is_late: bool,
+/// Keeps what a decision ends without a word to the Bot for the next message of the thread.
+async fn untold(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    loaded: &Loaded,
+    made: &[rules::Row],
+) -> Result<Vec<RowChange>, StoreError> {
+    let Some(thread) = &loaded.thread else {
+        return Ok(Vec::new());
+    };
+    let kept = News::after(store, tenant, thread.id(), &[], news::untold(made));
+    Ok(kept.await?.into_iter().collect())
 }
 
 /// The rows of a caller are as it read them.
@@ -1719,9 +1723,8 @@ impl Follow<'_> {
                 None => others.push(run),
             }
         }
-        let mut work = Vec::new();
         if let Some((run, of)) = of_thread {
-            work = self.turn(&mut rows, run, &of).await?;
+            self.turn(&mut rows, run, &of).await?;
         }
         for run in &others {
             hold(&mut rows, run).await?;
@@ -1733,25 +1736,17 @@ impl Follow<'_> {
                 .map(|run| room_of_home(run.submission()));
             rows.tell_waiting(homes.collect(), self.step.now).await?;
         }
-        Ok(Added {
-            work,
-            ..rows.finish(&[]).await?
-        })
+        rows.finish(&[]).await
     }
 
-    /// Tells a thread about its run, and gives the run that repeats a turn.
-    async fn turn(
-        &self,
-        rows: &mut Rows<'_>,
-        run: &Run,
-        work: &Work,
-    ) -> Result<Vec<NewRun>, Error> {
+    /// Tells a thread about its run.
+    async fn turn(&self, rows: &mut Rows<'_>, run: &Run, work: &Work) -> Result<(), Error> {
         let Followed {
             store, tenant, now, ..
         } = self.step;
         let thread: Thread = rows.need(work.thread.as_str()).await?;
         let Some(running) = thread.running().filter(|it| it.run == *run.id()) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let root: Root = rows.need(running.root.as_str()).await?;
         let Some(conclusion) = run.conclusion() else {
@@ -1761,7 +1756,7 @@ impl Follow<'_> {
                 run: work.run.clone(),
             };
             let decision = decide(command, now)?;
-            return finish(rows, None, &thread, &work.owner, decision, now);
+            return put(rows, decision, now);
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
         let turn: Turn = rows.need(running.turn.as_str()).await?;
@@ -1786,7 +1781,7 @@ impl Follow<'_> {
         };
         let offered = match heard {
             Some(Heard::Ended { offered, .. }) => offered,
-            Some(Heard::SessionLost { .. }) | None => &nothing,
+            Some(Heard::NotStarted { .. }) | None => &nothing,
         };
         let touched = Touched::by(rows, &report, &thread).await?;
         // Only what the Bot does by itself depends on these rows, and the end of a run must not
@@ -1823,7 +1818,7 @@ impl Follow<'_> {
         {
             rows.add(self.listener.beside(ended, heard, made).await?);
         }
-        finish(rows, heard, &thread, &work.owner, decision, now)
+        put(rows, decision, now)
     }
 }
 
@@ -1849,38 +1844,17 @@ async fn hold(rows: &mut Rows<'_>, run: &Run) -> Result<(), Error> {
     }
 }
 
-fn finish(
-    rows: &mut Rows<'_>,
-    heard: Option<&Heard>,
-    thread: &Thread,
-    owner: &PersonId,
-    decision: Decision,
-    now: u64,
-) -> Result<Vec<NewRun>, Error> {
-    let Decision::Commit {
+/// The end of a run starts no other one.
+fn put(rows: &mut Rows<'_>, decision: Decision, now: u64) -> Result<(), Error> {
+    if let Decision::Commit {
         rows: changed,
         effects,
         ..
     } = decision
-    else {
-        return Ok(Vec::new());
-    };
-    let begin = rows.decided(changed, effects, now)?;
-    let mut work = Vec::new();
-    if let Some(Heard::SessionLost {
-        offer,
-        wait,
-        beside,
-        ..
-    }) = heard
-        && let (Some(begin), Some(running)) = (begin, thread.running())
     {
-        rows.add(beside.clone());
-        rows.put(&begin.work(thread, owner))?;
-        let submission = submission(thread, &running.device, &begin.run, *wait)?;
-        work.push(new_run(submission, (**offer).clone()));
+        rows.decided(changed, effects, now)?;
     }
-    Ok(work)
+    Ok(())
 }
 
 /// What the Bot does by itself with a result can change these.
@@ -1901,7 +1875,7 @@ impl Touched {
                 outcome: Outcome::Succeeded { deeds, .. },
                 ..
             } => &deeds[..],
-            Report::Ended { .. } | Report::SessionLost { .. } => &[],
+            Report::Ended { .. } | Report::NotStarted { .. } => &[],
         };
         let (mut named, mut to, mut opens) = (BTreeSet::new(), BTreeSet::new(), false);
         let (mut edited, mut plans) = (BTreeSet::new(), false);
@@ -2014,10 +1988,9 @@ async fn asked(
 fn report(conclusion: &Conclusion, heard: Option<&Heard>, running: &Running) -> Report {
     let (mut said, mut session, mut used, mut memory_changed) = (None, None, None, Vec::new());
     match heard.cloned() {
-        Some(Heard::SessionLost { retry, .. }) => {
-            let declined = matches!(conclusion, Conclusion::Declined { .. });
-            if declined && matches!(running.session, Plan::Resume { .. }) {
-                return Report::SessionLost { retry };
+        Some(Heard::NotStarted { session_lost }) => {
+            if matches!(conclusion, Conclusion::Declined { .. }) {
+                return Report::NotStarted { session_lost };
             }
         }
         Some(Heard::Ended {

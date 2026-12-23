@@ -3,7 +3,7 @@
 use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, ToolsetId, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
@@ -29,6 +29,8 @@ pub struct Assignment {
     pub time_limit: Option<Duration>,
     /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
     pub coordinator: bool,
+    /// For [`Images::of_prompt`](crate::images::Images::of_prompt).
+    pub images: Option<InputImages>,
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
     /// Whoever admits the task must have every one, or decline.
@@ -139,13 +141,8 @@ impl Assignment {
                 Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
         };
-        for (is_asked, what) in [
-            (images.is_some(), "input images"),
-            (required_skills.is_some(), "skills"),
-        ] {
-            if is_asked {
-                return Err(missing(what));
-            }
+        if required_skills.is_some() {
+            return Err(missing("skills"));
         }
         let Some(instruction) = instruction else {
             unreachable!("only a prepared offer has no instruction")
@@ -164,6 +161,7 @@ impl Assignment {
             is_reader: home_access.is_some(),
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             coordinator: coordinator.is_some(),
+            images,
             result,
             message: message_egress
                 .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),

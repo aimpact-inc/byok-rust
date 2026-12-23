@@ -170,7 +170,13 @@ impl App {
             .typed()
             .map_err(|_| RefusalReason::PayloadInvalid)?;
         let reported = match &payload {
-            Payload::ConnHello(hello) => return greet(device, hello),
+            Payload::ConnHello(hello) => {
+                greet(device, hello)?;
+                let (tenant, by) = (&device.tenant, &device.installation);
+                let kept = self.runs.greet(tenant, by, &hello.capabilities);
+                kept.await.map_err(internal)?;
+                return Ok(Received::Hello);
+            }
             Payload::TaskStarted(_) => {
                 let by = device.installation.clone();
                 let attempt = self.own(device, &envelope).await?;
@@ -341,7 +347,7 @@ fn text(members: &Members<'_>, name: &str) -> Option<String> {
     serde_json::from_str(members.get(name)?.get()).ok()
 }
 
-fn greet(device: &Device, hello: &Hello) -> Result<Received, Unapplied> {
+fn greet(device: &Device, hello: &Hello) -> Result<(), Unapplied> {
     if hello.device_id != device.installation.as_str() || hello.product_id != device.product {
         return Err(RefusalReason::NotPermitted.into());
     }
@@ -349,7 +355,7 @@ fn greet(device: &Device, hello: &Hello) -> Result<Received, Unapplied> {
     if !hello.protocol_versions.iter().any(|v| speaks(v.get())) {
         return Err(RefusalReason::ProtocolVersionUnsupported.into());
     }
-    Ok(Received::Hello)
+    Ok(())
 }
 
 fn executor(claimed: &ClaimedExecutor) -> Result<Executor, Unapplied> {

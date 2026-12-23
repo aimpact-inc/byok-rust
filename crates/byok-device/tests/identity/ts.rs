@@ -3,7 +3,7 @@
 use crate::connection::transport;
 use crate::device::{Device, Nothing, until_stopped};
 use byok_device::admission::TaskAdmission;
-use byok_device::blobs::Upload as _;
+use byok_device::blobs::{Download as _, Upload as _};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;

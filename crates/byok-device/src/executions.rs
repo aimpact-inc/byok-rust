@@ -10,8 +10,11 @@
 mod message;
 mod servers;
 
+use crate::blobs::BlobError;
 use crate::gateway::{Gateway, Limits, Serving};
 use crate::home::Homes;
+use crate::images::Images;
+use crate::mailbox::pause;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
 use crate::toolsets::{TaskRight, TaskTools};
@@ -23,16 +26,19 @@ use byok_kernel::{ApprovalId, AttemptId, Digest, MessageId};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
     ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
-    Verdict, open_unless,
+    UserInput, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
+use byok_wire::v9::common::InputImages;
 use byok_wire::v9::http::EventsPollQuery;
+use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
 pub(crate) use message::SendMessage;
 use servers::Servers;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -92,6 +98,8 @@ pub struct Work {
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
+    /// `None` when the model sees no images.
+    pub images: Option<Images>,
     /// The execution fails when it is not over this long after its start.
     pub time_limit: Option<Duration>,
     /// The execution completes only with a result that follows it. The agent gets a tool to submit
@@ -274,12 +282,13 @@ pub enum Outgoing {
 }
 
 /// Text for a running turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Steer {
     /// The id of the message that brought it.
     pub message: String,
     pub sealed: bool,
     pub text: String,
+    pub images: Option<InputImages>,
 }
 
 /// The message has not taken effect, or nobody knows. The coordinator must send it again.
@@ -413,13 +422,13 @@ impl Executions {
         self.message(attempt, input.into()).await
     }
 
-    /// What the Host did with a message of the agent.
+    /// What the Host did with a message of the agent. See [`Input::MessageDecided`].
     ///
     /// Queued by its first poll, see [`Executions`].
     pub async fn message_decided(
         &self,
         attempt: &AttemptId,
-        message: MessageId,
+        message: Option<MessageId>,
         accepted: bool,
     ) -> Result<(), Unacknowledged> {
         let input = Input::MessageDecided { message, accepted };
@@ -501,6 +510,22 @@ impl From<Input> for Given {
 fn fail(reason: impl Into<String>, retryable: bool) -> Given {
     let reason = reason.into();
     Input::Fail { reason, retryable }.into()
+}
+
+/// After the claim. The next try of a content that is not what the offer says gets the same one.
+fn no_image(error: &BlobError) -> Given {
+    let reason = format!("an input image cannot be read: {error}");
+    let invalid = matches!(error, BlobError::Mismatch | BlobError::TooLong(_));
+    let refusal = invalid.then(|| Refusal {
+        reason: reason.clone(),
+        code: Some(DeclineCode::InvalidRequest),
+        cause: None,
+        retryable: false,
+    });
+    Given {
+        refusal,
+        ..fail(reason, !invalid)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -834,7 +859,10 @@ impl Task {
                         Message::Say(_) | Message::Settle { .. } | Message::Start => None,
                     };
                     let admitted = admitted.map(|(work, took)| Admitted {
-                        runtime: work.runtime.descriptor().clone(),
+                        runtime: Descriptor {
+                            images: work.images.is_some(),
+                            ..work.runtime.descriptor().clone()
+                        },
                         host_approves: work.host_approves,
                         took: *took,
                     });
@@ -1098,6 +1126,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         mut launch,
         prompt,
         host_approves,
+        images,
         time_limit: _,
         result: _,
         tools: _,
@@ -1108,6 +1137,29 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     if host_approves {
         launch.tool_gate = Some(tools);
     }
+    let files = async {
+        match &images {
+            Some(images) => images.files(images.of_prompt.as_ref()).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let files = tokio::select! {
+        biased;
+        // Its report is fixed, so it hears of no failure.
+        () = until(&mut ended) => Ok(Vec::new()),
+        files = files => files,
+    };
+    let prompt = match files {
+        Ok(images) => UserInput {
+            text: prompt,
+            images,
+        },
+        Err(error) => {
+            at.give(no_image(&error));
+            started.send_replace(Some(Started::Nothing));
+            return;
+        }
+    };
     let opened = match at
         .shared
         .serve(&servers, launch.provider_key.as_ref())
@@ -1182,10 +1234,16 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
-    if let Err(error) = control.prompt(prompt.into()).await {
+    if let Err(error) = control.prompt(prompt).await {
         return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
-    at.spawn(steer_in_order(at.clone(), control.clone(), steers));
+    at.spawn(steer_in_order(
+        at.clone(),
+        control.clone(),
+        images,
+        steers,
+        ended.clone(),
+    ));
 
     let mut output = 0;
     let mut end = loop {
@@ -1353,21 +1411,63 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
     at.give(Input::WorkerStopped.into());
 }
 
+/// The images of a steer. While the Host does not answer, the steer waits.
+async fn steered(
+    images: &Images,
+    shown: &InputImages,
+    ended: &mut watch::Receiver<bool>,
+) -> Result<Vec<PathBuf>, NotSteered> {
+    let files = async {
+        let mut tries = 0;
+        loop {
+            match images.files(Some(shown)).await {
+                Err(BlobError::Unavailable(_)) => sleep(pause(tries)).await,
+                files => return files.map_err(|_| NotSteered::Invalid),
+            }
+            tries += 1;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = until(ended) => Err(NotSteered::NotActive),
+        files = files => files,
+    }
+}
+
 /// Hands one steer after the other to the runtime, until the worker is gone.
 async fn steer_in_order(
     at: At,
     control: Arc<dyn Control>,
+    images: Option<Images>,
     mut steers: mpsc::UnboundedReceiver<Waiting>,
+    mut ended: watch::Receiver<bool>,
 ) {
-    while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
-        if let Err(error) = control.steer(text.into()).await {
-            let cause = match error {
-                ControlError::Unsupported => NotSteered::Unsupported,
-                ControlError::TooLong => NotSteered::TooLong,
-                ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
-                    NotSteered::NotActive
-                }
-            };
+    while let Some((steer, acknowledge)) = steers.recv().await {
+        let Steer {
+            message,
+            sealed: _,
+            text,
+            images: shown,
+        } = steer;
+        let files = match (&images, &shown) {
+            (_, None) => Ok(Vec::new()),
+            (None, Some(_)) => Err(NotSteered::Unsupported),
+            (Some(images), Some(shown)) => steered(images, shown, &mut ended).await,
+        };
+        let steered = match files {
+            Ok(images) => control
+                .steer(UserInput { text, images })
+                .await
+                .map_err(|error| match error {
+                    ControlError::Unsupported => NotSteered::Unsupported,
+                    ControlError::TooLong => NotSteered::TooLong,
+                    ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
+                        NotSteered::NotActive
+                    }
+                }),
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = steered {
             at.refuse_steer(message, cause);
         }
         if let Some(acknowledge) = acknowledge {

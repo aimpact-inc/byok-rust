@@ -10,6 +10,8 @@ use byok_runtime::{
 };
 use byok_worker::Driver;
 use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +32,7 @@ fn descriptor() -> Descriptor {
     Descriptor {
         id: Executor::new("pi").unwrap(),
         steer: true,
+        images: true,
         mcp_servers: true,
         usage_per_request: true,
         ..ScriptedRuntime::plain().descriptor().clone()
@@ -90,21 +93,21 @@ impl Control for Play {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
         let events = self.events.lock().unwrap().clone();
         let events = events.ok_or(ControlError::Closed)?;
         let (turn, words) = mpsc::channel(4);
         *self.turn.lock().unwrap() = Some(turn);
         let servers = self.servers.clone();
         tokio::spawn(async move {
-            let end = play(&text, &events, words, &servers).await;
+            let end = play(&text, &images, &events, words, &servers).await;
             let _ = events.send(Event::TurnEnded(end)).await;
         });
         Ok(())
     }
 
-    async fn steer(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
-        self.tell(Word::Steer(text)).await
+    async fn steer(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
+        self.tell(Word::Steer(text + &seen(&images))).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
@@ -117,8 +120,18 @@ impl Control for Play {
     }
 }
 
+/// What an agent finds when it opens the images.
+fn seen(images: &[PathBuf]) -> String {
+    let of_one = |path: &PathBuf| {
+        let content = fs::read_to_string(path).unwrap();
+        format!(" {content}.{}", path.extension().unwrap().display())
+    };
+    images.iter().map(of_one).collect()
+}
+
 async fn play(
     text: &str,
+    images: &[PathBuf],
     events: &mpsc::Sender<Event>,
     mut words: mpsc::Receiver<Word>,
     servers: &[McpServer],
@@ -138,7 +151,7 @@ async fn play(
         return TurnEnd::Completed;
     }
     if text.contains("[wait]") {
-        say(speak("Working.")).await;
+        say(speak(&format!("Working.{}", seen(images)))).await;
         return match words.recv().await {
             Some(Word::Steer(text)) => {
                 say(speak(&format!("Steered: {text}"))).await;

@@ -144,6 +144,15 @@ pub enum Place {
     File(String),
 }
 
+/// What a launch gets from a profile.
+#[derive(Debug)]
+pub struct Resolved {
+    pub provider: Provider,
+    pub key: Option<ProviderKey>,
+    /// Whatever the binding requires.
+    pub sees_images: bool,
+}
+
 /// Every call blocks while the key store answers.
 pub struct Providers {
     directory: Mutex<Directory>,
@@ -281,7 +290,7 @@ impl Providers {
         &self,
         binding: &ProviderProfileBinding,
         model_id: Option<&ModelId>,
-    ) -> Result<(Provider, Option<ProviderKey>)> {
+    ) -> Result<Resolved> {
         let entry = {
             let directory = self.directory();
             let (index, _) = Index::read(&directory)?;
@@ -306,7 +315,12 @@ impl Providers {
             return Err(Refusal::MissingKey.into());
         }
         let key = entry.key.map(|key| ProviderKey::new(key.to_string()));
-        Ok((own.provider, key))
+        let capabilities = own.binding.required_capabilities;
+        Ok(Resolved {
+            provider: own.provider,
+            key,
+            sees_images: capabilities.contains(&ProviderModelCapability::ImageInput),
+        })
     }
 
     fn place(&self) -> Place {

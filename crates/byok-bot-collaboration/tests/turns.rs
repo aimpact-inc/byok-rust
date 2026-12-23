@@ -276,6 +276,8 @@ struct Stage {
     seen: u64,
     /// What the device does with the introduction of a Bot. `None` when it never answers.
     takes: Option<HomeProjectionOutcome>,
+    /// The device lost the introductions, and nobody knows.
+    has_lost: bool,
 }
 
 impl Stage {
@@ -298,6 +300,7 @@ impl Stage {
             messages: 0,
             seen: 0,
             takes: Some(HomeProjectionOutcome::Applied),
+            has_lost: false,
         };
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
@@ -470,6 +473,11 @@ impl Stage {
         if let Some(document) = document {
             said["document"] = document;
         }
+        let agent = &of.offer.terms().agent_ref;
+        let home = self.home(agent.agent_id.as_str()).await.unwrap();
+        if home.revision().to_string() == agent.profile_revision.as_str() && !self.has_lost {
+            said["agentHomeProjection"] = support::had(&home, &tenant());
+        }
         let result = Digest::new("sha256:a").unwrap();
         let report = Report::Completed { result };
         self.settle(of, report, MessageType::TaskComplete, said)
@@ -564,9 +572,20 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert_eq!(work.text(), "# Go on with your work\nthe rest");
     stage.complete(&work, "all of it", "s2", None).await;
 
-    stage.say("and?").await;
+    // Nobody has to ask for it.
+    assert!(stage.offers().await.is_empty());
+    stage.now += REPORT_MS;
     let second = stage.offer().await;
     assert_eq!(second.session(), Some("s1"));
+    let (_, news) = second
+        .text()
+        .split_once("# News of your threads (data)\n")
+        .unwrap();
+    assert!(news.starts_with("Thread \"Work\" ("), "{news}");
+    assert!(
+        news.ends_with("): done, the owner has not seen it."),
+        "{news}"
+    );
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
     assert!(second.text().contains("\"last\":\"all of it\""));
@@ -644,6 +663,179 @@ async fn a_new_session_in_place_of_a_lost_one_was_told_what_it_was_told() {
     assert!(third.text().contains("# State of the Host"));
 }
 
+#[tokio::test]
+async fn a_device_that_lost_the_introduction_gets_it_again() {
+    let mut stage = Stage::new().await;
+    let turn = stage.say("one").await;
+    let first = stage.offer().await;
+    let mut before = stage.introduction().await;
+    stage.has_lost = true;
+    stage.complete(&first, "answer one", "s1", None).await;
+    assert!(is_success(stage.ending(&turn).await));
+    // A device that never says it gets it once more and not after every turn. When it said it, a
+    // new loss counts again.
+    for (session, says_it) in [
+        (None, false),
+        (Some("s2"), false),
+        (Some("s2"), true),
+        (Some("s2"), false),
+        (None, true),
+        (Some("s2"), true),
+    ] {
+        stage.say("and?").await;
+        let next = stage.offer().await;
+        assert_eq!(next.session(), session);
+        let home = stage.introduction().await;
+        assert!(home.is_there());
+        assert_eq!(home.text(), before.text());
+        assert_eq!(home.revision() > before.revision(), session.is_none());
+        before = home;
+        stage.has_lost = !says_it;
+        stage.complete(&next, "good", "s2", None).await;
+    }
+}
+
+impl Stage {
+    async fn stand(&self, standing: Standing) {
+        let bot = BotId::new("bot").unwrap();
+        let stand = Intent::SetStanding { bot, standing };
+        self.command(&owner(), stand).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_bot_reaches_all_its_runs_at_once() {
+    let mut stage = Stage::new().await;
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    let open = |id: &str| json!({"localId": id, "title": id, "request": id, "provider": "fast", "reason": "x"});
+    let open = json!({"open_thread": [open("a"), open("b")]});
+    stage.complete(&main, "ok", "s", Some(open)).await;
+    let mut runs = stage.offers().await;
+    let turn = stage.say("two").await;
+    runs.push(stage.offer().await);
+    assert_eq!(runs.len(), 3);
+    stage.claim(&runs[0]).await;
+
+    stage.stand(Standing::Suspended).await;
+    let (host, other, tenant, now) = (stage.host(), stage.host(), tenant(), stage.now);
+    let claim = Command::Claim {
+        by: device(),
+        executor: Executor::new("codex").unwrap(),
+    };
+    // The device claims one of them at this moment.
+    let claimed = other
+        .runs()
+        .report(&tenant, &runs[1].attempt, claim, None, now);
+    let (done, _) = tokio::join!(host.advance(now), claimed);
+    assert!(done.unwrap().failed.is_empty());
+    let (store, device) = (stage.store(), device());
+    let mail = store.deliveries(&tenant, &device, stage.seen, 99).await;
+    let cancelled = mail.unwrap().into_iter().filter_map(|it| match it.mail {
+        Mail::Attempt(attempt::Message::Cancel { attempt, .. }) => Some(attempt),
+        Mail::Attempt(_) | Mail::Row { .. } => None,
+    });
+    let cancelled: Vec<_> = cancelled.collect();
+    for run in &runs {
+        assert!(cancelled.contains(&run.attempt), "{cancelled:?}");
+    }
+    assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let said = json!({"executor": {"id": "codex"}});
+    let kind = MessageType::TaskCancelled;
+    stage.settle(&runs[0], Report::Cancelled, kind, said).await;
+    stage.stand(Standing::Active).await;
+    stage.now += REPORT_MS;
+    assert!(stage.offers().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_action_that_ends_after_a_stop_is_told_in_the_next_message() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    let card = stage.card().await;
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    *stage.mails.is_mute.lock().unwrap() = true;
+    let host = stage.host();
+    let stop = async {
+        while stage.mails.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        stage.stand(Standing::Suspended).await;
+    };
+    // The process ends too.
+    tokio::select! {
+        acted = host.act(&approved[0]) => panic!("{acted:?}"),
+        () = stop => {}
+    }
+    stage.now += 60_000;
+    assert!(stage.offers().await.is_empty());
+    let host = stage.host();
+    assert!(host.actions().advance().await.unwrap().is_empty());
+    let ended = stage.ended(&card).await;
+    assert!(
+        matches!(ended, Some(ActionOutcome::Done { .. })),
+        "{ended:?}"
+    );
+    stage.stand(Standing::Active).await;
+    assert!(stage.offers().await.is_empty());
+
+    let said = said(card.about.thread.clone(), "w", "and?");
+    let reply = stage.host().say(&tenant(), &owner(), said, stage.now).await;
+    reply.unwrap();
+    let offer = stage.offer().await;
+    assert!(offer.text().contains("mail 1"), "{}", offer.text());
+}
+
+#[tokio::test]
+async fn an_offer_with_old_instructions_goes_out_again_with_the_new_ones() {
+    let mut stage = Stage::new().await;
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    let open = json!({"open_thread": [{
+        "localId": "a", "title": "Work", "request": "the work", "provider": "fast", "reason": "x",
+    }]});
+    stage.complete(&main, "ok", "s1", Some(open)).await;
+    let mut old = stage.offer().await;
+    let named = |offer: &Offered| {
+        let agent = &offer.offer.terms().agent_ref;
+        agent.profile_revision.as_str().to_owned()
+    };
+    // The device has not looked at it yet, and gets the new ones for another thread.
+    for (instructions, comes_again) in [("Be long.", true), ("Be kind.", false)] {
+        let profile = Profile {
+            bot: BotId::new("bot").unwrap(),
+            owner: owner(),
+            name: "Ada".into(),
+            instructions: instructions.into(),
+        };
+        let host = stage.host();
+        let described = host.describe(&tenant(), &owner(), &profile).await;
+        described.unwrap();
+        let turn = stage.say("and?").await;
+        let other = stage.offer().await;
+        assert_ne!(named(&other), named(&old));
+        stage.complete(&other, "good", "s2", None).await;
+        assert!(is_success(stage.ending(&turn).await));
+
+        let report = Report::Declined {
+            reason: "old".into(),
+            retryable: false,
+        };
+        let said = json!({"reason": "old", "retryable": false});
+        stage
+            .settle(&old, report, MessageType::TaskDecline, said)
+            .await;
+        let mut offers = stage.offers().await;
+        assert_eq!(offers.len(), usize::from(comes_again));
+        if let Some(again) = offers.pop() {
+            assert_eq!(named(&again), named(&other));
+            assert_eq!(again.text(), old.text());
+            old = again;
+        }
+    }
+}
+
 async fn starts_again(said: Value) {
     let mut stage = Stage::new().await;
     stage.say("one").await;
@@ -701,14 +893,22 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
     stage.complete(&first, "answer one", "s1", None).await;
     assert!(is_success(stage.ending(&turn).await));
 
-    let profile = Profile {
+    let mut profile = Profile {
         bot: BotId::new("bot").unwrap(),
         owner: owner(),
         name: "Ada".into(),
-        instructions: "Be long.".into(),
+        instructions: "x".repeat(65_536),
     };
     let described = stage.host().describe(&tenant(), &owner(), &profile).await;
-    described.unwrap();
+    assert!(matches!(described, Err(Error::Unfit(_))), "{described:?}");
+    profile.instructions = "Be long.".into();
+    // The product looks for a place for the next turn at this moment.
+    let (host, new) = (stage.host(), profile.clone());
+    let describes = async move {
+        let described = host.describe(&tenant(), &owner(), &new).await;
+        described.unwrap();
+    };
+    *stage.meanwhile.lock().unwrap() = Some(Box::pin(describes));
     stage.takes = Some(HomeProjectionOutcome::Stale);
     stage.say("two").await;
     assert!(stage.offers().await.is_empty());
@@ -758,7 +958,9 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     stage.say("three").await;
     let third = stage.offer().await;
     assert_eq!(third.session(), Some("s2"));
-    stage.complete(&third, "answer three", "s2", None).await;
+    let unfit = json!({"message_thread": [{"threadId": "nothing", "text": "x"}]});
+    let answer = stage.complete(&third, "answer three", "s2", Some(unfit));
+    answer.await;
     stage.command(&owner(), clear()).await.unwrap();
     stage.say("four").await;
     let fourth = stage.offer().await;
@@ -766,6 +968,7 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     for old in ["answer two", "answer three"] {
         assert!(!fourth.text().contains(old), "{old}");
     }
+    assert!(!fourth.text().contains("# What the Host did not do"));
 }
 
 #[tokio::test]
@@ -941,14 +1144,14 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let other = PersonId::new("other").unwrap();
     let said = said(main_thread(), "m", "text");
     let refused = stage.host().say(&tenant(), &other, said, 1).await;
-    let refused = matches!(refused, Err(Error::Refused(Refusal::NotTheOwner)));
+    let refused = matches!(refused, Err(Error::NotFound));
     assert!(refused);
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
     let host = stage.host();
     let read = host.answers(&tenant(), &other, &main_thread(), 9).await;
-    assert!(matches!(read, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(read, Err(Error::NotFound)));
 }
 
 impl Stage {
@@ -1065,7 +1268,7 @@ async fn a_forwarded_reply_has_the_words_that_the_host_stored() {
     };
     let other = PersonId::new("other").unwrap();
     let refused = stage.command(&other, forward("other")).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.command(&owner(), forward("owner")).await.unwrap();
     let next = stage.offer().await;
     assert!(next.text().contains("what the Bot said"));
@@ -1145,7 +1348,7 @@ async fn an_action_happens_once_as_the_owner_saw_it() {
     let draft = action.draft.clone();
     let other = PersonId::new("other").unwrap();
     let refused = stage.decide(&other, &card).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.decide(&owner(), &card).await.unwrap();
     let approved = stage.advance().await;
     assert_eq!(approved.len(), 1);
@@ -1222,6 +1425,10 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
     assert!(matches!(later, Later::Learned { .. }));
     assert_eq!(unclear(stage.now).await, []);
     stage.complete(&next, "I wait", "s2", None).await;
+    // The main thread hears of the end of the work.
+    let main = stage.offer().await;
+    assert!(main.text().contains("# News of your threads"));
+    stage.complete(&main, "it is done", "s1", None).await;
     assert!(stage.offers().await.is_empty());
 
     let thread = card.about.thread.as_str();

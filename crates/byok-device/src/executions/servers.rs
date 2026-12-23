@@ -5,6 +5,7 @@ use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, 
 use async_trait::async_trait;
 use byok_kernel::Digest;
 use byok_runtime::OpenError;
+use serde_json::Deserializer;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
@@ -41,7 +42,7 @@ impl Servers {
         }
         if let Some(contract) = work.result.clone() {
             let submit = Arc::new(SubmitResult::new(contract));
-            servers.all.push((submit.clone(), submit.clone()));
+            servers.push(submit.clone());
             servers.submit = Some(submit);
         }
         servers
@@ -81,10 +82,7 @@ impl Servers {
     }
 
     /// What no tool may take out of the session. Call it before the agent starts.
-    pub fn keep_back<'a>(&self, secrets: impl Iterator<Item = &'a str> + Clone) {
-        if let Some(submit) = &self.submit {
-            submit.keep_back(secrets.clone());
-        }
+    pub fn keep_back<'a>(&self, secrets: impl Iterator<Item = &'a str>) {
         let secrets = secrets.filter(|secret| !secret.is_empty());
         let secrets = secrets.map(|secret| Zeroizing::new(secret.to_owned()));
         let _ = self.secrets.set(secrets.collect());
@@ -99,21 +97,23 @@ struct Discreet {
 }
 
 impl Discreet {
-    fn has_secret(&self, value: &serde_json::Value) -> bool {
-        let is_in = |text: &str| {
+    /// `arguments` is JSON. Every text of it counts, the names too. A parsed object would hide the
+    /// first value of a repeated name, and the tool may send the text as it is.
+    fn has_secret(&self, arguments: &str) -> serde_json::Result<bool> {
+        let mut rest = arguments;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start..];
+            let mut texts = Deserializer::from_str(rest).into_iter::<String>();
+            let Some(text) = texts.next().transpose()?.map(Zeroizing::new) else {
+                break;
+            };
             let mut secrets = self.secrets.get().into_iter().flatten();
-            secrets.any(|secret| text.contains(secret.as_str()))
-        };
-        match value {
-            serde_json::Value::String(text) => is_in(text),
-            serde_json::Value::Array(items) => items.iter().any(|item| self.has_secret(item)),
-            serde_json::Value::Object(members) => members
-                .iter()
-                .any(|(name, member)| is_in(name) || self.has_secret(member)),
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-                false
+            if secrets.any(|secret| text.contains(secret.as_str())) {
+                return Ok(true);
             }
+            rest = &rest[texts.byte_offset()..];
         }
+        Ok(false)
     }
 }
 
@@ -136,9 +136,8 @@ impl Tools for Discreet {
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
-        let read = serde_json::from_str(arguments);
-        let read = read.map_err(|error| format!("the arguments cannot be read: {error}"))?;
-        if self.has_secret(&read) {
+        let has_secret = self.has_secret(arguments);
+        if has_secret.map_err(|error| format!("the arguments cannot be read: {error}"))? {
             return Err(
                 "the arguments contain the provider key or the address of a server of this \
                  session, and the tool did not run. Call it without them"

@@ -11,9 +11,10 @@ use byok_store::runs::{Place, RowChange, RowCheck, RunStore, tell, write_rows};
 use byok_store::{StoreError, Versioned};
 use byok_wire::v9::PayloadError;
 use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
-use byok_wire::v9::common::{self, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid};
+use byok_wire::v9::common::{self, AgentRef, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid};
 use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::json::Json;
+use byok_wire::v9::terminal::HomeProjection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -33,6 +34,10 @@ pub struct Home {
     text: String,
     sent_at: u64,
     answer: Option<Answer>,
+    /// A run went without a text that the device had taken, and no run has shown since that the
+    /// device uses one. A second time is no reason to send it again: each time costs a new session,
+    /// and an old program never says what its runs had.
+    is_doubtful: bool,
 }
 
 /// What the device did with the text.
@@ -52,6 +57,19 @@ enum Taken {
     Stale,
     /// It has this revision with another text.
     Conflict,
+    /// It took the text, and a run began without it.
+    Lost,
+}
+
+/// The flag of a hello.
+const CAPABILITY: &str = "agent-home-projection";
+/// One row for each installation, see [`Greeting`].
+const GREETINGS: &str = "agent-home-devices";
+
+/// What the last hello of an installation said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Greeting {
+    takes_homes: bool,
 }
 
 impl From<HomeProjectionOutcome> for Taken {
@@ -82,6 +100,9 @@ pub enum HomeError {
     /// Nothing is sent. Another text can fit.
     #[error("no device takes this text: {0}")]
     Unfit(#[from] PayloadError),
+    /// The program on the device does not know this message, and would never read a later one.
+    #[error("the program on the device is too old for the text of an agent")]
+    Unable,
     /// [`StoreError::NotRegistered`] when nobody receives messages for this installation.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -138,8 +159,8 @@ impl Home {
 
     /// When the device said that it does not take the text.
     pub fn refused_at(&self) -> Option<u64> {
-        let answer = self.answer.filter(|_| !self.is_there());
-        answer.map(|answer| answer.at)
+        let answer = self.answer?;
+        matches!(answer.taken, Taken::Stale | Taken::Conflict).then_some(answer.at)
     }
 
     /// Since when the device owes an answer.
@@ -169,13 +190,7 @@ impl Home {
 
     /// What the device reads.
     pub fn message(&self, tenant: &TenantId) -> Result<HomeProjectionPush, HomeError> {
-        // The names stand in the order of canonical JSON, whose text the hash is about.
-        let projection = [
-            ("persona", &*self.text),
-            ("schemaVersion", "bot-profile.v1"),
-        ];
-        let projection = projection.map(|(name, text)| (name.into(), Json::String(text.into())));
-        let projection = Json::Object(projection.into_iter().collect());
+        let projection = projection(&self.text)?;
         Ok(HomeProjectionPush {
             request_id: Uuid::new(self.request(tenant))?,
             agent_ref: HomeAgentRef {
@@ -183,9 +198,42 @@ impl Home {
                 profile_revision: HomeProfileRevision::new(self.revision.to_string())?,
             },
             host_revision: None,
-            projection_hash: ContentHash::new(content_hash(&projection.to_text()))?,
-            projection: OpaqueJson::new(projection)?,
+            projection_hash: ContentHash::new(content_hash(&projection.json().to_text()))?,
+            projection,
         })
+    }
+
+    /// What the Host learns when a run completed. `offered` is the agent that its offer named, and
+    /// `had` is the text that it had, as the device says. When it ran without this text, for example
+    /// because the device lost its files, the next [`Runs::give_home`] sends it once more.
+    pub fn after_run(
+        &self,
+        tenant: &TenantId,
+        check: &RowCheck,
+        offered: &AgentRef,
+        had: Option<&HomeProjection>,
+        now: u64,
+    ) -> Result<Option<RowChange>, HomeError> {
+        let own = self.message(tenant)?;
+        let had = had.is_some_and(|had| {
+            had.profile_revision == own.agent_ref.profile_revision
+                && had.projection_hash == own.projection_hash
+        });
+        let is_of_run =
+            offered.profile_revision.as_str() == own.agent_ref.profile_revision.as_str();
+        // Nothing is new about a home whose doubt stands or falls as before.
+        if had != self.is_doubtful || !is_of_run || !self.is_there() {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        next.is_doubtful = !had;
+        if !had {
+            next.answer = Some(Answer {
+                taken: Taken::Lost,
+                at: now,
+            });
+        }
+        Ok(Some(next.row(Some(check.revision))?))
     }
 
     fn row(&self, expected: Option<u64>) -> Result<RowChange, StoreError> {
@@ -202,6 +250,18 @@ impl Home {
             ..RowChange::default()
         })
     }
+}
+
+/// Whether a device can take this text. A product asks before it stores what the text is made of.
+pub fn fits(text: &str) -> Result<(), PayloadError> {
+    projection(text).map(drop)
+}
+
+fn projection(text: &str) -> Result<OpaqueJson<65_536>, PayloadError> {
+    // The names stand in the order of canonical JSON, whose text the hash is about.
+    let members = [("persona", text), ("schemaVersion", "bot-profile.v1")];
+    let members = members.map(|(name, text)| (name.into(), Json::String(text.into())));
+    OpaqueJson::new(Json::Object(members.into_iter().collect()))
 }
 
 fn key(installation: &InstallationId, agent: &AgentId) -> String {
@@ -235,6 +295,54 @@ impl Runs {
         load(&*self.store, tenant, key).await
     }
 
+    /// Remembers what an installation can do, from each of its hellos.
+    pub async fn greet(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        capabilities: &[String],
+    ) -> Result<(), StoreError> {
+        let said = Greeting {
+            takes_homes: capabilities.iter().any(|name| name == CAPABILITY),
+        };
+        for _ in 0..MAX_CONFLICTS {
+            let before = self.greeting(tenant, installation).await?;
+            if before.as_ref().is_some_and(|before| before.value == said) {
+                return Ok(());
+            }
+            let row = RowChange {
+                area: GREETINGS.into(),
+                key: installation.to_string(),
+                expected: before.map(|before| before.revision),
+                body: serde_json::to_string(&said).map_err(backend)?,
+                ..RowChange::default()
+            };
+            match write_rows(&*self.store, tenant, Vec::new(), vec![row]).await {
+                Ok(()) => return Ok(()),
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StoreError::Conflict)
+    }
+
+    async fn greeting(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<Option<Versioned<Greeting>>, StoreError> {
+        let row = self
+            .store
+            .load_row(tenant, GREETINGS, installation.as_str());
+        let Some(row) = row.await? else {
+            return Ok(None);
+        };
+        Ok(Some(Versioned {
+            revision: row.revision,
+            value: serde_json::from_str(&row.value).map_err(backend)?,
+        }))
+    }
+
     /// Gives an installation the text of an agent. It changes nothing while the device has this text
     /// or owes the answer about it, so the caller may repeat it.
     pub async fn give_home(
@@ -253,6 +361,12 @@ impl Runs {
             {
                 return Ok((home.clone(), check.clone()));
             }
+            // Before its first hello, nobody knows what the device can do.
+            let greeting = self.greeting(tenant, installation).await?;
+            if greeting.is_some_and(|greeting| !greeting.value.takes_homes) {
+                return Err(HomeError::Unable);
+            }
+            let is_doubtful = before.as_ref().is_some_and(|(home, _)| home.is_doubtful);
             let last = before.as_ref().map_or(0, |(home, _)| home.revision);
             let home = Home {
                 installation: installation.clone(),
@@ -261,6 +375,7 @@ impl Runs {
                 text: text.into(),
                 sent_at: now,
                 answer: None,
+                is_doubtful,
             };
             home.message(tenant)?;
             let row = home.row(before.map(|(_, check)| check.revision))?;
@@ -326,6 +441,7 @@ impl Runs {
             let asked = home.message(tenant).map_err(|error| match error {
                 HomeError::Unfit(error) => backend(error),
                 HomeError::Store(error) => error,
+                error @ HomeError::Unable => backend(error),
             })?;
             if asked.agent_ref != said.agent_ref || asked.projection_hash != said.projection_hash {
                 return Ok(Err(NotTaken::Mismatch));

@@ -20,16 +20,16 @@ use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
-use crate::store::rows::{Record as _, change};
+use crate::store::rows::{Record as _, change, load};
 use crate::store::{
-    Bots, Call, Error, Find, Intent, PassOn, Reader, Request, Start, Started, agent,
+    Bots, Call, Error, Find, Intent, PassOn, Pending, Reader, Request, Start, Started, agent,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
 use async_trait::async_trait;
 use byok_host::extensions::{Actions, Registry};
 use byok_host::http::Environment;
-use byok_host::runs::{Home, HomeError, Runs};
+use byok_host::runs::{Home, HomeError, Runs, fits};
 use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
@@ -40,6 +40,7 @@ use byok_wire::v9::UniqueList;
 use byok_wire::v9::common::ToolsetId;
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -250,6 +251,7 @@ impl Turns {
         title: Title,
         now: u64,
     ) -> Result<(), Error> {
+        fits(&introduction(profile))?;
         // A crash after this leaves a profile that nothing uses, and a repetition goes on.
         match self.profile(tenant, &profile.bot).await? {
             Some(found) if found == *profile => {}
@@ -283,10 +285,14 @@ impl Turns {
         profile: &Profile,
     ) -> Result<(), Error> {
         let store = self.runs.store();
-        let (found, revision) = ear::load::<Profile>(store, tenant, profile.bot.as_str()).await?;
-        if [&found.ok_or(Error::NotFound)?.owner, &profile.owner] != [by; 2] {
+        let (found, revision) = load::<Profile>(store, tenant, profile.bot.as_str()).await?;
+        if found.is_none_or(|found| found.owner != *by) {
+            return Err(Error::NotFound);
+        }
+        if profile.owner != *by {
             return Err(Refusal::NotTheOwner.into());
         }
+        fits(&introduction(profile))?;
         write_rows(store, tenant, Vec::new(), vec![change(profile, revision)?]).await?;
         Ok(())
     }
@@ -344,8 +350,11 @@ impl Turns {
             }
             Of::Bot(bot) => self.owner(tenant, &bot).await?,
         };
-        if owner.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+        match owner {
+            Some(owner) if owner == *by => {}
+            // Nobody else learns that it exists.
+            Some(_) => return Err(Error::NotFound),
+            None => return Err(Refusal::NotTheOwner.into()),
         }
         let mut call = call.clone();
         if let Some(request) = &mut call.request {
@@ -378,7 +387,7 @@ impl Turns {
         let thread = self.bots.thread(tenant, &said.thread).await?;
         let bot = thread.ok_or(Error::NotFound)?.bot().clone();
         if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+            return Err(Error::NotFound);
         }
         if !matches!(what, PassOn::Reply { .. }) {
             return Ok(what.clone());
@@ -469,7 +478,7 @@ impl Turns {
         let found = self.bots.thread(tenant, thread).await?;
         let bot = found.ok_or(Error::NotFound)?.bot().clone();
         if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+            return Err(Error::NotFound);
         }
         Ok(ear::answers(self.runs.store(), tenant, thread, limit).await?)
     }
@@ -484,6 +493,7 @@ impl Turns {
             first(self.bots.due(u64::MAX, None, 1).await?),
             effects.first().map(|effect| effect.row.at),
             rooms.first().map(|room| room.row.at),
+            first(self.bots.reports_due(u64::MAX, None, 1).await?),
             Some(self.clean_at.load(Relaxed)),
         ];
         Ok(times.into_iter().flatten().min())
@@ -503,6 +513,7 @@ impl Turns {
             });
         }
         self.deliver(now, &mut failed).await?;
+        self.report(now, &mut failed).await?;
         self.fill_rooms(now, &mut failed).await?;
         self.wake_threads(now, &mut failed, &mut approved).await?;
         self.clean(now, &mut failed).await?;
@@ -539,36 +550,110 @@ impl Turns {
                 break;
             }
         }
+        // Also those that nothing names after this.
+        let mut last = None;
+        loop {
+            let cleaned = self.runs.clean_blobs(now, last.as_ref(), PAGE).await?;
+            failed.extend(cleaned.failed.into_iter().map(|(row, error)| Trouble {
+                tenant: row.tenant,
+                what: format!("content {}", row.key),
+                error: error.into(),
+            }));
+            last = cleaned.next;
+            if last.is_none() {
+                break;
+            }
+        }
         self.clean_at.store(now.saturating_add(DAY_MS), Relaxed);
         Ok(())
     }
 
-    async fn deliver(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+    /// Gives the main threads their turns about what other threads did.
+    async fn report(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
         let mut last = None;
         loop {
-            let page = self.bots.effects(last.as_ref(), PAGE).await?;
-            let Some(end) = page.last() else {
+            let page = self.bots.reports_due(now, last.as_ref(), PAGE).await?;
+            last = page.last().cloned();
+            if last.is_none() {
                 return Ok(());
-            };
-            last = Some(end.row.clone());
-            for pending in page {
-                let tenant = pending.row.tenant.clone();
-                let mut done = Ok(());
-                if let Ok(effect) = &pending.effect {
-                    done = self.carry_out(&tenant, effect, now).await;
-                    if done.is_ok() {
-                        done = self.bots.done(&pending).await.map_err(Error::from);
-                    }
-                }
-                if let Err(error) = done.and(pending.effect.map_err(Error::from)) {
+            }
+            for row in page {
+                if let Err(error) = self.report_root(&row, now).await {
                     failed.push(Trouble {
-                        tenant,
-                        what: format!("effect {}", pending.row.key),
+                        tenant: row.tenant,
+                        what: format!("news of the root {}", row.key),
                         error,
                     });
                 }
             }
         }
+    }
+
+    async fn report_root(&self, row: &WakingRow, now: u64) -> Result<(), Error> {
+        let tenant = &row.tenant;
+        let root = TurnId::new(row.key.as_str()).map_err(backend)?;
+        let found = self.bots.root(tenant, &root).await?;
+        let Some(bot) = found.and_then(|root| root.reports().map(|it| it.bot.clone())) else {
+            return Ok(());
+        };
+        let choice = self.product.choice(tenant, &bot).await?;
+        let new = name(root.as_str(), &format!("report at {}", row.at), 0);
+        let intent = Intent::Report {
+            root: root.clone(),
+            new: TurnId::new(new).map_err(backend)?,
+            limits: choice.limits.unwrap_or(Limits::DEFAULT),
+        };
+        match self.tell(tenant, intent, now).await {
+            Ok(_) => Ok(()),
+            // Another Host was faster, or it is not possible now.
+            Err(Error::Refused(_)) => {
+                let until = now.saturating_add(LATER_MS);
+                self.bots.postpone_reports(tenant, &root, until).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One effect can bring others, and all of them happen in this call: the runs of a Bot that was
+    /// stopped end at once.
+    async fn deliver(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+        let mut broken = BTreeSet::new();
+        loop {
+            let (mut last, mut is_quiet) = (None, true);
+            loop {
+                let page = self.bots.effects(last.as_ref(), PAGE).await?;
+                let Some(end) = page.last() else { break };
+                last = Some(end.row.clone());
+                for pending in page {
+                    let row = (pending.row.tenant.clone(), pending.row.key.clone());
+                    if broken.contains(&row) {
+                        continue;
+                    }
+                    if let Err(error) = self.deliver_one(pending, now).await {
+                        failed.push(Trouble {
+                            tenant: row.0.clone(),
+                            what: format!("effect {}", row.1),
+                            error,
+                        });
+                        broken.insert(row);
+                    } else {
+                        is_quiet = false;
+                    }
+                }
+            }
+            if is_quiet {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn deliver_one(&self, pending: Pending, now: u64) -> Result<(), Error> {
+        if let Ok(effect) = &pending.effect {
+            self.carry_out(&pending.row.tenant, effect, now).await?;
+            self.bots.done(&pending).await?;
+        }
+        pending.effect?;
+        Ok(())
     }
 
     /// Repeating it changes nothing.
@@ -583,22 +668,23 @@ impl Turns {
                 }
             }
             Effect::WithdrawWork { bot } => {
-                let threads = self.threads(tenant, Find::WithWork(bot)).await?;
-                for thread in threads {
+                let mut done = Ok(());
+                // A thread that cannot stop now does not keep the others at work.
+                for thread in self.threads(tenant, Find::WithWork(bot)).await? {
                     match self.tell(tenant, Intent::Withdraw { thread }, now).await {
                         // It has no work any more.
                         Ok(_) | Err(Error::Refused(_)) => {}
-                        Err(error) => return Err(error),
+                        Err(error) => done = Err(error),
                     }
                 }
-                Ok(())
+                done
             }
             Effect::RetryBlocked { root } => {
-                let threads = self.threads(tenant, Find::BlockedBy(root)).await?;
-                for thread in threads {
-                    self.start(tenant, &thread, now).await?;
+                let mut done = Ok(());
+                for thread in self.threads(tenant, Find::BlockedBy(root)).await? {
+                    done = done.and(self.start(tenant, &thread, now).await.map(drop));
                 }
-                Ok(())
+                done
             }
             Effect::StopAction { card } => {
                 self.stops.stop(tenant, card);
@@ -841,7 +927,7 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Ok(Waits::No);
         };
-        let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
+        let (turn, revision) = load::<Turn>(store, tenant, next.turn.as_str()).await?;
         let (Some(turn), Some(turn_revision)) = (turn, revision) else {
             return Err(Error::NotFound);
         };
@@ -878,6 +964,8 @@ impl Turns {
             key: turn.id.to_string(),
             revision: turn_revision,
         });
+        // The owner can describe the Bot anew while the product looks for a place.
+        basis.push(context.profile_is.clone());
         let registry = &self.actions.registry;
         let actions = match ear::proposable(registry, &place.actions) {
             Ok(actions) => actions,
@@ -895,7 +983,7 @@ impl Turns {
         };
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &actions);
-        let (before, revision) = ear::load::<Told>(store, tenant, id.as_str()).await?;
+        let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;
         // Only a turn that ended well has certainly read its message.
         let knows = before.is_some_and(|before| {
             let read = thread.last().is_some_and(|last| {
@@ -913,7 +1001,7 @@ impl Turns {
         let start = Start {
             thread: id.clone(),
             turn: turn.id.clone(),
-            run: RunId::new(name(turn.id.as_str(), "run", 0)).map_err(backend)?,
+            run: RunId::new(name(turn.id.as_str(), "run", next.tries.into())).map_err(backend)?,
             owner: context.profile.owner.clone(),
             setup: Setup {
                 provider: place.provider,
@@ -981,7 +1069,7 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Err(Refusal::NothingToStart.into());
         };
-        let text = content::introduction(&profile.name, &profile.instructions);
+        let text = introduction(profile);
         let agent = agent(&profile.bot)?;
         let before = Home::load(self.runs.store(), tenant, device, &agent).await?;
         if let Some((home, _)) = before
@@ -996,7 +1084,9 @@ impl Turns {
         let given = self.runs.give_home(tenant, device, &agent, &text, now);
         let (home, check) = match given.await {
             Ok(given) => given,
-            Err(HomeError::Unfit(why)) => return Ok(Introduced::Never(why.to_string())),
+            Err(why @ (HomeError::Unfit(_) | HomeError::Unable)) => {
+                return Ok(Introduced::Never(why.to_string()));
+            }
             Err(HomeError::Store(error)) => return Err(error.into()),
         };
         let Some(asked) = home.waits_since() else {
@@ -1013,6 +1103,10 @@ impl Turns {
         waits.await?;
         Ok(Introduced::Waits)
     }
+}
+
+fn introduction(profile: &Profile) -> String {
+    content::introduction(&profile.name, &profile.instructions)
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {

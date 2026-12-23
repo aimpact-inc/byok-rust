@@ -519,6 +519,18 @@ pub(crate) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
     serde_json::from_str(body).map_err(|error| StoreError::Backend(error.into()))
 }
 
+/// A row and its revision.
+pub(crate) async fn load<T: Record>(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    key: &str,
+) -> Result<(Option<T>, Option<u64>), StoreError> {
+    match store.load_row(tenant, T::AREA, key).await? {
+        Some(row) => Ok((Some(decode(&row.value)?), Some(row.revision))),
+        None => Ok((None, None)),
+    }
+}
+
 pub(crate) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
     Ok(RowChange {
         area: T::AREA.into(),

@@ -24,12 +24,14 @@ mod limits;
 mod live;
 mod messages;
 pub(crate) mod secret;
+mod tool_calls;
 
 pub use answer::Answer;
 pub use blobs::AddressKey;
 pub use host::IssuedCode;
 pub use limits::{Source, Usage};
 pub use live::{Live, Seen, Step, Watch};
+pub use tool_calls::{Accounts, ToolCalls};
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::http::limits::Attempt;
@@ -89,7 +91,8 @@ pub trait Environment: Send + Sync {
     async fn sleep(&self, at_most: u64);
 
     /// The request that caused it got a 500, or the answer broke off. It also hears
-    /// of a report that counts although it names a blob that is not here.
+    /// of a report that counts although it names a blob that is not here, and of a toolset that an
+    /// offer names and the [`Registry`](crate::extensions::Registry) cannot give.
     fn failed(&self, failure: &Failure);
 }
 

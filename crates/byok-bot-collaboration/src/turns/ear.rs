@@ -5,21 +5,22 @@ use super::{Choice, Product, backend};
 use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
+    ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
 use crate::rules::{
     Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
     Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
-use crate::store::rows::{Record, change, decode};
+use crate::store::news::{self, Item, News};
+use crate::store::rows::{Record, change, load};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::{NotOffered, Registry};
 use byok_host::runs::{Added, Followed, Follower, Home};
-use byok_kernel::{RunId, TenantId};
+use byok_kernel::TenantId;
 use byok_store::StoreError;
-use byok_store::runs::{Place as Index, RowChange, RunStore};
+use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
 use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
@@ -121,69 +122,6 @@ impl Record for Told {
     }
 }
 
-/// What a thread has to hear and no turn starts for. Each message of the thread tells it until a turn
-/// ended well, because only such a turn has certainly read it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct News {
-    pub thread: ThreadId,
-    pub items: Vec<Item>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Item {
-    /// Its action got its end only after the Bot had heard that it is unknown.
-    Card(CardId),
-    /// The turn asked for something that the Host did not do.
-    Refused(TurnId),
-}
-
-impl Record for News {
-    const AREA: &'static str = "bot.news";
-
-    fn key(&self) -> String {
-        self.thread.to_string()
-    }
-}
-
-impl News {
-    /// Without what was read, and with what is new. `None` when nothing changes.
-    pub async fn after(
-        store: &dyn RunStore,
-        tenant: &TenantId,
-        thread: &ThreadId,
-        read: &[Item],
-        new: Option<Item>,
-    ) -> Result<Option<RowChange>, StoreError> {
-        let (news, revision) = load::<Self>(store, tenant, thread.as_str()).await?;
-        let before = news.map(|news| news.items).unwrap_or_default();
-        let mut items = before.clone();
-        items.retain(|item| !read.contains(item));
-        items.extend(new);
-        // Old news is worth less than a short message.
-        items.drain(..items.len().saturating_sub(MOST_NEWS));
-        if items == before {
-            return Ok(None);
-        }
-        let thread = thread.clone();
-        change(&Self { thread, items }, revision).map(Some)
-    }
-}
-
-const MOST_NEWS: usize = 16;
-
-/// A row and its revision.
-pub(super) async fn load<T: Record>(
-    store: &dyn RunStore,
-    tenant: &TenantId,
-    key: &str,
-) -> Result<(Option<T>, Option<u64>), StoreError> {
-    match store.load_row(tenant, T::AREA, key).await? {
-        Some(row) => Ok((Some(decode(&row.value)?), Some(row.revision))),
-        None => Ok((None, None)),
-    }
-}
-
 pub(super) async fn answers(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -201,6 +139,8 @@ pub(super) async fn answers(
 /// What the message of a turn is made of.
 pub(super) struct Context {
     pub profile: Profile,
+    /// Nobody described the Bot anew since.
+    pub profile_is: RowCheck,
     role: Role,
     /// `None` when this version cannot say it.
     pub request: Option<String>,
@@ -219,9 +159,15 @@ impl Context {
         thread: &Thread,
         turn: &Turn,
     ) -> Result<Self, StoreError> {
-        let (profile, _) = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
-        let profile =
-            profile.ok_or_else(|| StoreError::Backend("a Bot without a profile".into()))?;
+        let loaded = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
+        let (Some(profile), Some(revision)) = loaded else {
+            return Err(StoreError::Backend("a Bot without a profile".into()));
+        };
+        let profile_is = RowCheck {
+            area: Profile::AREA.into(),
+            key: Record::key(&profile),
+            revision,
+        };
         let cause = match &turn.source {
             Source::Answer { question } => {
                 let (text, _) = load(store, tenant, question.as_str()).await?;
@@ -229,10 +175,10 @@ impl Context {
                 text.zip(end).map(|(text, end)| Cause::Answer(text, end))
             }
             Source::Action { card } => load_card(store, tenant, card).await?,
+            Source::Reports { of } => Some(Cause::Reports(reported(store, tenant, of).await?)),
             Source::Owner { .. }
             | Source::Event { .. }
             | Source::Bot { .. }
-            | Source::Reports { .. }
             | Source::Forward { .. } => None,
         };
         let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
@@ -265,6 +211,7 @@ impl Context {
         });
         Ok(Self {
             profile,
+            profile_is,
             role: if thread.is_main() {
                 Role::Main
             } else {
@@ -345,6 +292,33 @@ async fn remembers(
     };
     let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
     Ok(turn.is_some_and(|turn| thread.remembers(&turn.id, turn.ordinal)))
+}
+
+/// The threads of these turns, as they are now.
+async fn reported(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    of: &[TurnId],
+) -> Result<Vec<Reported>, StoreError> {
+    let mut ids = Vec::new();
+    for turn in of {
+        let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
+        ids.extend(turn.map(|turn| turn.thread).filter(|id| !ids.contains(id)));
+    }
+    let mut reported = Vec::new();
+    for id in ids {
+        let (thread, _) = load::<Thread>(store, tenant, id.as_str()).await?;
+        reported.extend(thread.map(|thread| Reported {
+            title: thread.title().as_str().into(),
+            status: status(&thread).into(),
+            memory_changed: match thread.last() {
+                Some(last) if of.contains(&last.turn) => last.memory_changed.clone(),
+                Some(_) | None => Vec::new(),
+            },
+            id,
+        }));
+    }
+    Ok(reported)
 }
 
 async fn load_card(
@@ -462,8 +436,13 @@ impl Listener for Ear {
                 };
                 self.told(&ended, said, None).await
             }
-            Some(Payload::TaskDecline(decline)) if lost_session(&ended, details(decline)) => {
-                self.again(&ended).await
+            Some(Payload::TaskDecline(decline)) => {
+                let details = details(decline);
+                let session_lost = lost_session(&ended, details);
+                let is_outdated = details.code.is_none() && is_outdated(&ended).await?;
+                Ok((session_lost || is_outdated).then_some(Heard::NotStarted {
+                    session_lost: session_lost && !is_outdated,
+                }))
             }
             Some(_) | None => Ok(None),
         }
@@ -509,11 +488,13 @@ impl Listener for Ear {
                 }
             }
         }
-        let refused = is_refused.then(|| Item::Refused(ended.turn.id.clone()));
-        rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
+        rows.extend(home_after(&ended).await?);
+        let mut new = news::untold(made);
+        new.extend(is_refused.then(|| Item::Refused(ended.turn.id.clone())));
+        rows.extend(News::after(store, tenant, ended.thread.id(), &read, new).await?);
         let text = match heard {
             Some(Heard::Ended { text, .. }) => text.as_deref(),
-            Some(Heard::SessionLost { .. }) | None => None,
+            Some(Heard::NotStarted { .. }) | None => None,
         };
         let (thread, turn, now) = (ended.thread, ended.turn, ended.step.now);
         rows.extend(channel::queue(store, tenant, thread, turn, text, made, now).await?);
@@ -570,52 +551,6 @@ impl Ear {
                 }
             }
         })
-    }
-
-    /// The same turn with a new session, which gets the opening, the history and the state of
-    /// the Host. What stood in the lost session is there no more. `None` when nobody can make the
-    /// offer: an error here would keep the device from ever reporting the end of the run.
-    async fn again(&self, ended: &Ended<'_>) -> Result<Option<Heard>, StoreError> {
-        let Followed {
-            store,
-            tenant,
-            change: step,
-            ..
-        } = ended.step;
-        let before = offer(ended).await?;
-        let terms = before.terms();
-        let egress = terms.egress_policy.clone();
-        let egress = egress.ok_or_else(|| StoreError::Backend("not an offer of a Bot".into()))?;
-        // The device declines also when it got another introduction since the offer.
-        let agent = store::agent(ended.bot.id())?;
-        let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
-        let Some((home, _)) = home else {
-            return Ok(None);
-        };
-        let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
-        let thread = ended.thread.id();
-        let (told, revision) = load::<Told>(store, tenant, thread.as_str()).await?;
-        let actions = told.map(|told| told.actions).unwrap_or_default();
-        let Ok(actions) = proposable(&self.registry, &actions) else {
-            return Ok(None);
-        };
-        let state = state(store, &*self.product, tenant, ended.thread, &actions).await?;
-        let request = context.request.as_deref().unwrap_or_default();
-        let message = context.message(request, state.as_ref());
-        let told = context.told(thread, &ended.turn.id, state.as_ref(), &actions);
-        let (target, toolsets) = (&terms.target, &terms.required_toolsets);
-        let opening = context.opening(target, toolsets, String::new(), actions);
-        let plan = Plan::Fresh { reset: None };
-        let offer = opening.offer(&plan, &context.earlier, &message, &envelope(&home, egress)?);
-        let Ok(offer) = offer else { return Ok(None) };
-        let run = step.runs.iter().find(|run| *run.id() == ended.running.run);
-        let wait = run.map_or(0, |run| run.submission().wait);
-        Ok(Some(Heard::SessionLost {
-            retry: RunId::new(name(ended.turn.id.as_str(), "run", 1)).map_err(backend)?,
-            offer: Box::new(offer),
-            wait,
-            beside: vec![change(&told, revision)?],
-        }))
     }
 
     async fn told(
@@ -681,6 +616,30 @@ impl Ear {
     }
 }
 
+/// Makes the Host introduce the Bot once more when the device did not give the introduction to this
+/// run. The next turn has it then, in a new session.
+async fn home_after(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
+    let Followed {
+        store, tenant, now, ..
+    } = ended.step;
+    let Some(Payload::TaskComplete(complete)) = ended.step.said else {
+        return Ok(None);
+    };
+    let evidence = match &**complete {
+        Complete::Plain(complete) => &complete.evidence,
+        Complete::Sealed(complete) => &complete.evidence,
+    };
+    let agent = store::agent(ended.bot.id())?;
+    let Some((home, check)) = Home::load(store, tenant, &ended.running.device, &agent).await?
+    else {
+        return Ok(None);
+    };
+    let offer = offer(ended).await?;
+    let had = evidence.home_projection.as_ref();
+    let after = home.after_run(tenant, &check, &offer.terms().agent_ref, had, now);
+    after.map_err(backend)
+}
+
 /// The news in the message of this turn.
 async fn has_read(ended: &Ended<'_>) -> Result<Vec<Item>, StoreError> {
     let Followed { store, tenant, .. } = ended.step;
@@ -737,9 +696,19 @@ fn details(decline: &Decline) -> &DeclineDetails {
     }
 }
 
+/// The device was given newer instructions after this offer, and it runs nothing with the old ones. It
+/// has no code for that either.
+async fn is_outdated(ended: &Ended<'_>) -> Result<bool, StoreError> {
+    let Followed { store, tenant, .. } = ended.step;
+    let agent = store::agent(ended.bot.id())?;
+    let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
+    let offer = offer(ended).await?;
+    let offered = offer.terms().agent_ref.profile_revision.as_str();
+    Ok(home.is_some_and(|(home, _)| home.revision().to_string() != offered))
+}
+
 /// The device cannot go on with the session of the run. It has no name of its own for an agent that
-/// does not open an old session: that looks like an agent that does not start at all. A turn that is
-/// declined with a new session too fails.
+/// does not open an old session: that looks like an agent that does not start at all.
 fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
     let cause = details.runtime_unavailable.as_ref().map(|it| &it.cause);
     let is_lost = match &details.code {
