@@ -7,6 +7,7 @@
 //! one if it wants progress.
 
 use super::answer::{Answer, Chunks, Stop, events, internal, refuse};
+use super::limits::{Open, Place, lock};
 use super::{App, Environment, Failure, Login};
 use async_trait::async_trait;
 use byok_kernel::run::Run;
@@ -24,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
 /// What one slow reader may keep in memory, as bytes of the wire.
@@ -72,11 +73,6 @@ impl Step {
             Progress::Sealed(sealed) => sealed.seq.get(),
         }
     }
-}
-
-/// No change of these can panic halfway.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl fmt::Debug for Live {
@@ -300,7 +296,9 @@ impl App {
         let run = run.and_then(|run| RunId::new(run).ok());
         let run = run.ok_or_else(missing)?;
         let watch = self.watch(&owner.tenant, &run).await.map_err(internal)?;
+        let place = self.place(Open::Watches, owner.tenant.as_str())?;
         let stream = Stream {
+            _place: place,
             watch: watch.ok_or_else(missing)?,
             request: parts.clone(),
             login: self.login.clone(),
@@ -311,6 +309,7 @@ impl App {
 }
 
 struct Stream {
+    _place: Place,
     watch: Watch,
     request: Parts,
     login: Arc<dyn Login>,
