@@ -817,6 +817,10 @@ fn own_entries_apply_and_the_limits_hold() {
         (positive(3), &members)
     );
     assert!(shredded.scope_at("scope-1", positive(7)).is_none());
+    // As in the keyring of the TypeScript device: a change counts only after the head of the content.
+    assert!(shredded.lost_reader_since("scope-1", positive(4)));
+    assert!(!shredded.lost_reader_since("scope-1", positive(5)));
+    assert!(!shredded.lost_reader_since("scope-2", positive(4)));
     let narrowed = Change::ScopePolicy {
         scope_id: &scope_id,
         categories: &[SealedCategory::TaskOutput],
@@ -840,6 +844,8 @@ fn own_entries_apply_and_the_limits_hold() {
             .len()
     };
     assert_eq!((at(3), at(4)), (2, 1));
+    assert!(two.lost_reader_since("scope-1", positive(3)));
+    assert!(!two.lost_reader_since("scope-1", positive(4)));
     let refused = shredded.append(policy, &client).unwrap_err();
     assert_eq!(refused.failure, ChainFailure::Subject);
 
