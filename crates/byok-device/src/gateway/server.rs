@@ -243,8 +243,8 @@ impl Server {
         if !self.names.contains(&call.name) {
             return refusal(id, INVALID_PARAMS, "there is no such tool");
         }
-        // An agent that lost them must not look like one that has nothing to say.
         let arguments = call.arguments.as_ref().map(|arguments| arguments.get());
+        let arguments = arguments.or((!self.tools.needs_arguments()).then_some("{}"));
         let Some(arguments) = arguments.filter(|arguments| arguments.starts_with('{')) else {
             return refusal(id, INVALID_PARAMS, "the call has no object of arguments");
         };

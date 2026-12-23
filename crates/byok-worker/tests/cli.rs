@@ -284,8 +284,11 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
     let mut session = rig.open(launch.clone()).await.unwrap();
-    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
-        let (events, end) = ask(&mut session, "[[ask]]").await;
+    for (order, told, failed) in [
+        ("[[ask nothing]]", ANSWER, false),
+        ("[[ask]]", REFUSAL, true),
+    ] {
+        let (events, end) = ask(&mut session, order).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(text(&events).contains(told), "{events:?}");
         let ended = events.iter().find_map(|event| match event {

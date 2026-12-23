@@ -95,6 +95,11 @@ impl Tools for SubmitResult {
         }]
     }
 
+    /// An agent that lost its outcome must not look like one that has an empty one.
+    fn needs_arguments(&self) -> bool {
+        true
+    }
+
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
         let (schema, arguments) = (self.schema.clone(), arguments.to_owned());
         // It can take long.
