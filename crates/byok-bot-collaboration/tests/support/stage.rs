@@ -302,8 +302,9 @@ impl Stage {
     }
 
     async fn take_introduction(&self) {
-        let (host, tenant, agent) = (self.host(), tenant(), AgentId::new("bot").unwrap());
-        let home = Home::load(&*self.store(), &tenant, &device(), &agent).await;
+        let (host, tenant, device) = (self.host(), tenant(), device());
+        let agent = AgentId::new("bot").unwrap();
+        let home = Home::load(&*self.store(), &tenant, &device, &agent).await;
         let (home, _) = home.unwrap().unwrap();
         let asked = home.message(&tenant).unwrap();
         let said = HomeProjectionCompletion {
@@ -312,7 +313,7 @@ impl Stage {
             projection_hash: asked.projection_hash,
             outcome: HomeProjectionOutcome::Applied,
         };
-        let taken = host.runs().take_home(&tenant, &device(), &said, self.now());
+        let taken = host.runs().take_home(&tenant, &device, &said, self.now());
         taken.await.unwrap().unwrap();
     }
 

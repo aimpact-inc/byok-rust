@@ -3,8 +3,8 @@
 use super::Error;
 use crate::rules::{
     ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn,
-    TurnEnd,
+    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Status, Step, Thread,
+    Turn, TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::Added;
@@ -32,7 +32,7 @@ pub(crate) trait Record: Serialize + DeserializeOwned {
 
 /// The turn that a run works for. It is written with the run and never changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Work {
+pub(crate) struct Work {
     pub run: RunId,
     pub thread: ThreadId,
     pub turn: TurnId,
@@ -41,7 +41,7 @@ pub(super) struct Work {
 }
 
 impl Work {
-    pub fn name(run: &RunId) -> Name {
+    pub(super) fn name(run: &RunId) -> Name {
         Name {
             area: Self::AREA,
             key: run.to_string(),
@@ -88,6 +88,11 @@ pub enum Find<'a> {
     /// Open threads of a Bot beside the main one. The one that changed last is first, and its
     /// number says when: [`NEWEST_FIRST`] minus the time.
     Open(&'a BotId),
+    /// Threads of a Bot beside the main one, also closed ones. The one that moved last is first,
+    /// and its number says when: [`NEWEST_FIRST`] minus [`Thread::moved_at`].
+    All(&'a BotId),
+    /// Threads of a Bot that show [`Status::NeedsYou`], in the same order.
+    NeedsYou(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -111,6 +116,8 @@ impl Find<'_> {
             Self::WithWork(bot) => ("with_work", bot.as_str()),
             Self::Active(bot) => ("active", bot.as_str()),
             Self::Open(bot) => ("open", bot.as_str()),
+            Self::All(bot) => ("all", bot.as_str()),
+            Self::NeedsYou(bot) => ("needs_you", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -164,6 +171,13 @@ impl Record for Thread {
         }
         if self.is_active() {
             places.push(Find::Active(bot).at(self.created_at()));
+        }
+        let moved = NEWEST_FIRST.saturating_sub(self.moved_at());
+        if !self.is_main() {
+            places.push(Find::All(bot).at(moved));
+        }
+        if matches!(self.status(&Live::default()), Status::NeedsYou(_)) {
+            places.push(Find::NeedsYou(bot).at(moved));
         }
         let review = self.review(&Live::default());
         if let Some(due) = review.and_then(|review| review.due) {
@@ -326,11 +340,24 @@ pub(super) fn rule_key(
     format!("{:?}/{scope}/{action:?}/{connection}", owner.as_str())
 }
 
+impl Turn {
+    /// The index of the turns of a thread, by [`Turn::ordinal`].
+    pub(crate) const THREAD: &'static str = "thread";
+}
+
 impl Record for Turn {
     const AREA: &'static str = "bot.turn";
 
     fn key(&self) -> String {
         self.id.to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        vec![Place {
+            index: Self::THREAD.into(),
+            group: self.thread.to_string(),
+            at: self.ordinal,
+        }]
     }
 }
 
