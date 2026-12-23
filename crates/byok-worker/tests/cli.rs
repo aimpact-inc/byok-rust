@@ -27,8 +27,12 @@ use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
@@ -145,6 +149,7 @@ tests! {
     codex claude
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
+    tells_the_proxy_of_the_user_no_address
     calls_a_tool_of_the_gateway_while_it_has_the_grant
     remembers_after_a_resume
     keeps_the_start_of_the_request
@@ -200,6 +205,71 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     assert!(events.contains(&ended), "{events:?}");
     assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
     session.control.close().await.unwrap();
+}
+
+/// The device decides about these tools, so Claude Code does not. It still refuses everything else that
+/// the user did not allow, and what the user wants to be asked about.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real Claude Code in BYOK_TEST_CLAUDE"]
+async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
+    let rig = Rig::new(&CLAUDE);
+    for ask_first in [&[][..], &["mcp__host__ask"]] {
+        let mut launch = rig.launch();
+        let settings = json!({"permissions": {"allow": [], "ask": ask_first}});
+        let file = rig.stage.path("home/.claude/settings.json");
+        fs::write(file, settings.to_string()).unwrap();
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: rig.model.url(&format!("mcp/{CAPABILITY}")),
+        }];
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        let answered = text(&events).contains(TOOL_ANSWER);
+        assert_eq!(answered, ask_first.is_empty(), "{events:?}");
+        let file = rig.stage.path("workspace/file");
+        let order = format!("[[run touch {}]]", file.display());
+        let (events, end) = ask(&mut session, &order).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(!file.exists(), "{events:?}");
+        session.control.close().await.unwrap();
+    }
+}
+
+async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let (told, heard) = channel();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+            let _ = told.send(line);
+        }
+    });
+    let mut launch = rig.launch();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        for name in [name.into(), name.to_lowercase()] {
+            launch.env.insert(name.into(), address.clone().into());
+        }
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        launch.env.remove(OsStr::new(name));
+    }
+    launch.mcp_servers = vec![McpServer {
+        name: "host".into(),
+        url: rig.model.url(&format!("mcp/{CAPABILITY}")),
+    }];
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+    session.control.close().await.unwrap();
+    let heard: Vec<String> = heard.try_iter().collect();
+    assert!(
+        !heard.iter().any(|line| line.contains("127.0.0.1")),
+        "{heard:?}"
+    );
 }
 
 /// The resumed session has another address, and the same words about its tools (I12).
