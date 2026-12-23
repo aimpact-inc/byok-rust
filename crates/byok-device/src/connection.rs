@@ -13,11 +13,13 @@
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
 use crate::blobs::Blobs;
-use crate::http::{Answer, Client, HttpError, Request};
+use crate::http::{Answer, Ask, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::profiles::Profiles;
 use crate::tasks::CAPABILITIES;
 use async_trait::async_trait;
+use byok_store::ProfileStore;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
 use byok_wire::v9::http::{
@@ -49,6 +51,7 @@ const MOST_OUTCOME_BYTES: usize = 256 * 1024;
 
 const MAILBOX: &str = "mailbox-";
 const JOURNAL: &str = "journal-";
+const PROFILES: &str = "profiles-";
 const DATABASE: &str = ".sqlite";
 
 /// What this device can do, as every hello says it.
@@ -89,6 +92,10 @@ pub(crate) struct Session {
 impl Session {
     pub fn client(&self) -> &Client {
         self.identity.client()
+    }
+
+    pub fn installation(&self) -> &Installation {
+        &self.installation
     }
 
     /// Any answer but a 401.
@@ -165,6 +172,11 @@ impl HttpTransport {
         Blobs::new(self.session.clone())
     }
 
+    /// The profiles that this installation gets. `store` is the one of [`Self::profiles_file`].
+    pub fn profiles(&self, store: Arc<dyn ProfileStore>) -> Profiles {
+        Profiles::new(store, Arc::new(self.session.clone()))
+    }
+
     fn introduced(&self) -> MutexGuard<'_, watch::Receiver<Introduction>> {
         self.introduced
             .lock()
@@ -191,7 +203,12 @@ impl HttpTransport {
         self.file(JOURNAL)
     }
 
-    /// Removes the mailboxes and journals of all other installations from `directory`. A new pairing
+    /// The name of the file for the [`Self::profiles`]. Another Host counts their revisions anew.
+    pub fn profiles_file(&self) -> String {
+        self.file(PROFILES)
+    }
+
+    /// Removes the mailboxes, journals and profiles of all other installations from `directory`. A new pairing
     /// ends the old one, so nobody takes what waits in them, and they may hold results of the user.
     ///
     /// Call it before a file of this installation is open, and while no other process uses the
@@ -200,7 +217,7 @@ impl HttpTransport {
         if self.session.identity.installation().as_ref() != Some(&self.session.installation) {
             return Ok(());
         }
-        let ours = [self.mailbox_file(), self.journal_file()];
+        let ours = [MAILBOX, JOURNAL, PROFILES].map(|kind| self.file(kind));
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -264,7 +281,7 @@ impl Transport for HttpTransport {
             .ask(Request {
                 path: MESSAGES,
                 token: None,
-                body: Some(&batch(&hello).encode()),
+                ask: Ask::Post(&batch(&hello).encode()),
                 deadline: HELLO_DEADLINE,
                 max_answer_bytes: MOST_OUTCOME_BYTES,
             })
@@ -313,7 +330,7 @@ impl Transport for HttpTransport {
         let request = Request {
             path: &path,
             token: None,
-            body: None,
+            ask: Ask::Get,
             deadline: DEADLINE,
             max_answer_bytes: MOST_PAGE_BYTES,
         };
@@ -333,7 +350,7 @@ impl Transport for HttpTransport {
         let request = Request {
             path: MESSAGES,
             token: None,
-            body: Some(&request.encode()),
+            ask: Ask::Post(&request.encode()),
             deadline: DEADLINE,
             max_answer_bytes: MOST_OUTCOME_BYTES,
         };
@@ -375,12 +392,12 @@ pub(crate) fn now() -> String {
     date_time(now.unwrap_or_default().as_millis() as u64)
 }
 
-/// The mailbox or journal that `file` is, or that SQLite made it for.
+/// The database that `file` is, or that SQLite made it for.
 fn database(file: &str) -> Option<&str> {
     let of_sqlite = ["-wal", "-shm", "-journal"];
     let database = of_sqlite.iter().find_map(|end| file.strip_suffix(end));
     let database = database.unwrap_or(file);
-    let name = [MAILBOX, JOURNAL]
+    let name = [MAILBOX, JOURNAL, PROFILES]
         .iter()
         .find_map(|kind| database.strip_prefix(kind))?;
     let digest = name.strip_suffix(DATABASE)?;

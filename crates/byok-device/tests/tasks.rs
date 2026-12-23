@@ -8,6 +8,7 @@ use byok_device::connection::Speaker;
 use byok_device::executions::{Declined, Executions, Refusal, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::Executor;
@@ -17,11 +18,11 @@ use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
     SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::{ClientVersion, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
-    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
-    MessagesSendResponse,
+    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
+    HomeProjectionOutcome, MessagesSendRequest, MessagesSendResponse,
 };
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
@@ -176,6 +177,8 @@ struct State {
     received: Vec<(Instant, Value)>,
     /// The next answers to a type of message. `None` accepts it, and so does everything after them.
     refusals: HashMap<&'static str, VecDeque<&'static str>>,
+    /// What the device answered to projections.
+    completions: Vec<HomeProjectionCompletion>,
     /// The time from the arrival of a message to its answer.
     delay: Duration,
 }
@@ -307,6 +310,19 @@ impl Transport for Host {
     }
 }
 
+/// It takes no answer about the agent `unknown`.
+#[async_trait]
+impl Receipts for Host {
+    async fn complete(&self, completion: &HomeProjectionCompletion) -> Result<(), ProjectionError> {
+        let mut state = self.state.lock().unwrap();
+        state.completions.push(completion.clone());
+        if completion.agent_ref.agent_id.as_str() == "unknown" {
+            return Err(ProjectionError::Refused("not found".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
@@ -329,7 +345,10 @@ impl Device {
             client_version: Some(ClientVersion::new("1.2.3").unwrap()),
             ingress: watch::channel(Some(ingress)).1,
         };
-        let outbox = Arc::new(TaskOutbox::new(post, speaker));
+        let host = Arc::new(Host::default());
+        let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
+        let profiles = Arc::new(Profiles::new(Arc::new(store), host.clone()));
+        let outbox = Arc::new(TaskOutbox::new(post, speaker, profiles));
         let homes = DeviceRoot::open(&path.join("root"))
             .unwrap()
             .recover()
@@ -352,7 +371,6 @@ impl Device {
             outbox.clone(),
         );
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
-        let host = Arc::new(Host::default());
         let transport = host.clone();
         tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
@@ -676,8 +694,26 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     host.send("task.cancel", &json!({}));
     host.until("task.cancelled", 1).await;
     sleep(Duration::from_secs(300)).await;
-    // The projection is message 4. A later version of the device gets it.
+    // The projection is message 4, and its content is not the one of its hash.
     assert_eq!(host.state.lock().unwrap().cursor, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_is_acknowledged_after_its_answer() {
+    let device = Device::start(vec![end()]).await;
+    for agent in ["agent-1", "unknown"] {
+        device.host.send("agent.home.projection", &json!({
+            "requestId": id(9),
+            "agentRef": { "agentId": agent, "profileRevision": "2" },
+            "projectionHash": "sha256:34db3e6ff9e07f59dc69927a0534134b4c7bcd71dfe27e739b004d8314f3d609",
+            "projection": { "persona": "Be brief.", "schemaVersion": "bot-profile.v1" },
+        }));
+    }
+    sleep(Duration::from_secs(300)).await;
+    let state = device.host.state.lock().unwrap();
+    assert_eq!(state.cursor, 2);
+    let outcomes: Vec<_> = state.completions.iter().map(|it| it.outcome).collect();
+    assert_eq!(outcomes, [HomeProjectionOutcome::Applied; 2]);
 }
 
 // --- Refusals of the Host -----------------------------------------------------------------------

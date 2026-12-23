@@ -7,7 +7,8 @@
 //! What the Host does elsewhere is kept in [`actions`].
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
-//! in a [`Mailbox`]. A [`MemberStore`] holds the public part of its membership.
+//! in a [`Mailbox`]. A [`MemberStore`] holds the public part of its membership, and a
+//! [`ProfileStore`] what it knows about its agents.
 //!
 //! Contents that are too large for a row are [`blobs`].
 
@@ -23,6 +24,7 @@ mod mailbox;
 mod members;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod profiles;
 pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -32,6 +34,8 @@ mod sqlite_journal;
 mod sqlite_mailbox;
 #[cfg(feature = "sqlite")]
 mod sqlite_members;
+#[cfg(feature = "sqlite")]
+mod sqlite_profiles;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -42,6 +46,7 @@ pub use mailbox::{Letter, Mailbox, Waiting};
 pub use members::MemberStore;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
+pub use profiles::ProfileStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
@@ -50,6 +55,8 @@ pub use sqlite_journal::SqliteJournal;
 pub use sqlite_mailbox::SqliteMailbox;
 #[cfg(feature = "sqlite")]
 pub use sqlite_members::SqliteMemberStore;
+#[cfg(feature = "sqlite")]
+pub use sqlite_profiles::SqliteProfileStore;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};

@@ -2,7 +2,7 @@
 
 use super::entry::Seed;
 use super::{IdentityError, Result};
-use crate::http::{self, Client, Request};
+use crate::http::{self, Ask, Client, Request};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{
     Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredResponse,
@@ -126,7 +126,7 @@ impl Host {
         let request = Request {
             path,
             token: None,
-            body: Some(body),
+            ask: Ask::Post(body),
             deadline: DEADLINE,
             max_answer_bytes: MAX_ANSWER_BYTES,
         };

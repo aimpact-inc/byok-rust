@@ -278,12 +278,17 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     assert_ne!(second.mailbox_file(), file);
     let directory = tempfile::tempdir().unwrap();
     let put = |name: &str| fs::write(directory.path().join(name), "").unwrap();
-    let old = [first.mailbox_file(), first.journal_file()];
+    let old = [
+        first.mailbox_file(),
+        first.journal_file(),
+        first.profiles_file(),
+    ];
     old.iter().for_each(|name| put(name));
     old.iter().for_each(|name| put(&format!("{name}-wal")));
     let mut kept = [
         second.mailbox_file(),
         second.journal_file(),
+        second.profiles_file(),
         second.mailbox_file() + "-shm",
         "mailbox-notes.sqlite".to_owned(),
     ];
@@ -298,7 +303,7 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     };
     // The old installation speaks for nobody any more.
     first.remove_old_files(directory.path()).unwrap();
-    assert_eq!(left().len(), 8);
+    assert_eq!(left().len(), old.len() * 2 + kept.len());
     second.remove_old_files(directory.path()).unwrap();
     kept.sort();
     assert_eq!(left(), kept);

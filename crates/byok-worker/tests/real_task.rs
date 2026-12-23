@@ -38,7 +38,7 @@ use byok_kernel::run::{self, Conclusion, Home, Retry};
 use byok_kernel::{AttemptId, InstallationId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::{Launch, ProviderKey, Runtime as _};
-use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox};
+use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::ProviderProfileRef;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
@@ -204,7 +204,9 @@ async fn play(
     let mailbox = SqliteMailbox::open(&stage.path(&transport.mailbox_file())).unwrap();
     let journal = journal(stage);
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let store = SqliteProfileStore::open(&stage.path("profiles")).unwrap();
+    let profiles = Arc::new(transport.profiles(Arc::new(store)));
+    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), profiles.clone()));
     let providers = Arc::new(Providers::open(&root, secrets(stage)).unwrap());
 
     let homes = root.recover().await;
@@ -222,7 +224,7 @@ async fn play(
     let runtimes = Runtimes::new(candidates.collect(), providers);
     let admission = Arc::new(Admit {
         stage: stage.0.clone(),
-        admission: TaskAdmission::new(runtimes, env, false, transport.blobs()),
+        admission: TaskAdmission::new(runtimes, env, false, transport.blobs(), profiles),
         is_free,
     });
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));
@@ -346,7 +348,15 @@ impl Host {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
+        self.submit_in(run, prompt, None).await;
+    }
+
+    /// Goes on with `session`, or begins one.
+    async fn submit_in(&self, run: &str, prompt: &str, session: Option<&str>) {
         let mut offer = offer_payload("agent-1");
+        if let Some(session) = session {
+            offer["session"] = json!({"mode": "resume", "sessionRef": session});
+        }
         offer["instruction"] = prompt.into();
         offer["target"]["harnessId"] = self.agent.runtime.as_str().into();
         offer["target"]["selection"] = self.selection.clone();
@@ -419,8 +429,8 @@ impl Host {
         log.iter().filter(|entry| **entry == line).count()
     }
 
-    /// The Host has what the agent said.
-    async fn assert_completed(&self, run: &str, answer: &str) {
+    /// The Host has what the agent said. Returns the session.
+    async fn assert_completed(&self, run: &str, answer: &str) -> String {
         let phase = self.phase(run).await;
         let run::Phase::Ended {
             conclusion: Conclusion::Completed { result },
@@ -440,6 +450,7 @@ impl Host {
         };
         assert_eq!(complete.summary, answer);
         assert!(!complete.session_ref.is_empty());
+        complete.session_ref
     }
 }
 
@@ -529,6 +540,49 @@ async fn delivers_a_stored_end(stage: &Stage, host: Host, prompt: &str, answer: 
     assert_eq!(host.results(), [report.payload()]);
     host.assert_completed(RUN, answer).await;
     assert_eq!(notes(stage, "admitted"), [only_attempt(RUN).to_string()]);
+}
+
+/// The instructions of an agent, as they come from the Host.
+#[cfg(unix)]
+mod projection {
+    use super::*;
+    use byok_device::profiles::{Profiles, ProjectionError, Receipts};
+    use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+
+    pub const PERSONA: &str = "You keep the lighthouse at the end of the pier.";
+    /// Of the canonical content.
+    const HASH: &str = "sha256:9d293c2504301b50db783550827f363893c45c02d16d2cbe29accad979492edc";
+
+    /// The Host has every answer.
+    struct Heard;
+
+    #[async_trait]
+    impl Receipts for Heard {
+        async fn complete(
+            &self,
+            completion: &HomeProjectionCompletion,
+        ) -> Result<(), ProjectionError> {
+            assert_eq!(completion.outcome, HomeProjectionOutcome::Applied);
+            Ok(())
+        }
+    }
+
+    /// Takes it as a device does, before one runs.
+    pub async fn take(stage: &Stage) {
+        let push = json!({
+            "requestId": "00000000-0000-4000-8000-000000000001",
+            "agentRef": {"agentId": "agent-1", "profileRevision": "1"},
+            "projectionHash": HASH,
+            "projection": {"persona": PERSONA, "schemaVersion": "bot-profile.v1"},
+        });
+        let push = Payload::decode(MessageType::AgentHomeProjection, &push.to_string());
+        let Payload::AgentHomeProjection(push) = push.unwrap() else {
+            unreachable!()
+        };
+        let store = SqliteProfileStore::open(&stage.path("profiles")).unwrap();
+        let profiles = Profiles::new(Arc::new(store), Arc::new(Heard));
+        profiles.take(*push).await.unwrap();
+    }
 }
 
 /// The agent is a process that never ends by itself.
@@ -622,6 +676,36 @@ macro_rules! real_agent {
                 let (rig, host) = scene().await;
                 delivers_a_stored_end(&rig.stage, host, "[[say hi]]", "hi").await;
                 assert_eq!(rig.model.asked().len(), 1);
+            }
+
+            /// In the first turn, after a resume, and in the resume after a kill of the device.
+            #[tokio::test(flavor = "multi_thread")]
+            #[ignore = $why]
+            async fn an_agent_keeps_the_instructions_of_the_host() {
+                let (rig, host) = scene().await;
+                projection::take(&rig.stage).await;
+                host.submit(RUN, "[[say one]]").await;
+                host.play(&rig.stage, |_| {}).await;
+                let session = host.assert_completed(RUN, "one").await;
+
+                host.submit_in(NEXT, "[[endless]]", Some(&session)).await;
+                let device = host.start_device(&rig.stage, false);
+                let deadline = Instant::now() + LONG;
+                while rig.model.asked().len() < 2 {
+                    assert!(Instant::now() < deadline, "the agent does not work");
+                    sleep(Duration::from_millis(5)).await;
+                }
+                device.kill();
+
+                host.submit_in("run-3", "[[recall]]", Some(&session)).await;
+                host.play(&rig.stage, |_| {}).await;
+                let orders = "say one, endless, recall";
+                host.assert_completed("run-3", orders).await;
+                let asked = rig.model.asked();
+                assert_eq!(asked.len(), 3);
+                for (_, body) in asked {
+                    assert!(body.to_string().contains(projection::PERSONA), "{body:#}");
+                }
             }
         }
     };

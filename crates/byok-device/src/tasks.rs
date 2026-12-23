@@ -16,7 +16,8 @@
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
 //! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
-//! | `agent.home.projection`, `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
+//! | `agent.home.projection` | An HTTP request of its own, see [`Profiles`]. One that cannot be used is not acknowledged, because wire v9 has no refusal for it. |
+//! | `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
 //!
 //! What the Host says about a report:
 //!
@@ -39,6 +40,7 @@ use crate::executions::{
     Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
+use crate::profiles::{Profiles, ProjectionError};
 use async_trait::async_trait;
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{
@@ -74,8 +76,10 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 6] = [
     "agent-home-contract",
+    "agent-home-projection",
+    "agent-home-projection-host-revision",
     "agent-egress-policy",
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
@@ -100,6 +104,7 @@ const MOST_SUMMARY_BYTES: usize = 4096;
 pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
+    profiles: Arc<Profiles>,
     streams: Streams,
     trouble: watch::Sender<String>,
 }
@@ -111,11 +116,13 @@ impl fmt::Debug for TaskOutbox {
 }
 
 impl TaskOutbox {
-    pub fn new(post: Post, speaker: Speaker) -> Self {
+    /// `profiles` are those of the [`TaskAdmission`](crate::admission::TaskAdmission).
+    pub fn new(post: Post, speaker: Speaker, profiles: Arc<Profiles>) -> Self {
         Self {
             streams: Streams::new(post.clone(), speaker.clone()),
             post,
             speaker,
+            profiles,
             trouble: watch::Sender::default(),
         }
     }
@@ -158,7 +165,10 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let evidence = AgentEvidence {
+            home_projection: self.profiles.of(&execution.offer().attempt),
+            ..evidence(Some(stored.offer.terms().agent_ref.clone()))
+        };
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -210,7 +220,7 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => cancelled(executor, usage, evidence).into(),
         }
     }
 
@@ -302,6 +312,7 @@ impl Outbox for TaskOutbox {
                 }
                 Message::Settle { .. } => {
                     self.streams.close(attempt);
+                    self.profiles.forget(attempt);
                     let sent = report.map(|report| self.post.send(report));
                     if !matches!(sent, Some(Ok(()))) {
                         // Written by another version of this device. The execution keeps it.
@@ -453,13 +464,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 fn cancelled(
     executor: Option<ClaimedExecutor>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
         reason: None,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
 }
 
@@ -534,7 +545,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, self::evidence(evidence.agent_ref)).into())
     } else {
         None
     }
@@ -648,8 +659,20 @@ impl Tasks {
                     .say(format!("this device does not support `{name}`"));
                 Ok(())
             }
-            Payload::AgentHomeProjection(_)
-            | Payload::AgentInputPreparation(_)
+            Payload::AgentHomeProjection(push) => {
+                let taken = self.outbox.profiles.take(*push).await;
+                taken.or_else(|error| {
+                    self.outbox.say(error.to_string());
+                    match error {
+                        ProjectionError::Refused(_) => Ok(()),
+                        ProjectionError::Unavailable(_)
+                        | ProjectionError::Content(_)
+                        | ProjectionError::Store(_)
+                        | ProjectionError::Record => Err(Unacknowledged),
+                    }
+                })
+            }
+            Payload::AgentInputPreparation(_)
             | Payload::ProviderProvisioningAvailable(_)
             | Payload::AgentMemoryIntentAvailable(_) => {
                 let trouble = format!("`{name}` waits for a device that supports it");
@@ -796,8 +819,7 @@ impl Tasks {
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+            self.outbox.post(task, cancelled(None, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"

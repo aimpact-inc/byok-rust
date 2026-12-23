@@ -4,7 +4,7 @@
 //! An address carries its own credential, so it gets no token, and no error names it.
 
 use crate::connection::Session;
-use crate::http::{Answer, HttpError, Request};
+use crate::http::{Answer, Ask, HttpError, Request};
 use crate::mailbox::Lost;
 use byok_wire::v9::common::BlobRef;
 use byok_wire::v9::http::{BlobDownloadUrlResponse, Body as _};
@@ -55,7 +55,7 @@ impl Blobs {
         let request = Request {
             path: &path,
             token: None,
-            body: None,
+            ask: Ask::Get,
             deadline: ADDRESS_DEADLINE,
             max_answer_bytes: MOST_ADDRESS_BYTES,
         };
