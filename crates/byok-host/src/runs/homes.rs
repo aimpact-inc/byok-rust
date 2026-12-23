@@ -7,7 +7,7 @@
 use super::Runs;
 use crate::http::secret::{content_hash, uuid_of};
 use byok_kernel::{AgentId, InstallationId, TenantId};
-use byok_store::runs::{RowChange, RowCheck, RunStore, tell, write_rows};
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore, tell, write_rows};
 use byok_store::{StoreError, Versioned};
 use byok_wire::v9::PayloadError;
 use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub(crate) const AREA: &str = "agent-homes";
+/// The index that finds the texts of a device.
+const BY_DEVICE: &str = "device";
 const MAX_CONFLICTS: usize = 16;
 
 /// The text of one agent on one installation, as the Host gave it last.
@@ -192,6 +194,11 @@ impl Home {
             key: key(&self.installation, &self.agent),
             expected,
             body: serde_json::to_string(self).map_err(backend)?,
+            places: vec![Place {
+                index: BY_DEVICE.into(),
+                group: self.installation.to_string(),
+                at: 0,
+            }],
             ..RowChange::default()
         })
     }
@@ -264,6 +271,35 @@ impl Runs {
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// Removes the texts of a revoked installation, which gets no new ones. After an error, a
+    /// repetition continues.
+    pub(crate) async fn forget_homes(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<(), StoreError> {
+        loop {
+            let store = &*self.store;
+            let device = installation.as_str();
+            let page = store.places(tenant, AREA, BY_DEVICE, device, None, 1);
+            let Some((_, key)) = page.await?.pop() else {
+                return Ok(());
+            };
+            let home = self.load_home(tenant, &key).await?;
+            let mut home = home.ok_or_else(|| StoreError::Backend("an index has no row".into()))?;
+            home.value.text.clear();
+            let row = RowChange {
+                places: Vec::new(),
+                ..home.value.row(Some(home.revision))?
+            };
+            match write_rows(store, tenant, Vec::new(), vec![row]).await {
+                // An answer of the device came in between.
+                Ok(()) | Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Stores what a device says about its question, and gives the time of its first answer. A
