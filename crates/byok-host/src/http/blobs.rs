@@ -250,6 +250,8 @@ impl Join for Readers<'_> {
                     key,
                     expected: row.map(|row| row.revision),
                     body: content_type.clone(),
+                    places: Vec::new(),
+                    wake: None,
                 });
             }
         }
