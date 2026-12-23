@@ -2304,7 +2304,7 @@ fn handed(case: &Value, row: &Thread) -> (String, String) {
             "lastTurnOrdinal": 1 } } });
         let thread_id = to.id().clone();
         let deed = if turn["source"] == "forward" {
-            let message = json!({ "id": "by", "text": request, "images": [], "received_at": 0 });
+            let message = json!({ "id": "by", "text": request, "quoted": [], "images": [], "received_at": 0 });
             by.source = serde_json::from_value(json!({ "from": "owner", "sender": "owner",
                 "messages": [message] }))
             .unwrap();
@@ -2566,7 +2566,7 @@ fn who_said(row: &Value) -> Source {
     let source = match (text(&row["source"]), &row["forwardedFrom"]) {
         ("user", Value::Null) => {
             let messages = each(&row["messages"]).map(|message| {
-                json!({ "id": message["id"], "text": message["text"], "images": [],
+                json!({ "id": message["id"], "text": message["text"], "quoted": [], "images": [],
                     "received_at": 0 })
             });
             json!({ "from": "owner", "sender": "owner", "messages": messages.collect::<Value>() })
