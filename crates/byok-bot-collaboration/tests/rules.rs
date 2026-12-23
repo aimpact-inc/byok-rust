@@ -7,7 +7,9 @@ use byok_bot_collaboration::rules::channel::{
 };
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use byok_kernel::{InstallationId, RunId};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
@@ -835,6 +837,150 @@ fn every_state_of_a_delivery_keeps_the_rules() {
         met,
         BTreeSet::from(["sent again", "settled", "tried again"])
     );
+}
+
+/// Everything that can happen to a routine, from every state that it can reach.
+#[test]
+fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
+    const MINUTE: u64 = 60_000;
+    const DAY: u64 = 24 * 60 * MINUTE;
+    // 1 January 2026, 0:00 in UTC.
+    let begin = 1_767_225_600_000;
+    let daily = |hour: u8| -> Schedule {
+        let schedule = json!({"minute": 0, "hour": hour, "tz": "UTC"});
+        serde_json::from_value(schedule).unwrap()
+    };
+    let prompt = |text: &str| Prompt::new(text).unwrap();
+    let change = |schedule, prompt| Edit::Change { schedule, prompt };
+    let edits = [
+        change(Some(daily(18)), None),
+        change(None, Some(prompt("Other"))),
+        change(None, None),
+        Edit::Pause,
+        Edit::Resume,
+        Edit::End,
+    ];
+    let authorities = [Authority::Outside, Authority::Bot, Authority::Owner];
+    let (id, bot) = (
+        ThreadId::new("routine").unwrap(),
+        BotId::new("bot").unwrap(),
+    );
+    let first = |authority| {
+        let (id, bot) = (id.clone(), bot.clone());
+        Routine::new(id, bot, daily(9), prompt("Report"), authority, begin)
+    };
+    let mut seen = HashSet::new();
+    let mut met = BTreeSet::new();
+    // The shortest way to a state comes first.
+    let mut open: VecDeque<_> = authorities.map(|by| (first(by), begin, 0)).into();
+    while let Some((routine, now, depth)) = open.pop_front() {
+        if !seen.insert((routine.clone(), now)) || depth == 4 {
+            continue;
+        }
+        let is_active = routine.lifecycle == Lifecycle::Active;
+        // Only an active one has a time, and it always has one.
+        assert_eq!(routine.next.is_some(), is_active, "{routine:?}");
+        let mut after = Vec::new();
+        for ms in [MINUTE, DAY / 2, DAY, 8 * DAY] {
+            after.push((routine.clone(), now + ms));
+        }
+        if let Some(next) = routine.next {
+            after.push((routine.clone(), next.max(now)));
+            after.push((routine.clone(), (next + MINUTE).max(now)));
+        }
+        for (edit, by) in edits
+            .iter()
+            .flat_map(|edit| authorities.map(|by| (edit, by)))
+        {
+            let next = match routine.edited(edit, by, now) {
+                Ok(next) => next,
+                Err(why) => {
+                    assert_eq!(why, Refusal::RoutineEnded);
+                    assert!(routine.lifecycle == Lifecycle::Ended && *edit != Edit::End);
+                    met.insert("refused edit");
+                    continue;
+                }
+            };
+            assert_eq!(next.edited(edit, by, now).as_ref(), Ok(&next), "twice");
+            assert_eq!(next.last, routine.last);
+            // Nobody gives the words of somebody else more weight, or his own words that of others.
+            let has_new_words =
+                (&next.schedule, &next.prompt) != (&routine.schedule, &routine.prompt);
+            let most = if has_new_words { by } else { Authority::Owner };
+            assert_eq!(next.authority, routine.authority.min(most));
+            let lifecycle = match edit {
+                Edit::Change { .. } => routine.lifecycle,
+                Edit::Pause => Lifecycle::Paused,
+                Edit::Resume => Lifecycle::Active,
+                Edit::End => Lifecycle::Ended,
+            };
+            assert_eq!(next.lifecycle, lifecycle);
+            if *edit == Edit::Resume && routine.lifecycle == Lifecycle::Paused {
+                // What it missed is over.
+                assert!(next.next.unwrap() > now);
+                met.insert("resumed");
+            }
+            after.push((next, now));
+        }
+        let Some(come) = routine.come(now) else {
+            assert!(routine.next.is_none_or(|at| at > now));
+            open.extend(after.into_iter().map(|(next, now)| (next, now, depth + 1)));
+            continue;
+        };
+        assert!(is_active && routine.next.unwrap() <= now);
+        let passed = match come {
+            Come::TooOld => unreachable!("a daily one always has a time in the last 7 days"),
+            Come::Start(start) => {
+                assert!((now - 7 * DAY..=now).contains(&start.planned));
+                assert!(
+                    routine.schedule.next(start.planned).unwrap() > now,
+                    "the latest"
+                );
+                assert_eq!(start.is_late, now - start.planned > MINUTE);
+                met.insert(if start.is_late { "late" } else { "in time" });
+                // No time starts twice.
+                let last = routine.last.as_ref();
+                assert!(last.is_none_or(|last| last.planned < start.planned));
+                let turn = Became::Turn {
+                    turn: turn("turn"),
+                    is_late: start.is_late,
+                };
+                let started = routine.passed(Some((start, turn)), now);
+                let paused = routine.refused(start, Refusal::BotSuspended, now);
+                assert_eq!(paused.lifecycle, Lifecycle::Active);
+                let archived = routine.refused(start, Refusal::BotArchived, now);
+                assert_eq!(archived.lifecycle, Lifecycle::Ended);
+                for next in [&started, &paused, &archived] {
+                    assert_eq!(next.last.as_ref().unwrap().planned, start.planned);
+                    assert!(next.come(now).is_none());
+                }
+                [started, paused, archived]
+            }
+        };
+        after.extend(passed.map(|next| (next, now)));
+        open.extend(after.into_iter().map(|(next, now)| (next, now, depth + 1)));
+    }
+    let all = ["in time", "late", "refused edit", "resumed"];
+    assert_eq!(met, BTreeSet::from(all));
+}
+
+/// A date of the year is too old after a week, and then nothing starts.
+#[test]
+fn a_time_that_was_missed_long_ago_starts_nothing() {
+    let day = 24 * 60 * 60 * 1000;
+    let schedule = json!({"minute": 0, "hour": 0, "dayOfMonth": 2, "month": 1, "tz": "UTC"});
+    let schedule: Schedule = serde_json::from_value(schedule).unwrap();
+    let (id, bot) = (ThreadId::new("r").unwrap(), BotId::new("bot").unwrap());
+    let prompt = Prompt::new("Report").unwrap();
+    let begin = 1_767_225_600_000;
+    let routine = Routine::new(id, bot, schedule, prompt, Authority::Owner, begin);
+    let at = routine.next.unwrap();
+    assert_eq!(at, begin + day);
+    assert!(matches!(routine.come(at + 7 * day), Some(Come::Start(_))));
+    let now = at + 7 * day + 1;
+    assert_eq!(routine.come(now), Some(Come::TooOld));
+    let next = routine.passed(None, now);
+    assert_eq!((next.next, next.last), (Some(at + 365 * day), None));
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {

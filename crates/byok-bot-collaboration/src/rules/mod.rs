@@ -42,7 +42,8 @@ pub use question::{
 pub use quote::{Forwarded, Quote, Said};
 pub use retention::{Answer, Receipt};
 pub use routine::{
-    Became, Edit, Lifecycle, OPEN_ROUTINES_MAX, OpenRoutines, Passed, Prompt, PromptError, Routine,
+    Became, Come, Edit, Lifecycle, OPEN_ROUTINES_MAX, OpenRoutines, Passed, Prompt, PromptError,
+    Routine, Start,
 };
 pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
