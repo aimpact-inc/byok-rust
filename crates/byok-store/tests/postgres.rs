@@ -142,7 +142,7 @@ async fn an_unknown_schema_is_refused_and_stays_unchanged() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(database.connect(), database.connect());
-    (first.unwrap(), second.unwrap());
+    first.and(second).unwrap();
 
     let sql = "UPDATE byok.format SET version = 99";
     control.batch_execute(sql).await.unwrap();

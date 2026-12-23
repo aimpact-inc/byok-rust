@@ -148,7 +148,13 @@ async fn enroll(
         let sql = "SELECT * FROM byok.devices
                    WHERE tenant = $1 AND product = $2 AND machine = $3 AND revoked IS NULL
                    FOR UPDATE";
-        let current = first(transaction, sql, &[&owner, &device.product, machine]).await?;
+        let values: Values<'_> = &[&owner, &device.product, machine];
+        let current = match first(transaction, sql, values).await? {
+            // The statement may have waited until its device was replaced, and does not see the new
+            // one. The next statement does.
+            None => first(transaction, sql, values).await?,
+            found => found,
+        };
         let current = current.as_ref().map(to_device).transpose()?;
         let digest = current.as_ref().map(enrollment.digest);
         if digest != enrollment.expected {

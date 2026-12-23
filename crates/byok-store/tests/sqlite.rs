@@ -133,13 +133,16 @@ async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_misses_no_message_of_concurrent_writers() {
     let dir = TempDir::new().unwrap();
-    contract::runs::one_stream(async || open(&dir)).await;
+    // Several connections to one file can wait for its lock until they give up.
+    let store = open(&dir);
+    contract::runs::one_stream(async || store.clone()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_run_comes_after_a_revocation() {
     let dir = TempDir::new().unwrap();
-    contract::runs::no_run_after_a_revocation(async || open(&dir)).await;
+    let store = open(&dir);
+    contract::runs::no_run_after_a_revocation(async || store.clone()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

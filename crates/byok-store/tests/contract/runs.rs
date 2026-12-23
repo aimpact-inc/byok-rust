@@ -603,6 +603,7 @@ pub async fn no_run_after_a_revocation<S: RunStore + 'static>(open: impl AsyncFn
         }
         let busy = run_id(&format!("r{round}-0-1"));
         while store.load_run(&owner, &busy).await.unwrap().is_none() {
+            assert!(writers.try_join_next().is_none(), "a writer gave up");
             tokio::task::yield_now().await;
         }
         let revocation = Revocation {
