@@ -72,19 +72,29 @@ impl Secrets for Files {
     }
 }
 
-fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
-    let settings = Settings {
+pub fn settings(url: &str) -> Settings {
+    Settings {
         server_url: url.to_owned(),
         product_id: PRODUCT.to_owned(),
         device_name: DeviceName::new("test \"device\"").unwrap(),
-    };
-    let secrets = Files {
+    }
+}
+
+fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
+    let settings = settings(url);
+    Identity::open(&lock(place), settings, Box::new(files(place, fault)))
+}
+
+fn lock(place: &Path) -> DeviceRoot {
+    DeviceRoot::open(&place.join("root")).unwrap()
+}
+
+fn files(place: &Path, fault: Option<Fault>) -> Files {
+    Files {
         directory: place.join("secrets"),
         fault,
         passed: AtomicUsize::new(0),
-    };
-    let root = DeviceRoot::open(&place.join("root")).unwrap();
-    Identity::open(&root, settings, Box::new(secrets))
+    }
 }
 
 pub struct Device(TempDir);
@@ -103,6 +113,18 @@ impl Device {
 
     pub fn root(&self) -> PathBuf {
         self.place().join("root")
+    }
+
+    pub fn lock(&self) -> DeviceRoot {
+        lock(&self.place())
+    }
+
+    pub fn secrets(&self) -> Files {
+        files(&self.place(), None)
+    }
+
+    pub fn secrets_with(&self, fault: Fault) -> Files {
+        files(&self.place(), Some(fault))
     }
 
     pub fn open(&self, url: &str) -> Identity {
