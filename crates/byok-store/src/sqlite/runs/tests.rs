@@ -2,10 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use super::SqliteStore;
-use crate::runs::{RunError, RunStore, execute, report, submit};
+use crate::runs::{RunError, RunStore, execute, forget, report, submit};
 use crate::testing::{self, Meter, Work, dump};
 use crate::{Applied, AttemptStore};
 use byok_kernel::attempt::{self, Report};
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Command, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, Lane, RunId, TenantId};
 use std::io::Write;
@@ -38,6 +39,7 @@ enum Step {
     Submit(String),
     Execute(String, Command),
     Report(String, attempt::Command),
+    Forget(String),
 }
 
 fn request(id: &str) -> Submission {
@@ -63,6 +65,17 @@ async fn take(store: &SqliteStore, step: Step, now: u64) -> Result<Applied, RunE
         }
         Step::Report(id, command) => {
             report(store, &tenant, &AttemptId::new(id).unwrap(), command, now).await
+        }
+        Step::Forget(id) => {
+            let id = RunId::new(id).unwrap();
+            let had = store.request(&tenant, &id).await?;
+            forget(store, &tenant, &id, Keep::DEFAULT, now).await?;
+            let is_gone = store.request(&tenant, &id).await? != had;
+            Ok(if is_gone {
+                Applied::Committed
+            } else {
+                Applied::Replayed
+            })
         }
     }
 }
@@ -119,6 +132,9 @@ fn completed() -> Report {
 fn readers() -> InstallationId {
     InstallationId::new("installation-2").unwrap()
 }
+
+/// Everything of a [`past`] ended before the period that is over at this time.
+const WEEK: u64 = 8 * 24 * 60 * 60 * 1000;
 
 /// How much the store has seen.
 #[derive(Clone, Copy)]
@@ -204,6 +220,8 @@ async fn costs(before: Past) -> Vec<(String, Work)> {
         (settle("queued-3.1", Report::Cancelled), 110),
         // The deadline of the runs that wait has passed.
         (wake("queued-4"), 2_000_000),
+        (Step::Forget("old-0".into()), WEEK),
+        (submission("old-0"), WEEK),
     ];
     for (step, now) in steps {
         let name = format!("{step:?}");
@@ -215,6 +233,9 @@ async fn costs(before: Past) -> Vec<(String, Work)> {
     let (work, due) = meter.measure(store.due(2_000_000, None, 2)).await;
     assert_eq!(due.unwrap().len(), 2);
     costs.push(("due".into(), work));
+    let (work, ended) = meter.measure(store.ended(WEEK, None, 2)).await;
+    assert_eq!(ended.unwrap().len(), 2);
+    costs.push(("ended".into(), work));
     let (work, next) = meter.measure(store.next_wake()).await;
     assert_eq!(next.unwrap(), Some(1_000_020));
     costs.push(("next_wake".into(), work));
@@ -273,7 +294,7 @@ async fn no_command_costs_more_after_ten_times_the_past() {
     }
 }
 
-/// Covers a retry, a successor, and a cancellation before and after a claim.
+/// Covers a retry, a successor, a cancellation before and after a claim, and a clean-up.
 fn story() -> Vec<(Step, u64)> {
     vec![
         (submission("a"), 0),
@@ -290,6 +311,8 @@ fn story() -> Vec<(Step, u64)> {
         (claim("c.1"), 140),
         (cancel("c"), 150),
         (settle("c.1", Report::Cancelled), 160),
+        (Step::Forget("a".into()), WEEK),
+        (Step::Forget("c".into()), WEEK),
     ]
 }
 

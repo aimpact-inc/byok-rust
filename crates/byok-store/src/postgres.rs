@@ -176,9 +176,9 @@ impl PostgresStore {
     /// schema with another format or another owner is refused and stays unchanged.
     ///
     /// The URL must say `sslmode=require` or `sslmode=disable`. With `require`, `tls` has to check
-    /// the certificate of the server. `disable` is for a server on the same machine. The mode
-    /// `prefer` is refused, also when it is only the default: a server that says that it has no TLS
-    /// would get the password and the data in the clear.
+    /// the certificate of the server, as `tokio-postgres-rustls` does. `disable` is for a server on
+    /// the same machine. The mode `prefer` is refused, also when it is only the default: a server
+    /// that says that it has no TLS would get the password and the data in the clear.
     ///
     /// The store keeps at most `connections` open, and one more that hears of the commits of other
     /// processes. They cannot go through a proxy that gives each transaction another session.
@@ -286,11 +286,12 @@ async fn deliver(
                        DO UPDATE SET last_seq = stream.last_seq + 1
                        RETURNING last_seq
                    )
-                   INSERT INTO byok.mailbox (tenant, installation, seq, body)
-                   SELECT $1, $2, last_seq, $3 FROM stream
+                   INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
+                   SELECT $1, $2, last_seq, $3, $4 FROM stream
                    RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
-        let body = serde_json::to_string(message)?;
-        one(transaction, sql, &[&tenant, &installation, &body]).await?;
+        let (attempt, body) = (message.attempt().as_str(), serde_json::to_string(message)?);
+        let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
+        one(transaction, sql, values).await?;
     }
     Ok(())
 }
@@ -344,5 +345,16 @@ impl AttemptStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let sql = "SELECT last_seq FROM byok.streams WHERE tenant = $1 AND installation = $2";
+        let names: Values<'_> = &[&tenant.as_str(), &installation.as_str()];
+        let row = self.row(sql, names).await?;
+        row.map_or(Ok(0), |row| unsigned(&row, "last_seq"))
     }
 }

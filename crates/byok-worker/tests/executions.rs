@@ -7,8 +7,8 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer,
-    Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
+    Declined, Executions, MOST_OUTPUT_BYTES, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE,
+    Refusal, Steer, Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
@@ -20,7 +20,7 @@ use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, TurnEnd,
+    Runtime, Session, SessionRef, StillRunning, ToolText, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use byok_wire::v9::lifecycle::DeclineCode;
@@ -205,6 +205,7 @@ impl Workspaces for Seams {
             prompt: prompt.into(),
             host_approves: false,
             time_limit: self.0.plan.time_limit,
+            result: None,
         })
     }
 
@@ -581,6 +582,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             reply: text.into(),
             usage,
             failure,
+            document: None,
         };
         Some(format!("{:?}", Some(turn)))
     };
@@ -669,6 +671,36 @@ async fn an_execution_fails_at_its_time_limit() {
     };
     let expected = Report::Failed {
         reason: "resource limit exceeded: maxDurationMs of 3000".into(),
+        retryable: false,
+    };
+    assert_eq!(report, &expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_execution_fails_at_its_output_limit() {
+    let mut device = Device::open(None, Plan::default()).await;
+    device.run().await;
+    let part = MOST_OUTPUT_BYTES / 8;
+    // A tool may read much more than the Host sees of it.
+    for _ in 0..10 {
+        let output = Some(ToolText::Whole("a".repeat(part)));
+        let ended = Event::ToolEnded {
+            call: "1".into(),
+            failed: false,
+            output,
+        };
+        device.script.event(ended).await;
+    }
+    for _ in 0..8 {
+        let delta = "a".repeat(part);
+        device.script.event(Event::Text { delta }).await;
+    }
+    let message = device.next().await;
+    let Message::Settle { report, .. } = &message else {
+        panic!("{message:?}")
+    };
+    let expected = Report::Failed {
+        reason: "resource limit exceeded: maxTaskOutputBytes of 67108864".into(),
         retryable: false,
     };
     assert_eq!(report, &expected);
