@@ -25,7 +25,6 @@ use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
 use byok_wire::v9::terminal::ResultDocument;
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::pin;
@@ -1105,25 +1104,7 @@ async fn run_worker(
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
     at.give(match end {
-        Some(TurnEnd::Completed) => {
-            let mut digest = Sha256::new();
-            {
-                let turn = lock(&turn);
-                digest.update(&turn.text);
-                if let Some(document) = &turn.document {
-                    digest.update(document.json().to_text());
-                }
-            }
-            let digest: String = digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
-                unreachable!("the digest is not empty")
-            };
-            Input::Completed { result: digest }.into()
-        }
+        Some(TurnEnd::Completed) => Input::Completed.into(),
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
