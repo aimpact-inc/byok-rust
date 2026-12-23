@@ -247,12 +247,18 @@ async fn a_config_file_answers_what_the_command_leaves_out() {
             let service = config(wrong, &service, "").await;
             assert_eq!(service.exit, 0, "{}", service.text);
         }
+        let service = ["run", "--as-service", "--of-another-version", "--root"];
+        let service = [&service[..], &[new.path().to_str().unwrap()]].concat();
+        assert_eq!(config(&own, &service, "").await.exit, 0);
+        let homeless = config(&place("https://a.example"), &["run", "--as-service"], "").await;
+        assert_eq!(homeless.exit, 2, "{}", homeless.text);
         let log = fs::read_to_string(new.path().join("service.log")).unwrap();
         let lines = log.lines().map(|line| line.split_once("Z ").unwrap().1);
         let lines: Vec<_> = lines.collect();
         assert!(lines[0].contains("not paired"), "{log}");
         assert!(lines[1].contains("stays stopped"), "{log}");
         assert!(lines[2].contains("unknown field `rot`"), "{log}");
+        assert!(lines[4].contains("service install"), "{log}");
         assert!(!new.path().join("service-starts").exists());
     }
 

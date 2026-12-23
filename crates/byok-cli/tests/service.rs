@@ -8,7 +8,7 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,7 +29,10 @@ impl Service {
 
     fn byok(&self, arguments: &[&str]) -> (i32, String) {
         let input = self.place.path().join("code");
-        let output = Command::new(env!("CARGO_BIN_EXE_byok"))
+        let link = self.place.path().join("byok");
+        // An update would move it.
+        let _ = symlink(env!("CARGO_BIN_EXE_byok"), &link);
+        let output = Command::new(link)
             .arg("--root")
             .arg(self.root())
             .arg("--key-file")
@@ -95,7 +98,31 @@ async fn systemd_keeps_the_device_running_until_it_may_rest() {
     let (exit, text) = service.byok(&["pair", &coordinator.server, "--product", PRODUCT]);
     assert_eq!(exit, 0, "{text}");
 
+    // systemd knows the name already, from a file that is not ours.
+    let foreign = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let foreign = foreign.join(".local/share/systemd/user");
+    fs::create_dir_all(&foreign).unwrap();
+    let foreign = foreign.join(format!("{NAME}.service"));
+    fs::write(&foreign, "[Service]\nExecStart=/bin/sleep 600\n").unwrap();
+    let (exit, text) = service.byok(&install);
+    fs::remove_file(&foreign).unwrap();
+    assert_eq!(exit, 1, "{text}");
+    assert!(text.contains("is not from byok"), "{text}");
+    let reload = ["--user", "daemon-reload"];
+    assert!(
+        Command::new("systemctl")
+            .args(reload)
+            .status()
+            .unwrap()
+            .success()
+    );
+
     service.service("install");
+    let unit = ["--user", "show", "--property=ExecStart", NAME];
+    let unit = Command::new("systemctl").args(unit).output().unwrap();
+    let unit = String::from_utf8(unit.stdout).unwrap();
+    let link = service.place.path().join("byok");
+    assert!(unit.contains(link.to_str().unwrap()), "{unit}");
     let first = service.until_running(1).await;
     let killed = Command::new("kill").args(["-KILL", &first]).status();
     assert!(killed.unwrap().success());
@@ -105,11 +132,19 @@ async fn systemd_keeps_the_device_running_until_it_may_rest() {
     service.service("start");
     assert_eq!(service.until_running(2).await, second);
 
+    // The next one waits, and a person does not have to.
+    let killed = Command::new("kill").args(["-KILL", &second]).status();
+    assert!(killed.unwrap().success());
+    let waits = || service.service("status").contains("It waits");
+    service.until("the device waits", waits).await;
+    service.service("start");
+    service.until_running(3).await;
+
     service.service("stop");
     assert!(service.log().contains(" stopping"), "{}", service.log());
     assert!(service.service("status").contains("Stopped"));
     service.service("restart");
-    service.until_running(3).await;
+    service.until_running(4).await;
 
     // Another start would not pair it again.
     service.service("stop");

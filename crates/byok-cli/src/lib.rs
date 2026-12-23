@@ -82,21 +82,15 @@ pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>
 /// The whole program. Call it before the process has a second thread, see
 /// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
 pub fn run(open_keys: OpenKeys) -> ExitCode {
-    let command = match Command::try_parse() {
-        Ok(command) => command,
+    let service = service::root_in(std::env::args_os());
+    let mut result = match Command::try_parse() {
+        Ok(command) => act(command, open_keys),
+        Err(_) if service.is_some() => {
+            let why = "this version of byok does not know the arguments of the service";
+            Err(Failure::new(Exit::Usage, why).hint("Run `byok service install` again"))
+        }
         Err(error) => return usage(&error),
     };
-    let service = match &command.action {
-        Action::Run(options) if options.as_service => command.place.root.clone(),
-        Action::Pair(_)
-        | Action::Status
-        | Action::Run(_)
-        | Action::Service(_)
-        | Action::Doctor(_)
-        | Action::Provider(_)
-        | Action::Unpair => None,
-    };
-    let mut result = act(command, open_keys);
     if let Some(root) = service {
         result = service::finish(&root, result);
     }
@@ -124,6 +118,7 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         Some(path) => Config::read(path)?,
         None => Config::default(),
     };
+    let service_root = root.clone();
     let given = [
         ("--config", &config_file),
         ("--root", &root),
@@ -164,6 +159,9 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
     match command.action {
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
+        Action::Run(options) if options.as_service && service_root.is_none() => {
+            Err(Failure::new(Exit::Usage, "--as-service needs --root"))
+        }
         Action::Run(options) => run::run(&options, &config, &root, open_keys),
         Action::Service(options) => service::act(options, &place, &config, open_keys),
         Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
