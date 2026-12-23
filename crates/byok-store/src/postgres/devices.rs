@@ -1,4 +1,4 @@
-use super::{PostgresStore, Values, begin, execute, first, one, signed};
+use super::{PostgresStore, Values, begin, commit, execute, first, one, signed};
 use crate::StoreError;
 use crate::adapter::backend;
 use crate::devices::{
@@ -195,7 +195,7 @@ impl PostgresStore {
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
         let enrolled = enroll(&transaction, enrollment, now).await?;
-        transaction.commit().await?;
+        commit(transaction).await?;
         Ok(enrolled)
     }
 }
@@ -219,7 +219,7 @@ impl DeviceStore for PostgresStore {
             &expires_at,
         ];
         let added = execute(&transaction, sql, values).await?;
-        transaction.commit().await?;
+        commit(transaction).await?;
         Ok(added == 1)
     }
 
@@ -261,7 +261,7 @@ impl DeviceStore for PostgresStore {
         let sql = "INSERT INTO byok.nonces (installation, nonce, expires_at) VALUES ($1, $2, $3)";
         let expires_at = signed(expires_at)?;
         one(&transaction, sql, &[&id.as_str(), &nonce, &expires_at]).await?;
-        Ok(transaction.commit().await?)
+        commit(transaction).await
     }
 
     async fn redeem_nonce(
@@ -284,7 +284,7 @@ impl DeviceStore for PostgresStore {
         if removed {
             put_token(&transaction, id, &token, now).await?;
         }
-        transaction.commit().await?;
+        commit(transaction).await?;
         Ok(removed)
     }
 
@@ -303,7 +303,7 @@ impl DeviceStore for PostgresStore {
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
         let found = revoke(&transaction, revocation).await?;
-        transaction.commit().await?;
+        commit(transaction).await?;
         self.news.tell(&revocation.tenant, &revocation.installation);
         Ok(found)
     }
@@ -327,7 +327,9 @@ impl DeviceStore for PostgresStore {
         let sql = "DELETE FROM byok.devices
                    WHERE tenant = $1 AND installation = $2 AND revoked IS NOT NULL";
         let (tenant, id) = (revocation.tenant.as_str(), revocation.installation.as_str());
-        self.rows(sql, &[&tenant, &id]).await?;
-        Ok(())
+        let mut client = self.client().await?;
+        let transaction = begin(&mut client).await?;
+        execute(&transaction, sql, &[&tenant, &id]).await?;
+        commit(transaction).await
     }
 }

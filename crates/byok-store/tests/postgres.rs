@@ -5,13 +5,28 @@
 
 mod contract;
 
+use async_trait::async_trait;
+use byok_kernel::run::{Change, Submission};
 use byok_kernel::{AgentId, InstallationId};
 use byok_store::actions::ActionStore;
 use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
-use byok_store::runs::{News, Place, RowChange, RowCheck, RunStore, submit, write_rows};
-use byok_store::{AttemptStore, PostgresStore, StoreError};
+use byok_store::runs::{
+    Join, JoinError, Joined, News, Place, RowChange, RowCheck, RunError, RunStore, Step, apply,
+    submit, write_rows,
+};
+use byok_store::{Applied, AttemptStore, PostgresStore, StoreError};
+use std::convert::Infallible;
+use std::error::Error;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
 
 async fn client(config: &Config) -> Client {
@@ -39,7 +54,7 @@ impl Database {
         }
         config.dbname(&name);
         let end = server.rfind('/').expect("the URL ends with /<database>");
-        let url = format!("{}/{name}", &server[..end]);
+        let url = format!("{}/{name}?sslmode=disable", &server[..end]);
         Self { config, url }
     }
 
@@ -191,6 +206,206 @@ async fn an_unknown_schema_is_refused_and_stays_unchanged() {
     );
 }
 
+/// Sees whether the content of a task gets into the log at any level.
+struct Watch;
+
+const CONTENT: &str = "what-the-user-wrote";
+static WATCH: Watch = Watch;
+static PARAMETERS: AtomicBool = AtomicBool::new(false);
+static LEAKED: AtomicBool = AtomicBool::new(false);
+
+impl log::Log for Watch {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let line = record.args().to_string();
+        PARAMETERS.fetch_or(line.contains("with parameters"), Relaxed);
+        LEAKED.fetch_or(line.contains(CONTENT), Relaxed);
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn the_content_of_a_task_stays_out_of_the_log() {
+    let database = Database::new("log").await;
+    let store = database.open().await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    log::set_logger(&WATCH).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let submission = contract::runs::submission("r");
+    submit(&store, &tenant, submission.clone(), CONTENT.into(), 0)
+        .await
+        .unwrap();
+    let request = store.request(&tenant, &submission.id).await.unwrap();
+    assert_eq!(request.unwrap(), CONTENT);
+    assert!(PARAMETERS.load(Relaxed) && !LEAKED.load(Relaxed));
+}
+
+/// Stands between a store and its database.
+struct Proxy {
+    url: String,
+    /// The next answer to a COMMIT gets lost, together with its connection.
+    cut: Arc<AtomicBool>,
+    /// While somebody holds it, no new connection gets through.
+    gate: Arc<Mutex<()>>,
+}
+
+async fn proxy(database: &Database) -> Proxy {
+    let config = &database.config;
+    let (Host::Tcp(host), port) = (&config.get_hosts()[0], config.get_ports()[0]) else {
+        panic!("the test needs a TCP address");
+    };
+    let server = format!("{host}:{port}");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
+    write!(url, " port={port} dbname={}", config.get_dbname().unwrap()).unwrap();
+    if let Some(user) = config.get_user() {
+        write!(url, " user='{user}'").unwrap();
+    }
+    if let Some(password) = config.get_password() {
+        write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
+    }
+    let (cut, gate) = (Arc::<AtomicBool>::default(), Arc::<Mutex<()>>::default());
+    let (cuts, open) = (Arc::clone(&cut), Arc::clone(&gate));
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            drop(open.lock().await);
+            let server = TcpStream::connect(&server).await.unwrap();
+            let cut = Arc::clone(&cuts);
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let answers =
+                    tokio::spawn(
+                        async move { tokio::io::copy(&mut from_server, &mut to_client).await },
+                    );
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(length @ 1..) = from_client.read(&mut buffer).await {
+                    let commits = buffer[..length].windows(7).any(|part| part == b"COMMIT\0");
+                    if commits && cut.swap(false, Relaxed) {
+                        answers.abort();
+                        _ = answers.await;
+                        to_server.write_all(&buffer[..length]).await.unwrap();
+                        // The server ends the session after it carried out what it got.
+                        to_server.shutdown().await.unwrap();
+                        return;
+                    }
+                    if to_server.write_all(&buffer[..length]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Proxy { url, cut, gate }
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_lost_answer_to_a_commit_is_not_taken_for_a_failure() {
+    let database = Database::new("lost_answer").await;
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+
+    let submission = contract::runs::submission("r");
+    proxy.cut.store(true, Relaxed);
+    let lost = submit(&store, &tenant, submission.clone(), "".into(), 0).await;
+    let uncertain = matches!(lost, Err(RunError::Store(StoreError::Uncertain(_))));
+    assert!(uncertain, "{lost:?}");
+    let again = submit(&store, &tenant, submission, "".into(), 0).await;
+    assert_eq!(again.unwrap(), Applied::Replayed);
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_url_must_choose_and_stays_secret() {
+    for url in [
+        "postgresql+asyncpg://u:SECRET@127.0.0.1/db",
+        "u:SECRET@127.0.0.1/db",
+        "postgresql://u:SECRET@127.0.0.1/db",
+        "postgresql://u:SECRET@127.0.0.1/db?sslmode=prefer",
+    ] {
+        let error = PostgresStore::connect(url, NoTls, 1).await.unwrap_err();
+        let shown = format!("{error} {error:?} {:?}", error.source());
+        assert!(shown.contains("the URL of the database"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{url}");
+    }
+}
+
+/// Submits another run in the same commit.
+struct With(Submission);
+
+#[async_trait]
+impl Join for With {
+    type Refusal = Infallible;
+
+    async fn join(&self, _: &Change) -> Result<Joined, JoinError<Infallible>> {
+        Ok(Joined {
+            submissions: vec![(self.0.clone(), "".into())],
+            ..Joined::default()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn commits_of_the_same_queues_do_not_wait_for_each_other_in_a_circle() {
+    let database = Database::new("circle").await;
+    let store = PostgresStore::connect(&database.url, NoTls, 24)
+        .await
+        .unwrap();
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    let mut writers = JoinSet::new();
+    for number in 0..24 {
+        let (store, tenant) = (store.clone(), tenant.clone());
+        writers.spawn(async move {
+            let run = |agent: usize| {
+                let mut submission = contract::runs::submission(&format!("{number}-{agent}"));
+                submission.agent = AgentId::new(agent.to_string()).unwrap();
+                submission
+            };
+            let step = Step::Submit(run(number % 2), "".into());
+            let with = With(run(1 - number % 2));
+            apply(&store, &tenant, step, 0, &with).await.unwrap()
+        });
+    }
+    assert_eq!(writers.join_all().await, [Applied::Committed; 24]);
+    drop(store);
+    let control = database.control().await;
+    alone(&control).await;
+    let sql = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()";
+    assert_eq!(
+        control.query_one(sql, &[]).await.unwrap().get::<_, i64>(0),
+        0
+    );
+}
+
+/// Waits until all other sessions ended. A session reports its numbers when it ends.
+async fn alone(control: &Client) {
+    let others = "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND backend_type = 'client backend'";
+    while control
+        .query_one(others, &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        > 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Counts the rows that some runs read in a store with this many old rows in each table.
 async fn rows_read(name: &str, old: u32) -> i64 {
     let database = Database::new(name).await;
@@ -243,19 +458,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     reads().await;
     contract::runs::lanes(async || store.clone()).await;
     drop(store);
-    // A session reports its numbers when it ends.
-    let others = "SELECT count(*) FROM pg_stat_activity
-                  WHERE datname = current_database() AND pid <> pg_backend_pid()
-                    AND backend_type = 'client backend'";
-    while control
-        .query_one(others, &[])
-        .await
-        .unwrap()
-        .get::<_, i64>(0)
-        > 0
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    alone(&control).await;
     let sql = "SELECT ((SELECT sum(seq_tup_read) FROM pg_stat_user_tables)
                      + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes))::BIGINT";
     control.query_one(sql, &[]).await.unwrap().get(0)
@@ -411,16 +614,14 @@ const OTHER_RUN: &str = "BYOK_TEST_OTHER_RUN";
 #[ignore = "needs BYOK_POSTGRES_URL"]
 async fn a_listener_hears_another_process_also_after_a_lost_connection() {
     let database = Database::new("news").await;
-    let store = database.open().await;
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
     let (tenant, id) = (contract::tenant("a"), contract::installation());
     contract::register::register(&store, &tenant, &id).await;
     let control = database.control().await;
-    let listening = async || {
-        let sql = "SELECT pid FROM pg_stat_activity
-                   WHERE datname = current_database() AND query = 'LISTEN byok'";
-        let row = control.query_opt(sql, &[]).await.unwrap();
-        row.map(|row| row.get::<_, i32>(0))
-    };
+    let sql = "SELECT pid FROM pg_stat_activity
+               WHERE datname = current_database() AND query = 'LISTEN byok'";
+    let listener: i32 = control.query_one(sql, &[]).await.unwrap().get(0);
     let submit_elsewhere = |run: &str| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "another_process"])
@@ -442,20 +643,14 @@ async fn a_listener_hears_another_process_also_after_a_lost_connection() {
     assert_eq!(heard(news).await, 1);
 
     let news = store.listen(&tenant, &id).await.unwrap();
-    let lost = listening().await.unwrap();
+    let closed = proxy.gate.lock().await;
     let sql = "SELECT pg_terminate_backend($1)";
-    control.execute(sql, &[&lost]).await.unwrap();
+    control.execute(sql, &[&listener]).await.unwrap();
     submit_elsewhere("second");
-    assert_eq!(
-        listening().await,
-        None,
-        "it committed too late for this test"
-    );
+    drop(closed);
     assert_eq!(heard(news).await, 2);
 
-    while listening().await.is_none() {
-        tokio::task::yield_now().await;
-    }
+    // Whatever ended the last wait, the new connection listens now.
     let news = store.listen(&tenant, &id).await.unwrap();
     submit_elsewhere("third");
     assert_eq!(heard(news).await, 3);

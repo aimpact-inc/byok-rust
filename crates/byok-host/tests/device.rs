@@ -4,23 +4,31 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::executions::Unacknowledged;
+use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, Secrets, Settings};
-use byok_device::mailbox::{Answer, Connection, Halt, Incoming, Post, Receiver};
-use byok_kernel::InstallationId;
+use byok_device::mailbox::{Answer, Connection, Halt, Incoming, Receiver};
+use byok_device::providers::Providers;
+use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
+use byok_device::workspaces::AgentWorkspaces;
+use byok_kernel::{Executor, InstallationId};
 use byok_platform::key_store::KeyStoreError;
-use byok_store::SqliteMailbox;
+use byok_runtime::testing::ScriptedRuntime;
+use byok_runtime::{Descriptor, Runtime as _};
+use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::{Envelope, List, MessageType};
-use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::server::Coordinator;
-use support::{PRODUCT, message, tenant};
+use support::{PRODUCT, tenant};
 use tokio::task::JoinHandle;
 
 /// Stands in for the key store of the system.
@@ -43,54 +51,46 @@ impl Secrets for Memory {
     }
 }
 
-/// Finishes every task at once.
-struct Worker {
-    device: String,
-    post: Mutex<Option<Post>>,
+/// The agent of every offer. It repeats its instruction.
+fn pi() -> Candidate {
+    Candidate {
+        runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            id: Executor::new("pi").unwrap(),
+            ..ScriptedRuntime::plain().descriptor().clone()
+        })),
+        executable: None,
+    }
+}
+
+/// The receiver of a device, and what the Host answered it.
+struct Watched {
+    tasks: Tasks,
     answers: Mutex<Vec<(MessageType, Answer)>>,
 }
 
 #[async_trait]
-impl Receiver for Worker {
+impl Receiver for Watched {
     async fn take(&self, incoming: Incoming) -> Result<(), Unacknowledged> {
-        let Incoming::Message { envelope, .. } = incoming else {
-            panic!("{incoming:?}")
-        };
-        assert_eq!(envelope.message_type(), MessageType::TaskOffer);
-        let task = envelope.task_id().unwrap();
-        let first = envelope.seq().unwrap() as u8 * 10;
-        let complete = json!({ "summary": "done", "sessionRef": "session-1" });
-        for (number, kind, payload) in [
-            (first, "task.claim", json!({ "deviceId": self.device })),
-            (first + 1, "task.started", json!({})),
-            (first + 2, "task.complete", complete),
-        ] {
-            let report = message(number, kind, task, payload).to_string();
-            self.post
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .send(report)
-                .unwrap();
-        }
-        Ok(())
+        self.tasks.take(incoming).await
     }
 
     fn answered(&self, message: &Envelope, answer: Answer) {
-        let answer = (message.message_type(), answer);
-        self.answers.lock().unwrap().push(answer);
+        let named = (message.message_type(), answer);
+        self.answers.lock().unwrap().push(named);
+        self.tasks.answered(message, answer);
     }
 }
 
-/// Exchanges messages until the Host ends it.
+/// Works until the Host ends it.
 async fn run(
     identity: &Arc<Identity>,
+    root: DeviceRoot,
     place: &Path,
-) -> (String, String, Arc<Worker>, JoinHandle<Halt>) {
+) -> (String, String, Arc<Watched>, JoinHandle<Halt>) {
+    let capabilities = CAPABILITIES.map(str::to_owned).to_vec();
     let introduction = Introduction {
-        capabilities: List::new(vec![]).unwrap(),
-        client_version: None,
+        capabilities: List::new(capabilities).unwrap(),
+        client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: Inventory::new(vec![]).unwrap(),
         runtime_unavailable: None,
         configured_toolsets: None,
@@ -99,15 +99,22 @@ async fn run(
     let file = transport.mailbox_file();
     let store = SqliteMailbox::open(&place.join(&file)).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
-    let id = identity.installation().unwrap().device_id;
-    let worker = Arc::new(Worker {
-        device: id.as_str().to_owned(),
-        post: Mutex::new(Some(post)),
+    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
+    let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
+    let homes = root.recover().await;
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
+    let journal = SqliteJournal::open(&place.join(transport.journal_file())).unwrap();
+    let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
+    let receiver = Arc::new(Watched {
+        tasks: Tasks::new(executions.await.unwrap(), outbox),
         answers: Mutex::default(),
     });
-    let receiver = worker.clone();
+    let id = identity.installation().unwrap().device_id;
+    let watched = receiver.clone();
     let running = tokio::spawn(async move { connection.run(&transport, receiver).await });
-    (id.as_str().to_owned(), file, worker, running)
+    (id.as_str().to_owned(), file, watched, running)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,7 +137,8 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     // The second pairing starts with a cursor of its own.
     for round in ["old", "new"] {
         identity.pair(&host.code("a").await).await.unwrap();
-        let (id, file, worker, running) = run(&identity, &place).await;
+        let work = DeviceRoot::open(&place.join(round)).unwrap();
+        let (id, file, worker, running) = run(&identity, work, &place).await;
         files.push(file);
         // The second task arrives after the first access token expired.
         for task in ["first", "second"] {
@@ -139,13 +147,17 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
             coordinator.completed(&format!("{run}.1")).await;
             tokio::time::sleep(Duration::from_millis(2_500)).await;
         }
-        let answers = worker.answers.lock().unwrap().clone();
-        assert_eq!(answers.len(), 6);
-        assert!(
-            answers
-                .iter()
-                .all(|(_, answer)| *answer == Answer::Accepted)
-        );
+        let mut answers = worker.answers.lock().unwrap().clone();
+        // How many messages the progress takes depends on the time.
+        answers.dedup();
+        let task = [
+            MessageType::TaskClaim,
+            MessageType::TaskStarted,
+            MessageType::TaskProgress,
+            MessageType::TaskComplete,
+        ];
+        let accepted = task.map(|kind| (kind, Answer::Accepted));
+        assert_eq!(answers, accepted.repeat(2));
 
         let installation = InstallationId::new(&*id).unwrap();
         assert!(host.app.revoke(&tenant("a"), &installation).await.unwrap());

@@ -37,15 +37,39 @@ fn to_queue(row: &Row) -> Result<Versioned<Queue>, StoreError> {
     })
 }
 
+/// The columns of a queue after the tenant.
+fn columns(key: &QueueKey) -> [&str; 3] {
+    [
+        key.installation.as_str(),
+        key.agent.as_str(),
+        lane(&key.home),
+    ]
+}
+
+/// Commits that change the same queues take their locks in the same order. Several changes of one
+/// queue keep theirs.
+async fn write_queues(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    writes: &[RunChange],
+) -> Result<(), StoreError> {
+    let mut changes: Vec<_> = writes
+        .iter()
+        .filter_map(|write| Some((write, write.change().queue.as_ref()?)))
+        .collect();
+    changes.sort_by(|(a, _), (b, _)| columns(a.queue_key()).cmp(&columns(b.queue_key())));
+    for (write, queue) in changes {
+        put_queue(transaction, tenant, write, queue).await?;
+    }
+    Ok(())
+}
+
 async fn write_runs(
     transaction: &Transaction<'_>,
     tenant: &str,
     write: &RunChange,
 ) -> Result<(), StoreError> {
     let change = write.change();
-    if let Some(queue) = &change.queue {
-        put_queue(transaction, tenant, write, queue).await?;
-    }
     for run in &change.runs {
         put_run(transaction, tenant, run, write.request()).await?;
     }
@@ -65,8 +89,8 @@ async fn put_queue(
     queue: &Queue,
 ) -> Result<(), StoreError> {
     let key = write.queue_key();
-    let (installation, agent) = (key.installation.as_str(), key.agent.as_str());
-    let (lane, last) = (lane(&key.home), signed(queue.last)?);
+    let [installation, agent, lane] = columns(key);
+    let last = signed(queue.last)?;
     let holder = queue.holder.as_ref().map(RunId::as_str);
     match write.expected_queue() {
         None => {
@@ -112,8 +136,7 @@ async fn put_run(
         return one(transaction, sql, &[&tenant, &id, &queued_at, &wake, &body]).await;
     };
     let key = run.submission().queue_key();
-    let (installation, agent) = (key.installation.as_str(), key.agent.as_str());
-    let lane = lane(&key.home);
+    let [installation, agent, lane] = columns(&key);
     let sql = "INSERT INTO byok.runs
                    (tenant, id, installation, agent, lane, queued_at, wake, body)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING";
@@ -231,8 +254,8 @@ impl RunStore for PostgresStore {
         tenant: &TenantId,
         key: &QueueKey,
     ) -> Result<Option<Versioned<Queue>>, StoreError> {
-        let (installation, agent) = (key.installation.as_str(), key.agent.as_str());
-        let values: Values<'_> = &[&tenant.as_str(), &installation, &agent, &lane(&key.home)];
+        let [installation, agent, lane] = columns(key);
+        let values: Values<'_> = &[&tenant.as_str(), &installation, &agent, &lane];
         let row = self.row(QUEUE, values).await?;
         row.as_ref().map(to_queue).transpose()
     }
@@ -257,11 +280,12 @@ impl RunStore for PostgresStore {
         };
         let run = to_run(&run)?;
         let key = run.submission().queue_key();
-        let (installation, agent) = (key.installation.as_str(), key.agent.as_str());
-        let values: Values<'_> = &[&tenant, &installation, &agent, &lane(&key.home)];
+        let [installation, agent, lane] = columns(&key);
+        let values: Values<'_> = &[&tenant, &installation, &agent, &lane];
         // A run is created together with its queue.
-        let statement = transaction.prepare_cached(QUEUE).await?;
-        let queue = to_queue(&transaction.query_one(&statement, values).await?)?;
+        let Some(queue) = first(&transaction, QUEUE, values).await? else {
+            return Err(StoreError::Backend("a run has no queue".into()));
+        };
         let next = first(&transaction, NEXT, values).await?;
         let attempt = match attempt.cloned().or_else(|| run.attempt()) {
             Some(id) => first(&transaction, ATTEMPT, &[&tenant, &id.as_str()]).await?,
@@ -269,7 +293,7 @@ impl RunStore for PostgresStore {
         };
         Ok(Some(Scope {
             run,
-            queue,
+            queue: to_queue(&queue)?,
             attempt: attempt.as_ref().map(to_attempt).transpose()?,
             next: next.as_ref().map(to_run).transpose()?,
         }))
@@ -278,6 +302,7 @@ impl RunStore for PostgresStore {
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
+        write_queues(&transaction, tenant.as_str(), commit.runs()).await?;
         for change in commit.runs() {
             write_runs(&transaction, tenant.as_str(), change).await?;
         }
@@ -298,7 +323,7 @@ impl RunStore for PostgresStore {
             )
             .await?;
         }
-        transaction.commit().await?;
+        super::commit(transaction).await?;
         for change in commit.runs() {
             if !change.change().messages.is_empty() {
                 self.news.tell(tenant, change.installation());

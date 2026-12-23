@@ -16,6 +16,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
 
 /// What a runtime can do. The device reads this; it never compares runtime names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,12 +156,15 @@ impl fmt::Debug for McpServer {
 
 /// A provider key on its way into the worker. It must not reach an environment, an argument list,
 /// a file or a log.
+///
+/// Every copy wipes its memory at its end. That does not reach what a library keeps while the key
+/// passes through it, such as a parser, a buffered stream or the client of an agent.
 #[derive(Clone)]
-pub struct ProviderKey(String);
+pub struct ProviderKey(Zeroizing<String>);
 
 impl ProviderKey {
     pub fn new(secret: String) -> Self {
-        Self(secret)
+        Self(Zeroizing::new(secret))
     }
 
     pub fn expose(&self) -> &str {

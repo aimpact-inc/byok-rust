@@ -13,6 +13,7 @@ use byok_wire::v9::lifecycle::{Decline, Started, SteerRefusalReason};
 use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
 use byok_wire::v9::offer::SessionSelection;
 use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
+use byok_wire::v9::split::Output as Outgoing;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, PlainCancelled, ResultDocument, TaskFailure,
 };
@@ -582,6 +583,83 @@ fn read(message_type: &str, payload: &str) -> Payload {
     Envelope::decode(&line).unwrap().typed().unwrap()
 }
 
+/// The rows are those of `sealed-plain-codes.test.ts` of the TypeScript SDK.
+#[test]
+fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {
+    const OBSERVED: &str = r#""preparedObservation":{"requestDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","initialPromptTokens":1,"maxPromptTokens":1}"#;
+    let observed = format!(r#"{{"reason":"sealed_key_unavailable","retryable":false,{OBSERVED}}}"#);
+    let blob = r#"{"blobRef":{"blobId":"b","contentHash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":1,"contentType":"text/plain"},"name":"a","contentType":"text/plain"}"#;
+    for (message_type, payload, expected) in [
+        (
+            "task.fail",
+            r#"{"reason":"daemon_interrupted","retryable":false}"#,
+            "plain",
+        ),
+        (
+            "task.fail",
+            r#"{"reason":"sealed_key_unavailable","retryable":false}"#,
+            "plain",
+        ),
+        ("task.fail", r#"{"reason":"tool crashed"}"#, "reason"),
+        (
+            "task.fail",
+            r#"{"reason":"sealed_key_unavailable: no key"}"#,
+            "reason",
+        ),
+        ("task.fail", r#"{"reason":"sealed_open_failed"}"#, "reason"),
+        ("task.fail", &observed, "reason"),
+        (
+            "task.decline",
+            r#"{"code":"sealed_open_failed","reason":"sealed_open_failed","retryable":false}"#,
+            "plain",
+        ),
+        ("task.decline", r#"{"reason":"busy"}"#, "reason"),
+        (
+            "task.decline",
+            r#"{"reason":"sealed_open_failed"}"#,
+            "reason",
+        ),
+        ("task.cancelled", "{}", "plain"),
+        ("task.cancelled", r#"{"reason":"operator"}"#, "reason"),
+        (
+            "task.cancelled",
+            r#"{"reason":"daemon_interrupted"}"#,
+            "reason",
+        ),
+        (
+            "task.complete",
+            r#"{"executor":{"id":"a"},"sessionRef":"s","summary":"s","finalMessage":"m"}"#,
+            "summary finalMessage",
+        ),
+        ("task.progress", r#"{"seq":1,"events":[]}"#, "events"),
+        (
+            "task.await_approval",
+            r#"{"approvalId":"a","summary":"ok?"}"#,
+            "summary",
+        ),
+        (
+            "task.claim",
+            r#"{"deviceId":"device-1","executor":{"id":"a"}}"#,
+            "plain",
+        ),
+        ("task.started", "{}", "plain"),
+        ("task.artifact", blob, "refused"),
+    ] {
+        let split = match read(message_type, payload).into_output() {
+            Some(Outgoing::Plain(sent)) => {
+                assert_eq!(sent, read(message_type, payload));
+                "plain".to_owned()
+            }
+            Some(Outgoing::Split(split)) => {
+                let moved: Vec<&str> = split.content.iter().map(|(name, _)| name).collect();
+                moved.join(" ")
+            }
+            None => "refused".to_owned(),
+        };
+        assert_eq!(split, expected, "{message_type} {payload}");
+    }
+}
+
 #[test]
 fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
     let known = DeclineCode::new("not_found").unwrap();
@@ -601,6 +679,23 @@ fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
     };
     assert_eq!(failure.class().as_str(), "gpu_lost");
     assert!(failure.object().fields().get("retryAfter").is_some());
+}
+
+#[test]
+fn a_steer_refusal_has_the_id_that_belongs_to_its_steer() {
+    let envelopes = ENVELOPES
+        .lines()
+        .map(|line| Envelope::decode(line).unwrap());
+    let refusals = envelopes.filter(|e| e.message_type() == MessageType::TaskSteerRefused);
+    let mut checked = 0;
+    for envelope in refusals {
+        let Payload::TaskSteerRefused(refusal) = envelope.typed().unwrap() else {
+            panic!("a steer refusal reads as something else")
+        };
+        assert_eq!(refusal.envelope_id(), envelope.id());
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
 }
 
 #[test]
