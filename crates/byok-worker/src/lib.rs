@@ -195,11 +195,14 @@ async fn session(
         None
     };
 
-    let mut redactor = Redactor::new(provider_key.clone());
+    let mut redactor = Redactor::new(provider_key.as_ref(), &launch.mcp_servers);
     let opening = async {
         let runtime = find(&drivers, &launch)?;
         let gate = launch.tool_gate.then(|| {
-            let (questions, redactor) = (gate.clone(), Redactor::new(provider_key.clone()));
+            let (questions, redactor) = (
+                gate.clone(),
+                Redactor::new(provider_key.as_ref(), &launch.mcp_servers),
+            );
             Arc::new(DeviceGate {
                 questions,
                 redactor,
