@@ -23,10 +23,14 @@ async-trait.workspace = true
 byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+image.workspace = true
 oar.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+unicode-normalization.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
