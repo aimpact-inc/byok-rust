@@ -253,7 +253,6 @@ fn no_token(error: IdentityError) -> Lost {
         IdentityError::Status { retry_after, .. } => unavailable(error, retry_after),
         IdentityError::Http(_)
         | IdentityError::Answer(_)
-        | IdentityError::Root(_)
         | IdentityError::Slot(_)
         | IdentityError::KeyStore(_)
         | IdentityError::Random

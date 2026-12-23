@@ -10,8 +10,15 @@ const END: &str = "end";
 pub(super) struct Record {
     pub owner: Identity,
     pub root: Identity,
-    /// `None` when the file is damaged. Its name still tells the rest.
-    pub seen: Option<Vec<Seen>>,
+    pub seen: Result<Vec<Seen>, Unseen>,
+}
+
+/// Why a file does not tell who belonged to the tree. Its name still tells the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unseen {
+    Damaged,
+    /// It may be readable later.
+    Unread(String),
 }
 
 impl Record {
@@ -114,11 +121,13 @@ impl Records {
                 _ => continue,
             };
             let seen = match fs::read(&path) {
-                Ok(text) => std::str::from_utf8(&text).ok().and_then(parse),
+                Ok(text) => std::str::from_utf8(&text)
+                    .ok()
+                    .and_then(parse)
+                    .ok_or(Unseen::Damaged),
                 // Its owner has just proven the tree ended.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                // It may be readable later, so this does not mean that it is damaged.
-                Err(error) => return Err(error),
+                Err(error) => Err(Unseen::Unread(error.to_string())),
             };
             records.push(Record { owner, root, seen });
         }

@@ -6,6 +6,7 @@ mod support;
 use async_trait::async_trait;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::Unacknowledged;
+use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, Secrets, Settings};
 use byok_device::mailbox::{Answer, Connection, Halt, Incoming, Post, Receiver};
 use byok_kernel::InstallationId;
@@ -122,7 +123,8 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
         device_name: DeviceName::new("device").unwrap(),
     };
     let secrets = Box::<Memory>::default();
-    let identity = Arc::new(Identity::open(&place.join("root"), settings, secrets).unwrap());
+    let root = DeviceRoot::open(&place.join("root")).unwrap();
+    let identity = Arc::new(Identity::open(&root, settings, secrets).unwrap());
 
     let mut files = Vec::new();
     // The second pairing starts with a cursor of its own.
