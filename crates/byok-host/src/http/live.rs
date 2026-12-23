@@ -32,6 +32,9 @@ const WAITING_BYTES: usize = 1024 * 1024;
 const LOOK_MS: u64 = 5_000;
 /// How long a stream goes on after the product ended its login.
 const LOGIN_MS: u64 = 30_000;
+/// After so long without a message, and at most [`LOOK_MS`] more, a stream sends a comment. A proxy
+/// can cut a connection that it thinks is dead.
+const BEAT_MS: u64 = 15_000;
 
 /// The runs that somebody looks at in this process.
 #[derive(Clone, Default)]
@@ -157,11 +160,26 @@ pub struct Watch {
     live: Live,
     key: (TenantId, RunId),
     waiting: Arc<Mutex<Waiting>>,
-    shown: Option<Run>,
-    /// Read, and not shown yet.
-    read: Option<Run>,
+    /// The last state that was read.
+    run: Run,
+    shown: Shown,
     /// The first of them to end tells that the last read is out of date.
     stale: Option<[News; 2]>,
+}
+
+enum Turn {
+    Seen(Seen),
+    Quiet,
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    /// The first state is still to come, and goes before every message.
+    Nothing,
+    /// The messages that came before the last read go before its state.
+    Before,
+    Last,
 }
 
 impl fmt::Debug for Watch {
@@ -186,44 +204,47 @@ impl Watch {
     /// Nothing after the end of the run. The caller may drop a call that waits, and call again.
     pub async fn next(&mut self) -> Result<Option<Seen>, StoreError> {
         loop {
-            // What came before the state was read belongs before it.
-            if let Some(seen) = lock(&self.waiting).pop() {
-                return Ok(Some(seen));
-            }
-            if let Some(run) = self.read.take() {
-                self.shown = Some(run.clone());
-                return Ok(Some(Seen::Run(Box::new(run))));
-            }
-            if self
-                .shown
-                .as_ref()
-                .is_some_and(|run| run.conclusion().is_some())
-            {
-                return Ok(None);
-            }
-            if self.stale.is_some() {
-                self.wait().await;
-            } else {
-                self.look().await?;
+            match self.turn().await? {
+                Turn::Seen(seen) => return Ok(Some(seen)),
+                Turn::Quiet => {}
+                Turn::End => return Ok(None),
             }
         }
     }
 
+    /// One look or one wait of at most [`LOOK_MS`].
+    async fn turn(&mut self) -> Result<Turn, StoreError> {
+        if self.shown == Shown::Last && self.run.conclusion().is_some() {
+            return Ok(Turn::End);
+        }
+        if self.shown != Shown::Nothing
+            && let Some(seen) = lock(&self.waiting).pop()
+        {
+            return Ok(Turn::Seen(seen));
+        }
+        if self.shown != Shown::Last {
+            self.shown = Shown::Last;
+            return Ok(Turn::Seen(Seen::Run(Box::new(self.run.clone()))));
+        }
+        if self.stale.is_some() {
+            self.wait().await;
+        } else {
+            self.look().await?;
+        }
+        Ok(Turn::Quiet)
+    }
+
     async fn look(&mut self) -> Result<(), StoreError> {
         let (tenant, run) = &self.key;
-        let before = match &self.shown {
-            Some(run) => run.clone(),
-            None => {
-                let run = self.store.load_run(tenant, run).await?;
-                run.ok_or_else(|| StoreError::Backend("a watched run is gone".into()))?
-            }
-        };
         // The order matters: news after the read must end the wait.
         lock(&self.waiting).changed = false;
-        let installation = &before.submission().installation;
+        let installation = &self.run.submission().installation;
         let news = self.store.listen(tenant, installation).await?;
         let read = self.store.load_run(tenant, run).await?;
-        self.read = read.filter(|run| self.shown.as_ref() != Some(run));
+        if let Some(run) = read.filter(|run| *run != self.run) {
+            self.run = run;
+            self.shown = Shown::Before;
+        }
         let environment = self.environment.clone();
         let sleep = Box::pin(async move { environment.sleep(LOOK_MS).await });
         self.stale = Some([news, sleep]);
@@ -260,10 +281,10 @@ impl Watch {
 impl App {
     /// Looks at a run of this tenant, if there is one.
     pub async fn watch(&self, tenant: &TenantId, run: &RunId) -> Result<Option<Watch>, StoreError> {
-        if self.runs.store.load_run(tenant, run).await?.is_none() {
+        let Some(run) = self.runs.store.load_run(tenant, run).await? else {
             return Ok(None);
-        }
-        let key = (tenant.clone(), run.clone());
+        };
+        let key = (tenant.clone(), run.id().clone());
         let waiting = Arc::<Mutex<Waiting>>::default();
         let mut watched = lock(&self.live.0);
         watched
@@ -277,8 +298,8 @@ impl App {
             live: self.live.clone(),
             key,
             waiting,
-            shown: None,
-            read: None,
+            run,
+            shown: Shown::Nothing,
             stale: None,
         }))
     }
@@ -299,6 +320,7 @@ impl App {
             request: parts.clone(),
             login: self.login.clone(),
             checked: self.environment.now(),
+            sent: self.environment.now(),
         };
         Ok(events(stream, self.environment.clone()))
     }
@@ -310,22 +332,36 @@ struct Stream {
     login: Arc<dyn Login>,
     /// When the login was still good.
     checked: u64,
+    /// When the last bytes went out.
+    sent: u64,
 }
 
 #[async_trait]
 impl Chunks for Stream {
     async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
-        let Some(seen) = self.watch.next().await? else {
-            return Ok(None);
-        };
-        let now = self.watch.environment.now();
-        if now >= self.checked + LOGIN_MS {
-            let owner = self.login.owner(&self.request).await?;
-            if owner.is_none_or(|owner| owner.tenant != self.watch.key.0) {
-                return Ok(None);
+        let seen = loop {
+            let turn = self.watch.turn().await?;
+            let now = self.watch.environment.now();
+            if now >= self.checked + LOGIN_MS {
+                let owner = self.login.owner(&self.request).await?;
+                if owner.is_none_or(|owner| owner.tenant != self.watch.key.0) {
+                    return Ok(None);
+                }
+                self.checked = now;
             }
-            self.checked = now;
-        }
+            match turn {
+                Turn::Seen(seen) => {
+                    self.sent = now;
+                    break seen;
+                }
+                Turn::Quiet if now >= self.sent + BEAT_MS => {
+                    self.sent = now;
+                    return Ok(Some(Bytes::from_static(b":\n\n")));
+                }
+                Turn::Quiet => {}
+                Turn::End => return Ok(None),
+            }
+        };
         let (kind, data) = match seen {
             Seen::Run(run) => {
                 let mut state = serde_json::to_value(run.phase())?;
