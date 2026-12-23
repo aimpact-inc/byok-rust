@@ -32,7 +32,7 @@ impl fmt::Display for Mismatch {
 impl ResultSchema {
     /// The result, when it follows the schema. The error is never empty.
     ///
-    /// A large list against a large `oneOf` or `enum` takes seconds.
+    /// A large list against a large `oneOf` or `enum` can take a second.
     pub fn admit(&self, result: Json) -> Result<ResultDocument, Vec<Mismatch>> {
         let mut found = Found::new(false);
         if result.to_text().len() > MAX_BYTES {
