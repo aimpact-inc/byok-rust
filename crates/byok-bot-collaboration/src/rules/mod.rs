@@ -14,6 +14,7 @@ mod card;
 mod deed;
 mod question;
 mod quote;
+mod report;
 mod rule;
 mod slots;
 mod thread;
@@ -37,6 +38,7 @@ pub use question::{
     QuestionEnd, QuestionEnding,
 };
 pub use quote::{Forwarded, Quote, Said};
+pub use report::{REPORT_MS, Reports};
 pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
@@ -112,6 +114,18 @@ pub enum Command<'a> {
         /// Of whoever set up a schedule, and [`Authority::Outside`] when the request holds content
         /// from outside.
         authority: Authority,
+    },
+    /// Tells the main thread what other threads did for this root, at [`Reports::due_at`]. A turn
+    /// that waits to tell about the same root takes the news too.
+    Report {
+        bot: &'a Bot,
+        main: &'a Thread,
+        root: &'a Root,
+        /// The turn [`Root::told_in`], if it still waits in the main thread.
+        waiting: Option<&'a Turn>,
+        new: TurnId,
+        /// Where the owner set nothing for the root.
+        limits: &'a Limits,
     },
     /// Ends what no device works on, after the Bot stopped: the turns that wait, and a run that
     /// its device has not taken. The Host asks once for each thread of [`Effect::WithdrawWork`].
@@ -381,6 +395,8 @@ pub enum Refusal {
     NoSlot(Full),
     #[error("a run that did not continue a session cannot lose one")]
     NoSession,
+    #[error("the root has used up its budget")]
+    BudgetExhausted,
     #[error("it is not time for this yet")]
     NotDue,
     #[error("the owner is not asked about this result now")]
@@ -476,6 +492,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let reply = Reply::Thread(thread.id.clone());
             let bot = Bot {
                 id: bot,
+                main: thread.id.clone(),
                 standing: Standing::Active,
                 mode: Mode::Auto,
             };
@@ -568,6 +585,14 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             what,
             note,
         } => quote::forward(bot, thread, new, what, note, now),
+        Command::Report {
+            bot,
+            main,
+            root,
+            waiting,
+            new,
+            limits,
+        } => report::report(bot, main, root, waiting, new, limits, now),
         Command::Trigger {
             bot,
             thread,
@@ -910,6 +935,9 @@ fn end(
     refused.extend(not_done);
     let (mut rows, more) = thread.end(outcome, refused, session, memory_changed, now);
     effects.extend(more);
+    if thread.has_news() && asking.bot.standing() != Standing::Archived {
+        settled.note(asking.bot, asking.turn, now);
+    }
     rows.extend(asked);
     rows.extend(done);
     rows.extend([Row::Thread(thread), Row::Root(settled)]);

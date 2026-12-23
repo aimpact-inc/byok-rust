@@ -41,6 +41,8 @@ pub enum Source {
         /// Words of whoever passed it on. They weigh no more than the turn.
         note: Option<String>,
     },
+    /// Other threads ended work for the same root: these turns, whose [`TurnEnd`] says how.
+    Reports { of: Vec<TurnId> },
     /// A question of the Bot has its answer: see the [`QuestionEnd`](super::QuestionEnd).
     Answer { question: QuestionId },
     /// The owner refused an action, or the action ended: see the [`CardEnd`](super::CardEnd).

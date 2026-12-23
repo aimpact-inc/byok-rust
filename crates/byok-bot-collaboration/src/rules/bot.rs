@@ -1,10 +1,11 @@
 use super::Refusal;
-use crate::BotId;
+use crate::{BotId, ThreadId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Bot {
     pub(super) id: BotId,
+    pub(super) main: ThreadId,
     pub(super) standing: Standing,
     pub(super) mode: Mode,
 }
@@ -33,6 +34,11 @@ pub enum Standing {
 impl Bot {
     pub fn id(&self) -> &BotId {
         &self.id
+    }
+
+    /// The thread that coordinates the others.
+    pub fn main(&self) -> &ThreadId {
+        &self.main
     }
 
     pub fn standing(&self) -> Standing {

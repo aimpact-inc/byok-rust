@@ -303,6 +303,14 @@ fn passes_on(said: &str, new: &str) -> Intent {
     }
 }
 
+fn news(root: &str, new: &str) -> Intent {
+    Intent::Report {
+        root: turn(root),
+        new: turn(new),
+        limits: Limits::DEFAULT,
+    }
+}
+
 fn standing(key: &'static str, standing: Standing) -> Do {
     Do::Call(
         Some(key),
@@ -398,6 +406,7 @@ fn story() -> Vec<Do> {
         Do::Start(start("work", "t3", "r3")),
         claim("r3.1"),
         complete("r3.1", "s1"),
+        Do::Call(None, news("t3", "n1")),
         Do::Call(Some("m5"), send("work", "t4")),
         Do::Start(start("work", "t4", "r4")),
         settle("r4.1", declined, lost),
@@ -453,6 +462,7 @@ fn time(step: usize, what: &Do) -> u64 {
     let now = u64::try_from(step).unwrap();
     match what {
         Do::Execute(_, run::Command::Wake) => now + WAIT,
+        Do::Call(_, Intent::Report { .. }) => now + REPORT_MS,
         Do::Call(..) | Do::Start(_) | Do::Report(..) | Do::Execute(..) | Do::Act(_) | Do::Done => {
             now
         }
@@ -487,9 +497,11 @@ async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize>
             act(&bots, what, now).await.unwrap();
         } else if !matches!(what, Do::Done) {
             let acts = matches!(what, Do::Act(_));
+            let tells = matches!(what, Do::Call(_, Intent::Report { .. }));
             match act(&bots, what, now).await {
                 // An action is claimed once, whoever asks.
                 Err(Error::Refused(Refusal::CardNotReady)) if acts => {}
+                Err(Error::Refused(Refusal::NotDue)) if tells => {}
                 Ok(()) | Err(Error::Run(_)) if !acts => {}
                 Ok(()) => panic!("write {point}: the action was given out again"),
                 Err(error) => panic!("write {point}, step {step} again: {error}"),
@@ -690,6 +702,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             10,
         ),
         (Do::Call(None, passes_on("t0", "f1")), 10),
+        (Do::Call(None, news("t2", "n1")), 10 + REPORT_MS),
         (
             Do::Call(
                 None,
@@ -756,6 +769,9 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
     let (work, found) = meter.measure(bots.due(idle, None, 2)).await;
     assert_eq!(found.unwrap().len(), 2);
     costs.push(("due".into(), work));
+    let (work, found) = meter.measure(bots.reports_due(idle, None, 2)).await;
+    assert_eq!(found.unwrap().len(), 0);
+    costs.push(("reports due".into(), work));
     let (work, found) = meter.measure(bots.effects(None, 2)).await;
     assert_eq!(found.unwrap().len(), 2);
     costs.push(("effects".into(), work));
@@ -1290,6 +1306,49 @@ async fn what_was_said_goes_on_in_its_words_and_gets_reactions() {
     assert_eq!(by_owner.authority, Authority::Bot);
     let missing = call(&bots, None, passes_on("f1", "f2"), 1).await;
     assert!(matches!(missing, Err(Error::NotFound)), "{missing:?}");
+}
+
+#[tokio::test]
+async fn threads_that_end_together_cost_the_main_thread_one_turn() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    let deeds = vec![hands_out("a", "a1"), hands_out("b", "b1")];
+    assert_eq!(directs(&bots, "m1", "m1.1", deeds).await, []);
+    let ends = async |of: &'static str, id: &'static str, attempt: &'static str| {
+        for what in [
+            Do::Start(start(of, id, id)),
+            claim(attempt),
+            complete(attempt, of),
+        ] {
+            act(&bots, what, 1).await.unwrap();
+        }
+    };
+    let due = async |at| {
+        let rows = bots.reports_due(at, None, 9).await.unwrap();
+        rows.into_iter().map(|row| row.key).collect::<Vec<_>>()
+    };
+    ends("a", "a1", "a1.1").await;
+    let at = 1 + REPORT_MS;
+    assert_eq!(due(at - 1).await, [""; 0]);
+    assert_eq!(due(at).await, ["m1"]);
+    let reply = call(&bots, None, news("m1", "n1"), at).await.unwrap();
+    assert_eq!(reply, Reply::Turn(turn("n1")));
+    assert_eq!(due(u64::MAX).await, [""; 0]);
+
+    // The turn has not started, so it takes what comes later.
+    ends("b", "b1", "b1.1").await;
+    bots.postpone_reports(&tenant(), &turn("m1"), at + 5)
+        .await
+        .unwrap();
+    assert_eq!(due(at).await, [""; 0]);
+    let reply = call(&bots, None, news("m1", "n2"), at + 5).await.unwrap();
+    assert_eq!(reply, Reply::Turn(turn("n1")));
+    let told = bots.turn(&tenant(), &turn("n1")).await.unwrap().unwrap();
+    let of = vec![turn("a1"), turn("b1")];
+    assert_eq!(told.source, Source::Reports { of });
+    let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
+    assert_eq!(main.unwrap().queue().len(), 1);
 }
 
 #[tokio::test]

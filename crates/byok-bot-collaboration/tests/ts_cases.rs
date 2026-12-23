@@ -24,7 +24,16 @@ const NOTHING: Reach<'static> = Reach {
 
 /// Cases without a rule here: why, how many, and where the behavior belongs.
 const NOT_PORTED: &[(&str, usize, &str)] = &[
-    ("reports of threads", 6, "next slice of B-1"),
+    (
+        "news for a message of the owner",
+        2,
+        "a message is its own root, so it never has news",
+    ),
+    (
+        "a result that the owner saw before it ended",
+        1,
+        "every result is new when its run ends",
+    ),
     (
         "a result that is applied twice",
         2,
@@ -142,6 +151,16 @@ const DIFFERENCES: &[Difference] = &[
               so a new note of the owner is not lost.",
     },
     Difference {
+        rule: "recordThreadTurnReport",
+        results: &[(
+            1,
+            "rootA: told of e1 e2 e3 (bot)",
+            "rootA: told of e1 e2 (bot), waits: e3",
+        )],
+        why: "A turn that still waits takes the news three seconds later. The end of a run then does \
+              not have to read the main thread.",
+    },
+    Difference {
         rule: "settleCardRun",
         results: &[
             (1, "unknown: deadline", "done: {\"sent\":true}"),
@@ -189,7 +208,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 716);
+    assert_eq!(matches, 729);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -232,6 +251,9 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         | "applyBotForward"
         | "applyBotReact" => deeds(case),
         "ownerForward" => owner_forward(case),
+        "recordThreadTurnReport" => note(case),
+        "flushThreadReports" => Ok(tell(case)),
+        "consumeRootReports" => Err("news for a message of the owner"),
         rule => budget(rule, case),
     }
 }
@@ -261,7 +283,10 @@ fn turn_id(id: &str) -> TurnId {
 }
 
 fn bot(standing: Standing) -> Bot {
-    serde_json::from_value(json!({ "id": "bot", "standing": standing, "mode": "auto" })).unwrap()
+    serde_json::from_value(
+        json!({ "id": "bot", "main": "main", "standing": standing, "mode": "auto" }),
+    )
+    .unwrap()
 }
 
 /// Work that nobody waits for: `isAutonomous` in `rules/priority.ts`.
@@ -1023,7 +1048,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
         "thread_open" | "thread_message" | "continuation" | "forward" => {
             return Ok(handed(case, &row));
         }
-        _ => return Err("reports of threads"),
+        _ => return Ok(told(case, &row)),
     };
     let here = match decide(command, 0) {
         Err(refusal) => refused(refusal),
@@ -2415,7 +2440,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         .zip(items)
         .map(|(n, item)| deed(rule, n, item, &said))
         .collect();
-    let bot = json!({ "id": "bot", "standing": "active",
+    let bot = json!({ "id": "bot", "main": "main", "standing": "active",
         "mode": args["autonomy"].as_str().unwrap_or("auto") });
     let bot = serde_json::from_value(bot).unwrap();
     let given = deeds.iter().flatten().cloned().collect();
@@ -2487,8 +2512,10 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
                 turns.push(shown(known(row.id().as_str()), row));
             }
             Row::Root(row) => {
-                let after = root(after);
-                turns.push(format!("{}", *row == after));
+                // The cases of `recordThreadTurnReport` are about the news.
+                let mut spent = json!(row);
+                spent["reports"] = Value::Null;
+                turns.push((spent == json!(root(after))).to_string());
             }
             _ => {}
         }
@@ -2535,6 +2562,193 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     here.extend(turns);
     ts.extend(ts_rows);
     Ok((format!("{ts:?}"), format!("{here:?}")))
+}
+
+// Reports to the main thread.
+
+/// What the tables of a case say about one root.
+struct News<'a> {
+    waits: Vec<&'a Value>,
+    /// The turn that told the main thread.
+    told_in: Option<(&'a str, &'a Value)>,
+}
+
+fn news<'a>(state: &'a Value, root: &str) -> News<'a> {
+    let of_root = |row: &&Value| row["root"] == root;
+    let waits = each(&state["reports"]).filter(of_root);
+    let turns = state["turns"].as_object().unwrap().iter();
+    News {
+        waits: waits.filter(|row| row["consumedBy"].is_null()).collect(),
+        told_in: turns
+            .map(|(id, turn)| (id.as_str(), turn))
+            .find(|(_, turn)| turn["root"] == root),
+    }
+}
+
+/// The root and the turn that told about it.
+fn told_root(state: &Value, id: &str) -> (Root, Option<Turn>) {
+    let news = news(state, id);
+    let mut row = serde_json::to_value(root(&Value::Null, id)).unwrap();
+    if let Some(first) = news.waits.first() {
+        let authority = |row: &&Value| -> Authority {
+            serde_json::from_value(row["authority"].clone()).unwrap()
+        };
+        row["reports"] = json!({ "bot": "bot",
+            "turns": news.waits.iter().map(|row| &row["turnId"]).collect::<Vec<_>>(),
+            "authority": news.waits.iter().map(authority).min(),
+            "due_at": number(&first["createdAt"]) + REPORT_MS });
+    }
+    let turn = news.told_in.map(|(id, turn)| {
+        let of = each(&state["reports"]).filter(|row| row["consumedBy"] == id);
+        let mut told = asking(id);
+        told.root = turn_id(text(&turn["root"]));
+        told.authority = serde_json::from_value(turn["authority"].clone()).unwrap();
+        told.source = Source::Reports {
+            of: of.map(|row| turn_id(text(&row["turnId"]))).collect(),
+        };
+        told
+    });
+    row["told_in"] = json!(turn.as_ref().map(|turn| &turn.id));
+    (serde_json::from_value(row).unwrap(), turn)
+}
+
+fn say_news(root: &Root, told: Option<&Turn>) -> String {
+    let list = |turns: &[TurnId]| {
+        let turns = turns.iter().map(TurnId::as_str);
+        turns.collect::<Vec<_>>().join(" ")
+    };
+    let told = told.map(|turn| match &turn.source {
+        Source::Reports { of } => {
+            let authority = json!(turn.authority);
+            format!("told of {} ({})", list(of), text(&authority))
+        }
+        source => panic!("{source:?}"),
+    });
+    let waits = root
+        .reports()
+        .map(|it| format!("waits: {}", list(&it.turns)));
+    let both: Vec<String> = told.into_iter().chain(waits).collect();
+    format!("{}: {}", root.id(), both.join(", "))
+}
+
+fn main_thread() -> Thread {
+    let state = json!({ "threads": { "main": { "title": "T", "origin": "main", "createdAt": 0,
+        "lastTurnOrdinal": 1 } } });
+    thread(&state, "main", &Value::Null)
+}
+
+fn note(case: &Value) -> Result<(String, String), &'static str> {
+    let (args, ended) = (&case["args"], &case["args"]["turn"]);
+    if args["status"] == "idle" && args["memory"].is_null() {
+        return Err("a result that the owner saw before it ended");
+    }
+    let id = text(&ended["root"]);
+    let (after, turn) = told_root(&case["after"], id);
+    let ts = say_news(&after, turn.as_ref());
+
+    let (root, turn) = told_root(&case["before"], id);
+    let mut by = asking(text(&ended["id"]));
+    by.root = root.id().clone();
+    by.authority = serde_json::from_value(ended["authority"].clone()).unwrap();
+    let mut own = serde_json::to_value(main_thread()).unwrap();
+    own["origin"] = json!({ "kind": "owner" });
+    let own = runs(&serde_json::from_value(own).unwrap(), &by);
+    let outcome = if ended["conclusion"] == "succeeded" {
+        Outcome::Succeeded {
+            note: None,
+            asks: Vec::new(),
+            deeds: Vec::new(),
+        }
+    } else {
+        Outcome::Failed(Failure::Declined)
+    };
+    let command = Command::End {
+        bot: &bot(Standing::Active),
+        thread: &own,
+        root: &root,
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
+        run: own.running().unwrap().run.clone(),
+        turn: &by,
+        owner: &owner(),
+        rules: &[],
+        reach: &NOTHING,
+        report: Report::Ended {
+            outcome,
+            session: None,
+            used: None,
+            memory_changed: each(&args["memory"]).map(|it| text(it).into()).collect(),
+        },
+    };
+    let Decision::Commit { rows, .. } = decide(command, number(&args["now"])).unwrap() else {
+        panic!()
+    };
+    let root = rows.iter().find_map(|row| match row {
+        Row::Root(root) => Some(root),
+        _ => None,
+    });
+    Ok((ts, say_news(root.unwrap(), turn.as_ref())))
+}
+
+/// Asks about every root with news.
+fn tell(case: &Value) -> (String, String) {
+    let roots: BTreeSet<&str> = each(&case["before"]["reports"])
+        .map(|row| text(&row["root"]))
+        .collect();
+    let (mut ts, mut here) = (Vec::new(), Vec::new());
+    for id in roots {
+        let (after, turn) = told_root(&case["after"], id);
+        ts.push(say_news(&after, turn.as_ref()));
+        let (mut root, mut turn) = told_root(&case["before"], id);
+        let main = main_thread();
+        let command = Command::Report {
+            bot: &bot(Standing::Active),
+            main: &main,
+            root: &root,
+            waiting: None,
+            new: turn_id("new"),
+            limits: &Limits::DEFAULT,
+        };
+        match decide(command, number(&case["args"]["now"])) {
+            Ok(decision) => {
+                let Decision::Commit { rows, .. } = decision else {
+                    panic!()
+                };
+                for row in rows {
+                    match row {
+                        Row::Turn(new) => turn = Some(new),
+                        Row::Root(new) => root = new,
+                        _ => {}
+                    }
+                }
+            }
+            Err(refusal) => assert_eq!(refusal, Refusal::NotDue),
+        }
+        here.push(say_news(&root, turn.as_ref()));
+    }
+    (ts.join("; "), here.join("; "))
+}
+
+/// The turn that TS adds to the main thread by hand.
+fn told(case: &Value, main: &Thread) -> (String, String) {
+    let turn = &case["args"];
+    let mut root = serde_json::to_value(root(&Value::Null, text(&turn["root"]))).unwrap();
+    root["reports"] =
+        json!({ "bot": "bot", "turns": ["ended"], "authority": "owner", "due_at": 0 });
+    let command = Command::Report {
+        bot: &bot(Standing::Active),
+        main,
+        root: &serde_json::from_value(root).unwrap(),
+        waiting: None,
+        new: turn_id(text(&turn["id"])),
+        limits: &Limits::DEFAULT,
+    };
+    let new = apply(decide(command, 0).unwrap()).turn.unwrap();
+    let added = &case["after"]["turns"][new.id.as_str()];
+    (
+        format!("{} {}", added["ordinal"], text(&added["root"])),
+        format!("{} {}", new.ordinal, new.root),
+    )
 }
 
 /// What the owner sees of a thread that a turn changed.

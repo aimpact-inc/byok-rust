@@ -1044,7 +1044,7 @@ fn rows_that_do_not_belong_together_are_refused() {
     let steps = [Step::Send(false), Step::Start("1", 1)];
     let (waits, works) = (played(&steps[..1]), played(&steps));
     let bot: Bot = serde_json::from_value(
-        serde_json::json!({ "id": "other", "standing": "active", "mode": "auto" }),
+        serde_json::json!({ "id": "other", "main": "main", "standing": "active", "mode": "auto" }),
     )
     .unwrap();
     let other_root = {

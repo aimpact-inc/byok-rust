@@ -129,6 +129,13 @@ pub enum Intent {
         what: PassOn,
         note: Option<String>,
     },
+    /// See [`Command::Report`]. Without a waiting turn that takes the news, `new` is the turn that
+    /// tells the main thread.
+    Report {
+        root: TurnId,
+        new: TurnId,
+        limits: Limits,
+    },
     Withdraw {
         thread: ThreadId,
     },
@@ -485,17 +492,53 @@ impl Bots {
         now: u64,
         until: u64,
     ) -> Result<(), Error> {
-        let row = self
-            .store
-            .load_row(tenant, Thread::AREA, id.as_str())
-            .await?;
+        self.wake_later(tenant, id.as_str(), |thread: &Thread| {
+            let later = times(thread).map(|at| if at <= now { until } else { at });
+            later.min()
+        })
+        .await
+    }
+
+    /// Roots of all tenants with news for a main thread whose time has come, by that time, for
+    /// [`Intent::Report`]. The key of a row is the id of the root. It stays here until the main
+    /// thread is told or [`Self::postpone_reports`] is called.
+    pub async fn reports_due(
+        &self,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        self.store
+            .waking_rows(Root::AREA, until, after, limit)
+            .await
+    }
+
+    /// Looks at a root again at `until`, because its Bot is suspended, its budget is used up or the
+    /// queue of the main thread is full. The next change of the root, for example new limits, makes
+    /// it due again.
+    pub async fn postpone_reports(
+        &self,
+        tenant: &TenantId,
+        root: &TurnId,
+        until: u64,
+    ) -> Result<(), Error> {
+        let later = |root: &Root| root.reports().map(|_| until);
+        self.wake_later(tenant, root.as_str(), later).await
+    }
+
+    async fn wake_later<T: Record>(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        wake: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<(), Error> {
+        let row = self.store.load_row(tenant, T::AREA, key).await?;
         let row = row.ok_or(Error::NotFound)?;
-        let thread: Thread = decode(&row.value)?;
-        let mut later = change(&thread, Some(row.revision))?;
-        let times = times(&thread).map(|at| if at <= now { until } else { at });
-        later.wake = times.min();
+        let value: T = decode(&row.value)?;
+        let mut later = change(&value, Some(row.revision))?;
+        later.wake = wake(&value);
         match write_rows(&*self.store, tenant, Vec::new(), vec![later]).await {
-            // The thread changed, which decides anew when it is due.
+            // The row changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -838,6 +881,20 @@ impl Loaded {
                     }
                 }
             }
+            Intent::Report { root, new, .. } => {
+                let root: Root = rows.need(root.as_str()).await?;
+                let reports = root.reports().ok_or(Refusal::NotDue)?;
+                let bot: Bot = rows.need(reports.bot.as_str()).await?;
+                let main: Thread = rows.need(bot.main().as_str()).await?;
+                let waits = |id: &&TurnId| main.queue().iter().any(|it| it.turn == **id);
+                match root.told_in().filter(waits) {
+                    Some(id) => loaded.joinable = rows.read(id.as_str()).await?,
+                    None => rows.new_row::<Turn>(new.as_str()).await?,
+                }
+                loaded.bot = Some(bot);
+                loaded.thread = Some(main);
+                loaded.root = Some(root);
+            }
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
             | Intent::CancelTurn { thread, .. }
@@ -1101,6 +1158,14 @@ impl Loaded {
                     note: note.clone(),
                 }
             }
+            Intent::Report { new, limits, .. } => Command::Report {
+                bot: the_bot()?,
+                main: the_thread()?,
+                root: self.root.as_ref().ok_or(Error::NotFound)?,
+                waiting: self.joinable.as_ref(),
+                new: new.clone(),
+                limits,
+            },
             Intent::Withdraw { .. } => Command::Withdraw {
                 bot: the_bot()?,
                 thread: the_thread()?,

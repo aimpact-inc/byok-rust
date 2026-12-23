@@ -3,7 +3,7 @@
 //! The first turn of a request is its root. Every turn that work of the root causes is charged
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
-use super::Refusal;
+use super::{Refusal, Reports};
 use crate::{ThreadId, TurnId};
 use byok_kernel::RunId;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ pub struct Root {
     pub(super) messages: usize,
     /// How often each thread went on by itself.
     pub(super) continued: BTreeMap<ThreadId, usize>,
+    pub(super) reports: Option<Reports>,
+    /// The last turn that told the main thread about this root.
+    pub(super) told_in: Option<TurnId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,11 +71,22 @@ impl Root {
             opened: 0,
             messages: 0,
             continued: BTreeMap::new(),
+            reports: None,
+            told_in: None,
         }
     }
 
     pub fn id(&self) -> &TurnId {
         &self.id
+    }
+
+    /// What the main thread has not heard yet. See [`super::Command::Report`].
+    pub fn reports(&self) -> Option<&Reports> {
+        self.reports.as_ref()
+    }
+
+    pub fn told_in(&self) -> Option<&TurnId> {
+        self.told_in.as_ref()
     }
 
     /// Everything used up to `now`, including the time of the runs that still work.

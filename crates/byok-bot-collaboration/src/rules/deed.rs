@@ -124,7 +124,8 @@ impl Turn {
             Source::Event { .. }
             | Source::Action { .. }
             | Source::Bot { .. }
-            | Source::Forward { .. } => false,
+            | Source::Forward { .. }
+            | Source::Reports { .. } => false,
         }
     }
 }

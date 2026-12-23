@@ -158,7 +158,7 @@ enum Move {
 impl World {
     /// A thread in which the turn `t0` runs.
     fn new(authority: Authority) -> Self {
-        let row = json!({ "id": "bot", "standing": "active", "mode": "auto" });
+        let row = json!({ "id": "bot", "main": "main", "standing": "active", "mode": "auto" });
         let bot: Bot = serde_json::from_value(row).unwrap();
         let open = Command::OpenThread {
             bot: &bot,
