@@ -15,8 +15,7 @@ use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
-use byok_kernel::attempt::Report;
-use byok_kernel::device::{Execution, Message, Offer};
+use byok_kernel::device::{Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, AttemptId, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -427,7 +426,7 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
         if is_cancelled {
             assert!(matches!(report, Report::Cancelled), "{report:?}");
         } else {
-            assert!(matches!(report, Report::Completed { .. }), "{report:?}");
+            assert!(matches!(report, Report::Completed), "{report:?}");
             assert_eq!(said.unwrap(), "found");
             // The session goes on with these tools, and not without them.
             for (task, toolsets, goes_on) in

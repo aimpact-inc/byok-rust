@@ -86,6 +86,18 @@ pub(crate) fn pair(
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
 }
 
+/// For what a device does after its pairing.
+pub(crate) fn settings_of(pairing: &StoredPairing) -> Result<Settings, Failure> {
+    let device_name = DeviceName::new("byok")
+        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
+    Ok(Settings {
+        server_url: pairing.origin.clone(),
+        product_id: pairing.product_id.clone(),
+        // Only a new pairing sends it.
+        device_name,
+    })
+}
+
 /// The files of the pairing that `identity` had `before`, when it has another one now.
 pub(crate) fn drop_replaced(root: &Path, before: Option<&StoredPairing>, identity: &Identity) {
     let now = identity.installation();

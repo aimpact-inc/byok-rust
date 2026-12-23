@@ -42,9 +42,8 @@ use crate::executions::{
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use byok_runtime::{Descriptor, FailureClass, ToolCall};
@@ -198,7 +197,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -398,7 +397,7 @@ fn protect(
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
     let is_closed = match report {
-        Report::Completed { .. } => false,
+        Report::Completed => false,
         Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
         Report::Declined { reason, .. } => closed_decline(reason).is_some(),
         // They have no reason of their own.
