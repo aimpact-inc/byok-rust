@@ -512,6 +512,7 @@ impl Shared {
         &self,
         contract: Option<ResultContract>,
         key: Option<&ProviderKey>,
+        read_only: bool,
     ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
         let Some(contract) = contract else {
             return Ok(None);
@@ -520,7 +521,7 @@ impl Shared {
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), None)?;
+        let serving = gateway.serve(submit.clone(), submit.clone(), read_only, None)?;
         let key = key.map(ProviderKey::expose);
         submit.keep_back(key.into_iter().chain([serving.secret()]));
         Ok(Some((submit, serving)))
@@ -928,7 +929,10 @@ async fn run_worker(
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result, launch.provider_key.as_ref()).await {
+    let served = at
+        .shared
+        .serve(result, launch.provider_key.as_ref(), launch.read_only);
+    let opened = match served.await {
         Ok(served) => {
             let servers = served.iter().map(|(_, serving)| serving.address().clone());
             launch.mcp_servers.extend(servers);

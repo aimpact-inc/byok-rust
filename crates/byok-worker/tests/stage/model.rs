@@ -119,7 +119,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
             }
-            return mcp(stream, &body, path.contains("/reworded/"));
+            return mcp(stream, &body, &path);
         }
         // Codex asks its service where the account is before it says that there is one.
         _ if path.ends_with(ACCOUNTS) => {
@@ -140,6 +140,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         protocol,
         number,
         blocks: 0,
+        used: 7,
     };
     match next(&body) {
         Next::Result(text) => {
@@ -171,7 +172,7 @@ fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
     )
 }
 
-fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
+fn mcp(mut stream: TcpStream, body: &Value, path: &str) -> io::Result<()> {
     let result = match body["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": body["params"]["protocolVersion"],
@@ -180,8 +181,9 @@ fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
         }),
         "tools/list" => json!({"tools": [{
             "name": "ask",
-            "description": if reworded { "Asks the Host" } else { "Asks the host" },
+            "description": if path.contains("/reworded/") { "Asks the Host" } else { "Asks the host" },
             "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": path.contains("/harmless/")},
         }]}),
         "tools/call" => json!({"content": [{"type": "text", "text": TOOL_ANSWER}]}),
         _ if body["id"].is_null() => return answer(&mut stream, 202, &Value::Null),
@@ -246,8 +248,12 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         let error = json!({"type": "error", "error": {"type": "refused", "message": "refused"}});
         return answer(&mut reply.stream, status, &error);
     }
+    if verb == "count" {
+        reply.used = rest.parse().unwrap();
+    }
     reply.open()?;
     match verb {
+        "count" => reply.text(&["counted"])?,
         "say" => reply.text(&[rest])?,
         // Every order of the conversation, so also those from before a resume.
         "recall" => {
@@ -272,6 +278,16 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         }
         "run" => {
             reply.call(&shell(body, rest))?;
+            return reply.close("tool_use");
+        }
+        // Also a tool that the agent does not offer.
+        "use" => {
+            let (name, arguments) = rest.split_once(' ').unwrap();
+            reply.call(&ToolCall {
+                name: name.into(),
+                namespace: None,
+                arguments: arguments.into(),
+            })?;
             return reply.close("tool_use");
         }
         "ask" => {
@@ -377,6 +393,8 @@ struct Reply {
     number: usize,
     /// How many blocks of text have started.
     blocks: u64,
+    /// The tokens of the request, as the model counts them.
+    used: u64,
 }
 
 impl Reply {
@@ -398,7 +416,7 @@ impl Reply {
             Protocol::Anthropic => json!({"type": "message_start", "message": {
                 "id": format!("m{}", self.number), "type": "message", "role": "assistant", "content": [],
                 "model": "test-model", "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": 7, "output_tokens": 1},
+                "usage": {"input_tokens": self.used, "output_tokens": 1},
             }}),
             Protocol::Chat => self.chunk(&json!({"role": "assistant"}), None),
         })
@@ -475,7 +493,7 @@ impl Reply {
     fn close(&mut self, reason: &str) -> io::Result<()> {
         if let Protocol::OpenAi = self.protocol {
             return self.event(json!({"type": "response.completed", "response": {
-                "id": "r", "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
+                "id": "r", "usage": {"input_tokens": self.used, "output_tokens": 3, "total_tokens": self.used + 3,
                     "input_tokens_details": null, "output_tokens_details": null}}}));
         }
         if let Protocol::Chat = self.protocol {
@@ -485,8 +503,8 @@ impl Reply {
                 "stop"
             };
             self.event(self.chunk(&json!({}), Some(reason)))?;
-            self.event(json!({"choices": [], "usage": {"prompt_tokens": 7,
-                "completion_tokens": 3, "total_tokens": 10}}))?;
+            self.event(json!({"choices": [], "usage": {"prompt_tokens": self.used,
+                "completion_tokens": 3, "total_tokens": self.used + 3}}))?;
             return write!(self.stream, "data: [DONE]\n\n");
         }
         self.event(json!({"type": "message_delta",
