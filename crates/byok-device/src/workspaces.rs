@@ -1,6 +1,6 @@
 //! What an execution holds on this device: the home of its agent and a temporary directory.
 
-use crate::executions::{Declined, Work, Workspaces};
+use crate::executions::{DeclineCode, Declined, Work, Workspaces};
 use crate::home::{Access, HomeError, HomeWriter, Homes};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
@@ -145,7 +145,8 @@ impl AgentWorkspaces {
                 Ok(Err(error)) => error,
                 Err(panic) => HomeError::Io(panic.into()),
             };
-            return Err(Declined {
+            return Err(Declined::Unable {
+                code: matches!(error, HomeError::Busy).then_some(DeclineCode::AgentHomeWriterBusy),
                 reason: error.to_string(),
                 retryable: match error {
                     HomeError::Busy | HomeError::Io(_) => true,

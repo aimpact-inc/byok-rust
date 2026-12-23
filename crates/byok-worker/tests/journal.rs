@@ -8,7 +8,9 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work, Workspaces};
+use byok_device::executions::{
+    DeclineCode, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+};
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
@@ -104,6 +106,7 @@ impl Admission for World {
             launch,
             prompt: prompt.into(),
             host_approves: prompt == "tool",
+            time_limit: None,
         })
     }
 }
@@ -146,10 +149,16 @@ impl Workspaces for Checked {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+        _code: Option<&DeclineCode>,
+    ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        format!("{now} {:?} {text:?}", execution.report().unwrap())
+        Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -279,7 +288,10 @@ impl Device {
         let phase = stored.execution.phase();
         let ended = stored.execution.report().is_some();
         match outgoing {
-            Outgoing::Execution { message, report } => {
+            Outgoing::Event(_) => {}
+            Outgoing::Execution {
+                message, report, ..
+            } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),

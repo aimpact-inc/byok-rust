@@ -5,7 +5,7 @@
 mod desk;
 mod stage;
 
-use byok_device::executions::Workspaces;
+use byok_device::executions::{DeclineCode, Declined, Workspaces};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::Message;
 use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
@@ -115,7 +115,14 @@ async fn nobody_waits_for_a_home_whose_worker_does_not_end() {
         device.workspaces.expect_release(&first.attempt, false);
     };
     let (declined, ()) = tokio::join!(device.workspaces.admit(&second, ""), not_ending);
-    assert!(declined.unwrap_err().retryable);
+    assert!(matches!(
+        declined.unwrap_err(),
+        Declined::Unable {
+            code: Some(DeclineCode::AgentHomeWriterBusy),
+            retryable: true,
+            ..
+        }
+    ));
     device.workspaces.release(&first).await;
     device.workspaces.admit(&second, "").await.unwrap();
     device.workspaces.release(&second).await;

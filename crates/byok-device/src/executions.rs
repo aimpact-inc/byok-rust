@@ -11,7 +11,7 @@ use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 use async_trait::async_trait;
 use byok_kernel::device::{
-    self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, decide,
+    self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
@@ -19,6 +19,7 @@ use byok_runtime::{
     StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
+pub use byok_wire::v9::lifecycle::DeclineCode;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -57,6 +58,8 @@ pub struct Work {
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
+    /// The execution fails when it is not over this long after its start.
+    pub time_limit: Option<Duration>,
 }
 
 impl fmt::Debug for Work {
@@ -68,11 +71,40 @@ impl fmt::Debug for Work {
     }
 }
 
+/// Why this device does not run an offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Declined {
-    pub reason: String,
-    pub retryable: bool,
+pub enum Declined {
+    Unable {
+        /// Tells the Host what no text can.
+        code: Option<DeclineCode>,
+        reason: String,
+        retryable: bool,
+    },
+    /// The offer seals something, and this device cannot open its input or seal its output. The Host
+    /// gets a fixed code, because a reason would have to be sealed too.
+    Unopenable(OpenFault),
 }
+
+/// Why a report has no bytes. Another report takes its place, and nothing of this one is sent or
+/// stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Unsealable {
+    /// The device has no key that it may still seal with.
+    #[error("no key to seal with")]
+    Key,
+    /// There is a key, but this report has no sealed form: it is too long, for example.
+    #[error("the report has no sealed form")]
+    Report,
+    /// No request to the Host has room for the report, sealed or not.
+    #[error("the report is too long")]
+    TooLong,
+}
+
+/// The reason of the failure that takes the place of an [`Unsealable::Report`].
+pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
+
+/// The reason of the failure that takes the place of an [`Unsealable::TooLong`].
+pub const REPORT_TOO_LONG: &str = "terminal_result_too_large";
 
 /// What the agent did for an execution until its report was fixed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +112,8 @@ pub struct Turn {
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
     pub text: String,
+    /// The part of it after the last tool call, which is the answer without the talk on the way.
+    pub reply: String,
     /// `None` when the runtime has reported nothing.
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
@@ -110,9 +144,18 @@ impl Usage {
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
-    /// once. `turn` is `None` when no session was opened since the device started. A completed
-    /// execution always has one.
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String;
+    /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
+    /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
+    /// device started. A completed execution always has one. `code` is that of [`Declined::Unable`].
+    ///
+    /// A closed code without content always has bytes.
+    fn encode(
+        &self,
+        execution: &Execution,
+        offer: &str,
+        turn: Option<&Turn>,
+        code: Option<&DeclineCode>,
+    ) -> Result<String, Unsealable>;
 
     /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
     /// coordinator causes to be sent comes here before that message is acknowledged.
@@ -123,9 +166,14 @@ pub trait Outbox: Send + Sync {
 pub enum Outgoing {
     Execution {
         message: Message,
+        /// The stored content of the offer.
+        offer: String,
         /// The stored bytes of a [`Message::Settle`].
         report: Option<String>,
     },
+    /// What the agent does. The first one can come before the [`Message::Start`], and the last one
+    /// after the report. It may be lost.
+    Event(Event),
     AskHost {
         approval: ApprovalId,
         call: ToolCall,
@@ -283,6 +331,8 @@ struct Given {
     steer: Option<Steer>,
     /// With [`Input::Admitted`].
     work: Option<Work>,
+    /// With an [`Input::Fail`] of the admission.
+    code: Option<DeclineCode>,
     /// Dropped when the message has to come again.
     acknowledge: Option<oneshot::Sender<()>>,
 }
@@ -294,6 +344,7 @@ impl From<Input> for Given {
             content: String::new(),
             steer: None,
             work: None,
+            code: None,
             acknowledge: None,
         }
     }
@@ -458,12 +509,13 @@ impl Task {
             content,
             mut steer,
             work,
+            code,
             mut acknowledge,
         } = given;
-        let current = self.entry.as_ref().map(|entry| &entry.execution);
-        let effects = match decide(current, input) {
+        let (decision, report) = self.decide(input, &content, code.as_ref());
+        let effects = match decision {
             Decision::Commit { next, effects } => {
-                self.persist(next, content).await;
+                self.persist(next, content, report).await;
                 if work.is_some() {
                     self.work = work;
                 }
@@ -489,11 +541,16 @@ impl Task {
                     at.spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
                 }
                 Effect::Send(message) => {
+                    let stored = self.stored();
                     let report = match &message {
-                        Message::Settle { .. } => self.stored().report.clone(),
+                        Message::Settle { .. } => stored.report.clone(),
                         Message::Claim { .. } | Message::Start => None,
                     };
-                    let outgoing = Outgoing::Execution { message, report };
+                    let outgoing = Outgoing::Execution {
+                        message,
+                        offer: stored.offer.clone(),
+                        report,
+                    };
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
@@ -508,6 +565,9 @@ impl Task {
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
                     let tools_of = tools.clone();
+                    if let Some(limit) = work.time_limit {
+                        at.spawn(end_after(at.clone(), limit, end.clone()));
+                    }
                     at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
@@ -569,24 +629,63 @@ impl Task {
         }
     }
 
-    /// Returns when the next state is stored. Until then the input has not happened.
-    async fn persist(&mut self, execution: Execution, content: String) {
-        let shared = &self.at.shared;
-        let (offer, report) = match self.entry.take() {
-            Some(entry) => (entry.offer, entry.report),
-            None => (content, None),
+    /// Decides, with the bytes of the report that the decision fixes. When they cannot be sealed, the
+    /// input has not happened, and the device gives a failure in its place.
+    fn decide(
+        &self,
+        input: Input,
+        content: &str,
+        code: Option<&DeclineCode>,
+    ) -> (Decision, Option<String>) {
+        let current = self.entry.as_ref().map(|entry| &entry.execution);
+        let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
+        let is_fixed = current.is_some_and(|current| current.report().is_some());
+        let turn = self.worker.as_ref().and_then(Worker::turn);
+        let encode = |decision: &Decision, code| match decision {
+            Decision::Commit { next, .. } if !is_fixed && next.report().is_some() => {
+                let turn = turn.as_deref().map(lock);
+                let outbox = &self.at.shared.outbox;
+                outbox.encode(next, offer, turn.as_deref(), code).map(Some)
+            }
+            Decision::Commit { .. } | Decision::Keep { .. } | Decision::Refuse { .. } => Ok(None),
         };
-        // Encoded once: a write that failed may have reached the disk.
-        let report = report.or_else(|| {
-            execution.report()?;
-            let turn = self.worker.as_ref().and_then(Worker::turn);
-            let turn = turn.as_deref().map(lock);
-            Some(shared.outbox.encode(&execution, turn.as_deref()))
-        });
-        let entry = Entry {
-            execution,
-            offer,
-            report,
+        let mut decision = decide(current, input);
+        let mut report = encode(&decision, code);
+        let instead = match report {
+            Err(Unsealable::Report) => Some(REPORT_UNSEALABLE),
+            Err(Unsealable::TooLong) => Some(REPORT_TOO_LONG),
+            Err(Unsealable::Key) | Ok(_) => None,
+        };
+        if let Some(reason) = instead {
+            let (reason, retryable) = (reason.into(), false);
+            decision = decide(current, Input::Fail { reason, retryable });
+            report = encode(&decision, None);
+        }
+        if report.is_err() {
+            decision = decide(current, Input::Unsealable);
+            report = encode(&decision, None);
+        }
+        let Ok(report) = report else {
+            unreachable!("a closed code needs no key")
+        };
+        (decision, report)
+    }
+
+    /// Returns when the next state is stored. Until then the input has not happened.
+    async fn persist(&mut self, execution: Execution, content: String, report: Option<String>) {
+        let shared = &self.at.shared;
+        let entry = match self.entry.take() {
+            // The bytes are made once: a write that failed may have reached the disk.
+            Some(entry) => Entry {
+                execution,
+                report: entry.report.or(report),
+                ..entry
+            },
+            None => Entry {
+                execution,
+                offer: content,
+                report,
+            },
         };
         while let Err(error) = shared.journal.commit(&entry).await {
             shared.again(error).await;
@@ -615,8 +714,27 @@ async fn admit(at: At, offer: Offer, content: String) {
                 ..Input::Admitted(runner).into()
             }
         }
-        Err(Declined { reason, retryable }) => fail(reason, retryable),
+        Err(Declined::Unable {
+            code,
+            reason,
+            retryable,
+        }) => Given {
+            code,
+            ..fail(reason, retryable)
+        },
+        Err(Declined::Unopenable(fault)) => Input::Unopenable(fault).into(),
     });
+}
+
+async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
+    tokio::select! {
+        // It fails when nothing of the worker is left.
+        _ = ended.wait_for(|ended| *ended) => {}
+        () = sleep(limit) => at.give(fail(
+            format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
+            false,
+        )),
+    }
 }
 
 /// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
@@ -633,6 +751,7 @@ async fn run_worker(
         mut launch,
         prompt,
         host_approves,
+        time_limit: _,
     } = work;
     if host_approves {
         launch.tool_gate = Some(tools);
@@ -661,6 +780,7 @@ async fn run_worker(
     let turn = Arc::new(Mutex::new(Turn {
         session: control.session_ref(),
         text: String::new(),
+        reply: String::new(),
         usage: None,
         failure: None,
     }));
@@ -678,32 +798,52 @@ async fn run_worker(
     at.spawn(steer_in_order(at.clone(), control, steers));
 
     let end = loop {
-        match events.recv().await {
-            Some(Event::Text { delta }) => lock(&turn).text.push_str(&delta),
-            Some(Event::Usage {
+        let Some(event) = events.recv().await else {
+            break None;
+        };
+        match &event {
+            Event::Text { delta } => {
+                let mut turn = lock(&turn);
+                turn.text.push_str(delta);
+                turn.reply.push_str(delta);
+            }
+            Event::Usage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
-            }) => {
+            } => {
                 let more = Usage {
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    cache_read_tokens: *cache_read_tokens,
+                    cache_write_tokens: *cache_write_tokens,
                 };
                 let mut turn = lock(&turn);
                 turn.usage = Some(turn.usage.map_or(more, |usage| usage.plus(more)));
             }
-            Some(Event::TurnEnded(end)) => break Some(end),
-            Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {}
-            None => break None,
+            Event::ToolStarted { .. } | Event::ToolEnded { .. } => lock(&turn).reply.clear(),
+            Event::TurnEnded(_) => {}
+        }
+        let end = match &event {
+            Event::TurnEnded(end) => Some(end.clone()),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. }
+            | Event::Usage { .. } => None,
+        };
+        // After the report the Host has no use for it.
+        if !*ended.borrow() {
+            at.shared.outbox.send(&at.attempt, Outgoing::Event(event));
+        }
+        if end.is_some() {
+            break end;
         }
     };
     lock(&turn).failure = match &end {
         Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
-        Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
         None => Some(FailureClass::RuntimeExited),
+        Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
     at.give(match end {
         Some(TurnEnd::Completed) => {
