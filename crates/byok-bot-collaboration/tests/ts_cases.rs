@@ -2541,8 +2541,12 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
                 all[row.turn.as_str()] = json!(row.to);
             }
         }
+        let mut ts_all = after["reactions"].clone();
+        // A crate of the workspace lets JSON keep the order in which its keys came.
+        all.sort_all_objects();
+        ts_all.sort_all_objects();
         turns.push(all.to_string());
-        ts_rows.push(after["reactions"].to_string());
+        ts_rows.push(ts_all.to_string());
     }
     turns.sort();
     ts_rows.sort();

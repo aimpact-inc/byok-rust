@@ -520,4 +520,30 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
     let refused = optional.call("submit_result", r#"{"a":1}"#).await;
     assert!(refused.is_err());
     assert_eq!(optional.result(), None, "the agent had something to say");
+
+    // Also when the server refuses the call before it reaches the tool.
+    let limits = Limits {
+        request_bytes: 300,
+        ..Limits::default()
+    };
+    let gateway = Gateway::open(limits).await.unwrap();
+    let long = json!({"name": "submit_result", "arguments": {"a": "a".repeat(300)}});
+    for (call, refusal) in [
+        (None, None),
+        (Some(json!({"name": "submit_result"})), Some(StatusCode::OK)),
+        (Some(long), Some(StatusCode::PAYLOAD_TOO_LARGE)),
+    ] {
+        let submit = Arc::new(submitted(r#"{"type":"object"}"#));
+        let serving = gateway.serve(submit.clone(), submit.clone(), None);
+        let serving = serving.unwrap();
+        let agent = Agent::connect(&serving).await;
+        agent.ask(1, "tools/list", json!({})).await;
+        let is_nothing = call.is_none();
+        if let Some(call) = call {
+            let (status, _) = agent.ask(2, "tools/call", call).await;
+            assert_eq!(Some(status), refusal);
+        }
+        serving.close().await;
+        assert_eq!(submit.result().is_some(), is_nothing, "{refusal:?}");
+    }
 }

@@ -20,7 +20,7 @@ use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
 };
-use crate::store::rows::change;
+use crate::store::rows::{Record as _, change};
 use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const PAGE: u32 = 64;
+const MAX_OUTDATED: usize = 4;
 /// How long whoever takes an approved card has for the claim of its action.
 const TAKE_MS: u64 = 60 * 1000;
 /// [`Actions`] look for the end of an action themselves when its time is over. That end is worth more
@@ -78,6 +79,8 @@ pub enum Placed {
 #[derive(Clone, Debug)]
 pub struct Place {
     pub device: InstallationId,
+    /// How many runs of Bots the device takes at once. One place is kept for main threads, so with
+    /// less than two no other thread ever starts.
     pub device_limit: usize,
     pub provider: String,
     pub runtime: String,
@@ -576,6 +579,7 @@ impl Turns {
             for room in rooms {
                 let tenant = &room.row.tenant;
                 let mut last = None;
+                let mut is_used = true;
                 'room: loop {
                     let page = self.bots.waiting(&room, last.as_ref(), PAGE).await?;
                     last = page.last().cloned();
@@ -588,15 +592,21 @@ impl Turns {
                             // home is the only one of its Bot that does.
                             Ok(Some(Full::Device | Full::Bot)) => break 'room,
                             Ok(Some(Full::Home) | None) => {}
-                            Err(error) => failed.push(Trouble {
-                                tenant: tenant.clone(),
-                                what: format!("thread {thread}"),
-                                error,
-                            }),
+                            Err(error) => {
+                                is_used = false;
+                                failed.push(Trouble {
+                                    tenant: tenant.clone(),
+                                    what: format!("thread {thread}"),
+                                    error,
+                                });
+                            }
                         }
                     }
                 }
-                self.bots.used(&room).await?;
+                // A thread that waits has nothing else that wakes it.
+                if is_used {
+                    self.bots.used(&room).await?;
+                }
             }
         }
     }
@@ -721,13 +731,18 @@ impl Turns {
         id: &ThreadId,
         now: u64,
     ) -> Result<Option<Full>, Error> {
-        match self.try_start(tenant, id, now).await {
-            // Somebody else changed the thread or the settings. What is left to do is still due.
-            Err(
-                Error::Outdated | Error::Refused(Refusal::ThreadBusy | Refusal::NothingToStart),
-            ) => Ok(None),
-            done => done,
+        for _ in 0..MAX_OUTDATED {
+            match self.try_start(tenant, id, now).await {
+                // The settings of the product changed, so it has to say again where the turn runs.
+                Err(Error::Outdated) => {}
+                // Somebody else changed the thread. What is left to do is still due.
+                Err(Error::Refused(Refusal::ThreadBusy | Refusal::NothingToStart)) => {
+                    return Ok(None);
+                }
+                done => return done,
+            }
         }
+        Err(Error::Outdated)
     }
 
     async fn try_start(
@@ -742,8 +757,10 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Ok(None);
         };
-        let turn = self.bots.turn(tenant, &next.turn).await?;
-        let turn = turn.ok_or(Error::NotFound)?;
+        let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
+        let (Some(turn), Some(turn_revision)) = (turn, revision) else {
+            return Err(Error::NotFound);
+        };
         let context = Context::load(store, tenant, &thread, &turn).await?;
         let block = async |reason: String, basis| {
             let intent = Intent::Block {
@@ -766,10 +783,17 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
+        // Another message can join the turn until it starts, and the agent has to read it.
+        let mut basis = place.basis;
+        basis.push(RowCheck {
+            area: Turn::AREA.into(),
+            key: turn.id.to_string(),
+            revision: turn_revision,
+        });
         let registry = &self.actions.registry;
         let actions = match ear::proposable(registry, &place.actions) {
             Ok(actions) => actions,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &actions);
@@ -786,7 +810,7 @@ impl Turns {
         let envelope = context.envelope(place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
         let start = Start {
             thread: id.clone(),
@@ -798,13 +822,13 @@ impl Turns {
                 runtime: place.runtime,
                 account: place.account,
                 opening: digest,
-                can_resume: place.can_resume,
+                can_resume: place.can_resume && !ear::may_have_broken(&thread),
             },
             device: place.device,
             device_limit: place.device_limit,
             limits: place.limits,
             wait: place.wait,
-            basis: place.basis,
+            basis,
             beside: vec![change(&told, revision)?],
         };
         // Trying again would not help, so the owner has to know.
