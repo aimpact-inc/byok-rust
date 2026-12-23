@@ -79,11 +79,13 @@ pub struct ScopePolicy {
 #[derive(Clone, Debug)]
 pub struct MemberChain {
     tenant_id: NonEmpty,
-    head: Option<SealedChainHead>,
+    /// The head after each entry, so the one of `seq` 1 is first.
+    heads: Vec<SealedChainHead>,
     members: BTreeMap<MemberId, MemberBundle>,
     /// A removed id is final. A device that pairs again is a new member.
     removed: BTreeSet<MemberId>,
-    scopes: BTreeMap<String, ScopePolicy>,
+    /// Every policy that a scope had, oldest first. A shred keeps them.
+    scopes: BTreeMap<String, Vec<ScopePolicy>>,
     shredded: BTreeSet<String>,
 }
 
@@ -219,7 +221,7 @@ impl MemberChain {
     pub fn empty(tenant_id: NonEmpty) -> Self {
         Self {
             tenant_id,
-            head: None,
+            heads: Vec::new(),
             members: BTreeMap::new(),
             removed: BTreeSet::new(),
             scopes: BTreeMap::new(),
@@ -267,7 +269,7 @@ impl MemberChain {
         signer: &MemberKeys,
     ) -> Result<(String, Self), ChainError> {
         let refused = |failure| ChainError { index: 0, failure };
-        let seq = match &self.head {
+        let seq = match self.head() {
             Some(head) => next(head.seq).ok_or(refused(ChainFailure::TooLong))?,
             None => Positive::new(1).expect("1 is positive"),
         };
@@ -277,10 +279,7 @@ impl MemberChain {
             ("v", json!(1)),
             ("tenantId", json!(self.tenant_id.as_str())),
             ("seq", json!(seq.get())),
-            (
-                "prev",
-                json!(self.head.as_ref().map(|head| head.hash.as_str())),
-            ),
+            ("prev", json!(self.head().map(|head| head.hash.as_str()))),
             ("op", json!(op)),
             ("subject", subject),
             ("signer", json!(signer.id().as_str())),
@@ -296,7 +295,13 @@ impl MemberChain {
     }
 
     pub fn head(&self) -> Option<&SealedChainHead> {
-        self.head.as_ref()
+        self.heads.last()
+    }
+
+    /// The hash of the entry at `seq`, or `None` after the head.
+    pub fn hash_at(&self, seq: Positive) -> Option<&ContentHash> {
+        let index = usize::try_from(seq.get() - 1).ok()?;
+        self.heads.get(index).map(|head| &head.hash)
     }
 
     /// A current member with its current KEM key.
@@ -311,13 +316,24 @@ impl MemberChain {
 
     /// The policy of a scope. A scope that was shredded has none.
     pub fn scope(&self, scope_id: &str) -> Option<&ScopePolicy> {
-        self.scopes.get(scope_id)
+        if self.shredded.contains(scope_id) {
+            return None;
+        }
+        self.scopes.get(scope_id)?.last()
+    }
+
+    /// The policy that a scope had at the entry `seq`, or `None` before its first one and after
+    /// the head. A scope that was shredded keeps the policies that it had, as in TypeScript: what
+    /// was written under one is still judged by it. [`MemberChain::scope`] says what holds now.
+    pub fn scope_at(&self, scope_id: &str, seq: Positive) -> Option<&ScopePolicy> {
+        self.hash_at(seq)?;
+        let versions = self.scopes.get(scope_id)?;
+        versions.iter().rev().find(|policy| policy.seq <= seq)
     }
 
     /// The members that get the key of a scope: those of its policy that are still current.
     pub fn recipients(&self, scope_id: &str) -> impl Iterator<Item = &MemberBundle> {
-        self.scopes
-            .get(scope_id)
+        self.scope(scope_id)
             .into_iter()
             .flat_map(|scope| &scope.members)
             .filter_map(|id| self.members.get(id))
@@ -329,12 +345,7 @@ impl MemberChain {
         entries: &[&str],
         mut visit: impl FnMut(&P256PublicKey, Option<&MemberBundle>, &SealedChainHead),
     ) -> Result<Self, ChainError> {
-        let length = self
-            .head
-            .as_ref()
-            .and_then(|head| usize::try_from(head.seq.get()).ok())
-            .unwrap_or(0);
-        let room = MAX_CHAIN_ENTRIES.saturating_sub(length);
+        let room = MAX_CHAIN_ENTRIES.saturating_sub(self.heads.len());
         if entries.len() > room {
             return Err(ChainError {
                 index: room,
@@ -346,7 +357,7 @@ impl MemberChain {
             let (signer, added) = chain
                 .step(text)
                 .map_err(|failure| ChainError { index, failure })?;
-            if let Some(head) = &chain.head {
+            if let Some(head) = chain.head() {
                 visit(&signer, added.as_ref(), head);
             }
         }
@@ -371,7 +382,7 @@ impl MemberChain {
                 .ok_or(ChainFailure::Signer)?,
         };
         let (entry, hash) = verify_entry(raw, &signer_key)?;
-        let follows = match &self.head {
+        let follows = match self.head() {
             Some(head) => {
                 next(head.seq) == Some(entry.seq) && entry.prev.as_ref() == Some(&head.hash)
             }
@@ -382,13 +393,13 @@ impl MemberChain {
         }
         let seq = entry.seq;
         let added = self.change(entry)?;
-        self.head = Some(SealedChainHead { seq, hash });
+        self.heads.push(SealedChainHead { seq, hash });
         Ok((signer_key, added))
     }
 
     /// Only the first entry may be signed by a member that it adds itself.
     fn genesis_key(&self, raw: &Map<String, Value>, signer: &MemberId) -> Option<P256PublicKey> {
-        if self.head.is_some() || raw.get("op").and_then(Value::as_str) != Some("add") {
+        if self.head().is_some() || raw.get("op").and_then(Value::as_str) != Some("add") {
             return None;
         }
         let Add { member } = subject(raw.get("subject")?.as_object()?.clone()).ok()?;
@@ -460,8 +471,7 @@ impl MemberChain {
                 // The current policy says who may change a scope, and the own list of a new one
                 // who may create it.
                 let writers = self
-                    .scopes
-                    .get(scope_id)
+                    .scope(scope_id)
                     .map_or(&members, |scope| &scope.members);
                 if !writers.contains(&entry.signer) {
                     return Err(ChainFailure::Signer);
@@ -471,18 +481,17 @@ impl MemberChain {
                     members,
                     seq: entry.seq,
                 };
-                self.scopes.insert(scope_id.to_owned(), scope);
+                self.scopes
+                    .entry(scope_id.to_owned())
+                    .or_default()
+                    .push(scope);
             }
             "shred" => {
                 let Shred { scope_id } = subject(entry.subject)?;
-                let scope = self
-                    .scopes
-                    .get(scope_id.as_str())
-                    .ok_or(ChainFailure::Subject)?;
+                let scope = self.scope(scope_id.as_str()).ok_or(ChainFailure::Subject)?;
                 if !scope.members.contains(&entry.signer) {
                     return Err(ChainFailure::Signer);
                 }
-                self.scopes.remove(scope_id.as_str());
                 self.shredded.insert(scope_id.as_str().to_owned());
             }
             _ => return Err(ChainFailure::Entry),

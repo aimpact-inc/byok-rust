@@ -37,6 +37,7 @@ struct Metadata {
 #[derive(Deserialize)]
 struct Package {
     name: String,
+    manifest_path: std::path::PathBuf,
     dependencies: Vec<Dependency>,
 }
 
@@ -103,6 +104,21 @@ fn violations(architecture: &Architecture, metadata: &Metadata) -> Vec<String> {
     found
 }
 
+/// Only the lints of the workspace forbid `unsafe`, and a crate has to ask for them.
+fn inherits_lints(manifest: &str) -> Result<bool, toml::de::Error> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        lints: Option<Lints>,
+    }
+    #[derive(Deserialize)]
+    struct Lints {
+        #[serde(default)]
+        workspace: bool,
+    }
+    let manifest: Manifest = toml::from_str(manifest)?;
+    Ok(manifest.lints.is_some_and(|lints| lints.workspace))
+}
+
 fn run(arguments: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new(env!("CARGO"))
         .args(arguments)
@@ -123,7 +139,22 @@ fn arch() -> Result<(), String> {
     let metadata: Metadata =
         serde_json::from_slice(&metadata).map_err(|error| error.to_string())?;
 
-    let found = violations(&architecture, &metadata);
+    let mut found = violations(&architecture, &metadata);
+    // `byok-platform` holds the unsafe code and names its lints itself.
+    for package in metadata
+        .packages
+        .iter()
+        .filter(|p| p.name != "byok-platform")
+    {
+        let manifest = std::fs::read_to_string(&package.manifest_path);
+        let manifest = manifest.map_err(|error| error.to_string())?;
+        if !inherits_lints(&manifest).map_err(|error| error.to_string())? {
+            found.push(format!(
+                "{} does not use the lints of the workspace",
+                package.name
+            ));
+        }
+    }
     if !found.is_empty() {
         return Err(found.join("\n"));
     }
@@ -178,6 +209,7 @@ mod tests {
     fn package(name: &str, dependencies: &[(&str, Option<&str>)]) -> Package {
         Package {
             name: name.into(),
+            manifest_path: "Cargo.toml".into(),
             dependencies: dependencies
                 .iter()
                 .map(|(name, kind)| Dependency {
@@ -186,6 +218,13 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_crate_without_the_lints_of_the_workspace_is_found() {
+        assert!(inherits_lints("[lints]\nworkspace = true").unwrap());
+        assert!(!inherits_lints("[lints.rust]\nunsafe_code = \"allow\"").unwrap());
+        assert!(!inherits_lints("[package]\nname = \"a\"").unwrap());
     }
 
     #[test]

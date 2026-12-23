@@ -16,14 +16,12 @@ use crate::scalar::{content_hash, digest_text};
 use crate::v9::common::{ContentHash, NonEmpty};
 use crate::v9::json::{Json, Object};
 use crate::v9::sealed::{
-    Ciphertext, CiphertextRef, ContentMac, PaddedLength, SealedCategory, SealedChainHead,
-    SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+    Ciphertext, CiphertextRef, ContentMac, INLINE_MAX_PADDED_BYTES, PaddedLength, SealedCategory,
+    SealedChainHead, SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
 };
 use crate::v9::{Count, Int, Positive};
 
 const MAC_DOMAIN: &str = "byok-content-mac-v1\n";
-/// The wire takes a longer frame as a blob only.
-const INLINE_MAX_PADDED_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {
@@ -169,7 +167,8 @@ impl Sealer<'_> {
         rng: &mut impl CryptoRng,
     ) -> Result<SealedContent, SealError> {
         self.check()?;
-        if content.iter().next().is_none() {
+        // A receiver parses the content, so what it would refuse is not sealed.
+        if content.iter().next().is_none() || content.nests_too_deep() {
             return Err(SealError::Content);
         }
         let content = canonical_content(content).map_err(|_| SealError::Content)?;
@@ -370,6 +369,8 @@ fn is_canonical(text: &str) -> bool {
     let Ok(Json::Object(content)) = Json::parse(text) else {
         return false;
     };
-    content.iter().next().is_some()
-        && canonical_content(&content).is_ok_and(|canonical| *canonical == *text)
+    let canonical = content.iter().next().is_some()
+        && canonical_content(&content).is_ok_and(|canonical| *canonical == *text);
+    content.wipe();
+    canonical
 }
