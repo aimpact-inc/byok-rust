@@ -276,6 +276,7 @@ impl Admission for Anybody {
             return Err(refusal(content));
         }
         Ok(Work {
+            images: None,
             runtime: Arc::new(ScriptedRuntime::plain()),
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),
