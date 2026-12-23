@@ -1,0 +1,422 @@
+//! Which runtime an offer gets, and why it gets none.
+
+#![allow(clippy::unwrap_used)]
+
+use async_trait::async_trait;
+use byok_device::admission::{Admission, Admitted, Candidate, Refusal};
+use byok_device::home::DeviceRoot;
+use byok_device::identity::Secrets;
+use byok_device::providers::{Capabilities, KeyChange, Providers};
+use byok_kernel::Executor;
+use byok_platform::key_store::KeyStoreError;
+use byok_runtime::testing::ScriptedRuntime;
+use byok_runtime::{
+    Descriptor, FileRoot, Found, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
+    Session, Unavailable, UnavailableCause,
+};
+use byok_wire::v9::Checked;
+use byok_wire::v9::common::{
+    HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
+    ReasoningEffort, ServiceTier,
+};
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, ModelId};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const MARKER: &str = "sk-marker-91ad";
+
+#[derive(Default)]
+struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl Secrets for Memory {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.0.lock().unwrap().get(name).cloned())
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        let mut entries = self.0.lock().unwrap();
+        entries.insert(name.to_owned(), secret.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.0.lock().unwrap().remove(name);
+        Ok(())
+    }
+}
+
+/// An agent that only a probe asks for.
+struct Agent {
+    descriptor: Descriptor,
+    lacks: Option<OpenError>,
+}
+
+#[async_trait]
+impl Runtime for Agent {
+    fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        match &self.lacks {
+            // An agent without a subscription still runs for everybody else.
+            Some(OpenError::Missing(_)) if !launch.subscription => {}
+            Some(error) => return Err(error.clone()),
+            None => {}
+        }
+        let id = self.descriptor.id.as_str();
+        let installed = || PathBuf::from(format!("/installed/{id}"));
+        Ok(Found {
+            executable: launch.executable.unwrap_or_else(installed),
+            version: None,
+        })
+    }
+
+    async fn start(&self, _launch: Launch) -> Result<Session, OpenError> {
+        unreachable!("the offer is not claimed")
+    }
+}
+
+/// Like Codex and Claude Code: it brings its own login, and asks nobody before a tool.
+fn cli(id: &str, lacks: Option<OpenError>) -> Candidate {
+    let descriptor = Descriptor {
+        id: Executor::new(id).unwrap(),
+        effort: true,
+        subscription: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    };
+    let runtime = Arc::new(Agent { descriptor, lacks });
+    Candidate {
+        runtime,
+        executable: None,
+    }
+}
+
+/// Like pi: it has nothing of its own.
+fn built_in() -> Candidate {
+    let descriptor = Descriptor {
+        id: Executor::new("built-in").unwrap(),
+        tool_gate: true,
+        file_scope: true,
+        provider: true,
+        provider_key: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    };
+    let lacks = None;
+    Candidate {
+        runtime: Arc::new(Agent { descriptor, lacks }),
+        executable: Some("/product/built-in".into()),
+    }
+}
+
+struct Device {
+    providers: Arc<Providers>,
+    profile: ProviderProfileBinding,
+    keyless: ProviderProfileBinding,
+    _directory: TempDir,
+}
+
+impl Device {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("root");
+        let lock = DeviceRoot::open(&root).unwrap();
+        let providers = Providers::open(&root, lock, Box::<Memory>::default()).unwrap();
+        let put = |name: &str, key| {
+            let name = ProviderProfileRef::new(name).unwrap();
+            let capabilities = Capabilities::new(Vec::new()).unwrap();
+            let profile = providers.put(&name, provider(), &capabilities, key);
+            profile.unwrap().binding
+        };
+        Self {
+            profile: put("main", KeyChange::Set(ProviderKey::new(MARKER.into()))),
+            keyless: put("keyless", KeyChange::Missing),
+            providers: Arc::new(providers),
+            _directory: directory,
+        }
+    }
+
+    fn admission(&self, candidates: Vec<Candidate>) -> Admission {
+        Admission::new(candidates, self.providers.clone())
+    }
+}
+
+fn provider() -> Provider {
+    Provider {
+        protocol: Protocol::OpenAiChat,
+        vendor: None,
+        base_url: "https://model.example/v1".into(),
+        model: "vendor/model".into(),
+        context_tokens: 200_000,
+        output_tokens: 8_000,
+        cache_retention: None,
+    }
+}
+
+fn launch() -> Launch {
+    Launch {
+        cwd: "/home".into(),
+        scratch: "/scratch".into(),
+        state: "/state".into(),
+        env: BTreeMap::new(),
+        executable: None,
+        model: None,
+        effort: None,
+        instructions: None,
+        provider: None,
+        subscription: false,
+        resume: None,
+        provider_key: None,
+        mcp_servers: Vec::new(),
+        tool_gate: None,
+        file_scope: None,
+    }
+}
+
+fn of(id: &str, selection: HarnessSelection) -> HarnessTarget {
+    HarnessTarget {
+        harness_id: HarnessId::new(id).unwrap(),
+        selection,
+        effort: None,
+        service_tier: None,
+        service_tier_fallback: None,
+        account: None,
+    }
+}
+
+fn model(name: &str) -> ModelId {
+    ModelId::new(name).unwrap()
+}
+
+async fn admit(admission: &Admission, target: HarnessTarget) -> Result<Admitted, Refusal> {
+    let target = ExecutionTarget::Harness(Checked::new(target).unwrap());
+    admission.admit(&target, launch(), false).await
+}
+
+/// The code, the cause and whether another try can help.
+fn why(refused: Result<Admitted, Refusal>) -> (String, Option<String>, bool) {
+    let refusal = refused.unwrap_err();
+    let code = refusal
+        .code
+        .map_or(String::new(), |code| code.as_str().into());
+    let cause = refusal.cause.map(|cause| cause.as_str().into());
+    (code, cause, refusal.retryable)
+}
+
+fn lasting(code: &str) -> (String, Option<String>, bool) {
+    (code.into(), None, false)
+}
+
+#[tokio::test]
+async fn a_selection_says_where_the_model_and_the_login_come_from() {
+    use HarnessSelection::{AdapterModel, Byok, ByokProfile, DeviceDefault, Subscription};
+    let device = Device::new();
+    let no_plan = Some(OpenError::Missing("subscription".into()));
+    let candidates = vec![cli("cli", None), cli("no-plan", no_plan), built_in()];
+    let admission = device.admission(candidates);
+
+    let admitted = admit(&admission, of("no-plan", DeviceDefault {})).await;
+    let launch = admitted.unwrap().launch;
+    assert_eq!(
+        launch.executable.unwrap(),
+        PathBuf::from("/installed/no-plan")
+    );
+    assert_eq!((launch.model, launch.subscription), (None, false));
+
+    let plan = |id| {
+        of(
+            id,
+            Subscription {
+                model_id: model("m"),
+            },
+        )
+    };
+    let launch = admit(&admission, plan("cli")).await.unwrap().launch;
+    assert_eq!(
+        (launch.model, launch.subscription),
+        (Some("m".into()), true)
+    );
+
+    let profile = |id, provider_profile: &ProviderProfileBinding, model_id| {
+        let provider_profile = provider_profile.clone();
+        of(
+            id,
+            ByokProfile {
+                provider_profile,
+                model_id,
+            },
+        )
+    };
+    let admitted = admit(&admission, profile("built-in", &device.profile, None)).await;
+    let admitted = admitted.unwrap();
+    assert!(!format!("{admitted:?}").contains(MARKER));
+    let launch = admitted.launch;
+    assert_eq!(
+        launch.executable.unwrap(),
+        PathBuf::from("/product/built-in")
+    );
+    assert_eq!(launch.provider, Some(provider()));
+    assert_eq!(launch.provider_key.unwrap().expose(), MARKER);
+
+    let mut changed = device.profile.clone();
+    changed.profile_revision = ProviderProfileRevision::new("9").unwrap();
+    let byok = Byok {
+        provider_id: HarnessId::new("vendor").unwrap(),
+        model_id: Some(model("m")),
+    };
+    let adapter = AdapterModel {
+        model_id: Some(model("m")),
+    };
+    for (target, code) in [
+        // It has no login of its own.
+        (of("built-in", DeviceDefault {}), "offer_capability_missing"),
+        (plan("built-in"), "offer_capability_missing"),
+        (plan("no-plan"), "invalid_request"),
+        // It takes no service from byok.
+        (
+            profile("cli", &device.profile, None),
+            "offer_capability_missing",
+        ),
+        (
+            profile("built-in", &changed, None),
+            "provider_profile_revision_mismatch",
+        ),
+        (
+            profile("built-in", &device.keyless, None),
+            "provider_profile_key_missing",
+        ),
+        (
+            profile("built-in", &device.profile, Some(model("other"))),
+            "provider_profile_model_mismatch",
+        ),
+        // No runtime has these.
+        (of("cli", adapter), "offer_capability_missing"),
+        (of("cli", byok), "offer_capability_missing"),
+    ] {
+        let what = format!("{target:?}");
+        assert_eq!(
+            why(admit(&admission, target).await),
+            lasting(code),
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_option_that_the_runtime_would_ignore_is_refused() {
+    let device = Device::new();
+    let admission = device.admission(vec![cli("cli", None)]);
+    let plain = || of("cli", HarnessSelection::DeviceDefault {});
+    let effort = ReasoningEffort::new("high").unwrap();
+    let target = HarnessTarget {
+        effort: Some(effort),
+        ..plain()
+    };
+    let admitted = admit(&admission, target).await.unwrap();
+    assert_eq!(admitted.launch.effort.as_deref(), Some("high"));
+
+    for target in [
+        HarnessTarget {
+            service_tier: Some(ServiceTier::new("fast").unwrap()),
+            ..plain()
+        },
+        HarnessTarget {
+            account: Some(Uuid::nil()),
+            ..plain()
+        },
+    ] {
+        let refused = why(admit(&admission, target).await);
+        assert_eq!(refused, lasting("offer_capability_missing"));
+    }
+
+    let target = ExecutionTarget::Harness(Checked::new(plain()).unwrap());
+    let refused = admission.admit(&target, launch(), true).await;
+    assert_eq!(why(refused), lasting("tool_authorization_unsupported"));
+    let scoped = Launch {
+        file_scope: Some(vec![FileRoot {
+            path: "/home".into(),
+            writable: false,
+        }]),
+        ..launch()
+    };
+    let refused = admission.admit(&target, scoped, false).await;
+    assert_eq!(why(refused), lasting("file_scope_unsupported"));
+}
+
+fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
+    let reason = "/home/somebody/agent".into();
+    Some(OpenError::Unavailable(Unavailable { cause, reason }))
+}
+
+#[tokio::test]
+async fn a_refusal_names_the_cause_but_no_path() {
+    let device = Device::new();
+    for (lacks, cause, retryable) in [
+        (
+            unavailable(UnavailableCause::NotInstalled),
+            "not_installed",
+            true,
+        ),
+        (
+            unavailable(UnavailableCause::NotExecutable),
+            "not_executable",
+            true,
+        ),
+        (
+            unavailable(UnavailableCause::TooOld),
+            "version_blocked",
+            false,
+        ),
+        (
+            unavailable(UnavailableCause::TimedOut),
+            "probe_timeout",
+            true,
+        ),
+        (
+            unavailable(UnavailableCause::Unrecognized),
+            "probe_failed",
+            true,
+        ),
+        (
+            Some(OpenError::Failed("/home/somebody".into())),
+            "probe_failed",
+            true,
+        ),
+    ] {
+        let admission = device.admission(vec![cli("cli", lacks)]);
+        let refused = admit(&admission, of("cli", HarnessSelection::DeviceDefault {})).await;
+        assert!(!format!("{refused:?}").contains("somebody"));
+        let expected = ("runtime_unavailable".into(), Some(cause.into()), retryable);
+        assert_eq!(why(refused), expected);
+    }
+    let admission = device.admission(vec![cli("cli", None)]);
+    let refused = admit(&admission, of("other", HarnessSelection::DeviceDefault {})).await;
+    let cause = Some("runtime_not_configured".into());
+    assert_eq!(why(refused), ("runtime_unavailable".into(), cause, false));
+}
+
+#[tokio::test]
+async fn the_device_chooses_the_first_runtime_that_can() {
+    let device = Device::new();
+    let absent = || cli("absent", unavailable(UnavailableCause::NotInstalled));
+    let auto = |candidates, host_approves| {
+        let admission = device.admission(candidates);
+        async move {
+            let target = ExecutionTarget::Auto;
+            admission.admit(&target, launch(), host_approves).await
+        }
+    };
+    let candidates = vec![built_in(), absent(), cli("one", None), cli("two", None)];
+    let admitted = auto(candidates, false).await.unwrap();
+    assert_eq!(admitted.runtime.descriptor().id.as_str(), "one");
+
+    let none = Some("none_available".into());
+    let refused = why(auto(vec![built_in(), absent()], false).await);
+    assert_eq!(refused, ("runtime_unavailable".into(), none, true));
+    // All are there, but none asks before it calls a tool.
+    let refused = why(auto(vec![cli("one", None)], true).await);
+    assert_eq!(refused, ("offer_capability_missing".into(), None, true));
+}
