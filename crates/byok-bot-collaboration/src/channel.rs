@@ -137,8 +137,6 @@ pub enum Heard {
 pub enum Error {
     #[error("there is no such Bot, thread or message")]
     NotFound,
-    #[error("only the owner of the Bot can do this")]
-    NotTheOwner,
     #[error("only a message that did not arrive, or perhaps not, can be sent again")]
     NotAgain,
     #[error("the owner has to allow messages first")]
@@ -199,9 +197,9 @@ impl Channels {
 
     async fn of_owner(&self, tenant: &TenantId, bot: &BotId, by: &PersonId) -> Result<(), Error> {
         match table::owner(&*self.store, tenant, bot).await? {
-            None => Err(Error::NotFound),
             Some(owner) if owner == *by => Ok(()),
-            Some(_) => Err(Error::NotTheOwner),
+            // Nobody else learns that it exists.
+            Some(_) | None => Err(Error::NotFound),
         }
     }
 

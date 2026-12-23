@@ -663,7 +663,7 @@ async fn what_the_owner_switches_off_does_not_go_out() {
     let channels = stage.channels();
     let other = PersonId::new("other").unwrap();
     let not_his = channels.disallow(&tenant(), &other, &bot()).await;
-    assert!(matches!(not_his, Err(Error::NotTheOwner)));
+    assert!(matches!(not_his, Err(Error::NotFound)));
     channels
         .disallow(&tenant(), &owner(), &bot())
         .await
@@ -724,7 +724,7 @@ async fn the_owner_sends_a_message_again_as_a_new_one() {
     let other = PersonId::new("other").unwrap();
     let channels = stage.channels();
     let not_his = channels.again(&tenant(), &other, &old.id).await;
-    assert!(matches!(not_his, Err(Error::NotTheOwner)));
+    assert!(matches!(not_his, Err(Error::NotFound)));
     let views = Views::new(stage.store());
     let (tenant, owner, bot) = (tenant(), owner(), bot());
     let undelivered = async |now| {

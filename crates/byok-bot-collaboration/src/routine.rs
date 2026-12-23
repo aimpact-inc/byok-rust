@@ -56,8 +56,6 @@ impl Record for OpenRoutines {
 pub enum Error {
     #[error("there is no such Bot or routine")]
     NotFound,
-    #[error("only the owner of the Bot can do this")]
-    NotTheOwner,
     #[error("the id is already used for something else")]
     IdTaken,
     #[error("the Bot has enough routines")]
@@ -116,9 +114,9 @@ impl Routines {
 
     async fn of_owner(&self, tenant: &TenantId, bot: &BotId, by: &PersonId) -> Result<(), Error> {
         match table::owner(self.store(), tenant, bot).await? {
-            None => Err(Error::NotFound),
             Some(owner) if owner == *by => Ok(()),
-            Some(_) => Err(Error::NotTheOwner),
+            // Nobody else learns that it exists.
+            Some(_) | None => Err(Error::NotFound),
         }
     }
 
