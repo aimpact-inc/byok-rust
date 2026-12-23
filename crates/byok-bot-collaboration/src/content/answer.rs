@@ -1,12 +1,15 @@
 //! What a turn answers, as the rules take it.
 
-use super::name;
-use crate::rules::{AnswerOption, Answers, Choices, Deed, DefaultAnswer, NewAsk, Title};
+use super::{data, name};
+use crate::rules::{
+    AnswerOption, Answers, Choices, Deed, DefaultAnswer, Message, NewAsk, Source, Title, Turn,
+};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::offer::{Offer, TerminalProjection};
 use byok_wire::v9::terminal::ResultDocument;
 use serde::Deserialize;
+use serde_json::json;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
@@ -32,6 +35,10 @@ struct Requests {
     retitle_thread: Vec<RetitleThread>,
     #[serde(default)]
     retarget_thread: Vec<RetargetThread>,
+    #[serde(default)]
+    forward_to_thread: Vec<ForwardToThread>,
+    #[serde(default)]
+    react: Vec<React>,
     continue_thread: Option<ContinueThread>,
     #[serde(default)]
     confirmable_action: Vec<ConfirmableAction>,
@@ -60,6 +67,8 @@ pub struct Asked {
     pub question: Option<NewAsk>,
     pub proposals: Vec<Proposed>,
     pub deeds: Vec<Deed>,
+    /// Requests that name nothing, for the Bot.
+    pub unfit: Vec<String>,
 }
 
 /// An action that the Bot wants, before the Host knows whether it fits.
@@ -133,6 +142,21 @@ struct RetargetThread {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForwardToThread {
+    message_ref: String,
+    thread_id: String,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct React {
+    message_ref: String,
+    emoji: String,
+}
+
+#[derive(Deserialize)]
 struct ContinueThread {
     request: String,
 }
@@ -141,7 +165,7 @@ struct ContinueThread {
 /// identifier comes from the turn and the place in the result, so a second reading gives the same
 /// ones, and a model cannot choose one.
 pub fn read_answer(
-    turn: &TurnId,
+    turn: &Turn,
     offer: &Offer,
     document: Option<&ResultDocument>,
 ) -> Result<Asked, Unfit> {
@@ -159,12 +183,14 @@ pub fn read_answer(
         Unfit(found.join("; "))
     })?;
     let mut requests: Requests = serde_json::from_str(&document.json().to_text()).map_err(unfit)?;
-    let question = requests.ask_user.take().map(|ask| question(turn, ask));
+    let question = requests.ask_user.take().map(|ask| question(&turn.id, ask));
+    let mut unfit = Vec::new();
     Ok(Asked {
         note: requests.status_note.take(),
         question: question.transpose()?,
-        proposals: proposals(turn, &mut requests)?,
-        deeds: deeds(turn, requests)?,
+        proposals: proposals(&turn.id, &mut requests)?,
+        deeds: deeds(turn, requests, &mut unfit)?,
+        unfit,
     })
 }
 
@@ -218,7 +244,8 @@ fn question(turn: &TurnId, ask: AskUser) -> Result<NewAsk, Unfit> {
     Ok(NewAsk::Question { id, text, answers })
 }
 
-fn deeds(turn: &TurnId, requests: Requests) -> Result<Vec<Deed>, Unfit> {
+fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result<Vec<Deed>, Unfit> {
+    let turn = &of.id;
     let new_turn = |what: &str, index| TurnId::new(name(turn.as_str(), what, index)).map_err(unfit);
     let title = |title: String| Title::new(title).map_err(unfit);
     let mut opened = BTreeMap::new();
@@ -259,6 +286,34 @@ fn deeds(turn: &TurnId, requests: Requests) -> Result<Vec<Deed>, Unfit> {
             reason: item.reason,
         });
     }
+    let mut message = |number: String| {
+        let found = message(of, &number).map(|message| message.id.clone());
+        if found.is_none() {
+            unfit_items.push(data(&json!({
+                "messageRef": number, "why": "the owner sent no message with this number in this turn",
+            })));
+        }
+        found
+    };
+    for (index, item) in requests.forward_to_thread.into_iter().enumerate() {
+        if let Some(message) = message(item.message_ref) {
+            deeds.push(Deed::Forward {
+                thread: named(item.thread_id)?,
+                turn: new_turn("forward", index)?,
+                message,
+                note: item.note,
+            });
+        }
+    }
+    for item in requests.react {
+        if let Some(message) = message(item.message_ref) {
+            deeds.push(Deed::React {
+                turn: turn.clone(),
+                message,
+                emoji: item.emoji,
+            });
+        }
+    }
     for (index, item) in requests.message_thread.into_iter().enumerate() {
         deeds.push(Deed::Message {
             thread: named(item.thread_id)?,
@@ -273,4 +328,12 @@ fn deeds(turn: &TurnId, requests: Requests) -> Result<Vec<Deed>, Unfit> {
         });
     }
     Ok(deeds)
+}
+
+/// A model names a message of its turn by the number that it has there.
+fn message<'a>(turn: &'a Turn, number: &str) -> Option<&'a Message> {
+    let Source::Owner { messages, .. } = &turn.source else {
+        return None;
+    };
+    messages.get(number.parse::<usize>().ok()?.checked_sub(1)?)
 }

@@ -257,7 +257,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 - **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
-- **定义只读一次。** 工具按名字排序，schema 一字不改。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；工具变了就报 `NotResumable`，要开新会话（I12）。
+- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；列表变了就报 `NotResumable`，要开新会话（I12）。
 - **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
@@ -274,9 +274,9 @@ runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问
 
 ### 任务的结果文档
 
-offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`；其他工具则收到 `{}`，因为模型写了空文字时 Codex 会省掉它。
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultContract::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`；其他工具则收到 `{}`，因为模型写了空文字时 Codex 会省掉它。
 
-合约名以 `bot-turn-outcome.` 开头的 offer，`SubmitResult::new` 一律拒绝：这类结果还有 schema 写不出的规则，设备现在没有，收下的结果可能到 Host 才被拒。
+合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。违反一条，Host 就拒绝整份结果，而回合已经付了钱。所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；没有结果，任务就是失败。
 
@@ -335,7 +335,9 @@ sequenceDiagram
 
 ## HTTP 应用
 
-`byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。Run、Attempt、设备、配对码和 token 都在 Host 的同一个库里。产品在自己的进程里用 `App::submit` 提交 Run。
+`byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。Run、Attempt、设备、配对码和 token 都在 Host 的同一个库里。产品在自己的进程里用 `App::runs` 提交 Run。
+
+改变 Run 只有一个入口 `byok_host::runs::Runs`：产品的提交和取消、设备的报告、定时器和吊销都经过它。所以每个新的 Run 都检查过它引用的 blob，跟着 Run 一起变的数据（例如 Bot 的回合）只要实现一次 `Follower`，就和每一步写在同一次提交里。只在某一步附加的内容用 `Runs::apply` 的 `Join`，它可以拒绝这一步。
 
 | 路径 | 谁调用 | 凭证 |
 | --- | --- | --- |
@@ -358,7 +360,7 @@ sequenceDiagram
 长的指令、图片和设备的产物作为 blob 单独传。
 
 - blob 的 id 就是内容的 SHA-256，每个租户各存各的。读取方拿到的每个字节都比对过摘要：`byok_store::blobs` 的类型不让没比对过的内容出去，流式读取也一样。内容被换掉时，设备得到错误或中断的应答，同一份内容重新上传一次就修好。
-- 产品先把 blob 放进 `App::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
+- 产品先把 blob 放进 `Runs::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
 - 地址只允许一种操作：读这个 blob，或写入它。签名绑定方法、租户、设备、blob、大小和到期时间。租户每次都从设备的登记行来，所以吊销后没到期的地址也失效。
 - 上传 30 秒没有新数据就中断。每个租户同时能有几个上传，由 `Limits::uploads` 决定。
 

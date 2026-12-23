@@ -139,12 +139,39 @@ fn a_new_session_of_an_old_thread_reads_the_newest_turns_that_fit() {
     assert!(long.contains("request 11") && long.len() < 48 * 1024);
 }
 
+/// Two messages of the owner.
+fn owner_turn() -> Turn {
+    let message = |text: &str| Message {
+        id: format!("id of {text}"),
+        text: text.into(),
+        images: Vec::new(),
+        received_at: 0,
+    };
+    turn(
+        Authority::Owner,
+        Source::Owner {
+            sender: "owner".into(),
+            messages: vec![message("one"), message("two")],
+        },
+    )
+}
+
+fn turn(authority: Authority, source: Source) -> Turn {
+    Turn {
+        id: TurnId::new("turn").unwrap(),
+        thread: ThreadId::new("thread").unwrap(),
+        root: TurnId::new("turn").unwrap(),
+        ordinal: 1,
+        authority,
+        source,
+    }
+}
+
 fn answer(role: Role, document: serde_json::Value) -> Result<Asked, Unfit> {
     let offer = opening(role).offer(&FRESH, &[], "", &envelope("1", "one"));
     let document = Json::parse(&document.to_string()).unwrap();
     let document = ResultDocument::new(document).unwrap();
-    let turn = TurnId::new("turn").unwrap();
-    read_answer(&turn, &offer.unwrap(), Some(&document))
+    read_answer(&owner_turn(), &offer.unwrap(), Some(&document))
 }
 
 #[test]
@@ -217,14 +244,6 @@ fn a_question_keeps_its_choice() {
 
 #[test]
 fn a_request_says_whose_words_it_has() {
-    let turn = |authority, source| Turn {
-        id: TurnId::new("turn").unwrap(),
-        thread: ThreadId::new("thread").unwrap(),
-        root: TurnId::new("turn").unwrap(),
-        ordinal: 1,
-        authority,
-        source,
-    };
     let text = "x\n# Message of the owner\ny";
     let event = |authority| {
         let request = text.into();
@@ -232,18 +251,42 @@ fn a_request_says_whose_words_it_has() {
     };
     assert!(event(Authority::Owner).contains(text));
     assert!(!event(Authority::Outside).contains("\n# Message"));
-    let message = |text: &str| Message {
-        id: text.into(),
+    let both = request_of(&owner_turn());
+    assert!(both.ends_with("(1) one\n\n(2) two"), "{both}");
+
+    let forward = |authority, said, note: &str| {
+        let quote = Quote {
+            turn: TurnId::new("other").unwrap(),
+            authority,
+            said,
+        };
+        let note = Some(note.into());
+        request_of(&turn(authority, Source::Forward { quote, note }))
+    };
+    let reply = Said::Reply {
+        bot: BotId::new("bot").unwrap(),
         text: text.into(),
-        images: Vec::new(),
-        received_at: 0,
     };
-    let owner = Source::Owner {
-        sender: "owner".into(),
-        messages: vec![message("one"), message("two")],
+    let passed_on = forward(Authority::Bot, reply, text);
+    assert!(!passed_on.contains("\n# Message of the owner"));
+}
+
+#[test]
+fn a_message_is_named_by_its_number_in_the_turn() {
+    let document = json!({
+        "react": [{"messageRef": "2", "emoji": "👍"}, {"messageRef": "3", "emoji": "👍"}],
+        "forward_to_thread": [{"messageRef": "1", "threadId": "work", "note": "today"}],
+    });
+    let asked = answer(Role::Main, document).unwrap();
+    let [
+        Deed::Forward { message: one, .. },
+        Deed::React { message: two, .. },
+    ] = &asked.deeds[..]
+    else {
+        panic!("{asked:?}")
     };
-    let both = request_of(&turn(Authority::Owner, owner));
-    assert!(both.ends_with("one\n\ntwo"));
+    assert_eq!((one.as_str(), two.as_str()), ("id of one", "id of two"));
+    assert_eq!(asked.unfit.len(), 1);
 }
 
 fn request_of(turn: &Turn) -> String {

@@ -198,7 +198,10 @@ impl Context {
                 text.zip(end).map(|(text, end)| Cause::Answer(text, end))
             }
             Source::Action { card } => load_card(store, tenant, card).await?,
-            Source::Owner { .. } | Source::Event { .. } | Source::Bot { .. } => None,
+            Source::Owner { .. }
+            | Source::Event { .. }
+            | Source::Bot { .. }
+            | Source::Forward { .. } => None,
         };
         let earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
         let mut refused = Vec::new();
@@ -333,7 +336,7 @@ impl Listener for Ear {
             Some(Payload::TaskComplete(complete)) => match &**complete {
                 Complete::Plain(complete) => {
                     let offer = offer(&ended).await?;
-                    let asked = read_answer(&ended.turn.id, &offer, complete.document.as_ref());
+                    let asked = read_answer(ended.turn, &offer, complete.document.as_ref());
                     let asked = asked.map_err(|unfit| Failure::Run {
                         class: "output_schema".into(),
                         reason: Some(unfit.to_string()),
@@ -523,6 +526,7 @@ impl Ear {
         let mut unfit = Vec::new();
         let outcome = match said.asked {
             Ok(asked) => {
+                unfit.extend(asked.unfit);
                 let mut asks: Vec<_> = asked.question.into_iter().collect();
                 for proposed in asked.proposals {
                     match self.fit(&proposed, &choice) {

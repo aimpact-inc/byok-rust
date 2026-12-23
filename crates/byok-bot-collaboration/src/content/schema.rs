@@ -34,6 +34,14 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
                 list(&[("threadId", text(160)), ("text", text(1000))]),
             ),
             (
+                "forward_to_thread",
+                items(&closed(
+                    &[("messageRef", text(4)), ("threadId", text(160))],
+                    &[("note", text(300))],
+                )),
+            ),
+            ("react", react()),
+            (
                 "retitle_thread",
                 list(&[("threadId", text(160)), ("title", text(80))]),
             ),
@@ -50,6 +58,7 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
         Role::Worker => vec![
             ("continue_thread", closed(&[("request", text(1000))], &[])),
             ("ask_user", ask_user()),
+            ("react", react()),
             ("status_note", text(120)),
         ],
     };
@@ -125,7 +134,14 @@ fn closed(required: &[(&str, String)], optional: &[(&str, String)]) -> String {
 }
 
 fn list(required: &[(&str, String)]) -> String {
-    let item = closed(required, &[]);
+    items(&closed(required, &[]))
+}
+
+fn react() -> String {
+    list(&[("messageRef", text(4)), ("emoji", text(32))])
+}
+
+fn items(item: &str) -> String {
     format!(r#"{{"type":"array","minItems":1,"maxItems":{ITEMS},"items":{item}}}"#)
 }
 

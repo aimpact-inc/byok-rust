@@ -17,10 +17,10 @@ pub use ear::{Answer, Profile};
 use crate::content::{Account, Model, name};
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Reply, Scope, Setup, Source, Step, Thread, Title, Turn,
+    Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
 };
 use crate::store::rows::change;
-use crate::store::{Bots, Call, Error, Find, Intent, Request, Start, Started};
+use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
 use async_trait::async_trait;
@@ -302,7 +302,40 @@ impl Turns {
         if owner.as_ref() != Some(by) {
             return Err(Refusal::NotTheOwner.into());
         }
-        self.bots.execute(tenant, call, now).await
+        let Intent::Forward { what, .. } = &call.intent else {
+            return self.bots.execute(tenant, call, now).await;
+        };
+        let passed_on = self.passed_on(tenant, by, what).await?;
+        let mut call = call.clone();
+        if let Intent::Forward { what, .. } = &mut call.intent {
+            *what = passed_on;
+        }
+        self.bots.execute(tenant, &call, now).await
+    }
+
+    /// What `by` passes on, from a Bot that is his too, in the words that the Host has stored.
+    async fn passed_on(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        what: &PassOn,
+    ) -> Result<PassOn, Error> {
+        let (PassOn::Message { turn, .. } | PassOn::Quote { turn } | PassOn::Reply { turn, .. }) =
+            what;
+        let said = self.bots.turn(tenant, turn).await?.ok_or(Error::NotFound)?;
+        let thread = self.bots.thread(tenant, &said.thread).await?;
+        let bot = thread.ok_or(Error::NotFound)?.bot().clone();
+        if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
+            return Err(Refusal::NotTheOwner.into());
+        }
+        if !matches!(what, PassOn::Reply { .. }) {
+            return Ok(what.clone());
+        }
+        let answer = self.bots.get::<Answer>(tenant, turn.as_str()).await?;
+        Ok(PassOn::Reply {
+            turn: turn.clone(),
+            text: answer.ok_or(Error::NotFound)?.text,
+        })
     }
 
     async fn owner(&self, tenant: &TenantId, bot: &BotId) -> Result<Option<PersonId>, Error> {
@@ -321,7 +354,8 @@ impl Turns {
             Intent::Send { thread, sender, .. } if sender == person.as_str() => {
                 Of::Thread(thread.clone())
             }
-            Intent::CancelTurn { thread, .. }
+            Intent::Forward { thread, .. }
+            | Intent::CancelTurn { thread, .. }
             | Intent::CloseThread { thread, .. }
             | Intent::ReopenThread { thread }
             | Intent::RenameThread { thread, .. }
@@ -812,6 +846,10 @@ fn new_turn(ends: &str) -> Result<TurnId, StoreError> {
 fn has_images(turn: &Turn) -> bool {
     match &turn.source {
         Source::Owner { messages, .. } => messages.iter().any(|it| !it.images.is_empty()),
+        Source::Forward { quote, .. } => match &quote.said {
+            Quoted::Message { message } => !message.images.is_empty(),
+            Quoted::Reply { .. } => false,
+        },
         Source::Event { .. }
         | Source::Bot { .. }
         | Source::Answer { .. }

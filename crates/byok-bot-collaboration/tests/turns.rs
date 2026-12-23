@@ -9,7 +9,7 @@ mod support;
 use async_trait::async_trait;
 use byok_bot_collaboration::content::{self, Model};
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{Call, Error, Find, Intent, Request};
+use byok_bot_collaboration::store::{Call, Error, Find, Intent, PassOn, Request};
 use byok_bot_collaboration::turns::{
     Approved, Choice, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
@@ -652,6 +652,35 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_forwarded_reply_has_the_words_that_the_host_stored() {
+    let mut stage = Stage::new().await;
+    let replied = stage.say("one").await;
+    let offer = stage.offer().await;
+    stage.complete(&offer, "what the Bot said", "s", None).await;
+    let forward = |by: &str| {
+        let new = TurnId::new(format!("forward by {by}").replace(' ', "-")).unwrap();
+        let what = PassOn::Reply {
+            turn: replied.clone(),
+            text: "what the Bot never said".into(),
+        };
+        let (thread, note) = (main_thread(), None);
+        Intent::Forward {
+            thread,
+            new,
+            what,
+            note,
+        }
+    };
+    let other = PersonId::new("other").unwrap();
+    let refused = stage.command(&other, forward("other")).await;
+    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    stage.command(&owner(), forward("owner")).await.unwrap();
+    let next = stage.offer().await;
+    assert!(next.text().contains("what the Bot said"));
+    assert!(!next.text().contains("never"));
 }
 
 const DRAFT: &str = r#"{"text":"Hello","n":1.50}"#;
