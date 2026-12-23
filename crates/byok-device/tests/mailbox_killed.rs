@@ -500,7 +500,7 @@ async fn device() {
         stopping,
     };
     let (post, connection) = Connection::open(Arc::new(mailbox)).await.unwrap();
-    let root = DeviceRoot::open(&stage.path("root")).unwrap();
+    let root = DeviceRoot::open(&stage.0.canonicalize().unwrap().join("root")).unwrap();
     let homes = root.recover().await;
     let world = Arc::new(World {
         stage: stage.clone(),
