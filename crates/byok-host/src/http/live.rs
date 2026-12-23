@@ -23,7 +23,6 @@ use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
-use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
@@ -33,8 +32,8 @@ const WAITING_BYTES: usize = 1024 * 1024;
 const LOOK_MS: u64 = 5_000;
 /// How long a stream goes on after the product ended its login.
 const LOGIN_MS: u64 = 30_000;
-/// After so long without a message, a stream sends a comment, because a proxy can cut a connection
-/// that it thinks is dead.
+/// After so long without a message, and at most [`LOOK_MS`] more, a stream sends a comment. A proxy
+/// can cut a connection that it thinks is dead.
 const BEAT_MS: u64 = 15_000;
 
 /// The runs that somebody looks at in this process.
@@ -168,6 +167,12 @@ pub struct Watch {
     stale: Option<[News; 2]>,
 }
 
+enum Turn {
+    Seen(Seen),
+    Quiet,
+    End,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     /// The first state is still to come, and goes before every message.
@@ -199,24 +204,34 @@ impl Watch {
     /// Nothing after the end of the run. The caller may drop a call that waits, and call again.
     pub async fn next(&mut self) -> Result<Option<Seen>, StoreError> {
         loop {
-            if self.shown == Shown::Last && self.run.conclusion().is_some() {
-                return Ok(None);
-            }
-            if self.shown != Shown::Nothing
-                && let Some(seen) = lock(&self.waiting).pop()
-            {
-                return Ok(Some(seen));
-            }
-            if self.shown != Shown::Last {
-                self.shown = Shown::Last;
-                return Ok(Some(Seen::Run(Box::new(self.run.clone()))));
-            }
-            if self.stale.is_some() {
-                self.wait().await;
-            } else {
-                self.look().await?;
+            match self.turn().await? {
+                Turn::Seen(seen) => return Ok(Some(seen)),
+                Turn::Quiet => {}
+                Turn::End => return Ok(None),
             }
         }
+    }
+
+    /// One look or one wait of at most [`LOOK_MS`].
+    async fn turn(&mut self) -> Result<Turn, StoreError> {
+        if self.shown == Shown::Last && self.run.conclusion().is_some() {
+            return Ok(Turn::End);
+        }
+        if self.shown != Shown::Nothing
+            && let Some(seen) = lock(&self.waiting).pop()
+        {
+            return Ok(Turn::Seen(seen));
+        }
+        if self.shown != Shown::Last {
+            self.shown = Shown::Last;
+            return Ok(Turn::Seen(Seen::Run(Box::new(self.run.clone()))));
+        }
+        if self.stale.is_some() {
+            self.wait().await;
+        } else {
+            self.look().await?;
+        }
+        Ok(Turn::Quiet)
     }
 
     async fn look(&mut self) -> Result<(), StoreError> {
@@ -305,6 +320,7 @@ impl App {
             request: parts.clone(),
             login: self.login.clone(),
             checked: self.environment.now(),
+            sent: self.environment.now(),
         };
         Ok(events(stream, self.environment.clone()))
     }
@@ -316,34 +332,35 @@ struct Stream {
     login: Arc<dyn Login>,
     /// When the login was still good.
     checked: u64,
+    /// When the last bytes went out.
+    sent: u64,
 }
 
 #[async_trait]
 impl Chunks for Stream {
     async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
-        let environment = self.watch.environment.clone();
-        let seen = {
-            let mut next = pin!(self.watch.next());
-            let mut beat = environment.sleep(BEAT_MS);
-            poll_fn(|context| match next.as_mut().poll(context) {
-                Poll::Ready(seen) => Poll::Ready(Some(seen)),
-                Poll::Pending => beat.as_mut().poll(context).map(|()| None),
-            })
-            .await
-        };
-        let now = self.watch.environment.now();
-        if now >= self.checked + LOGIN_MS {
-            let owner = self.login.owner(&self.request).await?;
-            if owner.is_none_or(|owner| owner.tenant != self.watch.key.0) {
-                return Ok(None);
+        let seen = loop {
+            let turn = self.watch.turn().await?;
+            let now = self.watch.environment.now();
+            if now >= self.checked + LOGIN_MS {
+                let owner = self.login.owner(&self.request).await?;
+                if owner.is_none_or(|owner| owner.tenant != self.watch.key.0) {
+                    return Ok(None);
+                }
+                self.checked = now;
             }
-            self.checked = now;
-        }
-        let Some(seen) = seen.transpose()? else {
-            return Ok(Some(Bytes::from_static(b":\n\n")));
-        };
-        let Some(seen) = seen else {
-            return Ok(None);
+            match turn {
+                Turn::Seen(seen) => {
+                    self.sent = now;
+                    break seen;
+                }
+                Turn::Quiet if now >= self.sent + BEAT_MS => {
+                    self.sent = now;
+                    return Ok(Some(Bytes::from_static(b":\n\n")));
+                }
+                Turn::Quiet => {}
+                Turn::End => return Ok(None),
+            }
         };
         let (kind, data) = match seen {
             Seen::Run(run) => {
