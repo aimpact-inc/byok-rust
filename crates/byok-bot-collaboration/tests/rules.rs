@@ -413,8 +413,12 @@ impl World {
             let running = self.thread.running().unwrap();
             if let Some(Row::TurnEnd(end)) = rows.iter().find(|row| ended_here(row)) {
                 let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
-                let resumes = matches!(running.session, Plan::Resume { .. });
-                let goes_on = resumes && self.thread.is_open() && !running.cancelling && !stopped;
+                // Who closed the thread in between ended the session too.
+                let row = serde_json::to_value(&self.thread).unwrap();
+                let slot = &row["state"]["session"];
+                let has_session = slot["held"] == "lent" || slot["reset"] == "cleared";
+                let resumes = matches!(running.session, Plan::Resume { .. }) && has_session;
+                let goes_on = resumes && !running.cancelling && !stopped;
                 assert!(!(matches!(step, Step::Lost) && goes_on), "{step:?}");
                 let last = thread.last().unwrap();
                 assert_eq!((&last.turn, &end.turn), (&running.turn, &running.turn));

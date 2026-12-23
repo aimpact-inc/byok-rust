@@ -977,15 +977,14 @@ fn the_main_thread_hears_what_failed_and_not_what_the_owner_stopped() {
 
 #[test]
 fn a_root_without_budget_waits_while_the_thread_holds_news_of_another() {
-    // What a schedule started lets the owner's message pass.
-    let world = World::new().step(Step::Event(Authority::Owner));
-    let world = world.step(Step::Run(main_id()));
-    let world = world.step(Step::End(main_id(), vec![world.open(0)]));
-    let id = world.threads.keys().find(|id| **id != main_id()).unwrap();
-    let id = id.clone();
+    // Two pieces of work of the main thread, and the owner's message passes the second.
+    let world = World::asked();
+    let id = ThreadId::new("of t1").unwrap();
+    let deeds = vec![world.open(0), world.message(&id, 1)];
+    let world = world.step(Step::End(main_id(), deeds));
     let world = world.step(Step::Run(id.clone()));
     let first = world.threads[&id].running().unwrap().clone();
-    let world = world.step(Step::End(id.clone(), vec![world.goes_on()]));
+    let world = world.step(Step::End(id.clone(), vec![]));
     assert!(world.threads[&id].untold_roots().contains(&first.root));
     let world = world.step(Step::Say(id.clone()));
     let next = world.threads[&id].next().unwrap();
@@ -996,7 +995,10 @@ fn a_root_without_budget_waits_while_the_thread_holds_news_of_another() {
     let blocked: Vec<_> = queue.iter().filter(|it| it.block.is_some()).collect();
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].turn, owners);
-    // The work behind it goes on, and then the main thread hears of both.
+    // With new budget it starts, then the work behind it, and the main thread hears of both parts.
+    let world = world.step(Step::Run(id.clone()));
+    assert_eq!(world.threads[&id].running().unwrap().turn, owners);
+    let world = world.step(Step::End(id.clone(), vec![]));
     let world = world.step(Step::Run(id.clone()));
     let last = world.threads[&id].running().unwrap().turn.clone();
     let world = world.step(Step::End(id, vec![]));

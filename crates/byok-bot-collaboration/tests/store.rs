@@ -1361,14 +1361,11 @@ async fn a_card_that_ended_as_unknown_takes_the_first_late_report() {
 }
 
 #[tokio::test]
-async fn what_a_stopped_bot_cannot_do_waits_and_delays_nothing_else() {
+async fn a_question_that_is_put_off_delays_nothing_else_and_waits_after_a_stop() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);
     let bots = working(&path).await;
     answer(&bots, "t1", "t1.1", vec![question("q1"), action("c1")]).await;
-    act(&bots, standing("stop", Standing::Suspended), 2)
-        .await
-        .unwrap();
     let first = async || {
         let due = bots.due(u64::MAX, None, 9).await.unwrap();
         due.iter().map(|row| row.at).collect::<Vec<_>>()
@@ -1379,9 +1376,6 @@ async fn what_a_stopped_bot_cannot_do_waits_and_delays_nothing_else() {
         question: QuestionId::new("q1").unwrap(),
         new: turn("a1"),
     };
-    let refused = call(&bots, None, expire.clone(), now).await;
-    let stopped = matches!(refused, Err(Error::Refused(Refusal::BotSuspended)));
-    assert!(stopped, "{refused:?}");
     let work = thread("work");
     bots.postpone(&tenant(), &work, now, now + 5).await.unwrap();
     assert_eq!(first().await, [now + 5]);
@@ -1390,11 +1384,15 @@ async fn what_a_stopped_bot_cannot_do_waits_and_delays_nothing_else() {
     bots.postpone(&tenant(), &work, now, later).await.unwrap();
     assert_eq!(first().await, [1 + CARD_MS]);
 
-    act(&bots, standing("go", Standing::Active), now)
-        .await
-        .unwrap();
+    for (key, to) in [("stop", Standing::Suspended), ("go", Standing::Active)] {
+        act(&bots, standing(key, to), now).await.unwrap();
+    }
     let reply = call(&bots, None, expire, now).await.unwrap();
-    assert_eq!(reply, Reply::Turn(turn("a1")));
+    assert_eq!(reply, Reply::Done);
+    // It has no time any more, and the owner can still answer it.
+    assert_eq!(first().await, [1 + CARD_MS]);
+    let row = bots.thread(&tenant(), &work).await.unwrap().unwrap();
+    assert_eq!((row.asks().len(), row.question_due_at()), (2, None));
 }
 
 /// Runs one turn of the main thread to its end.
@@ -1628,39 +1626,6 @@ async fn a_result_is_told_when_the_work_after_it_is_cancelled() {
             of: vec![turn("a1")]
         }
     );
-}
-
-/// The turn with the news waits since before a stop of the Bot, so it takes no more of them.
-#[tokio::test]
-async fn a_report_needs_a_free_id_when_the_last_one_is_too_old() {
-    let dir = TempDir::new().unwrap();
-    let (_, bots) = open(&dir.path().join(FILE)).await;
-    act(&bots, create(), 0).await.unwrap();
-    let deeds = vec![hands_out("a", "a1")];
-    assert_eq!(directs(&bots, "m1", "m1.1", deeds).await, []);
-    let later = 1 + DEFAULT_AFTER;
-    let expire = Intent::ExpireQuestion {
-        question: QuestionId::new("q1").unwrap(),
-        new: turn("a2"),
-    };
-    for (what, now) in [
-        (Do::Start(start("a", "a1", "a1")), 1),
-        (claim("a1.1"), 1),
-        (ask("a1.1", "a", vec![question("q1")]), 1),
-        (Do::Call(None, news("m1", "n1")), 1 + REPORT_MS),
-        (standing("stop", Standing::Suspended), 2 + REPORT_MS),
-        (standing("go", Standing::Active), 3 + REPORT_MS),
-        (Do::Call(None, expire), later),
-        (Do::Start(start("a", "a2", "a2")), later),
-        (claim("a2.1"), later),
-        (complete("a2.1", "a"), later),
-    ] {
-        act(&bots, what, now).await.unwrap();
-    }
-    let taken = call(&bots, None, news("m1", "a1"), later + REPORT_MS).await;
-    assert!(matches!(taken, Err(Error::IdTaken)), "{taken:?}");
-    let told = call(&bots, None, news("m1", "n2"), later + REPORT_MS).await;
-    assert_eq!(told.unwrap(), Reply::Turn(turn("n2")));
 }
 
 #[tokio::test]
