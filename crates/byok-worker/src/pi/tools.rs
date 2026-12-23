@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The versions of MCP with this transport, the preferred one first.
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// pi takes no more tools, and no longer line.
 const TOOLS: usize = 128;
 const ANSWER_BYTES: usize = 4 * 1024 * 1024;
@@ -62,7 +63,12 @@ impl HostTools {
     /// What the model reads about them, always in the same order.
     pub(super) fn definitions(&self) -> Value {
         let tools = self.0.iter().map(|(name, tool)| {
-            json!({"name": name, "description": tool.description, "inputSchema": tool.input})
+            let mut input = tool.input.clone();
+            // MCP reads a schema that names no dialect as this one, and pi as Draft 7.
+            if let Some(input) = input.as_object_mut() {
+                input.entry("$schema").or_insert_with(|| DIALECT.into());
+            }
+            json!({"name": name, "description": tool.description, "inputSchema": input})
         });
         tools.collect()
     }

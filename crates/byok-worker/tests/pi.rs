@@ -734,6 +734,18 @@ async fn refuses_servers_whose_tools_it_cannot_have() {
             "{why}: {refused}"
         );
     }
+
+    // Only 2020-12 knows `prefixItems`, and that is what MCP means without a dialect.
+    let pair = json!({"type": "array", "prefixItems": [{"type": "string"}]});
+    let host = Host::start(
+        &rig,
+        json!({"type": "object", "properties": {"pair": pair}}),
+        None,
+    );
+    let mut launch = rig.launch();
+    launch.mcp_servers = vec![host.server];
+    let session = rig.open(launch).await.unwrap();
+    session.control.close().await.unwrap();
 }
 
 /// What the service receives decides what the conversation costs.
@@ -1041,6 +1053,16 @@ mod with_a_fake {
             let refused = rig.open(launch.clone()).await.unwrap_err();
             assert_eq!(refused, OpenError::Unsupported(option.into()));
         }
+
+        launch.provider = Some(Provider {
+            model: "next contract".into(),
+            ..provider.clone()
+        });
+        let refused = rig.open(launch.clone()).await.unwrap_err();
+        assert!(
+            matches!(&refused, OpenError::Failed(reason) if reason.contains("another protocol")),
+            "{refused}"
+        );
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());

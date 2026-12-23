@@ -25,8 +25,14 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         let read = io::stdin().take(length).read_to_string(&mut key);
         assert_eq!(read.unwrap() as u64, length);
     }
+    let contract = if config["model"] == "next contract" {
+        2
+    } else {
+        1
+    };
     say(
         &json!({"type": "ready", "protocol": "rpi", "profile": "host", "version": 1,
+        "contractVersion": contract,
         "sessionId": config["sessionId"], "limits": {"frameBytes": 4 * 1024 * 1024},
         "externalTools": {"maxTimeoutMs": 1000}}),
     );

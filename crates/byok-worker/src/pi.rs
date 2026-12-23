@@ -275,10 +275,11 @@ async fn connect(
             stdin.write_all(&length).await.map_err(broken)?;
             stdin.write_all(key).await.map_err(broken)?;
         }
-        // TODO(aimpact-inc/pi-runtime#16): also check its version and commit.
+        // TODO(aimpact-inc/pi-runtime#16): also check the version and commit in `build`.
         let ready = until(&mut stdout, "ready").await?;
-        let spoken = json!([ready["protocol"], ready["profile"], ready["version"]]);
-        if spoken != json!(["rpi", "host", 1]) || ready["sessionId"] != session.0 {
+        let spoken = ["protocol", "profile", "version", "contractVersion"];
+        let spoken = json!(spoken.map(|part| &ready[part]));
+        if spoken != json!(["rpi", "host", 1, 1]) || ready["sessionId"] != session.0 {
             return Err(format!("the program speaks another protocol: {spoken}"));
         }
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);

@@ -223,7 +223,6 @@ impl Link {
     }
 
     async fn register(&self) -> Result<(), Refused> {
-        // TODO(aimpact-inc/pi-runtime#15): pi refuses all tools when one has a schema of 2020-12.
         let configured = self.configure(self.definitions.clone()).await?;
         let active = configured["activeTools"].as_array();
         let names = active.into_iter().flatten().map(Value::as_str);
@@ -673,10 +672,8 @@ impl Link {
     }
 }
 
-/// pi says that a run failed in a field of its own, never in what the model wrote.
-///
-/// TODO(aimpact-inc/pi-runtime#14): pi does not say why, so neither does this. `message` is only for
-/// people.
+/// pi says that a run failed in a field of its own, never in what the model wrote. It also says why,
+/// in `failure`, but [`TurnEnd`] has no place for that. `message` is only for people.
 fn failed(message: String) -> TurnEnd {
     TurnEnd::Failed {
         message,
