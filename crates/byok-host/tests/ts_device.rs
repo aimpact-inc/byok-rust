@@ -85,7 +85,7 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     }
     // This instruction is a blob. The agent gives it back, which the client makes another blob of.
     let long = "Say hello. ".repeat(60_000);
-    let blobs = &*host.app.blobs;
+    let blobs = host.app.runs.blobs();
     let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": {
@@ -203,7 +203,7 @@ impl Coordinator {
         let app = self.host.app.clone();
         async move {
             let (tenant, run, now) = (tenant("a"), run_id(run), Machine.now());
-            let runs = app.runs();
+            let runs = &app.runs;
             runs.cancel(&tenant, &run, "user".into(), now)
                 .await
                 .unwrap();
@@ -219,8 +219,8 @@ impl Coordinator {
         let app = self.host.app.clone();
         async move {
             let (tenant, task, now) = (tenant("a"), attempt(task), Machine.now());
-            app.runs()
-                .report(&tenant, &task, command, now)
+            app.runs
+                .report(&tenant, &task, command, None, now)
                 .await
                 .unwrap();
         }
@@ -247,7 +247,13 @@ impl Coordinator {
     }
 
     async fn attempt_phase(&self, task: &str) -> attempt::Phase {
-        let state = self.host.app.store.load(&tenant("a"), &attempt(task)).await;
+        let state = self
+            .host
+            .app
+            .runs
+            .store()
+            .load(&tenant("a"), &attempt(task))
+            .await;
         state.unwrap().unwrap().value.phase().clone()
     }
 }
@@ -358,7 +364,7 @@ async fn a_typescript_device_takes_the_answers_of_the_kernel_as_final() {
         .await;
 
     // 3. A cancellation of an ended attempt is a request of the product. The device hears nothing.
-    let (runs, owner, ended) = (host.app.runs(), tenant("a"), run_id("ended"));
+    let (runs, owner, ended) = (&host.app.runs, tenant("a"), run_id("ended"));
     let late = runs
         .cancel(&owner, &ended, "late".into(), Machine.now())
         .await;

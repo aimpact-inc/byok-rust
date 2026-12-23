@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::gateway::{Definition, Grant, GrantHolder, Permission, Tools};
+use byok_device::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use byok_runtime::ToolCall;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -16,14 +16,15 @@ pub struct Ask;
 
 #[async_trait]
 impl Tools for Ask {
-    fn definitions(&self) -> Vec<Definition> {
-        vec![Definition {
+    fn listed(&self) -> Listed {
+        let ask = Definition {
             name: "ask".into(),
             description: "Asks the host".into(),
             input_schema: to_raw_value(&json!({"type": "object", "properties": {}})).unwrap(),
             only_reads: false,
             is_harmless: false,
-        }]
+        };
+        Listed::new("host", vec![ask])
     }
 
     async fn call(&self, tool: &str, _: &str) -> Result<String, String> {

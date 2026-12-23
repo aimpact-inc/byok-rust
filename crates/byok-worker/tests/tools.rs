@@ -75,15 +75,30 @@ impl Scene {
     fn start(
         &self,
         cancelled: impl Future<Output = ()> + Send + 'static,
-        timeout: Option<u64>,
     ) -> tokio::task::JoinHandle<Answer> {
         let tools = self.tools.clone();
-        let arguments = json!({ "command": run_actor("parent"), "timeout": timeout });
+        let arguments = json!({ "command": run_actor("parent") });
         let call = tokio::spawn(async move { tools.call("bash", arguments, cancelled).await });
         self.stage
             .until("the child is up", || self.stage.is_up("child"));
         assert!(!self.stage.is_dead("parent") && !self.stage.is_dead("child"));
         call
+    }
+
+    /// Runs a command with a time limit on a clock that stands still until the command is `ready`.
+    /// So it does not matter how busy the machine is. The clock of the test must be paused.
+    async fn out_of_time(&self, command: &str, ready: impl Fn() -> bool) -> String {
+        let call = self.failed("bash", json!({ "command": command, "timeout": 3 }));
+        let clock = async {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < stage::LONG, "timed out before {command}");
+                std::thread::sleep(Duration::from_millis(5));
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(4)).await;
+        };
+        tokio::join!(call, clock).0
     }
 
     /// The proof was given, so nothing may be left. Only Windows releases a lock later.
@@ -565,12 +580,9 @@ async fn a_server_that_a_command_leaves_behind_answers_the_next_one_until_the_en
     scene.ok("bash", json!({ "command": server })).await;
     // Cancelling another call does not touch it.
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
-    let call = scene.start(
-        async {
-            let _ = cancelled.await;
-        },
-        None,
-    );
+    let call = scene.start(async {
+        let _ = cancelled.await;
+    });
     cancel.send(()).unwrap();
     call.await.unwrap();
     scene.assert_gone(&["parent", "child"]);
@@ -620,17 +632,26 @@ async fn a_long_command_line_arrives_whole() {
     assert_eq!(text.trim(), "20000");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn endless_output_does_not_hold_up_the_end() {
     let scene = scene();
-    let text = scene
-        .failed("bash", json!({ "command": "yes", "timeout": 3 }))
-        .await;
+    // The tool makes it for an output that is too long for an answer.
+    let is_long = || scene.stage.path("scratch").join("pi-bash-0.log").exists();
+    let text = scene.out_of_time("yes", is_long).await;
     assert!(text.contains("[Showing lines "), "{text}");
     assert!(text.ends_with("Command timed out after 3 seconds"));
 
-    let command = json!({ "command": "yes & exit 5", "timeout": 3 });
-    let text = scene.failed("bash", command).await;
+    // The shell exits while `yes` writes. The other process sees when that has been noticed.
+    let command = "yes & \
+        (while kill -0 $$; do sleep 0.01; done; touch exited) >/dev/null 2>&1 & \
+        until [ -e exit ]; do sleep 0.01; done; exit 5";
+    let has_exited = || {
+        if scene.stage.path("scratch").join("pi-bash-1.log").exists() {
+            fs::write(scene.path("exit"), "").unwrap();
+        }
+        scene.path("exited").exists()
+    };
+    let text = scene.out_of_time(command, has_exited).await;
     let (_, end) = text
         .split_once("Command timed out after 3 seconds. ")
         .unwrap();
@@ -643,13 +664,13 @@ async fn endless_output_does_not_hold_up_the_end() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_command_that_runs_out_of_time_ends_with_its_tree() {
     let scene = scene();
-    // Long enough for the actors to start on a busy machine, or `start` fails.
-    let answer = scene.start(pending(), Some(30)).await.unwrap();
+    let is_up = || scene.stage.is_up("child");
+    let text = scene.out_of_time(&run_actor("parent"), is_up).await;
     scene.assert_gone(&["parent", "child"]);
-    assert!(answer.failed && answer.text.contains("timed out after 30 seconds"));
+    assert!(text.contains("timed out after 3 seconds"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -659,7 +680,7 @@ async fn a_cancelled_command_ends_with_its_tree() {
     let cancelled = async {
         let _ = cancelled.await;
     };
-    let call = scene.start(cancelled, None);
+    let call = scene.start(cancelled);
     cancel.send(()).unwrap();
     let answer = call.await.unwrap();
     scene.assert_gone(&["parent", "child"]);
@@ -674,7 +695,7 @@ async fn a_cancelled_command_ends_with_its_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     let scene = scene();
-    let call = scene.start(pending(), None);
+    let call = scene.start(pending());
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
@@ -685,7 +706,7 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_ends_every_command_and_refuses_the_next_call() {
     let scene = scene();
-    let call = scene.start(pending(), None);
+    let call = scene.start(pending());
     // Without the time for it there is no proof, but the end goes on.
     scene.tools.close(Duration::ZERO).await.unwrap_err();
     let start = Instant::now();

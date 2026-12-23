@@ -161,7 +161,7 @@ impl App {
                 let by = device.installation.clone();
                 let attempt = self.own(device, &envelope).await?;
                 let command = Command::Start { by };
-                return Ok(self.apply(device, &attempt, command).await?);
+                return Ok(self.apply(device, &attempt, command, &payload).await?);
             }
             Payload::TaskProgress(progress) => {
                 let attempt = self.own(device, &envelope).await?;
@@ -223,14 +223,14 @@ impl App {
             return Err(RefusalReason::NotPermitted.into());
         }
         let attempt = self.own(device, &envelope).await?;
-        self.report(device, &attempt, reported).await
+        self.report(device, &attempt, reported, &payload).await
     }
 
     /// The attempt that a message is about.
     async fn own(&self, device: &Device, envelope: &Envelope) -> Result<Attempt, Unapplied> {
         let id = AttemptId::new(envelope.task_id().unwrap_or_default())
             .map_err(|_| RefusalReason::PayloadInvalid)?;
-        let attempt = self.store.load(&device.tenant, &id).await;
+        let attempt = self.runs.store.load(&device.tenant, &id).await;
         let attempt = attempt.map_err(internal)?.map(|attempt| attempt.value);
         let attempt = attempt.filter(|attempt| *attempt.installation() == device.installation);
         Ok(attempt.ok_or(RefusalReason::NotPermitted)?)
@@ -241,11 +241,12 @@ impl App {
         device: &Device,
         attempt: &Attempt,
         command: Command,
+        said: &Payload,
     ) -> Result<Received, RunError> {
         let now = self.environment.now();
         let applied = self
-            .runs()
-            .report(&device.tenant, attempt.id(), command, now)
+            .runs
+            .report(&device.tenant, attempt.id(), command, Some(said), now)
             .await?;
         if let Some(run) = attempt.run() {
             self.live.changed(&device.tenant, run);
@@ -258,6 +259,7 @@ impl App {
         device: &Device,
         attempt: &Attempt,
         reported: Reported<'_>,
+        said: &Payload,
     ) -> Result<Received, Unapplied> {
         let offer = self.offer(&device.tenant, attempt.id()).await?;
         let terms = offer.terms();
@@ -281,7 +283,7 @@ impl App {
                 .await
                 .map_err(Stop::from)?;
         }
-        Ok(self.apply(device, attempt, reported.command).await?)
+        Ok(self.apply(device, attempt, reported.command, said).await?)
     }
 }
 
