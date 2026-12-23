@@ -1,10 +1,9 @@
-//! Section 6 of the specification: padding, the frame layout and the sequence rules.
+//! Section 6 of the specification: the frame layout and the sequence rules.
 
-use zeroize::Zeroizing;
-
-use super::crypto::{Cipher, Secret, TAG_BYTES};
 use super::session::SessionId;
 use super::{Error, VERSION};
+use crate::crypto::{Cipher, Secret, TAG_BYTES};
+use crate::padding::{pad, unpad};
 
 pub const MAX_PLAINTEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WIRE_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -14,52 +13,6 @@ pub(super) const PROTOCOL_MAX_FRAMES_PER_KEY: u32 = 1_048_576;
 const DOMAIN: &[u8] = b"byok-direct-frame-v1\n";
 const APPLICATION_DATA: u8 = 0x01;
 const HEADER_BYTES: usize = 32;
-const LENGTH_BYTES: usize = 4;
-const ALIGNED_LIMIT: usize = 16 * 1024;
-const ALIGNMENT: usize = 256;
-
-/// Multiples of 256 up to 16 KiB, then Padmé, which leaks only the magnitude of a length.
-fn padded_length(length: usize) -> usize {
-    let step = if length <= ALIGNED_LIMIT {
-        ALIGNMENT
-    } else {
-        let exponent = length.ilog2();
-        1 << (exponent - (exponent.ilog2() + 1))
-    };
-    length.next_multiple_of(step)
-}
-
-pub(super) fn pad(content: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if content.len() > max {
-        return Err(Error::TooLarge);
-    }
-    let length = u32::try_from(content.len()).map_err(|_| Error::TooLarge)?;
-    let total = padded_length(LENGTH_BYTES + content.len());
-    // Reserved at once: a buffer that grows would leave an unwiped copy behind.
-    let mut out = Zeroizing::new(Vec::with_capacity(total));
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(content);
-    out.resize(total, 0);
-    Ok(out)
-}
-
-pub(super) fn unpad(padded: &[u8], max: usize) -> Result<&[u8], Error> {
-    let (length, rest) = padded
-        .split_first_chunk::<LENGTH_BYTES>()
-        .ok_or(Error::DecryptFailed)?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| Error::TooLarge)?;
-    if length > max {
-        return Err(Error::TooLarge);
-    }
-    if padded_length(LENGTH_BYTES + length) != padded.len() {
-        return Err(Error::DecryptFailed);
-    }
-    let (content, padding) = rest.split_at(length);
-    if padding.iter().any(|byte| *byte != 0) {
-        return Err(Error::DecryptFailed);
-    }
-    Ok(content)
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Direction {
@@ -154,7 +107,8 @@ impl Transport {
         lane.next += 1;
         let ciphertext = lane
             .cipher
-            .seal(&nonce, &[DOMAIN, &header].concat(), &padded)?;
+            .seal(&nonce, &[DOMAIN, &header].concat(), &padded)
+            .ok_or(Error::TooLarge)?;
         Ok([header.as_slice(), &ciphertext].concat())
     }
 
@@ -200,26 +154,4 @@ impl Transport {
 pub(super) struct DirectionKeys {
     pub phone_to_host: FrameKey,
     pub host_to_phone: FrameKey,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A peer with the key can still send a frame that is not padded by the rules.
-    #[test]
-    fn padding_has_one_form() {
-        let good = pad(b"content", MAX_PLAINTEXT_BYTES).unwrap_or_default();
-        assert_eq!(unpad(&good, MAX_PLAINTEXT_BYTES), Ok(b"content".as_slice()));
-        assert_eq!(unpad(&good, 6), Err(Error::TooLarge));
-
-        let mut dirty = good.to_vec();
-        dirty[255] = 1;
-        let longer = [good.as_slice(), &[0; 256]].concat();
-        let mut overlong = good.to_vec();
-        overlong[..4].copy_from_slice(&253_u32.to_be_bytes());
-        for bad in [&dirty[..], &longer, &overlong, &good[..200], &[0; 3], &[]] {
-            assert_eq!(unpad(bad, MAX_PLAINTEXT_BYTES), Err(Error::DecryptFailed));
-        }
-    }
 }

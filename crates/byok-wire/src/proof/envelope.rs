@@ -8,9 +8,10 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::canonical::CanonicalError;
-use super::claim::{ClaimError, Claims, Valid, is_base64url};
+use super::claim::{ClaimError, Claims, Valid};
+use crate::canonical::CanonicalError;
 use crate::object;
+use crate::scalar::is_base64url;
 
 /// The only algorithm of envelope version 1.
 const ALGORITHM: &str = "ed25519";
