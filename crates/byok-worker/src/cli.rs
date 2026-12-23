@@ -10,26 +10,28 @@
 // `oar` adds variants without notice. What this module does not know, it does not translate.
 #![allow(clippy::wildcard_enum_match_arm)]
 
+mod subscription;
 mod turns;
 
 use crate::Driver;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
-    Control, ControlError, Descriptor, FailureClass, Launch, OpenError, ProviderKey, Runtime,
-    Session, SessionRef, StillRunning,
+    Control, ControlError, Descriptor, FailureClass, Found, Launch, OpenError, ProviderKey,
+    Runtime, Session, SessionRef, StillRunning, Unavailable, UnavailableCause,
 };
 use oar::{
-    ControlOutcome, EventBody, Input, Installation, McpServer, McpStartupStatus, ProbeOptions,
-    RejectionCode, ResponseBody, SessionOptions, Subscription,
+    ControlOutcome, EventBody, Input, Installation, InstallationCode, McpServer, McpStartupStatus,
+    ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
+use subscription::Account;
+use tokio::time::{Instant, timeout};
 use turns::{Running, Turns};
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many.
@@ -40,6 +42,8 @@ const RETAINED_BYTES: usize = 1024 * 1024;
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
 /// How long the agent may take to begin a turn that a steer or an interrupt is for.
 const BEGIN_WITHIN: Duration = Duration::from_secs(60);
+/// How long the agent may take to tell what it is signed in with.
+const ACCOUNT_WITHIN: Duration = Duration::from_secs(25);
 /// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
@@ -71,6 +75,7 @@ struct Agent {
     args: &'static [&'static str],
     /// See [`Turns`].
     names_inputs: bool,
+    account: Account,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
 }
@@ -82,6 +87,7 @@ const CODEX: Agent = Agent {
     native_permissions: Some("inherit"),
     args: &[],
     names_inputs: false,
+    account: Account::AppServer,
     reports_mcp: true,
 };
 
@@ -94,6 +100,7 @@ const CLAUDE: Agent = Agent {
     native_permissions: None,
     args: &["--permission-mode", "default"],
     names_inputs: true,
+    account: Account::AuthStatus,
     reports_mcp: false,
 };
 
@@ -114,30 +121,66 @@ impl Agent {
             instructions: false,
             file_scope: false,
             provider: false,
+            subscription: true,
         }
     }
 
-    async fn installation(&self, executable: Option<PathBuf>) -> Result<Installation, OpenError> {
-        let unavailable = |reason: &str| OpenError::Unavailable(format!("{}: {reason}", self.id));
-        // `oar` would search `PATH` for anything else.
-        let path = executable.filter(|path| path.is_absolute());
-        let path = path.and_then(|path| path.into_os_string().into_string().ok());
-        let path = path.ok_or_else(|| unavailable("the launch names no absolute executable"))?;
-        let probe = ProbeOptions {
-            env: [(oar::executable_override(self.id), Some(path))].into(),
-            timeout: None,
-        };
-        let found = oar::probe_installation(self.id, &probe).await;
-        match found.map_err(|error| unavailable(&error.to_string()))? {
-            Installation::NotFound => Err(unavailable("the executable does not exist")),
-            Installation::Unsupported { reason, .. } => Err(unavailable(&reason)),
-            found if !oar::version_at_least(found.version(), self.oldest) => {
-                let version = found.version().unwrap_or("an unknown version");
-                let reason = format!("{version} is older than {}", self.oldest);
-                Err(unavailable(&reason))
-            }
-            found => Ok(found),
+    fn unavailable(&self, cause: UnavailableCause, reason: &str) -> OpenError {
+        let reason = format!("{}: {reason}", self.id);
+        OpenError::Unavailable(Unavailable { cause, reason })
+    }
+
+    /// The agent that `launch` names, or the one that the user has installed.
+    async fn installation(&self, launch: &Launch) -> Result<Installation, OpenError> {
+        use UnavailableCause::{NotExecutable, NotInstalled, TimedOut, TooOld, Unrecognized};
+        // Without it `oar` takes the home directory from the user table of the system.
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let mut names = launch.env.keys();
+        if !names.any(|name| name.eq_ignore_ascii_case(home)) {
+            return Err(OpenError::Failed(format!("the environment has no {home}")));
         }
+        let mut probe = ProbeOptions::default();
+        if let Some(path) = &launch.executable {
+            // `oar` would search `PATH` for anything else.
+            let path = path.is_absolute().then(|| path.to_str()).flatten();
+            let path =
+                path.ok_or_else(|| self.unavailable(NotInstalled, "the path is not absolute"))?;
+            let name = oar::executable_override(self.id);
+            probe.env.insert(name, Some(path.to_owned()));
+        }
+        let found = match oar::probe_installation(self.id, &probe).await {
+            Err(error @ oar::Error::Timeout(_)) => {
+                return Err(self.unavailable(TimedOut, &error.to_string()));
+            }
+            Err(error) => return Err(self.unavailable(Unrecognized, &error.to_string())),
+            Ok(Installation::NotFound) => {
+                return Err(self.unavailable(NotInstalled, "the executable does not exist"));
+            }
+            Ok(Installation::Unsupported { code, reason, .. }) => {
+                let cause = match code {
+                    InstallationCode::VersionUnsupported => TooOld,
+                    InstallationCode::ReadinessFailed => NotExecutable,
+                    _ => Unrecognized,
+                };
+                return Err(self.unavailable(cause, &reason));
+            }
+            Ok(found) => found,
+        };
+        if !oar::version_at_least(found.version(), self.oldest) {
+            let version = found.version().unwrap_or("an unknown version");
+            let reason = format!("{version} is older than {}", self.oldest);
+            return Err(self.unavailable(TooOld, &reason));
+        }
+        if launch.subscription {
+            let asked = self.account.is_subscription(command(&found)?, &launch.cwd);
+            match timeout(ACCOUNT_WITHIN, asked).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Err(OpenError::Missing("subscription".into())),
+                Ok(Err(error)) => return Err(self.unavailable(Unrecognized, &error.to_string())),
+                Err(_) => return Err(self.unavailable(TimedOut, "it did not tell its account")),
+            }
+        }
+        Ok(found)
     }
 
     fn options(&self, launch: Launch) -> SessionOptions {
@@ -173,6 +216,10 @@ impl Cli {
     }
 }
 
+fn command(found: &Installation) -> Result<&Path, OpenError> {
+    found.command().map_err(failed)
+}
+
 fn failed(error: oar::Error) -> OpenError {
     match error {
         // Another try cannot help.
@@ -187,17 +234,20 @@ impl Runtime for Cli {
         &self.descriptor
     }
 
-    async fn start(&self, mut launch: Launch) -> Result<Session, OpenError> {
-        // Without it `oar` takes the home directory from the user table of the system.
-        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        if !launch
-            .env
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(home))
-        {
-            return Err(OpenError::Failed(format!("the environment has no {home}")));
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let found = self.agent.installation(&launch).await?;
+        Ok(Found {
+            executable: command(&found)?.to_owned(),
+            version: found.version().map(Into::into),
+        })
+    }
+
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        // Whoever starts a session has chosen its program.
+        if launch.executable.is_none() {
+            return Err(OpenError::Missing("executable".into()));
         }
-        let installation = self.agent.installation(launch.executable.take()).await?;
+        let installation = self.agent.installation(&launch).await?;
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();

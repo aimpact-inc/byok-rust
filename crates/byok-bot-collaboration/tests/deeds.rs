@@ -1,0 +1,618 @@
+//! Walks every state that a few turns of a Bot can reach when they open threads, hand out work and
+//! go on by themselves, and checks that nothing gets more authority or another budget on the way.
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
+
+use byok_bot_collaboration::rules::*;
+use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+const NOW: u64 = 1_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct World {
+    bot: Bot,
+    threads: BTreeMap<ThreadId, Thread>,
+    turns: BTreeMap<TurnId, Turn>,
+    ended: BTreeSet<TurnId>,
+    roots: BTreeMap<TurnId, Root>,
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Say,
+    /// A schedule that the owner made, or something from outside.
+    Event(Authority),
+    Mode(Mode),
+    Stop,
+    Close(ThreadId),
+    Run(ThreadId),
+    End(ThreadId, Vec<Deed>),
+}
+
+fn turn(id: &str) -> TurnId {
+    TurnId::new(id).unwrap()
+}
+
+fn main_id() -> ThreadId {
+    ThreadId::new("main").unwrap()
+}
+
+fn title(text: &str) -> Title {
+    Title::new(text).unwrap()
+}
+
+fn slots(holders: &[&ThreadId]) -> [Slots; 2] {
+    let device = SlotsOf::Device(InstallationId::new("device").unwrap());
+    [SlotsOf::Bot(BotId::new("bot").unwrap()), device].map(|of| {
+        let mut row = serde_json::to_value(Slots::new(of)).unwrap();
+        let holder = |id: &&ThreadId| json!({ "by": "thread", "id": id });
+        row["holders"] = holders.iter().map(holder).collect();
+        serde_json::from_value(row).unwrap()
+    })
+}
+
+fn commit(decision: Decision) -> Vec<Row> {
+    match decision {
+        Decision::Commit { rows, .. } => rows,
+        Decision::Unchanged(_) => Vec::new(),
+    }
+}
+
+impl World {
+    /// A Bot with its main thread.
+    fn new() -> Self {
+        let command = Command::CreateBot {
+            bot: BotId::new("bot").unwrap(),
+            main: main_id(),
+            title: title("Main"),
+        };
+        let rows = commit(decide(command, NOW).unwrap());
+        let [Row::Bot(bot), Row::Thread(main)] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        Self {
+            bot: bot.clone(),
+            threads: BTreeMap::from([(main_id(), main.clone())]),
+            turns: BTreeMap::new(),
+            ended: BTreeSet::new(),
+            roots: BTreeMap::new(),
+        }
+    }
+
+    fn new_turn(&self, more: usize) -> TurnId {
+        turn(&format!("t{}", self.turns.len() + more))
+    }
+
+    fn open(&self, more: usize) -> Deed {
+        let turn = self.new_turn(more);
+        Deed::Open {
+            thread: ThreadId::new(format!("of {turn}")).unwrap(),
+            turn,
+            title: title("Work"),
+            provider: "fast".into(),
+            reason: "It is small".into(),
+            request: "Work".into(),
+        }
+    }
+
+    fn message(&self, thread: &ThreadId, more: usize) -> Deed {
+        Deed::Message {
+            thread: thread.clone(),
+            turn: self.new_turn(more),
+            text: "More".into(),
+        }
+    }
+
+    fn goes_on(&self) -> Deed {
+        Deed::Continue {
+            turn: self.new_turn(0),
+            request: "Next".into(),
+        }
+    }
+
+    fn steps(&self) -> Vec<Step> {
+        let mut steps = vec![
+            Step::Say,
+            Step::Event(Authority::Owner),
+            Step::Event(Authority::Outside),
+            Step::Stop,
+        ];
+        for (id, thread) in &self.threads {
+            steps.extend([Step::Close(id.clone()), Step::Run(id.clone())]);
+            if thread.running().is_none() {
+                continue;
+            }
+            // Every thread tries everything.
+            let mut ends = vec![vec![], vec![self.goes_on()], vec![self.open(0)]];
+            ends.push(vec![self.open(0), self.open(1)]);
+            for other in self.threads.keys() {
+                let retarget = Deed::Retarget {
+                    thread: other.clone(),
+                    provider: "deep".into(),
+                    reason: "It is hard".into(),
+                };
+                ends.push(vec![self.message(other, 0), retarget]);
+            }
+            steps.extend(ends.into_iter().map(|deeds| Step::End(id.clone(), deeds)));
+        }
+        steps
+    }
+
+    fn end(&self, id: &ThreadId, deeds: Vec<Deed>, limits: &Limits) -> Result<Decision, Refusal> {
+        self.end_beside(0, id, deeds, limits)
+    }
+
+    /// With this many active threads that the world does not hold.
+    fn end_beside(
+        &self,
+        more: usize,
+        id: &ThreadId,
+        deeds: Vec<Deed>,
+        limits: &Limits,
+    ) -> Result<Decision, Refusal> {
+        let thread = &self.threads[id];
+        let running = thread.running().unwrap();
+        let [workers, device] = slots(&[id]);
+        let threads: Vec<Thread> = self.threads.values().cloned().collect();
+        let reach = Reach {
+            threads: &threads,
+            active: more + threads.iter().filter(|it| it.is_active()).count(),
+            providers: &["fast".into(), "deep".into()],
+            limits,
+        };
+        let command = Command::End {
+            bot: &self.bot,
+            thread,
+            root: &self.roots[&running.root],
+            workers: &workers,
+            device: &device,
+            run: running.run.clone(),
+            turn: &self.turns[&running.turn],
+            owner: &PersonId::new("owner").unwrap(),
+            rules: &[],
+            reach: &reach,
+            report: Report::Ended {
+                outcome: Outcome::Succeeded {
+                    note: None,
+                    asks: Vec::new(),
+                    deeds,
+                },
+                session: None,
+                used: None,
+                memory_changed: Vec::new(),
+            },
+        };
+        decide(command, NOW)
+    }
+
+    fn decide(&self, step: &Step) -> Result<Decision, Refusal> {
+        let (bot, main, new) = (&self.bot, &self.threads[&main_id()], self.new_turn(0));
+        let command = match step {
+            Step::Say => Command::Send {
+                bot,
+                thread: main,
+                joinable: None,
+                new,
+                sender: "owner".into(),
+                message: Message {
+                    id: "m".into(),
+                    text: "Do it".into(),
+                    images: Vec::new(),
+                    received_at: NOW,
+                },
+                coalesce: None,
+            },
+            Step::Event(authority) => Command::Trigger {
+                bot,
+                thread: main,
+                new,
+                request: "event".into(),
+                authority: *authority,
+            },
+            Step::Mode(mode) => Command::SetMode { bot, mode: *mode },
+            Step::Stop => Command::SetStanding {
+                bot,
+                standing: Standing::Suspended,
+            },
+            Step::Close(id) => Command::CloseThread {
+                thread: &self.threads[id],
+                routine_active: false,
+            },
+            Step::Run(id) => {
+                let thread = &self.threads[id];
+                let next = thread.next().ok_or(Refusal::NothingToStart)?;
+                let [workers, device] = slots(&[]);
+                let command = Command::Start {
+                    bot,
+                    thread,
+                    root: &self.roots[&next.root],
+                    turn: next.turn.clone(),
+                    run: RunId::new(next.turn.as_str()).unwrap(),
+                    setup: Setup {
+                        provider: thread.provider().unwrap_or("fast").into(),
+                        runtime: "runtime".into(),
+                        account: Account::Default,
+                        opening: "1".into(),
+                        can_resume: true,
+                    },
+                    room: Room {
+                        workers: &workers,
+                        device: &device,
+                        device_limit: 16,
+                        home_taken: false,
+                    },
+                    limits: &Limits::DEFAULT,
+                };
+                return decide(command, NOW);
+            }
+            Step::End(id, deeds) => return self.end(id, deeds.clone(), &Limits::DEFAULT),
+        };
+        decide(command, NOW)
+    }
+
+    /// The world after the commit, which holds the rows of one version each.
+    fn after(&self, step: &Step, rows: Vec<Row>) -> Self {
+        let mut next = self.clone();
+        let mut written = BTreeSet::new();
+        let deeds = match step {
+            Step::End(_, deeds) => deeds.len(),
+            _ => 0,
+        };
+        let queue: usize = self
+            .threads
+            .values()
+            .map(|it| it.queue().len())
+            .max()
+            .unwrap();
+        assert!(rows.len() <= queue + 2 * deeds + 5, "{step:?}");
+        for row in rows {
+            match row {
+                Row::Bot(bot) => next.bot = bot,
+                Row::Thread(thread) => {
+                    assert!(written.insert(thread.id().clone()), "{step:?}");
+                    next.threads.insert(thread.id().clone(), thread);
+                }
+                Row::Turn(turn) => {
+                    self.check_new(step, &turn);
+                    assert_eq!(next.turns.insert(turn.id.clone(), turn), None, "{step:?}");
+                }
+                Row::TurnEnd(end) => assert!(next.ended.insert(end.turn), "{step:?}"),
+                Row::Root(root) => {
+                    next.roots.insert(root.id().clone(), root);
+                }
+                Row::Slots(_) => {}
+                row => panic!("{step:?} {row:?}"),
+            }
+        }
+        next
+    }
+
+    /// What another turn hands on.
+    fn check_new(&self, step: &Step, new: &Turn) {
+        let Source::Bot { thread, turn, .. } = &new.source else {
+            return;
+        };
+        let Step::End(at, _) = step else {
+            panic!("{step:?}")
+        };
+        let by = &self.turns[turn];
+        assert_eq!((at, &by.thread, &by.root), (thread, thread, &new.root));
+        assert!(new.authority <= by.authority, "{step:?} {new:?}");
+        assert_eq!(self.bot.standing(), Standing::Active);
+        let main = self.threads[at].is_main();
+        // Only the main thread gives work to others, and nobody gives work to it.
+        assert_eq!(main, new.thread != *thread, "{step:?}");
+        assert_ne!(new.thread, main_id());
+        if main && !self.threads.contains_key(&new.thread) {
+            let said = matches!(by.source, Source::Owner { .. });
+            assert!(self.bot.mode() == Mode::Auto || said, "{step:?} {self:?}");
+        }
+    }
+
+    fn check(&self) {
+        // Each turn waits, runs or has ended, and the root counted what its work did.
+        let mut turns: Vec<&TurnId> = self.ended.iter().collect();
+        for thread in self.threads.values() {
+            turns.extend(thread.queue().iter().map(|queued| &queued.turn));
+            turns.extend(thread.running().map(|running| &running.turn));
+        }
+        turns.sort();
+        assert_eq!(turns, self.turns.keys().collect::<Vec<_>>(), "{self:?}");
+        for (id, root) in &self.roots {
+            let of_root = self.turns.values().filter(|turn| turn.root == *id);
+            let (mut opened, mut messages) = (0, 0);
+            let mut continued: BTreeMap<&ThreadId, usize> = BTreeMap::new();
+            for turn in of_root {
+                match &turn.source {
+                    Source::Bot { thread, .. } if turn.thread == *thread => {
+                        *continued.entry(thread).or_default() += 1;
+                    }
+                    Source::Bot { .. } if turn.ordinal == 1 => opened += 1,
+                    Source::Bot { .. } => messages += 1,
+                    _ => {}
+                }
+            }
+            let row = serde_json::to_value(root).unwrap();
+            let counts = json!([row["opened"], row["messages"], row["continued"]]);
+            assert_eq!(counts, json!([opened, messages, continued]), "{self:?}");
+        }
+    }
+}
+
+fn walk(start: World) {
+    let mut seen = HashSet::from([start.clone()]);
+    let mut open = vec![start];
+    while let Some(world) = open.pop() {
+        world.check();
+        for step in world.steps() {
+            let Ok(decision) = world.decide(&step) else {
+                continue;
+            };
+            let next = world.after(&step, commit(decision));
+            if next.turns.len() <= 4 && seen.insert(next.clone()) {
+                open.push(next);
+            }
+        }
+    }
+    assert!(seen.len() > 1_000, "{}", seen.len());
+}
+
+#[test]
+fn work_that_a_bot_hands_out_keeps_its_root_and_its_authority() {
+    walk(World::new());
+}
+
+#[test]
+fn a_bot_that_only_observes_opens_threads_only_for_the_owner() {
+    walk(World::new().step(Step::Mode(Mode::Observe)));
+}
+
+impl World {
+    fn step(&self, step: Step) -> Self {
+        self.after(&step, commit(self.decide(&step).unwrap()))
+    }
+
+    /// The main thread works on what the owner said.
+    fn asked() -> Self {
+        Self::new().step(Step::Say).step(Step::Run(main_id()))
+    }
+
+    fn refused(rows: &[Row]) -> Vec<WhyNot> {
+        let end = rows.iter().find_map(|row| match row {
+            Row::TurnEnd(end) => Some(end),
+            _ => None,
+        });
+        end.unwrap()
+            .refused
+            .iter()
+            .map(|refused| refused.why)
+            .collect()
+    }
+}
+
+#[test]
+fn a_deed_sees_what_those_before_it_changed() {
+    let world = World::asked();
+    let world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world.threads.keys().find(|id| **id != main_id()).unwrap();
+    let world = world.step(Step::Say).step(Step::Run(main_id()));
+    let rename = Deed::Rename {
+        thread: id.clone(),
+        title: title("Better"),
+    };
+    let deeds = vec![world.message(id, 0), rename, world.message(id, 1)];
+    let world = world.step(Step::End(main_id(), deeds));
+    let thread = &world.threads[id];
+    assert_eq!(
+        (thread.title().as_str(), thread.queue().len()),
+        ("Better", 3)
+    );
+}
+
+#[test]
+fn a_thread_that_gets_another_model_tries_again_what_was_blocked() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    let command = Command::Block {
+        thread: &world.threads[&id],
+        turn: world.threads[&id].next().unwrap().turn.clone(),
+        reason: "The model is gone".into(),
+    };
+    world = world.after(&Step::Stop, commit(decide(command, NOW).unwrap()));
+    assert!(world.threads[&id].next().unwrap().block.is_some());
+    let retarget = Deed::Retarget {
+        thread: id.clone(),
+        provider: "deep".into(),
+        reason: "The other is gone".into(),
+    };
+    world = world.step(Step::Say).step(Step::Run(main_id()));
+    world = world.step(Step::End(main_id(), vec![retarget]));
+    let thread = &world.threads[&id];
+    assert_eq!(thread.next().unwrap().block, None);
+    assert_eq!(thread.provider(), Some("deep"));
+}
+
+#[test]
+fn a_root_without_budget_hands_out_no_work() {
+    let world = World::asked();
+    let limits = Limits {
+        tokens: Some(0),
+        ..Limits::DEFAULT
+    };
+    let rows = commit(world.end(&main_id(), vec![world.open(0)], &limits).unwrap());
+    assert_eq!(World::refused(&rows), [WhyNot::BudgetExhausted]);
+}
+
+/// The Bot chose the default answer itself, so the owner did not ask for what follows.
+#[test]
+fn a_default_answer_does_not_let_an_observing_bot_open_threads() {
+    let mut world = World::asked().step(Step::Mode(Mode::Observe));
+    let id = turn("t0");
+    let own = world.turns[&id].clone();
+    let answered = |root: &str| Turn {
+        root: turn(root),
+        source: serde_json::from_value(json!({ "from": "answer", "question": "q" })).unwrap(),
+        ..own.clone()
+    };
+    for (root, refused) in [("t0", vec![]), ("asked", vec![WhyNot::OnlyObserves])] {
+        world.turns.insert(id.clone(), answered(root));
+        let deeds = vec![world.open(0)];
+        let rows = commit(world.end(&main_id(), deeds, &Limits::DEFAULT).unwrap());
+        assert_eq!(World::refused(&rows), refused);
+    }
+}
+
+#[test]
+fn a_full_thread_takes_no_more_work() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    let mut row = serde_json::to_value(&world.threads[&id]).unwrap();
+    let queued = row["state"]["queue"][0].clone();
+    row["state"]["queue"] = json!(vec![queued; QUEUE_MAX]);
+    world = world.step(Step::Say).step(Step::Run(main_id()));
+    world
+        .threads
+        .insert(id.clone(), serde_json::from_value(row).unwrap());
+    let deeds = vec![world.message(&id, 0)];
+    let rows = commit(world.end(&main_id(), deeds, &Limits::DEFAULT).unwrap());
+    assert_eq!(World::refused(&rows), [WhyNot::QueueFull]);
+    let root = rows.iter().find_map(|row| match row {
+        Row::Root(root) => Some(root),
+        _ => None,
+    });
+    assert_eq!(serde_json::to_value(root).unwrap()["messages"], 0);
+}
+
+#[test]
+fn a_thread_that_a_message_wakes_counts_as_active() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    world = world
+        .step(Step::Run(id.clone()))
+        .step(Step::End(id.clone(), vec![]));
+    world = world.step(Step::Say).step(Step::Run(main_id()));
+    let deeds = vec![world.message(&id, 0), world.open(1)];
+    for (active, refused) in [(14, vec![]), (15, vec![WhyNot::TooManyThreads])] {
+        let ended = world.end_beside(active, &main_id(), deeds.clone(), &Limits::DEFAULT);
+        let rows = commit(ended.unwrap());
+        assert_eq!(World::refused(&rows), refused);
+    }
+}
+
+/// The main thread is done, and another one waits with a blocked turn.
+fn with_blocked(origin: Origin) -> (World, ThreadId) {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    let mut row = serde_json::to_value(&world.threads[&id]).unwrap();
+    row["origin"] = json!(origin);
+    world
+        .threads
+        .insert(id.clone(), serde_json::from_value(row).unwrap());
+    let command = Command::Block {
+        thread: &world.threads[&id],
+        turn: world.threads[&id].next().unwrap().turn.clone(),
+        reason: "The model is gone".into(),
+    };
+    let rows = commit(decide(command, NOW).unwrap());
+    (world.after(&Step::Stop, rows), id)
+}
+
+#[test]
+fn a_new_occurrence_of_a_routine_leaves_the_work_of_another_thread() {
+    let (mut world, id) = with_blocked(Origin::Routine);
+    for new in ["first", "second"] {
+        let command = Command::Trigger {
+            bot: &world.bot,
+            thread: &world.threads[&id],
+            new: turn(new),
+            request: "event".into(),
+            authority: Authority::Owner,
+        };
+        let rows = commit(decide(command, NOW).unwrap());
+        world = world.after(&Step::Event(Authority::Owner), rows);
+    }
+    let waiting = world.threads[&id].queue().iter().map(|it| it.turn.clone());
+    assert_eq!(waiting.collect::<Vec<_>>(), [turn("t1"), turn("second")]);
+    assert!(world.ended.contains(&turn("first")));
+}
+
+#[test]
+fn another_model_unblocks_every_turn_that_waits() {
+    let (world, id) = with_blocked(Origin::Routine);
+    let send = Command::Send {
+        bot: &world.bot,
+        thread: &world.threads[&id],
+        joinable: None,
+        new: turn("mine"),
+        sender: "owner".into(),
+        message: Message {
+            id: "mine".into(),
+            text: "And this".into(),
+            images: Vec::new(),
+            received_at: NOW,
+        },
+        coalesce: None,
+    };
+    let world = world.after(&Step::Say, commit(decide(send, NOW).unwrap()));
+    assert!(world.threads[&id].queue()[1].block.is_some());
+    let retarget = Deed::Retarget {
+        thread: id.clone(),
+        provider: "deep".into(),
+        reason: "The other is gone".into(),
+    };
+    let world = world.step(Step::Say).step(Step::Run(main_id()));
+    let world = world.step(Step::End(main_id(), vec![retarget]));
+    let queue = world.threads[&id].queue();
+    assert_eq!(queue.len(), 2);
+    assert!(queue.iter().all(|queued| queued.block.is_none()));
+}
+
+#[test]
+fn a_turn_goes_on_once() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    world = world.step(Step::Run(id.clone()));
+    let deeds = vec![world.goes_on(), world.goes_on()];
+    let rows = commit(world.end(&id, deeds, &Limits::DEFAULT).unwrap());
+    assert_eq!(World::refused(&rows), [WhyNot::LimitReached]);
+}
+
+/// It works while it opens threads, and leaves room for all of them.
+#[test]
+fn the_main_thread_does_not_count_as_active() {
+    let world = World::asked();
+    let main = &world.threads[&main_id()];
+    assert!(main.running().is_some() && !main.is_active());
+}

@@ -1,11 +1,16 @@
-//! The tools that pi gets. Today they all come from the MCP servers of the Host, over HTTP.
+//! The tools that pi gets: those of [`crate::tools`], and those of the MCP servers of the Host, over
+//! HTTP.
 
+use crate::tools::{Answer, Tools, definitions};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use byok_runtime::McpServer;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +20,62 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// pi takes no more tools, and no longer line.
 const TOOLS: usize = 128;
 const ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The built-in tools come first. No name is in both, because those of the Host begin with `mcp__`.
+pub(super) struct PiTools {
+    pub(super) built_in: Tools,
+    pub(super) host: HostTools,
+}
+
+impl PiTools {
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        let built_in = definitions().iter().map(|tool| tool.name.as_str());
+        built_in.chain(self.host.0.keys().map(String::as_str))
+    }
+
+    /// What the model reads about them, always in the same order.
+    pub(super) fn definitions(&self) -> Value {
+        let built_in = definitions().iter().map(|tool| {
+            json!({"name": tool.name, "description": tool.description,
+                "inputSchema": tool.input_schema})
+        });
+        built_in.chain(self.host.definitions()).collect()
+    }
+
+    pub(super) fn only_reads(&self, name: &str) -> bool {
+        match definitions().iter().find(|tool| tool.name == name) {
+            Some(tool) => tool.reads_only,
+            None => self.host.0.get(name).is_some_and(|tool| tool.only_reads),
+        }
+    }
+
+    /// Ask the gate first. A cancelled command has ended when this returns, with everything that it
+    /// had started.
+    pub(super) async fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> Result<Value, String> {
+        if definitions().iter().any(|tool| tool.name == name) {
+            return Ok(result(self.built_in.call(name, arguments, cancelled).await));
+        }
+        tokio::select! {
+            biased;
+            () = cancelled => Err("the call was cancelled".into()),
+            result = self.host.call(name, arguments) => result,
+        }
+    }
+}
+
+/// In the form of MCP, which is also that of pi.
+fn result(answer: Answer) -> Value {
+    let mut content = vec![json!({"type": "text", "text": answer.text})];
+    content.extend(answer.image.map(|image| {
+        json!({"type": "image", "mimeType": image.mime_type, "data": BASE64.encode(image.bytes)})
+    }));
+    json!({"content": content, "isError": answer.failed})
+}
 
 /// The tools by the name that the model sees, which is the same one that other agents make.
 #[derive(Default)]
@@ -48,7 +109,7 @@ impl HostTools {
                 if all.insert(full.clone(), tool).is_some() {
                     return Err(format!("two tools have the name {full}"));
                 }
-                if all.len() > TOOLS {
+                if definitions().len() + all.len() > TOOLS {
                     return Err(format!("there are more than {TOOLS} tools"));
                 }
             }
@@ -56,29 +117,19 @@ impl HostTools {
         Ok(Self(all))
     }
 
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
-    }
-
-    /// What the model reads about them, always in the same order.
-    pub(super) fn definitions(&self) -> Value {
-        let tools = self.0.iter().map(|(name, tool)| {
+    fn definitions(&self) -> impl Iterator<Item = Value> {
+        self.0.iter().map(|(name, tool)| {
             let mut input = tool.input.clone();
             // MCP reads a schema that names no dialect as this one, and pi as Draft 7.
             if let Some(input) = input.as_object_mut() {
                 input.entry("$schema").or_insert_with(|| DIALECT.into());
             }
             json!({"name": name, "description": tool.description, "inputSchema": input})
-        });
-        tools.collect()
-    }
-
-    pub(super) fn only_reads(&self, name: &str) -> bool {
-        self.0.get(name).is_some_and(|tool| tool.only_reads)
+        })
     }
 
     /// Dropping the future tells the server that nobody waits any more.
-    pub(super) async fn call(&self, name: &str, arguments: Value) -> Result<Value, String> {
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value, String> {
         let tool = self.0.get(name).ok_or("there is no such tool")?;
         let params = json!({"name": tool.name, "arguments": arguments});
         tool.server.request("tools/call", params).await

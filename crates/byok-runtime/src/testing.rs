@@ -1,8 +1,8 @@
 //! Conformance checks for a driver, and a scripted runtime that needs no agent.
 
 use crate::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
+    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open,
 };
 use async_trait::async_trait;
 use byok_kernel::Executor;
@@ -102,6 +102,7 @@ impl ScriptedRuntime {
             instructions: false,
             file_scope: false,
             provider: false,
+            subscription: false,
         })
     }
 }
@@ -168,6 +169,13 @@ impl ScriptedControl {
 impl Runtime for ScriptedRuntime {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        Ok(Found {
+            executable: launch.executable.unwrap_or_else(|| "/scripted".into()),
+            version: None,
+        })
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {

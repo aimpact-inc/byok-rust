@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 
 const COMMIT = 'ed772a78ef022ee0a330516a0c6e88235be3a189';
 const files = (...names: string[]) => names.map(name => `src/${name}.test.ts`);
-const TESTS = files('rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
+const TESTS = files('rules/autonomy', 'rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
   'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce');
 // These test the store too. Only their cards and questions are cases of a rule.
 const ASKS = files('rules/questions', 'commit-contract', 'card-call-contract');
