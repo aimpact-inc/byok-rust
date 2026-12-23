@@ -94,6 +94,10 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 impl Toolset {
+    pub(super) fn has_connector(&self) -> bool {
+        self.connector.is_some()
+    }
+
     pub(super) fn new(
         name: &str,
         connector: Option<Arc<dyn Connector>>,
