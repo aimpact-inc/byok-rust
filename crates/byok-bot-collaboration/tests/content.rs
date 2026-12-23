@@ -144,6 +144,7 @@ fn owner_turn() -> Turn {
     let message = |text: &str| Message {
         id: format!("id of {text}"),
         text: text.into(),
+        quoted: Vec::new(),
         images: Vec::new(),
         received_at: 0,
     };

@@ -7,7 +7,7 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
-use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
+use crate::gateway::{Gateway, Limits, Serving, SubmitResult, Tools as _};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
@@ -17,8 +17,9 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
+    ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
@@ -509,9 +510,31 @@ impl Shared {
         let _ = task.send(given);
     }
 
+    /// Refuses to resume a session whose tools have changed: its whole history would cost the full
+    /// price again. The Host hears it before the claim and can begin another session.
+    async fn same_tools(&self, work: &Work) -> Result<(), Declined> {
+        let Some(session) = &work.launch.resume else {
+            return Ok(());
+        };
+        let began_with = loop {
+            match self.journal.session_tools(&session.0).await {
+                Ok(tools) => break tools,
+                Err(error) => self.again(error).await,
+            }
+        };
+        let submit = work.result.clone().map(SubmitResult::new);
+        let digests = submit.map(|submit| submit.listed().digest);
+        if began_with == of_session(digests.iter()) {
+            return Ok(());
+        }
+        let refusal = Refusal::lost_session("the session began with other tools");
+        Err(Declined::Unable(refusal))
+    }
+
     async fn serve(
         &self,
         contract: Option<ResultContract>,
+        key: Option<&ProviderKey>,
         read_only: bool,
     ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
         let Some(contract) = contract else {
@@ -521,7 +544,9 @@ impl Shared {
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), read_only, None)?;
+        let serving = gateway.serve(submit.clone(), submit.clone(), read_only)?;
+        let key = key.map(ProviderKey::expose);
+        submit.keep_back(key.into_iter().chain([serving.secret()]));
         Ok(Some((submit, serving)))
     }
 
@@ -873,9 +898,21 @@ impl Task {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
-    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+    let admitted = match at.shared.workspaces.admit(&offer, &content).await {
+        // An error releases what the admission holds, because it ends the execution.
+        Ok(work) => at.shared.same_tools(&work).await.map(|()| work),
+        Err(declined) => Err(declined),
+    };
+    at.give(match admitted {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
             let runner = device::Runner {
@@ -928,7 +965,10 @@ async fn run_worker(
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result, launch.read_only).await {
+    let served = at
+        .shared
+        .serve(result, launch.provider_key.as_ref(), launch.read_only);
+    let opened = match served.await {
         Ok(served) => {
             let servers = served.iter().map(|(_, serving)| serving.address().clone());
             launch.mcp_servers.extend(servers);
@@ -973,6 +1013,18 @@ async fn run_worker(
     // The session opened too late. The agent must not begin, because that costs money.
     if *ended.borrow() {
         return;
+    }
+    // Before the agent reads the tools: later nobody knows what the session began with.
+    let tools = of_session(served.iter().map(|(_, serving)| serving.digest()));
+    if let Some(tools) = tools {
+        let session = control.session_ref();
+        let journal = &at.shared.journal;
+        while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
+            at.shared.again(error).await;
+            if *ended.borrow() {
+                return;
+            }
+        }
     }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
