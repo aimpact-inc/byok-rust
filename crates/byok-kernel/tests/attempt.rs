@@ -123,14 +123,48 @@ fn the_first_claim_keeps_the_attempt() {
 }
 
 #[test]
-fn only_a_running_attempt_completes() {
-    let (_, edges) = edges();
-    for (before, command, after) in edges {
-        if matches!(after.outcome(), Some(Outcome::Completed { .. })) {
-            assert!(
-                matches!(before.phase(), Phase::Running { .. }),
-                "{command:?}"
-            );
+fn only_a_claimed_attempt_completes_and_it_needs_no_start() {
+    let (states, _) = edges();
+    for state in states {
+        for command in commands() {
+            let Command::Settle {
+                by,
+                executor,
+                report: report @ Report::Completed { .. },
+            } = &command
+            else {
+                continue;
+            };
+            let by_holder = by == state.installation()
+                && claimed_by(&state).is_some_and(|holder| executor.as_ref() == Some(holder));
+            let completes = state.outcome().is_none()
+                && matches!(state.decide(command.clone()), Ok(Decision::Commit { next, .. })
+                    if matches!(next.outcome(), Some(Outcome::Completed { result })
+                        if matches!(report, Report::Completed { result: sent } if sent == result)));
+            assert_eq!(completes, by_holder, "{state:?} {command:?}");
+        }
+    }
+}
+
+#[test]
+fn a_decline_ends_a_cancelled_attempt_without_naming_an_executor() {
+    let (states, _) = edges();
+    for state in states {
+        let decline = |executor| Command::Settle {
+            by: installation(HOME),
+            executor,
+            report: reports().remove(3),
+        };
+        let decided = state.decide(decline(None));
+        assert_eq!(decided, state.decide(decline(Some(executor("pi")))));
+        match state.phase() {
+            Phase::Offered | Phase::Cancelling { .. } => {
+                assert!(matches!(decided, Ok(Decision::Commit { .. })), "{state:?}");
+            }
+            Phase::Claimed { .. } | Phase::Running { .. } => {
+                assert_eq!(decided, Err(Refusal::AlreadyClaimed));
+            }
+            Phase::Settled { .. } => {}
         }
     }
 }
