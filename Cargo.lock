@@ -456,6 +456,7 @@ name = "byok-platform"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "parking_lot",
  "tempfile",
  "thiserror",
  "windows-sys 0.61.2",
