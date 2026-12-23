@@ -50,7 +50,7 @@ impl App {
                 expires_at,
             };
             // There are 2^20 ids, so with few codes in use the next one is free.
-            if self.store.issue_code(issued, now).await? {
+            if self.runs.store.issue_code(issued, now).await? {
                 return Ok(IssuedCode { code, expires_at });
             }
         }
@@ -87,7 +87,7 @@ impl App {
         }
     }
 
-    async fn owner(&self, parts: &Parts) -> Result<Owner, Stop> {
+    pub(super) async fn owner(&self, parts: &Parts) -> Result<Owner, Stop> {
         Ok(self.login.owner(parts).await?.ok_or_else(unauthorized)?)
     }
 }

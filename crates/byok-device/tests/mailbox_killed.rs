@@ -14,7 +14,7 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
-use byok_kernel::attempt::{self, Refusal, Report, Settlement};
+use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Phase};
 use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
@@ -637,7 +637,9 @@ async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
     };
     match settlement {
         Settlement::Installation { report: got, .. } => assert_eq!(*got, report),
-        Settlement::Host { late_report, .. } => assert_eq!(late_report.as_ref(), Some(&report)),
+        Settlement::Host { closed_by, .. } => {
+            assert_eq!(closed_by, &Closing::Report(report.clone()))
+        }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }
 
