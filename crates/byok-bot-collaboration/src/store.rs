@@ -14,10 +14,10 @@ pub use rows::Find;
 
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
-    Decision, Effect, Failure, Kind, Limits, Live, Message, NewAsk, Offer, OnCard, OnQuestion,
-    Outcome, Plan, Proposal, Question, QuestionEnd, Receipt, Refusal, Reply, Report, Room, Root,
-    Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn, TurnEnd, Usage, Verdict,
-    decide, decide_once,
+    Decision, Deed, Effect, Failure, Kind, Limits, Live, Message, Mode, NewAsk, Offer, OnCard,
+    OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal, Reply,
+    Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn,
+    TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -98,6 +98,10 @@ pub enum Intent {
     SetStanding {
         bot: BotId,
         standing: Standing,
+    },
+    SetMode {
+        bot: BotId,
+        mode: Mode,
     },
     OpenThread {
         bot: BotId,
@@ -243,6 +247,12 @@ pub struct Start {
     pub basis: Vec<RowCheck>,
 }
 
+impl Start {
+    fn is(&self, work: &Work) -> bool {
+        work.thread == self.thread && work.turn == self.turn
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Started {
     /// The run of this call exists.
@@ -261,6 +271,7 @@ pub enum Heard {
         session: Option<String>,
         used: Option<Usage>,
         memory_changed: Vec<String>,
+        offered: Offered,
     },
     /// The device declined because it does not have the session any more. The turn runs again, with
     /// a new session, as this run.
@@ -272,12 +283,23 @@ pub enum Heard {
     },
 }
 
-/// An effect that nobody has carried out yet.
+/// What the Host lets a Bot do by itself with the result of a run. See [`Reach`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub providers: Vec<String>,
+    /// They hold where the owner set nothing for the root.
+    pub limits: Limits,
+    /// See [`Call::basis`].
+    pub basis: Vec<RowCheck>,
+}
+
+/// An effect that nobody has carried out yet.
+#[derive(Debug)]
 pub struct Pending {
     /// Its place in the order of [`Bots::effects`].
     pub row: WakingRow,
-    pub effect: Effect,
+    /// An error is about this row alone. The others go on.
+    pub effect: Result<Effect, StoreError>,
     revision: u64,
 }
 
@@ -448,27 +470,30 @@ impl Bots {
         for row in self.store.waking_rows(area, u64::MAX, after, limit).await? {
             let found = self.store.load_row(&row.tenant, area, &row.key).await?;
             let Some(found) = found else { continue };
-            let Outgoing {
+            let effect = match decode::<Outgoing>(&found.value) {
+                // Somebody carried it out after the search.
+                Ok(outgoing) if outgoing.waits_since.is_none() => continue,
+                Ok(outgoing) => Ok(outgoing.effect),
+                Err(error) => Err(error),
+            };
+            effects.push(Pending {
+                row,
                 effect,
-                waits_since,
-                ..
-            } = decode(&found.value)?;
-            if waits_since.is_some() {
-                effects.push(Pending {
-                    row,
-                    effect,
-                    revision: found.revision,
-                });
-            }
+                revision: found.revision,
+            });
         }
         Ok(effects)
     }
 
-    /// Notes that an effect was carried out. Until then [`Self::effects`] lists it.
+    /// Notes that an effect was carried out. Until then [`Self::effects`] lists it, also one that
+    /// cannot be read, for which this does nothing.
     pub async fn done(&self, pending: &Pending) -> Result<(), StoreError> {
+        let Ok(effect) = &pending.effect else {
+            return Ok(());
+        };
         let done = Outgoing {
             key: pending.row.key.clone(),
-            effect: pending.effect.clone(),
+            effect: effect.clone(),
             waits_since: None,
         };
         let row = change(&done, Some(pending.revision))?;
@@ -517,7 +542,7 @@ impl Bots {
                 None => None,
             };
             if receipt.is_none() {
-                self.still(tenant, basis).await?;
+                still(&*self.store, tenant, basis).await?;
             }
             let command = loaded.command(what)?;
             let decision = match request {
@@ -558,19 +583,36 @@ impl Bots {
         request: &(dyn Fn(&Plan) -> String + Send + Sync),
         now: u64,
     ) -> Result<Started, Error> {
+        let started = self.try_start(tenant, start, request, now).await;
+        if let Err(Error::IdTaken | Error::Refused(Refusal::ThreadBusy)) = started {
+            // Another Host can have made this very start after the reads.
+            let work = self.get::<Work>(tenant, start.run.as_str()).await?;
+            if work.is_some_and(|work| start.is(&work)) {
+                return Ok(Started::Run);
+            }
+        }
+        started
+    }
+
+    async fn try_start(
+        &self,
+        tenant: &TenantId,
+        start: &Start,
+        request: &(dyn Fn(&Plan) -> String + Send + Sync),
+        now: u64,
+    ) -> Result<Started, Error> {
         for _ in 0..MAX_CONFLICTS {
             let mut rows = Rows::new(&*self.store, tenant);
             let thread: Thread = rows.need(start.thread.as_str()).await?;
             // The run is read after its thread: see the receipt in `execute`.
             if let Some(work) = rows.read::<Work>(start.run.as_str()).await? {
-                let same = work.thread == start.thread && work.turn == start.turn;
-                return if same {
+                return if start.is(&work) {
                     Ok(Started::Run)
                 } else {
                     Err(Error::IdTaken)
                 };
             }
-            self.still(tenant, &start.basis).await?;
+            still(&*self.store, tenant, &start.basis).await?;
             let Some(next) = thread.next() else {
                 return Err(match thread.running() {
                     Some(_) => Refusal::ThreadBusy.into(),
@@ -654,16 +696,6 @@ impl Bots {
         Ok(apply(&*self.store, tenant, step, now, &join).await?)
     }
 
-    async fn still(&self, tenant: &TenantId, basis: &[RowCheck]) -> Result<(), Error> {
-        for check in basis {
-            let row = self.store.load_row(tenant, &check.area, &check.key).await?;
-            if row.is_none_or(|row| row.revision != check.revision) {
-                return Err(Error::Outdated);
-            }
-        }
-        Ok(())
-    }
-
     /// `false` after a lost race.
     async fn write(&self, tenant: &TenantId, joined: Joined) -> Result<bool, StoreError> {
         match write_rows(&*self.store, tenant, joined.checks, joined.rows).await {
@@ -672,6 +704,17 @@ impl Bots {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The rows of a caller are as it read them.
+async fn still(store: &dyn RunStore, tenant: &TenantId, basis: &[RowCheck]) -> Result<(), Error> {
+    for check in basis {
+        let row = store.load_row(tenant, &check.area, &check.key).await?;
+        if row.is_none_or(|row| row.revision != check.revision) {
+            return Err(Error::Outdated);
+        }
+    }
+    Ok(())
 }
 
 /// The rows that a command is about.
@@ -701,11 +744,14 @@ impl Loaded {
         };
         match intent {
             Intent::CreateBot { bot, main, .. } => {
+                agent(bot)?;
                 queue(main)?;
                 rows.new_row::<Bot>(bot.as_str()).await?;
                 rows.new_row::<Thread>(main.as_str()).await?;
             }
-            Intent::SetStanding { bot, .. } => loaded.bot = rows.read(bot.as_str()).await?,
+            Intent::SetStanding { bot, .. } | Intent::SetMode { bot, .. } => {
+                loaded.bot = rows.read(bot.as_str()).await?;
+            }
             Intent::OpenThread { bot, id, .. } => {
                 queue(id)?;
                 loaded.bot = rows.read(bot.as_str()).await?;
@@ -901,6 +947,10 @@ impl Loaded {
                 bot: the_bot()?,
                 standing: *standing,
             },
+            Intent::SetMode { mode, .. } => Command::SetMode {
+                bot: the_bot()?,
+                mode: *mode,
+            },
             Intent::OpenThread {
                 id,
                 routine,
@@ -1040,6 +1090,10 @@ impl Loaded {
     }
 }
 
+fn agent(bot: &BotId) -> Result<AgentId, Error> {
+    AgentId::new(bot.as_str()).map_err(|_| Error::InvalidId)
+}
+
 /// The queue of the runs of a thread that only read the home.
 fn queue(thread: &ThreadId) -> Result<Lane, Error> {
     Lane::new(thread.as_str()).map_err(|_| Error::InvalidId)
@@ -1063,7 +1117,7 @@ fn submission(
     Ok(Submission {
         id: run.clone(),
         installation: device.clone(),
-        agent: AgentId::new(thread.bot().as_str()).map_err(|_| Error::InvalidId)?,
+        agent: agent(thread.bot())?,
         home,
         wait,
         retry,
@@ -1139,7 +1193,8 @@ impl Follow<'_> {
                 root: &root,
                 run: work.run.clone(),
             };
-            return self.finish(rows, &thread, &work.owner, decide(command, self.now)?);
+            let decision = decide(command, self.now)?;
+            return self.finish(rows, &[], &thread, &work.owner, decision);
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
         let turn: Turn = rows.need(running.turn.as_str()).await?;
@@ -1147,6 +1202,30 @@ impl Follow<'_> {
         let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
         let report = report(conclusion, self.heard.as_ref(), running);
         let rules = asked(&mut rows, &report, &work.owner, bot.id()).await?;
+        let nothing = Offered {
+            providers: Vec::new(),
+            limits: Limits::DEFAULT,
+            basis: Vec::new(),
+        };
+        let offered = match &self.heard {
+            Some(Heard::Ended { offered, .. }) => offered,
+            Some(Heard::SessionLost { .. }) | None => &nothing,
+        };
+        let touched = Touched::by(&mut rows, &report, &thread).await?;
+        // Only what the Bot does by itself depends on these rows, and the end of a run must not
+        // fail for more.
+        let basis = if touched.nothing {
+            &[]
+        } else {
+            still(self.store, self.tenant, &offered.basis).await?;
+            &offered.basis[..]
+        };
+        let reach = Reach {
+            threads: &touched.threads,
+            active: touched.active,
+            providers: &offered.providers,
+            limits: &offered.limits,
+        };
         let command = Command::End {
             bot: &bot,
             thread: &thread,
@@ -1157,14 +1236,17 @@ impl Follow<'_> {
             turn: &turn,
             owner: &work.owner,
             rules: &rules,
+            reach: &reach,
             report,
         };
-        self.finish(rows, &thread, &work.owner, decide(command, self.now)?)
+        let decision = decide(command, self.now)?;
+        self.finish(rows, basis, &thread, &work.owner, decision)
     }
 
     fn finish(
         &self,
         mut rows: Rows<'_>,
+        basis: &[RowCheck],
         thread: &Thread,
         owner: &PersonId,
         decision: Decision,
@@ -1188,7 +1270,64 @@ impl Follow<'_> {
         }
         Ok(Joined {
             submissions,
-            ..rows.finish(&[])
+            ..rows.finish(basis)
+        })
+    }
+}
+
+/// What the Bot does by itself with a result can change these.
+struct Touched {
+    nothing: bool,
+    threads: Vec<Thread>,
+    /// No more than [`ACTIVE_THREADS_MAX`](rules::ACTIVE_THREADS_MAX) are counted.
+    active: usize,
+}
+
+impl Touched {
+    async fn by(rows: &mut Rows<'_>, report: &Report, own: &Thread) -> Result<Self, Error> {
+        let deeds = match report {
+            Report::Ended {
+                outcome: Outcome::Succeeded { deeds, .. },
+                ..
+            } => &deeds[..],
+            Report::Ended { .. } | Report::SessionLost { .. } => &[],
+        };
+        let (mut named, mut opens) = (BTreeSet::new(), false);
+        for deed in deeds {
+            match deed {
+                Deed::Open { thread, turn, .. } => {
+                    queue(thread)?;
+                    rows.new_row::<Thread>(thread.as_str()).await?;
+                    rows.new_row::<Turn>(turn.as_str()).await?;
+                    opens = true;
+                }
+                Deed::Message { thread, turn, .. } => {
+                    rows.new_row::<Turn>(turn.as_str()).await?;
+                    named.insert(thread);
+                }
+                Deed::Continue { turn, .. } => rows.new_row::<Turn>(turn.as_str()).await?,
+                Deed::Rename { thread, .. } | Deed::Retarget { thread, .. } => {
+                    named.insert(thread);
+                }
+            }
+        }
+        let mut threads = Vec::new();
+        for id in named {
+            if id == own.id() {
+                threads.push(own.clone());
+            } else {
+                threads.extend(rows.read(id.as_str()).await?);
+            }
+        }
+        let active = if opens {
+            rows.count_active(own.bot()).await?
+        } else {
+            0
+        };
+        Ok(Self {
+            nothing: deeds.is_empty(),
+            threads,
+            active,
         })
     }
 }
@@ -1242,6 +1381,7 @@ fn report(conclusion: &Conclusion, heard: Option<&Heard>, running: &Running) -> 
             session: of,
             used: usage,
             memory_changed: files,
+            offered: _,
         }) => (said, session, used, memory_changed) = (Some(outcome), of, usage, files),
         None => {}
     }

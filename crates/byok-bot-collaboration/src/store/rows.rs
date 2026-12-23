@@ -2,8 +2,8 @@
 
 use super::Error;
 use crate::rules::{
-    Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question, QuestionEnd, Receipt, Root,
-    Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
+    ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
+    QuestionEnd, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
@@ -60,6 +60,8 @@ pub enum Find<'a> {
     BlockedBy(&'a TurnId),
     /// Threads of a Bot with a turn that waits or runs, see [`Effect::WithdrawWork`].
     WithWork(&'a BotId),
+    /// Threads of a Bot that count for [`ACTIVE_THREADS_MAX`].
+    Active(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -78,6 +80,7 @@ impl Find<'_> {
             Self::Blocked(bot) => ("blocked", bot.as_str()),
             Self::BlockedBy(root) => ("blocked_by", root.as_str()),
             Self::WithWork(bot) => ("with_work", bot.as_str()),
+            Self::Active(bot) => ("active", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -124,6 +127,9 @@ impl Record for Thread {
                     places.push(Find::BlockedBy(&next.root).at(next.since));
                 }
             }
+        }
+        if self.is_active() {
+            places.push(Find::Active(bot).at(self.created_at()));
         }
         let review = self.review(&Live::default());
         if let Some(due) = review.and_then(|review| review.due) {
@@ -328,7 +334,10 @@ impl<'a> Rows<'a> {
     pub async fn read<T: Record>(&mut self, key: &str) -> Result<Option<T>, StoreError> {
         let row = self.store.load_row(self.tenant, T::AREA, key).await?;
         let revision = row.as_ref().map(|row| row.revision);
-        self.seen.insert((T::AREA, key.to_owned()), revision);
+        // When a row changed between two reads of it, the commit fails, as it must.
+        self.seen
+            .entry((T::AREA, key.to_owned()))
+            .or_insert(revision);
         row.map(|row| decode(&row.value)).transpose()
     }
 
@@ -351,6 +360,20 @@ impl<'a> Rows<'a> {
         self.slots(of).await
     }
 
+    /// Threads of a Bot that are active, up to the most that a Bot can have. Nothing checks at the
+    /// commit that no other became active: only a turn of the main thread reads this, one at a
+    /// time, and what the owner starts meanwhile counts as started after it.
+    pub async fn count_active(&self, bot: &BotId) -> Result<usize, StoreError> {
+        let what = Find::Active(bot);
+        let (index, group) = what.index();
+        let limit = ACTIVE_THREADS_MAX as u32;
+        let area = Thread::AREA;
+        let found = self
+            .store
+            .places(self.tenant, area, index, group, None, limit);
+        Ok(found.await?.len())
+    }
+
     /// The command may create this row, so another one must not have the name.
     pub async fn new_row<T: Record>(&mut self, key: &str) -> Result<(), StoreError> {
         if self.read::<T>(key).await?.is_some() {
@@ -361,7 +384,8 @@ impl<'a> Rows<'a> {
 
     pub fn put<T: Record>(&mut self, value: &T) -> Result<(), Error> {
         let name = (T::AREA, value.key());
-        if self.taken.contains(&name) {
+        let again = |row: &RowChange| row.area == name.0 && row.key == name.1;
+        if self.taken.contains(&name) || self.written.iter().any(again) {
             return Err(Error::IdTaken);
         }
         let change = change(value, self.seen.get(&name).copied().flatten())?;
