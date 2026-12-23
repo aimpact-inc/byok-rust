@@ -95,11 +95,28 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     submit_offer(&host.app, "a", "long", &id, &payload)
         .await
         .unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(60), coordinator.live("a", "long"));
+    let seen = seen.await.unwrap();
+    println!("{seen}");
     next(&mut device.lines, "completed").await;
     coordinator.completed("long.1").await;
     let echo = BlobId::of(json!(long).to_string().as_bytes());
     let echo = blobs.size(&tenant("a"), echo).await.unwrap();
     assert_eq!(echo, Some(long.len() as u64 + 2));
+    // The product saw the work in its order, and where the long output is.
+    let mut rest = &*seen;
+    for part in [
+        "event: run\n".to_owned(),
+        r#""type":"progress","text":"Hello from the fake agent.""#.into(),
+        r#""type":"tool_use","tool":"echo","input":{"say":"hello"}"#.into(),
+        r#""type":"tool_result","tool":"echo""#.into(),
+        BlobId::of(json!(long).to_string().as_bytes()).to_string(),
+        r#""type":"usage","inputTokens":7,"outputTokens":5"#.into(),
+        r#""phase":"ended""#.into(),
+    ] {
+        let found = rest.find(&part);
+        rest = &rest[found.unwrap_or_else(|| panic!("no {part}"))..];
+    }
 
     let kept = host.contents.kept.lock().unwrap().clone();
     assert_eq!(kept.len(), 3);

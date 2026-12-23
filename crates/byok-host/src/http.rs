@@ -19,6 +19,7 @@ mod auth;
 mod blobs;
 mod events;
 mod host;
+mod live;
 mod messages;
 pub(crate) mod secret;
 mod work;
@@ -26,6 +27,7 @@ mod work;
 pub use answer::Answer;
 pub use blobs::{AddressKey, UnknownBlob};
 pub use host::IssuedCode;
+pub use live::{Live, Seen, Step, Watch};
 pub use work::Work;
 
 use crate::http::answer::{Stop, read, refuse};
@@ -115,6 +117,7 @@ pub struct App {
     /// The product puts here what an offer names, before it submits the offer.
     pub blobs: Arc<dyn BlobStore>,
     pub address_key: AddressKey,
+    pub live: Live,
     pub login: Arc<dyn Login>,
     pub environment: Arc<dyn Environment>,
     pub settings: Settings,
@@ -165,6 +168,7 @@ impl App {
             (&Method::POST, "/byok/messages") => self.messages(parts, body).await,
             (&Method::POST, "/byok/host/pairing-codes") => self.issue_code(parts).await,
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
+            (&Method::GET, "/byok/host/live") => self.live(parts).await,
             (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
             _ => self.blob(parts, body).await,
         }
