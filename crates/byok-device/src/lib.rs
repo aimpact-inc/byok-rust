@@ -2,4 +2,5 @@
 
 pub mod executions;
 pub mod home;
+pub mod mailbox;
 pub mod worker;

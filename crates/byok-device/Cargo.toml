@@ -14,12 +14,17 @@ byok-platform.workspace = true
 byok-runtime.workspace = true
 byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
+byok-runtime = { workspace = true, features = ["testing"] }
+byok-store = { workspace = true, features = ["sqlite"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
