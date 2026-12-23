@@ -259,12 +259,8 @@ impl TaskOutbox {
             cache_write_input_tokens: tokens(usage.cache_write_tokens),
             output_tokens: tokens(usage.output_tokens),
             reasoning_tokens: None,
-            total_tokens: tokens(
-                usage
-                    .input_tokens
-                    .zip(usage.output_tokens)
-                    .and_then(|(input, output)| input.checked_add(output)),
-            ),
+            // The runtime does not tell it, and the wire forbids a sum of our own.
+            total_tokens: None,
         };
         let took = i64::try_from(turn.began.elapsed().as_millis()).ok();
         Some(InferenceUsage {

@@ -537,10 +537,10 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             "cachedInputTokens": 20,
             "stepGranularity": "turn_aggregate",
             "steps": [
-                { "scope": "root", "inputTokens": 5, "outputTokens": 1, "totalTokens": 6 },
+                { "scope": "root", "inputTokens": 5, "outputTokens": 1 },
                 {
                     "scope": "root", "inputTokens": 30, "cachedInputTokens": 20,
-                    "outputTokens": 4, "totalTokens": 34,
+                    "outputTokens": 4,
                 },
             ],
             "durationMs": 0,
