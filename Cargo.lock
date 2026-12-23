@@ -329,7 +329,10 @@ dependencies = [
  "byok-wire",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "log",
  "reqwest",
  "serde",
@@ -412,6 +415,7 @@ dependencies = [
  "byok-store",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -444,6 +448,7 @@ name = "byok-worker"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "byok-device",
  "byok-host",
  "byok-kernel",
