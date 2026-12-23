@@ -39,42 +39,93 @@ pub(crate) fn is_base64url(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Unix milliseconds of a `z.iso.datetime()` text: UTC with `Z`, seconds required, a date that
-/// exists. Digits past the milliseconds are dropped, as `Date.parse` drops them.
-pub(crate) fn unix_ms(text: &str) -> Option<i64> {
-    fn number(text: &str, digits: usize, max: i64) -> Option<i64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Zone {
+    Utc,
+    UtcOrOffset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fraction {
+    Any,
+    Milliseconds,
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]` followed by `Z` or `±HH:MM`, with a date that exists.
+pub(crate) fn is_date_time(text: &str, zone: Zone, fraction: Fraction) -> bool {
+    fn number(text: &str, digits: usize) -> Option<u32> {
         (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| text.parse().ok())
             .flatten()
-            .filter(|value| *value <= max)
     }
-    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
-    let (time, fraction) = match time.split_once('.') {
-        Some((time, fraction)) => (time, Some(fraction)),
-        None => (time, None),
+    fn hour_minute(text: &str) -> bool {
+        text.split_once(':').is_some_and(|(hour, minute)| {
+            number(hour, 2).is_some_and(|hour| hour < 24)
+                && number(minute, 2).is_some_and(|minute| minute < 60)
+        })
+    }
+    fn date(text: &str) -> bool {
+        let mut parts = text.split('-');
+        let (Some(year), Some(month), Some(day), None) = (
+            parts.next().and_then(|part| number(part, 4)),
+            parts.next().and_then(|part| number(part, 2)),
+            parts.next().and_then(|part| number(part, 2)),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 => 28 + u32::from(leap),
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => return false,
+        };
+        (1..=days).contains(&day)
+    }
+    let seconds = |text: &str| {
+        let (whole, digits) = match (text.split_once('.'), fraction) {
+            (Some(parts), _) => parts,
+            (None, Fraction::Any) => (text, "0"),
+            (None, Fraction::Milliseconds) => return false,
+        };
+        number(whole, 2).is_some_and(|second| second < 60)
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && (fraction == Fraction::Any || digits.len() == 3)
     };
-    let [year, month, day] = date.split('-').collect::<Vec<_>>().try_into().ok()?;
-    let [hour, minute, second] = time.split(':').collect::<Vec<_>>().try_into().ok()?;
-    let (year, month, day) = (
-        number(year, 4, 9999)?,
-        number(month, 2, 12)?,
-        number(day, 2, 31)?,
-    );
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        2 => 28 + i64::from(leap),
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
+
+    let Some((day, rest)) = text.split_once('T') else {
+        return false;
     };
-    if month == 0 || day == 0 || day > days {
+    let time = if let Some(time) = rest.strip_suffix('Z') {
+        time
+    } else {
+        match rest.rfind(['+', '-']) {
+            Some(split) if zone == Zone::UtcOrOffset && hour_minute(&rest[split + 1..]) => {
+                &rest[..split]
+            }
+            _ => return false,
+        }
+    };
+    let Some((minutes, rest)) = time.get(..5).zip(time.get(5..)) else {
+        return false;
+    };
+    date(day) && hour_minute(minutes) && rest.strip_prefix(':').is_some_and(seconds)
+}
+
+/// Unix milliseconds of a `z.iso.datetime()` text: UTC with `Z`, seconds required, a date that
+/// exists. Digits past the milliseconds are dropped, as `Date.parse` drops them.
+pub(crate) fn unix_ms(text: &str) -> Option<i64> {
+    if !is_date_time(text, Zone::Utc, Fraction::Any) {
         return None;
     }
-    let millis = match fraction {
+    // The check fixed the widths: `YYYY-MM-DDTHH:MM:SS`, a fraction or none, `Z`.
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let millis = match text.get(20..text.len() - 1) {
+        Some(digits) => format!("{digits:0<3}").get(..3)?.parse().ok()?,
         None => 0,
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            format!("{digits:0<3}").get(..3)?.parse().ok()?
-        }
-        Some(_) => return None,
     };
 
     // Days since 1970-01-01 of a proleptic Gregorian date, counting years from March.
@@ -84,9 +135,9 @@ pub(crate) fn unix_ms(text: &str) -> Option<i64> {
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let seconds = (era * 146_097 + day_of_era - 719_468) * 86_400
-        + number(hour, 2, 23)? * 3600
-        + number(minute, 2, 59)? * 60
-        + number(second, 2, 59)?;
+        + number(11, 13)? * 3600
+        + number(14, 16)? * 60
+        + number(17, 19)?;
     Some(seconds * 1000 + millis)
 }
 
@@ -111,11 +162,27 @@ pub(crate) fn content_hash(content: &[u8]) -> String {
     digest_text("sha256:", &sha256(&[content]))
 }
 
-pub(crate) fn is_content_hash(text: &str) -> bool {
-    text.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
+/// `prefix` and 64 lowercase hexadecimal digits, as [`digest_text`] writes them.
+pub(crate) fn is_digest(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix).is_some_and(|digest| {
+        digest.len() == 64
+            && digest
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+/// Runs of lowercase letters and digits joined by single separators.
+pub(crate) fn is_slug(text: &str, separators: &[char]) -> bool {
+    text.split(separators).all(|run| {
+        !run.is_empty()
+            && run
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    })
+}
+
+/// C0 or DEL. The rule of a pairing also refuses C1.
+pub(crate) fn has_control(text: &str) -> bool {
+    text.bytes().any(|byte| byte.is_ascii_control())
 }
