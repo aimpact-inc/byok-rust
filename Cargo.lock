@@ -113,6 +113,9 @@ dependencies = [
  "byok-kernel",
  "byok-store",
  "byok-wire",
+ "rusqlite",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

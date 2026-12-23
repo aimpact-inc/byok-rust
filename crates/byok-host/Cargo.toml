@@ -12,5 +12,11 @@ byok-kernel.workspace = true
 byok-store = { path = "../byok-store" }
 byok-wire = { path = "../byok-wire" }
 
+[dev-dependencies]
+byok-store = { path = "../byok-store", features = ["sqlite"] }
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
 [lints]
 workspace = true
