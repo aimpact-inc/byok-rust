@@ -508,7 +508,17 @@ impl Delivery {
 
     /// The owner can send it again: it did not arrive, or nobody knows.
     pub fn can_be_replaced(&self, now: u64) -> bool {
-        !self.is_replaced && matches!(self.shown(now), Shown::Refused(_) | Shown::Unknown)
+        self.can_be_replaced_from().is_some_and(|from| from <= now)
+    }
+
+    /// From when [`Self::can_be_replaced`] says so, if nothing changes until then.
+    pub(crate) fn can_be_replaced_from(&self) -> Option<u64> {
+        match self.state {
+            _ if self.is_replaced => None,
+            State::Refused(_) => Some(self.created_at),
+            State::Sending { until } => Some(until),
+            State::Waiting { .. } | State::Arrived { .. } => None,
+        }
     }
 
     /// Nothing can happen to it any more.
