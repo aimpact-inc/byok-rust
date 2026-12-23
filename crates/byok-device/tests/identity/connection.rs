@@ -59,7 +59,7 @@ fn error(code: &str) -> String {
     json!({ "error": code }).to_string()
 }
 
-async fn paired(host: &Host, device: &Device) -> Arc<Identity> {
+pub async fn paired(host: &Host, device: &Device) -> Arc<Identity> {
     let identity = Arc::new(device.open(&host.url));
     identity.pair(&host.code()).await.unwrap();
     identity

@@ -133,6 +133,7 @@ jobs:
           echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
+      - run: cargo test --package byok-worker --test byok --locked -- --ignored
 
   # The same for pi-runtime, which has no release yet, so this builds one commit of it.
   # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
@@ -166,3 +167,4 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
+      - run: cargo test --package byok-worker --test byok --locked -- --ignored
