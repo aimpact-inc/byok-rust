@@ -103,6 +103,16 @@ sequenceDiagram
 
 身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。
 
+换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
+
+- 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
+- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
+- Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾。
+
+加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
+
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 
 ## 准入
@@ -222,6 +232,22 @@ sequenceDiagram
 | 全部 | 必填的文字给了 `null`，当成 `"null"` | 报错 | Pi 会读写名叫 `null` 的文件，或者把 `null` 写进文件 |
 | 全部 | 数字可以写成 `true`（1）、`""`（0）和 `"0x10"`（16） | 报错；`"10"` 照样接受 | 看不出模型要的是哪个数字 |
 | 全部 | 类型不对时，整数叫 `integer` | 叫 `number` | 不影响含义 |
+
+## 设备启动
+
+顺序由类型保证，跳不过去：
+
+1. `DeviceRoot::open` 拿设备锁。拿不到就是另一台设备还在运行，返回 `Busy`。
+2. `DeviceRoot::recover` 结束上次留下的 agent，确认之后才返回 `Homes`。这一步按整台设备做一次。没确认就一直重试，间隔从 1 秒加倍到 60 秒。
+3. `Executions::open` 收下 `Homes`，读账本，恢复每个执行。之后才能受理任务。
+
+第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
+
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
+
+Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
 
 ## 给 agent 的工具
 

@@ -1,6 +1,7 @@
 //! A device root on disk, and the process that pairs in it and stops where the test says.
 
 use crate::host::PRODUCT;
+use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::identity::{Identity, IdentityError, Secrets, Settings};
 use byok_platform::key_store::KeyStoreError;
 use byok_wire::v9::http::DeviceName;
@@ -9,6 +10,7 @@ use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const PLACE: &str = "IDENTITY_PLACE";
@@ -77,7 +79,20 @@ fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, Ident
         product_id: PRODUCT.to_owned(),
         device_name: DeviceName::new("test \"device\"").unwrap(),
     };
-    Identity::open(&place.join("root"), settings, Box::new(files(place, fault)))
+    Identity::open(&lock(place), settings, Box::new(files(place, fault)))
+}
+
+/// A task of the identity before can hold the lock for a moment after its answer.
+fn lock(place: &Path) -> DeviceRoot {
+    let start = Instant::now();
+    loop {
+        match DeviceRoot::open(&place.join("root")) {
+            Err(HomeError::Busy) if start.elapsed() < Duration::from_secs(60) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            root => break root.unwrap(),
+        }
+    }
 }
 
 fn files(place: &Path, fault: Option<Fault>) -> Files {
@@ -104,6 +119,10 @@ impl Device {
 
     pub fn root(&self) -> PathBuf {
         self.place().join("root")
+    }
+
+    pub fn lock(&self) -> DeviceRoot {
+        lock(&self.place())
     }
 
     pub fn secrets(&self) -> Files {

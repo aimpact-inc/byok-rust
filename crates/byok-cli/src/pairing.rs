@@ -1,6 +1,7 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
 use crate::failure::{Exit, Failure};
+use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
 };
@@ -46,7 +47,7 @@ pub(crate) fn pair(
         device_name,
     };
     // Before the question, so that nobody types a code for nothing.
-    let identity = Identity::open(root, settings, secrets)?;
+    let identity = Identity::open(&DeviceRoot::open(root)?, settings, secrets)?;
     let code = code()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -134,7 +135,10 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
 }
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
-    forget(root, secrets)?;
+    // Without a root there is nothing to forget, and none is made.
+    if root.exists() {
+        forget(&DeviceRoot::open(root)?, secrets)?;
+    }
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";
     Ok(text.to_owned())

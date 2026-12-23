@@ -69,16 +69,25 @@ impl From<KeyStoreError> for Failure {
     }
 }
 
+impl From<HomeError> for Failure {
+    fn from(error: HomeError) -> Self {
+        match error {
+            HomeError::Busy => Self::new(
+                Exit::Undecided,
+                "another byok process uses this device root",
+            ),
+            HomeError::Collision
+            | HomeError::InvalidAgent
+            | HomeError::Unsupported(_)
+            | HomeError::Io(_) => Self::new(Exit::Failed, format!("the device root: {error}")),
+        }
+    }
+}
+
 impl From<IdentityError> for Failure {
     fn from(error: IdentityError) -> Self {
         let exit = match error {
             IdentityError::KeyStore(error) => return error.into(),
-            IdentityError::Root(HomeError::Busy) => {
-                return Self::new(
-                    Exit::Undecided,
-                    "another byok process uses this device root",
-                );
-            }
             IdentityError::Entry => {
                 let hint = "`byok pair` replaces it, and `byok unpair` removes it";
                 return Self::new(Exit::Failed, error).hint(hint);
@@ -99,8 +108,7 @@ impl From<IdentityError> for Failure {
             | IdentityError::PairingBusy
             | IdentityError::PairingUnfinished
             | IdentityError::ShutDown => Exit::Undecided,
-            IdentityError::Root(_)
-            | IdentityError::Slot(_)
+            IdentityError::Slot(_)
             | IdentityError::Random
             | IdentityError::InstalledElsewhere(_)
             | IdentityError::Canonical(_) => Exit::Failed,

@@ -17,30 +17,29 @@ mod register;
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Work, Workspaces,
-};
-use byok_device::home::{Access, DeviceRoot, HomeWriter};
-use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
+use byok_device::connection::Speaker;
+use byok_device::executions::{self, Declined, Executions, Work};
+use byok_device::home::DeviceRoot;
+use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
 use byok_device::worker::Workers;
+use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Refusal, Report};
-use byok_kernel::device::{self, Execution, Message, Phase};
+use byok_kernel::device::{Execution, Offer, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{Launch, Runtime, StillRunning};
+use byok_runtime::{Launch, Runtime as _};
 use byok_store::runs::RunError;
 use byok_store::{
     Applied, AttemptStore, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
 };
-use byok_wire::v9::common::{AgentRef, ClaimedExecutor, HarnessId};
 use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
-use byok_wire::v9::lifecycle::{Cancel, Claim, Started};
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction, Offer};
-use byok_wire::v9::terminal::{AgentEvidence, Complete, PlainComplete};
+use byok_wire::v9::lifecycle::Cancel;
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection};
+use byok_wire::v9::terminal::Complete;
 use byok_wire::v9::{Count, Envelope, Header, MessageType, Payload};
 use real::{CODEX, Rig};
 use serde_json::json;
@@ -51,7 +50,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::task::spawn_blocking;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 const HOLD: Duration = Duration::from_secs(50);
@@ -191,6 +190,10 @@ impl Host {
                 }
             }
             Payload::TaskStarted(_) => attempt::Command::Start { by },
+            // As the Host does it today.
+            Payload::TaskProgress(_) => {
+                return r#""outcome":"rejected","reason":"type_unsupported""#;
+            }
             Payload::TaskComplete(complete) => {
                 let Complete::Plain(complete) = *complete else {
                     panic!("nothing is sealed")
@@ -264,206 +267,46 @@ impl Transport for Host {
 
 // --- The device ---------------------------------------------------------------------------------
 
-/// What an execution holds here.
-struct Held {
-    agent: AgentRef,
-    home: HomeWriter,
-}
-
-struct World {
-    stage: Stage,
-    root: DeviceRoot,
+/// Gives every task to the one agent.
+struct Admit {
     agent: Agent,
-    held: Mutex<BTreeMap<AttemptId, Held>>,
-    post: Post,
+    workers: Workers,
 }
 
 fn declined(reason: impl ToString) -> Declined {
-    Declined {
+    Declined::Unable(executions::Refusal {
         reason: reason.to_string(),
+        code: None,
+        cause: None,
         retryable: false,
-    }
+    })
 }
 
-impl World {
-    fn agent_ref(&self, attempt: &AttemptId) -> AgentRef {
-        self.held.lock().unwrap()[attempt].agent.clone()
-    }
-
-    async fn work(&self, offer: Offer) -> Result<Work, Declined> {
-        let Offer::Plain(offer) = offer else {
-            return Err(declined("the task is sealed"));
-        };
-        let Some(Instruction::Text(prompt)) = &offer.instruction else {
-            return Err(declined("the task has no text"));
-        };
-        let ExecutionTarget::Harness(target) = &offer.terms.target else {
+#[async_trait]
+impl Admission for Admit {
+    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        let assignment = Assignment::read(content)?;
+        let ExecutionTarget::Harness(target) = &assignment.target else {
             return Err(declined("the task names no agent"));
         };
         if target.selection != (HarnessSelection::DeviceDefault {}) {
             return Err(declined("the task names a model"));
         }
-        let launch = Launch {
-            cwd: self.stage.path("root/agents").join(AGENT),
-            env: self.agent.env.clone(),
-            executable: self.agent.executable.clone(),
-            ..self.stage.launch()
-        };
-        let workers = Workers::open(self.agent.worker.clone(), &self.stage.path("records"));
-        let workers = workers.map_err(declined)?;
-        let runtimes = workers.runtimes(launch.env.clone());
+        let runtimes = self.workers.runtimes(self.agent.env.clone());
         let mut runtimes = runtimes.await.map_err(declined)?.into_iter();
         let runtime = runtimes
             .find(|runtime| runtime.descriptor().id.as_str() == target.harness_id.as_str())
             .ok_or_else(|| declined("this device does not have the agent"))?;
         Ok(Work {
             runtime: Arc::new(runtime),
-            launch,
-            prompt: prompt.clone(),
+            launch: Launch {
+                executable: self.agent.executable.clone(),
+                ..place.launch(self.agent.env.clone())
+            },
+            prompt: assignment.instruction,
             host_approves: false,
+            time_limit: assignment.time_limit,
         })
-    }
-}
-
-#[async_trait]
-impl Workspaces for World {
-    async fn admit(&self, offer: &device::Offer, content: &str) -> Result<Work, Declined> {
-        let envelope = Envelope::decode(content).unwrap();
-        let Payload::TaskOffer(content) = envelope.typed().unwrap() else {
-            panic!("only an offer is stored")
-        };
-        let mut home = self
-            .root
-            .acquire(offer.agent.as_str(), Access::Writer)
-            .map_err(declined)?;
-        let agent = content.terms().agent_ref.clone();
-        let work = self.work(*content).await;
-        if work.is_ok() {
-            let held = Held { agent, home };
-            let mut all = self.held.lock().unwrap();
-            all.insert(offer.attempt.clone(), held);
-        } else {
-            home.release();
-        }
-        work
-    }
-
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        let trees = ProcessTrees::open(&self.stage.path("records")).unwrap();
-        let ended = spawn_blocking(move || trees.end_orphans(LONG)).await;
-        ended.unwrap().map_err(|e| StillRunning(e.to_string()))
-    }
-
-    async fn release(&self, offer: &device::Offer) {
-        if let Some(held) = self.held.lock().unwrap().get_mut(&offer.attempt) {
-            held.home.release();
-        }
-    }
-}
-
-fn claimed(executor: &Executor) -> ClaimedExecutor {
-    ClaimedExecutor {
-        id: HarnessId::new(executor.as_str()).unwrap(),
-    }
-}
-
-fn from_device(attempt: &AttemptId, payload: impl Into<Payload>) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    frame(id, attempt, None, &payload.into())
-}
-
-impl Outbox for World {
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
-        let attempt = &execution.offer().attempt;
-        let Phase::Ending(ending) = execution.phase() else {
-            panic!("{execution:?}")
-        };
-        let evidence = AgentEvidence {
-            agent_ref: Some(self.agent_ref(attempt)),
-            home_projection: None,
-            memory_change: None,
-            resident_memory_over_limit: None,
-        };
-        match execution.report().unwrap() {
-            Report::Completed { .. } => {
-                let turn = turn.unwrap();
-                let complete = Complete::Plain(PlainComplete {
-                    executor: claimed(ending.executor().unwrap()),
-                    summary: turn.text.clone(),
-                    final_message: None,
-                    session_ref: turn.session.0.clone(),
-                    artifact_refs: None,
-                    document: None,
-                    usage: None,
-                    prepared_observation: None,
-                    evidence,
-                });
-                from_device(attempt, complete)
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
-        let Outgoing::Execution { message, report } = outgoing else {
-            panic!("{outgoing:?}")
-        };
-        let message = match message {
-            Message::Claim { executor } => from_device(
-                attempt,
-                Claim {
-                    device_id: installation().to_string(),
-                    agent_ref: Some(self.agent_ref(attempt)),
-                    executor: claimed(&executor),
-                    capabilities: None,
-                    admission: None,
-                },
-            ),
-            Message::Start => from_device(attempt, Started {}),
-            Message::Settle { .. } => report.unwrap(),
-        };
-        self.post.send(message).unwrap();
-    }
-}
-
-struct Device {
-    executions: Executions,
-}
-
-#[async_trait]
-impl Receiver for Device {
-    async fn take(&self, message: Incoming) -> Result<(), Unacknowledged> {
-        let Incoming::Message { envelope, payload } = message else {
-            panic!("{message:?}")
-        };
-        let attempt = AttemptId::new(envelope.task_id().unwrap()).unwrap();
-        match payload {
-            Payload::TaskOffer(offer) => {
-                let offer = device::Offer {
-                    attempt,
-                    agent: AgentId::new(offer.terms().agent_ref.agent_id.as_str()).unwrap(),
-                    seals_input: false,
-                    seals_output: false,
-                };
-                let content = envelope.encode().unwrap();
-                self.executions.offer(offer, content).await
-            }
-            Payload::TaskCancel(_) => self.executions.cancel(&attempt).await,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn answered(&self, message: &Envelope, answer: Answer) {
-        let attempt = AttemptId::new(message.task_id().unwrap()).unwrap();
-        match (message.message_type(), answer) {
-            (MessageType::TaskClaim, Answer::Accepted) => self.executions.claim_accepted(&attempt),
-            (MessageType::TaskClaim, Answer::Rejected(reason)) => {
-                let reason = format!("{reason:?}");
-                self.executions.claim_refused(&attempt, reason);
-            }
-            (MessageType::TaskStarted, _) => {}
-            _ => self.executions.report_answered(&attempt),
-        }
     }
 }
 
@@ -473,18 +316,18 @@ async fn device(stage: &Stage, agent: Agent, host: &Host) {
     let mailbox = SqliteMailbox::open(&stage.path("mailbox")).unwrap();
     let journal = SqliteJournal::open(&stage.path("journal")).unwrap();
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let world = Arc::new(World {
-        stage: Stage(stage.0.clone()),
-        root,
-        agent,
-        held: Mutex::default(),
-        post,
-    });
-    world.end_orphans().await.unwrap();
-    let executions = Executions::open(Arc::new(journal.clone()), world.clone(), world).await;
-    let device = Arc::new(Device {
-        executions: executions.unwrap(),
-    });
+    let speaker = Speaker {
+        device_id: installation().to_string(),
+        client_version: None,
+        ingress: watch::channel(None).1,
+    };
+    let outbox = Arc::new(TaskOutbox::new(post, speaker));
+    let homes = root.recover().await;
+    let workers = homes.workers(agent.worker.clone());
+    let admission = Arc::new(Admit { agent, workers });
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));
+    let executions = Executions::open(homes, Arc::new(journal.clone()), workspaces, outbox.clone());
+    let device = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
     let finished = async {
         loop {
             sleep(Duration::from_millis(50)).await;

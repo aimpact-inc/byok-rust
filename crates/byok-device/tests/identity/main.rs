@@ -8,7 +8,7 @@ mod host;
 mod http;
 mod ts;
 
-use byok_device::home::HomeError;
+use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Client, HttpError, Request};
 use byok_device::identity::{
     Identity, IdentityError, Settings, Stored, StoredPairing, forget, stored,
@@ -581,7 +581,7 @@ fn the_code_goes_only_to_a_server_with_tls_or_on_this_machine() {
             product_id: host::PRODUCT.to_owned(),
             device_name: DeviceName::new("device").unwrap(),
         };
-        let root = directory.path().canonicalize().unwrap();
+        let root = DeviceRoot::open(&directory.path().canonicalize().unwrap()).unwrap();
         Identity::open(&root, settings, Box::new(device::Nothing))
     };
     for url in [
@@ -619,7 +619,6 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
         unfinished: None,
     };
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
-    forget(&root, &device.secrets()).unwrap();
     assert!(!root.exists());
 
     let identity = device.open(&host.url);
@@ -634,8 +633,7 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
         unfinished: None,
     };
     assert_eq!(stored(&root, &device.secrets()).unwrap(), known);
-    let busy = forget(&root, &device.secrets());
-    assert!(matches!(busy, Err(IdentityError::Root(HomeError::Busy))));
+    assert!(matches!(DeviceRoot::open(&root), Err(HomeError::Busy)));
     drop(identity);
 
     let identity = device.open_with(&other.url, Fault::Fail(2));
@@ -650,6 +648,6 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    forget(&root, &device.secrets()).unwrap();
+    forget(&device.lock(), &device.secrets()).unwrap();
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

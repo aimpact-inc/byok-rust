@@ -3,12 +3,19 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod stage;
+
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer,
+    Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
 };
+use byok_device::home::DeviceRoot;
+use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::attempt::Report;
-use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
+use byok_kernel::device::{
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+};
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -16,6 +23,7 @@ use byok_runtime::{
     Runtime, Session, SessionRef, StillRunning, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
+use byok_wire::v9::lifecycle::DeclineCode;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -69,6 +77,15 @@ struct Plan {
     start_unproven: bool,
     /// The answer to every steer.
     refusal: Option<ControlError>,
+    /// The session opens only when its execution has its report.
+    slow_start: bool,
+    /// Admission finds that the sealed input does not open.
+    unopenable: Option<OpenFault>,
+    /// Admission declines with a code.
+    unable: bool,
+    time_limit: Option<Duration>,
+    /// Why each report that has to be sealed is not, the first one first.
+    unsealable: Vec<Unsealable>,
     /// The call that panics.
     panic: Option<&'static str>,
 }
@@ -81,12 +98,16 @@ struct Script {
     log: Mutex<Vec<String>>,
     plan: Plan,
     proofs: AtomicUsize,
+    /// Each one lets the runtime open one session.
+    opens: Semaphore,
     /// Each one lets the runtime answer one steer.
     answers: Semaphore,
     events: Mutex<Option<mpsc::Sender<Event>>>,
     /// Must not return before the next message to the coordinator has been sent.
     unacknowledged: Mutex<Option<Call>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
+    /// What went out as [`Outgoing::Event`].
+    forwarded: Mutex<Vec<Event>>,
 }
 
 impl Script {
@@ -145,6 +166,17 @@ impl fmt::Debug for Seams {
 impl Workspaces for Seams {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         self.0.enter("admit");
+        if let Some(fault) = self.0.plan.unopenable {
+            return Err(Declined::Unopenable(fault));
+        }
+        if self.0.plan.unable {
+            return Err(Declined::Unable(Refusal {
+                code: Some(DeclineCode::OfferCapabilityMissing),
+                cause: None,
+                reason: "scripted".into(),
+                retryable: false,
+            }));
+        }
         Ok(Work {
             runtime: Arc::new(self.clone()),
             launch: Launch {
@@ -166,16 +198,15 @@ impl Workspaces for Seams {
             },
             prompt: prompt.into(),
             host_approves: false,
+            time_limit: self.0.plan.time_limit,
         })
-    }
-
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        self.0.prove()
     }
 
     async fn release(&self, _offer: &Offer) {
         self.0.note("released");
     }
+
+    fn expect_release(&self, _attempt: &AttemptId, _soon: bool) {}
 }
 
 #[async_trait]
@@ -194,6 +225,9 @@ impl Runtime for Seams {
             self.0.note("not started");
             return Err(StillRunning("scripted".into()).into());
         }
+        if self.0.plan.slow_start {
+            self.0.opens.acquire().await.unwrap().forget();
+        }
         let (sender, events) = mpsc::channel(1);
         *self.0.events.lock().unwrap() = Some(sender);
         Ok(Session {
@@ -210,10 +244,12 @@ impl Control for Seams {
     }
 
     async fn prompt(&self, _text: String) -> Result<(), ControlError> {
+        self.0.enter("prompt");
         Ok(())
     }
 
     async fn steer(&self, text: String) -> Result<(), ControlError> {
+        self.0.enter("steer");
         self.0.note(format!("steer {text}"));
         if let Some(refusal) = &self.0.plan.refusal {
             return Err(refusal.clone());
@@ -236,9 +272,26 @@ impl Control for Seams {
 }
 
 impl Outbox for Seams {
-    fn encode(&self, _execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        offer: &str,
+        turn: Option<&Turn>,
+        refusal: Option<&Refusal>,
+    ) -> Result<String, Unsealable> {
         self.0.enter("encode");
-        format!("{turn:?}")
+        if !execution.offer().seals_output {
+            return Ok(match refusal.and_then(|refusal| refusal.code.as_ref()) {
+                Some(code) => code.as_str().into(),
+                None => format!("{turn:?}"),
+            });
+        }
+        let tries = self.0.count("encode");
+        self.0.note("encode");
+        match self.0.plan.unsealable.get(tries) {
+            Some(why) => Err(*why),
+            None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
+        }
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -258,7 +311,11 @@ impl Outbox for Seams {
                 Report::Declined { .. } => "declined",
             });
         }
-        self.0.outgoing.send(outgoing).unwrap();
+        if let Outgoing::Event(event) = outgoing {
+            self.0.forwarded.lock().unwrap().push(event);
+        } else {
+            self.0.outgoing.send(outgoing).unwrap();
+        }
     }
 }
 
@@ -266,6 +323,7 @@ struct Device {
     script: Arc<Script>,
     executions: Executions,
     outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    restart: watch::Receiver<Vec<RestartNeeded>>,
     _directory: tempfile::TempDir,
 }
 
@@ -273,7 +331,10 @@ impl Device {
     /// Opens a device whose earlier start has stored `state`.
     async fn open(state: Option<Execution>, plan: Plan) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let journal = SqliteJournal::open(&directory.path().join("journal")).unwrap();
+        let root = stage::real(directory.path());
+        let homes = DeviceRoot::open(&root).unwrap().recover().await;
+        let restart = homes.restart_needed();
+        let journal = SqliteJournal::open(&root.join("journal")).unwrap();
         if let Some(execution) = state {
             let entry = Entry {
                 execution,
@@ -287,17 +348,20 @@ impl Device {
             log: Mutex::default(),
             plan,
             proofs: AtomicUsize::new(0),
+            opens: Semaphore::new(0),
             answers: Semaphore::new(0),
             events: Mutex::default(),
             unacknowledged: Mutex::default(),
             outgoing: sender,
+            forwarded: Mutex::default(),
         });
         let seams = Arc::new(Seams(script.clone(), descriptor()));
-        let executions = Executions::open(Arc::new(journal), seams.clone(), seams).await;
+        let executions = Executions::open(homes, Arc::new(journal), seams.clone(), seams).await;
         Self {
             script,
             executions: executions.unwrap(),
             outgoing,
+            restart,
             _directory: directory,
         }
     }
@@ -328,8 +392,11 @@ impl Device {
 
     async fn next_with_report(&mut self) -> (Message, Option<String>) {
         match self.sent().await {
-            Outgoing::Execution { message, report } => (message, report),
-            outgoing @ (Outgoing::AskHost { .. }
+            Outgoing::Execution {
+                message, report, ..
+            } => (message, report),
+            outgoing @ (Outgoing::Event(_)
+            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }
             | Outgoing::RefuseSteer { .. }) => panic!("{outgoing:?}"),
         }
@@ -338,7 +405,8 @@ impl Device {
     async fn refused_steer(&mut self) -> (String, NotSteered) {
         match self.sent().await {
             Outgoing::RefuseSteer { message, cause } => (message, cause),
-            outgoing @ (Outgoing::Execution { .. }
+            outgoing @ (Outgoing::Event(_)
+            | Outgoing::Execution { .. }
             | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }) => panic!("{outgoing:?}"),
         }
@@ -363,10 +431,18 @@ impl Device {
     }
 }
 
-async fn next_trouble(trouble: &mut watch::Receiver<String>) -> String {
-    let changed = timeout(Duration::from_secs(60), trouble.changed()).await;
-    changed.expect("no trouble").unwrap();
-    trouble.borrow_and_update().clone()
+/// Why the one execution stays as it is.
+async fn stuck(restart: &mut watch::Receiver<Vec<RestartNeeded>>) -> Stuck {
+    let needed = timeout(
+        Duration::from_secs(60),
+        restart.wait_for(|needed| !needed.is_empty()),
+    );
+    let needed = needed.await.expect("no restart is needed").unwrap();
+    let [RestartNeeded::ExecutionStuck { attempt, why }] = &needed[..] else {
+        panic!("{needed:?}")
+    };
+    assert_eq!(attempt, &self::attempt());
+    why.clone()
 }
 
 /// The state of an execution whose worker runs.
@@ -471,16 +547,32 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
     }
 }
 
+/// The start has not seen the cancellation. Its session is closed, and the agent never begins.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
+    let plan = Plan {
+        slow_start: true,
+        panic: Some("prompt"),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    device.claim().await;
+    device.executions.cancel(&attempt()).await.unwrap();
+    device.script.opens.add_permits(1);
+    device.script.until("released").await;
+    assert_eq!(device.script.log(), ["proven", "cancelled", "released"]);
+    assert!(device.restart.borrow().is_empty());
+}
+
 // --- Reports ------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
 async fn a_report_holds_the_session_and_what_its_turn_used() {
     let turn = |text: &str, usage, failure| {
-        let session = SessionRef("scripted".into());
-        let text = text.into();
         let turn = Turn {
-            session,
-            text,
+            session: SessionRef("scripted".into()),
+            text: text.into(),
+            reply: text.into(),
             usage,
             failure,
         };
@@ -524,6 +616,135 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_reply_is_what_the_agent_says_after_its_last_tool() {
+    let mut device = Device::open(None, Plan::default()).await;
+    device.run().await;
+    let say = |delta: &str| Event::Text {
+        delta: delta.into(),
+    };
+    let events = [
+        say("I look. "),
+        Event::ToolStarted {
+            call: "1".into(),
+            name: "read".into(),
+            input: None,
+        },
+        Event::ToolEnded {
+            call: "1".into(),
+            failed: false,
+            output: None,
+        },
+        say("Found."),
+        Event::TurnEnded(TurnEnd::Completed),
+    ];
+    for event in &events {
+        device.script.event(event.clone()).await;
+    }
+    let (_, report) = device.next_with_report().await;
+    let report = report.unwrap();
+    assert!(report.contains(r#"text: "I look. Found.""#), "{report}");
+    assert!(report.contains(r#"reply: "Found.""#), "{report}");
+    assert_eq!(*device.script.forwarded.lock().unwrap(), events);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_execution_fails_at_its_time_limit() {
+    let plan = Plan {
+        time_limit: Some(Duration::from_secs(3)),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    device.run().await;
+    let begun = tokio::time::Instant::now();
+    let message = device.next().await;
+    assert_eq!(begun.elapsed().as_secs(), 3);
+    let Message::Settle { report, .. } = &message else {
+        panic!("{message:?}")
+    };
+    let expected = Report::Failed {
+        reason: "resource limit exceeded: maxDurationMs of 3000".into(),
+        retryable: false,
+    };
+    assert_eq!(report, &expected);
+}
+
+/// TypeScript settles with the same codes, see `sealed-payload-daemon.test.ts:671` and `:717`.
+#[tokio::test(start_paused = true)]
+async fn a_report_that_cannot_be_sealed_gives_way_to_one_that_says_nothing() {
+    use Unsealable::{Key, Report as NoForm, TooLong};
+    for (unsealable, reason, is_sealed) in [
+        (vec![NoForm], REPORT_UNSEALABLE, true),
+        (vec![TooLong], REPORT_TOO_LONG, true),
+        (vec![Key], "sealed_key_unavailable", false),
+        (vec![NoForm, Key], "sealed_key_unavailable", false),
+    ] {
+        let plan = Plan {
+            unsealable,
+            ..Plan::default()
+        };
+        let mut device = Device::open(None, plan).await;
+        let offer = Offer {
+            seals_output: true,
+            ..offer()
+        };
+        let offered = device.executions.offer(offer, "terms".into()).await;
+        offered.unwrap();
+        device.next().await;
+        device.executions.claim_accepted(&attempt());
+        device.next().await;
+        device.complete().await;
+        let (settle, bytes) = device.next_with_report().await;
+        let expected = Report::Failed {
+            reason: reason.into(),
+            retryable: false,
+        };
+        assert_eq!(bytes, Some(format!("terms: {expected:?}")));
+        let Message::Settle { report, sealed, .. } = settle else {
+            panic!("{settle:?}")
+        };
+        assert_eq!((report, sealed), (expected, is_sealed));
+        device.script.until("released").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_code_of_a_decline_reaches_its_report() {
+    let plan = Plan {
+        unable: true,
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offered = device.executions.offer(offer(), String::new()).await;
+    offered.unwrap();
+    let (_, report) = device.next_with_report().await;
+    assert_eq!(report, Some("offer_capability_missing".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_that_does_not_open_is_declined_with_a_code() {
+    let plan = Plan {
+        unopenable: Some(OpenFault::PolicyMismatch),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offer = Offer {
+        seals_input: true,
+        ..offer()
+    };
+    let offered = device.executions.offer(offer, String::new()).await;
+    offered.unwrap();
+    let declined = Message::Settle {
+        executor: None,
+        report: Report::Declined {
+            reason: "sealing_policy_mismatch".into(),
+            retryable: false,
+        },
+        sealed: false,
+    };
+    assert_eq!(device.next().await, declined);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_report_that_came_too_early_goes_out_again_beside_the_one_stop_of_its_worker() {
     let plan = Plan {
         unproven: usize::MAX,
@@ -562,58 +783,45 @@ async fn a_worker_that_does_not_close_keeps_its_workspace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_orphan_that_does_not_end_keeps_its_workspace() {
-    let plan = Plan {
-        unproven: 3,
-        ..Plan::default()
-    };
-    let device = Device::open(Some(running()), plan).await;
-    device.script.until("released").await;
-    // An interruption does not say that the work has stopped.
-    let unproven = ["interrupted", "unproven", "unproven", "unproven"];
-    let ended = ["proven", "released"];
-    assert_eq!(device.script.log(), [&unproven[..], &ended[..]].concat());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     let plan = Plan {
         start_unproven: true,
         ..Plan::default()
     };
     let mut device = Device::open(None, plan).await;
-    let mut trouble = device.executions.trouble();
     device.claim().await;
-    for _ in 0..3 {
-        let trouble = next_trouble(&mut trouble).await;
-        assert_eq!(trouble, StillRunning("scripted".into()).to_string());
-    }
+    let why = stuck(&mut device.restart).await;
+    assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
+    sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_is_reported_and_releases_nothing() {
-    for call in ["admit", "start", "encode", "close"] {
+    for call in ["admit", "start", "encode", "close", "steer"] {
         let plan = Plan {
             panic: Some(call),
             ..Plan::default()
         };
         let mut device = Device::open(None, plan).await;
-        let mut trouble = device.executions.trouble();
         let offered = device.executions.offer(offer(), String::new()).await;
         offered.unwrap();
         if call != "admit" {
             assert!(matches!(device.next().await, Message::Claim { .. }));
             device.executions.claim_accepted(&attempt());
         }
+        if call == "steer" {
+            assert_eq!(device.next().await, Message::Start);
+            let steered = device.executions.steer(&attempt(), steer("1")).await;
+            assert_eq!(steered, Err(Unacknowledged));
+        }
         if matches!(call, "encode" | "close") {
             assert_eq!(device.next().await, Message::Start);
             let cancelled = device.executions.cancel(&attempt()).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
-        let reported = next_trouble(&mut trouble).await;
-        assert!(reported.contains("attempt-1"), "{call}: {reported}");
-        assert!(reported.contains("panicked"), "{call}: {reported}");
+        let why = stuck(&mut device.restart).await;
+        assert_eq!(why, Stuck::Panicked, "{call}");
         if call == "start" {
             device.executions.cancel(&attempt()).await.unwrap();
         }
