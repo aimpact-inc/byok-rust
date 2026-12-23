@@ -14,7 +14,7 @@ use byok_device::executions::{
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::{self, Refusal, Report, Settlement};
+use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, InstallationId, TenantId};
 use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, ToolCall};
@@ -553,7 +553,9 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
     };
     match settlement {
         Settlement::Installation { report: got, .. } => assert_eq!(got, report),
-        Settlement::Host { late_report, .. } => assert_eq!(late_report.as_ref(), Some(report)),
+        Settlement::Host { closed_by, .. } => {
+            assert_eq!(closed_by, &Closing::Report(report.clone()))
+        }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }
 }
