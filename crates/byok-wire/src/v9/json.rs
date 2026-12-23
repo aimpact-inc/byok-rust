@@ -102,7 +102,7 @@ impl Json {
         out
     }
 
-    fn write(&self, out: &mut String) {
+    pub(crate) fn write(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -134,7 +134,7 @@ impl Json {
     }
 }
 
-fn write_string(text: &str, out: &mut String) {
+pub(crate) fn write_string(text: &str, out: &mut String) {
     out.push('"');
     for character in text.chars() {
         match character {
@@ -152,9 +152,10 @@ fn write_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// ECMAScript `Number::toString`. Rust and ECMAScript choose the same shortest digits and differ
-/// only in where they use an exponent.
+/// ECMAScript `Number::toString`. Rust and ECMAScript choose the same shortest digits, except in a
+/// tie, and differ in where they use an exponent.
 fn write_number(value: f64, out: &mut String) {
+    let start = out.len();
     if value == 0.0 {
         out.push('0');
         return;
@@ -180,6 +181,37 @@ fn write_number(value: f64, out: &mut String) {
     } else {
         let sign = if exponent < 0 { '-' } else { '+' };
         out.push_str(&format!("{mantissa}e{sign}{}", exponent.abs()));
+    }
+    tie_to_even(value, out, start);
+}
+
+/// Two texts can be the shortest ones for a double and lie equally far from it. ECMAScript takes
+/// the one with the even last digit. `text` has the upper one, as Rust writes it.
+fn tie_to_even(value: f64, out: &mut String, start: usize) {
+    let text = &out[start..];
+    let mantissa = text.find('e').unwrap_or(text.len());
+    let Some(last) = text[..mantissa].rfind(|digit| matches!(digit, '1'..='9')) else {
+        return;
+    };
+    let digit = text.as_bytes()[last];
+    if digit.is_multiple_of(2) {
+        return;
+    }
+    let mut lower = text.to_owned();
+    lower.replace_range(last..=last, char::from(digit - 1).encode_utf8(&mut [0; 4]));
+    // Under a power of two the doubles are closer, so the lower text can name another double.
+    if lower.parse() != Ok(value) {
+        return;
+    }
+    let digits = |scientific: String| {
+        let end = scientific.find('e').unwrap_or(scientific.len());
+        scientific[..end].replace(['-', '.'], "")
+    };
+    let count = digits(format!("{value:e}")).len();
+    // No double needs more digits than this for its exact value.
+    let exact = digits(format!("{value:.766e}"));
+    if exact[count..].trim_end_matches('0') == "5" {
+        out.replace_range(start.., &lower);
     }
 }
 
