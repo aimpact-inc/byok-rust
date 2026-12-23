@@ -394,9 +394,12 @@ fn a_report_is_fixed_once_and_sent_unchanged() {
 fn what_the_agent_said_is_sent_until_the_host_decides_and_a_completion_needs_its_consent() {
     let mut decided = HashSet::new();
     for edge in edges() {
-        let said = |effect: &Effect| match effect {
-            Effect::Send(Message::Say(message)) => Some(message.clone()),
-            _ => None,
+        let said = |effect: &Effect| {
+            if let Effect::Send(Message::Say(message)) = effect {
+                Some(message.clone())
+            } else {
+                None
+            }
         };
         let effects = effects(&edge.decision);
         let sent: Vec<_> = effects.iter().filter_map(said).collect();
@@ -415,13 +418,11 @@ fn what_the_agent_said_is_sent_until_the_host_decides_and_a_completion_needs_its
             let last = effects.iter().position(settle);
             assert!(last.is_none_or(|last| said(&effects[last - 1]).is_some()));
         }
-        match &edge.input {
-            Input::Say(message) => {
-                let is_new = matches!(edge.decision, Decision::Commit { .. });
-                assert_eq!(sent, Vec::from_iter(is_new.then(|| message.clone())));
-            }
-            Input::Recover | Input::ReportTooEarly => {}
-            input => assert!(sent.is_empty(), "{input:?}"),
+        if let Input::Say(message) = &edge.input {
+            let is_new = matches!(edge.decision, Decision::Commit { .. });
+            assert_eq!(sent, Vec::from_iter(is_new.then(|| message.clone())));
+        } else if !matches!(edge.input, Input::Recover | Input::ReportTooEarly) {
+            assert!(sent.is_empty(), "{:?}", edge.input);
         }
         if let (Input::MessageDecided { accepted, .. }, Decision::Commit { next, .. }) =
             (&edge.input, &edge.decision)
@@ -503,6 +504,8 @@ fn sealed_content_never_leaves_or_enters_in_plaintext() {
                     let sealed = seals_input;
                     assert_eq!(edge.input, Input::Steer { sealed });
                 }
+                // It is sealed for a category of its own, and no offer that has it is admitted.
+                Effect::Send(Message::Say(_)) => {}
                 // These leave the device, and hold no content.
                 Effect::Send(Message::Claim { executor: _ } | Message::Start)
                 | Effect::TellHost {
@@ -518,6 +521,7 @@ fn sealed_content_never_leaves_or_enters_in_plaintext() {
                 | Effect::RevokeTools
                 | Effect::StopWorker
                 | Effect::ReleaseWorkspace
+                | Effect::MessageDecided { accepted: _ }
                 | Effect::Answer {
                     approval: _,
                     verdict: _,

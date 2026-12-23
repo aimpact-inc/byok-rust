@@ -36,7 +36,7 @@ impl SendMessage {
     /// What an agent calls the tool.
     pub const NAME: &str = "mcp__byokagentmessage__send_agent_message";
 
-    pub fn new(at: At, most_bytes: usize) -> Self {
+    pub(super) fn new(at: At, most_bytes: usize) -> Self {
         Self {
             at,
             most_bytes,

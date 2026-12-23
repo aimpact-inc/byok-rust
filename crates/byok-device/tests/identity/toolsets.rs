@@ -17,7 +17,7 @@ use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Execution, Message, Offer};
-use byok_kernel::{AgentId, AttemptId, Executor};
+use byok_kernel::{AgentId, AttemptId, Executor, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
@@ -140,12 +140,20 @@ impl Outbox for Post {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
 
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
     fn send(&self, _: &AttemptId, outgoing: Outgoing) {
-        if let Outgoing::Execution {
-            message, report, ..
-        } = outgoing
-        {
-            let _ = self.0.send((message, report));
+        if let Outgoing::Execution { message, bytes, .. } = outgoing {
+            let _ = self.0.send((message, bytes));
         }
     }
 }

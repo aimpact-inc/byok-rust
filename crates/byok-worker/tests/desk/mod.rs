@@ -15,7 +15,8 @@ use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Execution, Message, Offer};
-use byok_kernel::{AgentId, AttemptId};
+use byok_kernel::{AgentId, AttemptId, MessageId};
+use byok_runtime::SessionRef;
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -124,6 +125,17 @@ impl Outbox for Post {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
 
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
         let _ = self.0.send((attempt.clone(), outgoing));
     }
@@ -186,7 +198,7 @@ impl Desk {
         };
         match &message {
             Message::Claim { .. } => self.executions.claim_accepted(&attempt),
-            Message::Start => {}
+            Message::Start | Message::Say(_) => {}
             Message::Settle { .. } => self.executions.report_answered(&attempt),
         }
         (attempt, message)

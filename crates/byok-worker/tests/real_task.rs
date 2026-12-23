@@ -35,9 +35,9 @@ use byok_host::runs::Work as Submission;
 use byok_kernel::attempt::{self, Report, Settlement};
 use byok_kernel::device::{Execution, Offer, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry};
-use byok_kernel::{AttemptId, InstallationId};
+use byok_kernel::{AttemptId, InstallationId, MessageId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::{Launch, ProviderKey, Runtime as _};
+use byok_runtime::{Launch, ProviderKey, Runtime as _, SessionRef};
 use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ProviderProfileRef;
 use byok_wire::v9::conn::Inventory;
@@ -168,11 +168,20 @@ impl Outbox for Stopping {
         self.outbox.encode(execution, offer, turn, refusal)
     }
 
+    fn encode_message(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        session: &SessionRef,
+        message: &MessageId,
+        body: &str,
+    ) -> Option<String> {
+        self.outbox
+            .encode_message(attempt, offer, session, message, body)
+    }
+
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
-        if let Outgoing::Execution {
-            report: Some(_), ..
-        } = &outgoing
-        {
+        if let Outgoing::Execution { bytes: Some(_), .. } = &outgoing {
             fs::write(self.stage.join("stopped"), "").unwrap();
             loop {
                 std::thread::park();

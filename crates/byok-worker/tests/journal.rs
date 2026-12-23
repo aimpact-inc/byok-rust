@@ -16,8 +16,8 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
-use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
+use byok_kernel::{AgentId, AttemptId, InstallationId, MessageId, TenantId};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
     offer,
@@ -148,6 +148,17 @@ impl Outbox for World {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
+    }
+
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -286,18 +297,17 @@ impl Device {
         let ended = stored.execution.report().is_some();
         match outgoing {
             Outgoing::Event(_) => {}
-            Outgoing::Execution {
-                message, report, ..
-            } => {
+            Outgoing::Execution { message, bytes, .. } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),
                     Message::Settle { .. } => {
-                        assert_eq!(report, stored.report);
-                        note(&self.world.stage, "reports", &report.unwrap());
+                        assert_eq!(bytes, stored.report);
+                        note(&self.world.stage, "reports", &bytes.unwrap());
                     }
+                    Message::Say(_) => panic!("no agent said anything"),
                 }
-                let command = message.clone().command(installation());
+                let command = message.clone().command(installation()).unwrap();
                 let answer = execute(&self.store, &tenant(), &attempt(), command).await;
                 assert!(matches!(
                     answer,
@@ -315,7 +325,7 @@ impl Device {
                         cancelled.unwrap();
                         self.deliver(prompt).await;
                     }
-                    Message::Start => {}
+                    Message::Start | Message::Say(_) => {}
                     Message::Settle { .. } => self.executions.report_answered(&attempt()),
                 }
             }
