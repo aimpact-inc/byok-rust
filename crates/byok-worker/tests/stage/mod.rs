@@ -20,8 +20,8 @@ pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.
 pub const LEAK: &str = "SCRIPTED_LEAK";
 
-/// macOS can hold up a new executable for many seconds.
-pub const LONG: Duration = Duration::from_secs(60);
+/// macOS can hold up a new executable for more than a minute.
+pub const LONG: Duration = Duration::from_secs(180);
 
 pub const PROMPTS: Prompts = Prompts {
     short: "hello",

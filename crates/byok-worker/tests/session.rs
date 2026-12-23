@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
@@ -229,7 +230,7 @@ async fn a_bad_frame_of_the_worker_ends_the_session() {
     ] {
         let (_directory, stage) = stage();
         let mut launch = Launch {
-            tool_gate: Some(Arc::new(Undecided::default())),
+            tool_gate: Some(Arc::new(Undecided(Arc::new(Semaphore::new(0))))),
             ..stage.launch()
         };
         launch.env.insert(BREAK.into(), way.into());
@@ -365,15 +366,16 @@ async fn a_close_does_not_wait_for_a_reader() {
 
 // --- The tool gate ------------------------------------------------------------------------------
 
-/// Counts the questions that are open, with the clones of what it holds.
-#[derive(Debug, Default)]
-struct Undecided(Arc<()>);
+/// Allows a call when it gets a permit. The clones of what it holds count the open questions.
+#[derive(Debug)]
+struct Undecided(Arc<Semaphore>);
 
 #[async_trait]
 impl ToolGate for Undecided {
     async fn authorize(&self, _call: &ToolCall) -> Verdict {
-        let _open = self.0.clone();
-        std::future::pending().await
+        let open = self.0.clone();
+        let _permit = open.acquire().await.unwrap();
+        Verdict::Allow
     }
 }
 
@@ -419,7 +421,7 @@ async fn the_gate_of_the_device_decides() {
 #[tokio::test]
 async fn a_question_is_dropped_with_its_turn() {
     let (_directory, stage) = stage();
-    let open = Arc::new(());
+    let open = Arc::new(Semaphore::new(0));
     let launch = Launch {
         tool_gate: Some(Arc::new(Undecided(open.clone()))),
         ..stage.launch()
@@ -438,6 +440,15 @@ async fn a_question_is_dropped_with_its_turn() {
     control.interrupt().await.unwrap();
     while !matches!(next(&mut events).await.unwrap(), Event::TurnEnded(_)) {}
     timeout(LONG, questions(0)).await.unwrap();
+
+    // The agent asks one question at a time, so it must have an answer to the first.
+    open.add_permits(1);
+    control.prompt("tool".into()).await.unwrap();
+    let ended = Event::ToolEnded {
+        call: "1".into(),
+        failed: false,
+    };
+    while next(&mut events).await.unwrap() != ended {}
     control.close().await.unwrap();
 }
 

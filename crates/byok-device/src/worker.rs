@@ -9,7 +9,7 @@ use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolGate, TurnEnd,
+    SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -20,7 +20,7 @@ use std::{fmt, io};
 use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
 use tokio::time::timeout;
 
@@ -402,8 +402,10 @@ impl Link {
         mut stdout: BufReader<ChildStdout>,
         gate: Option<Arc<dyn ToolGate>>,
     ) {
-        // Dropped with the turn or with this task, and the questions with it.
+        // Dropped with this task, and the questions with it.
         let mut questions = JoinSet::new();
+        // Replaced at the end of a turn, which every open question of the turn sees.
+        let mut turn = watch::Sender::new(());
         let reason = loop {
             let frame = match pipe::read(&mut stdout).await {
                 Ok(Some(frame)) => frame,
@@ -413,7 +415,7 @@ impl Link {
             let taken = match frame {
                 ToDevice::Event(event) => {
                     if matches!(event, Event::TurnEnded(_)) {
-                        questions = JoinSet::new();
+                        turn = watch::Sender::new(());
                     }
                     self.event(event)
                 }
@@ -425,8 +427,15 @@ impl Link {
                             break PipeError::Unexpected("too many questions").to_string();
                         }
                         let link = self.clone();
+                        let mut turn = turn.subscribe();
                         questions.spawn(async move {
-                            let verdict = gate.authorize(&call).await;
+                            // The driver may wait for a verdict even after the turn.
+                            let verdict = tokio::select! {
+                                verdict = gate.authorize(&call) => verdict,
+                                _ = turn.changed() => Verdict::Deny {
+                                    reason: "the turn has ended".into(),
+                                },
+                            };
                             link.send(ToWorker::Verdict { id, verdict }).await;
                         });
                         Ok(())
