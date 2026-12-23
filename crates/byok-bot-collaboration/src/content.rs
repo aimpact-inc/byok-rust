@@ -197,6 +197,8 @@ Give more work or information to an open thread with message_thread. Its `thread
 `threads` in the state of the Host, or the `localId` of a thread that you open in the same result.
 Pass a message of the owner on in his own words with forward_to_thread, and add a `note` only for \
 what the thread cannot know.
+When a message brings news of your threads, tell the owner in one or two sentences what came out, \
+and hand out what is left to do.
 Use retitle_thread when the topic of a thread becomes clearer, and retarget_thread to give its \
 next turns to another model.
 For work that repeats, use create_routine: at each time its `prompt` is asked in a thread of its \
@@ -390,10 +392,6 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
         Source::Bot { request, .. } => {
             format!("# Request of the main thread\n{request}")
         }
-        // The state of the Host names these threads, says where they stand and quotes their last words.
-        Source::Reports { .. } => "# Work that you handed out has ended\n\
-             Tell the owner in a few words what is new, with the state of each thread."
-            .to_owned(),
         Source::Forward { quote, note } => {
             let mut text = match &quote.said {
                 Said::Message { message } => {
@@ -416,6 +414,13 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
                 text.push_str(&note);
             }
             text
+        }
+        Source::Reports { .. } => {
+            let Some(Cause::Reports(reports)) = cause else {
+                return None;
+            };
+            let lines: Vec<_> = reports.iter().map(Reported::line).collect();
+            format!("# News of your threads (data)\n{}", lines.join("\n"))
         }
         Source::Answer { .. } => {
             let Some(Cause::Answer(question, end)) = cause else {
@@ -460,6 +465,35 @@ fn words(message: &Message) -> String {
 pub enum Cause {
     Answer(Question, QuestionEnd),
     Card(Card, CardEnd),
+    /// Each thread once.
+    Reports(Vec<Reported>),
+}
+
+/// Another thread that ended work.
+#[derive(Clone, Debug)]
+pub struct Reported {
+    pub id: ThreadId,
+    pub title: String,
+    /// See [`ThreadState::status`].
+    pub status: String,
+    /// See [`Last::memory_changed`](crate::rules::Last::memory_changed).
+    pub memory_changed: Vec<String>,
+}
+
+impl Reported {
+    /// Its answer stands in the state of the Host, so this only says where to look.
+    fn line(&self) -> String {
+        let Self {
+            id, title, status, ..
+        } = self;
+        let mut line = format!("Thread {} ({id}): {status}.", quoted(title));
+        if !self.memory_changed.is_empty() {
+            let paths = self.memory_changed.iter().map(|path| quoted(path));
+            let paths: Vec<_> = paths.collect();
+            line.push_str(&format!(" It changed your memory: {}.", paths.join(", ")));
+        }
+        line
+    }
 }
 
 /// How a card ended, in one line. `None` when nobody has to hear of it.

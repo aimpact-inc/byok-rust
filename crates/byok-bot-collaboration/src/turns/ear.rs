@@ -5,13 +5,14 @@ use super::{Choice, Product, backend};
 use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, read_answer,
+    ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
 use crate::rules::{
     Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
     Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
-use crate::store::rows::{Record, change, decode};
+use crate::store::news::{self, Item, News};
+use crate::store::rows::{Record, change, load};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -121,69 +122,6 @@ impl Record for Told {
     }
 }
 
-/// What a thread has to hear and no turn starts for. Each message of the thread tells it until a turn
-/// ended well, because only such a turn has certainly read it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct News {
-    pub thread: ThreadId,
-    pub items: Vec<Item>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Item {
-    /// Its action got its end only after the Bot had heard that it is unknown.
-    Card(CardId),
-    /// The turn asked for something that the Host did not do.
-    Refused(TurnId),
-}
-
-impl Record for News {
-    const AREA: &'static str = "bot.news";
-
-    fn key(&self) -> String {
-        self.thread.to_string()
-    }
-}
-
-impl News {
-    /// Without what was read, and with what is new. `None` when nothing changes.
-    pub async fn after(
-        store: &dyn RunStore,
-        tenant: &TenantId,
-        thread: &ThreadId,
-        read: &[Item],
-        new: Option<Item>,
-    ) -> Result<Option<RowChange>, StoreError> {
-        let (news, revision) = load::<Self>(store, tenant, thread.as_str()).await?;
-        let before = news.map(|news| news.items).unwrap_or_default();
-        let mut items = before.clone();
-        items.retain(|item| !read.contains(item));
-        items.extend(new);
-        // Old news is worth less than a short message.
-        items.drain(..items.len().saturating_sub(MOST_NEWS));
-        if items == before {
-            return Ok(None);
-        }
-        let thread = thread.clone();
-        change(&Self { thread, items }, revision).map(Some)
-    }
-}
-
-const MOST_NEWS: usize = 16;
-
-/// A row and its revision.
-pub(super) async fn load<T: Record>(
-    store: &dyn RunStore,
-    tenant: &TenantId,
-    key: &str,
-) -> Result<(Option<T>, Option<u64>), StoreError> {
-    match store.load_row(tenant, T::AREA, key).await? {
-        Some(row) => Ok((Some(decode(&row.value)?), Some(row.revision))),
-        None => Ok((None, None)),
-    }
-}
-
 pub(super) async fn answers(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -237,10 +175,10 @@ impl Context {
                 text.zip(end).map(|(text, end)| Cause::Answer(text, end))
             }
             Source::Action { card } => load_card(store, tenant, card).await?,
+            Source::Reports { of } => Some(Cause::Reports(reported(store, tenant, of).await?)),
             Source::Owner { .. }
             | Source::Event { .. }
             | Source::Bot { .. }
-            | Source::Reports { .. }
             | Source::Forward { .. } => None,
         };
         let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
@@ -354,6 +292,33 @@ async fn remembers(
     };
     let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
     Ok(turn.is_some_and(|turn| thread.remembers(&turn.id, turn.ordinal)))
+}
+
+/// The threads of these turns, as they are now.
+async fn reported(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    of: &[TurnId],
+) -> Result<Vec<Reported>, StoreError> {
+    let mut ids = Vec::new();
+    for turn in of {
+        let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
+        ids.extend(turn.map(|turn| turn.thread).filter(|id| !ids.contains(id)));
+    }
+    let mut reported = Vec::new();
+    for id in ids {
+        let (thread, _) = load::<Thread>(store, tenant, id.as_str()).await?;
+        reported.extend(thread.map(|thread| Reported {
+            title: thread.title().as_str().into(),
+            status: status(&thread).into(),
+            memory_changed: match thread.last() {
+                Some(last) if of.contains(&last.turn) => last.memory_changed.clone(),
+                Some(_) | None => Vec::new(),
+            },
+            id,
+        }));
+    }
+    Ok(reported)
 }
 
 async fn load_card(
@@ -524,8 +489,9 @@ impl Listener for Ear {
             }
         }
         rows.extend(home_after(&ended).await?);
-        let refused = is_refused.then(|| Item::Refused(ended.turn.id.clone()));
-        rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
+        let mut new = news::untold(made);
+        new.extend(is_refused.then(|| Item::Refused(ended.turn.id.clone())));
+        rows.extend(News::after(store, tenant, ended.thread.id(), &read, new).await?);
         let text = match heard {
             Some(Heard::Ended { text, .. }) => text.as_deref(),
             Some(Heard::NotStarted { .. }) | None => None,

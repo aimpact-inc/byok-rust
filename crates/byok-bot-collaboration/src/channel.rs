@@ -21,7 +21,7 @@ pub use route::{Allowed, Reply, Token};
 
 use crate::content::name;
 use crate::rules::channel::{NoRoute, Route, hear};
-use crate::rules::{Coalesce, Message, Thread};
+use crate::rules::{Coalesce, Message, Root, Thread};
 use crate::store::rows::{Record, change};
 use crate::store::{Error as BotError, Find, Request};
 use crate::table::{self, backend, load};
@@ -640,14 +640,26 @@ impl Channels {
         let Some((mut kept, revision)) = found.filter(|(kept, _)| kept.has_token()) else {
             return Ok(());
         };
-        if kept.reply(self.now()).is_some() && self.is_needed(tenant, &kept.received).await? {
+        // The work of other threads becomes news for the main thread, which changes the root.
+        let root = match &kept.received.became {
+            Became::Turn(root) => self.load::<Root>(tenant, root.as_str()).await?,
+            Became::Nothing | Became::Unheard(_) => None,
+        };
+        let has_news = root
+            .as_ref()
+            .is_some_and(|(root, _)| root.reports().is_some());
+        let is_open = kept.reply(self.now()).is_some();
+        if is_open && (has_news || self.is_needed(tenant, &kept.received).await?) {
             kept.check_at = u64::MAX;
         } else {
             kept.forget();
         }
         let row = change(&kept, Some(revision))?;
+        let checks = root
+            .iter()
+            .map(|(root, revision)| table::check(root, *revision));
         // After a lost race it is still due, or somebody else did it.
-        self.write(tenant, Vec::new(), vec![row]).await?;
+        self.write(tenant, checks.collect(), vec![row]).await?;
         Ok(())
     }
 
