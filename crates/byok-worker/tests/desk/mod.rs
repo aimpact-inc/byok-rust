@@ -6,7 +6,7 @@
 
 use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work};
+use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work};
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
 use byok_device::worker::Workers;
@@ -80,7 +80,7 @@ impl Admission for Admit {
             self.gate.acquire().await.unwrap().forget();
         }
         if prompt == DECLINE {
-            return Err(Declined {
+            return Err(Declined::Unable {
                 reason: "scripted".into(),
                 retryable: false,
             });
@@ -106,8 +106,13 @@ impl Admission for Admit {
 struct Post(mpsc::UnboundedSender<(AttemptId, Outgoing)>);
 
 impl Outbox for Post {
-    fn encode(&self, _execution: &Execution, turn: Option<&Turn>) -> String {
-        turn.map(|turn| turn.text.clone()).unwrap_or_default()
+    fn encode(
+        &self,
+        _execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
+        Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
