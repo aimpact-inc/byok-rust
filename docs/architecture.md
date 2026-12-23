@@ -46,6 +46,13 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
+**Agent 的长期指令。** Host 用 `agent.home.projection` 把 Bot 的人设交给设备，`byok_device::profiles` 存进自己的数据库，每次开始和恢复会话都放进 `Launch::instructions`。文件不放在 home 里，所以 agent 改不到自己的指令；任务正在跑也能收下，下一个会话生效。
+
+- 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
+- 内容读不懂或者和哈希对不上，就不确认，游标停在那里。
+- offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
+- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，不可重试。Codex 和 Claude Code 自己发现不了指令换过。
+
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
@@ -107,12 +114,12 @@ sequenceDiagram
 | 其他 4xx、500、读不懂的应答 | 可能是这批消息引起的，改成一条一条发 |
 | 只有 `conn.hello` 的请求得到 400，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备。404 不算，正在部署的 Host 也会这样答 |
 
-身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的收发文件和账本。
+身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。存指令的文件也一样，因为别的 Host 从头数版本。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的这些文件。
 
 换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
 
 - 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
-- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- wire v9 没有给输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
 - Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
 - Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。

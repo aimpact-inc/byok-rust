@@ -697,13 +697,15 @@ macro_rules! real_agent {
                 }
                 device.kill();
 
-                host.submit_in("run-3", "[[recall]]", Some(&session)).await;
+                host.submit_in("run-3", "[[say three]]", Some(&session))
+                    .await;
                 host.play(&rig.stage, |_| {}).await;
-                let orders = "say one, endless, recall";
-                host.assert_completed("run-3", orders).await;
+                host.assert_completed("run-3", "three").await;
                 let asked = rig.model.asked();
                 assert_eq!(asked.len(), 3);
                 for (_, body) in asked {
+                    // The later ones are the same session.
+                    assert!(body.to_string().contains("say one"), "{body:#}");
                     assert!(body.to_string().contains(projection::PERSONA), "{body:#}");
                 }
             }
