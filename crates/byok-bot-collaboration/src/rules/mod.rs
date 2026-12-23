@@ -13,6 +13,7 @@ mod budget;
 mod card;
 mod deed;
 mod question;
+mod quote;
 mod rule;
 mod slots;
 mod thread;
@@ -26,13 +27,15 @@ pub use card::{
     CardEnding, ERROR_MAX_CHARS, Lost, NotRun, Offer, OfferError, OnCard, Proposal, Step, Verdict,
 };
 pub use deed::{
-    ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, MESSAGES_PER_ROOT,
-    OPENED_PER_ROOT, Reach,
+    ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, FORWARDS_PER_TURN, Heard,
+    MESSAGES_PER_ROOT, OPENED_PER_ROOT, REACTIONS_PER_MESSAGE, REACTIONS_PER_TURN, Reach,
+    Reactions,
 };
 pub use question::{
     AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
     QuestionEnd, QuestionEnding,
 };
+pub use quote::{Forwarded, Quote, Said};
 pub use rule::{Kind, Rule, Scope};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
@@ -90,6 +93,14 @@ pub enum Command<'a> {
         message: Message,
         /// Without it, each message has its own turn.
         coalesce: Option<&'a Coalesce>,
+    },
+    /// The owner passes on what somebody said, to a thread of any Bot.
+    Forward {
+        bot: &'a Bot,
+        thread: &'a Thread,
+        new: TurnId,
+        what: Forwarded<'a>,
+        note: Option<String>,
     },
     /// Something outside happened. The Host asks once for each event: see [`Request`].
     Trigger {
@@ -273,6 +284,7 @@ pub enum Row {
     Thread(Thread),
     Turn(Turn),
     TurnEnd(TurnEnd),
+    Reactions(Reactions),
     Root(Root),
     Slots(Slots),
     Question(Question),
@@ -359,6 +371,8 @@ pub enum Refusal {
     QueueFull,
     #[error("a turn of the thread already runs")]
     ThreadBusy,
+    #[error("nobody said this")]
+    NoMessage,
     #[error("no turn waits, or another one is next")]
     NothingToStart,
     #[error("no slot is free")]
@@ -545,6 +559,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             };
             new_root(next, new, now, Vec::new())
         }
+        Command::Forward {
+            bot,
+            thread,
+            new,
+            what,
+            note,
+        } => quote::forward(bot, thread, new, what, note, now),
         Command::Trigger {
             bot,
             thread,

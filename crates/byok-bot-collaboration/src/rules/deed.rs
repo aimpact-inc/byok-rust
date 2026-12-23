@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Threads that all work of one root opens.
 pub const OPENED_PER_ROOT: usize = 4;
@@ -23,6 +24,12 @@ pub const CONTINUED_PER_THREAD: usize = 4;
 pub const CONTINUED_PER_ROOT: usize = 16;
 /// Threads of one Bot that have work or wait for the owner. A Bot opens no more then.
 pub const ACTIVE_THREADS_MAX: usize = 16;
+
+/// Messages that one turn passes on.
+pub const FORWARDS_PER_TURN: usize = 4;
+pub const REACTIONS_PER_TURN: usize = 3;
+/// Different reactions of the Bot to one message.
+pub const REACTIONS_PER_MESSAGE: usize = 8;
 
 /// One thing to do. The Host checked its form and gave it identifiers that are not in use.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,6 +50,21 @@ pub enum Deed {
         thread: ThreadId,
         turn: TurnId,
         text: String,
+    },
+    /// Passes on a message of the owner that this turn answers, in the owner's words.
+    Forward {
+        thread: ThreadId,
+        turn: TurnId,
+        message: String,
+        note: Option<String>,
+    },
+    /// Answers a message of the owner in this thread with an emoji. The Host checked that it is
+    /// one.
+    React {
+        /// The turn of the message.
+        turn: TurnId,
+        message: String,
+        emoji: String,
     },
     /// Goes on in the same thread with another turn.
     Continue {
@@ -66,12 +88,28 @@ pub enum Deed {
 pub struct Reach<'a> {
     /// The threads that the deeds name, as far as they exist.
     pub threads: &'a [Thread],
+    /// The turns whose messages get a reaction, as far as they exist.
+    pub heard: &'a [Heard],
     /// How many threads of the Bot satisfy [`Thread::is_active`].
     pub active: usize,
     /// The models that the Bot can use now.
     pub providers: &'a [String],
     /// Where the owner set nothing for the root.
     pub limits: &'a Limits,
+}
+
+/// A turn, and how the Bot reacted to its messages so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heard {
+    pub turn: Turn,
+    pub reactions: Option<Reactions>,
+}
+
+/// The reactions of the Bot to the messages of one turn, in the order in which it gave them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Reactions {
+    pub turn: TurnId,
+    pub to: BTreeMap<String, Vec<String>>,
 }
 
 impl Turn {
@@ -83,7 +121,10 @@ impl Turn {
             Source::Owner { .. } | Source::Answer { .. } => {
                 own_root && self.authority == Authority::Owner
             }
-            Source::Event { .. } | Source::Action { .. } | Source::Bot { .. } => false,
+            Source::Event { .. }
+            | Source::Action { .. }
+            | Source::Bot { .. }
+            | Source::Forward { .. } => false,
         }
     }
 }
@@ -103,8 +144,11 @@ impl Asking<'_> {
             root,
             now,
             woken: 0,
+            forwards: 0,
+            reacted: 0,
             changed: Vec::new(),
             turns: Vec::new(),
+            reactions: Vec::new(),
         };
         let mut refused = Vec::new();
         for deed in deeds {
@@ -115,7 +159,8 @@ impl Asking<'_> {
         }
         let threads = doing.changed.into_iter().map(Row::Thread);
         let turns = doing.turns.into_iter().map(Row::Turn);
-        (threads.chain(turns).collect(), refused)
+        let reactions = doing.reactions.into_iter().map(Row::Reactions);
+        (threads.chain(turns).chain(reactions).collect(), refused)
     }
 }
 
@@ -126,8 +171,11 @@ struct Doing<'a> {
     now: u64,
     /// Threads that had no work before.
     woken: usize,
+    forwards: usize,
+    reacted: usize,
     changed: Vec<Thread>,
     turns: Vec<Turn>,
+    reactions: Vec<Reactions>,
 }
 
 impl Doing<'_> {
@@ -143,7 +191,7 @@ impl Doing<'_> {
         }
         match (deed, own.is_main()) {
             (Deed::Continue { .. }, true) => return Err(WhyNot::MainThread),
-            (Deed::Continue { .. }, false) | (_, true) => {}
+            (Deed::Continue { .. }, false) | (Deed::React { .. }, _) | (_, true) => {}
             (_, false) => return Err(WhyNot::OnlyMain),
         }
         let changed = match deed {
@@ -188,6 +236,42 @@ impl Doing<'_> {
                 self.root.messages += 1;
                 target
             }
+            Deed::Forward {
+                thread,
+                turn: new,
+                message,
+                note,
+            } => {
+                self.forwards += 1;
+                if self.forwards > FORWARDS_PER_TURN {
+                    return Err(WhyNot::LimitReached);
+                }
+                let quote = turn.quote(message).ok_or(WhyNot::NoMessage)?;
+                let mut target = self.target(thread)?;
+                self.affordable(true)?;
+                let note = note.clone();
+                let new = New {
+                    id: new.clone(),
+                    root: self.root.id().clone(),
+                    lane: Lane::Background,
+                    authority: quote.authority,
+                    source: Source::Forward { quote, note },
+                    joins_until: None,
+                };
+                self.give(&mut target, new)?;
+                target
+            }
+            Deed::React {
+                turn: of,
+                message,
+                emoji,
+            } => {
+                self.reacted += 1;
+                if self.reacted > REACTIONS_PER_TURN {
+                    return Err(WhyNot::LimitReached);
+                }
+                return self.react(own.id(), of, message, emoji);
+            }
             Deed::Continue { turn: new, request } => {
                 let here = self.root.continued.get(own.id()).copied().unwrap_or(0);
                 let all: usize = self.root.continued.values().sum();
@@ -216,6 +300,37 @@ impl Doing<'_> {
         };
         self.changed.retain(|thread| thread.id() != changed.id());
         self.changed.push(changed);
+        Ok(())
+    }
+
+    fn react(
+        &mut self,
+        own: &ThreadId,
+        of: &TurnId,
+        message: &str,
+        emoji: &str,
+    ) -> Result<(), WhyNot> {
+        let heard = self.asking.reach.heard;
+        let heard = heard.iter().find(|heard| heard.turn.id == *of);
+        let heard = heard
+            .filter(|heard| heard.turn.thread == *own && heard.turn.quote(message).is_some())
+            .ok_or(WhyNot::NoMessage)?;
+        let done = self.reactions.iter().find(|row| row.turn == *of);
+        let stored = heard.reactions.as_ref().filter(|row| row.turn == *of);
+        let mut row = done.or(stored).cloned().unwrap_or(Reactions {
+            turn: of.clone(),
+            to: BTreeMap::new(),
+        });
+        let given = row.to.entry(message.to_owned()).or_default();
+        if given.iter().any(|it| it == emoji) {
+            return Ok(());
+        }
+        if given.len() >= REACTIONS_PER_MESSAGE {
+            return Err(WhyNot::LimitReached);
+        }
+        given.push(emoji.to_owned());
+        self.reactions.retain(|row| row.turn != *of);
+        self.reactions.push(row);
         Ok(())
     }
 

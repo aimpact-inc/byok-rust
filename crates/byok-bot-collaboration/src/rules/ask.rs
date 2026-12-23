@@ -98,6 +98,8 @@ pub enum WhyNot {
     OnlyObserves,
     /// The Bot has no such thread.
     NoThread,
+    /// It is not a message of the owner that this turn can use.
+    NoMessage,
     /// The Bot cannot use this model now.
     NoProvider,
     /// The Bot has enough threads with open work.
