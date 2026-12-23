@@ -7,6 +7,8 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
+use crate::home::Homes;
+use crate::restart::{RestartNeeded, Stuck};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, Phase, decide,
@@ -14,9 +16,10 @@ use byok_kernel::device::{
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
     Control, ControlError, Event, FailureClass, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
+use byok_wire::v9::http::EventsPollQuery;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,30 +28,40 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::sleep;
 
+/// How many executions the journal keeps, although they have ended. An offer that comes again must
+/// find its execution, or its work is done twice.
+///
+/// Only an offer after the cursor of the mailbox can come again, and the mailbox reads at most
+/// [`EventsPollQuery::MAX_AHEAD`] messages past its cursor. So the execution of such an offer, and
+/// every one stored after it, belongs to a message less than that far before the cursor or after it.
+const REMEMBERED: usize = 2 * EventsPollQuery::MAX_AHEAD as usize;
+
 /// The pause before a failed write or stop is repeated.
 const AGAIN: Duration = Duration::from_millis(500);
 
-/// Decides what runs here, and holds the workspaces.
+/// Decides what runs here, and holds the workspaces. A device uses
+/// [`AgentWorkspaces`](crate::workspaces::AgentWorkspaces).
 #[async_trait]
 pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
-    /// same offer can come again.
-    ///
-    /// An earlier start can have left workers behind, and its locks died with it. So this must not
-    /// succeed before [`Workspaces::end_orphans`] has succeeded once in this start.
+    /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
-    /// Proves that no process is left of the workers that an earlier start of this device had.
-    async fn end_orphans(&self) -> Result<(), StillRunning>;
-
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
-    /// restart.
+    /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
+    /// at once, and again after an `Ok`.
     async fn release(&self, offer: &Offer);
+
+    /// `true` once the report of an execution is fixed, before it is sent: the Host may offer the
+    /// next work for the same workspace as soon as it has the report. `false` when the worker did
+    /// not end at the first try or an execution is stuck, so that nobody waits for it. That is final:
+    /// a stuck execution can still get its report.
+    fn expect_release(&self, attempt: &AttemptId, soon: bool);
 }
 
 /// What admission decided to run.
 pub struct Work {
-    /// A cancellation waits for its start, so a start must come to an end by itself.
+    /// A cancellation waits for the end of its start, see [`Runtime::start_unless`].
     pub runtime: Arc<dyn Runtime>,
     pub launch: Launch,
     pub prompt: String,
@@ -207,33 +220,36 @@ impl Executions {
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
     /// recovered when one of them cannot be read.
     ///
-    /// The caller makes sure that no other process uses the journal. It also opens no second
-    /// `Executions` in this process while a worker of the first one may live: the second would take
-    /// that worker for an orphan.
+    /// `homes` proves that no worker of these executions is left, and that no other device uses the
+    /// journal, which belongs to the same root.
     pub async fn open(
+        homes: Homes,
         journal: Arc<dyn Journal>,
         workspaces: Arc<dyn Workspaces>,
         outbox: Arc<dyn Outbox>,
     ) -> Result<Self, StoreError> {
         let stored = journal.executions().await?;
+        let old = forgettable(&stored, REMEMBERED);
+        if !old.is_empty() {
+            journal.remove(&old).await?;
+        }
         let shared = Arc::new(Shared {
+            homes,
             journal,
             workspaces,
             outbox,
             tasks: Mutex::default(),
             trouble: watch::Sender::default(),
         });
-        for execution in stored {
+        // Nothing is held for one that has ended, because this process is new.
+        for execution in stored.iter().filter(|execution| !execution.has_ended()) {
             shared.give(&execution.offer().attempt, Given::from(Input::Recover));
         }
         Ok(Self(shared))
     }
 
-    /// The latest reason why a write or a stop has to be repeated, or a panic. Every failure is a
-    /// change.
-    ///
-    /// An execution with a panic stays as it is until the device restarts: what the panic cut off is
-    /// not tried again, and nothing is acknowledged or released in its place.
+    /// The latest reason why a write or a stop has to be repeated. Every failure is a change. What
+    /// is not tried again is in [`Homes::restart_needed`].
     pub fn trouble(&self) -> watch::Receiver<String> {
         self.0.trouble.subscribe()
     }
@@ -308,6 +324,15 @@ impl Executions {
     }
 }
 
+/// The ended ones among the executions that are older than the last `remembered`.
+fn forgettable(stored: &[Execution], remembered: usize) -> Vec<AttemptId> {
+    let old = &stored[..stored.len().saturating_sub(remembered)];
+    let ended = old.iter().filter(|execution| execution.has_ended());
+    ended
+        .map(|execution| execution.offer().attempt.clone())
+        .collect()
+}
+
 /// An input, and what the rules do not see of it.
 struct Given {
     input: Input,
@@ -343,6 +368,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct Shared {
+    /// Keeps the lock of the device for as long as a worker may live.
+    homes: Homes,
     journal: Arc<dyn Journal>,
     workspaces: Arc<dyn Workspaces>,
     outbox: Arc<dyn Outbox>,
@@ -393,14 +420,22 @@ impl At {
         self.shared.give(&self.attempt, given);
     }
 
+    /// The execution stays as it is until the device restarts. Nothing is tried again, acknowledged
+    /// or released in its place.
+    fn stuck(&self, why: Stuck) {
+        self.shared.workspaces.expect_release(&self.attempt, false);
+        let attempt = self.attempt.clone();
+        let cause = RestartNeeded::ExecutionStuck { attempt, why };
+        self.shared.homes.restart().need(cause);
+    }
+
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
     fn spawn(&self, part: impl Future<Output = ()> + Send + 'static) {
         let part = tokio::spawn(part);
         let at = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = part.await {
-                let trouble = format!("execution {}: {error}", at.attempt);
-                at.shared.trouble.send_replace(trouble);
+            if part.await.is_err() {
+                at.stuck(Stuck::Panicked);
             }
         });
     }
@@ -448,6 +483,8 @@ struct Task {
 
 struct Worker {
     tools: Arc<Tools>,
+    /// The report is fixed, so nothing more has to start.
+    ended: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
     steers: mpsc::UnboundedSender<Waiting>,
 }
@@ -528,15 +565,20 @@ impl Task {
                     });
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
-                    at.spawn(run_worker(at.clone(), work, tools.clone(), sender, queue));
+                    let (ended, end) = watch::channel(false);
+                    let tools_of = tools.clone();
+                    at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
+                        ended,
                         started,
                         steers,
                     });
                 }
                 Effect::RevokeTools => {
+                    shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &self.worker {
+                        worker.ended.send_replace(true);
                         worker.tools.revoke();
                     }
                 }
@@ -707,6 +749,7 @@ async fn run_worker(
     at: At,
     work: Work,
     tools: Arc<Tools>,
+    ended: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
@@ -722,7 +765,7 @@ async fn run_worker(
     let Session {
         control,
         mut events,
-    } = match open(&*runtime, launch).await {
+    } = match open_unless(&*runtime, launch, ended.clone()).await {
         Ok(session) => session,
         Err(error) => {
             at.give(fail(
@@ -747,6 +790,10 @@ async fn run_worker(
         failure: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
+    // The session opened too late. The agent must not begin, because that costs money.
+    if *ended.borrow() {
+        return;
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
@@ -798,28 +845,26 @@ async fn run_worker(
     });
 }
 
-/// Without a worker of this process, only an earlier start of the device can have left one.
+/// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
 async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) {
-    let stopped = match started {
-        None => at.shared.workspaces.end_orphans().await,
+    if let Some(mut started) = started {
         // Whoever drops a start gets no proof, so this waits for it.
-        Some(mut started) => {
-            let started = started.wait_for(Option::is_some).await;
-            match started.ok().and_then(|started| started.clone()) {
-                Some(Started::Open(control, _)) => control.close().await,
-                Some(Started::Nothing) => Ok(()),
-                Some(Started::Unproven(error)) => Err(error),
-                None => Err(StillRunning("the start broke off".into())),
+        let started = started.wait_for(Option::is_some).await;
+        match started.ok().and_then(|started| started.clone()) {
+            Some(Started::Open(control, _)) => {
+                if let Err(error) = control.close().await {
+                    at.shared.workspaces.expect_release(&at.attempt, false);
+                    at.shared.again(error).await;
+                    return at.give(Input::StopFailed.into());
+                }
             }
-        }
-    };
-    match stopped {
-        Ok(()) => at.give(Input::WorkerStopped.into()),
-        Err(error) => {
-            at.shared.again(error).await;
-            at.give(Input::StopFailed.into());
+            Some(Started::Nothing) => {}
+            Some(Started::Unproven(error)) => return at.stuck(Stuck::StartNotProven(error)),
+            // The start panicked, which was reported then.
+            None => return,
         }
     }
+    at.give(Input::WorkerStopped.into());
 }
 
 /// Hands one steer after the other to the runtime, until the worker is gone.
@@ -903,5 +948,45 @@ impl ToolGate for Tools {
         answered.await.unwrap_or_else(|_| Verdict::Deny {
             reason: "the execution has ended".into(),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use byok_kernel::AgentId;
+
+    #[test]
+    fn only_an_old_execution_that_has_ended_is_forgotten() {
+        let stored = |id: &str, inputs: &[Input]| {
+            let offer = Offer {
+                attempt: AttemptId::new(id).unwrap(),
+                agent: AgentId::new("agent").unwrap(),
+                seals_input: false,
+                seals_output: false,
+            };
+            let mut execution = None;
+            for input in [&[Input::Offer(offer)], inputs].concat() {
+                if let Decision::Commit { next, .. } = decide(execution.as_ref(), input) {
+                    execution = Some(next);
+                }
+            }
+            execution.unwrap()
+        };
+        let ended = [Input::Cancel, Input::WorkerStopped, Input::ReportAnswered];
+        let stored = [
+            stored("ended", &ended),
+            stored("unanswered", &ended[..2]),
+            stored("ended later", &ended),
+            stored("open", &[]),
+        ];
+        let forgotten = |remembered| {
+            let forgotten = forgettable(&stored, remembered).into_iter();
+            forgotten.map(|id| id.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(forgotten(1), ["ended", "ended later"]);
+        assert_eq!(forgotten(2), ["ended"]);
+        assert!(forgotten(9).is_empty());
     }
 }

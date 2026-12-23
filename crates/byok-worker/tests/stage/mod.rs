@@ -134,6 +134,10 @@ impl Stage {
         assert!(self.is_dead("agent"), "the agent still runs");
     }
 
+    pub fn pid(&self, actor: &str) -> String {
+        fs::read_to_string(self.path(&format!("{actor}.pid"))).unwrap()
+    }
+
     /// Names every file below the stage that holds `marker`.
     pub fn files_with(&self, marker: &str) -> Vec<String> {
         fn search(root: &Path, directory: &Path, marker: &str, found: &mut Vec<String>) {
@@ -177,16 +181,29 @@ impl Stage {
 
     /// Kills the worker. The agent stays, because nobody tells it.
     pub fn kill_worker(&self) {
-        let pid = fs::read_to_string(self.path("worker.pid")).unwrap();
-        let status = if cfg!(windows) {
-            let mut command = std::process::Command::new("taskkill");
-            command.args(["/F", "/PID", &pid]).status()
-        } else {
-            let mut command = std::process::Command::new("kill");
-            command.args(["-9", &pid]).status()
-        };
-        assert!(status.unwrap().success());
+        kill(&self.pid("worker"));
     }
+}
+
+pub fn kill(pid: &str) {
+    if cfg!(windows) {
+        run("taskkill", &["/F", "/PID", pid]);
+    } else {
+        run("kill", &["-9", pid]);
+    }
+}
+
+/// A frozen process does nothing about the death of others. Windows needs no such help: the kernel
+/// kills a worker together with its device.
+pub fn freeze(pid: &str) {
+    if !cfg!(windows) {
+        run("kill", &["-STOP", pid]);
+    }
+}
+
+fn run(program: &str, args: &[&str]) {
+    let status = std::process::Command::new(program).args(args).status();
+    assert!(status.unwrap().success());
 }
 
 pub fn descriptor() -> Descriptor {

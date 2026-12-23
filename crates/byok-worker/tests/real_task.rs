@@ -17,19 +17,17 @@ mod register;
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Unsealable, Work, Workspaces,
-};
-use byok_device::home::{Access, DeviceRoot, HomeWriter};
+use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Work};
+use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_device::worker::Workers;
+use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Refusal, Report};
 use byok_kernel::device::{self, Execution, Message, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{Launch, Runtime, StillRunning};
+use byok_runtime::{Launch, Runtime};
 use byok_store::runs::RunError;
 use byok_store::{
     Applied, AttemptStore, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
@@ -51,7 +49,6 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout};
 
 const HOLD: Duration = Duration::from_secs(50);
@@ -264,17 +261,11 @@ impl Transport for Host {
 
 // --- The device ---------------------------------------------------------------------------------
 
-/// What an execution holds here.
-struct Held {
-    agent: AgentRef,
-    home: HomeWriter,
-}
-
 struct World {
-    stage: Stage,
-    root: DeviceRoot,
+    workers: Workers,
     agent: Agent,
-    held: Mutex<BTreeMap<AttemptId, Held>>,
+    /// Whom the offers name.
+    agents: Mutex<BTreeMap<AttemptId, AgentRef>>,
     post: Post,
 }
 
@@ -287,10 +278,10 @@ fn declined(reason: impl ToString) -> Declined {
 
 impl World {
     fn agent_ref(&self, attempt: &AttemptId) -> AgentRef {
-        self.held.lock().unwrap()[attempt].agent.clone()
+        self.agents.lock().unwrap()[attempt].clone()
     }
 
-    async fn work(&self, offer: Offer) -> Result<Work, Declined> {
+    async fn work(&self, offer: Offer, place: &Place) -> Result<Work, Declined> {
         let Offer::Plain(offer) = offer else {
             return Err(declined("the task is sealed"));
         };
@@ -304,14 +295,10 @@ impl World {
             return Err(declined("the task names a model"));
         }
         let launch = Launch {
-            cwd: self.stage.path("root/agents").join(AGENT),
-            env: self.agent.env.clone(),
             executable: self.agent.executable.clone(),
-            ..self.stage.launch()
+            ..place.launch(self.agent.env.clone())
         };
-        let workers = Workers::open(self.agent.worker.clone(), &self.stage.path("records"));
-        let workers = workers.map_err(declined)?;
-        let runtimes = workers.runtimes(launch.env.clone());
+        let runtimes = self.workers.runtimes(launch.env.clone());
         let mut runtimes = runtimes.await.map_err(declined)?.into_iter();
         let runtime = runtimes
             .find(|runtime| runtime.descriptor().id.as_str() == target.harness_id.as_str())
@@ -326,38 +313,23 @@ impl World {
 }
 
 #[async_trait]
-impl Workspaces for World {
-    async fn admit(&self, offer: &device::Offer, content: &str) -> Result<Work, Declined> {
+impl Admission for World {
+    async fn admit(
+        &self,
+        offer: &device::Offer,
+        content: &str,
+        place: &Place,
+    ) -> Result<Work, Declined> {
         let envelope = Envelope::decode(content).unwrap();
         let Payload::TaskOffer(content) = envelope.typed().unwrap() else {
             panic!("only an offer is stored")
         };
-        let mut home = self
-            .root
-            .acquire(offer.agent.as_str(), Access::Writer)
-            .map_err(declined)?;
         let agent = content.terms().agent_ref.clone();
-        let work = self.work(*content).await;
-        if work.is_ok() {
-            let held = Held { agent, home };
-            let mut all = self.held.lock().unwrap();
-            all.insert(offer.attempt.clone(), held);
-        } else {
-            home.release();
+        {
+            let mut agents = self.agents.lock().unwrap();
+            agents.insert(offer.attempt.clone(), agent);
         }
-        work
-    }
-
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        let trees = ProcessTrees::open(&self.stage.path("records")).unwrap();
-        let ended = spawn_blocking(move || trees.end_orphans(LONG)).await;
-        ended.unwrap().map_err(|e| StillRunning(e.to_string()))
-    }
-
-    async fn release(&self, offer: &device::Offer) {
-        if let Some(held) = self.held.lock().unwrap().get_mut(&offer.attempt) {
-            held.home.release();
-        }
+        self.work(*content, place).await
     }
 }
 
@@ -373,12 +345,7 @@ fn from_device(attempt: &AttemptId, payload: impl Into<Payload>) -> String {
 }
 
 impl Outbox for World {
-    fn encode(
-        &self,
-        execution: &Execution,
-        _offer: &str,
-        turn: Option<&Turn>,
-    ) -> Result<String, Unsealable> {
+    fn encode(&self, execution: &Execution, _offer: &str, turn: Option<&Turn>) -> String {
         let attempt = &execution.offer().attempt;
         let Phase::Ending(ending) = execution.phase() else {
             panic!("{execution:?}")
@@ -403,7 +370,7 @@ impl Outbox for World {
                     prepared_observation: None,
                     evidence,
                 });
-                Ok(from_device(attempt, complete))
+                from_device(attempt, complete)
             }
             other => panic!("{other:?}"),
         }
@@ -475,18 +442,18 @@ impl Receiver for Device {
 /// Runs a device until the run of the Host has ended, and nothing is left to do here.
 async fn device(stage: &Stage, agent: Agent, host: &Host) {
     let root = DeviceRoot::open(&stage.path("root")).unwrap();
+    let homes = root.recover().await;
     let mailbox = SqliteMailbox::open(&stage.path("mailbox")).unwrap();
     let journal = SqliteJournal::open(&stage.path("journal")).unwrap();
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
     let world = Arc::new(World {
-        stage: Stage(stage.0.clone()),
-        root,
+        workers: homes.workers(agent.worker.clone()),
         agent,
-        held: Mutex::default(),
+        agents: Mutex::default(),
         post,
     });
-    world.end_orphans().await.unwrap();
-    let executions = Executions::open(Arc::new(journal.clone()), world.clone(), world).await;
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, world.clone()));
+    let executions = Executions::open(homes, Arc::new(journal.clone()), workspaces, world).await;
     let device = Arc::new(Device {
         executions: executions.unwrap(),
     });

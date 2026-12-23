@@ -9,15 +9,15 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
-    Workspaces,
+    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Work, Workspaces,
 };
+use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Phase};
 use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Launch, Runtime, StillRunning};
+use byok_runtime::{Descriptor, Launch, Runtime};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Letter, Mailbox, SqliteJournal, SqliteMailbox,
     SqliteStore, StoreError, Waiting, execute, offer,
@@ -158,6 +158,10 @@ impl Journal for Stored<SqliteJournal> {
     async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
         let commit = self.store.commit(entry);
         self.stopping.around("journal", commit).await
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.store.remove(attempts).await
     }
 }
 
@@ -371,21 +375,14 @@ impl Workspaces for World {
         })
     }
 
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        Ok(())
-    }
-
     async fn release(&self, _offer: &Offer) {}
+
+    fn expect_release(&self, _attempt: &AttemptId, _soon: bool) {}
 }
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(
-        &self,
-        execution: &Execution,
-        _offer: &str,
-        _turn: Option<&Turn>,
-    ) -> Result<String, Unsealable> {
+    fn encode(&self, execution: &Execution, _offer: &str, _turn: Option<&Turn>) -> String {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
             Phase::Received
@@ -395,7 +392,7 @@ impl Outbox for World {
             | Phase::Ended { .. } => None,
         };
         let payload = serde_json::to_string(&(executor, execution.report().unwrap())).unwrap();
-        Ok(frame("task.complete", None, &payload))
+        frame("task.complete", None, &payload)
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -511,11 +508,13 @@ async fn device() {
         stopping,
     };
     let (post, connection) = Connection::open(Arc::new(mailbox)).await.unwrap();
+    let root = DeviceRoot::open(&stage.0.canonicalize().unwrap().join("root")).unwrap();
+    let homes = root.recover().await;
     let world = Arc::new(World {
         stage: stage.clone(),
         post,
     });
-    let executions = Executions::open(Arc::new(journal), world.clone(), world).await;
+    let executions = Executions::open(homes, Arc::new(journal), world.clone(), world).await;
     let device = Arc::new(Device {
         executions: executions.unwrap(),
         prompt,
