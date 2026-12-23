@@ -274,6 +274,11 @@ async fn a_dropped_pairing_is_finished_and_known() {
     assert_eq!(token.expose(), "secret-token-0");
     let paired = device_id(&identity);
     drop(identity);
+    // The task of the pairing keeps the root locked until it has run to its end.
+    while DeviceRoot::open(&device.root()).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(device_id(&device.open(&host.url)), paired);
 }
 
