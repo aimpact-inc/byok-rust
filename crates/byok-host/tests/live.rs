@@ -116,7 +116,7 @@ async fn only_the_device_that_claimed_the_task_is_heard() {
     let (owner, task) = (tenant("a"), run_id("task"));
     let now = support::START;
     // Another part of the program, or another process, cancels the run.
-    let runs = host.app.runs();
+    let runs = &host.app.runs;
     let cancelled = runs.cancel(&owner, &task, "user".into(), now).await;
     cancelled.unwrap();
     assert_eq!(next(&mut watch).await.unwrap(), "Stopping");

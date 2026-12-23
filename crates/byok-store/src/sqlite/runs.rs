@@ -2,11 +2,12 @@
 mod tests;
 
 use super::devices::is_registered;
-use super::{SqliteStore, backend, deliver, put_attempt, read_attempt, tell};
+use super::{SqliteStore, deliver, put_attempt, read_attempt};
+use crate::adapter::{backend, lane};
 use crate::runs::{Commit, Due, News, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
-use byok_kernel::run::{Home, Queue, QueueKey, Run};
+use byok_kernel::run::{Queue, QueueKey, Run};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 
@@ -22,12 +23,9 @@ fn read_run(
     Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
 }
 
-/// The columns of a queue after the tenant. No lane is empty, so an empty one names the writers.
+/// The columns of a queue after the tenant.
 fn columns(key: &QueueKey) -> [&str; 3] {
-    let lane = match &key.home {
-        Home::Writer => "",
-        Home::Reader { lane } => lane.as_str(),
-    };
+    let lane = lane(&key.home);
     [key.installation.as_str(), key.agent.as_str(), lane]
 }
 
@@ -362,7 +360,7 @@ impl RunStore for SqliteStore {
                 write(connection, tenant.as_str(), &commit)?;
                 for change in commit.runs() {
                     if !change.change().messages.is_empty() {
-                        tell(&news, &tenant, change.installation());
+                        news.tell(&tenant, change.installation());
                     }
                 }
                 Ok(())
@@ -484,12 +482,7 @@ impl RunStore for SqliteStore {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<News, StoreError> {
-        let mut news = self.news.subscribe();
-        let key = (tenant.clone(), installation.clone());
-        Ok(Box::pin(async move {
-            // An error means that some were missed, and this key may be one of them.
-            while news.recv().await.is_ok_and(|told| told != key) {}
-        }))
+        Ok(self.news.listen(tenant, installation))
     }
 
     async fn open_run(
