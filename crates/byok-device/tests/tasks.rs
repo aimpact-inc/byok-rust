@@ -689,7 +689,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "egressPolicy": policy, "messageEgress": message }),
             missing,
         ),
-        (json!({ "coordinator": true }), "coordinator_unsupported"),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),

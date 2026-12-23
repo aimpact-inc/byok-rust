@@ -125,7 +125,9 @@ async fn an_agent_gets_the_toolsets_of_the_registry_as_they_are() {
     let (_holder, grant) = Grant::new();
     let always = Arc::new(Always(grant));
     let tools = served("Reads a price.");
-    let serving = gateway.serve(tools.clone(), always.clone(), None).unwrap();
+    let serving = gateway
+        .serve(tools.clone(), always.clone(), true, None)
+        .unwrap();
     let url = &serving.address().url;
 
     let listed = tools.listed();
@@ -149,8 +151,8 @@ async fn an_agent_gets_the_toolsets_of_the_registry_as_they_are() {
 
     // The product starts again, first as it was, then with other words for the model.
     let first = Some(serving.digest());
-    let same = gateway.serve(served("Reads a price."), always.clone(), first);
+    let same = gateway.serve(served("Reads a price."), always.clone(), true, first);
     assert_eq!(same.unwrap().digest(), serving.digest());
-    let changed = gateway.serve(served("Reads a share price."), always, first);
+    let changed = gateway.serve(served("Reads a share price."), always, true, first);
     assert!(matches!(changed, Err(OpenError::NotResumable(_))));
 }

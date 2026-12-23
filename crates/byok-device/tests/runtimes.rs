@@ -100,6 +100,7 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        read_only: false,
         provider: true,
         provider_key: true,
         ..ScriptedRuntime::plain().descriptor().clone()
@@ -172,6 +173,7 @@ fn launch() -> Launch {
         mcp_servers: Vec::new(),
         tool_gate: None,
         file_scope: None,
+        read_only: false,
     }
 }
 
@@ -343,6 +345,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     };
     let refused = runtimes.choose(&target, scoped, false).await;
     assert_eq!(why(refused), lasting("file_scope_unsupported"));
+    let read_only = Launch {
+        read_only: true,
+        ..launch()
+    };
+    let refused = runtimes.choose(&target, read_only, false).await;
+    assert_eq!(why(refused), lasting("coordinator_unsupported"));
 }
 
 fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
