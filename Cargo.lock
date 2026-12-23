@@ -432,6 +432,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-postgres",
  "zeroize",
 ]
 
