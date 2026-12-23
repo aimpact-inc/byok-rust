@@ -172,6 +172,8 @@ struct State {
     received: Vec<(Instant, Value)>,
     /// The next answers to a type of message. `None` accepts it, and so does everything after them.
     refusals: HashMap<&'static str, VecDeque<&'static str>>,
+    /// The time from the arrival of a message to its answer.
+    delay: Duration,
 }
 
 #[derive(Default)]
@@ -197,6 +199,29 @@ impl Host {
         }
         state.inbox.push(message.to_string());
         self.changed.notify_one();
+    }
+
+    fn answer(&self, request: &MessagesSendRequest) -> (MessagesSendResponse, Duration) {
+        assert!(request.encode().len() <= MessagesSendRequest::MAX_BODY);
+        let mut state = self.state.lock().unwrap();
+        let mut outcomes = Vec::new();
+        for entry in request.messages() {
+            // Every message keeps the rules of its type.
+            Envelope::decode(entry.text()).unwrap().typed().unwrap();
+            let message: Value = serde_json::from_str(entry.text()).unwrap();
+            let name = message["type"].as_str().unwrap();
+            let refusal = state.refusals.get_mut(name).and_then(VecDeque::pop_front);
+            let mut outcome = json!({ "id": message["id"], "outcome": "accepted" });
+            if let Some(reason) = refusal {
+                outcome["outcome"] = json!("rejected");
+                outcome["reason"] = json!(reason);
+            }
+            outcomes.push(outcome);
+            state.received.push((Instant::now(), message));
+        }
+        let response = json!({ "accepted": outcomes.len(), "outcomes": outcomes });
+        let response = MessagesSendResponse::decode(&response.to_string());
+        (response.unwrap(), state.delay)
     }
 
     fn refuse(&self, name: &'static str, reasons: &[&'static str]) {
@@ -264,25 +289,9 @@ impl Transport for Host {
     }
 
     async fn messages(&self, request: &MessagesSendRequest) -> Result<MessagesSendResponse, Lost> {
-        assert!(request.encode().len() <= MessagesSendRequest::MAX_BODY);
-        let mut state = self.state.lock().unwrap();
-        let mut outcomes = Vec::new();
-        for entry in request.messages() {
-            // Every message keeps the rules of its type.
-            Envelope::decode(entry.text()).unwrap().typed().unwrap();
-            let message: Value = serde_json::from_str(entry.text()).unwrap();
-            let name = message["type"].as_str().unwrap();
-            let refusal = state.refusals.get_mut(name).and_then(VecDeque::pop_front);
-            let mut outcome = json!({ "id": message["id"], "outcome": "accepted" });
-            if let Some(reason) = refusal {
-                outcome["outcome"] = json!("rejected");
-                outcome["reason"] = json!(reason);
-            }
-            outcomes.push(outcome);
-            state.received.push((Instant::now(), message));
-        }
-        let response = json!({ "accepted": outcomes.len(), "outcomes": outcomes });
-        Ok(MessagesSendResponse::decode(&response.to_string()).unwrap())
+        let (response, delay) = self.answer(request);
+        sleep(delay).await;
+        Ok(response)
     }
 }
 
@@ -744,6 +753,33 @@ async fn a_claim_that_the_host_refuses_starts_no_work() {
     let reason = "the Host refused the claim: state_conflict";
     assert_eq!(decline["reason"], reason);
     assert_eq!(device.host.names(), ["task.claim", "task.decline"]);
+}
+
+/// The claim was on its way when the Host cancelled the offer.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_task_that_was_never_claimed_ends_without_an_executor() {
+    let device = Device::start(vec![end()]).await;
+    device.host.refuse("task.claim", &["state_conflict"]);
+    device.host.refuse("task.cancelled", &["not_permitted"]);
+    device.host.state.lock().unwrap().delay = Duration::from_secs(1);
+    device.host.send("task.offer", &offer("go"));
+    device.host.until("task.claim", 1).await;
+    device.host.send("task.cancel", &json!({}));
+    sleep(Duration::from_secs(3600)).await;
+    let named = json!({ "executor": { "id": "pi" }, "agentRef": agent_ref() });
+    let bare = json!({ "agentRef": agent_ref() });
+    assert_eq!(device.host.received("task.cancelled"), [named, bare]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_cannot_be_read_denies() {
+    let device = Device::with_offer(vec![], ASK).await;
+    device.host.until("task.await_approval", 1).await;
+    let unreadable = json!({ "approvalId": "1", "reason": 7 });
+    device.host.send("task.reject", &unreadable);
+    let complete = device.host.until("task.complete", 1).await.remove(0);
+    let denied = complete["summary"].as_str().unwrap();
+    assert!(denied.starts_with("Deny"), "{denied}");
 }
 
 #[tokio::test(start_paused = true)]

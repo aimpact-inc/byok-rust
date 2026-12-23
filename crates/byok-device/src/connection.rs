@@ -9,8 +9,8 @@
 //! | 409 `storage_entitlement_missing`, 3xx, 408, 425, 429, every 5xx but 500, none in time | [`Lost::Unavailable`], with the `Retry-After` of the Host |
 //! | Any other, or a success that cannot be read | [`Lost::Refused`] |
 //!
-//! The Host takes a hello alone. A 4xx that has no other cause then means that it does not read this
-//! wire version, and that ends the connection.
+//! The Host takes a hello alone. A 400 then means that it does not read this wire version, and that
+//! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
 use crate::http::{Answer, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
@@ -26,8 +26,10 @@ use byok_wire::v9::http::{
 use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -43,6 +45,10 @@ const DEADLINE: Duration = Duration::from_secs(120);
 const MOST_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// The outcomes of a full batch need less than 64 KiB.
 const MOST_OUTCOME_BYTES: usize = 256 * 1024;
+
+const MAILBOX: &str = "mailbox-";
+const JOURNAL: &str = "journal-";
+const DATABASE: &str = ".sqlite";
 
 /// What this device can do, as every hello says it.
 #[derive(Clone, Debug)]
@@ -130,6 +136,38 @@ impl HttpTransport {
     /// Host counts its messages from the start, and refuses the cursor of the old installation for
     /// ever.
     pub fn mailbox_file(&self) -> String {
+        self.file(MAILBOX)
+    }
+
+    /// The name of the file for the journal of the executions. No other Host may get their reports.
+    pub fn journal_file(&self) -> String {
+        self.file(JOURNAL)
+    }
+
+    /// Removes the mailboxes and journals of all other installations from `directory`. A new pairing
+    /// ends the old one, so nobody takes what waits in them, and they may hold results of the user.
+    ///
+    /// Call it before a file of this installation is open, and while no other process uses the
+    /// directory. It does nothing when another pairing has taken the place of this installation.
+    pub fn remove_old_files(&self, directory: &Path) -> io::Result<()> {
+        if self.identity.installation().as_ref() != Some(&self.installation) {
+            return Ok(());
+        }
+        let ours = [self.mailbox_file(), self.journal_file()];
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(database) = name.to_str().and_then(database) else {
+                continue;
+            };
+            if !ours.iter().any(|ours| ours == database) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file(&self, kind: &str) -> String {
         let Installation {
             tenant_id,
             device_id,
@@ -137,7 +175,7 @@ impl HttpTransport {
         let origin = self.identity.client().origin();
         let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
         let digest = Sha256::digest(name.to_string());
-        format!("mailbox-{}.sqlite", hex(&digest[..16]))
+        format!("{kind}{}{DATABASE}", hex(&digest[..16]))
     }
 
     /// Any answer but a 401.
@@ -212,9 +250,7 @@ impl Transport for HttpTransport {
             .await?;
         let status = answer.status;
         let text = match success(MESSAGES, answer) {
-            Err(Lost::Refused(why))
-                if (400..500).contains(&status) && !matches!(status, 403 | 409 | 413) =>
-            {
+            Err(Lost::Refused(why)) if status == 400 => {
                 return Err(Lost::Halt(Halt::HelloRefused(why)));
             }
             answer => answer?,
@@ -313,6 +349,19 @@ pub(crate) fn frame(id: String, task_id: Option<String>, payload: &Payload) -> S
 pub(crate) fn now() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     date_time(now.unwrap_or_default().as_millis() as u64)
+}
+
+/// The mailbox or journal that `file` is, or that SQLite made it for.
+fn database(file: &str) -> Option<&str> {
+    let of_sqlite = ["-wal", "-shm", "-journal"];
+    let database = of_sqlite.iter().find_map(|end| file.strip_suffix(end));
+    let database = database.unwrap_or(file);
+    let name = [MAILBOX, JOURNAL]
+        .iter()
+        .find_map(|kind| database.strip_prefix(kind))?;
+    let digest = name.strip_suffix(DATABASE)?;
+    let is_ours = digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+    is_ours.then_some(database)
 }
 
 fn batch(message: &str) -> MessagesSendRequest {

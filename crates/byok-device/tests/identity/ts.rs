@@ -1,18 +1,19 @@
 //! The published TypeScript server. `tests/ts/run.sh` installs it and starts this test.
 
 use crate::connection::transport;
-use crate::device::{Device, until_stopped};
-use async_trait::async_trait;
+use crate::device::{Device, Nothing, until_stopped};
+use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::executions::{Declined, Executions, Work};
+use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;
 use byok_device::http::{Client, Request};
 use byok_device::identity::{Identity, IdentityError};
 use byok_device::mailbox::{Connection, Transport as _};
-use byok_device::tasks::{Assignment, CAPABILITIES, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::providers::Providers;
+use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
+use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::Executor;
-use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Runtime as _};
 use byok_store::{SqliteJournal, SqliteMailbox};
@@ -120,25 +121,6 @@ async fn the_typescript_server_agrees() {
     assert_eq!(greeted, Ok(()));
 }
 
-struct Admit;
-
-#[async_trait]
-impl Admission for Admit {
-    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
-        let assignment = Assignment::read(content)?;
-        Ok(Work {
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
-                id: Executor::new("pi").unwrap(),
-                ..ScriptedRuntime::plain().descriptor().clone()
-            })),
-            launch: place.launch(BTreeMap::new()),
-            prompt: assignment.instruction,
-            host_approves: false,
-            time_limit: assignment.time_limit,
-        })
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs Node: run tests/ts/run.sh"]
 async fn the_typescript_server_gives_a_task_and_takes_its_result() {
@@ -177,9 +159,19 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     let store = SqliteMailbox::open(&place.join("mailbox")).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
     let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
-    let homes = DeviceRoot::open(&place.join("root")).unwrap().recover();
-    let homes = homes.await;
-    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(Admit)));
+    let root = DeviceRoot::open(&place.join("root")).unwrap();
+    let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
+    let pi = Candidate {
+        runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            id: Executor::new("pi").unwrap(),
+            ..ScriptedRuntime::plain().descriptor().clone()
+        })),
+        executable: None,
+    };
+    let runtimes = Runtimes::new(vec![pi], providers);
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
+    let homes = root.recover().await;
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&place.join("journal")).unwrap());
     let executions = Executions::open(homes, journal, workspaces, outbox.clone());
     let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));

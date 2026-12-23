@@ -99,9 +99,9 @@ sequenceDiagram
 | 409 `cursor_too_old` | 停下 |
 | 409 `storage_entitlement_missing`、408、425、429、500 以外的 5xx、3xx、超时 | 暂时不可用。等 2 秒，逐次加倍到 64 秒；`Retry-After` 更长就按它等，最多一小时 |
 | 其他 4xx、500、读不懂的应答 | 可能是这批消息引起的，改成一条一条发 |
-| 只有 `conn.hello` 的请求得到 400、404 等 4xx，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备 |
+| 只有 `conn.hello` 的请求得到 400，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备。404 不算，正在部署的 Host 也会这样答 |
 
-身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。
+身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的收发文件和账本。
 
 换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
 
