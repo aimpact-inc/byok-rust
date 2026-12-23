@@ -4,8 +4,8 @@ use super::common::{BlobRef, ModelName, NonEmpty, ServiceTier, ToolCallId};
 use super::format::length;
 use super::json::{Json, Object};
 use super::schema::{
-    Count, Fields, List, Positive, Result, Rule, Wire, closed, member, object, put_member, record,
-    tagged, text,
+    Count, Fields, FreeJson, List, Positive, Result, Rule, Wire, closed, member, object,
+    put_member, record, tagged, text,
 };
 
 text! {
@@ -13,6 +13,9 @@ text! {
     /// Why spilled bytes are not readable. It is a short diagnostic and never the bytes.
     UnstoredReason = |text| length(text, 1, 512);
 }
+
+/// The input or output of a tool. It sits in an event, in the list, in the payload.
+pub type ToolValue = FreeJson<3>;
 
 /// The subagents from the root to the one that made the event. A root event has none.
 pub type AgentPath = List<AgentPathSegment, 1, 16>;
@@ -35,7 +38,7 @@ record! {
         total_bytes: Count = "totalBytes",
         omitted_bytes: Count = "omittedBytes",
         content_type: SpilledContentType = "contentType",
-        ..bytes: SpilledBytes,
+        bytes: SpilledBytes = ..,
     }
 }
 
@@ -76,7 +79,7 @@ tagged! {
             agent_path: Option<AgentPath> = "agentPath",
             tool: String = "tool",
             mcp: Option<McpTool> = "mcp",
-            input: Option<Json> = "input",
+            input: Option<ToolValue> = "input",
             tool_call_id: Option<ToolCallId> = "toolCallId",
             spill: Option<Spill> = "spill",
         }
@@ -84,7 +87,7 @@ tagged! {
             agent_path: Option<AgentPath> = "agentPath",
             tool: String = "tool",
             mcp: Option<McpTool> = "mcp",
-            output: Option<Json> = "output",
+            output: Option<ToolValue> = "output",
             tool_call_id: Option<ToolCallId> = "toolCallId",
             is_error: Option<bool> = "isError",
             spill: Option<Spill> = "spill",

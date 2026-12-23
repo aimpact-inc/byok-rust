@@ -1,18 +1,17 @@
 //! The terminals of a task: `task.complete`, `task.fail` and `task.cancelled`.
 
 use super::common::{
-    AgentRef, BlobRef, ClaimedExecutor, ContentHash, HomeProfileRevision, ModelName, OpaqueId,
-    RuntimeId, UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, BlobRef, ClaimedExecutor, ClientVersion, ContentHash, HomeProfileRevision, ModelName,
+    OpaqueId, RuntimeId, UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use super::event::OpenObject;
 use super::failure_reason::FailureReason;
 use super::format::{length, matches};
-use super::json::{Json, MAX_DEPTH};
+use super::json::Json;
 use super::lifecycle::sealable;
-use super::result_schema::deeper_than;
 use super::schema::{
-    Check, Checked, Count, Int, List, PayloadError, Result, Rule, True, UnrecognizedToken, Wire,
-    closed, object, record, tagged, text,
+    Check, Checked, Count, FreeJson, Int, List, PayloadError, Result, Rule, True,
+    UnrecognizedToken, Wire, closed, object, record, tagged, text,
 };
 use super::sealed::{SealedOutput, error};
 
@@ -20,7 +19,6 @@ pub type TokenCount = Int<0, 1_000_000_000>;
 
 text! {
     ProviderName = |text| length(text, 1, 160);
-    ClientVersion = |text| length(text, 1, 128);
     ChangedPath = |text| {
         length(text, 1, 1024)?;
         matches(!text.contains('\0'), "text without NUL")
@@ -30,25 +28,21 @@ text! {
 /// One JSON value that the task produced for the product. It keeps the received key order, because
 /// the size limit and the hash of a stored terminal use the `JSON.stringify` text.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ResultDocument(Json);
+pub struct ResultDocument(FreeJson<1>);
 
 impl ResultDocument {
     const MAX_BYTES: usize = 1_048_576;
 
     pub fn new(document: Json) -> Result<Self, PayloadError> {
-        // The document sits one level deep in its payload, which our decoder must still read.
-        if deeper_than(&document, MAX_DEPTH - 1) {
-            let problem = format!("nested deeper than {MAX_DEPTH} levels");
-            return Err(Rule::Json(problem).into());
-        }
-        if document.to_text().len() > Self::MAX_BYTES {
+        let document = FreeJson::new(document)?;
+        if document.json().to_text().len() > Self::MAX_BYTES {
             return Err(Rule::Bytes(Self::MAX_BYTES).into());
         }
         Ok(Self(document))
     }
 
     pub fn json(&self) -> &Json {
-        &self.0
+        self.0.json()
     }
 }
 
@@ -58,7 +52,7 @@ impl Wire for ResultDocument {
     }
 
     fn write(&self) -> Json {
-        self.0.clone()
+        self.0.write()
     }
 }
 
@@ -172,7 +166,7 @@ record! {
         document: Option<ResultDocument> = "document",
         usage: Option<InferenceUsage> = "usage",
         prepared_observation: Option<Checked<PreparedObservation>> = "preparedObservation",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 
@@ -182,7 +176,7 @@ record! {
         executor: ClaimedExecutor = "executor",
         session_ref: String = "sessionRef",
         usage: Option<InferenceUsage> = "usage",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 
@@ -320,7 +314,7 @@ record! {
         failure: Option<TaskFailure> = "failure",
         usage: Option<InferenceUsage> = "usage",
         prepared_observation: Option<Checked<PreparedObservation>> = "preparedObservation",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 
@@ -332,7 +326,7 @@ record! {
         retryable: Option<bool> = "retryable",
         failure: Option<TaskFailure> = "failure",
         usage: Option<InferenceUsage> = "usage",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 
@@ -341,7 +335,7 @@ record! {
         executor: Option<ClaimedExecutor> = "executor",
         reason: Option<String> = "reason",
         usage: Option<InferenceUsage> = "usage",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 
@@ -350,7 +344,7 @@ record! {
         sealed: SealedOutput = "sealed",
         executor: Option<ClaimedExecutor> = "executor",
         usage: Option<InferenceUsage> = "usage",
-        ..evidence: AgentEvidence,
+        evidence: AgentEvidence = ..,
     }
 }
 

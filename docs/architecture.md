@@ -11,6 +11,7 @@ flowchart TB
     worker[byok-worker<br/>唯一认识 oar 和 pi-rust RPC 的 crate]
   end
   subgraph apps[组合]
+    bots[byok-bot-collaboration]
     host[byok-host]
     device[byok-device]
   end
@@ -24,6 +25,7 @@ flowchart TB
     wire[byok-wire]
   end
   cli --> host & device
+  bots --> host & store
   host --> store & wire
   device --> store & wire & runtime & platform
   worker --> runtime & platform
@@ -39,6 +41,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
 
 内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
+
+`byok-bot-collaboration` 建在 `byok-host` 上面，Host 不认识它，不用 Bot 的产品不链接它，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 

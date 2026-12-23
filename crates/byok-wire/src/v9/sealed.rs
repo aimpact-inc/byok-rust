@@ -160,7 +160,7 @@ record! {
         nonce: SealedNonce = "nonce",
         padded_length: PaddedLength = "paddedLength",
         content_mac: ContentMac = "contentMac",
-        ..ciphertext: Ciphertext,
+        ciphertext: Ciphertext = ..,
     }
 }
 
@@ -239,6 +239,8 @@ sealed_member! {
     SealedInput = TaskInput;
     /// The sealed member of a message from the installation about its task.
     SealedOutput = TaskOutput;
+    /// The sealed member of a message that the Agent wrote.
+    SealedAgentMessage = AgentMessage;
 }
 
 record! {

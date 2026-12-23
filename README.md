@@ -18,7 +18,7 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 | --- | --- |
 | `byok-kernel` | 一次派发的全部状态规则，纯函数，对所有可达状态做了穷举测试 |
 | `byok-store` | 状态和消息一次提交，SQLite 实现 |
-| `byok-wire` | wire v9 信封帧，562 行 TS golden 逐字节往返；task payload 已有类型，其他 payload 还没做 |
+| `byok-wire` | wire v9 信封帧，562 行 TS golden 逐字节往返；全部 payload 和 46 行 HTTP body 都有类型 |
 | `byok-runtime` | 与 coding agent 的合约，每个 driver 都要过的检查，以及设备与 worker 之间的帧 |
 | `byok-worker` | 每个 session 一个的 worker 进程，能驱动 Codex 和 Claude Code；还没有 pi-rust 的 driver |
 | `byok-device` | 目前只有启动 worker 的部分 |

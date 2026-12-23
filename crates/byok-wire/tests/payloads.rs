@@ -1,27 +1,43 @@
 //! Every verdict and output here comes from the TypeScript decoder.
-//! `tests/golden/README.md` says how `generate-task-payloads.ts` recorded them.
+//! `tests/golden/README.md` says how `generate-payloads.ts` recorded them.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
-use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, ClaimedExecutor, HarnessId};
+use byok_wire::v9::agent::OpaqueJson;
+use byok_wire::v9::common::{
+    AgentId, AgentProfileRevision, AgentRef, ClaimedExecutor, HarnessId, SessionRef,
+};
+use byok_wire::v9::event::ToolValue;
+use byok_wire::v9::http::{self, Body};
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{Decline, Started, SteerRefusalReason};
 use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
+use byok_wire::v9::offer::SessionSelection;
 use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
-use byok_wire::v9::offer::{SessionRef, SessionSelection};
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, PlainCancelled, ResultDocument, TaskFailure,
 };
 use byok_wire::v9::{
-    Checked, DecodeError, Envelope, FailureReason, Header, MessageType, ResultSchema, Rule,
-    TaskPayload,
+    Checked, DecodeError, Envelope, FailureReason, Header, MessageType, Payload, PayloadError,
+    ResultSchema, Rule,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashSet};
 
 const ENVELOPES: &str = include_str!("golden/v9.envelopes.ndjson");
-const OUTPUTS: &str = include_str!("golden/v9.task-outputs.ndjson");
-const CASES: &str = include_str!("golden/v9.task-cases.ndjson");
+const OUTPUTS: &str = include_str!("golden/v9.outputs.ndjson");
+const HTTP: &str = include_str!("golden/v9.http.ndjson");
+const HTTP_OUTPUTS: &str = include_str!("golden/v9.http-outputs.ndjson");
+const CASES: &str = include_str!("golden/v9.cases.ndjson");
+
+/// The messages that must not carry a `task_id`.
+const WITHOUT_TASK_ID: [&str; 5] = [
+    "agent.home.projection",
+    "agent.input.preparation",
+    "provider.provisioning.available",
+    "agent.memory.intent.available",
+    "e2ee.key_package.available",
+];
 
 // The outputs of the TypeScript codec for the golden lines
 
@@ -40,7 +56,7 @@ fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
     for row in OUTPUTS.lines() {
         let Output { line, output } = serde_json::from_str(row).unwrap();
         let envelope = Envelope::decode(golden[line - 1]).unwrap();
-        let payload = envelope.task().unwrap();
+        let payload = envelope.typed();
         let payload = payload.unwrap_or_else(|error| panic!("line {line}: {error}"));
         let encoded = payload.encode();
 
@@ -58,18 +74,72 @@ fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
         assert_eq!(payload.message_type(), envelope.message_type());
         checked.insert(line);
     }
-    assert_eq!((checked.len(), unchanged), (472, 174));
+    assert_eq!((checked.len(), golden.len(), unchanged), (562, 562, 233));
+}
 
-    for (index, line) in golden.iter().enumerate() {
-        let envelope = Envelope::decode(line).unwrap();
-        let is_task = envelope.message_type().as_str().starts_with("task.");
-        assert_eq!(envelope.task().is_some(), is_task, "line {}", index + 1);
-        assert_eq!(
-            checked.contains(&(index + 1)),
-            is_task,
-            "line {}",
-            index + 1
-        );
+#[derive(Deserialize)]
+struct HttpLine {
+    surface: String,
+    body: String,
+}
+
+#[test]
+fn a_golden_http_body_has_the_bytes_of_the_typescript_codec() {
+    let golden: Vec<&str> = HTTP.lines().collect();
+    let mut surfaces = HashSet::new();
+    let mut unchanged = 0;
+    for row in HTTP_OUTPUTS.lines() {
+        let Output { line, output } = serde_json::from_str(row).unwrap();
+        let HttpLine { surface, body } = serde_json::from_str(golden[line - 1]).unwrap();
+        let encoded =
+            body_of(&surface, &body).unwrap_or_else(|error| panic!("line {line}: {error}"));
+        let expected = if output.get() == r#""unchanged""# {
+            unchanged += 1;
+            &body
+        } else {
+            output.get()
+        };
+        assert_eq!(encoded, expected, "line {line}");
+        assert!(same_but_key_order(&encoded, &body), "line {line}");
+        surfaces.insert(surface);
+    }
+    assert_eq!(
+        (HTTP_OUTPUTS.lines().count(), golden.len(), unchanged),
+        (46, 46, 38)
+    );
+    assert_eq!(surfaces.len(), SURFACES, "a surface has no golden");
+}
+
+#[test]
+fn a_batch_keeps_the_received_bytes_of_an_envelope() {
+    let envelope = r#"{ "v":9, "id":"00000000-0000-4000-8000-000000000001", "extra":1.0 }"#;
+    let body = format!(r#"{{"messages":[{envelope}]}}"#);
+    let request = http::MessagesSendRequest::decode(&body).unwrap();
+    assert_eq!(request.messages()[0].text(), envelope);
+    assert_eq!(request.encode(), body);
+}
+
+const SURFACES: usize = 13;
+
+fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {
+    fn through<T: Body>(body: &str) -> Result<String, PayloadError> {
+        T::decode(body).map(|body| body.encode())
+    }
+    match surface {
+        "PairRequest" => through::<http::PairRequest>(body),
+        "PairResponse" => through::<http::PairResponse>(body),
+        "PairSupersededResponse" => through::<http::PairSupersededResponse>(body),
+        "PairingCodeInvalidResponse" => through::<http::PairingCodeInvalidResponse>(body),
+        "ChallengeRequest" => through::<http::ChallengeRequest>(body),
+        "ChallengeResponse" => through::<http::ChallengeResponse>(body),
+        "TokenRequest" => through::<http::TokenRequest>(body),
+        "TokenResponse" => through::<http::TokenResponse>(body),
+        "PresencePublishRequest" => through::<http::PresencePublishRequest>(body),
+        "EventsPollQuery" => through::<http::EventsPollQuery>(body),
+        "EventsPollResponse" => through::<http::EventsPollResponse>(body),
+        "MessagesSendRequest" => through::<http::MessagesSendRequest>(body),
+        "MessagesSendResponse" => through::<http::MessagesSendResponse>(body),
+        _ => panic!("an unknown surface {surface}"),
     }
 }
 
@@ -107,13 +177,24 @@ fn same_but_key_order(left: &str, right: &str) -> bool {
 
 // The counterexamples
 
-type Decoded = Result<TaskPayload, byok_wire::v9::PayloadError>;
+/// The encoded form of what was decoded.
+type Decoded = Result<String, PayloadError>;
 
-fn decode(message_type: &str, payload: &str) -> Decoded {
+/// `kind` is a message type, or the name of an HTTP surface, which starts with a capital.
+fn decode(kind: &str, payload: &str) -> Decoded {
+    if kind.starts_with(char::is_uppercase) {
+        return body_of(kind, payload);
+    }
+    let task = if WITHOUT_TASK_ID.contains(&kind) {
+        ""
+    } else {
+        r#""task_id":"t","#
+    };
     let line = format!(
-        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","seq":1,"payload":{payload}}}"#
+        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{kind}",{task}"seq":1,"payload":{payload}}}"#
     );
-    Envelope::decode(&line).unwrap().task().unwrap()
+    let envelope = Envelope::decode(&line).unwrap();
+    envelope.typed().map(|payload| payload.encode())
 }
 
 fn text<'a>(row: &'a Json, name: &str) -> Option<&'a str> {
@@ -174,7 +255,7 @@ fn edit(json: &Json, path: &str, value: Option<&Json>) -> Json {
     }
 }
 
-/// Expands the short forms of `generate-task-payloads.ts`.
+/// Expands the short forms of `generate-payloads.ts`.
 fn expand(json: &Json) -> Json {
     let number = |json: &Json| match json {
         Json::Number(number) => number.get() as usize,
@@ -227,14 +308,12 @@ impl Mismatches {
             Err(error)
                 if rule_name(error.rule()) == rule && at.is_none_or(|at| at == error.path()) => {}
             Err(error) => self.0.push(format!("{id}: not {rule} at {at:?}: {error}")),
-            Ok(payload) => self
-                .0
-                .push(format!("{id}: accepted as {}", payload.encode())),
+            Ok(output) => self.0.push(format!("{id}: accepted as {output:.200}")),
         }
     }
 
     fn output(&mut self, id: &str, decoded: Decoded, expected: &str) {
-        match decoded.map(|payload| payload.encode()) {
+        match decoded {
             Ok(output) if output == expected => {}
             Ok(output) => self.0.push(format!("{id}: {output}\n  not {expected}")),
             Err(error) => self.0.push(format!("{id}: refused: {error}")),
@@ -297,11 +376,12 @@ fn every_counterexample_has_the_typescript_verdict() {
         cases += 1;
     }
     assert!(mismatches.0.is_empty(), "{}", mismatches.0.join("\n"));
-    let task_types = MessageType::ALL
-        .iter()
-        .filter(|message_type| message_type.as_str().starts_with("task."));
-    assert_eq!(types.len(), task_types.count(), "a type has no base");
-    assert_eq!((swept, cases), (2550, 543));
+    assert_eq!(
+        types.len(),
+        MessageType::ALL.len() + SURFACES,
+        "a type or a surface has no base"
+    );
+    assert_eq!((swept, cases), (3767, 1093));
 }
 
 fn sweep(
@@ -351,7 +431,7 @@ fn header(seq: Option<i64>) -> Header {
     Header {
         id: "00000000-0000-4000-8000-000000000001".into(),
         ts: "2026-01-01T00:00:00Z".into(),
-        task_id: "t".into(),
+        task_id: Some("t".into()),
         session_ref: None,
         seq,
     }
@@ -392,11 +472,11 @@ fn a_sender_builds_a_payload_under_the_same_rules() {
     assert_eq!(error.path(), "instruction");
 
     let offer = Checked::new(plain_offer(Some(Instruction::Text("x".into())))).unwrap();
-    let payload = TaskPayload::from(Offer::Plain(offer));
-    let envelope = Envelope::for_task(header(Some(1)), &payload).unwrap();
+    let payload = Payload::from(Offer::Plain(offer));
+    let envelope = Envelope::new(header(Some(1)), &payload).unwrap();
     let received = Envelope::decode(&envelope.encode().unwrap()).unwrap();
     assert_eq!(received.message_type(), MessageType::TaskOffer);
-    assert_eq!(received.task().unwrap().unwrap(), payload);
+    assert_eq!(received.typed().unwrap(), payload);
 
     let nested = |levels| Json::parse(&format!("{}{}", "[".repeat(levels), "]".repeat(levels)));
     let schema = |levels| {
@@ -412,8 +492,14 @@ fn a_sender_builds_a_payload_under_the_same_rules() {
     let document = |levels| ResultDocument::new(nested(levels).unwrap());
     assert!(document(129).is_ok());
     assert!(document(130).is_err());
+    let tool = |levels| ToolValue::new(nested(levels).unwrap());
+    assert!(tool(127).is_ok());
+    assert!(tool(128).is_err());
+    let opaque = |levels| OpaqueJson::<1024>::new(nested(levels).unwrap());
+    assert!(opaque(129).is_ok());
+    assert!(opaque(130).is_err());
 
-    let unnumbered = Envelope::for_task(header(None), &payload);
+    let unnumbered = Envelope::new(header(None), &payload);
     assert!(matches!(unnumbered, Err(DecodeError::SeqMissing(_))));
 }
 
@@ -429,11 +515,18 @@ fn a_built_reason_is_bounded_as_a_received_one() {
             admission: None,
         },
     };
-    let payload = TaskPayload::from(Decline::Plain(Checked::new(decline).unwrap()));
+    let payload = Payload::from(Decline::Plain(Checked::new(decline).unwrap()));
     assert_eq!(
         payload.encode(),
         r#"{"reason":"token=[redacted]","retryable":false,"code":"gpu_missing"}"#
     );
+}
+
+fn read(message_type: &str, payload: &str) -> Payload {
+    let line = format!(
+        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","payload":{payload}}}"#
+    );
+    Envelope::decode(&line).unwrap().typed().unwrap()
 }
 
 #[test]
@@ -444,7 +537,7 @@ fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
     assert!(matches!(newer, DeclineCode::Unrecognized(token) if token.as_str() == "gpu_missing"));
 
     let payload = r#"{"reason":"r","failure":{"class":"gpu_lost","retryAfter":3}}"#;
-    let TaskPayload::Fail(fail) = decode("task.fail", payload).unwrap() else {
+    let Payload::TaskFail(fail) = read("task.fail", payload) else {
         panic!("a task.fail reads as another type")
     };
     let byok_wire::v9::terminal::Fail::Plain(fail) = *fail else {
@@ -493,6 +586,6 @@ fn a_message_from_the_installation_needs_no_sequence_number() {
         },
     };
     for payload in [Started {}.into(), Cancelled::Plain(cancelled).into()] {
-        assert!(Envelope::for_task(header(None), &payload).is_ok());
+        assert!(Envelope::new(header(None), &payload).is_ok());
     }
 }

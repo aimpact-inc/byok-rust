@@ -57,3 +57,10 @@ milestone = "M3"
 owns = "Runs and their retries, the HTTP application, and the extension registry"
 internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true
+
+[crates.byok-bot-collaboration]
+status = "planned"
+milestone = "Bot"
+owns = "Bots, their threads and turns: the rules, the context of an agent, and the cards a person confirms"
+internal = ["byok-host", "byok-kernel", "byok-store", "byok-wire"]
+wasm = true
