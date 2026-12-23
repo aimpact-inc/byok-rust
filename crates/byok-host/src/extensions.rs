@@ -11,10 +11,10 @@ pub use actions::{
     Action, ActionDefinition, Actions, Asker, Call, Ending, GIVE_UP_MS, Nobody, Offered, Outcome,
     Progress, Request, StartError,
 };
-pub use tools::{Tool, ToolError, Tools};
+pub use tools::{Caller, ListedToolset, Tool, ToolError, Tools};
 
-use serde::Deserialize;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -32,12 +32,8 @@ pub struct Definition {
 
 /// The schema, when it is one of an object. A vendor refuses the whole request for any other.
 fn object_schema(text: &str) -> Option<Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Schema {
-        r#type: String,
-    }
-    let schema: Schema = serde_json::from_str(text).ok()?;
-    let is_object = schema.r#type == "object";
+    let schema: Map<String, Value> = serde_json::from_str(text).ok()?;
+    let is_object = schema.get("type")? == "object";
     is_object.then(|| serde_json::from_str(text).ok())?
 }
 
@@ -78,8 +74,15 @@ impl Registry {
     /// Adds tools that change nothing. An agent sees a toolset as one MCP server, and its tools as
     /// `mcp__<name>__<tool>`.
     pub fn add_toolset(&mut self, name: &str, tools: Vec<Box<dyn Tool>>) -> Result<(), Unfit> {
-        if self.toolsets.contains_key(name) {
-            return Err(unfit(name, "there is a toolset with this name"));
+        // Codex writes `-` as `_`, so it would take two such toolsets for one.
+        let plain = |name: &str| name.replace('-', "_");
+        if self
+            .toolsets
+            .keys()
+            .any(|known| plain(known) == plain(name))
+        {
+            let why = "there is a toolset with this name, or it differs only in - and _";
+            return Err(unfit(name, why));
         }
         let toolset = Toolset::new(name, tools)?;
         self.toolsets.insert(name.to_owned(), Arc::new(toolset));
