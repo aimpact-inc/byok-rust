@@ -27,9 +27,10 @@ use byok_wire::v9::terminal::ResultDocument;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{OnceCell, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio::time::sleep;
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
@@ -258,7 +259,9 @@ impl Executions {
             workspaces,
             outbox,
             gateway: OnceCell::new(),
-            tasks: Mutex::default(),
+            parts: Mutex::default(),
+            part_ended: Notify::new(),
+            stops: watch::Sender::new(false),
             trouble: watch::Sender::default(),
         });
         // Nothing is held for one that has ended, because this process is new.
@@ -266,6 +269,25 @@ impl Executions {
             shared.give(&execution.offer().attempt, Given::from(Input::Recover));
         }
         Ok(Self(shared))
+    }
+
+    /// Ends the work of every execution, because the device stops. When it returns, no worker is
+    /// left, not even one that an admission asked, and the outbox has the reports. It waits for a
+    /// worker that cannot be proven ended, so limit the time.
+    ///
+    /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
+    /// in the journal for the next start.
+    pub async fn stop(&self) {
+        let shared = &self.0;
+        shared.stops.send_replace(true);
+        loop {
+            let mut ended = pin!(shared.part_ended.notified());
+            ended.as_mut().enable();
+            if lock(&shared.parts).are_over() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// The latest reason why a write or a stop has to be repeated. Every failure is a change. What
@@ -390,6 +412,43 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Returns when it is `true`, or when nobody can say so any more.
+async fn until(is_true: &mut watch::Receiver<bool>) {
+    let _ = is_true.wait_for(|is_true| *is_true).await;
+}
+
+/// What of the executions runs, or can still start something.
+#[derive(Default)]
+struct Parts {
+    /// At most one for an execution. It removes itself under the lock, when nothing waits.
+    tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
+    /// How many admissions go on. The task of an execution does not wait for its own.
+    admissions: usize,
+}
+
+impl Parts {
+    fn are_over(&self) -> bool {
+        self.tasks.is_empty() && self.admissions == 0
+    }
+}
+
+/// Counts an admission until it is dropped, also by a panic.
+struct Admitting(Arc<Shared>);
+
+impl Admitting {
+    fn new(shared: &Arc<Shared>) -> Self {
+        lock(&shared.parts).admissions += 1;
+        Self(shared.clone())
+    }
+}
+
+impl Drop for Admitting {
+    fn drop(&mut self) {
+        lock(&self.0.parts).admissions -= 1;
+        self.0.part_ended.notify_waiters();
+    }
+}
+
 struct Shared {
     /// Keeps the lock of the device for as long as a worker may live.
     homes: Homes,
@@ -398,8 +457,10 @@ struct Shared {
     outbox: Arc<dyn Outbox>,
     /// Opened for the first execution that needs it.
     gateway: OnceCell<Gateway>,
-    /// At most one task for an execution. It removes itself under this lock, when nothing waits.
-    tasks: Mutex<BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>>,
+    parts: Mutex<Parts>,
+    part_ended: Notify,
+    /// Becomes `true` once, in [`Executions::stop`].
+    stops: watch::Sender<bool>,
     trouble: watch::Sender<String>,
 }
 
@@ -407,8 +468,12 @@ impl Shared {
     /// The queue has no bound of its own: a worker gives few facts, and everything else waits for
     /// an answer.
     fn give(self: &Arc<Self>, attempt: &AttemptId, given: Given) {
-        let mut tasks = lock(&self.tasks);
-        let task = tasks.entry(attempt.clone()).or_insert_with(|| {
+        let mut parts = lock(&self.parts);
+        let begins = matches!(given.input, Input::Offer(_) | Input::Admitted(_));
+        if begins && *self.stops.borrow() {
+            return;
+        }
+        let task = parts.tasks.entry(attempt.clone()).or_insert_with(|| {
             let (task, inputs) = mpsc::unbounded_channel();
             let at = At {
                 shared: self.clone(),
@@ -501,12 +566,29 @@ impl At {
             work: None,
             worker: None,
         };
-        while let Some(given) = inputs.recv().await {
+        let mut stops = task.at.shared.stops.subscribe();
+        let mut is_told = false;
+        loop {
+            let is_working = task.work.is_some() || task.worker.is_some();
+            let given = tokio::select! {
+                biased;
+                // First, because it can be the end of the work.
+                given = inputs.recv() => match given {
+                    Some(given) => given,
+                    None => return,
+                },
+                () = until(&mut stops), if is_working && !is_told => {
+                    is_told = true;
+                    // An agent that was started may have done something.
+                    fail("the device was stopped", task.worker.is_none())
+                }
+            };
             task.take(given).await;
             if task.work.is_none() && task.worker.is_none() {
-                let mut tasks = lock(&task.at.shared.tasks);
+                let mut parts = lock(&task.at.shared.parts);
                 if inputs.is_empty() {
-                    tasks.remove(&task.at.attempt);
+                    parts.tasks.remove(&task.at.attempt);
+                    task.at.shared.part_ended.notify_waiters();
                     return;
                 }
             }
@@ -589,7 +671,12 @@ impl Task {
                     let Entry {
                         execution, offer, ..
                     } = self.stored();
-                    at.spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
+                    let admission = admit(at.clone(), execution.offer().clone(), offer.clone());
+                    let admitting = Admitting::new(shared);
+                    at.spawn(async move {
+                        admission.await;
+                        drop(admitting);
+                    });
                 }
                 Effect::Send(message) => {
                     let stored = self.stored();
@@ -780,8 +867,7 @@ async fn admit(at: At, offer: Offer, content: String) {
 
 async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
     tokio::select! {
-        // It fails when nothing of the worker is left.
-        _ = ended.wait_for(|ended| *ended) => {}
+        () = until(&mut ended) => {}
         () = sleep(limit) => at.give(fail(
             format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
             false,

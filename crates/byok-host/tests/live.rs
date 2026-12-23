@@ -184,9 +184,11 @@ async fn a_product_reads_the_run_of_its_own_tenant_as_events() {
 
     let mut answer = open(&host, "a", "run=t%61sk").await;
     assert_eq!(answer.headers()["content-type"], "text/event-stream");
-    let state = r#"{"attempt":"task.1","phase":"working"}"#;
-    let state = format!("event: run\ndata: {state}\n\n");
-    assert_eq!(piece(&mut answer).await.unwrap(), state);
+    let state = piece(&mut answer).await.unwrap();
+    let state = state.strip_prefix("event: run\ndata: ").unwrap();
+    // The order of the keys depends on the features that other crates turn on.
+    let state: Value = serde_json::from_str(state).unwrap();
+    assert_eq!(state, json!({ "attempt": "task.1", "phase": "working" }));
     let rest = [says(2, "task.1", 1, "one\ntwo"), complete(3, "task.1")];
     host.report(&device, &rest).await;
     let step = r#"{"seq":1,"events":[{"type":"progress","text":"one\ntwo"}]}"#;

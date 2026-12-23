@@ -72,6 +72,10 @@ pub trait Tools: Send + Sync {
         false
     }
 
+    /// A call has arrived, or a request that nobody can read and that may be one. It can still be
+    /// refused before it runs.
+    fn attempted(&self) {}
+
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
     /// compared it with the schema. The model reads both texts, `Err` as a failure.
     ///
