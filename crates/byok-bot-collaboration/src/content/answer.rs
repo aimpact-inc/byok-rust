@@ -1,6 +1,6 @@
 //! What a turn answers, as the rules take it.
 
-use super::digest;
+use super::name;
 use crate::rules::{AnswerOption, Answers, Choices, Deed, DefaultAnswer, NewAsk, Outcome, Title};
 use crate::{QuestionId, ThreadId, TurnId};
 use byok_wire::v9::ResultContract;
@@ -126,15 +126,8 @@ pub fn read_answer(
     })
 }
 
-/// The name of something new.
-fn name(turn: &TurnId, what: &str, index: usize) -> String {
-    let mut name = digest(&[turn.to_string(), what.into(), index.to_string()]);
-    name.truncate(32);
-    name
-}
-
 fn question(turn: &TurnId, ask: AskUser) -> Result<NewAsk, Unfit> {
-    let id = QuestionId::new(name(turn, "question", 0)).map_err(unfit)?;
+    let id = QuestionId::new(name(turn.as_str(), "question", 0)).map_err(unfit)?;
     let (text, answers) = match ask {
         AskUser::Text { question } => (question, Answers::Text),
         AskUser::SingleChoice {
@@ -156,13 +149,13 @@ fn question(turn: &TurnId, ask: AskUser) -> Result<NewAsk, Unfit> {
 }
 
 fn deeds(turn: &TurnId, requests: Requests) -> Result<Vec<Deed>, Unfit> {
-    let new_turn = |what: &str, index| TurnId::new(name(turn, what, index)).map_err(unfit);
+    let new_turn = |what: &str, index| TurnId::new(name(turn.as_str(), what, index)).map_err(unfit);
     let title = |title: String| Title::new(title).map_err(unfit);
     let mut opened = BTreeMap::new();
     let mut deeds = Vec::new();
     // A thread is there before something is done with it, and has its model before it has work.
     for (index, open) in requests.open_thread.into_iter().enumerate() {
-        let thread = ThreadId::new(name(turn, "thread", index)).map_err(unfit)?;
+        let thread = ThreadId::new(name(turn.as_str(), "thread", index)).map_err(unfit)?;
         opened.insert(open.local_id, thread.clone());
         deeds.push(Deed::Open {
             thread,

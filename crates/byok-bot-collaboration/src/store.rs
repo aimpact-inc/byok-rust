@@ -8,15 +8,15 @@
 //! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
 //! a turn ends together with its run.
 
-mod rows;
+pub(crate) mod rows;
 
-pub use rows::Find;
+pub use rows::{Find, NEWEST_FIRST};
 
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
-    Decision, Deed, Effect, Failure, Kind, Limits, Live, Message, Mode, NewAsk, Offer, OnCard,
-    OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal, Reply,
-    Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn,
+    Decision, Deed, Effect, Failure, Full, Kind, Limits, Live, Message, Mode, NewAsk, Offer,
+    OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal,
+    Reply, Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn,
     TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
@@ -30,7 +30,10 @@ use byok_store::runs::{
 };
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::offer::Offer as WireOffer;
-use rows::{Begin, Outgoing, Record, Rows, Work, change, decode, rule_key, times};
+use rows::{
+    Begin, Freeing, Outgoing, Record, Rows, Work, change, decode, room_of, room_of_home, rule_key,
+    times,
+};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
@@ -252,6 +255,8 @@ pub struct Start {
     pub wait: u64,
     /// See [`Call::basis`].
     pub basis: Vec<RowCheck>,
+    /// Rows of the caller that are written when the run starts.
+    pub beside: Vec<RowChange>,
 }
 
 impl Start {
@@ -264,8 +269,18 @@ impl Start {
 pub enum Started {
     /// The run of this call exists.
     Run,
-    /// The thread changed instead: its turn is blocked or waits for a slot, or its Bot stopped.
+    /// No slot is free. The thread is not due any more, and [`Bots::rooms`] tells when there may be
+    /// one again.
+    Waits(Full),
+    /// The thread changed instead: its turn is blocked, or its Bot stopped.
     Nothing,
+}
+
+/// There may be a free slot for threads that wait for one.
+#[derive(Debug)]
+pub struct Freed {
+    pub row: WakingRow,
+    revision: u64,
 }
 
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
@@ -350,7 +365,11 @@ impl Bots {
         self.runs.store()
     }
 
-    async fn get<T: Record>(&self, tenant: &TenantId, key: &str) -> Result<Option<T>, StoreError> {
+    pub(crate) async fn get<T: Record>(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+    ) -> Result<Option<T>, StoreError> {
         let row = self.store().load_row(tenant, T::AREA, key).await?;
         row.map(|row| decode(&row.value)).transpose()
     }
@@ -433,7 +452,16 @@ impl Bots {
         after: Option<&(u64, ThreadId)>,
         limit: u32,
     ) -> Result<Vec<(u64, ThreadId)>, StoreError> {
-        let (index, group) = what.index();
+        self.threads(tenant, what.index(), after, limit).await
+    }
+
+    async fn threads(
+        &self,
+        tenant: &TenantId,
+        (index, group): (&str, &str),
+        after: Option<&(u64, ThreadId)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, ThreadId)>, StoreError> {
         let after = after.map(|(at, thread)| (*at, thread.to_string()));
         let found = self
             .store()
@@ -447,7 +475,8 @@ impl Bots {
     }
 
     /// Threads of all tenants with something whose time has come, by that time. The key of a row is
-    /// the id of the thread. It is one of three things: a card ([`Thread::card_due_at`], for
+    /// the id of the thread. It is one of four things: its next turn can start ([`Thread::next`], for
+    /// [`Self::start`]), a card ([`Thread::card_due_at`], for
     /// [`Intent::ExpireCard`]), a question ([`Thread::question_due_at`], for
     /// [`Intent::ExpireQuestion`]) or the thread itself ([`Thread::closes_at`], for
     /// [`Intent::CloseIdleThread`]). A thread stays here until it is done or [`Self::postpone`] is
@@ -539,6 +568,53 @@ impl Bots {
         }
     }
 
+    /// Slots of all tenants that came free while threads waited for them.
+    pub async fn rooms(
+        &self,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<Freed>, StoreError> {
+        let mut rooms = Vec::new();
+        let area = Freeing::AREA;
+        for row in self
+            .store()
+            .waking_rows(area, u64::MAX, after, limit)
+            .await?
+        {
+            let found = self.store().load_row(&row.tenant, area, &row.key).await?;
+            rooms.extend(found.map(|found| Freed {
+                row,
+                revision: found.revision,
+            }));
+        }
+        Ok(rooms)
+    }
+
+    /// Threads that wait for a slot. The one that waits longest is first.
+    pub async fn waiting(
+        &self,
+        freed: &Freed,
+        after: Option<&(u64, ThreadId)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, ThreadId)>, StoreError> {
+        let of = (rows::WAITS, freed.row.key.as_str());
+        self.threads(&freed.row.tenant, of, after, limit).await
+    }
+
+    /// Notes that a [`Self::start`] of the waiting threads was tried, up to one that still waits
+    /// for this. A slot that came free since then is not forgotten.
+    pub async fn used(&self, freed: &Freed) -> Result<(), StoreError> {
+        let room = Freeing {
+            key: freed.row.key.clone(),
+            freed_at: None,
+        };
+        let row = change(&room, Some(freed.revision))?;
+        match write_rows(self.store(), &freed.row.tenant, Vec::new(), vec![row]).await {
+            Ok(()) | Err(StoreError::Conflict) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
         let request = call.request.as_ref();
         self.commit(
@@ -609,7 +685,7 @@ impl Bots {
     }
 
     /// Starts the next turn of a thread in the commit that submits its run. A refusal writes
-    /// nothing, so a turn without room takes no slot and stays in [`Self::find`]. `offer` makes the
+    /// nothing, and a turn without room takes no slot and stays in [`Self::find`]. `offer` makes the
     /// content of the run, once it is certain which session the run gets.
     pub async fn start(
         &self,
@@ -680,13 +756,28 @@ impl Bots {
                 },
                 limits: &start.limits,
             };
-            let Decision::Commit {
-                rows: changed,
-                effects,
-                ..
-            } = decide(command, now)?
-            else {
-                return Ok(Started::Nothing);
+            let (changed, effects) = match decide(command, now) {
+                Ok(Decision::Commit { rows, effects, .. }) => (rows, effects),
+                Ok(Decision::Unchanged(_)) => return Ok(Started::Nothing),
+                Err(Refusal::NoSlot(full)) => {
+                    // Whoever frees a slot writes one of these rows, so he sees this thread, or
+                    // this commit fails.
+                    rows.replace(&device)?;
+                    let room = match full {
+                        Full::Device => room_of(device.of()),
+                        Full::Bot => {
+                            rows.replace(&workers)?;
+                            room_of(workers.of())
+                        }
+                        Full::Home => room_of_home(&submission),
+                    };
+                    rows.wait(&thread, room, next.since)?;
+                    if self.write(tenant, rows.finish(&[])).await? {
+                        return Ok(Started::Waits(full));
+                    }
+                    continue;
+                }
+                Err(refusal) => return Err(refusal.into()),
             };
             let Some(begin) = rows.decided(changed, effects, now)? else {
                 if self.write(tenant, rows.finish(&start.basis)).await? {
@@ -696,6 +787,7 @@ impl Bots {
             };
             let offer = offer(&begin.session)?;
             rows.put(&begin.work(&thread, &start.owner))?;
+            rows.add(start.beside.clone());
             let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
             let step = Step::Submit(Box::new(new_run(submission, offer)));
             match self.runs.apply(tenant, step, now, &join).await {
@@ -1233,8 +1325,15 @@ impl Follow<'_> {
         if let Some((run, of)) = of_thread {
             work = self.turn(&mut rows, run, &of).await?;
         }
-        for run in others {
+        for run in &others {
             hold(&mut rows, run).await?;
+        }
+        if change.runs.iter().any(|run| run.conclusion().is_some()) {
+            let homes = others
+                .iter()
+                .filter(|run| run.conclusion().is_some())
+                .map(|run| room_of_home(run.submission()));
+            rows.tell_waiting(homes.collect(), self.step.now).await?;
         }
         Ok(Added {
             work,
@@ -1340,8 +1439,9 @@ async fn hold(rows: &mut Rows<'_>, run: &Run) -> Result<(), Error> {
     } else {
         slots.take(run.id().clone(), usize::MAX)
     };
+    // The end always writes the row, see `Rows::wait`.
     match next {
-        Some(next) if next != slots => Ok(rows.replace(&next)?),
+        Some(next) if next != slots || run.conclusion().is_some() => Ok(rows.replace(&next)?),
         Some(_) | None => Ok(()),
     }
 }

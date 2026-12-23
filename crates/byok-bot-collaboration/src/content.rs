@@ -331,3 +331,14 @@ fn digest(parts: &[String]) -> String {
     let digest = Sha256::digest(data(&parts));
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// The name of something new that comes from `of`. The same place gets the same name again.
+pub(crate) fn name(of: &str, what: &str, index: usize) -> String {
+    let mut name = digest(&[of.into(), what.into(), index.to_string()]);
+    name.truncate(32);
+    name
+}
+
+pub(crate) fn digest_of(value: &impl Serialize) -> String {
+    digest(&[data(value)])
+}

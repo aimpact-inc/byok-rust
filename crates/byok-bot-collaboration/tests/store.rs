@@ -16,7 +16,6 @@ use byok_host::runs::{self, Added, Alone, Followed, Follower, Runs, Work as NewR
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
 use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked};
 use byok_store::runs::{RowChange, RowCheck, RunError, RunStore, Step};
 use byok_store::testing::{self, Meter, Work, dump};
 use byok_store::{Applied, AttemptStore, SqliteStore, StoreError};
@@ -25,6 +24,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use support::NoBlobs;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
@@ -139,30 +139,6 @@ impl Host {
     }
 }
 
-/// No offer of these tests names a blob.
-struct NoBlobs;
-
-#[async_trait]
-impl BlobStore for NoBlobs {
-    async fn stage(&self, _: &TenantId, _: BlobId, _: u64) -> Result<Box<dyn Stage>, BlobError> {
-        unreachable!()
-    }
-
-    async fn size(&self, _: &TenantId, _: BlobId) -> Result<Option<u64>, BlobError> {
-        unreachable!()
-    }
-
-    async fn load(
-        &self,
-        _: &TenantId,
-        _: BlobId,
-        _: u64,
-        _: usize,
-    ) -> Result<Option<Unchecked>, BlobError> {
-        unreachable!()
-    }
-}
-
 /// None of these tests is about a loss of power, so the disk may be slow.
 async fn open(path: &Path) -> (Arc<SqliteStore>, Host) {
     let store = Arc::new(SqliteStore::open(path).unwrap());
@@ -231,6 +207,7 @@ fn start(of: &str, next: &str, run: &str) -> Start {
         limits: Limits::DEFAULT,
         wait: WAIT,
         basis: Vec::new(),
+        beside: Vec::new(),
     }
 }
 
@@ -857,28 +834,40 @@ fn cancelled(id: &str) -> Step {
 async fn the_main_thread_waits_in_its_thread_while_another_run_writes_in_the_home() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);
-    let (_, bots) = open(&path).await;
+    let (store, bots) = open(&path).await;
     let what = [create(), Do::Call(None, send("main", "t1"))];
     for what in what {
         act(&bots, what, 0).await.unwrap();
     }
     bots.step(writer("other"), None, 1).await.unwrap();
 
-    let before = dump(&path);
+    let slots = async || {
+        let row = store
+            .load_row(&tenant(), "bot.slots", "device/device")
+            .await;
+        row.unwrap().unwrap().value
+    };
+    let before = slots().await;
     let first = start("main", "t1", "r1");
-    let refused = begin(&bots, &first, 2).await;
-    let no_home = matches!(refused, Err(Error::Refused(Refusal::NoSlot(Full::Home))));
-    assert!(no_home, "{refused:?}");
-    // It takes no slot, has no run and does not show as working.
-    assert_eq!(dump(&path), before);
+    let waits = begin(&bots, &first, 2).await.unwrap();
+    assert_eq!(waits, Started::Waits(Full::Home));
+    // It takes no slot, has no run and does not show as working. Nobody tries again before
+    // something changes.
+    assert_eq!(slots().await, before);
+    let run = store.load_run(&tenant(), &run_id("r1")).await;
+    assert_eq!(run.unwrap(), None);
+    assert_eq!(bots.due(u64::MAX, None, 9).await.unwrap(), []);
+    assert!(bots.rooms(None, 9).await.unwrap().is_empty());
     let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
     let status = main.unwrap().status(&Live::default());
     assert!(matches!(status, Status::Waiting { .. }), "{status:?}");
 
     bots.step(cancelled("other"), None, 3).await.unwrap();
-    let bot = bot();
-    let ready = bots.find(&tenant(), Find::ReadyMain(&bot), None, 1).await;
-    assert_eq!(ready.unwrap(), [(0, thread("main"))]);
+    let rooms = bots.rooms(None, 9).await.unwrap();
+    let waiting = bots.waiting(&rooms[0], None, 9).await;
+    assert_eq!(waiting.unwrap(), [(0, thread("main"))]);
+    bots.used(&rooms[0]).await.unwrap();
+    assert!(bots.rooms(None, 9).await.unwrap().is_empty());
     assert_eq!(begin(&bots, &first, 4).await.unwrap(), Started::Run);
 }
 
@@ -895,12 +884,31 @@ async fn a_run_of_a_product_takes_room_of_its_device_until_it_ends() {
     // This one waits behind the other one and needs no room yet.
     bots.step(writer("next"), None, 1).await.unwrap();
     for ends in ["other", "next"] {
-        let refused = begin(&bots, &first, 2).await;
-        let full = matches!(refused, Err(Error::Refused(Refusal::NoSlot(Full::Device))));
-        assert!(full, "{refused:?}");
+        let waits = begin(&bots, &first, 2).await.unwrap();
+        assert_eq!(waits, Started::Waits(Full::Device));
         bots.step(cancelled(ends), None, 3).await.unwrap();
     }
     assert_eq!(begin(&bots, &first, 4).await.unwrap(), Started::Run);
+}
+
+#[tokio::test]
+async fn a_slot_that_comes_free_while_a_thread_begins_to_wait_is_not_missed() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    bots.step(writer("other"), None, 1).await.unwrap();
+    let first = Start {
+        device_limit: 2,
+        ..start("work", "t1", "r1")
+    };
+    let mut waiters = JoinSet::new();
+    let (_, other) = open(&path).await;
+    waiters.spawn(async move { begin(&other, &first, 2).await.unwrap() });
+    bots.step(cancelled("other"), None, 2).await.unwrap();
+    let started = waiters.join_next().await.unwrap().unwrap();
+    // Either it saw the free slot, or somebody will tell it.
+    let told = !bots.rooms(None, 9).await.unwrap().is_empty();
+    assert_eq!(told, started == Started::Waits(Full::Device), "{started:?}");
 }
 
 /// Starts a turn while another connection does something between the reads and the commit: the
@@ -947,8 +955,7 @@ async fn a_main_thread_that_another_writer_outruns_never_waits_as_a_run() {
         })
     });
     let lost = lost.await;
-    let no_home = matches!(lost, Err(Error::Refused(Refusal::NoSlot(Full::Home))));
-    assert!(no_home, "{lost:?}");
+    assert_eq!(lost.unwrap(), Started::Waits(Full::Home));
     let run = store.load_run(&tenant(), &run_id("r1")).await;
     assert_eq!(run.unwrap(), None);
     let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
@@ -1025,7 +1032,7 @@ async fn concurrent_starts_share_the_slots_of_a_device() {
     for result in starts.join_all().await {
         match result {
             Ok(Started::Run) => started += 1,
-            Err(Error::Refused(Refusal::NoSlot(Full::Device))) => {}
+            Ok(Started::Waits(Full::Device)) => {}
             other => panic!("{other:?}"),
         }
     }

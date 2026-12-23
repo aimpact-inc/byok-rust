@@ -7,6 +7,7 @@ use crate::rules::{
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::Added;
+use byok_kernel::run::Submission;
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
@@ -14,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) trait Record: Serialize + DeserializeOwned {
+pub(crate) trait Record: Serialize + DeserializeOwned {
     const AREA: &'static str;
 
     fn key(&self) -> String;
@@ -83,6 +84,9 @@ pub enum Find<'a> {
     WithWork(&'a BotId),
     /// Threads of a Bot that count for [`ACTIVE_THREADS_MAX`].
     Active(&'a BotId),
+    /// Open threads of a Bot beside the main one. The one that changed last is first, and its
+    /// number says when: [`NEWEST_FIRST`] minus the time.
+    Open(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -92,8 +96,11 @@ pub enum Find<'a> {
     Acting,
 }
 
+/// A store keeps times as signed numbers.
+pub const NEWEST_FIRST: u64 = i64::MAX as u64;
+
 impl Find<'_> {
-    pub(super) fn index(&self) -> (&'static str, &str) {
+    pub(crate) fn index(&self) -> (&'static str, &str) {
         match self {
             Self::ReadyMain(bot) => ("ready.main", bot.as_str()),
             Self::Ready(bot, Lane::Foreground) => ("ready.foreground", bot.as_str()),
@@ -102,6 +109,7 @@ impl Find<'_> {
             Self::BlockedBy(root) => ("blocked_by", root.as_str()),
             Self::WithWork(bot) => ("with_work", bot.as_str()),
             Self::Active(bot) => ("active", bot.as_str()),
+            Self::Open(bot) => ("open", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -149,6 +157,10 @@ impl Record for Thread {
                 }
             }
         }
+        if self.is_open() && !self.is_main() {
+            let changed = self.last().map_or(self.created_at(), |last| last.at);
+            places.push(Find::Open(bot).at(NEWEST_FIRST.saturating_sub(changed)));
+        }
         if self.is_active() {
             places.push(Find::Active(bot).at(self.created_at()));
         }
@@ -182,12 +194,51 @@ impl Record for Thread {
 
 /// When something may have to happen to a thread although nobody asks for it.
 pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
+    let ready = thread.next().filter(|next| next.block.is_none());
+    deadlines(thread).chain(ready.map(|next| next.since))
+}
+
+/// The same without the start of the next turn.
+fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
     let times = [
         thread.may_close_at(),
         thread.card_due_at(),
         thread.question_due_at(),
     ];
     times.into_iter().flatten()
+}
+
+/// Threads that wait for a slot, by what they wait for. It stands beside [`Record::places`] until
+/// the thread changes.
+pub(super) const WAITS: &str = "waits";
+
+/// A slot came free, and there are threads that wait for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Freeing {
+    /// See [`WAITS`].
+    pub key: String,
+    pub freed_at: Option<u64>,
+}
+
+impl Record for Freeing {
+    const AREA: &'static str = "bot.freed";
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.freed_at
+    }
+}
+
+pub(super) fn room_of(slots: &SlotsOf) -> String {
+    slots_key(slots)
+}
+
+/// The home that this run writes in.
+pub(super) fn room_of_home(run: &Submission) -> String {
+    format!("home/{}/{}", run.installation, run.agent)
 }
 
 impl Record for Card {
@@ -305,11 +356,11 @@ fn slots_key(of: &SlotsOf) -> String {
     }
 }
 
-pub(super) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
+pub(crate) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
     serde_json::from_str(body).map_err(|error| StoreError::Backend(error.into()))
 }
 
-pub(super) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
+pub(crate) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
     Ok(RowChange {
         area: T::AREA.into(),
         key: value.key(),
@@ -441,6 +492,38 @@ impl<'a> Rows<'a> {
         self.written
             .retain(|row| row.area != T::AREA || row.key != key);
         self.written.push(change(value, expected)?);
+        Ok(())
+    }
+
+    /// Lets a thread wait for a slot, without a time at which to try again.
+    pub fn wait(&mut self, thread: &Thread, room: String, since: u64) -> Result<(), StoreError> {
+        self.replace(thread)?;
+        if let Some(row) = self.written.last_mut() {
+            row.wake = deadlines(thread).min();
+            row.places.push(Place {
+                index: WAITS.into(),
+                group: room,
+                at: since,
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes for the threads that wait that there may be a slot now: in one of the rows of
+    /// [`Slots`] that this command wrote, or in one of these homes. The cost does not depend on
+    /// how many threads wait.
+    pub async fn tell_waiting(&mut self, homes: Vec<String>, now: u64) -> Result<(), StoreError> {
+        let slots = self.written.iter().filter(|row| row.area == Slots::AREA);
+        let rooms: Vec<String> = slots.map(|row| row.key.clone()).chain(homes).collect();
+        for key in rooms {
+            let area = Thread::AREA;
+            let first = self.store.places(self.tenant, area, WAITS, &key, None, 1);
+            if !first.await?.is_empty() {
+                self.read::<Freeing>(&key).await?;
+                let freed_at = Some(now);
+                self.replace(&Freeing { key, freed_at })?;
+            }
+        }
         Ok(())
     }
 

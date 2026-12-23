@@ -1,5 +1,9 @@
-//! An offer of a product.
+//! An offer of a product, and a store of blobs that it does not need.
+#![allow(dead_code)] // Each test binary uses its own part.
 
+use async_trait::async_trait;
+use byok_kernel::TenantId;
+use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked};
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::json;
@@ -33,4 +37,28 @@ pub fn offer(instruction: &str, model: &str, policy: &str) -> Offer {
         panic!()
     };
     *offer
+}
+
+/// No offer of these tests names a blob.
+pub struct NoBlobs;
+
+#[async_trait]
+impl BlobStore for NoBlobs {
+    async fn stage(&self, _: &TenantId, _: BlobId, _: u64) -> Result<Box<dyn Stage>, BlobError> {
+        unreachable!()
+    }
+
+    async fn size(&self, _: &TenantId, _: BlobId) -> Result<Option<u64>, BlobError> {
+        unreachable!()
+    }
+
+    async fn load(
+        &self,
+        _: &TenantId,
+        _: BlobId,
+        _: u64,
+        _: usize,
+    ) -> Result<Option<Unchecked>, BlobError> {
+        unreachable!()
+    }
 }
