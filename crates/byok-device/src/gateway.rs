@@ -43,6 +43,9 @@ pub struct Definition {
     pub input_schema: Box<RawValue>,
     /// Agents may run such a tool side by side with others.
     pub only_reads: bool,
+    /// It destroys nothing, and it reaches nothing outside this device and its product. When the user of
+    /// Codex wants to be asked, Codex refuses a tool that neither says this nor only reads.
+    pub is_harmless: bool,
 }
 
 /// The tools of one MCP server. A device or a product implements it.
@@ -50,6 +53,12 @@ pub struct Definition {
 pub trait Tools: Send + Sync {
     /// Read once for each session.
     fn definitions(&self) -> Vec<Definition>;
+
+    /// Whether a call without arguments is refused. Any other tool gets `{}`, because Codex leaves
+    /// them out when the model writes an empty text.
+    fn needs_arguments(&self) -> bool {
+        false
+    }
 
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
     /// compared it with the schema. The model reads both texts, `Err` as a failure.

@@ -1255,10 +1255,14 @@ fn send_one(
     let digest = |input: &Value| input["request"].to_string();
     let receipt = (!known.is_null()).then(|| Receipt {
         key: text(&input["key"]).to_owned(),
-        digest: digest(known),
-        reply: Reply::Turn(turn_id(
-            known["batchId"].as_str().unwrap_or(text(&input["id"])),
-        )),
+        answer: Some(Answer {
+            digest: digest(known),
+            reply: Reply::Turn(turn_id(
+                known["batchId"].as_str().unwrap_or(text(&input["id"])),
+            )),
+            at: now,
+            look_at: now + 1,
+        }),
     });
     let request = Request {
         key: text(&input["key"]),

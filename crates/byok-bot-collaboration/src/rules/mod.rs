@@ -13,6 +13,7 @@ mod budget;
 mod card;
 mod deed;
 mod question;
+mod retention;
 mod rule;
 mod slots;
 mod thread;
@@ -34,6 +35,7 @@ pub use question::{
     AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
     QuestionEnd, QuestionEnding,
 };
+pub use retention::{Answer, Receipt};
 pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
@@ -392,6 +394,9 @@ pub enum Refusal {
     AlwaysAsk,
     #[error("the request was already used for something else")]
     RequestReused,
+    /// It was carried out. See [`Receipt::forget`].
+    #[error("the request is so old that its answer is forgotten")]
+    RequestExpired,
     /// The caller loaded a row that the command is not about.
     #[error("the rows do not belong together")]
     WrongRow,
@@ -408,13 +413,6 @@ pub struct Request<'a> {
     pub receipt: Option<&'a Receipt>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Receipt {
-    pub key: String,
-    pub digest: String,
-    pub reply: Reply,
-}
-
 /// Decides a request that may arrive more than once. A refusal leaves no receipt, so the same
 /// request can succeed later.
 pub fn decide_once(
@@ -426,10 +424,11 @@ pub fn decide_once(
         if receipt.key != request.key {
             return Err(Refusal::WrongRow);
         }
-        if receipt.digest != request.digest {
+        let answer = receipt.answer.as_ref().ok_or(Refusal::RequestExpired)?;
+        if answer.digest != request.digest {
             return Err(Refusal::RequestReused);
         }
-        return Ok(Decision::Unchanged(receipt.reply.clone()));
+        return Ok(Decision::Unchanged(answer.reply.clone()));
     }
     let (mut rows, effects, reply) = match decide(command, now)? {
         Decision::Commit {
@@ -439,15 +438,13 @@ pub fn decide_once(
         } => (rows, effects, reply),
         Decision::Unchanged(reply) => (Vec::new(), Vec::new(), reply),
     };
-    rows.push(Row::Receipt(Receipt {
-        key: request.key.to_owned(),
-        digest: request.digest.to_owned(),
-        reply: match &reply {
-            // A repeated request must not carry out the action again.
-            Reply::Act { .. } => Reply::Done,
-            Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
-        },
-    }));
+    let again = match &reply {
+        // A repeated request must not carry out the action again.
+        Reply::Act { .. } => Reply::Done,
+        Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
+    };
+    let receipt = Receipt::new(request.key, request.digest, again, now);
+    rows.push(Row::Receipt(receipt));
     Ok(Decision::Commit {
         rows,
         effects,

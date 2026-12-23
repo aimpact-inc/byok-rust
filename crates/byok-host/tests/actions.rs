@@ -12,7 +12,7 @@ use byok_host::extensions::{
 use byok_host::http::{Environment, Failure};
 use byok_kernel::TenantId;
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
-use byok_store::runs::{RowChange, RunStore};
+use byok_store::runs::{RowChange, RowCheck, RunStore, write_rows};
 use byok_store::{SqliteStore, StoreError, Versioned};
 use std::fs::{self, OpenOptions};
 use std::future::pending;
@@ -210,7 +210,9 @@ impl Host {
 
     async fn start(&self) -> Result<Progress, StartError> {
         let request = request(&self.actions.registry);
-        self.actions.start(&tenant(), request, acting()).await
+        self.actions
+            .start(&tenant(), request, acting(), vec![])
+            .await
     }
 
     async fn shown(&self) -> String {
@@ -258,7 +260,7 @@ async fn an_action_whose_answer_was_lost_is_found_and_not_repeated() {
 
     let mut other = request(&host.actions.registry);
     other.input = r#"{"text":"Something else."}"#.into();
-    let reused = host.actions.start(&tenant(), other, vec![]).await;
+    let reused = host.actions.start(&tenant(), other, vec![], vec![]).await;
     assert!(matches!(reused, Err(StartError::KeyReused)), "{reused:?}");
 }
 
@@ -364,11 +366,14 @@ async fn an_approval_holds_only_for_what_was_approved() {
     let mut host = Host::new(Line::Mute, 1);
     let approved = request(&host.actions.registry);
     host.offer(Line::Mute, 1, "Sends a message to everybody.");
-    let started = host.actions.start(&tenant(), approved, acting()).await;
+    let started = host
+        .actions
+        .start(&tenant(), approved, acting(), vec![])
+        .await;
     assert!(matches!(started, Err(StartError::ContractChanged)));
     let mut gone = request(&host.actions.registry);
     gone.action = "crm/gone".into();
-    let started = host.actions.start(&tenant(), gone, acting()).await;
+    let started = host.actions.start(&tenant(), gone, acting(), vec![]).await;
     assert!(matches!(started, Err(StartError::NotOffered(_))));
     assert_eq!((host.sent(), host.shown().await), (0, String::new()));
 
@@ -388,12 +393,51 @@ async fn an_asker_that_changed_its_mind_sends_nothing() {
     let host = Host::new(Line::Good, 0);
     let rows = vec![card(Some(1), "acting".into())];
     let request = request(&host.actions.registry);
-    let started = host.actions.start(&tenant(), request, rows).await;
+    let started = host.actions.start(&tenant(), request, rows, vec![]).await;
     assert!(matches!(
         started,
         Err(StartError::Store(StoreError::Conflict))
     ));
     assert_eq!(host.sent(), 0);
+}
+
+#[tokio::test]
+async fn a_rule_that_was_taken_back_starts_nothing() {
+    let host = Host::new(Line::Good, 0);
+    let write = async |expected, body: &str| {
+        let rule = RowChange {
+            key: "rule".into(),
+            ..card(expected, body.into())
+        };
+        let written = write_rows(&host.store, &tenant(), vec![], vec![rule]).await;
+        written.unwrap();
+    };
+    let start = async |revision| {
+        let rule = RowCheck {
+            area: "cards".into(),
+            key: "rule".into(),
+            revision,
+        };
+        let (tenant, request) = (tenant(), request(&host.actions.registry));
+        let started = host.actions.start(&tenant, request, acting(), vec![rule]);
+        started.await
+    };
+    write(None, "allowed").await;
+    write(Some(1), "taken back").await;
+    let refused = start(1).await;
+    assert!(matches!(
+        refused,
+        Err(StartError::Store(StoreError::Conflict))
+    ));
+    assert_eq!((host.sent(), host.shown().await), (0, String::new()));
+
+    write(Some(2), "allowed again").await;
+    let ended = start(3).await.unwrap();
+    assert!(matches!(ended, Progress::Ended(Ending::Done { .. })));
+    // It has started, so what became of the rule since then does not matter.
+    write(Some(3), "taken back").await;
+    assert_eq!(start(3).await.unwrap(), ended);
+    assert_eq!(host.sent(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -402,7 +446,7 @@ async fn concurrent_requests_send_once() {
     host.actions.asker = Arc::new(Nobody);
     let start = |_| {
         let (actions, request) = (host.actions.clone(), request(&host.actions.registry));
-        tokio::spawn(async move { actions.start(&tenant(), request, vec![]).await })
+        tokio::spawn(async move { actions.start(&tenant(), request, vec![], vec![]).await })
     };
     let starts: Vec<_> = (0..8).map(start).collect();
     for start in starts {
@@ -589,7 +633,7 @@ async fn host() {
         environment: Arc::new(RealTime),
         asker: Arc::new(Cards::new(store)),
     };
-    let started = actions.start(&tenant(), request, acting()).await;
+    let started = actions.start(&tenant(), request, acting(), vec![]).await;
     started.unwrap();
     while actions.next_wake().await.unwrap().is_some() {
         assert!(actions.advance().await.unwrap().is_empty());

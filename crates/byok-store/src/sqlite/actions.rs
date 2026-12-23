@@ -1,4 +1,4 @@
-use super::runs::{one, put_row};
+use super::runs::{check_row, one, put_row};
 use super::{SqliteStore, backend};
 use crate::actions::{ActionChange, ActionStore, DueAction};
 use crate::{StoreError, Versioned};
@@ -18,6 +18,7 @@ fn write(
         body,
         wake,
         rows,
+        checks,
     } = change;
     one(match expected {
         None => transaction.execute(
@@ -31,6 +32,9 @@ fn write(
             params![tenant, key, wake, body, expected],
         )?,
     })?;
+    for row in checks {
+        check_row(&transaction, tenant, row)?;
+    }
     for row in rows {
         put_row(&transaction, tenant, row)?;
     }
