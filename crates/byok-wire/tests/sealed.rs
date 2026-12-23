@@ -28,7 +28,7 @@ use byok_wire::sealed::{
 use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::sealed::{
-    Ciphertext, ContentMac, PaddedLength, SealedCategory, SealedChainHead, SealedFields,
+    Ciphertext, ContentMac, PaddedLength, SealedCategories, SealedCategory, SealedChainHead, SealedFields,
     SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
 };
 use byok_wire::v9::{Int, Positive};
@@ -464,6 +464,9 @@ fn a_long_content_travels_as_a_blob() {
     assert!(matches!(seal(over, over), Err(SealError::TooLarge)));
     let empty = sealer.seal(&Object::default(), max, &mut SeededRng(2, 0));
     assert_eq!(empty, Err(SealError::Content));
+    let categories = vec![SealedCategory::TaskInput, SealedCategory::TaskOutput];
+    let listed = SealedCategories::new(categories.clone()).unwrap();
+    assert_eq!(listed.as_slice(), categories);
     // The receiver parses 130 levels. The content is the first of them.
     let nested = |levels| {
         let value = (1..levels).fold(Json::Null, |inner, _| Json::Array(vec![inner]));

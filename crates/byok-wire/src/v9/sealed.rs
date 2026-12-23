@@ -265,6 +265,11 @@ impl SealedCategories {
         List::new(categories).map(Self)
     }
 
+    /// In canonical order.
+    pub fn as_slice(&self) -> &[SealedCategory] {
+        &self.0
+    }
+
     pub fn contains(&self, category: SealedCategory) -> bool {
         self.0.contains(&category)
     }
