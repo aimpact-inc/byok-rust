@@ -35,8 +35,9 @@ const HELPER: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 const START: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/start.sh");
 /// The key that the agent finds in its own configuration.
 const OWN_KEY: &str = "sk-own-0000000000000000";
-/// Includes the start of a program that the system has not seen before.
-const LONG: Duration = Duration::from_secs(120);
+/// Includes the start of a program that the system has not seen before. Claude Code writes such a
+/// script into each new home, and a busy macOS held its first run for more than two minutes.
+const LONG: Duration = Duration::from_secs(300);
 
 /// What a test must know about an agent.
 struct Agent {
@@ -101,6 +102,7 @@ const CLAUDE: Agent = Agent {
             ("CLAUDE_CODE_MAX_RETRIES", "0".into()),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
             ("DISABLE_AUTOUPDATER", "1".into()),
+            ("BASH_DEFAULT_TIMEOUT_MS", LONG.as_millis().to_string()),
         ] {
             launch.env.insert(name.into(), value.into());
         }
