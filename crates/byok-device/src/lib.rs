@@ -1,6 +1,7 @@
 //! One installation of a product on a machine.
 
 pub mod admission;
+pub mod blobs;
 pub mod connection;
 pub mod environment;
 pub mod executions;

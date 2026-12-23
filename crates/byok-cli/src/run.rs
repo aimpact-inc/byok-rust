@@ -227,7 +227,8 @@ async fn begin(
     let candidates = candidates(known, &options.agents)?;
     let names: Vec<_> = candidates.iter().map(id).collect();
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(Runtimes::new(candidates, providers), env, false);
+    let runtimes = Runtimes::new(candidates, providers);
+    let admission = TaskAdmission::new(runtimes, env, false, transport.blobs());
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
