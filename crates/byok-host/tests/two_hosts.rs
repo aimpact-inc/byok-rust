@@ -98,6 +98,7 @@ async fn host(url: &str, stage: &Path) -> Host {
     host.app.settings = Settings {
         access_token_seconds: 3_600,
         hold_ms: 1_000,
+        ..Settings::default()
     };
     host
 }
