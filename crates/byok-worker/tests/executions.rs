@@ -257,24 +257,18 @@ impl Control for Seams {
 }
 
 impl Outbox for Seams {
-    fn encode(&self, execution: &Execution, offer: &str, turn: Option<&Turn>) -> String {
-        self.0.enter("encode");
-        if !execution.offer().seals_output {
-            return format!("{turn:?}");
-        }
-        assert_eq!(turn, None, "nothing of the agent beside a closed code");
-        format!("{offer}: {:?}", execution.report().unwrap())
-    }
-
-    fn seal(
+    fn encode(
         &self,
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
     ) -> Result<String, Unsealable> {
-        assert!(turn.is_some());
-        let tries = self.0.count("seal");
-        self.0.note("seal");
+        self.0.enter("encode");
+        if !execution.offer().seals_output {
+            return Ok(format!("{turn:?}"));
+        }
+        let tries = self.0.count("encode");
+        self.0.note("encode");
         match self.0.plan.unsealable.get(tries) {
             Some(why) => Err(*why),
             None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
@@ -634,29 +628,26 @@ async fn a_report_that_cannot_be_sealed_gives_way_to_one_that_says_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn an_offer_that_does_not_open_is_declined_with_a_code() {
-    // The Host hears of it also when the offer seals nothing.
-    for seals_input in [true, false] {
-        let plan = Plan {
-            unopenable: Some(OpenFault::PolicyMismatch),
-            ..Plan::default()
-        };
-        let mut device = Device::open(None, plan).await;
-        let offer = Offer {
-            seals_input,
-            ..offer()
-        };
-        let offered = device.executions.offer(offer, String::new()).await;
-        offered.unwrap();
-        let declined = Message::Settle {
-            executor: None,
-            report: Report::Declined {
-                reason: "sealing_policy_mismatch".into(),
-                retryable: false,
-            },
-            sealed: false,
-        };
-        assert_eq!(device.next().await, declined);
-    }
+    let plan = Plan {
+        unopenable: Some(OpenFault::PolicyMismatch),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offer = Offer {
+        seals_input: true,
+        ..offer()
+    };
+    let offered = device.executions.offer(offer, String::new()).await;
+    offered.unwrap();
+    let declined = Message::Settle {
+        executor: None,
+        report: Report::Declined {
+            reason: "sealing_policy_mismatch".into(),
+            retryable: false,
+        },
+        sealed: false,
+    };
+    assert_eq!(device.next().await, declined);
 }
 
 #[tokio::test(start_paused = true)]

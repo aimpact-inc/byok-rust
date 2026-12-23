@@ -155,7 +155,7 @@ pub enum OpenFault {
 }
 
 impl OpenFault {
-    pub fn code(self) -> &'static str {
+    fn code(self) -> &'static str {
         match self {
             Self::KeyUnavailable => SEALED_KEY_UNAVAILABLE,
             Self::OpenFailed => "sealed_open_failed",
@@ -689,12 +689,6 @@ impl Ending {
 
     pub fn open(&self) -> Open {
         self.open
-    }
-
-    /// Whether the report has to leave the device sealed. In an execution that seals its output, a
-    /// report that is not sealed is a closed code.
-    pub fn is_sealed(&self) -> bool {
-        self.sealed
     }
 
     /// A cancellation tells the coordinator that the work stopped, so it waits for the proof.

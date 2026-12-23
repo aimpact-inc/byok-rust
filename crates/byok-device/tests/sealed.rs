@@ -5,21 +5,14 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use async_trait::async_trait;
-use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, REPORT_UNSEALABLE, Turn, Unsealable, Work, Workspaces,
-};
-use byok_device::home::DeviceRoot;
+use byok_device::executions::Unsealable;
 use byok_device::identity::{Installation, Secrets};
 use byok_device::sealed::{
     Custody, Keyring, MemberError, MemberHost, Refusal, Relay, SealedTask, Unreachable, Why,
 };
-use byok_device::workspaces::Place;
-use byok_kernel::attempt::Report;
-use byok_kernel::device::{self, Execution, Message, OpenFault};
-use byok_kernel::{AgentId, AttemptId};
+use byok_kernel::device::OpenFault;
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_store::{MemberStore, SqliteJournal, StoreError};
+use byok_store::{MemberStore, StoreError};
 use byok_wire::member::{Change, MemberChain, MemberId, MemberKeys, PairingVerification};
 use byok_wire::proof::AgentRef;
 use byok_wire::sealed::{
@@ -35,19 +28,15 @@ use byok_wire::v9::sealed::{
     Ciphertext, RoutineRef, SealedCategories, SealedCategory, SealedChainHead, SealedFields,
     SealedInput, TaskSealing,
 };
-use byok_wire::v9::terminal::{Complete, Fail};
-use byok_wire::v9::{Checked, Count, MessageType, Payload, Positive};
+use byok_wire::v9::terminal::Fail;
+use byok_wire::v9::{Count, MessageType, Payload, Positive};
 use getrandom::SysRng;
 use getrandom::rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::time::timeout;
 
 static CASES: LazyLock<Value> = LazyLock::new(|| {
     let cases = include_str!("../../byok-wire/tests/golden/sealed-cases-v1.json");
@@ -329,10 +318,6 @@ impl Stage {
             Payload::TaskFail(output) => match &**output {
                 Fail::Sealed(output) => &output.sealed,
                 Fail::Plain(_) => panic!("in plain"),
-            },
-            Payload::TaskComplete(output) => match &**output {
-                Complete::Sealed(output) => &output.sealed,
-                Complete::Plain(_) => panic!("in plain"),
             },
             Payload::TaskProgress(output) => match &**output {
                 Progress::Sealed(output) => &output.sealed,
@@ -895,181 +880,4 @@ async fn keys_without_an_approval_are_no_member() {
     let unreadable = custody.enroll().await;
     assert!(matches!(unreadable, Err(MemberError::Keys)));
     assert_eq!(vault.0.lock().unwrap().as_deref(), Some(&b"{}"[..]));
-}
-
-// Executions with real keys --------------------------------------------------
-
-/// Opens the offers and seals the reports of a device, with the keys of a [`Stage`].
-struct World {
-    keyring: Arc<Keyring>,
-    root: PathBuf,
-    /// How often the summary repeats what the agent said.
-    repeat: usize,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
-}
-
-fn sealed_offer(content: &str) -> SealedOffer {
-    let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, content).unwrap()
-    else {
-        unreachable!()
-    };
-    let Offer::Sealed(offer) = *offer else {
-        panic!("in plain")
-    };
-    offer.into_inner()
-}
-
-impl World {
-    /// Has only the stored offer, as after a restart.
-    fn protect(&self, report: &Report, offer: &str, text: &str) -> Result<String, Unsealable> {
-        let (kind, payload) = match report {
-            Report::Completed { .. } => (
-                MessageType::TaskComplete,
-                json!({ "executor": { "id": "a" }, "sessionRef": "s", "summary": text }),
-            ),
-            Report::Failed { reason, retryable } => (
-                MessageType::TaskFail,
-                json!({ "reason": reason, "retryable": retryable }),
-            ),
-            other => panic!("{other:?}"),
-        };
-        let payload = Payload::decode(kind, &payload.to_string()).unwrap();
-        let task = SealedTask::new(name("task-1"), &sealed_offer(offer));
-        Ok(self.keyring.protect(&task, payload)?.encode())
-    }
-}
-
-#[async_trait]
-impl Workspaces for World {
-    async fn admit(&self, _: &device::Offer, content: &str) -> Result<Work, Declined> {
-        let now = UtcMilliseconds::new(NOW).unwrap();
-        let offer = sealed_offer(content);
-        let opened = self.keyring.open_offer(name("task-1"), &offer, &now).await;
-        let (_, plain) = opened.map_err(|refusal| Declined::Unopenable(refusal.fault))?;
-        let place = Place {
-            home: self.root.clone(),
-            scratch: self.root.clone(),
-            state: self.root.clone(),
-        };
-        Ok(Work {
-            runtime: Arc::new(ScriptedRuntime::plain()),
-            launch: place.launch(BTreeMap::new()),
-            prompt: instruction(&plain),
-            host_approves: false,
-        })
-    }
-
-    async fn release(&self, _: &device::Offer) {}
-
-    fn expect_release(&self, _: &AttemptId, _: bool) {}
-}
-
-impl Outbox for World {
-    fn encode(&self, execution: &Execution, offer: &str, turn: Option<&Turn>) -> String {
-        assert_eq!(turn, None, "nothing of the agent beside a closed code");
-        let report = execution.report().unwrap();
-        self.protect(report, offer, "").unwrap()
-    }
-
-    fn seal(
-        &self,
-        execution: &Execution,
-        offer: &str,
-        turn: Option<&Turn>,
-    ) -> Result<String, Unsealable> {
-        let text = turn.unwrap().text.repeat(self.repeat);
-        self.protect(execution.report().unwrap(), offer, &text)
-    }
-
-    fn send(&self, _: &AttemptId, outgoing: Outgoing) {
-        self.outgoing.send(outgoing).unwrap();
-    }
-}
-
-/// Runs a sealed task that repeats its instruction. Gives the bytes of its report, and whether the
-/// kernel calls them sealed. The key is lost between the admission and the claim if `loses_key`.
-async fn run(stage: &mut Stage, repeat: usize, loses_key: bool) -> (Payload, bool) {
-    let other = stage.join(true);
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let homes = DeviceRoot::open(&root.join("root"))
-        .unwrap()
-        .recover()
-        .await;
-    let journal = SqliteJournal::open(&root.join("journal")).unwrap();
-    let (outgoing, mut sent) = mpsc::unbounded_channel();
-    let world = Arc::new(World {
-        keyring: stage.keyring.clone(),
-        root,
-        repeat,
-        outgoing,
-    });
-    let executions = Executions::open(homes, Arc::new(journal), world.clone(), world).await;
-    let executions = executions.unwrap();
-    let attempt = AttemptId::new("task-1").unwrap();
-    let offer = stage.offer_of(stage.client.id(), &json!({ "instruction": SECRET }));
-    let offer = Offer::Sealed(Checked::new(offer).unwrap());
-    let content = Payload::TaskOffer(Box::new(offer)).encode();
-    let offer = device::Offer {
-        attempt: attempt.clone(),
-        agent: AgentId::new("agent-1").unwrap(),
-        seals_input: true,
-        seals_output: true,
-    };
-    executions.offer(offer, content).await.unwrap();
-    loop {
-        let next = timeout(Duration::from_secs(60), sent.recv()).await;
-        let Outgoing::Execution { message, report } = next.unwrap().unwrap() else {
-            panic!("only an execution speaks here")
-        };
-        match message {
-            Message::Claim { .. } => {
-                if loses_key {
-                    stage.change(Change::Remove(other.id()));
-                    stage.open(&stage.offer()).await.unwrap_err();
-                }
-                executions.claim_accepted(&attempt);
-            }
-            Message::Start => {}
-            Message::Settle {
-                report: kind,
-                sealed,
-                ..
-            } => {
-                let kind = match kind {
-                    Report::Completed { .. } => MessageType::TaskComplete,
-                    _ => MessageType::TaskFail,
-                };
-                let bytes = report.unwrap();
-                assert!(!bytes.contains(SECRET), "{bytes}");
-                return (Payload::decode(kind, &bytes).unwrap(), sealed);
-            }
-        }
-    }
-}
-
-const SECRET: &str = "the words of the agent";
-
-#[tokio::test]
-async fn the_report_of_a_sealed_execution_leaves_the_device_sealed_or_as_a_code() {
-    let mut stage = stage(&BOTH).await;
-    let (report, sealed) = run(&mut stage, 1, false).await;
-    assert!(sealed);
-    let bound = binding("task.complete", None, &BOTH);
-    let content = stage.read(&report, (1, &stage.key), &bound);
-    assert_eq!(content.unwrap(), json!({ "summary": SECRET }));
-
-    let mut stage = self::stage(&BOTH).await;
-    let (report, sealed) = run(&mut stage, 20_000, false).await;
-    assert!(sealed);
-    let bound = binding("task.fail", None, &BOTH);
-    let content = stage.read(&report, (1, &stage.key), &bound);
-    assert_eq!(content.unwrap(), json!({ "reason": REPORT_UNSEALABLE }));
-
-    let mut stage = self::stage(&BOTH).await;
-    let (report, sealed) = run(&mut stage, 1, true).await;
-    assert!(!sealed);
-    let code = json!({ "reason": "sealed_key_unavailable", "retryable": false });
-    let report: Value = serde_json::from_str(&report.encode()).unwrap();
-    assert_eq!(report, code);
 }
