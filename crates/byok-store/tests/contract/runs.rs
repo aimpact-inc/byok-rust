@@ -1,15 +1,18 @@
 //! Checks of runs and their queues. See the parent module for the rules of `open`.
 
+use super::register::register;
 use super::{claim, installation, tenant};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
+use byok_store::devices::Revocation;
 use byok_store::runs::{
     Due, Join, JoinError, Joined, RowChange, RunError, RunStore, Step, apply, execute, report,
     submit,
 };
 use byok_store::{Applied, ExecuteError, StoreError, Versioned};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinSet;
@@ -62,6 +65,7 @@ async fn offers(store: &dyn RunStore, tenant_id: &str) -> Vec<String> {
 pub async fn one_run_per_request<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     let stores = [Arc::new(open().await), Arc::new(open().await)];
     let tenant = tenant("a");
+    register(&*stores[0], &tenant, &installation()).await;
     let mut calls = JoinSet::new();
     for index in 0..16 {
         let (store, tenant) = (stores[index % 2].clone(), tenant.clone());
@@ -101,6 +105,7 @@ pub async fn one_successor<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     for round in 0..25 {
         let name = format!("tenant-{round}");
         let stores = [Arc::new(open().await), Arc::new(open().await)];
+        register(&*stores[0], &tenant(&name), &installation()).await;
         for id in ["r", "s", "t"] {
             submit(&*stores[0], &tenant(&name), submission(id), "".into(), 0)
                 .await
@@ -147,6 +152,7 @@ pub async fn one_successor<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
 pub async fn lanes<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
     let tenant = tenant("a");
+    register(&store, &tenant, &installation()).await;
     for (id, lane) in [
         ("w", None),
         ("x", None),
@@ -184,6 +190,7 @@ pub async fn lanes<S: RunStore>(open: impl AsyncFn() -> S) {
 
 pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
+    register(&store, &tenant("a"), &installation()).await;
     submit(&store, &tenant("a"), submission("r"), "".into(), 0)
         .await
         .unwrap();
@@ -201,26 +208,27 @@ pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(store.request(&foreign, &run_id("r")).await.unwrap(), None);
     let open_run = store.open_run(&foreign, &installation()).await.unwrap();
     assert_eq!(open_run, None);
-    // The same names in another tenant are other runs in another queue.
-    for id in ["r", "s"] {
-        let accepted = submit(&store, &foreign, submission(id), "other".into(), 0).await;
-        assert_eq!(accepted.unwrap(), Applied::Committed);
-    }
-    assert_eq!(offers(&store, "b").await, ["r.1"]);
-
     // The next run is one of the same tenant, also when another tenant has one at an earlier place.
     let owner = tenant("a");
+    let cancel = || Command::Cancel { reason: "x".into() };
     for id in ["gone", "t"] {
         submit(&store, &owner, submission(id), "".into(), 0)
             .await
             .unwrap();
     }
-    let cancel = || Command::Cancel { reason: "x".into() };
-    for id in ["gone", "r"] {
-        execute(&store, &owner, &run_id(id), cancel(), 1)
-            .await
-            .unwrap();
+    execute(&store, &owner, &run_id("gone"), cancel(), 1)
+        .await
+        .unwrap();
+    // The same names in another tenant are other runs in another queue.
+    register(&store, &foreign, &installation()).await;
+    for id in ["r", "s"] {
+        let accepted = submit(&store, &foreign, submission(id), "other".into(), 1).await;
+        assert_eq!(accepted.unwrap(), Applied::Committed);
     }
+    assert_eq!(offers(&store, "b").await, ["r.1"]);
+    execute(&store, &owner, &run_id("r"), cancel(), 1)
+        .await
+        .unwrap();
     assert_eq!(offers(&store, "a").await, ["r.1", "t.1"]);
     assert_eq!(offers(&store, "b").await, ["r.1"]);
 }
@@ -228,6 +236,7 @@ pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
 /// The commands of a lone attempt would leave the run behind.
 pub async fn no_way_around_the_run<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
+    register(&store, &tenant("a"), &installation()).await;
     submit(&store, &tenant("a"), submission("r"), "".into(), 0)
         .await
         .unwrap();
@@ -246,6 +255,7 @@ pub async fn interrupted_successor<S: RunStore>(
 ) {
     let (store, reader) = (open().await, open().await);
     let tenant = tenant("a");
+    register(&store, &tenant, &installation()).await;
     for id in ["r", "s"] {
         submit(&store, &tenant, submission(id), "".into(), 0)
             .await
@@ -278,11 +288,51 @@ pub async fn interrupted_successor<S: RunStore>(
     assert_eq!(offers(&reader, "a").await, ["r.1", "s.1"]);
 }
 
+/// Revokes the installation after the decision and before its commit.
+struct Revoking<'a>(&'a dyn RunStore, Revocation);
+
+#[async_trait]
+impl Join for Revoking<'_> {
+    type Refusal = Infallible;
+
+    async fn join(&self, _change: &Change) -> Result<Joined, JoinError<Infallible>> {
+        assert!(self.0.revoke(&self.1).await?);
+        Ok(Joined::default())
+    }
+}
+
+pub async fn registered_until_the_commit<S: RunStore>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let refused = |result: Result<Applied, RunError>| {
+        let refused = matches!(result, Err(RunError::Store(StoreError::NotRegistered)));
+        assert!(refused, "{result:?}");
+    };
+    let owner = tenant("a");
+    refused(submit(&store, &owner, submission("r"), "".into(), 0).await);
+    register(&store, &owner, &installation()).await;
+    refused(submit(&store, &tenant("b"), submission("r"), "".into(), 0).await);
+    let accepted = submit(&store, &owner, submission("r"), "".into(), 0).await;
+    assert_eq!(accepted.unwrap(), Applied::Committed);
+
+    let revocation = Revocation {
+        tenant: owner.clone(),
+        installation: installation(),
+        cause: "revoked".into(),
+    };
+    let step = Step::Submit(submission("s"), "".into());
+    refused(apply(&store, &owner, step, 0, &Revoking(&store, revocation)).await);
+    assert_eq!(store.load_run(&owner, &run_id("s")).await.unwrap(), None);
+    // A repetition writes nothing, so it still gets the answer of the first time.
+    let again = submit(&store, &owner, submission("r"), "".into(), 0).await;
+    assert_eq!(again.unwrap(), Applied::Replayed);
+}
+
 pub async fn due_in_order<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
     for (name, id, submitted) in [("b", "r", 5), ("a", "s", 7), ("a", "r", 5), ("a", "t", 5)] {
         let mut submission = submission(id);
         submission.agent = AgentId::new(id).unwrap();
+        register(&store, &tenant(name), &installation()).await;
         submit(&store, &tenant(name), submission, "".into(), submitted)
             .await
             .unwrap();
@@ -384,6 +434,7 @@ impl Join for Counter<'_> {
 pub async fn joined_rows<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
     let tenant = tenant("a");
+    register(&store, &tenant, &installation()).await;
     submit(&store, &tenant, submission("r"), "".into(), 0)
         .await
         .unwrap();
@@ -443,6 +494,7 @@ pub async fn joined_rows<S: RunStore>(open: impl AsyncFn() -> S) {
 pub async fn one_moment<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     const RUNS: usize = 60;
     let (writer, reader) = (open().await, open().await);
+    register(&writer, &tenant("a"), &installation()).await;
     let current = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
     let (watched, stop) = (current.clone(), done.clone());

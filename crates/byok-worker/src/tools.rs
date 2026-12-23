@@ -1,0 +1,411 @@
+//! The tools of the built-in agent, as [Pi](https://github.com/earendil-works/pi) has them.
+//!
+//! `read`, `bash`, `edit` and `write` have the rights of the user, on every path, as the tools of
+//! other coding agents do. Only a task that names a [scope](ScopeRoot) keeps the file tools inside
+//! it.
+//!
+//! **`bash` is no sandbox, also with a scope.** A command reads and writes every file of the user
+//! and uses the network, and no check of a path can change that. So a scope is only taken together
+//! with a [`ToolGate`](byok_runtime::ToolGate), which whoever calls [`Tools::call`] asks before
+//! every call. Then each command is a decision of the Host.
+//!
+//! When a command is cancelled or runs out of time, its whole process tree ends before the call
+//! returns. What an ordinary command leaves in the background goes on until [`Tools::close`]. When
+//! this process dies, the owner of its tree ends all of it, see [`byok_platform::process_tree`] for
+//! what can escape on each system.
+//!
+//! What a model sees is the same as in Pi, byte for byte, except for what `docs/architecture.md`
+//! lists. `definitions.json` and the cases in `tests/pi_golden` come from there.
+
+mod arguments;
+mod bash;
+mod edit;
+mod files;
+mod image;
+mod read;
+mod text;
+mod write;
+
+use byok_platform::process_tree::ProcessTrees;
+use byok_runtime::{Launch, StillRunning};
+use files::Files;
+pub use files::ScopeRoot;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::future::{Future, pending};
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use std::{fmt, io};
+use tokio::sync::watch;
+use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout};
+
+/// The largest file that is edited, or shown as an image.
+const MAX_FILE: usize = 32 * 1024 * 1024;
+/// For a file on a disk that does not answer.
+const FILE_LIMIT: Duration = Duration::from_secs(120);
+/// How long a call may take to stop after it was cancelled or ran out of time. Longer than a
+/// command takes to end.
+const STOP_WITHIN: Duration = Duration::from_secs(15);
+
+/// What an agent is told about a tool.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Definition {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema, in the subset that draft 7 and 2020-12 share.
+    pub input_schema: Value,
+    /// The tool changes nothing. Such calls may run side by side, also next to a change, and may be
+    /// repeated when an answer was lost.
+    #[serde(default)]
+    pub reads_only: bool,
+}
+
+/// The same for every session, directory and system. A vendor caches the start of a conversation by
+/// its bytes, so one that changed would make the user pay for the whole history again.
+pub fn definitions() -> &'static [Definition] {
+    static DEFINITIONS: LazyLock<Vec<Definition>> = LazyLock::new(|| {
+        let mut definitions: Vec<Definition> =
+            serde_json::from_str(include_str!("tools/definitions.json"))
+                .expect("the file is part of the program");
+        for tool in &mut definitions {
+            tool.reads_only = tool.name == "read";
+        }
+        definitions
+    });
+    &DEFINITIONS
+}
+
+/// The answer to a call, for the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub text: String,
+    /// Only for a model that takes images.
+    pub image: Option<Image>,
+    pub failed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Image({}, {} bytes)", self.mime_type, self.bytes.len())
+    }
+}
+
+impl From<String> for Answer {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            image: None,
+            failed: false,
+        }
+    }
+}
+
+impl From<Result<Self, String>> for Answer {
+    fn from(result: Result<Self, String>) -> Self {
+        result.unwrap_or_else(|text| Self {
+            failed: true,
+            ..text.into()
+        })
+    }
+}
+
+/// The parsed arguments of a call. It runs on a thread that may block.
+trait Call: Send {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn limit(&self) -> Option<Duration> {
+        Some(FILE_LIMIT)
+    }
+    fn stopped(&self, why: Why) -> String {
+        why.to_string()
+    }
+    fn run(self: Box<Self>, session: &Session, stop: &Stop) -> Result<Answer, String>;
+}
+
+fn parse<T: DeserializeOwned + Call + 'static>(arguments: Value) -> Result<Box<dyn Call>, String> {
+    let call: T = serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+    call.check()?;
+    Ok(Box::new(call))
+}
+
+fn call(name: &str, arguments: Value) -> Result<Box<dyn Call>, String> {
+    let not_found = || format!("Tool {name} not found");
+    let tool = definitions().iter().find(|tool| tool.name == name);
+    let schema = &tool.ok_or_else(not_found)?.input_schema;
+    let arguments = arguments::checked(name, schema, arguments)?;
+    match name {
+        "read" => parse::<read::Read>(arguments),
+        "bash" => parse::<bash::Bash>(arguments),
+        "edit" => parse::<edit::Edit>(arguments),
+        "write" => parse::<write::Write>(arguments),
+        _ => Err(not_found()),
+    }
+}
+
+/// The tools of one session.
+#[derive(Debug)]
+pub struct Tools(Arc<Session>);
+
+struct Session {
+    cwd: PathBuf,
+    /// For the output of commands that is too long for an answer.
+    scratch: PathBuf,
+    files: Files,
+    env: BTreeMap<OsString, OsString>,
+    trees: Arc<ProcessTrees>,
+    /// One change at a time, so that no call replaces what another one has just written.
+    changes: Mutex<()>,
+    calls: watch::Sender<Calls>,
+    leftovers: Mutex<Vec<bash::Leftover>>,
+}
+
+/// The environment can hold secrets of the user, so it is left out.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Calls {
+    closed: bool,
+    running: usize,
+}
+
+/// Holds the end of the session until the thread of a call is done, also when nobody waits for its
+/// answer any more.
+struct Running(Arc<Session>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.calls.send_modify(|calls| calls.running -= 1);
+    }
+}
+
+impl Tools {
+    /// Commands get `launch.env` and nothing of the environment of this process. A variable that
+    /// holds the provider key or the address of an MCP server is left out.
+    ///
+    /// Without a `scope` the file tools may use every path. With one, they stay in its directories
+    /// and follow no link there. The working directory only belongs to it if it is named.
+    pub fn open(
+        launch: &Launch,
+        trees: Arc<ProcessTrees>,
+        scope: Option<Vec<ScopeRoot>>,
+    ) -> io::Result<Self> {
+        if scope.is_some() && launch.tool_gate.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a file scope needs a tool gate, because it does not hold for commands",
+            ));
+        }
+        let cwd = std::path::absolute(&launch.cwd)?;
+        // A command that wrote too much is answered with the name of a file there.
+        let scratch = std::path::absolute(&launch.scratch)?;
+        let scope = scope.map(|mut roots| {
+            roots.push(ScopeRoot {
+                path: scratch.clone(),
+                writable: false,
+            });
+            roots
+        });
+        let key = launch.provider_key.iter().map(|key| key.expose());
+        let servers = launch.mcp_servers.iter().map(|server| &*server.url);
+        let secrets: Vec<&str> = key.chain(servers).filter(|s| !s.is_empty()).collect();
+        let env = launch
+            .env
+            .iter()
+            .filter(|(_, value)| {
+                let value = value.as_encoded_bytes();
+                !secrets.iter().any(|secret| {
+                    value
+                        .windows(secret.len())
+                        .any(|at| at == secret.as_bytes())
+                })
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Ok(Self(Arc::new(Session {
+            files: Files::new(cwd.clone(), &launch.env, scope.as_deref())?,
+            cwd,
+            scratch,
+            env,
+            trees,
+            changes: Mutex::default(),
+            calls: watch::Sender::default(),
+            leftovers: Mutex::default(),
+        })))
+    }
+
+    /// Runs a tool to its end. As soon as `cancelled` is ready, or when the returned future is
+    /// dropped, the call stops, with everything that a command has started.
+    pub async fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancelled: impl Future<Output = ()>,
+    ) -> Answer {
+        let call = match call(name, arguments) {
+            Ok(call) => call,
+            Err(error) => return Err(error).into(),
+        };
+        let mut cancelled = pin!(cancelled);
+        let is_cancelled = tokio::select! {
+            biased;
+            () = &mut cancelled => true,
+            () = std::future::ready(()) => false,
+        };
+        let Some(running) = self.begin().filter(|_| !is_cancelled) else {
+            return Err(call.stopped(Why::Cancelled)).into();
+        };
+
+        let limit = call.limit();
+        let stop = StopOnDrop(Arc::default());
+        let (seen, session) = (stop.0.clone(), self.0.clone());
+        let mut work = spawn_blocking(move || {
+            let _running = running;
+            call.run(&session, &seen)
+        });
+        let mut calls = self.0.calls.subscribe();
+        let closing = async move {
+            let _ = calls.wait_for(|calls| calls.closed).await;
+        };
+        let out_of_time = async {
+            match limit {
+                Some(limit) => sleep(limit).await,
+                None => pending().await,
+            }
+        };
+        let why = tokio::select! {
+            result = &mut work => return finished(result),
+            () = &mut cancelled => Why::Cancelled,
+            () = closing => Why::Cancelled,
+            () = out_of_time => Why::OutOfTime,
+        };
+        stop.0.now(why);
+        match timeout(STOP_WITHIN, work).await {
+            Ok(result) => finished(result),
+            Err(_) => Err(format!(
+                "{why}, but the call has not come to an end. What it does can still take effect."
+            ))
+            .into(),
+        }
+    }
+
+    fn begin(&self) -> Option<Running> {
+        let began = self.0.calls.send_if_modified(|calls| {
+            calls.running += usize::from(!calls.closed);
+            !calls.closed
+        });
+        began.then(|| Running(self.0.clone()))
+    }
+
+    /// Stops every call and refuses new ones. `Ok` proves that everything has ended that the
+    /// commands had started, as far as [`byok_platform::process_tree`] can. The call can be
+    /// repeated.
+    pub async fn close(&self) -> Result<(), StillRunning> {
+        self.0.calls.send_modify(|calls| calls.closed = true);
+        let mut calls = self.0.calls.subscribe();
+        let idle = calls.wait_for(|calls| calls.running == 0);
+        if timeout(STOP_WITHIN, idle).await.is_err() {
+            return Err(StillRunning("a tool call has not come to an end".into()));
+        }
+        let session = self.0.clone();
+        // All at once: on Linux an orphan that several trees can have created is only ended when all
+        // of them are to end.
+        let ended = spawn_blocking(move || -> Result<(), String> {
+            let mut leftovers = lock(&session.leftovers);
+            let ended: Vec<Result<(), String>> = std::thread::scope(|scope| {
+                let ending: Vec<_> = leftovers
+                    .iter_mut()
+                    .map(|left| scope.spawn(move || left.end(|_, _| {})))
+                    .collect();
+                let broken = |_| Err("ending a command broke down".into());
+                let ended = ending.into_iter();
+                ended
+                    .map(|thread| thread.join().unwrap_or_else(broken))
+                    .collect()
+            });
+            let mut left = ended.iter().map(Result::is_err);
+            leftovers.retain(|_| left.next().unwrap_or(true));
+            ended.into_iter().collect()
+        });
+        match ended.await {
+            Ok(result) => result.map_err(StillRunning),
+            Err(error) => Err(StillRunning(error.to_string())),
+        }
+    }
+}
+
+fn finished(result: Result<Result<Answer, String>, tokio::task::JoinError>) -> Answer {
+    result
+        .unwrap_or_else(|error| Err(format!("The tool broke down: {error}")))
+        .into()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Why {
+    Cancelled,
+    OutOfTime,
+}
+
+/// For the file tools.
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Operation aborted"),
+            Self::OutOfTime => write!(
+                f,
+                "Operation timed out after {} seconds",
+                FILE_LIMIT.as_secs()
+            ),
+        }
+    }
+}
+
+/// Tells the thread of a call to stop.
+#[derive(Debug, Default)]
+struct Stop(Mutex<Option<Why>>);
+
+impl Stop {
+    fn now(&self, why: Why) {
+        lock(&self.0).get_or_insert(why);
+    }
+
+    fn why(&self) -> Option<Why> {
+        *lock(&self.0)
+    }
+
+    /// For a call that has changed nothing yet.
+    fn check(&self) -> Result<(), String> {
+        self.why().map_or(Ok(()), |why| Err(why.to_string()))
+    }
+}
+
+struct StopOnDrop(Arc<Stop>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.now(Why::Cancelled);
+    }
+}

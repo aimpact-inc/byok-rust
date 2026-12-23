@@ -3,6 +3,7 @@
 
 mod contract;
 
+use byok_kernel::{AttemptId, TenantId};
 use byok_store::{SqliteStore, StoreError};
 use tempfile::TempDir;
 
@@ -112,6 +113,24 @@ async fn a_decision_reads_one_moment() {
 }
 
 #[tokio::test]
+async fn a_run_needs_an_installation_until_its_commit() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::registered_until_the_commit(async || open(&dir)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_and_a_nonce_are_used_once_among_concurrent_writers() {
+    let dir = TempDir::new().unwrap();
+    contract::devices::single_use(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
+    let dir = TempDir::new().unwrap();
+    contract::devices::revocation_survives_reopen(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;
@@ -130,11 +149,39 @@ fn an_unknown_file_is_refused_and_stays_unchanged() {
             .execute_batch(setup)
             .unwrap();
         let before = std::fs::read(&path).unwrap();
+        let rights = std::fs::metadata(&path).unwrap().permissions();
         match SqliteStore::open(&path).unwrap_err() {
             StoreError::Foreign => assert_eq!(name, "foreign"),
             StoreError::Format { found: 99, .. } => assert_eq!(name, "future"),
             other => panic!("{name}: {other}"),
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions(), rights);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_user_can_read_the_files() {
+    use byok_store::AttemptStore;
+    use std::fs::{Permissions, metadata, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let files = ["", "-wal", "-shm"].map(|end| dir.path().join(format!("byok.sqlite{end}")));
+    let modes = || {
+        files
+            .each_ref()
+            .map(|file| metadata(file).unwrap().permissions().mode() & 0o777)
+    };
+    // Once it has read, it keeps the other two files alive.
+    let first = open(&dir);
+    let (tenant, id) = (TenantId::new("t").unwrap(), AttemptId::new("a").unwrap());
+    assert!(first.load(&tenant, &id).await.unwrap().is_none());
+    assert_eq!(modes(), [0o600; 3]);
+    for file in &files {
+        set_permissions(file, Permissions::from_mode(0o644)).unwrap();
+    }
+    drop(open(&dir));
+    assert_eq!(modes(), [0o600; 3]);
 }

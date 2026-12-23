@@ -40,7 +40,7 @@ M1 和 wire 可以并行，两边不改同一个 crate。M1.5 需要的设备端
 | M1-2 | `byok-worker` | 设备与 worker 之间的管道协议，key 只走管道 | 用标记 key 检查环境变量、命令行、子进程环境、scratch 目录和日志，全都找不到 |
 | M1-3 | `byok-worker` | `oar` driver，先做 Codex，再做 Claude Code | 真实 CLI 加本机回环模型，通过 `check_runtime`；Host 的 MCP 工具能被调用；恢复会话后历史还在 |
 | M1-4 | `byok-worker` | pi-runtime 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行；连续两轮和重开会话后，模型收到的请求开头与上次逐字节相同 |
-| M1-5 | `byok-worker` | 给 pi-runtime 用的文件和命令工具 | 路径不能逃出 workspace；取消后命令的子进程全部结束 |
+| M1-5 | `byok-worker` | 内置 agent 的 `read`、`bash`、`edit`、`write`，移植自 Pi | 同样的输入，定义、结果文本和截断与 TS 版 Pi 相同，不同处写明原因；默认能读写工作目录之外的文件，任务点名范围后拒绝越界，也包括经过符号链接；`ToolGate` 拒绝的调用没有执行；取消后命令的子进程全部结束 |
 
 依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
 
@@ -134,7 +134,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果切换前有了真实用户，这一条要重新决定。
 
-第一个产品切换之前，做一次完整的 macOS 验收：手动运行 `macOS` 工作流，arm64 和 Intel 都要全绿，再在真机上验收钥匙串和程序更新。早期的 PR 只跑 Linux 和 Windows，因为 GitHub 的 macOS 机器要排几个小时的队。
+第一个产品切换之前，做一次完整的 macOS 验收：手动运行 `macOS` 工作流，arm64 和 Intel 都要全绿，再在真机上验收钥匙串和程序更新。CI 都是手动触发：每到一个里程碑跑一次全量，第一次在 M1.5 跑通之后。
 
 完成标准：两个产品的真实流程、重启恢复和约定负载都通过；旧写入者先停。
 

@@ -5,20 +5,28 @@
 //! [`execute`] are the only ways to change an attempt that stands alone, and the functions of
 //! [`runs`] the only ways to change a run and its attempts, so every backend gets the same rules.
 //!
-//! An installation keeps its executions in a [`Journal`].
+//! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
+//! in a [`Mailbox`].
 
+pub mod devices;
 mod journal;
+mod mailbox;
 pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
 mod sqlite_journal;
+#[cfg(feature = "sqlite")]
+mod sqlite_mailbox;
 
 pub use journal::{Entry, Journal};
+pub use mailbox::{Letter, Mailbox, Waiting};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite_journal::SqliteJournal;
+#[cfg(feature = "sqlite")]
+pub use sqlite_mailbox::SqliteMailbox;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
@@ -68,6 +76,8 @@ pub enum StoreError {
     Format { found: i64, expected: i64 },
     #[error("the file is not a byok store")]
     Foreign,
+    #[error("the tenant has no such installation, or it was revoked")]
+    NotRegistered,
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }

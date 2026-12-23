@@ -1,6 +1,9 @@
 //! Runs over a real store: what the clock and a revoked installation do to them.
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../byok-store/tests/contract/register.rs"]
+mod register;
+
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Conclusion, Home, Phase, Retry, Submission};
@@ -52,6 +55,7 @@ impl Host {
                 failures: false,
             },
         };
+        register::register(&self.store, &tenant(tenant_id), &installation()).await;
         self.runs
             .submit(&tenant(tenant_id), submission, format!("do {run}"), now)
             .await

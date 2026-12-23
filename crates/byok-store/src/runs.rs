@@ -5,12 +5,14 @@
 //! queue, the attempt that starts next and the messages of both. All runs of a queue share its
 //! revision. A [`Join`] puts the rows of another aggregate into the same commit.
 
+use crate::devices::DeviceStore;
 use crate::{Applied, AttemptStore, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
 use byok_kernel::run::{self, Change, Command, Decision, Queue, QueueKey, Run, State, Submission};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use std::convert::Infallible;
+use std::pin::Pin;
 
 /// Other writers can win every race for a queue, because submissions never end. A caller may
 /// repeat the call after this many.
@@ -99,7 +101,8 @@ impl Commit {
 #[derive(Clone, Debug, Default)]
 pub struct Joined {
     pub rows: Vec<RowChange>,
-    /// New runs with their content.
+    /// New runs with their content. One for an installation that is not registered fails the whole
+    /// step.
     pub submissions: Vec<(Submission, String)>,
 }
 
@@ -142,10 +145,13 @@ pub struct Due {
     pub run: RunId,
 }
 
+/// Ends when an installation may have news. See [`RunStore::listen`].
+pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// The number of rows that a call reads or writes depends neither on the runs that ended nor on
 /// the length of a queue.
 #[async_trait]
-pub trait RunStore: AttemptStore {
+pub trait RunStore: AttemptStore + DeviceStore {
     async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError>;
 
     /// The content of the run, as it was submitted.
@@ -168,7 +174,8 @@ pub trait RunStore: AttemptStore {
     /// Writes everything in one durable transaction, or fails and writes nothing. Returns
     /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
     /// run, an attempt or a row that it creates exists. A later change of a queue expects the
-    /// revision that an earlier one of the same commit makes.
+    /// revision that an earlier one of the same commit makes. A new run for an installation that
+    /// [`DeviceStore::device`] does not find in this tenant is [`StoreError::NotRegistered`].
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError>;
 
     /// The row of another aggregate.
@@ -184,6 +191,16 @@ pub trait RunStore: AttemptStore {
 
     /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
     async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
+
+    /// Listens from the moment that this returns. The result ends after the next commit that sends
+    /// a message to the installation or revokes it. Read after this call and before the wait, and
+    /// no news can fall between the two. It may end without news, and it may miss what another
+    /// process wrote.
+    async fn listen(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<News, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.

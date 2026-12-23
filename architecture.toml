@@ -33,7 +33,7 @@ internal = ["byok-kernel"]
 status = "active"
 owns = "Every OS call that needs unsafe or cfg(os): process trees, directory handles, file durability, key stores"
 internal = []
-external = ["libc", "thiserror", "windows-sys"]
+external = ["libc", "thiserror", "windows-sys", "zeroize"]
 
 [crates.byok-worker]
 status = "active"
@@ -58,8 +58,7 @@ internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true
 
 [crates.byok-bot-collaboration]
-status = "planned"
-milestone = "Bot"
+status = "active"
 owns = "Bots, their threads and turns: the rules, the context of an agent, and the cards a person confirms"
 internal = ["byok-host", "byok-kernel", "byok-store", "byok-wire"]
 wasm = true

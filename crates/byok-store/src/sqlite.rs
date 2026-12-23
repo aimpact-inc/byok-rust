@@ -1,3 +1,4 @@
+mod devices;
 mod runs;
 
 use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
@@ -5,9 +6,12 @@ use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::fs::OpenOptions;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 /// What a file of this crate holds. Every kind of file has an owner id of its own.
 pub(crate) struct Format {
@@ -22,7 +26,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 3,
+    version: 4,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -83,6 +87,42 @@ CREATE TABLE streams (
     last_seq     INTEGER NOT NULL,
     PRIMARY KEY (tenant, installation)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE devices (
+    installation TEXT NOT NULL PRIMARY KEY,
+    tenant       TEXT NOT NULL,
+    product      TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    public_key   TEXT NOT NULL,
+    machine      TEXT,
+    revoked      TEXT
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX current_devices ON devices (tenant, product, machine)
+    WHERE machine IS NOT NULL AND revoked IS NULL;
+CREATE INDEX revoked_devices ON devices (installation) WHERE revoked IS NOT NULL;
+CREATE TABLE pairing_codes (
+    id         TEXT    NOT NULL PRIMARY KEY,
+    secret     BLOB    NOT NULL,
+    tenant     TEXT    NOT NULL,
+    product    TEXT    NOT NULL,
+    tries      INTEGER NOT NULL,
+    used_by    TEXT,
+    expires_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX expiring_codes ON pairing_codes (expires_at);
+CREATE TABLE tokens (
+    hash         BLOB    NOT NULL PRIMARY KEY,
+    installation TEXT    NOT NULL,
+    expires_at   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX device_tokens ON tokens (installation);
+CREATE INDEX expiring_tokens ON tokens (expires_at);
+CREATE TABLE nonces (
+    installation TEXT    NOT NULL,
+    nonce        TEXT    NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    PRIMARY KEY (installation, nonce)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX expiring_nonces ON nonces (expires_at);
 ",
 };
 
@@ -92,7 +132,7 @@ pub(crate) struct Database {
     connection: Arc<Mutex<Connection>>,
 }
 
-fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
+pub(crate) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::Backend(Box::new(error))
 }
 
@@ -108,15 +148,61 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+/// Creates a missing file that only its user can read, before SQLite creates one that follows the
+/// umask. It does not open one that exists: closing it again would release the locks that another
+/// connection of this process has on it.
+fn create(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Takes the rights of everybody else away from a file of this crate, and from the two that SQLite
+/// keeps next to it. It gives new ones the rights of the first.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SQLite follows links before it names the other two.
+        let path = path.canonicalize()?.into_os_string();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone();
+            file.push(suffix);
+            match std::fs::metadata(&file) {
+                Ok(found) if found.permissions().mode() & 0o077 != 0 => {
+                    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600))?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl Database {
     /// Opens or creates a file. One with another format or another owner is refused before anything
     /// is written to it.
+    ///
+    /// On Unix only the user of the file can read it. An older one with wider rights loses them
+    /// rather than being refused: the content is the user's own, and a refusal would stop the device
+    /// without protecting more. On Windows the file has the rights of its directory, which the
+    /// caller chooses.
     pub fn open(path: &Path, format: &Format) -> Result<Self, StoreError> {
         let &Format {
             owner,
             version,
             schema,
         } = format;
+        create(path).map_err(backend)?;
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         // On macOS a plain fsync leaves data in the drive cache. These two settings belong to the
@@ -145,6 +231,8 @@ impl Database {
             _ => return Err(StoreError::Foreign),
         }
         transaction.commit()?;
+        // Only now it is known to be a file of this crate.
+        close_to_others(path).map_err(backend)?;
 
         connection.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self {
@@ -167,10 +255,19 @@ impl Database {
     }
 }
 
-/// The embedded store.
+type Listeners = broadcast::Sender<(TenantId, InstallationId)>;
+
+/// Nobody may listen, which is no error.
+fn tell(news: &Listeners, tenant: &TenantId, installation: &InstallationId) {
+    _ = news.send((tenant.clone(), installation.clone()));
+}
+
+/// The embedded store of a coordinator. Its clones hear each other, see
+/// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     database: Database,
+    news: Listeners,
 }
 
 impl SqliteStore {
@@ -179,6 +276,8 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             database: Database::open(path, &STORE)?,
+            // Whoever falls further behind than this wakes up and reads.
+            news: broadcast::Sender::new(256),
         })
     }
 }
@@ -275,9 +374,15 @@ impl AttemptStore for SqliteStore {
     }
 
     async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError> {
-        let tenant = tenant.clone();
+        let (tenant, news) = (tenant.clone(), self.news.clone());
         self.database
-            .run(move |connection| write(connection, tenant.as_str(), &change))
+            .run(move |connection| {
+                write(connection, tenant.as_str(), &change)?;
+                if !change.messages().is_empty() {
+                    tell(&news, &tenant, change.attempt().installation());
+                }
+                Ok(())
+            })
             .await
     }
 

@@ -226,6 +226,8 @@ pub enum NotSteered {
     Unsupported,
     /// No turn runs: not yet, not any more, or this device does not know the execution.
     NotActive,
+    /// The runtime takes no text of this length. Only the runtime knows that, so no rule says it.
+    TooLong,
 }
 
 /// A message to the coordinator.

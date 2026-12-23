@@ -16,6 +16,10 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 
 每个 crate 归谁管什么、能依赖谁，写在 [architecture.toml](architecture.toml)，`status` 说明它是否已经存在。做到哪一步看 [issue](https://github.com/aimpact-inc/byok-rust/issues)，细节看各 crate 的模块文档。
 
+## 在 Linux 上
+
+设备的密钥默认放进系统密钥库，需要装 `libsecret-tools`。没有桌面的服务器要指定一个只有本人能读的文件，见[规格](docs/spec.md#设备的密钥放在哪里)。
+
 ## 开发
 
 ```bash

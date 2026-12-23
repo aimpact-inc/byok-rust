@@ -30,10 +30,8 @@ macro_rules! payloads {
                 match self { $(Self::$message_type(_) => MessageType::$message_type,)+ }
             }
 
-            pub(super) fn decode(
-                message_type: MessageType,
-                text: &str,
-            ) -> Result<Self, PayloadError> {
+            /// Reads a payload that was stored without its frame.
+            pub fn decode(message_type: MessageType, text: &str) -> Result<Self, PayloadError> {
                 let json = Json::parse(text).map_err(|error| Rule::Json(error.to_string()))?;
                 match message_type {
                     $(MessageType::$message_type => {

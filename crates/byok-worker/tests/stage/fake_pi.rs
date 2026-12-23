@@ -1,0 +1,206 @@
+//! Speaks the host profile of pi-runtime without a model, so that the driver has tests on every
+//! platform. The first word of a prompt says what happens.
+
+use crate::stage::HEARD;
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+const ASK: &str = "mcp__host__ask";
+const LOOK: &str = "mcp__host__look";
+
+pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let args: Vec<_> = args.collect();
+    let file = args.iter().position(|arg| arg == "--host-config").unwrap() + 1;
+    let config: Value = serde_json::from_slice(&fs::read(&args[file]).unwrap()).unwrap();
+    let mut key = String::new();
+    if args.iter().any(|arg| arg == "--rpc-startup-credential") {
+        say(&json!({"type": "startup_credential_request"}));
+        let mut length = [0; 4];
+        io::stdin().read_exact(&mut length).unwrap();
+        let length = u32::from_be_bytes(length).into();
+        let read = io::stdin().take(length).read_to_string(&mut key);
+        assert_eq!(read.unwrap() as u64, length);
+    }
+    let contract = if config["model"] == "next contract" {
+        2
+    } else {
+        1
+    };
+    say(
+        &json!({"type": "ready", "protocol": "rpi", "profile": "host", "version": 1,
+        "contractVersion": contract,
+        "sessionId": config["sessionId"], "limits": {"frameBytes": 4 * 1024 * 1024},
+        "externalTools": {"maxTimeoutMs": 1000}}),
+    );
+    let directory = PathBuf::from(config["sessionDir"].as_str().unwrap());
+    let left = directory.join("left.json");
+    let mut pi = Pi {
+        key,
+        pending: fs::read(&left).map_or(json!([]), |left| serde_json::from_slice(&left).unwrap()),
+        turn: left.exists().then(|| "old".to_owned()),
+        left,
+        prompt: String::new(),
+        turns: 0,
+        open: 0,
+        results: Vec::new(),
+    };
+    let mut heard = File::options()
+        .create(true)
+        .append(true)
+        .open(crate::stage().path(HEARD))
+        .unwrap();
+    for line in io::stdin().lock().lines() {
+        let line = line.unwrap();
+        writeln!(heard, "{line}").unwrap();
+        pi.hear(&serde_json::from_str(&line).unwrap());
+    }
+    ExitCode::SUCCESS
+}
+
+fn say(frame: &Value) {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{frame}").unwrap();
+    stdout.flush().unwrap();
+}
+
+struct Pi {
+    key: String,
+    /// The calls without a result, as in the file that an earlier process left.
+    pending: Value,
+    left: PathBuf,
+    turn: Option<String>,
+    prompt: String,
+    turns: usize,
+    /// How many calls run.
+    open: usize,
+    results: Vec<String>,
+}
+
+impl Pi {
+    fn hear(&mut self, frame: &Value) {
+        let kind = frame["type"].as_str().unwrap();
+        let data = match kind {
+            "get_state" => json!({"turnId": self.turn, "pendingOperations": self.pending}),
+            "configure_external_tools" => {
+                let tools = frame["tools"].as_array().unwrap().iter();
+                json!({"activeTools": tools.map(|tool| tool["name"].clone()).collect::<Value>()})
+            }
+            "prompt" => {
+                self.turns += 1;
+                self.turn = Some(format!("turn-{}", self.turns));
+                self.prompt = frame["message"].as_str().unwrap().into();
+                json!({"turnId": self.turn})
+            }
+            "resolve_external_tool" => {
+                let pending = self.pending.as_array_mut().unwrap();
+                pending.retain(|call| call["operationId"] != frame["operationId"]);
+                json!({})
+            }
+            "resume_pending" => json!({"resumed": true}),
+            "external_tool_response" => json!({"accepted": true}),
+            "abort" => json!({}),
+            _ => panic!("{kind}"),
+        };
+        say(&json!({"type": "response", "id": frame["id"], "success": true, "data": data}));
+        match kind {
+            "prompt" => self.begin(),
+            "resume_pending" => {
+                // Handed over, although the driver only wants to give up the turn.
+                if let Some(call) = self.pending.get_mut(0) {
+                    call["dispatched"] = true.into();
+                    request("late", ASK, &json!({}));
+                }
+            }
+            "external_tool_response" => {
+                let result = frame["result"]["content"][0]["text"].as_str();
+                let result = result.or(frame["error"].as_str()).unwrap();
+                self.results.push(result.into());
+                self.open -= 1;
+                if self.open == 0 {
+                    let text = std::mem::take(&mut self.results).join(",");
+                    self.write(&text);
+                    self.settle("completed", None);
+                }
+            }
+            "abort" if self.prompt == "hang" => {}
+            "abort" => {
+                if self.prompt == "late" {
+                    request("late", ASK, &json!({}));
+                    // Enough for a call that should not run.
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                self.settle("aborted", None);
+            }
+            _ => {}
+        }
+    }
+
+    fn begin(&mut self) {
+        let user = json!({"role": "user", "content": self.prompt});
+        say(&json!({"type": "message_end", "turnId": self.turn, "message": user}));
+        let prompt = self.prompt.clone();
+        let (verb, rest) = prompt.split_once(' ').unwrap_or((&prompt, ""));
+        match verb {
+            "say" => {
+                self.write(rest);
+                self.settle("completed", None);
+            }
+            "ask" => {
+                self.open = 1;
+                request("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
+            }
+            "look" => {
+                self.open = rest.parse().unwrap();
+                for call in 0..self.open {
+                    request(&call.to_string(), LOOK, &json!({}));
+                }
+            }
+            "quote" => {
+                let reason = format!("the provider does not know {}", self.key);
+                self.settle("failed", Some(&reason));
+            }
+            // One call was handed over and one was not.
+            "die" => {
+                let call = |id: &str, dispatched: bool| {
+                    json!({"operationId": id, "toolName": ASK, "argumentsSha256": "",
+                        "dispatched": dispatched})
+                };
+                let calls = json!([call("first", true), call("second", false)]);
+                fs::write(&self.left, calls.to_string()).unwrap();
+                std::process::exit(1);
+            }
+            "hang" | "late" => self.write("on"),
+            _ => panic!("{prompt}"),
+        }
+    }
+
+    fn write(&self, text: &str) {
+        say(
+            &json!({"type": "message_update", "eventType": "text_delta", "delta": text,
+            "turnId": self.turn}),
+        );
+    }
+
+    fn settle(&mut self, outcome: &str, error: Option<&str>) {
+        let turn = if self.pending == json!([]) {
+            self.turn.take()
+        } else {
+            self.turn.clone()
+        };
+        say(
+            &json!({"type": "agent_settled", "turnId": turn, "outcome": outcome,
+            "error": error, "pendingOperations": self.pending}),
+        );
+    }
+}
+
+fn request(id: &str, tool: &str, arguments: &Value) {
+    say(
+        &json!({"type": "external_tool_request", "requestId": id, "toolName": tool,
+        "arguments": arguments}),
+    );
+}
