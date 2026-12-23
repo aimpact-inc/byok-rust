@@ -875,16 +875,17 @@ impl Thread {
         Ok(Some(released.into_iter().collect()))
     }
 
-    /// Ends everything from before the stop of the Bot that no device works on.
+    /// Ends everything from before the stop of the Bot: what waits, and the running turn in the same
+    /// way as when the owner stops only that.
     pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
         let old = |queued: &Queued| bot.has_stopped_since(queued.since);
         let ended = self.drain_if(old, now).unwrap_or_default();
-        let offered = self
+        let running = self
             .running
             .as_ref()
-            .filter(|running| running.claimed_at.is_none() && bot.has_stopped_since(running.since))
+            .filter(|running| bot.has_stopped_since(running.since))
             .map(|running| running.turn.clone());
-        let cancelled = offered.and_then(|turn| self.cancel_running(&turn));
+        let cancelled = running.and_then(|turn| self.cancel_running(&turn));
         (ended, cancelled.into_iter().collect())
     }
 

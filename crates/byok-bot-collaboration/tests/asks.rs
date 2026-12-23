@@ -17,7 +17,7 @@ const NOTHING: Reach<'static> = Reach {
     limits: &Limits::DEFAULT,
 };
 /// The time of every card, approval, action and question of the walk is over.
-const LATE: u64 = NOW + CARD_MS;
+const LATE: u64 = NOW + 1 + CARD_MS;
 const RUN_MS: u64 = 30_000;
 
 /// How far a walk goes.
@@ -129,6 +129,8 @@ struct World {
     allowed: BTreeSet<CardId>,
     /// Cards whose action somebody carried out.
     acted: BTreeSet<CardId>,
+    /// Cards whose approval came before a stop of the Bot.
+    outdated: BTreeSet<CardId>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +187,7 @@ impl World {
             rules: BTreeMap::new(),
             allowed: BTreeSet::new(),
             acted: BTreeSet::new(),
+            outdated: BTreeSet::new(),
         };
         world = world.event(authority);
         world.step(&Move::Run)
@@ -206,13 +209,25 @@ impl World {
         self.after(step, self.decide(step).unwrap())
     }
 
+    fn stopped_at(&self) -> Option<u64> {
+        serde_json::to_value(&self.bot).unwrap()["stopped_at"].as_u64()
+    }
+
+    /// What happens after a stop is later than the stop.
+    fn clock(&self, now: u64) -> u64 {
+        self.stopped_at().map_or(now, |at| now.max(at + 1))
+    }
+
     fn steps(&self, bounds: Bounds) -> Vec<Move> {
         let mut steps = vec![
             Move::Standing(Standing::Active),
-            Move::Standing(Standing::Suspended),
             Move::Close,
             Move::Reopen,
         ];
+        // Each stop is later than the one before, so a walk with more of them has no end.
+        if self.stopped_at().is_none() {
+            steps.push(Move::Standing(Standing::Suspended));
+        }
         steps.extend(self.rules.keys().cloned().map(Move::Revoke));
         if self.thread.next().is_some() {
             steps.push(Move::Run);
@@ -276,6 +291,7 @@ impl World {
 
     fn on_card(&self, card: &CardId, step: OnCard<'_>, now: u64) -> Result<Decision, Refusal> {
         let command = Command::Card {
+            bot: &self.bot,
             thread: &self.thread,
             card: &self.cards[card],
             new: turn(&format!("t{}", self.turns.len())),
@@ -293,7 +309,6 @@ impl World {
         now: u64,
     ) -> Result<Decision, Refusal> {
         let step = OnCard::Decide {
-            bot: &self.bot,
             by: PersonId::new(by).unwrap(),
             shown: shown.into(),
             verdict,
@@ -435,7 +450,6 @@ impl World {
                 let offer = offer.as_ref();
                 let rule = self.rule_for(card);
                 let step = OnCard::Start {
-                    bot,
                     claim: claim("mine"),
                     offer,
                     rule,
@@ -487,6 +501,13 @@ impl World {
         if let Move::Decide(card, Verdict::Approve | Verdict::ApproveAlways) = step {
             next.allowed.insert(card.clone());
         }
+        if matches!(step, Move::Standing(Standing::Suspended)) {
+            let approved = self.thread.asks().iter().filter_map(|ask| match ask {
+                Ask::Card { card, step, .. } if !matches!(step, Step::Pending { .. }) => Some(card),
+                _ => None,
+            });
+            next.outdated.extend(approved.cloned());
+        }
         for row in rows {
             match row {
                 Row::Bot(bot) => next.bot = bot,
@@ -509,7 +530,7 @@ impl World {
                         let Move::End(_, report, at) = step else {
                             panic!("{step:?}")
                         };
-                        let (mut learned, at) = (old, *at);
+                        let (mut learned, at) = (old, self.clock(*at));
                         let CardEnding::Approved { outcome, .. } = &mut learned.ending else {
                             panic!("{step:?}")
                         };
@@ -563,6 +584,7 @@ impl World {
         if let Reply::Act { card, .. } = reply {
             assert!(self.allowed.contains(&card), "{step:?} {self:?}");
             assert!(matches!(step, Move::Start(_, Some("1"), NOW)), "{step:?}");
+            assert!(!self.outdated.contains(&card), "{step:?} {self:?}");
             assert_eq!(self.bot.standing(), Standing::Active);
             let by_rule = self.thread.asks().iter().any(|ask| {
                 matches!(ask, Ask::Card { card: id, step: Step::Approved { approval }, .. }
@@ -597,7 +619,11 @@ impl World {
     /// What the turn that follows an ask carries.
     fn check_follow_up(&self, step: &Move, turn: &Turn) {
         let about = match &turn.source {
-            Source::Action { card } => &self.cards[card].about,
+            Source::Action { card } => {
+                // It would go on with work from before the stop.
+                assert!(!self.outdated.contains(card), "{step:?} {self:?}");
+                &self.cards[card].about
+            }
             Source::Answer { question } => &self.questions[question].about,
             _ => return,
         };
@@ -909,7 +935,6 @@ fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
     let offer = Offer::new(kind, RUN_MS).unwrap();
     let start = |world: &World| {
         let step = OnCard::Start {
-            bot: &world.bot,
             claim: claim("mine"),
             offer: Some(&offer),
             rule: world.rules.values().next(),
@@ -1069,12 +1094,12 @@ fn a_repeated_start_does_not_act_again() {
     let offer = Offer::new(kind("1"), RUN_MS).unwrap();
     let ask = |receipt| {
         let step = OnCard::Start {
-            bot: &world.bot,
             claim: claim("mine"),
             offer: Some(&offer),
             rule: None,
         };
         let command = Command::Card {
+            bot: &world.bot,
             thread: &world.thread,
             card: &world.cards[&card],
             new: turn("new"),

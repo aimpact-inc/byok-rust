@@ -1252,16 +1252,21 @@ fn a_thread_keeps_its_session_unless_a_turn_makes_a_better_one() {
 }
 
 #[test]
-fn a_bot_that_stops_loses_only_what_no_device_works_on() {
+fn a_bot_that_stops_ends_all_its_work() {
     let offered = [Step::Send(false), Step::Start("1", 1), Step::Send(false)];
-    for (claimed, cancelling) in [(false, true), (true, false)] {
-        let mut steps = offered.to_vec();
-        steps.extend(claimed.then_some(Step::Claimed));
-        steps.extend([Step::Standing(Standing::Suspended), Step::Withdraw]);
-        let world = played(&steps);
+    let stop = Step::Standing(Standing::Suspended);
+    // A device can take the run before the stop or after it.
+    for more in [
+        vec![stop.clone()],
+        vec![Step::Claimed, stop.clone()],
+        vec![stop, Step::Claimed],
+    ] {
+        let world = played(&[&offered[..], &more, &[Step::Withdraw]].concat());
         assert!(world.thread.queue().is_empty());
         assert_eq!(world.ends.len(), 1);
-        assert_eq!(world.thread.running().unwrap().cancelling, cancelling);
+        assert!(world.thread.running().unwrap().cancelling);
+        let ended = world.after(&Step::Stopped, world.decide(&Step::Stopped, NOW).unwrap());
+        assert_eq!(ended.thread.last().unwrap().ending, Ending::Cancelled);
         let open = Command::OpenThread {
             bot: &world.bot,
             id: ThreadId::new("new").unwrap(),
@@ -1277,6 +1282,20 @@ fn a_bot_that_stops_loses_only_what_no_device_works_on() {
     let archived = played(&[Step::Standing(Standing::Archived)]);
     let back = archived.decide(&Step::Standing(Standing::Active), NOW);
     assert_eq!(back, Err(Refusal::BotArchived));
+}
+
+/// Another Host stopped the Bot, and its clock is ahead.
+#[test]
+fn a_host_whose_clock_is_behind_loses_no_work_after_a_stop() {
+    let standing = [Standing::Suspended, Standing::Active].map(Step::Standing);
+    let mut world = played(&standing);
+    for step in [Step::Send(false), Step::Start("1", 1), Step::Trigger] {
+        world = world.after(&step, world.decide(&step, NOW - 5).unwrap());
+    }
+    for now in [NOW - 5, NOW + 5] {
+        let left = world.decide(&Step::Withdraw, now);
+        assert_eq!(left, Ok(Decision::Unchanged(Reply::Done)));
+    }
 }
 
 #[test]

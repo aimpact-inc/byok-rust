@@ -129,9 +129,9 @@ pub enum Command<'a> {
         /// Where the owner set nothing for the root.
         limits: &'a Limits,
     },
-    /// Ends what no device works on, after the Bot stopped: the turns that wait, and a run that
-    /// its device has not taken. The Host asks once for each thread of [`Effect::WithdrawWork`]. A
-    /// Bot that already works again keeps only what came after the stop.
+    /// Ends the work of a Bot that stopped: the turns that wait, and the running one. The Host asks
+    /// once for each thread of [`Effect::WithdrawWork`]. A Bot that already works again keeps only
+    /// what came after the stop.
     Withdraw {
         bot: &'a Bot,
         thread: &'a Thread,
@@ -181,6 +181,7 @@ pub enum Command<'a> {
         report: Report,
     },
     Card {
+        bot: &'a Bot,
         thread: &'a Thread,
         card: &'a Card,
         /// The turn that tells the Bot, if the card ends now.
@@ -488,8 +489,42 @@ pub fn decide_once(
     })
 }
 
+impl<'a> Command<'a> {
+    fn bot(&self) -> Option<&'a Bot> {
+        match self {
+            Self::SetStanding { bot, .. }
+            | Self::SetMode { bot, .. }
+            | Self::OpenThread { bot, .. }
+            | Self::Send { bot, .. }
+            | Self::Forward { bot, .. }
+            | Self::Trigger { bot, .. }
+            | Self::Report { bot, .. }
+            | Self::Withdraw { bot, .. }
+            | Self::Start { bot, .. }
+            | Self::End { bot, .. }
+            | Self::Card { bot, .. }
+            | Self::Question { bot, .. } => Some(bot),
+            Self::CreateBot { .. }
+            | Self::Claimed { .. }
+            | Self::Block { .. }
+            | Self::Allow { .. }
+            | Self::Revoke { .. }
+            | Self::CancelTurn { .. }
+            | Self::CloseThread { .. }
+            | Self::CloseIdleThread { .. }
+            | Self::ReopenThread { .. }
+            | Self::ClearContext { .. }
+            | Self::RenameThread { .. }
+            | Self::ViewThread { .. }
+            | Self::ReviewThread { .. }
+            | Self::SetLimits { .. } => None,
+        }
+    }
+}
+
 /// Decides one command.
 pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
+    let now = command.bot().map_or(now, |bot| bot.clock(now));
     match command {
         Command::CreateBot { bot, main, title } => {
             let thread = Thread::new(main, bot.clone(), Origin::Main, title, None, now);
@@ -738,11 +773,12 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             end(&asking, thread.clone(), root, free, &run, report, now)
         }
         Command::Card {
+            bot,
             thread,
             card,
             new,
             step,
-        } => card::decide(thread, card, new, step, now),
+        } => card::decide(bot, thread, card, new, step, now),
         Command::Question {
             bot,
             thread,

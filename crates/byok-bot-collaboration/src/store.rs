@@ -1063,6 +1063,7 @@ impl Loaded {
         let the_thread = || self.thread.as_ref().ok_or(Error::NotFound);
         let on_card = |new: &TurnId, step| {
             Ok(Command::Card {
+                bot: the_bot()?,
                 thread: the_thread()?,
                 card: self.card.as_ref().ok_or(Error::NotFound)?,
                 new: new.clone(),
@@ -1082,7 +1083,6 @@ impl Loaded {
             What::Intent(intent) => intent,
             What::Act(act) => {
                 let start = OnCard::Start {
-                    bot: the_bot()?,
                     claim: act.claim.clone(),
                     offer: act.offer.as_ref(),
                     rule: self.rule.as_ref(),
@@ -1232,7 +1232,6 @@ impl Loaded {
                 ..
             } => {
                 let decide = OnCard::Decide {
-                    bot: the_bot()?,
                     by: by.clone(),
                     shown: shown.clone(),
                     verdict: *verdict,

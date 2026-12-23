@@ -1666,6 +1666,7 @@ impl Asked {
 
     fn ask(&self, step: OnCard<'_>, now: u64) -> Result<Applied, Refusal> {
         let command = Command::Card {
+            bot: &bot(Standing::Active),
             thread: &self.thread,
             card: &self.card,
             new: turn_id("new"),
@@ -1729,7 +1730,6 @@ fn cards(case: &Value) -> (String, String) {
         for field in ["result", "error", "runEnd"] {
             open[field] = Value::Null;
         }
-        let active = bot(Standing::Active);
         let (step, now) = match say(card).split(':').next().unwrap() {
             _ if card["decisionReported"] == true => {
                 here.push(String::new());
@@ -1739,7 +1739,6 @@ fn cards(case: &Value) -> (String, String) {
                 open["state"] = json!("pending");
                 open["expiresAt"] = json!(u64::MAX);
                 let step = OnCard::Decide {
-                    bot: &active,
                     by: owner(),
                     shown: "digest".into(),
                     verdict: Verdict::Reject,
@@ -1790,7 +1789,6 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
     let asked = Asked::new(&state, card);
     let end = asked.end.as_ref();
     let after = &case["after"]["card"];
-    let active = bot(Standing::Active);
     let outcome = match text(&case["rule"]) {
         "startCardRun" => {
             let Proposal::Action(action) = &asked.card.proposal else {
@@ -1799,7 +1797,6 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
             let offer = Offer::new(action.kind.clone(), number(&args[1])).unwrap();
             let step = OnCard::Start {
                 claim: claim(),
-                bot: &active,
                 offer: Some(&offer),
                 rule: None,
             };
@@ -1819,7 +1816,6 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         "settleCardCall" if card["run"].is_null() => {
             let step = OnCard::Start {
                 claim: claim(),
-                bot: &active,
                 offer: None,
                 rule: None,
             };
@@ -1849,10 +1845,8 @@ fn decide_card(case: &Value, command: &Value) -> (String, String) {
     let id = text(&command["cardId"]);
     let card = &state["cards"][id];
     let asked = Asked::new(state, card);
-    let active = bot(Standing::Active);
     let step = if command["kind"] == "decide" {
         OnCard::Decide {
-            bot: &active,
             by: owner(),
             shown: "digest".into(),
             verdict: if command["decision"] == "confirmed" {
@@ -1915,6 +1909,7 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
             "proposal": "action", "summary": "", "draft": "{}", "target": Target::NoAccount,
             "kind": { "action": "a", "contract": "1", "repeatable": false } } });
         let command = Command::Card {
+            bot: &active,
             thread: &with_asks(row, &[ask]),
             card: &serde_json::from_value(card).unwrap(),
             new: turn_id(id),
