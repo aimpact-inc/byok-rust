@@ -19,7 +19,7 @@ const PAGE: usize = 50;
 const MAX_AHEAD: u64 = 4096;
 const MAX_SEQ: u64 = (1 << 53) - 1;
 
-/// The limits for activity, which no route takes yet. The client needs them in every page.
+/// How large the client makes one `task.progress`. It needs these in every page.
 pub(super) fn ingress() -> Result<ActivityIngress, Stop> {
     Ok(ActivityIngress {
         activity_max_events: Positive::new(50).map_err(internal)?,

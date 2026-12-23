@@ -435,7 +435,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
-            "steer": true, "resume": false, "approvalInteractive": true,
+            "steer": true, "resume": false, "approvalInteractive": false,
             "images": false, "mcpToolsets": false,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },

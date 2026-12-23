@@ -47,6 +47,7 @@ impl Tools for Shelf {
             description: format!("Does {name}"),
             input_schema: RawValue::from_string(self.schema.into()).unwrap(),
             only_reads: *name == "echo",
+            is_harmless: false,
         };
         self.names.iter().map(definition).collect()
     }
@@ -283,15 +284,15 @@ async fn a_call_ends_when_nobody_waits_for_it() {
     let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": {"requestId": 7}});
 
-    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": "wait"}});
-    let running = tokio::spawn(agent.post(&call).send());
+    let call = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "wait", "arguments": {}}})
+    };
+    let running = tokio::spawn(agent.post(&call(7)).send());
     assert_eq!(rig.hears().await, "started");
-    let again = agent.ask(7, "tools/call", json!({"name": "wait"})).await;
-    assert!(
-        again.1.contains("a call with this id is running"),
-        "{again:?}"
-    );
+    let again = agent.post(&call(7)).send().await.unwrap();
+    let again = again.text().await.unwrap();
+    assert!(again.contains("a call with this id is running"), "{again}");
     let another = same_ids.post(&cancel).send().await.unwrap();
     assert_eq!(another.status(), StatusCode::ACCEPTED);
     assert!(rig.told.try_recv().is_err(), "a stranger cancelled it");
@@ -301,10 +302,22 @@ async fn a_call_ends_when_nobody_waits_for_it() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.text().await.unwrap(), "");
 
+    let echo = json!({"name": "echo"});
+    let (_, answer) = agent.ask(6, "tools/call", echo).await;
+    assert!(answer.contains(r#""text":"{}""#), "{answer}");
+
     let running = agent.start(8, "wait", json!({}));
     assert_eq!(rig.hears().await, "started");
     running.abort();
     assert_eq!(rig.hears().await, "stopped");
+
+    // The call came over a slower connection.
+    let early = cancel.to_string().replace('7', "9");
+    let early: Value = serde_json::from_str(&early).unwrap();
+    agent.post(&early).send().await.unwrap();
+    let response = agent.post(&call(9)).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(rig.told.try_recv().is_err(), "it ran");
 }
 
 #[tokio::test]
@@ -452,7 +465,12 @@ const SUBMITTED: &str = r#"{"type":"object","properties":{"z":{"type":"string"},
 async fn an_agent_submits_one_result_that_follows_the_schema() {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let schema = |text| ResultSchema::new(Json::parse(text).unwrap()).unwrap();
-    let submit = Arc::new(SubmitResult::new(schema(SUBMITTED)));
+    let submitted = |text| SubmitResult::new("report.v1", schema(text));
+    for contract in ["bot-turn-outcome.v4", "bot-turn-outcome.v5"] {
+        let refused = SubmitResult::new(contract, schema(SUBMITTED));
+        assert!(refused.is_err(), "its rules would not run");
+    }
+    let submit = Arc::new(submitted(SUBMITTED).unwrap());
     let serving = gateway.serve(SubmitResult::SERVER, submit.clone(), submit.clone(), None);
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
@@ -461,12 +479,17 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         list.contains("submit_result") && list.contains(SUBMITTED),
         "{list}"
     );
+    let hints = r#"{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}"#;
+    assert!(list.contains(hints), "{list}");
 
     assert_eq!(
         submit.result(),
         None,
         "the schema asks for more than nothing"
     );
+    let lost = agent.ask(2, "tools/call", json!({"name": "submit_result"}));
+    let (_, lost) = lost.await;
+    assert!(lost.contains("-32602"), "{lost}");
     let (text, failed) = agent.call(2, "submit_result", json!({"a": 1.5})).await;
     assert!(failed, "{text}");
     for problem in ["\"/a\": it must be of type integer", "it must have \"z\""] {
@@ -486,9 +509,9 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
     let result = submit.result().unwrap();
     assert_eq!(*result.json(), Json::parse(r#"{"a":1,"z":"one"}"#).unwrap());
 
-    let optional = SubmitResult::new(schema(r#"{"type":"object","additionalProperties":false}"#));
+    let optional = submitted(r#"{"type":"object","additionalProperties":false}"#).unwrap();
     assert_eq!(optional.result().unwrap().json().to_text(), "{}");
-    let open = SubmitResult::new(schema(r#"{"type":"object"}"#));
+    let open = submitted(r#"{"type":"object"}"#).unwrap();
     for same in [r#"{"b":2,"a":1}"#, r#"{"a":1,"b":2}"#] {
         assert!(open.call("submit_result", same).await.is_ok());
     }

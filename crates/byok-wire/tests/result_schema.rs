@@ -135,5 +135,22 @@ fn a_result_and_the_list_of_its_mismatches_are_bounded() {
     let many = format!("{{{}}}", names.collect::<Vec<_>>().join(","));
     let found = mismatches(&strings, &many);
     assert_eq!(found.len(), 20);
-    assert!(found.iter().all(|it| it.pointer.len() == 128));
+    let is_cut = |text: &str| text.chars().count() == 128 && text.ends_with('…');
+    assert!(found.iter().all(|it| is_cut(&it.pointer)));
+
+    // A name that both sides know is in every pointer. Making one for each item would take minutes.
+    let name = "é".repeat(7_000);
+    let items = r#"{"oneOf":[{"type":"string"},{"type":"null"}]}"#;
+    let list = schema(&format!(
+        r#"{{"type":"object","required":["{name}!"],"properties":{{"{name}":{{"items":{items}}}}}}}"#
+    ));
+    for item in ["null", "1"] {
+        let result = format!(r#"{{"{name}":[{}]}}"#, vec![item; 20_000].join(","));
+        let found = mismatches(&list, &result);
+        assert!(found.iter().any(|it| is_cut(&it.problem)), "{found:?}");
+        // Each of these characters has more than one byte.
+        let bytes: usize = found.iter().map(|it| it.to_string().len() + 1).sum();
+        assert!(bytes <= 4_096, "{bytes}");
+        assert_eq!(found.len() > 5, item == "1", "{found:?}");
+    }
 }
