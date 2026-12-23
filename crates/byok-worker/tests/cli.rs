@@ -11,184 +11,30 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod gateway_stage;
+#[path = "stage/real.rs"]
+mod real;
 mod stage;
 
+use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open,
 };
+use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
+use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
-use stage::Stage;
-use stage::model::{CAPABILITY, Model, SLOW, TOOL_ANSWER};
-use std::ffi::OsString;
+use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
-use tempfile::TempDir;
+use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const HELPER: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
-#[cfg(unix)]
-const START: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/start.sh");
-/// The key that the agent finds in its own configuration.
-const OWN_KEY: &str = "sk-own-0000000000000000";
-/// Includes the start of a program that the system has not seen before. Claude Code writes such a
-/// script into each new home, and a busy macOS held its first run for more than two minutes.
-const LONG: Duration = Duration::from_secs(300);
-
-/// What a test must know about an agent.
-struct Agent {
-    id: &'static str,
-    variable: &'static str,
-    /// An argument that tells its process from the others.
-    #[cfg_attr(windows, allow(dead_code))]
-    argument: &'static str,
-    /// Writes the configuration of the user, and adds to the environment what is part of it.
-    configure: fn(&Rig, &mut Launch),
-}
-
-const CODEX: Agent = Agent {
-    id: "codex",
-    variable: "BYOK_TEST_CODEX",
-    argument: "app-server",
-    configure: |rig, launch| {
-        let home = rig.stage.path("home/.codex");
-        fs::create_dir_all(&home).unwrap();
-        let config = format!(
-            r#"
-model = "test-model"
-model_provider = "loopback"
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
-check_for_update_on_startup = false
-[analytics]
-enabled = false
-[model_providers.loopback]
-name = "loopback"
-base_url = "{}"
-wire_api = "responses"
-requires_openai_auth = true
-request_max_retries = 0
-stream_max_retries = 0
-"#,
-            rig.model.url("v1")
-        );
-        fs::write(home.join("config.toml"), config).unwrap();
-        let login = json!({"auth_mode": "apikey", "OPENAI_API_KEY": OWN_KEY});
-        fs::write(home.join("auth.json"), login.to_string()).unwrap();
-        launch.env.insert("CODEX_HOME".into(), home.into());
-    },
-};
-
-const CLAUDE: Agent = Agent {
-    id: "claude",
-    variable: "BYOK_TEST_CLAUDE",
-    argument: "--replay-user-messages",
-    configure: |rig, launch| {
-        // With a directory of its own it also uses its own entry in the keychain of the system.
-        let home = rig.stage.path("home/.claude");
-        fs::create_dir_all(&home).unwrap();
-        let allow = ["Bash", "PowerShell", "mcp__host__ask"];
-        let settings = json!({"permissions": {"allow": allow}});
-        fs::write(home.join("settings.json"), settings.to_string()).unwrap();
-        launch.env.insert("CLAUDE_CONFIG_DIR".into(), home.into());
-        for (name, value) in [
-            ("ANTHROPIC_BASE_URL", rig.model.url("")),
-            ("ANTHROPIC_API_KEY", OWN_KEY.into()),
-            ("ANTHROPIC_MODEL", "test-model".into()),
-            ("CLAUDE_CODE_MAX_RETRIES", "0".into()),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
-            ("DISABLE_AUTOUPDATER", "1".into()),
-            ("BASH_DEFAULT_TIMEOUT_MS", LONG.as_millis().to_string()),
-        ] {
-            launch.env.insert(name.into(), value.into());
-        }
-    },
-};
-
-/// The surroundings of one test. Nothing in it comes from the user of this machine but `PATH`.
-struct Rig {
-    agent: &'static Agent,
-    stage: Stage,
-    model: Model,
-    _directory: TempDir,
-}
 
 impl Rig {
-    fn new(agent: &'static Agent) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        // macOS has a link in the path of its temporary directory. Windows would add a prefix that
-        // its own programs do not take.
-        let stage = Stage(if cfg!(unix) {
-            directory.path().canonicalize().unwrap()
-        } else {
-            directory.path().to_owned()
-        });
-        let rig = Self {
-            agent,
-            stage,
-            model: Model::start(),
-            _directory: directory,
-        };
-        fs::create_dir_all(rig.stage.path("home")).unwrap();
-        rig
-    }
-
-    fn launch(&self) -> Launch {
-        let mut launch = self.stage.launch();
-        let home = self.stage.path("home");
-        for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
-            launch.env.insert(name.into(), home.clone().into());
-        }
-        // Where the programs of the system are.
-        for name in [
-            "PATH",
-            "PATHEXT",
-            "ComSpec",
-            "SystemRoot",
-            "SystemDrive",
-            "ProgramFiles",
-        ] {
-            launch
-                .env
-                .extend(std::env::var_os(name).map(|value| (name.into(), value)));
-        }
-        // Nobody listens there, so nothing leaves this machine.
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            let nobody = OsString::from("http://127.0.0.1:1");
-            launch.env.insert(name.into(), nobody.clone());
-            launch.env.insert(name.to_lowercase().into(), nobody);
-        }
-        for name in ["NO_PROXY", "no_proxy"] {
-            launch.env.insert(name.into(), "127.0.0.1,localhost".into());
-        }
-        let variable = self.agent.variable;
-        let program = std::env::var_os(variable).unwrap_or_else(|| panic!("{variable} is not set"));
-        launch.executable = Some(program.into());
-        (self.agent.configure)(self, &mut launch);
-        launch
-    }
-
-    /// On Unix the worker has an argument list that only this test knows, and its stderr is kept.
-    fn program(&self) -> PathBuf {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let script = self.stage.path("start");
-            if !script.exists() {
-                symlink(PROGRAM, self.stage.path("byok-worker")).unwrap();
-                symlink(START, &script).unwrap();
-            }
-            script
-        }
-        #[cfg(windows)]
-        PROGRAM.into()
-    }
-
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
         let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
@@ -299,6 +145,7 @@ tests! {
     codex claude
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
+    calls_a_tool_of_the_gateway_while_it_has_the_grant
     remembers_after_a_resume
     keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
@@ -352,6 +199,57 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     assert!(events.contains(&ended), "{events:?}");
     assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
     session.control.close().await.unwrap();
+}
+
+/// The resumed session has another address, and the same words about its tools (I12).
+async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let grants = Arc::new(OneGrant::new());
+    let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+    let first = first.unwrap();
+    let mut launch = rig.launch();
+    launch.mcp_servers = vec![first.address().clone()];
+    let mut session = rig.open(launch.clone()).await.unwrap();
+    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(text(&events).contains(told), "{events:?}");
+        let ended = events.iter().find_map(|event| match event {
+            Event::ToolEnded { failed, .. } => Some(*failed),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::Usage { .. }
+            | Event::TurnEnded(_) => None,
+        });
+        assert_eq!(ended, Some(failed), "{events:?}");
+        grants.revoke();
+    }
+    session.control.close().await.unwrap();
+
+    let grants = Arc::new(OneGrant::new());
+    let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+    let second = second.unwrap();
+    let addresses = [first.address().clone(), second.address().clone()];
+    first.close().await;
+    launch.mcp_servers = vec![addresses[1].clone()];
+    launch.resume = Some(session.control.session_ref());
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains(ANSWER), "{events:?}");
+    session.control.close().await.unwrap();
+
+    let asked = rig.model.asked();
+    for pair in asked.windows(2) {
+        let changes = request_changes(&pair[0].1, &pair[1].1);
+        assert!(changes.is_empty(), "{}", changes.join("\n"));
+    }
+    for address in &addresses {
+        let secret = address.url.rsplit('/').next().unwrap();
+        assert_eq!(rig.stage.files_with(secret), [""; 0]);
+        let received = rig.model.received();
+        assert!(!received.iter().any(|request| request.contains(secret)));
+    }
 }
 
 async fn remembers_after_a_resume(rig: Rig) {

@@ -1,13 +1,13 @@
 //! The tools of the built-in agent, as [Pi](https://github.com/earendil-works/pi) has them.
 //!
 //! `read`, `bash`, `edit` and `write` have the rights of the user, on every path, as the tools of
-//! other coding agents do. Only a task that names a [scope](ScopeRoot) keeps the file tools inside
-//! it.
+//! other coding agents do. Only a task that names a [scope](Launch::file_scope) keeps the file
+//! tools inside it.
 //!
 //! **`bash` is no sandbox, also with a scope.** A command reads and writes every file of the user
 //! and uses the network, and no check of a path can change that. So a scope is only taken together
-//! with a [`ToolGate`](byok_runtime::ToolGate), which whoever calls [`Tools::call`] asks before
-//! every call. Then each command is a decision of the Host.
+//! with a [`ToolGate`](byok_runtime::ToolGate), see [`byok_runtime::open`]. Whoever calls
+//! [`Tools::call`] asks it before every call. Then each command is a decision of the Host.
 //!
 //! When a command is cancelled or runs out of time, its whole process tree ends before the call
 //! returns. What an ordinary command leaves in the background goes on until [`Tools::close`]. When
@@ -27,9 +27,8 @@ mod text;
 mod write;
 
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{Launch, StillRunning};
+use byok_runtime::{FileRoot, Launch, StillRunning};
 use files::Files;
-pub use files::ScopeRoot;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -43,7 +42,7 @@ use std::time::Duration;
 use std::{fmt, io};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// The largest file that is edited, or shown as an image.
 const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -202,24 +201,14 @@ impl Tools {
     /// Commands get `launch.env` and nothing of the environment of this process. A variable that
     /// holds the provider key or the address of an MCP server is left out.
     ///
-    /// Without a `scope` the file tools may use every path. With one, they stay in its directories
-    /// and follow no link there. The working directory only belongs to it if it is named.
-    pub fn open(
-        launch: &Launch,
-        trees: Arc<ProcessTrees>,
-        scope: Option<Vec<ScopeRoot>>,
-    ) -> io::Result<Self> {
-        if scope.is_some() && launch.tool_gate.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a file scope needs a tool gate, because it does not hold for commands",
-            ));
-        }
+    /// Without a scope the file tools may use every path. With one, they stay in its directories
+    /// and follow no link there.
+    pub fn open(launch: &Launch, trees: Arc<ProcessTrees>) -> io::Result<Self> {
         let cwd = std::path::absolute(&launch.cwd)?;
         // A command that wrote too much is answered with the name of a file there.
         let scratch = std::path::absolute(&launch.scratch)?;
-        let scope = scope.map(|mut roots| {
-            roots.push(ScopeRoot {
+        let scope = launch.file_scope.clone().map(|mut roots| {
+            roots.push(FileRoot {
                 path: scratch.clone(),
                 writable: false,
             });
@@ -317,13 +306,14 @@ impl Tools {
     }
 
     /// Stops every call and refuses new ones. `Ok` proves that everything has ended that the
-    /// commands had started, as far as [`byok_platform::process_tree`] can. The call can be
-    /// repeated.
-    pub async fn close(&self) -> Result<(), StillRunning> {
+    /// commands had started, as far as [`byok_platform::process_tree`] can. It answers `within` the
+    /// time. The call can be repeated.
+    pub async fn close(&self, within: Duration) -> Result<(), StillRunning> {
+        let deadline = Instant::now() + within;
         self.0.calls.send_modify(|calls| calls.closed = true);
         let mut calls = self.0.calls.subscribe();
         let idle = calls.wait_for(|calls| calls.running == 0);
-        if timeout(STOP_WITHIN, idle).await.is_err() {
+        if timeout_at(deadline, idle).await.is_err() {
             return Err(StillRunning("a tool call has not come to an end".into()));
         }
         let session = self.0.clone();
@@ -334,7 +324,10 @@ impl Tools {
             let ended: Vec<Result<(), String>> = std::thread::scope(|scope| {
                 let ending: Vec<_> = leftovers
                     .iter_mut()
-                    .map(|left| scope.spawn(move || left.end(|_, _| {})))
+                    .map(|left| {
+                        let rest = deadline.saturating_duration_since(Instant::now());
+                        scope.spawn(move || left.end(rest, |_, _| {}))
+                    })
                     .collect();
                 let broken = |_| Err("ending a command broke down".into());
                 let ended = ending.into_iter();
@@ -346,9 +339,10 @@ impl Tools {
             leftovers.retain(|_| left.next().unwrap_or(true));
             ended.into_iter().collect()
         });
-        match ended.await {
-            Ok(result) => result.map_err(StillRunning),
-            Err(error) => Err(StillRunning(error.to_string())),
+        match timeout_at(deadline, ended).await {
+            Ok(Ok(result)) => result.map_err(StillRunning),
+            Ok(Err(error)) => Err(StillRunning(error.to_string())),
+            Err(_) => Err(StillRunning("what a command left has not ended".into())),
         }
     }
 }

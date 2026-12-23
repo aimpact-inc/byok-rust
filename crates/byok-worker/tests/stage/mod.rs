@@ -69,6 +69,7 @@ impl Stage {
             provider_key: None,
             mcp_servers: Vec::new(),
             tool_gate: None,
+            file_scope: None,
         }
     }
 

@@ -210,6 +210,7 @@ async fn session(
             provider_key,
             mcp_servers: launch.mcp_servers,
             tool_gate: gate,
+            file_scope: launch.file_scope,
         };
         byok_runtime::open(&*runtime, launch).await
     };
