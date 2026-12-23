@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
+testing = ["sqlite", "rusqlite/trace"]
 
 [dependencies]
 async-trait.workspace = true
@@ -19,8 +20,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 
 [dev-dependencies]
-byok-store = { path = ".", features = ["sqlite"] }
-rusqlite = { workspace = true, features = ["trace"] }
+byok-store = { path = ".", features = ["sqlite", "testing"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 

@@ -1,0 +1,334 @@
+//! Which row of the store holds what, and what one command reads and writes.
+
+use super::Error;
+use crate::rules::{
+    Block, Bot, Effect, Lane, Live, Plan, Receipt, Root, Row, Slots, SlotsOf, Thread, Turn, TurnEnd,
+};
+use crate::{BotId, ThreadId, TurnId};
+use byok_kernel::{RunId, TenantId};
+use byok_store::StoreError;
+use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub(super) trait Record: Serialize + DeserializeOwned {
+    const AREA: &'static str;
+
+    fn key(&self) -> String;
+
+    fn places(&self) -> Vec<Place> {
+        Vec::new()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The turn that a run works for. It is written with the run and never changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Work {
+    pub run: RunId,
+    pub thread: ThreadId,
+    pub turn: TurnId,
+}
+
+/// An effect until somebody carried it out, and after.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Outgoing {
+    pub key: String,
+    pub effect: Effect,
+    pub waits_since: Option<u64>,
+}
+
+/// Which threads to look for. Each of these is an index: finding one thread costs the same,
+/// however many there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Find<'a> {
+    /// The main thread of a Bot, if its next turn can start.
+    ReadyMain(&'a BotId),
+    /// Other threads of a Bot whose next turn is in this lane and can start. The one that waits
+    /// longest is first.
+    Ready(&'a BotId, Lane),
+    /// Threads of a Bot whose next turn is blocked, for example after its settings changed.
+    Blocked(&'a BotId),
+    /// The same for the turns that one root pays for, see [`Effect::RetryBlocked`].
+    BlockedBy(&'a TurnId),
+    /// Threads of a Bot with a turn that waits or runs, see [`Effect::WithdrawWork`].
+    WithWork(&'a BotId),
+    /// Results that the owner is asked about, by the time from which he is asked.
+    Review,
+}
+
+impl Find<'_> {
+    pub(super) fn index(&self) -> (&'static str, &str) {
+        match self {
+            Self::ReadyMain(bot) => ("ready.main", bot.as_str()),
+            Self::Ready(bot, Lane::Foreground) => ("ready.foreground", bot.as_str()),
+            Self::Ready(bot, Lane::Background) => ("ready.background", bot.as_str()),
+            Self::Blocked(bot) => ("blocked", bot.as_str()),
+            Self::BlockedBy(root) => ("blocked_by", root.as_str()),
+            Self::WithWork(bot) => ("with_work", bot.as_str()),
+            Self::Review => ("review", ""),
+        }
+    }
+
+    fn at(&self, at: u64) -> Place {
+        let (index, group) = self.index();
+        Place {
+            index: index.into(),
+            group: group.into(),
+            at,
+        }
+    }
+}
+
+impl Record for Bot {
+    const AREA: &'static str = "bot";
+
+    fn key(&self) -> String {
+        self.id().to_string()
+    }
+}
+
+impl Record for Thread {
+    const AREA: &'static str = "bot.thread";
+
+    fn key(&self) -> String {
+        self.id().to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        let bot = self.bot();
+        let mut places = Vec::new();
+        if self.running().is_some() || !self.queue().is_empty() {
+            places.push(Find::WithWork(bot).at(self.created_at()));
+        }
+        if let Some(next) = self.next() {
+            match &next.block {
+                None if self.is_main() => places.push(Find::ReadyMain(bot).at(next.since)),
+                None => places.push(Find::Ready(bot, next.lane).at(next.since)),
+                Some(Block::BudgetExhausted | Block::NoOffer { .. }) => {
+                    places.push(Find::Blocked(bot).at(next.since));
+                    places.push(Find::BlockedBy(&next.root).at(next.since));
+                }
+            }
+        }
+        let review = self.review(&Live::default());
+        if let Some(due) = review.and_then(|review| review.due) {
+            places.push(Find::Review.at(due));
+        }
+        places
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.may_close_at()
+    }
+}
+
+impl Record for Turn {
+    const AREA: &'static str = "bot.turn";
+
+    fn key(&self) -> String {
+        self.id.to_string()
+    }
+}
+
+impl Record for TurnEnd {
+    const AREA: &'static str = "bot.turn_end";
+
+    fn key(&self) -> String {
+        self.turn.to_string()
+    }
+}
+
+impl Record for Root {
+    const AREA: &'static str = "bot.root";
+
+    fn key(&self) -> String {
+        self.id().to_string()
+    }
+}
+
+impl Record for Slots {
+    const AREA: &'static str = "bot.slots";
+
+    fn key(&self) -> String {
+        slots_key(self.of())
+    }
+}
+
+impl Record for Receipt {
+    const AREA: &'static str = "bot.receipt";
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+}
+
+impl Record for Work {
+    const AREA: &'static str = "bot.run";
+
+    fn key(&self) -> String {
+        self.run.to_string()
+    }
+}
+
+impl Record for Outgoing {
+    const AREA: &'static str = "bot.effect";
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.waits_since
+    }
+}
+
+fn slots_key(of: &SlotsOf) -> String {
+    match of {
+        SlotsOf::Bot(bot) => format!("bot/{bot}"),
+        SlotsOf::Device(device) => format!("device/{device}"),
+    }
+}
+
+pub(super) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
+    serde_json::from_str(body).map_err(|error| StoreError::Backend(error.into()))
+}
+
+pub(super) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
+    Ok(RowChange {
+        area: T::AREA.into(),
+        key: value.key(),
+        expected,
+        body: serde_json::to_string(value).map_err(|error| StoreError::Backend(error.into()))?,
+        places: value.places(),
+        wake: value.wake(),
+    })
+}
+
+/// A run that a decision starts.
+pub(super) struct Begin {
+    pub run: RunId,
+    pub turn: TurnId,
+    pub session: Plan,
+}
+
+/// The rows of one command, from the first read to the commit. Every row that it read must still
+/// be the same then, written or not, so a command acts as if nothing else ran at the same time.
+/// A row that was missing is not checked. The command creates it, or it is one of [`Slots`] and the
+/// command starts nothing.
+pub(super) struct Rows<'a> {
+    store: &'a dyn RunStore,
+    tenant: &'a TenantId,
+    seen: BTreeMap<(&'static str, String), Option<u64>>,
+    written: Vec<RowChange>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(store: &'a dyn RunStore, tenant: &'a TenantId) -> Self {
+        Self {
+            store,
+            tenant,
+            seen: BTreeMap::new(),
+            written: Vec::new(),
+        }
+    }
+
+    pub async fn read<T: Record>(&mut self, key: &str) -> Result<Option<T>, StoreError> {
+        let row = self.store.load_row(self.tenant, T::AREA, key).await?;
+        let revision = row.as_ref().map(|row| row.revision);
+        self.seen.insert((T::AREA, key.to_owned()), revision);
+        row.map(|row| decode(&row.value)).transpose()
+    }
+
+    pub async fn need<T: Record>(&mut self, key: &str) -> Result<T, Error> {
+        self.read(key).await?.ok_or(Error::NotFound)
+    }
+
+    pub async fn slots(&mut self, of: SlotsOf) -> Result<Slots, StoreError> {
+        let found = self.read(&slots_key(&of)).await?;
+        Ok(found.unwrap_or_else(|| Slots::new(of)))
+    }
+
+    /// The slots of the workers of a Bot. The main thread is none of them, so its commands do not
+    /// depend on that row.
+    pub async fn workers(&mut self, thread: &Thread) -> Result<Slots, StoreError> {
+        let of = SlotsOf::Bot(thread.bot().clone());
+        if thread.is_main() {
+            return Ok(Slots::new(of));
+        }
+        self.slots(of).await
+    }
+
+    pub fn put<T: Record>(&mut self, value: &T) -> Result<(), StoreError> {
+        let seen = self.seen.get(&(T::AREA, value.key()));
+        let change = change(value, seen.copied().flatten())?;
+        self.written.push(change);
+        Ok(())
+    }
+
+    /// Takes a decision. The runs that it starts are for the caller, all other effects are rows.
+    pub fn decided(
+        &mut self,
+        rows: Vec<Row>,
+        effects: Vec<Effect>,
+        now: u64,
+    ) -> Result<Option<Begin>, StoreError> {
+        for row in &rows {
+            match row {
+                Row::Bot(it) => self.put(it)?,
+                Row::Thread(it) => self.put(it)?,
+                Row::Turn(it) => self.put(it)?,
+                Row::TurnEnd(it) => self.put(it)?,
+                Row::Root(it) => self.put(it)?,
+                Row::Slots(it) => self.put(it)?,
+                Row::Receipt(it) => self.put(it)?,
+            }
+        }
+        // No other decision writes this revision of the row, so the name is unique.
+        let cause = self.written.first().map(|row| {
+            let revision = row.expected.map_or(1, |before| before + 1);
+            (format!("{}/{revision}", row.area), row.key.clone())
+        });
+        let mut begin = None;
+        for (number, effect) in effects.into_iter().enumerate() {
+            if let Effect::StartRun { run, turn, session } = effect {
+                begin = Some(Begin { run, turn, session });
+                continue;
+            }
+            let Some((revision, row)) = &cause else {
+                return Err(StoreError::Backend("an effect without a row".into()));
+            };
+            self.put(&Outgoing {
+                key: format!("{revision}/{number}/{row}"),
+                effect,
+                waits_since: Some(now),
+            })?;
+        }
+        Ok(begin)
+    }
+
+    /// What the commit writes, and what must be unchanged. `basis` holds rows of the caller.
+    pub fn finish(self, basis: &[RowCheck]) -> Joined {
+        let written = self.written;
+        let read = self.seen.into_iter().filter_map(|((area, key), revision)| {
+            Some(RowCheck {
+                area: area.into(),
+                key,
+                revision: revision?,
+            })
+        });
+        let mut checks: Vec<RowCheck> = basis.to_vec();
+        checks.extend(read);
+        let is = |check: &RowCheck, row: &RowChange| check.area == row.area && check.key == row.key;
+        checks.retain(|check| !written.iter().any(|row| is(check, row)));
+        Joined {
+            checks,
+            rows: written,
+            submissions: Vec::new(),
+        }
+    }
+}
