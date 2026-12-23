@@ -13,24 +13,35 @@ use std::collections::BTreeMap;
 
 const CASES: &str = include_str!("ts/reducer-cases.ndjson");
 
-/// Events without an input here, and why.
-const NOT_PORTED: &[(&[&str], &str)] = &[
-    (
-        &["admission.begin", "admission.stage", "admission.claimable"],
-        "The order of the checks belongs to admission. The rules get only its result, and store the \
-         claim in the commit that ends admission.",
-    ),
-    (
-        &[
+/// Events without a separate input here. Owners verify the behavior outside this comparison.
+struct NotPorted {
+    events: &'static [&'static str],
+    count: usize,
+    owner: &'static str,
+    why: &'static str,
+}
+
+const NOT_PORTED: &[NotPorted] = &[
+    NotPorted {
+        events: &["admission.begin", "admission.stage", "admission.claimable"],
+        count: 42,
+        owner: "M2-3a",
+        why: "The order of the checks belongs to admission. The rules get only its result, and store the \
+              claim in the commit that ends admission.",
+    },
+    NotPorted {
+        events: &[
             "startup.registered",
             "startup.transferred",
             "startup.disposed",
             "runtime.session_bound",
         ],
-        "They track which JavaScript object owns the session. `Starting` and `StopWorker` cover it.",
-    ),
-    (
-        &[
+        count: 49,
+        owner: "M2-3c",
+        why: "They track which JavaScript object owns the session. `Starting` and `StopWorker` cover it.",
+    },
+    NotPorted {
+        events: &[
             "terminal.evidence",
             "terminal.envelope_ready",
             "terminal.envelope_failed",
@@ -39,34 +50,44 @@ const NOT_PORTED: &[(&[&str], &str)] = &[
             "retry.finalization",
             "finish.completed",
         ],
-        "Encoding and storing the report is one `Persist`. The transport repeats the report, and \
-         `StopFailed` or `Recover` asks for the stop again.",
-    ),
-    (
-        &["approval.dispatch_next", "approval.stale"],
-        "The next request goes to the Host in the decision that makes room for it. A stale decision \
-         is a `HostDecided` that names no waiting request.",
-    ),
-    (
-        &["steer.failed"],
-        "It changes nothing. The device does not acknowledge a steer that failed.",
-    ),
-    (
-        &[
+        count: 93,
+        owner: "M2-3a, M2-3b, M2-3c",
+        why: "Encoding and storing the report is one `Persist`. The transport repeats the report, and \
+              `StopFailed` or `Recover` asks for the stop again.",
+    },
+    NotPorted {
+        events: &["approval.dispatch_next", "approval.stale"],
+        count: 25,
+        owner: "M2-2, M2-5",
+        why: "The next request goes to the Host in the decision that makes room for it. A stale decision \
+              is a `HostDecided` that names no waiting request.",
+    },
+    NotPorted {
+        events: &["steer.failed"],
+        count: 12,
+        owner: "M2-3b",
+        why: "It changes nothing. The device does not acknowledge a steer that failed.",
+    },
+    NotPorted {
+        events: &[
             "message.accepted",
             "message.refused",
             "message.send_attempted",
         ],
-        "The required Agent message is a product feature. The device reports `Completed` after it.",
-    ),
-    (
-        &[
+        count: 37,
+        owner: "M2-3d (unsupported offers only)",
+        why: "The required Agent message is a product feature. The device reports `Completed` after it.",
+    },
+    NotPorted {
+        events: &[
             "shutdown.stop_accepting",
             "shutdown.drain",
             "shutdown.completed",
         ],
-        "A shutdown concerns the device, not one execution. Each execution gets a `Fail`.",
-    ),
+        count: 38,
+        owner: "M2-3c",
+        why: "A shutdown concerns the device, not one execution. Each execution gets a `Fail`.",
+    },
 ];
 
 struct Difference {
@@ -75,6 +96,7 @@ struct Difference {
     phases: &'static [&'static str],
     /// Every result here, with the number of cases that have it.
     results: &'static [(usize, &'static str)],
+    owner: &'static str,
     why: &'static str,
 }
 
@@ -90,21 +112,22 @@ const FAILURES: &[&str] = &[
     "terminal.requested",
 ];
 
-/// Two more differences have no case, because TS keeps these rules outside the reducer:
-/// - TS drops a repeated sealed steer by its id (`daemon/sealed-task.ts:224-252`). Here that is the
-///   work of the device inbox.
-/// - The effect `send.approval_resolved` holds a reason, and the sender drops it, because the
-///   message has no field for one. Here the effect has none.
-///
-/// One rule is the same on both sides and easy to miss: when an execution ends, nothing tells the
-/// Host that the approval it sees is gone. The Host closes it with the report
-/// (`cloud/src/approval-timeline.ts:114-118`).
+/// Three more differences fall outside a single reducer call and its counts:
+/// - TS drops a repeated sealed steer by its id (`daemon/sealed-task.ts:224-252`). The device
+///   inbox owns deduplication (M2-3b).
+/// - TS drops the reason from `send.approval_resolved` on the wire. Here the effect has none
+///   (M2-3d).
+/// - On finish, TS drains the queue, then withdraws the dispatched approval. Only the latter
+///   sends the Host a rejection (`task-runner/finish.ts:269-271,317-339`,
+///   `reducer-approval-rows.ts:282-325`, `approvals.ts:172-176,417-420`). Rust ends the execution
+///   without a separate `TellHost` for that request (M2-5, M2-3d).
 const DIFFERENCES: &[Difference] = &[
     Difference {
         rows: &["X1"],
         events: &["cancel.received"],
         phases: &["none"],
         results: &[(2, "None None []")],
+        owner: "M2-3b",
         why: "A cancellation that comes before its offer is acknowledged and forgotten. TS notes it \
               and declines the offer later. Here the offer is admitted, and the coordinator refuses \
               its claim (`Refusal::Cancelled` or `AlreadySettled` in `attempt.rs`).",
@@ -120,6 +143,7 @@ const DIFFERENCES: &[Difference] = &[
             ),
             (4, r#"Ending Some(("cancelled", "", false)) []"#),
         ],
+        owner: "M2-3a, M2-3b",
         why: "Stricter: a cancellation fixes the report `Cancelled` at once, in the commit that \
               allows its acknowledgement. TS remembers a flag, or declines.",
     },
@@ -140,6 +164,7 @@ const DIFFERENCES: &[Difference] = &[
             (1, r#"Ending Some(("failed", "spawn failed", true)) []"#),
             (1, r#"Ending Some(("failed", "stop", false)) []"#),
         ],
+        owner: "M2-3c",
         why: "Stricter: a start that failed can leave processes behind, so the workspace waits for \
               the proof. TS releases it at once.",
     },
@@ -151,6 +176,7 @@ const DIFFERENCES: &[Difference] = &[
             1,
             r#"Ending Some(("declined", "runtime start failed", false)) [ReleaseWorkspace]"#,
         )],
+        owner: "M2-3a",
         why: "Stricter: the coordinator refuses a failure from a device without a claim, so this is \
               a decline.",
     },
@@ -159,6 +185,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["approval.decided"],
         phases: &["awaiting_approval"],
         results: &[(1, r#"Running([]) None [Answer("r1", false)]"#)],
+        owner: "M2-5",
         why: "The runtime contract asks only for single tool calls, so a denial never ends the \
               execution.",
     },
@@ -170,6 +197,7 @@ const DIFFERENCES: &[Difference] = &[
             1,
             r#"Running([]) None [Tell("r1", false), Answer("r1", false)]"#,
         )],
+        owner: "M2-5, M2-3d",
         why: "TS has a moment in which requests wait and none is with the Host. Here the first one \
               always is, so the Host hears that it was withdrawn.",
     },
@@ -178,6 +206,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["turn.ended"],
         phases: &["running"],
         results: &[(1, r#"Ending Some(("completed", "", false)) []"#)],
+        owner: "M2-3d (unsupported offers only)",
         why: "The required Agent message is not ported. See `NOT_PORTED`.",
     },
     Difference {
@@ -194,6 +223,7 @@ const DIFFERENCES: &[Difference] = &[
                 r#"Ending Some(("failed", "runtime exploded", true)) [ReleaseWorkspace]"#,
             ),
         ],
+        owner: "M2-3a, M2-3c",
         why: "The report was stored before it was sent, so the workspace does not wait for a second \
               commit.",
     },
@@ -202,6 +232,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["turn.ended"],
         phases: &["awaiting_approval"],
         results: &[(1, r#"Ending Some(("completed", "", false)) []"#)],
+        owner: "M2-5, M2-3d",
         why: "The runtime ended the turn, so it no longer waits for the approval. TS completes such \
               a task through T2.",
     },
@@ -210,6 +241,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["claim.journaled"],
         phases: &["received", "admitting"],
         results: &[(2, r#"Claiming None [Claim]"#)],
+        owner: "M2-3a",
         why: "`Received` covers the three phases of TS before the claim is stored.",
     },
     Difference {
@@ -234,6 +266,7 @@ const DIFFERENCES: &[Difference] = &[
                 r#"Ending Some(("declined", "left out", false)) [ReleaseWorkspace]"#,
             ),
         ],
+        owner: "M2-3c, M2-4",
         why: "Stricter: an admission that ends too late gives back the workspace that it locked.",
     },
     Difference {
@@ -260,6 +293,7 @@ const DIFFERENCES: &[Difference] = &[
             ),
             (24, r#"Ending Some(("failed", "", false)) []"#),
         ],
+        owner: "M2-3a",
         why: "`Fail` is one input for nine events. TS accepts each event only where its own code can \
               send it, or only with the claim flags that these table cases leave out.",
     },
@@ -268,6 +302,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["approval.requested"],
         phases: &["running", "awaiting_approval"],
         results: &[(2, r#"Running(["none"]) None [Ask("none")]"#)],
+        owner: "M2-3d, M2-5",
         why: "The table event has no request id. Here a request cannot exist without one.",
     },
     Difference {
@@ -275,6 +310,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["offer.received"],
         phases: &["none"],
         results: &[(1, r#"Received None []"#)],
+        owner: "M2-3d",
         why: "The table event has no offer. Here an offer input cannot exist without one.",
     },
     Difference {
@@ -282,6 +318,7 @@ const DIFFERENCES: &[Difference] = &[
         events: &["cancel.received"],
         phases: &["running"],
         results: &[(2, r#"Ending Some(("cancelled", "", false)) []"#)],
+        owner: "M2-3a, M2-3b",
         why: "The device loads the execution that an input names, so an input for another one cannot \
               arrive here.",
     },
@@ -653,7 +690,7 @@ fn the_results_equal_the_typescript_reducer_except_where_listed() {
         let event = text(&case["event"], "type").unwrap();
         if let Some(listed) = NOT_PORTED
             .iter()
-            .position(|(events, _)| events.contains(&event))
+            .position(|group| group.events.contains(&event))
         {
             skipped[listed] += 1;
             continue;
@@ -693,11 +730,20 @@ fn the_results_equal_the_typescript_reducer_except_where_listed() {
             )),
         }
     }
-    let different: Vec<usize> = differing.iter().map(|d| d.values().sum()).collect();
-    println!("equal {equal}, different {different:?}, not ported {skipped:?}");
     assert!(unexplained.is_empty(), "{}", unexplained.join("\n"));
-    for (count, (_, why)) in skipped.iter().zip(NOT_PORTED) {
-        assert_ne!(*count, 0, "unused entry: {why}");
+    assert_eq!(equal, 229, "matching cases");
+    assert_eq!(
+        differing.iter().flat_map(|d| d.values()).sum::<usize>(),
+        79,
+        "documented differences"
+    );
+    assert_eq!(
+        skipped.iter().sum::<usize>(),
+        296,
+        "cases without a direct comparison"
+    );
+    for (count, group) in skipped.into_iter().zip(NOT_PORTED) {
+        assert_eq!(count, group.count, "{}: {}", group.owner, group.why);
     }
     for (results, difference) in differing.iter().zip(DIFFERENCES) {
         let expected: BTreeMap<String, usize> = difference
@@ -705,6 +751,10 @@ fn the_results_equal_the_typescript_reducer_except_where_listed() {
             .iter()
             .map(|(count, result)| ((*result).to_owned(), *count))
             .collect();
-        assert_eq!(*results, expected, "{}", difference.why);
+        assert_eq!(
+            *results, expected,
+            "{}: {}",
+            difference.owner, difference.why
+        );
     }
 }
