@@ -93,7 +93,7 @@ pub enum Command {
     },
     Settle {
         by: InstallationId,
-        /// The executor that the installation echoes. Absent only before a claim.
+        /// The executor that the installation echoes. Absent before a claim, and always in a decline.
         executor: Option<Executor>,
         report: Report,
     },
@@ -131,7 +131,7 @@ pub enum Refusal {
     ExecutorMismatch,
     #[error("the attempt has not been claimed")]
     NotClaimed,
-    #[error("an attempt can be declined only before its claim")]
+    #[error("a claimed attempt can be declined only after its cancellation")]
     AlreadyClaimed,
     #[error("the Host cancelled the attempt")]
     Cancelled,
