@@ -1,9 +1,9 @@
 //! Where a message goes: back to the one that it answers, or where the owner allowed it.
 
-use crate::rules::channel::Unheard;
+use crate::rules::channel::{Received, Strangers};
 use crate::store::NEWEST_FIRST;
 use crate::store::rows::Record;
-use crate::{BotId, PersonId, ThreadId, TurnId};
+use crate::{BotId, PersonId};
 use byok_store::runs::Place;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,20 +26,7 @@ pub struct Reply {
     pub expires_at: u64,
 }
 
-/// A message that came in, without its text: that stands in the turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Received {
-    /// The same platform message has the same key.
-    pub key: String,
-    pub thread: ThreadId,
-    pub channel: String,
-    /// The id of the message on the platform.
-    pub message: String,
-    pub at: u64,
-    pub became: Became,
-}
-
-/// The row of a message that came in.
+/// The row of a message of the owner.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Kept {
     pub received: Received,
@@ -51,7 +38,8 @@ pub(super) struct Kept {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Secret {
-    token: String,
+    /// `None` when nothing needs it any more.
+    token: Option<String>,
     expires_at: u64,
 }
 
@@ -60,40 +48,36 @@ impl Kept {
         Self {
             received,
             reply: reply.map(|reply| Secret {
-                token: reply.token.0,
+                token: Some(reply.token.0),
                 expires_at: reply.expires_at,
             }),
             check_at: u64::MAX,
         }
     }
 
-    pub fn has_reply(&self) -> bool {
+    /// The platform gave something to answer it with, also when that is over.
+    pub fn had_reply(&self) -> bool {
         self.reply.is_some()
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.reply.as_ref().is_some_and(|it| it.token.is_some())
     }
 
     /// With what it can be answered at this time.
     pub fn reply(&self, now: u64) -> Option<Reply> {
-        let secret = self.reply.as_ref()?;
-        (secret.expires_at > now).then(|| Reply {
-            token: Token(secret.token.clone()),
+        let secret = self.reply.as_ref().filter(|it| it.expires_at > now)?;
+        Some(Reply {
+            token: Token(secret.token.clone()?),
             expires_at: secret.expires_at,
         })
     }
 
     pub fn forget(&mut self) {
-        self.reply = None;
+        if let Some(secret) = &mut self.reply {
+            secret.token = None;
+        }
     }
-}
-
-/// Every message of a person has a place where the owner can see what became of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "became", content = "turn", rename_all = "snake_case")]
-pub enum Became {
-    /// It has not reached its thread. The platform delivers it again.
-    Nothing,
-    /// The turn that answers it.
-    Turn(TurnId),
-    Unheard(Unheard),
 }
 
 impl Record for Kept {
@@ -112,8 +96,20 @@ impl Record for Kept {
     }
 
     fn wake(&self) -> Option<u64> {
-        let reply = self.reply.as_ref()?;
+        let reply = self.reply.as_ref().filter(|it| it.token.is_some())?;
         Some(self.check_at.min(reply.expires_at))
+    }
+}
+
+impl Record for Strangers {
+    const AREA: &'static str = "bot.strangers";
+
+    fn key(&self) -> String {
+        self.thread.to_string()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.forget_at()
     }
 }
 

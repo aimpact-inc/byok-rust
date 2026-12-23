@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::channel::{
-    Content, Delivery, Failed, NoRoute, Refused, Route, Sender, Shown, Unheard, hear,
+    self, Content, Delivery, Failed, NoRoute, Received, Refused, Route, Sender, Shown, Strangers,
+    Unheard, hear,
 };
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
@@ -752,6 +753,30 @@ fn only_the_verified_owner_is_heard_and_not_in_a_group() {
     }
 }
 
+#[test]
+fn a_conversation_keeps_the_latest_strangers_for_thirty_days() {
+    let message = |number: usize| Received {
+        key: number.to_string(),
+        thread: ThreadId::new("main").unwrap(),
+        channel: "chat".into(),
+        message: number.to_string(),
+        at: number as u64,
+        became: channel::Became::Unheard(Unheard::NotVerified),
+    };
+    let mut row = Strangers::none(ThreadId::new("main").unwrap());
+    assert_eq!(row.forget_at(), None);
+    for number in 0..Strangers::MAX + 2 {
+        row = row.with(message(number), number as u64);
+        assert_eq!(row.with(message(number), number as u64), row, "twice");
+        assert_eq!(row.messages().last(), Some(&message(number)));
+        assert_eq!(row.messages().len(), (number + 1).min(Strangers::MAX));
+    }
+    let at = row.forget_at().unwrap();
+    assert_eq!(at, 2 + Strangers::KEPT_MS);
+    assert_eq!(row.recent(at - 1), row);
+    assert_eq!(row.recent(at).messages().len(), Strangers::MAX - 1);
+}
+
 /// Everything that can happen to a message on its way out, from every state that it can reach.
 #[test]
 fn every_state_of_a_delivery_keeps_the_rules() {
@@ -911,10 +936,16 @@ fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
         let is_active = routine.lifecycle == Lifecycle::Active;
         // Only an active one has a time, and it always has one.
         assert_eq!(routine.next.is_some(), is_active, "{routine:?}");
+        // No time comes twice.
+        if let (Some(next), Some(last)) = (routine.next, &routine.last) {
+            assert!(next > last.planned, "{routine:?}");
+        }
         let mut after = Vec::new();
         for ms in [MINUTE, DAY / 2, DAY, 8 * DAY] {
             after.push((routine.clone(), now + ms));
         }
+        // The next one to look is another Host, whose clock is slow.
+        after.push((routine.clone(), now - MINUTE));
         if let Some(next) = routine.next {
             after.push((routine.clone(), next.max(now)));
             after.push((routine.clone(), (next + MINUTE).max(now)));
@@ -933,7 +964,14 @@ fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
                 }
             };
             assert_eq!(next.edited(edit, by, now).as_ref(), Ok(&next), "twice");
-            assert_eq!(next.last, routine.last);
+            let is_lost = next.next != routine.next && routine.come(now).is_some();
+            if is_lost {
+                let last = next.last.as_ref().unwrap();
+                assert!(last.planned <= now && matches!(last.became, Became::Nothing { .. }));
+                met.insert("changed too late");
+            } else {
+                assert_eq!(next.last, routine.last);
+            }
             // Nobody gives the words of somebody else more weight, or his own words that of others.
             let has_new_words =
                 (&next.schedule, &next.prompt) != (&routine.schedule, &routine.prompt);
@@ -991,7 +1029,13 @@ fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
         after.extend(passed.map(|next| (next, now)));
         open.extend(after.into_iter().map(|(next, now)| (next, now, depth + 1)));
     }
-    let all = ["in time", "late", "refused edit", "resumed"];
+    let all = [
+        "changed too late",
+        "in time",
+        "late",
+        "refused edit",
+        "resumed",
+    ];
     assert_eq!(met, BTreeSet::from(all));
 }
 

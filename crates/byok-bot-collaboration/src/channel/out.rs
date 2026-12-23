@@ -6,7 +6,7 @@ use super::{
 };
 use crate::BotId;
 use crate::content::name;
-use crate::rules::channel::{Failed, NoRoute, Route, State, contents};
+use crate::rules::channel::{Failed, NoRoute, Route, State, contents, way_out};
 use crate::rules::{Row, Source, Thread, Turn};
 use crate::store::NEWEST_FIRST;
 use crate::store::rows::{Record, change};
@@ -47,7 +47,7 @@ async fn answers(
 }
 
 /// Queues what a turn that ends has for the owner, for the commit that ends it. `made` is what the
-/// decision wrote. Without a way to the owner there is nothing, and he sees it in the app.
+/// decision wrote. He sees all of it in the app too.
 pub async fn queue(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -70,23 +70,25 @@ pub async fn queue(
         None => None,
     };
     let mut rows = Vec::new();
-    let reply = received.as_ref().and_then(|(kept, _)| {
-        let Received { key, channel, .. } = &kept.received;
-        let reply = kept.reply(now);
-        reply.map(|_| (Route::Reply(key.clone()), channel.clone()))
-    });
-    let way = match reply {
-        Some(way) => Some(way),
-        None if contents.is_empty() => None,
-        None => allowed(store, tenant, thread.bot())
-            .await?
-            .map(|(allowed, _)| pushed(allowed)),
-    };
-    if let Some(way) = way {
-        for (what, content) in contents {
-            let id = name(turn.id.as_str(), &format!("{what}/{}", way.0), 0);
-            let row = Delivery::new(id, turn, thread.bot().clone(), content, way.clone(), now);
-            rows.push(change(&row, None)?);
+    if !contents.is_empty() {
+        let kept = received.as_ref().map(|(kept, _)| kept);
+        let answer = kept.filter(|kept| kept.had_reply()).map(|kept| {
+            let Received { key, channel, .. } = &kept.received;
+            let way = (Route::Reply(key.clone()), channel.clone());
+            (way, kept.reply(now).is_some())
+        });
+        let push = allowed(store, tenant, thread.bot()).await?;
+        let push = push.map(|(allowed, _)| pushed(allowed));
+        if let Some((way, closed)) = way_out(answer, push) {
+            for (what, content) in contents {
+                let id = name(turn.id.as_str(), &format!("{what}/{}", way.0), 0);
+                let row = Delivery::new(id, turn, thread.bot().clone(), content, way.clone(), now);
+                let row = match closed {
+                    Some(why) => row.refused(why),
+                    None => row,
+                };
+                rows.push(change(&row, None)?);
+            }
         }
     }
     // This can have been the last turn that needed the token.
@@ -114,7 +116,7 @@ pub(super) async fn allowed(
 
 /// Lets [`Channels::advance`](super::Channels::advance) see whether the token is still needed.
 fn looked_at(mut kept: Kept, revision: u64, now: u64) -> Result<Option<RowChange>, StoreError> {
-    if !kept.has_reply() || kept.check_at <= now {
+    if !kept.has_token() || kept.check_at <= now {
         return Ok(None);
     }
     kept.check_at = now;

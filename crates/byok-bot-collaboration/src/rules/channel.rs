@@ -36,6 +36,78 @@ pub enum Unheard {
     InGroup,
 }
 
+/// A message that came in, without its text: that stands in the turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Received {
+    /// The same platform message has the same key.
+    pub key: String,
+    pub thread: ThreadId,
+    pub channel: String,
+    /// The id of the message on the platform.
+    pub message: String,
+    pub at: u64,
+    pub became: Became,
+}
+
+/// The owner can see what became of every message of a person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "became", content = "turn", rename_all = "snake_case")]
+pub enum Became {
+    /// It has not reached its thread. The platform delivers it again.
+    Nothing,
+    /// The turn that answers it.
+    Turn(TurnId),
+    Unheard(Unheard),
+}
+
+/// The latest messages in one conversation that started nothing. They have a row of their own, so
+/// nobody else can change what the Host keeps of a message of the owner, or fill its store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strangers {
+    pub thread: ThreadId,
+    /// The oldest first.
+    messages: Vec<Received>,
+}
+
+impl Strangers {
+    pub const MAX: usize = 50;
+    pub const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+    pub fn none(thread: ThreadId) -> Self {
+        let messages = Vec::new();
+        Self { thread, messages }
+    }
+
+    /// With one more. One that comes again changes nothing.
+    pub fn with(&self, message: Received, now: u64) -> Self {
+        let mut next = self.recent(now);
+        if !next.messages.iter().any(|known| known.key == message.key) {
+            next.messages.push(message);
+        }
+        let more = next.messages.len().saturating_sub(Self::MAX);
+        next.messages.drain(..more);
+        next
+    }
+
+    /// Without those that are too old.
+    pub fn recent(&self, now: u64) -> Self {
+        let mut next = self.clone();
+        let is_recent = |message: &Received| message.at.saturating_add(Self::KEPT_MS) > now;
+        next.messages.retain(is_recent);
+        next
+    }
+
+    /// When the next one is too old.
+    pub fn forget_at(&self) -> Option<u64> {
+        let oldest = self.messages.iter().map(|message| message.at).min();
+        oldest.map(|at| at.saturating_add(Self::KEPT_MS))
+    }
+
+    pub fn messages(&self) -> &[Received] {
+        &self.messages
+    }
+}
+
 /// Only the owner of the Bot gives it work, and only in a conversation of the two.
 pub fn hear(sender: &Sender, is_in_group: bool, owner: &PersonId) -> Result<(), Unheard> {
     match sender {
@@ -63,6 +135,22 @@ impl fmt::Display for Route {
             Self::Reply(id) => write!(f, "reply/{id}"),
             Self::Push(id) => write!(f, "push/{id}"),
         }
+    }
+}
+
+/// The way of a new message, and why it is closed. `answer` says also whether the message of the
+/// owner can still be answered. When it cannot, and he allowed no others, the new one waits closed
+/// until he sends it again.
+pub fn way_out(
+    answer: Option<((Route, String), bool)>,
+    push: Option<(Route, String)>,
+) -> Option<((Route, String), Option<NoRoute>)> {
+    match (answer, push) {
+        (Some((way, true)), _) | (None, Some(way)) | (Some((_, false)), Some(way)) => {
+            Some((way, None))
+        }
+        (Some((way, false)), None) => Some((way, Some(NoRoute::TooLate))),
+        (None, None) => None,
     }
 }
 

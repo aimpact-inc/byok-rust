@@ -864,6 +864,58 @@ async fn only_the_verified_owner_is_heard() {
 }
 
 #[tokio::test]
+async fn an_answer_that_is_ready_too_late_waits_for_the_owner_to_send_it_again() {
+    let fake = Fake::new([taken("p1")]);
+    let mut stage = stage(&fake).await;
+    stage.hear(incoming("in1", Some(10_000))).await;
+    let work = stage.work_on().await;
+    stage.pass_and_run(HOUR).await;
+    assert!(!stage.has_reply().await);
+    stage.complete(&work, "Final answer").await;
+    stage.pass_and_run(60_000).await;
+    assert_eq!(stage.all_shown().await, ["TooLate"]);
+    assert!(fake.calls().is_empty());
+    let old = stage.only().await.id;
+    let again = async || stage.channels().again(&tenant(), &owner(), &old).await;
+    assert!(matches!(again().await, Err(Error::NoRoute)));
+    stage.allow("direct").await;
+    again().await.unwrap();
+    stage.run().await;
+    assert_eq!(stage.all_shown().await, ["TooLate", "arrived p1"]);
+    assert_eq!(fake.calls()[0].to, "direct");
+}
+
+#[tokio::test]
+async fn a_copy_that_nobody_verified_takes_nothing_from_the_owner_and_is_forgotten() {
+    let fake = Fake::new([taken("p1")]);
+    let mut stage = stage(&fake).await;
+    let copy = || Incoming {
+        sender: Sender::NotVerified,
+        ..incoming("in1", Some(HOUR))
+    };
+    stage.receive(copy()).await.unwrap();
+    stage.hear(incoming("in1", Some(HOUR))).await;
+    stage.receive(copy()).await.unwrap();
+    let work = stage.work_on().await;
+    stage.complete(&work, "Final answer").await;
+    stage.run().await;
+    assert_eq!(fake.calls()[0].to, "in1 secret-in1");
+
+    let received = async |stage: &Stage| {
+        let received = stage
+            .channels()
+            .received(&tenant(), &main_thread(), 9)
+            .await;
+        received.unwrap().len()
+    };
+    assert_eq!(received(&stage).await, 2);
+    stage.pass_and_run(Strangers::KEPT_MS).await;
+    assert_eq!(received(&stage).await, 1);
+    let next = stage.channels().next_wake().await.unwrap();
+    assert_eq!(next, None);
+}
+
+#[tokio::test]
 async fn no_row_and_no_look_shows_the_token() {
     let fake = Fake::new([lost()]);
     let mut stage = stage(&fake).await;

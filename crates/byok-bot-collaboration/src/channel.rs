@@ -12,9 +12,11 @@
 mod out;
 mod route;
 
-pub use crate::rules::channel::{Content, Delivery, Refused, Sender, Shown, Unheard, Waits};
+pub use crate::rules::channel::{
+    Became, Content, Delivery, Received, Refused, Sender, Shown, Strangers, Unheard, Waits,
+};
 pub use out::{ended, queue, send_action};
-pub use route::{Allowed, Became, Received, Reply, Token};
+pub use route::{Allowed, Reply, Token};
 
 use crate::content::name;
 use crate::rules::channel::{NoRoute, Route, hear};
@@ -238,25 +240,21 @@ impl Channels {
             at: now,
             became: heard.map_or_else(Became::Unheard, |()| Became::Nothing),
         };
-        let row = self.load::<Kept>(tenant, &key).await?;
-        let before = row.as_ref().map(|(before, _)| &before.received.became);
-        if let (Some(Became::Turn(turn)), Ok(())) = (before, heard) {
-            return Ok(Heard::Turn(turn.clone()));
-        }
-        // It keeps the token with which it came first.
-        let is_new = match before {
-            Some(before) => matches!(before, Became::Unheard(_)) && heard.is_ok(),
-            None => true,
-        };
-        if is_new {
-            let expected = row.map(|(_, revision)| revision);
-            let kept = Kept::new(received, incoming.reply.filter(|_| heard.is_ok()));
-            // Another copy of the same message can be faster, and says the same.
-            self.write(tenant, Vec::new(), vec![change(&kept, expected)?])
-                .await?;
-        }
         if let Err(why) = heard {
+            self.keep_stranger(tenant, received, now).await?;
             return Ok(Heard::Unheard(why));
+        }
+        match self.load::<Kept>(tenant, &key).await? {
+            Some((kept, _)) => {
+                if let Became::Turn(turn) = kept.received.became {
+                    return Ok(Heard::Turn(turn));
+                }
+            }
+            None => {
+                // Another copy of the owner can be faster, and says the same.
+                let row = change(&Kept::new(received, incoming.reply), None)?;
+                self.write(tenant, Vec::new(), vec![row]).await?;
+            }
         }
         let said = Said {
             thread: incoming.thread,
@@ -295,6 +293,31 @@ impl Channels {
         Ok(Heard::Turn(turn))
     }
 
+    async fn keep_stranger(
+        &self,
+        tenant: &TenantId,
+        message: Received,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let thread = message.thread.clone();
+        for _ in 0..MAX_CONFLICTS {
+            let row = self.load::<Strangers>(tenant, thread.as_str()).await?;
+            let (before, revision) = match row {
+                Some((before, revision)) => (before, Some(revision)),
+                None => (Strangers::none(thread.clone()), None),
+            };
+            let next = before.with(message.clone(), now);
+            if next == before {
+                return Ok(());
+            }
+            let row = change(&next, revision)?;
+            if self.write(tenant, Vec::new(), vec![row]).await? {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Conflict)
+    }
+
     async fn echoed(
         &self,
         tenant: &TenantId,
@@ -324,7 +347,8 @@ impl Channels {
         Err(StoreError::Conflict)
     }
 
-    /// Messages that came in for a thread, the newest first.
+    /// Messages that came in for a thread, the newest first. Of those that started nothing only the
+    /// latest are kept, see [`Strangers`].
     pub async fn received(
         &self,
         tenant: &TenantId,
@@ -332,7 +356,14 @@ impl Channels {
         limit: u32,
     ) -> Result<Vec<Received>, StoreError> {
         let kept = self.newest::<Kept>(tenant, "thread", thread.as_str(), limit);
-        Ok(kept.await?.into_iter().map(|kept| kept.received).collect())
+        let kept = kept.await?.into_iter().map(|kept| kept.received);
+        let strangers = self.load::<Strangers>(tenant, thread.as_str()).await?;
+        let strangers = strangers.map(|(row, _)| row.recent(self.now()));
+        let strangers = strangers.iter().flat_map(|row| row.messages()).cloned();
+        let mut all: Vec<_> = kept.chain(strangers).collect();
+        all.sort_by_key(|message| std::cmp::Reverse(message.at));
+        all.truncate(limit as usize);
+        Ok(all)
     }
 
     /// Messages of a Bot that went out or will, the newest first.
@@ -497,7 +528,7 @@ impl Channels {
     /// The first time at which there is something to send or to clean. It can lie in the past.
     pub async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
         let mut first = None;
-        for area in [Delivery::AREA, Kept::AREA] {
+        for area in [Delivery::AREA, Kept::AREA, Strangers::AREA] {
             let rows = self.store.waking_rows(area, u64::MAX, None, 1).await?;
             first = first
                 .into_iter()
@@ -578,7 +609,7 @@ impl Channels {
         Ok(())
     }
 
-    /// Removes the tokens that nothing needs any more, in all tenants. One that fails stops no
+    /// Removes the tokens that nothing needs any more and old messages of strangers, in all tenants. One that fails stops no
     /// other one, and stays due.
     pub async fn advance(&self) -> Result<Vec<(WakingRow, StoreError)>, StoreError> {
         let mut failed = Vec::new();
@@ -587,12 +618,27 @@ impl Channels {
                 failed.push((row, error));
             }
         }
+        for row in table::due(&*self.store, Strangers::AREA, self.now()).await? {
+            if let Err(error) = self.clean_strangers(&row.tenant, &row.key).await {
+                failed.push((row, error));
+            }
+        }
         Ok(failed)
+    }
+
+    async fn clean_strangers(&self, tenant: &TenantId, thread: &str) -> Result<(), StoreError> {
+        let Some((row, revision)) = self.load::<Strangers>(tenant, thread).await? else {
+            return Ok(());
+        };
+        let row = change(&row.recent(self.now()), Some(revision))?;
+        // After a lost race it is still due, or somebody else did it.
+        self.write(tenant, Vec::new(), vec![row]).await?;
+        Ok(())
     }
 
     async fn clean(&self, tenant: &TenantId, key: &str) -> Result<(), StoreError> {
         let found = self.load::<Kept>(tenant, key).await?;
-        let Some((mut kept, revision)) = found.filter(|(kept, _)| kept.has_reply()) else {
+        let Some((mut kept, revision)) = found.filter(|(kept, _)| kept.has_token()) else {
             return Ok(());
         };
         if kept.reply(self.now()).is_some() && self.is_needed(tenant, &kept.received).await? {
