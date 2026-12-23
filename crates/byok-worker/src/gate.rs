@@ -119,7 +119,7 @@ mod tests {
         let questions = Arc::new(PipeGate::new(out));
         let gate = Arc::new(DeviceGate {
             questions: questions.clone(),
-            redactor: Redactor::new(Some(ProviderKey::new("sk-1".into()))),
+            redactor: Redactor::new(Some(&ProviderKey::new("sk-1".into())), &[]),
         });
         let calls: Vec<_> = (0..QUESTIONS + 2)
             .map(|_| {

@@ -2,8 +2,10 @@
 //!
 //! [`rules`] is the only place that decides whether one of these states may change. Whether an
 //! execution may change is the business of `byok-kernel`; here a run that ended is an input.
+//! [`store`] loads the rows that a decision reads and commits it, together with its run.
 
 mod ids;
 pub mod rules;
+pub mod store;
 
 pub use ids::{BotId, CardId, ClaimId, IdError, PersonId, QuestionId, ThreadId, TurnId};
