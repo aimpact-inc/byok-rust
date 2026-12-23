@@ -5,8 +5,11 @@
 
 mod contract;
 
-use byok_kernel::{InstallationId, TenantId};
-use byok_store::runs::RunStore;
+use byok_kernel::InstallationId;
+use byok_store::devices::{
+    AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
+};
+use byok_store::runs::{RunStore, submit};
 use byok_store::{PostgresStore, StoreError};
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -50,6 +53,38 @@ impl Database {
     /// A connection beside the store.
     async fn control(&self) -> Client {
         client(&self.config).await
+    }
+
+    /// Runs two transactions of which the second has to wait for the first. The first cannot commit
+    /// before that, because it needs a table that is locked.
+    async fn overlap<A, B>(
+        &self,
+        table: &str,
+        first: impl Future<Output = A> + Send + 'static,
+        second: impl Future<Output = B> + Send + 'static,
+    ) -> (A, B)
+    where
+        A: Send + 'static,
+        B: Send + 'static,
+    {
+        let (holder, observer) = (self.control().await, self.control().await);
+        let lock = format!("BEGIN; LOCK TABLE byok.{table} IN SHARE MODE");
+        holder.batch_execute(&lock).await.unwrap();
+        let waiting = async || {
+            let sql = "SELECT count(*) FROM pg_stat_activity
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            observer.query_one(sql, &[]).await.unwrap().get::<_, i64>(0)
+        };
+        let first = tokio::spawn(first);
+        while waiting().await < 1 {
+            assert!(!first.is_finished(), "it never needed {table}");
+        }
+        let second = tokio::spawn(second);
+        while waiting().await < 2 {
+            assert!(!second.is_finished(), "it did not wait");
+        }
+        holder.batch_execute("COMMIT").await.unwrap();
+        (first.await.unwrap(), second.await.unwrap())
     }
 
     /// Lets the second delivery fail.
@@ -96,11 +131,9 @@ contract! {
     a_decision_reads_one_moment: runs::one_moment;
     a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
-    no_run_comes_after_a_revocation: runs::no_run_after_a_revocation;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
     a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
-    a_machine_has_one_current_device: devices::one_current_device;
 }
 
 #[tokio::test]
@@ -158,6 +191,19 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     let database = Database::new(name).await;
     let store = database.open().await;
     let control = database.control().await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    let reads = async || {
+        store.open_run(&tenant, &id).await.unwrap();
+        store.due(9, None, 10).await.unwrap();
+        store.next_wake().await.unwrap();
+        store.revocations().await.unwrap();
+        let run = contract::runs::submission("none").id;
+        assert!(store.load_run(&tenant, &run).await.unwrap().is_none());
+    };
+    // After some calls the connection keeps the plans, which it made for empty tables.
+    for _ in 0..8 {
+        reads().await;
+    }
     let sql = format!(
         "INSERT INTO byok.runs SELECT 'a', 'old-' || n, 'installation-1', 'agent-1', '', NULL, NULL, ''
              FROM generate_series(1, {old}) n;
@@ -176,12 +222,8 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         .batch_execute("SELECT pg_stat_reset()")
         .await
         .unwrap();
+    reads().await;
     contract::runs::lanes(async || store.clone()).await;
-    let (tenant, id) = (TenantId::new("a").unwrap(), "installation-1");
-    let id = InstallationId::new(id).unwrap();
-    store.open_run(&tenant, &id).await.unwrap();
-    store.due(u64::from(u32::MAX), None, 10).await.unwrap();
-    store.next_wake().await.unwrap();
     drop(store);
     // A session reports its numbers when it ends.
     let others = "SELECT count(*) FROM pg_stat_activity
@@ -206,4 +248,77 @@ async fn rows_read(name: &str, old: u32) -> i64 {
 async fn runs_read_as_many_rows_after_a_long_history() {
     let (few, many) = (rows_read("few", 10).await, rows_read("many", 3000).await);
     assert!(few > 0 && many <= few, "{few} rows, then {many}");
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_revocation_waits_for_a_run_that_is_being_submitted() {
+    let database = Database::new("revocation").await;
+    let store = database.open().await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    let revocation = Revocation {
+        tenant: tenant.clone(),
+        installation: id.clone(),
+        cause: "revoked".into(),
+    };
+    let (submitting, revoking, owner) = (store.clone(), store.clone(), tenant.clone());
+    let submission = contract::runs::submission("r");
+    let submitted = async move { submit(&submitting, &owner, submission, "".into(), 0).await };
+    let revoked = async move { revoking.revoke(&revocation).await };
+    let (submitted, revoked) = database.overlap("mailbox", submitted, revoked).await;
+    assert!(submitted.is_ok() && revoked.unwrap());
+    // Whoever closes the open runs now sees all that will ever be there.
+    assert!(store.open_run(&tenant, &id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn concurrent_pairings_follow_each_other() {
+    let database = Database::new("pairings").await;
+    let store = database.open().await;
+    let pair = async |code: &str, id: &str, machine: Option<&str>, expected: Option<&str>| {
+        let code = PairingCode {
+            id: code.into(),
+            secret: SecretHash([1; 32]),
+            tenant: contract::tenant("a"),
+            product: "product".into(),
+            tries: 5,
+            expires_at: 9,
+        };
+        store.issue_code(code.clone(), 0).await.unwrap();
+        let mut hash = [0; 32];
+        hash[..id.len()].copy_from_slice(id.as_bytes());
+        let enrollment = Enrollment {
+            code: code.id,
+            secret: code.secret,
+            installation: InstallationId::new(id).unwrap(),
+            name: "device".into(),
+            public_key: id.into(),
+            machine: machine.map(Into::into),
+            expected: expected.map(Into::into),
+            digest: |device| device.installation.to_string(),
+            token: AccessToken {
+                hash: SecretHash(hash),
+                expires_at: 9,
+            },
+        };
+        let store = store.clone();
+        async move { store.enroll(enrollment, 0).await.unwrap() }
+    };
+    let machine = Some("machine");
+    // Nobody has the machine yet, then both want to replace the same device.
+    for (expected, ids) in [(None, ["a", "b"]), (Some("a"), ["c", "d"])] {
+        let first = pair(ids[0], ids[0], machine, expected).await;
+        let second = pair(ids[1], ids[1], machine, expected).await;
+        let (first, second) = database.overlap("tokens", first, second).await;
+        assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
+        let current = Some(ids[0].to_owned());
+        assert_eq!(second, Enrolled::Outdated { current });
+    }
+    let first = pair("code", "e", None, None).await;
+    let second = pair("code", "f", None, None).await;
+    let (first, second) = database.overlap("tokens", first, second).await;
+    assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
+    assert_eq!(second, Enrolled::CodeRefused);
 }

@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 
-fn tenant(id: &str) -> TenantId {
+pub fn tenant(id: &str) -> TenantId {
     TenantId::new(id).unwrap()
 }
 
@@ -25,7 +25,7 @@ fn attempt_id() -> AttemptId {
     AttemptId::new("attempt-1").unwrap()
 }
 
-fn installation() -> InstallationId {
+pub fn installation() -> InstallationId {
     InstallationId::new("installation-1").unwrap()
 }
 

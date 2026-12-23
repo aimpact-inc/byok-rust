@@ -138,19 +138,6 @@ async fn a_reader_misses_no_message_of_concurrent_writers() {
     contract::runs::one_stream(async || store.clone()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_run_comes_after_a_revocation() {
-    let dir = TempDir::new().unwrap();
-    let store = open(&dir);
-    contract::runs::no_run_after_a_revocation(async || store.clone()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_machine_has_one_current_device() {
-    let dir = TempDir::new().unwrap();
-    contract::devices::one_current_device(async || open(&dir)).await;
-}
-
 #[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();

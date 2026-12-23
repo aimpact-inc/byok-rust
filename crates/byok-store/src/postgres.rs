@@ -18,8 +18,8 @@ use tokio_postgres::{Config, IsolationLevel, Row, Socket};
 
 type Values<'a> = &'a [&'a (dyn ToSql + Sync)];
 
-/// What every connection sets. Each query has an index, but a table without fresh statistics can
-/// look small enough to be read as a whole. A server may be set up to forget the last commits in a
+/// What every connection sets. Each query has an index, but a connection keeps the plan that it made
+/// while a table was small, and reads the table as a whole when it has grown. A server may be set up to forget the last commits in a
 /// crash, which would lose messages that were acknowledged; stronger settings stay.
 const SESSION: &str = "
 SET enable_seqscan = off;
