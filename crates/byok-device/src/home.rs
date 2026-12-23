@@ -13,7 +13,7 @@
 use crate::memory::{self, Memory};
 use crate::restart::{Restart, RestartNeeded};
 use crate::worker::Workers;
-use byok_platform::directory::{Directory, DirectoryId, DirectoryLock};
+use byok_platform::directory::{Directory, DirectoryId, DirectoryLock, FileVersion};
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::StillRunning;
 use byok_wire::v9::common::AgentId;
@@ -37,6 +37,9 @@ const SCRATCH: &str = "tmp";
 
 /// In a home. Each reader has a directory of its own there, below the files that it reads.
 const RUNS: &str = ".byok/runs";
+/// The session of each of these directories, in a file of the same name. It is not in the home, so
+/// that no agent changes it by accident.
+const READERS: &str = "readers";
 /// The limits of the TypeScript SDK (`task-runner/constants.ts`, `agent-home-readers.ts:21`).
 const MOST_READERS: usize = 8;
 const MOST_RUNS: usize = 32;
@@ -61,6 +64,9 @@ pub enum HomeError {
     InvalidAgent,
     #[error("the task id is not a portable directory name")]
     InvalidRun,
+    /// Nobody here had it as a reader, or its directory is gone.
+    #[error("the session of the reader is not here")]
+    NoSession,
     #[error("unsupported Agent home operation: {0:?}")]
     Unsupported(Access),
     #[error(transparent)]
@@ -128,6 +134,80 @@ impl Registry {
     }
 }
 
+impl Root {
+    /// The directory of the reader that had `session` last.
+    fn run_of(&self, agent: &AgentId, session: &str) -> Option<String> {
+        let runs = Path::new(AGENTS).join(agent.as_str()).join(RUNS);
+        let runs = self.directory.open_dir(&runs).ok()?;
+        let sessions = self.path.join(READERS).join(agent.as_str());
+        let mut entries = fs::read_dir(sessions).ok()?.flatten();
+        let entry = entries.find(|entry| {
+            let found = fs::read(entry.path());
+            found.is_ok_and(|found| found == session.as_bytes())
+                && runs.open_dir(Path::new(&entry.file_name())).is_ok()
+        });
+        entry?.file_name().into_string().ok()
+    }
+
+    /// Removes the directories of readers that nobody needs any more. What stays costs only space.
+    ///
+    /// An agent can put a link in the place of any directory in its home. So only the names come
+    /// from a path, and the removal happens outside of the home.
+    fn remove_old_runs(&self, agent: &AgentId, home: &Directory, path: &Path) {
+        let names = |path| {
+            let entries = fs::read_dir(path).into_iter().flatten().flatten();
+            entries.map(|entry| PathBuf::from(entry.file_name()))
+        };
+        let Ok(runs) = home.open_dir(Path::new(RUNS)) else {
+            return;
+        };
+        let used = |name: &Path| runs.open_dir(name)?.as_file().metadata()?.modified();
+        let mut all: Vec<_> = names(path.join(RUNS))
+            .filter_map(|name| Some((used(&name).ok()?, name)))
+            .collect();
+        all.sort();
+        let surplus = all.len().saturating_sub(MOST_RUNS);
+        let old = all.into_iter().enumerate().filter(|(index, (used, _))| {
+            let age = SystemTime::now().duration_since(*used).unwrap_or_default();
+            *index < surplus || age > LONGEST_KEPT
+        });
+        for (_, (_, name)) in old {
+            let Ok((aside, place)) = self.scratch() else {
+                return;
+            };
+            {
+                let homes = self.homes.lock().expect("home registry poisoned");
+                let active = homes.readers.get(agent);
+                if !active.is_some_and(|active| active.contains(&*name.to_string_lossy())) {
+                    let _ = runs.move_to(&name, &aside, &name);
+                }
+            }
+            // It takes a while, so it is not under the lock.
+            let _ = fs::remove_dir_all(place);
+        }
+        let sessions = self.path.join(READERS).join(agent.as_str());
+        for name in names(sessions.clone()) {
+            let run = runs.open_dir(&name);
+            if run.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                let _ = fs::remove_file(sessions.join(name));
+            }
+        }
+    }
+
+    /// See [`Homes::scratch`].
+    fn scratch(&self) -> io::Result<(Directory, PathBuf)> {
+        loop {
+            let number = self.scratches.fetch_add(1, Ordering::Relaxed);
+            let name = Path::new(SCRATCH).join(number.to_string());
+            let path = self.path.join(&name);
+            // One of the last start can be left, when it could not be removed.
+            if !path.try_exists()? {
+                return Ok((self.directory.create_dir_all(&name)?, path));
+            }
+        }
+    }
+}
+
 impl DeviceRoot {
     /// Opens or creates the product's absolute storage root and takes its lock without waiting.
     ///
@@ -135,7 +215,7 @@ impl DeviceRoot {
     /// root itself. Windows gives them the rights of the directory above, so the product has to
     /// choose a root that only the user can read, such as one in `%LOCALAPPDATA%`.
     ///
-    /// The names `agents`, `state`, `processes` and `tmp` in it belong to this module.
+    /// The names `agents`, `state`, `readers`, `processes` and `tmp` in it belong to this module.
     pub fn open(path: &Path) -> Result<Self, HomeError> {
         let directory = Directory::create(path)?;
         let lock = directory.try_lock().map_err(|error| match error {
@@ -242,10 +322,16 @@ impl Homes {
     }
 
     /// A home for work that only reads its files, beside the writer and other readers. It runs in a
-    /// directory of its own that is named after `run` and stays afterwards.
+    /// directory of its own that is named after `run` and stays afterwards. A `session` of an
+    /// earlier reader goes on in the directory of that one.
     ///
     /// Nothing here keeps the reader from writing into the home, see [`HomeLease::changes`].
-    pub fn read(&self, agent_id: &str, run: &str) -> Result<HomeLease, HomeError> {
+    pub fn read(
+        &self,
+        agent_id: &str,
+        run: &str,
+        session: Option<&str>,
+    ) -> Result<HomeLease, HomeError> {
         let agent = AgentId::new(agent_id).map_err(|_| HomeError::InvalidAgent)?;
         let is_portable = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
         let starts = run.starts_with(|first: char| first.is_ascii_alphanumeric());
@@ -254,17 +340,23 @@ impl Homes {
         }
         let root = &self.0;
         let mut homes = root.homes.lock().expect("home registry poisoned");
+        // Under the lock, or the directory could go before it is in use.
+        let earlier =
+            session.map(|session| root.run_of(&agent, session).ok_or(HomeError::NoSession));
+        let earlier = earlier.transpose()?;
+        let run = earlier.as_deref().unwrap_or(run);
         let active = homes.readers.get(&agent);
         if active.is_some_and(|active| active.len() == MOST_READERS || active.contains(run)) {
             return Err(HomeError::Busy);
         }
         let directory = homes.bind(root, &agent)?;
-        directory.create_dir_all(&Path::new(RUNS).join(run))?;
+        let used = directory.create_dir_all(&Path::new(RUNS).join(run))?;
+        // The directory is as old as its last use.
+        let _ = used.as_file().set_modified(SystemTime::now());
         let has_writer = homes.writers.contains(&agent);
         let written = homes.written(&agent) - u64::from(has_writer);
         let active = homes.readers.entry(agent.clone()).or_default();
         active.insert(run.to_owned());
-        let active = active.clone();
         drop(homes);
 
         let mut lease = HomeLease(Some(Held {
@@ -276,7 +368,8 @@ impl Homes {
         let (Some(home), Some(held)) = (lease.path(), &mut lease.0) else {
             unreachable!("the home was just acquired")
         };
-        remove_old_runs(&home.join(RUNS), &active);
+        held.root
+            .remove_old_runs(&held.agent, &held.directory, &home);
         held.reader = Some(Reader {
             run: run.to_owned(),
             before: Memory::of(&held.directory, &home).map(Arc::new),
@@ -285,38 +378,16 @@ impl Homes {
         Ok(lease)
     }
 
+    /// Whether a reader had the session. No writer goes on with it, because its files are elsewhere.
+    pub fn is_of_reader(&self, agent_id: &str, session: &str) -> bool {
+        let agent = AgentId::new(agent_id).ok();
+        agent.is_some_and(|agent| self.0.run_of(&agent, session).is_some())
+    }
+
     /// A new directory for the temporary files of one execution. The next start removes it when
     /// nobody has done so.
     pub(crate) fn scratch(&self) -> io::Result<PathBuf> {
-        let root = &self.0;
-        loop {
-            let number = root.scratches.fetch_add(1, Ordering::Relaxed);
-            let name = Path::new(SCRATCH).join(number.to_string());
-            let path = root.path.join(&name);
-            // One of the last start can be left, when it could not be removed.
-            if !path.try_exists()? {
-                root.directory.create_dir_all(&name)?;
-                return Ok(path);
-            }
-        }
-    }
-}
-
-/// Removes the directories of readers that nobody needs any more. What stays costs only space.
-fn remove_old_runs(runs: &Path, active: &HashSet<String>) {
-    let runs = fs::read_dir(runs).into_iter().flatten().flatten();
-    let mut ended: Vec<_> = runs
-        .filter(|run| !active.contains(&*run.file_name().to_string_lossy()))
-        .filter_map(|run| Some((run.metadata().ok()?.modified().ok()?, run.path())))
-        .collect();
-    ended.sort();
-    let room = MOST_RUNS.saturating_sub(active.len());
-    let surplus = ended.len().saturating_sub(room);
-    for (index, (used, path)) in ended.into_iter().enumerate() {
-        let age = SystemTime::now().duration_since(used).unwrap_or_default();
-        if index < surplus || age > LONGEST_KEPT {
-            let _ = fs::remove_dir_all(path);
-        }
+        self.0.scratch().map(|(_, path)| path)
     }
 }
 
@@ -390,6 +461,25 @@ impl HomeLease {
         Some(self.path()?.join(RUNS).join(&reader.run))
     }
 
+    /// What to call so that a later reader can go on with `session`, see [`Homes::read`]. It waits
+    /// for the disk. `None` for a writer.
+    pub fn remember(&self, session: &str) -> Option<impl FnOnce() -> io::Result<()> + use<>> {
+        let held = self.0.as_ref()?;
+        let run = PathBuf::from(&held.reader.as_ref()?.run);
+        let sessions = Path::new(READERS).join(held.agent.as_str());
+        let (root, session) = (held.root.clone(), session.to_owned());
+        Some(move || {
+            let sessions = root.directory.create_dir_all(&sessions)?;
+            let old = match sessions.open_file(&run) {
+                Ok(old) => Some(FileVersion::of(&old)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let replaced = sessions.replace_file(&run, session.as_bytes(), old);
+            replaced.map_err(io::Error::other)
+        })
+    }
+
     /// Tells how the memory of the agent has changed since this reader came. `None` for a writer.
     pub(crate) fn changes(&self) -> Option<Changes> {
         let path = self.path()?;
@@ -403,6 +493,18 @@ impl HomeLease {
             before: reader.before.clone(),
             written: reader.written,
         })
+    }
+
+    /// Like [`Self::release`], when no work has started here. Then a reader need not take this writer
+    /// for the source of a change.
+    pub fn release_unused(&mut self) {
+        if let Some(held) = self.0.as_ref().filter(|held| held.reader.is_none()) {
+            let mut homes = held.root.homes.lock().expect("home registry poisoned");
+            if let Some(written) = homes.written.get_mut(&held.agent) {
+                *written -= 1;
+            }
+        }
+        self.release();
     }
 
     /// Call only after the worker is proven stopped. Repeating this cannot release a later one.

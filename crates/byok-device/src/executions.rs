@@ -58,8 +58,16 @@ pub trait Workspaces: Send + Sync {
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
-    /// How the memory of the agent has changed since the admission. `None` when the execution may
-    /// change it.
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
+    /// Whether the report says what the execution did to the memory of its agent, because it may
+    /// only read it.
+    fn watches_memory(&self, _attempt: &AttemptId) -> bool {
+        false
+    }
+
+    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
     async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
         None
     }
@@ -171,7 +179,8 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
-    /// See [`Workspaces::memory_change`]. `None` too when the device ended the turn.
+    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// the turn, because that report does not wait for the end of the agent.
     pub memory_change: Option<MemoryChange>,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
@@ -1118,8 +1127,13 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
         usage: None,
@@ -1147,9 +1161,9 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return end_turn(&at, &turn, fail(error.to_string(), false)).await;
+        return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
-    at.spawn(steer_in_order(at.clone(), control, steers));
+    at.spawn(steer_in_order(at.clone(), control.clone(), steers));
 
     let mut output = 0;
     let mut end = loop {
@@ -1160,7 +1174,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
-            return end_turn(&at, &turn, fail(reason, false)).await;
+            return end_turn(&at, &*control, &turn, fail(reason, false)).await;
         }
         match &event {
             Event::Text { delta } => {
@@ -1255,13 +1269,17 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
     };
-    end_turn(&at, &turn, end).await;
+    end_turn(&at, &*control, &turn, end).await;
 }
 
-/// The report says what the turn did to the memory, so this looks before anything can fix it.
-async fn end_turn(at: &At, turn: &Mutex<Turn>, end: Given) {
-    let change = at.shared.workspaces.memory_change(&at.attempt).await;
-    lock(turn).memory_change = change;
+/// The report says what the agent did to the memory, so for such an execution it waits until no
+/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
+    let workspaces = &at.shared.workspaces;
+    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
+        let change = workspaces.memory_change(&at.attempt).await;
+        lock(turn).memory_change = change;
+    }
     at.give(end);
 }
 

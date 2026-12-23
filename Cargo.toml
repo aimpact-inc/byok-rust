@@ -33,6 +33,7 @@ libc = "0.2"
 log = "0.4"
 oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["sdk"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
+parking_lot = "0.12"
 percent-encoding = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 # The version and the features that `oar` asks for, so that both share one TLS library. Without the

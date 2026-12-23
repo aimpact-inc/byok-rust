@@ -489,6 +489,8 @@ fn shown(
         },
         ToolText::Cut { head, tail, .. } => (&**head, &**tail, None, too_long),
     };
+    // The size of the JSON that the Host gets. The preview is cut from the text that it holds, so for
+    // a text the omitted bytes also count its quotes and escapes.
     let total = match (&text, &content) {
         (ToolText::Cut { total, .. }, _) => *total,
         (ToolText::Whole(text), content) => content.as_ref().unwrap_or(text).len(),

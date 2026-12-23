@@ -723,7 +723,7 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>) -> Report {
     );
     let taken = stage.notes("taken").len();
     assert_eq!(taken, usize::from(ended.message.is_some()), "{report:?}");
-    if prompt == REPLY && *report == Report::Completed {
+    if prompt == REPLY && report == Report::Completed {
         assert_eq!(taken, 1);
     }
 
