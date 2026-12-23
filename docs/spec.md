@@ -57,7 +57,7 @@ macOS 放在钥匙串，Windows 放在 Credential Manager。Linux 有两种，�
 
 写文件时进程被杀，旧内容或新内容完整留下一份，旁边可能多出一个 `.<文件名>.tmp`，里面是全部密钥，权限同样是 0600。下一次写入或删除会清掉它。
 
-默认密钥环换过以后，同一个名字可能有两个条目，设备会报错。用 `secret-tool clear service <名字> account byok` 清掉再重新配对，名字是 `byok-device-` 加上 device root 里 `identity-slot` 文件的内容。
+默认密钥环换过以后，同一个名字可能有两个条目，设备会报错。先解锁所有密钥环，再用 `secret-tool clear service <名字> account byok` 清掉再重新配对，名字是 `byok-device-` 加上 device root 里 `identity-slot` 文件的内容。
 
 文件没有加密：能读到这块磁盘或它的备份的人就能拿到密钥。macOS 和 Windows 没有这个选项，它们在没有桌面时也有系统密钥库可用。
 
