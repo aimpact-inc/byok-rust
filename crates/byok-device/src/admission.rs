@@ -25,6 +25,16 @@ pub struct Candidate {
     pub executable: Option<PathBuf>,
 }
 
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("runtime", self.runtime.descriptor())
+            .field("executable", &self.executable)
+            .finish()
+    }
+}
+
+/// See [`Admission::admit`].
 pub struct Admission {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
@@ -32,8 +42,7 @@ pub struct Admission {
 
 impl fmt::Debug for Admission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let runtimes = self.candidates.iter().map(|one| one.runtime.descriptor());
-        f.debug_list().entries(runtimes).finish()
+        f.debug_list().entries(&self.candidates).finish()
     }
 }
 

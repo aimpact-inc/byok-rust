@@ -17,14 +17,13 @@ use byok_runtime::{
 use byok_wire::v9::Checked;
 use byok_wire::v9::common::{
     HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
-    ReasoningEffort, ServiceTier,
+    ReasoningEffort, ServiceTier, Uuid,
 };
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, ModelId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use uuid::Uuid;
 
 const MARKER: &str = "sk-marker-91ad";
 
@@ -324,7 +323,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             ..plain()
         },
         HarnessTarget {
-            account: Some(Uuid::nil()),
+            account: Some(Uuid::new("00000000-0000-4000-8000-000000000000").unwrap()),
             ..plain()
         },
     ] {
