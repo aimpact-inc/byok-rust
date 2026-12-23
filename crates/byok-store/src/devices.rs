@@ -118,6 +118,17 @@ pub trait DeviceStore: Send + Sync {
         now: u64,
     ) -> Result<bool, StoreError>;
 
+    /// Returns `true` for the first use of this word by the device, and `false` for any other one before
+    /// `expires_at`, or when the device is revoked. A word shares its row with the nonces, so it must
+    /// not look like one.
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError>;
+
     async fn token_holder(
         &self,
         token: &SecretHash,

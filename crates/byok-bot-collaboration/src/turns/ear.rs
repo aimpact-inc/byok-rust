@@ -5,7 +5,7 @@ use super::{Choice, Product, backend};
 use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
+    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
 use crate::rules::{
     Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
@@ -17,7 +17,7 @@ use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::{NotOffered, Registry};
 use byok_host::runs::{Added, Followed, Follower, Home};
-use byok_kernel::{RunId, TenantId};
+use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
 use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
@@ -472,7 +472,7 @@ impl Listener for Ear {
                 self.told(&ended, said, None).await
             }
             Some(Payload::TaskDecline(decline)) if lost_session(&ended, details(decline)) => {
-                self.again(&ended).await
+                Ok(Some(Heard::NotStarted { session_lost: true }))
             }
             Some(_) | None => Ok(None),
         }
@@ -523,7 +523,7 @@ impl Listener for Ear {
         rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
         let text = match heard {
             Some(Heard::Ended { text, .. }) => text.as_deref(),
-            Some(Heard::SessionLost { .. }) | None => None,
+            Some(Heard::NotStarted { .. }) | None => None,
         };
         let (thread, turn, now) = (ended.thread, ended.turn, ended.step.now);
         rows.extend(channel::queue(store, tenant, thread, turn, text, made, now).await?);
@@ -580,52 +580,6 @@ impl Ear {
                 }
             }
         })
-    }
-
-    /// The same turn with a new session, which gets the opening, the history and the state of
-    /// the Host. What stood in the lost session is there no more. `None` when nobody can make the
-    /// offer: an error here would keep the device from ever reporting the end of the run.
-    async fn again(&self, ended: &Ended<'_>) -> Result<Option<Heard>, StoreError> {
-        let Followed {
-            store,
-            tenant,
-            change: step,
-            ..
-        } = ended.step;
-        let before = offer(ended).await?;
-        let terms = before.terms();
-        let egress = terms.egress_policy.clone();
-        let egress = egress.ok_or_else(|| StoreError::Backend("not an offer of a Bot".into()))?;
-        // The device declines also when it got another introduction since the offer.
-        let agent = store::agent(ended.bot.id())?;
-        let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
-        let Some((home, _)) = home else {
-            return Ok(None);
-        };
-        let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
-        let thread = ended.thread.id();
-        let (told, revision) = load::<Told>(store, tenant, thread.as_str()).await?;
-        let actions = told.map(|told| told.actions).unwrap_or_default();
-        let Ok(actions) = proposable(&self.registry, &actions) else {
-            return Ok(None);
-        };
-        let state = state(store, &*self.product, tenant, ended.thread, &actions).await?;
-        let request = context.request.as_deref().unwrap_or_default();
-        let message = context.message(request, state.as_ref());
-        let told = context.told(thread, &ended.turn.id, state.as_ref(), &actions);
-        let (target, toolsets) = (&terms.target, &terms.required_toolsets);
-        let opening = context.opening(target, toolsets, String::new(), actions);
-        let plan = Plan::Fresh { reset: None };
-        let offer = opening.offer(&plan, &context.earlier, &message, &envelope(&home, egress)?);
-        let Ok(offer) = offer else { return Ok(None) };
-        let run = step.runs.iter().find(|run| *run.id() == ended.running.run);
-        let wait = run.map_or(0, |run| run.submission().wait);
-        Ok(Some(Heard::SessionLost {
-            retry: RunId::new(name(ended.turn.id.as_str(), "run", 1)).map_err(backend)?,
-            offer: Box::new(offer),
-            wait,
-            beside: vec![change(&told, revision)?],
-        }))
     }
 
     async fn told(
@@ -772,8 +726,7 @@ fn details(decline: &Decline) -> &DeclineDetails {
 }
 
 /// The device cannot go on with the session of the run. It has no name of its own for an agent that
-/// does not open an old session: that looks like an agent that does not start at all. A turn that is
-/// declined with a new session too fails.
+/// does not open an old session: that looks like an agent that does not start at all.
 fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
     let cause = details.runtime_unavailable.as_ref().map(|it| &it.cause);
     let is_lost = match &details.code {

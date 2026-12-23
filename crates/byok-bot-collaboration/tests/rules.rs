@@ -250,7 +250,8 @@ impl World {
         }
         if self.working.is_some() {
             steps.push((now, Step::Claimed));
-            steps.push((now, Step::Lost));
+            steps.push((now, Step::Declined(true)));
+            steps.push((now, Step::Declined(false)));
             steps.push((now, Step::Succeed(true)));
             steps.push((now, Step::Succeed(false)));
             steps.push((now, Step::Fail));
@@ -262,7 +263,6 @@ impl World {
     fn decide(&self, step: &Step, now: u64) -> Result<Decision, Refusal> {
         let (bot, thread) = (&self.bot, &self.thread);
         let new = turn(&format!("t{}", self.turns.len()));
-        let retry = RunId::new(format!("r{}", self.runs)).unwrap();
         let live = Live::default();
         let owner = owner();
         let coalesce = coalesce();
@@ -320,7 +320,7 @@ impl World {
                     thread,
                     root: &self.roots[&next.root],
                     turn: next.turn.clone(),
-                    run: retry,
+                    run: RunId::new(format!("r{}", self.runs)).unwrap(),
                     setup: setup(opening),
                     room: room(&self.slots[0], &self.slots[*device], DEVICE_LIMIT),
                     limits: &Limits::DEFAULT,
@@ -337,7 +337,9 @@ impl World {
                 turn: thread.next().ok_or(Refusal::NothingToStart)?.turn.clone(),
                 reason: "no model".into(),
             },
-            Step::Lost => report(Report::SessionLost { retry }),
+            Step::Declined(lost) => report(Report::NotStarted {
+                session_lost: *lost,
+            }),
             Step::Withdraw => Command::Withdraw { bot, thread },
             Step::Succeed(keeps) => ended(succeeded(), *keeps),
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
@@ -397,7 +399,7 @@ impl World {
         }
         let ends = matches!(
             step,
-            Step::Succeed(_) | Step::Fail | Step::Stopped | Step::Lost
+            Step::Succeed(_) | Step::Fail | Step::Stopped | Step::Declined(_)
         );
         if ends {
             next.working = None;
@@ -411,15 +413,21 @@ impl World {
         if let (true, Some(thread)) = (ends, thread_in(&rows)) {
             // The thread shows the turn that ended, as something that the owner has not seen.
             let running = self.thread.running().unwrap();
-            if let Some(Row::TurnEnd(end)) = rows.iter().find(|row| ended_here(row)) {
-                let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
-                // Who closed the thread in between ended the session too.
-                let row = serde_json::to_value(&self.thread).unwrap();
-                let slot = &row["state"]["session"];
-                let has_session = slot["held"] == "lent" || slot["reset"] == "cleared";
-                let resumes = matches!(running.session, Plan::Resume { .. }) && has_session;
-                let goes_on = resumes && !running.cancelling && !stopped;
-                assert!(!(matches!(step, Step::Lost) && goes_on), "{step:?}");
+            let end = rows.iter().find_map(|row| match row {
+                Row::TurnEnd(end) => Some(end),
+                _ => None,
+            });
+            let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
+            let is_declined = matches!(step, Step::Declined(_));
+            let is_open = self.thread.is_open();
+            let returns = is_declined && is_open && running.tries == 0;
+            let returns = returns && !running.cancelling && !stopped;
+            if let Some(end) = end.filter(|end| returns && end.ending == Ending::Superseded) {
+                let newer = |queued: &Queued| queued.root == queued.turn;
+                assert!(*thread.origin() == Origin::Routine && thread.queue().iter().any(newer));
+                assert_eq!(end.turn, running.turn);
+            } else if let Some(end) = end {
+                assert!(!returns, "{step:?}");
                 let last = thread.last().unwrap();
                 assert_eq!((&last.turn, &end.turn), (&running.turn, &running.turn));
                 assert_eq!(
@@ -432,17 +440,12 @@ impl World {
                 };
                 assert_eq!(last.reset, reset, "{step:?}");
             } else {
-                let went_on = self.stopped_at().is_none_or(|at| running.since > at);
-                assert!(matches!(step, Step::Lost) && went_on && !running.cancelling);
-                // A turn whose context the owner cleared runs again in the new one.
-                let cleared = next.old.remove(&running.turn);
-                let reset = if cleared {
-                    Reset::Cleared
-                } else {
-                    Reset::ResumeFailed
-                };
-                let session = &thread.running().unwrap().session;
-                assert_eq!(*session, Plan::Fresh { reset: Some(reset) });
+                assert!(returns, "{step:?}");
+                // It is the first of its lane again, and starts in the context of now.
+                let mut lane = thread.queue().iter().filter(|it| it.lane == running.lane);
+                let back = lane.next().unwrap();
+                assert_eq!((&back.turn, back.tries), (&running.turn, 1));
+                next.old.remove(&running.turn);
             }
         }
         let result = |world: &Self| {
@@ -632,7 +635,8 @@ enum Step {
     Start(&'static str, usize),
     Claimed,
     Block,
-    Lost,
+    /// The device did not start the run, and lost its session or not.
+    Declined(bool),
     Succeed(bool),
     Fail,
     Stopped,
@@ -660,7 +664,7 @@ fn settles(step: &Step) -> bool {
         Step::Send(_)
         | Step::Trigger
         | Step::Start(..)
-        | Step::Lost
+        | Step::Declined(_)
         | Step::Succeed(_)
         | Step::Fail
         | Step::Stopped
@@ -683,7 +687,7 @@ fn cancels(step: &Step) -> bool {
         | Step::Send(_)
         | Step::Block
         | Step::Claimed
-        | Step::Lost
+        | Step::Declined(_)
         | Step::Succeed(_)
         | Step::Fail
         | Step::Stopped
@@ -1392,6 +1396,35 @@ fn a_blocked_turn_is_tried_when_it_is_next_again() {
 }
 
 #[test]
+fn a_turn_whose_run_did_not_start_runs_once_more() {
+    let first = [Step::Send(false), Step::Start("1", 1), Step::Succeed(true)];
+    let again = [Step::Send(false), Step::Start("1", 1)];
+    let plan = |lost: bool| {
+        let then = [Step::Declined(lost), Step::Start("1", 1)];
+        let world = played(&[&first[..], &again, &then].concat());
+        let running = world.thread.running().unwrap().clone();
+        assert_eq!((running.turn, running.tries), (turn("t1"), 1));
+        let ended = world.after(
+            &Step::Declined(lost),
+            world.decide(&Step::Declined(lost), NOW).unwrap(),
+        );
+        let failed = Ending::Failed {
+            failure: Failure::Declined,
+        };
+        assert_eq!(ended.ends[&turn("t1")], failed);
+        running.session
+    };
+    let reset = Some(Reset::ResumeFailed);
+    assert_eq!(plan(true), Plan::Fresh { reset });
+    assert!(matches!(plan(false), Plan::Resume { .. }));
+    // What the owner says goes before work that nobody waits for, also when that ran first.
+    let steps = [Step::Trigger, Step::Start("1", 1), Step::Send(false)];
+    let world = played(&[&steps[..], &[Step::Declined(false)]].concat());
+    let order: Vec<_> = world.thread.queue().iter().map(|it| &it.turn).collect();
+    assert_eq!(order, [&turn("t1"), &turn("t0")]);
+}
+
+#[test]
 fn a_session_that_its_device_lost_is_not_asked_for_again() {
     let mut world = world();
     for step in [
@@ -1401,7 +1434,7 @@ fn a_session_that_its_device_lost_is_not_asked_for_again() {
         Step::Send(false),
         Step::Start("1", 1),
         Step::Cancel(turn("t1")),
-        Step::Lost,
+        Step::Declined(true),
         Step::Send(false),
         Step::Start("1", 1),
     ] {
