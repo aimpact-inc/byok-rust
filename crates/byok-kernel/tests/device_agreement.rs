@@ -167,7 +167,10 @@ impl World {
                 self.worker = Worker::Possible;
                 self.starting = true;
             }
-            Effect::StopWorker => self.stopping = true,
+            Effect::StopWorker => {
+                assert!(!self.stopping, "two stops run side by side");
+                self.stopping = true;
+            }
             Effect::ReleaseWorkspace => {
                 assert_ne!(self.worker, Worker::Possible, "the worker may still run");
                 self.locked = false;
@@ -177,7 +180,7 @@ impl World {
             | Effect::TellHost { .. }
             | Effect::Answer { .. }
             | Effect::Steer
-            | Effect::RefuseSteer => panic!("{effect:?} was not asked for"),
+            | Effect::RefuseSteer(_) => panic!("{effect:?} was not asked for"),
         }
     }
 
@@ -298,7 +301,7 @@ impl World {
                     reason: "refused".into(),
                 },
                 Answer::Report => Input::ReportAnswered,
-                Answer::ReportTooEarly => Input::Recover,
+                Answer::ReportTooEarly => Input::ReportTooEarly,
             }));
         }
         let fail = || Input::Fail {
