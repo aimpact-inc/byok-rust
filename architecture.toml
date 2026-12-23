@@ -52,8 +52,7 @@ owns = "The headless executable; composition only"
 internal = ["byok-device", "byok-host", "byok-kernel", "byok-platform", "byok-store"]
 
 [crates.byok-host]
-status = "planned"
-milestone = "M3"
+status = "active"
 owns = "Runs and their retries, the HTTP application, and the extension registry"
 internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true

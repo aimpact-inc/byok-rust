@@ -1,0 +1,367 @@
+//! Runs, their attempts and the queue in front of an Agent.
+//!
+//! [`apply`] is the only way to change a run or an attempt of one; [`submit`], [`execute`] and
+//! [`report`] name its three steps. Each step commits once: the attempt that changed, its run, the
+//! queue, the attempt that starts next and the messages of both. All runs of a queue share its
+//! revision. A [`Join`] puts the rows of another aggregate into the same commit.
+
+use crate::{Applied, AttemptStore, StoreError, Versioned};
+use async_trait::async_trait;
+use byok_kernel::attempt::{self, Attempt};
+use byok_kernel::run::{self, Change, Command, Decision, Queue, Run, State, Submission};
+use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
+
+/// Other writers can win every race for a queue, because submissions never end. A caller may
+/// repeat the call after this many.
+const MAX_CONFLICTS: usize = 32;
+
+/// A run with everything that a decision about it reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub run: Run,
+    pub queue: Versioned<Queue>,
+    pub attempt: Option<Versioned<Attempt>>,
+    /// The first queued run of the queue.
+    pub next: Option<Run>,
+}
+
+/// One decision, ready to be written. Only this module builds it.
+#[derive(Clone, Debug)]
+pub struct RunChange {
+    installation: InstallationId,
+    agent: AgentId,
+    change: Change,
+    queue: Option<u64>,
+    attempt: Option<u64>,
+    request: Option<String>,
+}
+
+impl RunChange {
+    /// The installation of the queue. It receives the messages.
+    pub fn installation(&self) -> &InstallationId {
+        &self.installation
+    }
+
+    /// The Agent of the queue.
+    pub fn agent(&self) -> &AgentId {
+        &self.agent
+    }
+
+    pub fn change(&self) -> &Change {
+        &self.change
+    }
+
+    /// The revision of the queue that the decision was based on. `None` creates the queue.
+    pub fn expected_queue(&self) -> Option<u64> {
+        self.queue
+    }
+
+    /// The revision of the attempt that the decision was based on.
+    pub fn expected_attempt(&self) -> Option<u64> {
+        self.attempt
+    }
+
+    /// The content of a new run. Without it, every run of the change exists already.
+    pub fn request(&self) -> Option<&str> {
+        self.request.as_deref()
+    }
+}
+
+/// A row of another aggregate, such as a turn of a Bot. No store reads the body. Rows are never
+/// removed, because a row that came back would repeat its revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowChange {
+    /// The name of the extension that owns the row.
+    pub area: String,
+    pub key: String,
+    /// The revision that the body was computed from. `None` creates the row.
+    pub expected: Option<u64>,
+    pub body: String,
+}
+
+/// What one transaction writes: the changes of runs in this order, then the rows.
+#[derive(Clone, Debug)]
+pub struct Commit {
+    runs: Vec<RunChange>,
+    rows: Vec<RowChange>,
+}
+
+impl Commit {
+    pub fn runs(&self) -> &[RunChange] {
+        &self.runs
+    }
+
+    pub fn rows(&self) -> &[RowChange] {
+        &self.rows
+    }
+}
+
+/// What another aggregate adds to the commit of a step.
+#[derive(Clone, Debug, Default)]
+pub struct Joined {
+    pub rows: Vec<RowChange>,
+    /// New runs with their content.
+    pub submissions: Vec<(Submission, String)>,
+}
+
+#[async_trait]
+pub trait Join: Send + Sync {
+    /// Sees what the step is about to write. A lost race calls it again, so it reads its rows
+    /// inside of this call. It is not called for a replay.
+    async fn join(&self, change: &Change) -> Result<Joined, StoreError>;
+}
+
+/// The runs change alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Alone;
+
+#[async_trait]
+impl Join for Alone {
+    async fn join(&self, _change: &Change) -> Result<Joined, StoreError> {
+        Ok(Joined::default())
+    }
+}
+
+/// A run whose [`Run::wake`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub at: u64,
+    pub tenant: TenantId,
+    pub run: RunId,
+}
+
+/// The number of rows that a call reads or writes depends neither on the runs that ended nor on
+/// the length of a queue.
+#[async_trait]
+pub trait RunStore: AttemptStore {
+    async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError>;
+
+    /// The content of the run, as it was submitted.
+    async fn request(&self, tenant: &TenantId, id: &RunId) -> Result<Option<String>, StoreError>;
+
+    async fn queue(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        agent: &AgentId,
+    ) -> Result<Option<Versioned<Queue>>, StoreError>;
+
+    /// Reads one moment of the store. Without an attempt, the scope has [`Run::attempt`].
+    async fn scope(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        attempt: Option<&AttemptId>,
+    ) -> Result<Option<Scope>, StoreError>;
+
+    /// Writes everything in one durable transaction, or fails and writes nothing. Returns
+    /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
+    /// run, an attempt or a row that it creates exists. A later change of a queue expects the
+    /// revision that an earlier one of the same commit makes.
+    async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError>;
+
+    /// The row of another aggregate.
+    async fn load_row(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        key: &str,
+    ) -> Result<Option<Versioned<String>>, StoreError>;
+
+    /// Runs of all tenants whose time is not after `now`, in order, without those up to `after`.
+    async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError>;
+
+    /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
+    async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
+
+    /// A run of this installation that has not ended. One that holds a queue comes after all that
+    /// wait, so that ending them in this order starts nothing.
+    async fn open_run(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<Option<RunId>, StoreError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("the run or the attempt does not exist")]
+    NotFound,
+    #[error("the run id is already used for a different request")]
+    IdReused,
+    #[error(transparent)]
+    Refused(#[from] run::Refusal),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Creates a run with its content, and offers its first attempt when no other run holds the
+    /// queue. Repeating it is a replay, whatever became of the run.
+    Submit(Submission, String),
+    /// A command of the Host or of the clock.
+    Execute(RunId, Command),
+    /// A command to an attempt of a run. What an installation says goes through here.
+    Report(AttemptId, attempt::Command),
+}
+
+pub async fn submit(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    submission: Submission,
+    request: String,
+    now: u64,
+) -> Result<Applied, RunError> {
+    apply(
+        store,
+        tenant,
+        Step::Submit(submission, request),
+        now,
+        &Alone,
+    )
+    .await
+}
+
+pub async fn execute(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    run: &RunId,
+    command: Command,
+    now: u64,
+) -> Result<Applied, RunError> {
+    let step = Step::Execute(run.clone(), command);
+    apply(store, tenant, step, now, &Alone).await
+}
+
+pub async fn report(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    attempt: &AttemptId,
+    command: attempt::Command,
+    now: u64,
+) -> Result<Applied, RunError> {
+    let step = Step::Report(attempt.clone(), command);
+    apply(store, tenant, step, now, &Alone).await
+}
+
+/// Takes one step, together with what `join` adds. A lost race reads and decides again.
+pub async fn apply(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    step: Step,
+    now: u64,
+    join: &dyn Join,
+) -> Result<Applied, RunError> {
+    let mut lost = RunError::from(StoreError::Conflict);
+    'again: for _ in 0..MAX_CONFLICTS {
+        let Some(change) = decide(store, tenant, &step, now).await? else {
+            return Ok(Applied::Replayed);
+        };
+        let joined = join.join(change.change()).await?;
+        let mut runs = vec![change];
+        for (submission, request) in joined.submissions {
+            if store.load_run(tenant, &submission.id).await?.is_some() {
+                // Another writer may have made it after `join` read its rows.
+                lost = RunError::IdReused;
+                continue 'again;
+            }
+            let change = create(store, tenant, &submission, &request, now, &runs).await?;
+            runs.push(change);
+        }
+        let rows = joined.rows;
+        match store.commit_runs(tenant, Commit { runs, rows }).await {
+            Ok(()) => return Ok(Applied::Committed),
+            Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(lost)
+}
+
+/// The change of a step, or nothing when it was already taken.
+async fn decide(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    step: &Step,
+    now: u64,
+) -> Result<Option<RunChange>, RunError> {
+    let (run, attempt) = match step {
+        Step::Submit(submission, request) => {
+            let Some(existing) = store.load_run(tenant, &submission.id).await? else {
+                let change = create(store, tenant, submission, request, now, &[]).await?;
+                return Ok(Some(change));
+            };
+            let same = existing.submission() == submission
+                && store.request(tenant, &submission.id).await?.as_ref() == Some(request);
+            return if same {
+                Ok(None)
+            } else {
+                Err(RunError::IdReused)
+            };
+        }
+        Step::Execute(run, _) => (run.clone(), None),
+        Step::Report(attempt, _) => {
+            let found = store.load(tenant, attempt).await?;
+            let run = found.and_then(|found| found.value.run().cloned());
+            (run.ok_or(RunError::NotFound)?, Some(attempt))
+        }
+    };
+    let scope = store.scope(tenant, &run, attempt).await?;
+    let scope = scope.ok_or(RunError::NotFound)?;
+    let state = State {
+        queue: &scope.queue.value,
+        run: &scope.run,
+        attempt: scope.attempt.as_ref().map(|attempt| &attempt.value),
+        next: scope.next.as_ref(),
+    };
+    let decision = match step {
+        Step::Submit(..) => unreachable!("handled above"),
+        Step::Execute(_, command) => state.decide(command.clone(), now)?,
+        Step::Report(_, command) => state.report(command.clone(), now)?,
+    };
+    let Decision::Commit(change) = decision else {
+        return Ok(None);
+    };
+    let submission = scope.run.submission();
+    Ok(Some(RunChange {
+        installation: submission.installation.clone(),
+        agent: submission.agent.clone(),
+        change: *change,
+        queue: Some(scope.queue.revision),
+        attempt: scope.attempt.map(|attempt| attempt.revision),
+        request: None,
+    }))
+}
+
+/// A new run, after the changes that come `earlier` in the same commit.
+async fn create(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    submission: &Submission,
+    request: &str,
+    now: u64,
+    earlier: &[RunChange],
+) -> Result<RunChange, StoreError> {
+    let (installation, agent) = (&submission.installation, &submission.agent);
+    let changed = earlier.iter().rev().find_map(|earlier| {
+        let same = &earlier.installation == installation && &earlier.agent == agent;
+        let queue = earlier.change.queue.clone().filter(|_| same)?;
+        Some((Some(earlier.queue.map_or(1, |before| before + 1)), queue))
+    });
+    let (revision, queue) = match changed {
+        Some(changed) => changed,
+        None => match store.queue(tenant, installation, agent).await? {
+            Some(queue) => (Some(queue.revision), queue.value),
+            None => (None, Queue::default()),
+        },
+    };
+    Ok(RunChange {
+        installation: installation.clone(),
+        agent: agent.clone(),
+        change: Run::submit(submission.clone(), &queue, now),
+        queue: revision,
+        attempt: None,
+        request: Some(request.into()),
+    })
+}

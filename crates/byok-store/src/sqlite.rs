@@ -1,8 +1,10 @@
+mod runs;
+
 use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
 use async_trait::async_trait;
-use byok_kernel::attempt::Attempt;
+use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
@@ -17,10 +19,12 @@ pub(crate) struct Format {
     pub schema: &'static str,
 }
 
+/// The file of the coordinator. This schema lists all its tables, also those that other modules read
+/// and write. A change of it raises the version.
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 1,
+    version: 2,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -35,6 +39,42 @@ CREATE TABLE mailbox (
     seq          INTEGER NOT NULL,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, installation, seq)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE runs (
+    tenant       TEXT    NOT NULL,
+    id           TEXT    NOT NULL,
+    installation TEXT    NOT NULL,
+    agent        TEXT    NOT NULL,
+    queued_at    INTEGER,
+    wake         INTEGER,
+    body         TEXT    NOT NULL,
+    PRIMARY KEY (tenant, id)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX queued_runs ON runs (tenant, installation, agent, queued_at)
+    WHERE queued_at IS NOT NULL;
+CREATE INDEX waking_runs ON runs (wake, tenant, id) WHERE wake IS NOT NULL;
+CREATE TABLE requests (
+    tenant TEXT NOT NULL,
+    run    TEXT NOT NULL,
+    body   TEXT NOT NULL,
+    PRIMARY KEY (tenant, run)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE queues (
+    tenant       TEXT    NOT NULL,
+    installation TEXT    NOT NULL,
+    agent        TEXT    NOT NULL,
+    revision     INTEGER NOT NULL,
+    last         INTEGER NOT NULL,
+    holder       TEXT,
+    PRIMARY KEY (tenant, installation, agent)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE extension_rows (
+    tenant   TEXT    NOT NULL,
+    area     TEXT    NOT NULL,
+    key      TEXT    NOT NULL,
+    revision INTEGER NOT NULL,
+    body     TEXT    NOT NULL,
+    PRIMARY KEY (tenant, area, key)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE streams (
     tenant       TEXT    NOT NULL,
@@ -190,11 +230,44 @@ impl SqliteStore {
     }
 }
 
+fn read_attempt(
+    connection: &Connection,
+    tenant: &TenantId,
+    id: &AttemptId,
+) -> Result<Option<Versioned<Attempt>>, StoreError> {
+    let row: Option<(u64, String)> = connection
+        .prepare_cached("SELECT revision, body FROM attempts WHERE tenant = ?1 AND id = ?2")?
+        .query_row(params![tenant.as_str(), id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    row.map(|(revision, body)| {
+        Ok(Versioned {
+            revision,
+            value: serde_json::from_str(&body)?,
+        })
+    })
+    .transpose()
+}
+
 fn write(connection: &mut Connection, tenant: &str, change: &Change) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let attempt = change.attempt();
+    put_attempt(&transaction, tenant, attempt, change.expected())?;
+    let installation = attempt.installation();
+    deliver(&transaction, tenant, installation, change.messages())?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn put_attempt(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    attempt: &Attempt,
+    expected: Option<u64>,
+) -> Result<(), StoreError> {
     let body = serde_json::to_string(attempt)?;
-    let changed = match change.expected() {
+    let changed = match expected {
         None => transaction.execute(
             "INSERT INTO attempts (tenant, id, revision, body) VALUES (?1, ?2, 1, ?3)
              ON CONFLICT DO NOTHING",
@@ -209,8 +282,17 @@ fn write(connection: &mut Connection, tenant: &str, change: &Change) -> Result<(
     if changed != 1 {
         return Err(StoreError::Conflict);
     }
-    let installation = attempt.installation().as_str();
-    for message in change.messages() {
+    Ok(())
+}
+
+fn deliver(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    messages: &[Message],
+) -> Result<(), StoreError> {
+    let installation = installation.as_str();
+    for message in messages {
         let seq: u64 = transaction.query_row(
             "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
              ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
@@ -223,7 +305,6 @@ fn write(connection: &mut Connection, tenant: &str, change: &Change) -> Result<(
             params![tenant, installation, seq, serde_json::to_string(message)?],
         )?;
     }
-    transaction.commit()?;
     Ok(())
 }
 
@@ -236,22 +317,7 @@ impl AttemptStore for SqliteStore {
     ) -> Result<Option<Versioned<Attempt>>, StoreError> {
         let (tenant, id) = (tenant.clone(), id.clone());
         self.database
-            .run(move |connection| {
-                let row: Option<(u64, String)> = connection
-                    .query_row(
-                        "SELECT revision, body FROM attempts WHERE tenant = ?1 AND id = ?2",
-                        params![tenant.as_str(), id.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                row.map(|(revision, body)| {
-                    Ok(Versioned {
-                        revision,
-                        value: serde_json::from_str(&body)?,
-                    })
-                })
-                .transpose()
-            })
+            .run(move |connection| read_attempt(connection, &tenant, &id))
             .await
     }
 
