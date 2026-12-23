@@ -43,12 +43,12 @@ fn main() -> ExitCode {
         fs::copy(&own, place.programs.path().join(name)).unwrap();
     }
     let wanted = std::env::args().nth(1).unwrap_or_default();
+    let scenes = SCENES.iter().filter(|(name, _)| name.contains(&wanted));
+    let scenes: Vec<_> = scenes.collect();
+    assert!(!scenes.is_empty(), "no scene has this word");
     let mut host = Host::start(&place);
     let mut differ = Vec::new();
-    for (name, play) in SCENES {
-        if !name.contains(&wanted) {
-            continue;
-        }
+    for (name, play) in scenes {
         let [ts, rust] = [Kind::Published, Kind::Own].map(|kind| {
             let device = Device::pair(&place, &mut host, kind);
             play(&mut host, device)
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
             differ.push(name);
         }
     }
+    host.stop();
     assert!(
         differ.is_empty(),
         "the Host reads something else: {differ:?}"
@@ -74,8 +75,10 @@ struct Place {
     programs: TempDir,
 }
 
-/// Every one says what the Host got from the device.
-const SCENES: [(&str, fn(&mut Host, Device) -> Value); 8] = [
+/// Says what the Host got from the device.
+type Scene = fn(&mut Host, Device) -> Value;
+
+const SCENES: [(&str, Scene); 8] = [
     ("works, renews its access and is revoked", works),
     ("shows a tool", shows_a_tool),
     ("sends a long output", sends_a_long_output),
@@ -99,7 +102,7 @@ fn show_difference(ts: &Value, rust: &Value) {
 // --- The Host -----------------------------------------------------------------------------------
 
 struct Host {
-    _process: Child,
+    process: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     url: String,
@@ -116,13 +119,22 @@ impl Host {
         let input = process.stdin.take().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap()).lines();
         let mut host = Self {
-            _process: process,
+            process,
             input,
             output,
             url: String::new(),
         };
         host.url = host.ask(json!(["url"])).as_str().unwrap().to_owned();
         host
+    }
+
+    /// It ends its Postgres first.
+    fn stop(self) {
+        let Self {
+            mut process, input, ..
+        } = self;
+        drop(input);
+        assert!(process.wait().unwrap().success());
     }
 
     fn ask(&mut self, command: Value) -> Value {
