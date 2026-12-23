@@ -44,6 +44,14 @@ impl Machine {
         run(self.command().args(arguments), input).await
     }
 
+    async fn with_another_store(&self, arguments: &[&str]) -> Said {
+        let elsewhere = self.path("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let mut command = self.command();
+        command.args(arguments).env("BYOK_TEST_KEYS", elsewhere);
+        run(&mut command, "").await
+    }
+
     async fn pair(&self, host: &str, code: &str) -> Said {
         let arguments = ["pair", host, "--product", PRODUCT, "--name", "box"];
         self.byok(&arguments, &format!("{code}\n")).await
@@ -115,11 +123,7 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert_eq!(machine.byok(&["status"], "").await.text, status.text);
 
     // Another key store does not have it, and must not say that it is gone.
-    let elsewhere = machine.path("elsewhere");
-    fs::create_dir(&elsewhere).unwrap();
-    let mut unpair = machine.command();
-    unpair.arg("unpair").env("BYOK_TEST_KEYS", elsewhere);
-    assert_eq!(run(&mut unpair, "").await.exit, 3);
+    assert_eq!(machine.with_another_store(&["unpair"]).await.exit, 3);
     assert_eq!(machine.byok(&["status"], "").await.exit, 0);
 
     assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
@@ -158,6 +162,53 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
     }
     let empty = machine.byok(&host, "\n").await;
     assert_eq!(empty.exit, 2, "{}", empty.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
+    const KEY: &str = "sk-test-1111";
+    let machine = Machine::new();
+    let set = async |url: &str, more: &[&str], input: &str| {
+        let service = [
+            "provider",
+            "set",
+            "mine",
+            "--url",
+            url,
+            "--model",
+            "test-model",
+        ];
+        let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
+        let protocol = ["--protocol", "anthropic-messages"];
+        machine
+            .byok(&[&service[..], &limits, &protocol, more].concat(), input)
+            .await
+    };
+    let service = "https://api.example";
+    let missing = set(service, &[], "").await;
+    assert_eq!(missing.exit, 2, "{}", missing.text);
+    let made = set(service, &["--images"], KEY).await;
+    assert_eq!(made.exit, 0, "{}", made.text);
+    assert!(made.text.contains("sha256:"), "{}", made.text);
+    let shown = machine.byok(&["provider", "list"], "").await;
+    assert_eq!(shown.text, made.text);
+    assert!(!made.text.contains(KEY));
+    assert!(machine.stored()[0].contains(KEY));
+
+    // The key does not follow to another service.
+    let moved = set("https://other.example", &["--keep-key"], "").await;
+    assert_eq!(moved.exit, 2, "{}", moved.text);
+    let kept = set(service, &["--keep-key"], "").await;
+    assert_eq!(kept.exit, 0, "{}", kept.text);
+    assert!(machine.stored()[0].contains(KEY));
+
+    let remove = ["provider", "remove", "mine"];
+    let absent = machine.with_another_store(&remove).await;
+    assert_eq!(absent.exit, 1, "{}", absent.text);
+    let removed = machine.byok(&remove, "").await;
+    assert_eq!(removed.exit, 0, "{}", removed.text);
+    assert_eq!(machine.stored(), Vec::<String>::new());
+    assert_eq!(machine.byok(&["provider", "list"], "").await.text, "");
 }
 
 /// The shipped program. The other systems have no file for the keys, and there a test would write to
