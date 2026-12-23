@@ -88,6 +88,11 @@ impl Tools for SubmitResult {
         true
     }
 
+    /// The result is only the one of its own task.
+    fn is_for_read_only(&self, _: &str) -> bool {
+        true
+    }
+
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
         let (contract, arguments) = (self.contract.clone(), arguments.to_owned());
         // It can take long.

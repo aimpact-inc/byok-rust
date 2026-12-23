@@ -40,7 +40,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
 
-**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给，设备的工具照常可用：
+**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
 
 - 内置 Pi 只留 `read`。
 - Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
@@ -362,7 +362,7 @@ stateDiagram-v2
 
 - 每条消息一行，记着 Run、Attempt 和设备给的名字、类型、内容或 blob。重复发来的同一条得到同样的答复，不会多一行。
 - 设备只能引用自己上传过、或本来就能读的 blob。只知道摘要不够。
-- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件。
+- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
 - 加密任务的产物原样保存，Host 打不开。
 - offer 或产物引用了 blob，同一次提交就在 `blob-uses` 记下这个 Run 需要它，两种原因各记一行。清理时从 Run 和从 blob 两边都查得到，可以只结束其中一种。
 

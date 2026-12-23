@@ -136,7 +136,7 @@ impl Rig {
 
     fn serve(&self) -> Serving {
         let shelf = self.shelf(&["wait", "echo", "long", "fail"], SCHEMA);
-        let serving = self.gateway.serve(shelf, self.grants.clone(), None);
+        let serving = self.gateway.serve(shelf, self.grants.clone(), false, None);
         serving.unwrap()
     }
 
@@ -327,7 +327,8 @@ async fn the_model_always_reads_the_same_about_the_tools() {
     let rig = Rig::new(Limits::default()).await;
     let serve = |names: &[&'static str], schema, began_with| {
         let shelf = rig.shelf(names, schema);
-        rig.gateway.serve(shelf, rig.grants.clone(), began_with)
+        rig.gateway
+            .serve(shelf, rig.grants.clone(), false, began_with)
     };
     let first = serve(&["wait", "echo"], SCHEMA, None).unwrap();
     let again = serve(&["echo", "wait"], SCHEMA, Some(first.digest())).unwrap();
@@ -362,6 +363,25 @@ async fn the_model_always_reads_the_same_about_the_tools() {
         let refused = serve(&names, SCHEMA, None).unwrap_err();
         assert!(matches!(refused, OpenError::Failed(_)), "{refused}");
     }
+}
+
+#[tokio::test]
+async fn an_agent_that_only_reads_has_no_tool_that_changes_something() {
+    let rig = Rig::new(Limits::default()).await;
+    let shelf = rig.shelf(&["wait", "echo", "fail"], SCHEMA);
+    let serve = |began_with| {
+        let grants = rig.grants.clone();
+        rig.gateway.serve(shelf.clone(), grants, true, began_with)
+    };
+    let first = serve(None).unwrap();
+    let agent = Agent::connect(&first).await;
+    let (_, list) = agent.ask(1, "tools/list", json!({})).await;
+    assert_eq!(list.matches("\"name\"").count(), 1, "{list}");
+    let echo = agent.call(2, "echo", json!({"z": "one"})).await;
+    assert_eq!(echo, (r#"{"z":"one"}"#.into(), false));
+    let (_, refused) = agent.ask(3, "tools/call", json!({"name": "fail"})).await;
+    assert!(refused.contains("there is no such tool"), "{refused}");
+    serve(Some(first.digest())).unwrap();
 }
 
 #[tokio::test]
@@ -471,7 +491,7 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
     };
     let submit = Arc::new(submitted(SUBMITTED));
-    let serving = gateway.serve(submit.clone(), submit.clone(), None);
+    let serving = gateway.serve(submit.clone(), submit.clone(), true, None);
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
     let (_, list) = agent.ask(1, "tools/list", json!({})).await;
