@@ -110,7 +110,9 @@ async fn nothing_is_signed_without_the_right_to_it() {
     drop(task);
     let refused = tool.issue(API).unwrap_err();
     assert!(matches!(refused, AssertionError::TaskOver));
-    callers.map(|caller| caller.join().unwrap());
+    for caller in callers {
+        caller.join().unwrap();
+    }
 
     let task = tasks(&speaker);
     let earlier = task.toolset(ToolsetId::new("search").unwrap());
