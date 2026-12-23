@@ -52,7 +52,7 @@ internal = ["byok-device", "byok-host", "byok-kernel", "byok-platform", "byok-st
 
 [crates.byok-host]
 status = "active"
-owns = "Runs and their retries, the HTTP application, and the extension registry"
+owns = "Runs and their retries, the HTTP application, the extension registry, and the schedules"
 internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true
 

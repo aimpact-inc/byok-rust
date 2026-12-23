@@ -32,7 +32,7 @@ pub struct SubmitResult {
 #[derive(Debug)]
 enum State {
     NotCalled,
-    /// Every result so far was wrong.
+    /// Every result so far was wrong, or did not get here.
     Refused,
     Accepted(ResultDocument),
 }
@@ -113,6 +113,13 @@ impl Tools for SubmitResult {
     /// An agent that lost its outcome must not look like one that has an empty one.
     fn needs_arguments(&self) -> bool {
         true
+    }
+
+    fn attempted(&self) {
+        let mut state = self.state();
+        if matches!(&*state, State::NotCalled) {
+            *state = State::Refused;
+        }
     }
 
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
