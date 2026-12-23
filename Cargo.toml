@@ -66,3 +66,7 @@ wildcard_enum_match_arm = "warn"
 # must show the speed that ships.
 [profile.dev.package.byok-platform]
 opt-level = 3
+
+# Its tests go through every state of its rules, which takes four times as long without this.
+[profile.dev.package.byok-bot-collaboration]
+opt-level = 1
