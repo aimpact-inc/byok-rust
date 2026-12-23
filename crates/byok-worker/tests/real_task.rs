@@ -39,6 +39,7 @@ use byok_store::runs::{RunError, RunStore};
 use byok_store::{
     Applied, AttemptStore, Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
 };
+use byok_wire::v9::common::AgentRef;
 use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
@@ -207,6 +208,18 @@ impl Host {
         mail
     }
 
+    /// The id of the message that offers the attempt, and whom it names.
+    async fn offer(&self, attempt: &AttemptId) -> (String, AgentRef) {
+        let offers = self.mail(0).await.into_iter();
+        let mut offers = offers.map(|(_, text)| Envelope::decode(&text).unwrap());
+        let of_attempt = |offer: &Envelope| offer.task_id() == Some(attempt.as_str());
+        let envelope = offers.find(of_attempt).unwrap();
+        let Payload::TaskOffer(offer) = envelope.typed().unwrap() else {
+            panic!("{envelope:?}")
+        };
+        (envelope.id().into(), offer.terms().agent_ref.clone())
+    }
+
     async fn receive(&self, text: &str) -> &'static str {
         let envelope = Envelope::decode(text).unwrap();
         let attempt = AttemptId::new(envelope.task_id().unwrap()).unwrap();
@@ -222,6 +235,8 @@ impl Host {
         let command = match payload {
             Payload::TaskClaim(claim) => {
                 assert_eq!(claim.device_id, by.as_str());
+                let (_, agent) = self.offer(&attempt).await;
+                assert_eq!(claim.agent_ref, Some(agent));
                 attempt::Command::Claim {
                     by,
                     executor: Executor::new(claim.executor.id.as_str()).unwrap(),
@@ -250,16 +265,9 @@ impl Host {
                 };
                 let recovery = fail.recovery.as_ref();
                 let recovery = recovery.unwrap_or_else(|| panic!("{fail:?}"));
-                let offers = self.mail(0).await.into_iter();
-                let mut offers = offers.map(|(_, text)| Envelope::decode(&text).unwrap());
-                let of_attempt = |offer: &Envelope| offer.task_id() == Some(attempt.as_str());
-                let offer = offers.find(of_attempt).unwrap();
-                assert_eq!(recovery.offer_id.as_str(), offer.id());
-                let Payload::TaskOffer(offer) = offer.typed().unwrap() else {
-                    panic!("{offer:?}")
-                };
-                let agent = Some(offer.terms().agent_ref.clone());
-                assert_eq!(fail.evidence.agent_ref, agent);
+                let (id, agent) = self.offer(&attempt).await;
+                assert_eq!(recovery.offer_id.as_str(), id);
+                assert_eq!(fail.evidence.agent_ref, Some(agent));
                 let executor = fail.executor.unwrap();
                 attempt::Command::Settle {
                     by,
