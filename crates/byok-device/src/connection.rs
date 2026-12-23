@@ -15,6 +15,7 @@
 use crate::http::{Answer, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::tasks::SEALED_CAPABILITY;
 use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
@@ -26,6 +27,7 @@ use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -52,7 +54,8 @@ const DATABASE: &str = ".sqlite";
 /// What this device can do, as every hello says it.
 #[derive(Clone, Debug)]
 pub struct Introduction {
-    pub capabilities: List<String, 0, 64>,
+    /// Without [`SEALED_CAPABILITY`], which comes and goes with the membership of the device.
+    pub capabilities: List<String, 0, 63>,
     pub client_version: Option<ClientVersion>,
     pub harnesses: Inventory<HarnessInfo>,
     pub runtime_unavailable: Option<Inventory<UnavailableHarness>>,
@@ -69,6 +72,8 @@ pub struct HttpTransport {
     /// Has seen what the last hello said.
     introduced: Mutex<watch::Receiver<Introduction>>,
     ingress: watch::Sender<Option<ActivityIngress>>,
+    /// Whether this device is a member that opens sealed content.
+    is_member: AtomicBool,
 }
 
 impl HttpTransport {
@@ -81,6 +86,7 @@ impl HttpTransport {
             introduction,
             introduced: Mutex::new(introduced),
             ingress: watch::Sender::default(),
+            is_member: AtomicBool::new(false),
         })
     }
 
@@ -88,6 +94,20 @@ impl HttpTransport {
     /// with it.
     pub fn introduce(&self, introduction: Introduction) {
         self.introduction.send_replace(introduction);
+    }
+
+    /// Adds [`SEALED_CAPABILITY`] to the introduction, or takes it back.
+    pub(crate) fn announce_sealed(&self, is_member: bool) {
+        self.is_member.store(is_member, Ordering::SeqCst);
+        self.introduction.send_modify(|_| {});
+    }
+
+    pub(crate) fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub(crate) fn installation(&self) -> &Installation {
+        &self.installation
     }
 
     /// What the messages of the tasks say about this installation, and what the Host asks of them.
@@ -160,7 +180,7 @@ impl HttpTransport {
     }
 
     /// Any answer but a 401.
-    async fn ask(&self, request: Request<'_>) -> Result<Answer, Lost> {
+    pub(crate) async fn ask(&self, request: Request<'_>) -> Result<Answer, Lost> {
         for _ in 0..2 {
             let token = self.identity.access_token().await.map_err(no_token)?;
             // Asked after the token, so the token is one of this installation.
@@ -194,12 +214,17 @@ impl HttpTransport {
             runtime_unavailable,
             configured_toolsets,
         } = self.introduced().borrow_and_update().clone();
+        let mut capabilities = capabilities.to_vec();
+        if self.is_member.load(Ordering::SeqCst) {
+            capabilities.push(SEALED_CAPABILITY.to_owned());
+        }
         let version = ProtocolVersion::new(VERSION as i64).and_then(|version| {
             let versions = List::new(vec![version])?;
-            Ok((versions, SafeInteger::new(cursor.get())?))
+            let capabilities = List::new(capabilities)?;
+            Ok((versions, capabilities, SafeInteger::new(cursor.get())?))
         });
-        let Ok((protocol_versions, cursor)) = version else {
-            unreachable!("both numbers are small enough")
+        let Ok((protocol_versions, capabilities, cursor)) = version else {
+            unreachable!("the numbers are small enough, and the list has room for one more")
         };
         Hello {
             protocol_versions,

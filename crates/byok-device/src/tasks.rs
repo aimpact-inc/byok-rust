@@ -44,7 +44,7 @@ use crate::executions::{
     Declined, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
-use crate::sealed::{Keyring, SealedTask};
+use crate::sealed::{Keyring, Membership, SealedTask, State};
 use async_trait::async_trait;
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{
@@ -95,7 +95,8 @@ pub const REPORT_REFUSED: &str = "terminal_refused_by_host";
 /// last pause is a minute.
 pub const MOST_TRIES: u32 = 8;
 
-/// What a device with a [`Keyring`] can say of itself beside [`CAPABILITIES`].
+/// What a device says of itself beside [`CAPABILITIES`] while it is a member. The
+/// [`Membership`] announces it.
 pub const SEALED_CAPABILITY: &str = "sealed-payload-v1";
 
 const INTERRUPTED: &str = "daemon_interrupted";
@@ -111,7 +112,7 @@ pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
     streams: Streams,
-    keys: Option<Arc<Keyring>>,
+    members: Membership,
     trouble: watch::Sender<String>,
 }
 
@@ -124,20 +125,21 @@ impl fmt::Debug for TaskOutbox {
 impl TaskOutbox {
     pub fn new(post: Post, speaker: Speaker) -> Self {
         Self {
-            streams: Streams::new(post.clone(), speaker.clone(), None),
+            streams: Streams::new(post.clone(), speaker.clone(), Membership::default()),
             post,
             speaker,
-            keys: None,
+            members: Membership::default(),
             trouble: watch::Sender::default(),
         }
     }
 
     /// Lets the device send and receive the content of sealed tasks. It is for a new outbox.
-    pub fn with_keys(self, keys: Arc<Keyring>) -> Self {
+    pub fn with_keys(self, keys: impl Into<Membership>) -> Self {
+        let members = keys.into();
         let (post, speaker) = (self.post.clone(), self.speaker.clone());
         Self {
-            streams: Streams::new(post, speaker, Some(keys.clone())),
-            keys: Some(keys),
+            streams: Streams::new(post, speaker, members.clone()),
+            members,
             ..self
         }
     }
@@ -146,10 +148,14 @@ impl TaskOutbox {
     /// offer is opened first, and declined when a rule of [`crate::sealed`] is against it.
     pub async fn assignment(&self, content: &str) -> Result<Assignment, Declined> {
         let Stored { task, offer, .. } = Stored::read(content);
-        let (Offer::Sealed(offer), Some(keys)) = (offer, &self.keys) else {
+        let members = self.members.now();
+        let (Offer::Sealed(offer), State::Present(_) | State::Joining) = (offer, &members) else {
             return Assignment::read(content);
         };
         offer::supported(&offer)?;
+        let State::Present(keys) = members else {
+            return Err(Declined::NotYet);
+        };
         let Ok(now) = UtcMilliseconds::new(now()) else {
             unreachable!("the clock is written in the form of the wire")
         };
@@ -320,7 +326,11 @@ impl Outbox for TaskOutbox {
             unreachable!("only a report is encoded")
         };
         let payload = self.payload(execution, report, &stored, turn, refusal);
-        let payload = protect(self.keys.as_deref(), stored.sealed_task().as_ref(), payload)?;
+        let payload = protect(
+            self.members.keyring().as_deref(),
+            stored.sealed_task().as_ref(),
+            payload,
+        )?;
         let message = report_frame(execution, &payload);
         if message.len() + AROUND_MESSAGE > MessagesSendRequest::MAX_BODY {
             return Err(Unsealable::TooLong);
@@ -353,7 +363,7 @@ impl Outbox for TaskOutbox {
         };
         let task = Stored::read(offer).sealed_task();
         let ask = AwaitApproval::Plain(ask).into();
-        let ask = protect(self.keys.as_deref(), task.as_ref(), ask)?;
+        let ask = protect(self.members.keyring().as_deref(), task.as_ref(), ask)?;
         self.post(attempt.as_str(), ask);
         Ok(())
     }
@@ -704,7 +714,11 @@ impl Tasks {
             // About messages that this device never sent.
             Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => Ok(()),
             // The keyring asks for a package when a content needs it.
-            Payload::E2eeKeyPackageAvailable(_) if self.outbox.keys.is_some() => Ok(()),
+            Payload::E2eeKeyPackageAvailable(_)
+                if !matches!(self.outbox.members.now(), State::Absent) =>
+            {
+                Ok(())
+            }
             // A device without keys has no use for a package of them, and never has the capability
             // that lets a Host ask for content.
             Payload::E2eeKeyPackageAvailable(_) | Payload::AgentContentRead(_) => {
@@ -760,7 +774,7 @@ impl Tasks {
         };
         let mut tries = 0;
         let (task, opened) = loop {
-            let (Some(task), Some(keys)) = (sealed_task(), &self.outbox.keys) else {
+            let (Some(task), Some(keys)) = (sealed_task(), self.outbox.members.keyring()) else {
                 // Nothing that reads a sealed text runs, and the kernel knows the answer to that.
                 let steer = Steer {
                     message,

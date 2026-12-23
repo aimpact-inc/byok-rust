@@ -14,7 +14,7 @@ use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{
-    Custody, Keyring, MemberError, MemberHost, Refusal, Relay, SealedTask, Unreachable, Why,
+    Custody, Keyring, MemberError, MemberHost, NoData, Refusal, SealedTask, Why,
 };
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
@@ -26,6 +26,7 @@ use byok_runtime::{
     Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd,
 };
 use byok_store::{MemberStore, SqliteJournal, SqliteMailbox, SqliteMemberStore, StoreError};
+use byok_wire::member::http::ClientRelay;
 use byok_wire::member::{Change, MemberChain, MemberId, MemberKeys, PairingVerification};
 use byok_wire::proof::AgentRef;
 use byok_wire::sealed::{
@@ -158,9 +159,9 @@ struct Remote(Arc<Host>);
 
 #[async_trait]
 impl MemberHost for Remote {
-    async fn chain(&self, seq: i64) -> Result<Vec<String>, Unreachable> {
+    async fn chain(&self, seq: i64) -> Result<Vec<String>, NoData> {
         if self.0.away.load(Ordering::Relaxed) {
-            return Err(Unreachable("away".into()));
+            return Err(NoData::Unreachable("away".into()));
         }
         let entries = self.0.entries.lock().unwrap();
         let held_back = std::mem::take(&mut *self.0.held_back.lock().unwrap());
@@ -168,11 +169,7 @@ impl MemberHost for Remote {
         Ok(entries[from..entries.len() - held_back].to_vec())
     }
 
-    async fn key_package(
-        &self,
-        _: &NonEmpty,
-        epoch: Positive,
-    ) -> Result<Option<String>, Unreachable> {
+    async fn key_package(&self, _: &NonEmpty, epoch: Positive) -> Result<Option<String>, NoData> {
         Ok(self.0.packages.lock().unwrap().get(&epoch.get()).cloned())
     }
 }
@@ -216,13 +213,13 @@ async fn stage(policy: &[SealedCategory]) -> Stage {
     let pairing = PairingVerification::generate(&mut UnwrapErr(SysRng));
     let (bundle, head) = (client.bundle(), chain.head().unwrap());
     let mac = pairing.client_mac(&bundle, head).unwrap();
-    let relay = Relay {
-        client: &bundle,
-        head,
-        mac: &mac,
+    let relay = ClientRelay {
+        client: bundle,
+        head: head.clone(),
+        mac,
     };
     let entries = [first, second];
-    let member = custody.approve(keys, &pairing, relay, &entries).await;
+    let member = custody.approve(keys, &pairing, &relay, &entries).await;
 
     let host = Arc::new(Host::default());
     *host.entries.lock().unwrap() = entries.to_vec();
@@ -901,13 +898,13 @@ async fn keys_without_an_approval_are_no_member() {
     let guessed = PairingVerification::generate(&mut UnwrapErr(SysRng));
     let bundle = client.bundle();
     let head = chain.head().unwrap();
-    let relay = Relay {
-        client: &bundle,
-        head,
-        mac: &guessed.client_mac(&bundle, head).unwrap(),
+    let relay = ClientRelay {
+        mac: guessed.client_mac(&bundle, head).unwrap(),
+        client: bundle,
+        head: head.clone(),
     };
     let approved = custody
-        .approve(keys, &pairing, relay, &[first, second])
+        .approve(keys, &pairing, &relay, &[first, second])
         .await;
     assert!(matches!(approved, Err(MemberError::Relay)));
     assert!(disk.record.lock().unwrap().is_none());
@@ -1324,12 +1321,12 @@ async fn a_member_that_gets_killed() {
     let (chain, all) = host(&chain, Change::Add(&own));
     let pairing = PairingVerification::generate(&mut UnwrapErr(SysRng));
     let (bundle, head) = (client.bundle(), chain.head().unwrap());
-    let relay = Relay {
-        client: &bundle,
-        head,
-        mac: &pairing.client_mac(&bundle, head).unwrap(),
+    let relay = ClientRelay {
+        mac: pairing.client_mac(&bundle, head).unwrap(),
+        client: bundle,
+        head: head.clone(),
     };
-    custody.approve(keys, &pairing, relay, &all).await.unwrap();
+    custody.approve(keys, &pairing, &relay, &all).await.unwrap();
     let other = MemberKeys::generate(name("tenant-1"), None, &mut UnwrapErr(SysRng));
     let (chain, all) = host(&chain, Change::Add(&other.bundle()));
     custody.resume(&all).await.unwrap();

@@ -15,6 +15,7 @@ use byok_wire::v9::sealed::{SealedCategory, SealedFields, TaskSealing};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
+use tokio::sync::Notify;
 
 use crate::executions::Unsealable;
 
@@ -27,26 +28,32 @@ const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 #[async_trait]
 pub trait MemberHost: Send + Sync {
     /// The JSON texts of all chain entries after `seq`, in order. The first entry follows 0.
-    async fn chain(&self, seq: i64) -> Result<Vec<String>, Unreachable>;
+    async fn chain(&self, seq: i64) -> Result<Vec<String>, NoData>;
 
     /// The JSON text of the key package of this device for one epoch of a scope.
     async fn key_package(
         &self,
         scope_id: &NonEmpty,
         epoch: Positive,
-    ) -> Result<Option<String>, Unreachable>;
+    ) -> Result<Option<String>, NoData>;
 }
 
-/// The Host did not answer, or not with what was asked for.
+/// Why the Host gave no member data.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the Host gave no member data: {0}")]
-pub struct Unreachable(pub String);
+pub enum NoData {
+    /// It did not answer, or not with what was asked for. Another try can go better.
+    #[error("the Host gave no member data: {0}")]
+    Unreachable(String),
+    /// The same request gets the same answer.
+    #[error("the Host refused the member data: {0}")]
+    Refused(String),
+}
 
 /// Why a content is not used. It is for the log of this device.
 #[derive(Debug, thiserror::Error)]
 pub enum Why {
     #[error(transparent)]
-    Host(#[from] Unreachable),
+    Host(#[from] NoData),
     #[error(transparent)]
     Member(#[from] MemberError),
     #[error("this device lost its membership: {0}")]
@@ -88,7 +95,8 @@ pub enum Why {
 impl Why {
     /// The content itself has no fault that is known. It can open at another try.
     pub fn is_passing(&self) -> bool {
-        matches!(self, Self::Host(_) | Self::Member(MemberError::Store(_)))
+        matches!(self, Self::Host(NoData::Unreachable(_)))
+            || matches!(self, Self::Member(error) if error.is_passing())
     }
 }
 
@@ -141,6 +149,7 @@ pub struct Keyring {
     /// Held while the Host is asked. Only its holder changes `state`.
     turn: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    lost: Notify,
 }
 
 struct State {
@@ -176,6 +185,18 @@ impl Keyring {
                 member: Ok(member),
                 epochs: BTreeMap::new(),
             }),
+            lost: Notify::new(),
+        }
+    }
+
+    /// Returns when this device is no member any more, and why.
+    pub(super) async fn lost(&self) -> MemberError {
+        loop {
+            let news = self.lost.notified();
+            if let Err(why) = &self.state().member {
+                return MemberError::Lost(why.clone());
+            }
+            news.await;
         }
     }
 
@@ -306,6 +327,8 @@ impl Keyring {
             Err(error) => {
                 state.member = Err(error.to_string());
                 state.epochs.clear();
+                // Before anybody waits, it is kept for the one who comes.
+                self.lost.notify_one();
                 Err(error.into())
             }
         }

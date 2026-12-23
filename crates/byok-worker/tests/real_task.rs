@@ -29,7 +29,8 @@ use byok_device::identity::{Identity, Secrets, Settings};
 use byok_device::mailbox::Connection;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Runtimes};
-use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
+use byok_device::sealed::{Custody, MemberError, Membership};
+use byok_device::tasks::{CAPABILITIES, SEALED_CAPABILITY, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_host::runs::Work as Submission;
 use byok_kernel::attempt::{self, Report, Settlement};
@@ -38,7 +39,9 @@ use byok_kernel::run::{self, Conclusion, Home, Retry};
 use byok_kernel::{ApprovalId, AttemptId, InstallationId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::{Launch, ProviderKey, Runtime as _, ToolCall};
-use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox};
+use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteMemberStore};
+use byok_wire::member::PairingVerification;
+use byok_wire::proof::AgentRef;
 use byok_wire::v9::common::ProviderProfileRef;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
@@ -54,6 +57,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+use support::client::{Client, has_stored, secret};
 use support::server::Coordinator;
 use support::{PRODUCT, offer_payload, run_id, tenant};
 use tokio::time::{Instant, sleep, timeout};
@@ -109,8 +113,10 @@ impl Secrets for Files {
     }
 
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
-        fs::remove_file(self.0.join(name)).unwrap();
-        Ok(())
+        match fs::remove_file(self.0.join(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => panic!("{error}"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -214,11 +220,14 @@ async fn play(
         configured_toolsets: None,
     };
     let identity = Arc::new(identity(stage, &root, host));
-    let transport = HttpTransport::new(identity, introduction).unwrap();
+    let custody = custody(stage, &identity);
+    let transport = Arc::new(HttpTransport::new(identity, introduction).unwrap());
     let mailbox = SqliteMailbox::open(&stage.path(&transport.mailbox_file())).unwrap();
     let journal = journal(stage);
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let members = Membership::joining();
+    let outbox = TaskOutbox::new(post, transport.speaker()).with_keys(members.clone());
+    let outbox = Arc::new(outbox);
     let providers = Arc::new(Providers::open(&root, secrets(stage)).unwrap());
 
     let homes = root.recover().await;
@@ -262,15 +271,32 @@ async fn play(
             }
         }
     };
+    // A device that nobody approved works without it.
+    let belonging = async {
+        let why = members.run(custody, transport.clone()).await;
+        assert!(matches!(why, MemberError::NotApproved), "{why}");
+        std::future::pending::<()>().await;
+    };
     let playing = async {
         tokio::select! {
-            halt = connection.run(&transport, device) => panic!("{halt:?}"),
+            halt = connection.run(&*transport, device) => panic!("{halt:?}"),
+            () = belonging => {}
             () = finished => {}
         }
     };
     if timeout(LONG, playing).await.is_err() {
         panic!("the device hangs: {:?}", journal.executions().await);
     }
+}
+
+fn custody(stage: &Stage, identity: &Identity) -> Custody {
+    let store = SqliteMemberStore::open(&stage.path("members")).unwrap();
+    Custody::of(
+        identity,
+        Arc::from(secrets(stage) as Box<dyn Secrets>),
+        Arc::new(store),
+    )
+    .unwrap()
 }
 
 fn journal(stage: &Stage) -> SqliteJournal {
@@ -322,16 +348,27 @@ struct Host {
     agent: Agent,
     /// What every offer names.
     selection: Value,
+    /// Seals every offer.
+    client: Option<Client>,
 }
 
 impl Host {
     /// The device gets a profile of the model service at `provider`, when there is one.
-    async fn start(stage: &Stage, agent: Agent, provider: Option<String>) -> Self {
+    async fn start(
+        stage: &Stage,
+        agent: Agent,
+        provider: Option<String>,
+        pairing: Option<&PairingVerification>,
+    ) -> Self {
         let coordinator = Coordinator::start().await;
         let root = root(stage);
         let identity = identity(stage, &root, &coordinator.server);
         let code = coordinator.host.code(OWNER).await;
         identity.pair(&code).await.unwrap();
+        if let Some(pairing) = pairing {
+            let custody = custody(stage, &identity);
+            custody.begin(pairing).await.unwrap();
+        }
         let installation = identity.installation().unwrap().device_id;
         let selection = provider.map_or_else(
             || json!({"mode": "device-default"}),
@@ -356,7 +393,28 @@ impl Host {
             coordinator,
             agent,
             selection,
+            client: None,
         }
+    }
+
+    /// From now on everything is sealed. The device is killed as soon as it knows.
+    async fn seal(&mut self, stage: &Stage, pairing: &PairingVerification) {
+        let device = self.start_device(stage, false);
+        let mut client = Client::new(OWNER);
+        let (host, id) = (&self.coordinator.host, self.installation.as_str());
+        client.approve(host, id, pairing).await;
+        let deadline = Instant::now() + LONG;
+        let knows = || {
+            let log = self.coordinator.log.lock().unwrap();
+            log.iter()
+                .any(|line| line.starts_with("hello ") && line.contains(SEALED_CAPABILITY))
+        };
+        while !knows() {
+            assert!(Instant::now() < deadline, "the device is no member");
+            sleep(Duration::from_millis(5)).await;
+        }
+        device.kill();
+        self.client = Some(client);
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
@@ -368,10 +426,18 @@ impl Host {
         let Payload::TaskOffer(offer) = offer.unwrap() else {
             unreachable!()
         };
+        let offer = match &self.client {
+            Some(client) => client.seal(
+                only_attempt(run).as_str(),
+                self.installation.as_str(),
+                *offer,
+            ),
+            None => *offer,
+        };
         let work = Submission {
             run: run_id(run),
             installation: self.installation.clone(),
-            offer: *offer,
+            offer,
             home: Home::Writer,
             wait: 60 * 60_000,
             retry: Retry::default(),
@@ -449,11 +515,24 @@ impl Host {
         let Payload::TaskComplete(complete) = complete else {
             unreachable!()
         };
-        let Complete::Plain(complete) = *complete else {
-            panic!("nothing is sealed")
-        };
-        assert_eq!(complete.summary, answer);
-        assert!(!complete.session_ref.is_empty());
+        match (*complete, &self.client) {
+            (Complete::Plain(complete), None) => {
+                assert_eq!(complete.summary, answer);
+                assert!(!complete.session_ref.is_empty());
+            }
+            (Complete::Sealed(complete), Some(client)) => {
+                let agent = complete.evidence.agent_ref.as_ref().unwrap();
+                let agent = AgentRef {
+                    agent_id: agent.agent_id.as_str().into(),
+                    profile_revision: agent.profile_revision.as_str().into(),
+                };
+                let (task, device) = (only_attempt(run), self.installation.as_str());
+                let opened = client.open(task.as_str(), device, agent, &complete.sealed);
+                assert_eq!(opened["summary"], answer);
+                assert!(!has_stored(&self.coordinator.host, answer));
+            }
+            (complete, _) => panic!("{complete:?}"),
+        }
     }
 }
 
@@ -554,7 +633,18 @@ mod scripted {
         let stage = Stage(stage::real(directory.path()));
         let worker = env!("CARGO_BIN_EXE_byok-worker-scripted").into();
         let agent = Agent::new("scripted", worker, stage.launch());
-        let host = Host::start(&stage, agent, None).await;
+        let host = Host::start(&stage, agent, None, None).await;
+        (directory, stage, host)
+    }
+
+    async fn sealed_scene() -> (tempfile::TempDir, Stage, Host) {
+        let directory = tempfile::tempdir().unwrap();
+        let stage = Stage(stage::real(directory.path()));
+        let worker = env!("CARGO_BIN_EXE_byok-worker-scripted").into();
+        let agent = Agent::new("scripted", worker, stage.launch());
+        let pairing = secret();
+        let mut host = Host::start(&stage, agent, None, Some(&pairing)).await;
+        host.seal(&stage, &pairing).await;
         (directory, stage, host)
     }
 
@@ -579,6 +669,25 @@ mod scripted {
         let (_directory, stage, host) = scene().await;
         delivers_a_stored_end(&stage, host, "hello", "hello").await;
     }
+
+    /// Long enough to be in no other text.
+    const SECRET: &str = "what only the members read";
+
+    /// The client approved a device that was killed then. Every start has to verify the chain again,
+    /// and the offer is there before it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sealed_task_survives_a_kill_at_work_and_the_host_reads_nothing() {
+        let (_directory, stage, host) = sealed_scene().await;
+        let prompts = [PROMPTS.endless, SECRET];
+        let works = || stage.is_up("agent");
+        interrupts(&stage, host, prompts, SECRET, works, Stage::assert_gone).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sealed_end_reaches_the_host_once_after_a_kill() {
+        let (_directory, stage, host) = sealed_scene().await;
+        delivers_a_stored_end(&stage, host, SECRET, SECRET).await;
+    }
 }
 
 /// The same with a real program and the loopback model.
@@ -593,7 +702,7 @@ macro_rules! real_agent {
                 let rig = Rig::new(&$agent);
                 let agent = Agent::new($agent.id, rig.program(), rig.launch());
                 let provider = $agent.needs_profile.then(|| rig.model.url(""));
-                let host = Host::start(&rig.stage, agent, provider).await;
+                let host = Host::start(&rig.stage, agent, provider, None).await;
                 (rig, host)
             }
 

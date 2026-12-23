@@ -5,7 +5,7 @@
 use super::protect;
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
-use crate::sealed::{Keyring, SealedTask};
+use crate::sealed::{Membership, SealedTask};
 use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::ToolCallId;
@@ -61,17 +61,17 @@ pub(super) struct Streams(Arc<Shared>);
 struct Shared {
     post: Post,
     speaker: Speaker,
-    keys: Option<Arc<Keyring>>,
+    members: Membership,
     streams: Mutex<HashMap<AttemptId, Stream>>,
     deaf_until: Mutex<Option<Instant>>,
 }
 
 impl Streams {
-    pub fn new(post: Post, speaker: Speaker, keys: Option<Arc<Keyring>>) -> Self {
+    pub fn new(post: Post, speaker: Speaker, members: Membership) -> Self {
         Self(Arc::new(Shared {
             post,
             speaker,
-            keys,
+            members,
             streams: Mutex::default(),
             deaf_until: Mutex::default(),
         }))
@@ -209,8 +209,9 @@ impl Streams {
                 unreachable!("nobody counts so far")
             };
             let progress = Progress::Plain(PlainProgress { seq, events });
-            let keys = self.0.keys.as_deref();
-            let Ok(progress) = protect(keys, stream.sealed.as_deref(), progress.into()) else {
+            let keys = self.0.members.keyring();
+            let Ok(progress) = protect(keys.as_deref(), stream.sealed.as_deref(), progress.into())
+            else {
                 continue;
             };
             let id = Uuid::new_v4().to_string();

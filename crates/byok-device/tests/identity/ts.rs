@@ -147,7 +147,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         unreachable!()
     };
     let introduction = Introduction {
-        capabilities: hello.capabilities.clone(),
+        capabilities: List::new(hello.capabilities.to_vec()).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: hello.harnesses.clone(),
         runtime_unavailable: None,

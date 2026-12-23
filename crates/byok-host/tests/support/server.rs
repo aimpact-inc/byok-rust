@@ -42,7 +42,7 @@ impl Environment for Machine {
 }
 
 /// The path and the status of every answer, what became of each report after a claim, and the
-/// answer for each message about a task: `<type> <task> <outcome> <reason>`. The type of a
+/// answer for each message about a task, with `hello <capabilities>` for every hello: `<type> <task> <outcome> <reason>`. The type of a
 /// `task.cancelled` that names an executor ends in `+executor`.
 pub type Log = Arc<Mutex<Vec<String>>>;
 
@@ -183,6 +183,13 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Tur
                 };
                 let answers: Value = serde_json::from_str(&told).unwrap_or_default();
                 for message in &sent {
+                    if message["type"] == "conn.hello" {
+                        let said = message["payload"]["capabilities"].as_array().unwrap();
+                        let said: Vec<_> = said.iter().filter_map(Value::as_str).collect();
+                        log.lock()
+                            .unwrap()
+                            .push(format!("hello {}", said.join(",")));
+                    }
                     let Some(task) = message["task_id"].as_str() else {
                         continue;
                     };
