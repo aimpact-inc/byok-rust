@@ -40,12 +40,13 @@ pub const PROMPTS: Prompts = Prompts {
 };
 
 /// A device root must not be reached through a link, and macOS puts the temporary directory behind
-/// one.
+/// one. Windows can name it in its short form, as `RUNNER~1`, and Claude Code writes to no such path.
 pub fn real(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        path.to_owned()
-    } else {
-        path.canonicalize().unwrap()
+    let path = path.canonicalize().unwrap();
+    // Not every program takes the prefix that Windows adds here.
+    match path.to_str().unwrap().strip_prefix(r"\\?\") {
+        Some(path) => path.into(),
+        None => path,
     }
 }
 

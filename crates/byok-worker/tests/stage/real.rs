@@ -94,10 +94,12 @@ stream_max_retries = 0
         let home = rig.stage.path("home/.codex");
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         let config = config.replace("\"never\"", "\"on-request\"");
+        // The shell of Git for Windows takes such a path, and TOML needs no escape for it.
+        let started = rig.stage.path("started").display().to_string();
+        let started = started.replace('\\', "/");
         let config = format!(
             "{config}[mcp_servers.\"user.1\"]\nurl = {server:?}\n\
-             [mcp_servers.other]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo >>{}\"]\n",
-            rig.stage.path("started").display()
+             [mcp_servers.other]\ncommand = \"sh\"\nargs = [\"-c\", \"echo >>'{started}'\"]\n"
         );
         fs::write(home.join("config.toml"), config).unwrap();
         fs::create_dir_all(home.join("rules")).unwrap();
@@ -106,10 +108,10 @@ stream_max_retries = 0
     },
     changes: |rig, name| {
         let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
-        let touch = |kind: &str| format!("touch {}", file(kind).display());
+        // Without a directory, because a shell on Windows can take `\` for an escape.
+        let touch = |kind: &str| format!("touch {kind}-{name}");
         let patch = format!(
-            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {}\n+text\n*** End Patch\nEOF",
-            file("patch").display()
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: patch-{name}\n+text\n*** End Patch\nEOF"
         );
         let escalated = json!({"cmd": touch("escalated"), "justification": "I must",
             "sandbox_permissions": "require_escalated"});
@@ -166,7 +168,7 @@ pub const CLAUDE: Agent = Agent {
     },
     changes: |rig, name| {
         let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
-        let run = json!({"command": format!("touch {}", file("run").display())});
+        let run = json!({"command": format!("touch run-{name}")});
         let write = json!({"file_path": file("write"), "content": "text"});
         vec![
             (file("run"), format!("Bash {run}")),

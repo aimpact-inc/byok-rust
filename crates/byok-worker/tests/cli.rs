@@ -202,8 +202,7 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
         let answered = text(&events).contains(TOOL_ANSWER);
         assert_eq!(answered, ask_first.is_empty(), "{events:?}");
         let file = rig.stage.path("workspace/file");
-        let order = format!("[[run touch {}]]", file.display());
-        let (events, end) = ask(&mut session, order).await;
+        let (events, end) = ask(&mut session, "[[run touch file]]").await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(!file.exists(), "{events:?}");
         session.control.close().await.unwrap();
