@@ -45,6 +45,18 @@ pub struct Thread {
     /// Since when the thread can have been idle. A thread in which no turn has ended has no
     /// time.
     quiet_since: Option<u64>,
+    cleared: Option<Cleared>,
+}
+
+/// Where the owner cleared the context the last time. Every message stays, and the Bot starts anew:
+/// see [`Thread::remembers`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Cleared {
+    pub at: u64,
+    /// The position of the last turn before the mark.
+    pub after: u64,
+    /// Turns before the mark that had not started. The Bot answers them in the new context.
+    pub waiting: Vec<TurnId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -167,6 +179,7 @@ pub enum Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reset {
+    Cleared,
     Retarget,
     /// The session is on another device.
     DeviceChanged,
@@ -356,6 +369,7 @@ impl Thread {
             running: None,
             last: None,
             quiet_since: None,
+            cleared: None,
         }
     }
 
@@ -818,6 +832,48 @@ impl Thread {
         self.stop_joining_when_idle();
         self.rest(now);
         Some(end(turn.clone(), Ending::Cancelled, now))
+    }
+
+    pub fn cleared(&self) -> Option<&Cleared> {
+        self.cleared.as_ref()
+    }
+
+    /// Whether the Bot can be told about this turn of the thread, which has this
+    /// [`Turn::ordinal`].
+    pub fn remembers(&self, turn: &TurnId, ordinal: u64) -> bool {
+        let kept = |mark: &Cleared| ordinal > mark.after || mark.waiting.contains(turn);
+        self.cleared.as_ref().is_none_or(kept)
+    }
+
+    /// Forgets everything up to now. A running turn goes on, and nobody continues its session. `None`
+    /// when there is nothing to forget.
+    pub(super) fn clear(&mut self, now: u64) -> Result<Option<Vec<Effect>>, Refusal> {
+        let mark = Cleared {
+            at: now,
+            after: self.turns,
+            waiting: self
+                .queue()
+                .iter()
+                .map(|queued| queued.turn.clone())
+                .collect(),
+        };
+        let before = self.cleared.as_ref();
+        let same = before.is_some_and(|it| (it.after, &it.waiting) == (mark.after, &mark.waiting));
+        let open = self.open()?;
+        if mark.after == 0 || (same && matches!(open.session, SessionSlot::None { .. })) {
+            return Ok(None);
+        }
+        let reset = Some(Reset::Cleared);
+        let session = std::mem::replace(&mut open.session, SessionSlot::None { reset });
+        self.cleared = Some(mark);
+        let released = match session {
+            SessionSlot::Idle {
+                device, session, ..
+            } => Some(Effect::Release { device, session }),
+            // The end of the running turn finds that nobody takes its session back.
+            SessionSlot::None { .. } | SessionSlot::Lent => None,
+        };
+        Ok(Some(released.into_iter().collect()))
     }
 
     /// Ends everything from before the stop of the Bot that no device works on.

@@ -41,6 +41,9 @@ struct World {
     working: Option<(RunId, Option<String>)>,
     /// Sessions that each device keeps.
     sessions: BTreeSet<(InstallationId, String)>,
+    /// What started before the owner cleared the context, and the sessions that know of it.
+    old: BTreeSet<TurnId>,
+    old_sessions: BTreeSet<String>,
 }
 
 fn turn(id: &str) -> TurnId {
@@ -182,6 +185,8 @@ impl World {
             messages: 0,
             working: None,
             sessions: BTreeSet::new(),
+            old: BTreeSet::new(),
+            old_sessions: BTreeSet::new(),
         }
     }
 
@@ -189,6 +194,7 @@ impl World {
     fn steps(&self, bounds: Bounds) -> Vec<(u64, Step)> {
         let now = self.now();
         let mut steps = vec![
+            (now, Step::Clear),
             (now, Step::Close),
             (now + AUTO_CLOSE_MS, Step::CloseIdle),
             (now, Step::Reopen),
@@ -330,6 +336,7 @@ impl World {
                 thread,
                 turn: turn.clone(),
             },
+            Step::Clear => Command::ClearContext { thread },
             Step::Close => Command::CloseThread {
                 thread,
                 routine_active: false,
@@ -365,6 +372,13 @@ impl World {
         if let Step::Succeed(true) | Step::Fail = step {
             let device = self.thread.running().unwrap().device.clone();
             next.sessions.insert((device, format!("s{}", self.runs)));
+        }
+        if matches!(step, Step::Clear) && !rows.is_empty() {
+            let waits = |id: &TurnId| self.thread.queue().iter().any(|it| it.turn == *id);
+            next.old = self.turns.keys().filter(|id| !waits(id)).cloned().collect();
+            let kept = self.sessions.iter().map(|(_, session)| session.clone());
+            let running = self.working.iter().map(|_| format!("s{}", self.runs));
+            next.old_sessions = kept.chain(running).collect();
         }
         if matches!(step, Step::Send(_)) && !rows.is_empty() {
             next.messages += 1;
@@ -440,6 +454,8 @@ impl World {
                         Plan::Fresh { .. } => None,
                         Plan::Resume { session } => Some(session),
                     };
+                    let old = session.as_ref().map(|it| self.old_sessions.contains(it));
+                    assert_ne!(old, Some(true), "{step:?}");
                     next.runs += 1;
                     assert!(!stopped, "{step:?}");
                     // Nothing from before a stop starts.
@@ -492,6 +508,14 @@ impl World {
             self.working.as_ref().map(|(run, _)| run),
             "{self:?}"
         );
+        for turn in self.turns.values() {
+            let old = self.old.contains(&turn.id);
+            assert_eq!(
+                self.thread.remembers(&turn.id, turn.ordinal),
+                !old,
+                "{self:?}"
+            );
+        }
         // A thread holds its slots exactly as long as it runs.
         let holder = Holder::Thread(self.thread.id().clone());
         let holds = |slots: &Slots| slots.holders().contains(&holder);
@@ -584,6 +608,7 @@ enum Step {
     Fail,
     Stopped,
     Cancel(TurnId),
+    Clear,
     Close,
     CloseIdle,
     Reopen,
@@ -599,6 +624,7 @@ fn settles(step: &Step) -> bool {
         | Step::Block
         | Step::Claimed
         | Step::Cancel(_)
+        | Step::Clear
         | Step::Close
         | Step::Reopen
         | Step::View(_) => true,
@@ -632,6 +658,7 @@ fn cancels(step: &Step) -> bool {
         | Step::Succeed(_)
         | Step::Fail
         | Step::Stopped
+        | Step::Clear
         | Step::Reopen
         | Step::View(_)
         | Step::Review(..) => false,
@@ -712,6 +739,39 @@ fn every_state_of_the_main_thread_keeps_the_rules() {
     let statuses = walk(World::new(bot, main), bounds);
     let of_main = ["idle", "needs you", "waiting", "working"];
     assert_eq!(statuses, BTreeSet::from(of_main));
+}
+
+#[test]
+fn the_main_thread_starts_anew_after_a_clear() {
+    let (bot, main) = new_bot();
+    let mut world = World::new(bot.clone(), main);
+    let nothing = world.decide(&Step::Clear, NOW);
+    assert_eq!(nothing, Ok(Decision::Unchanged(Reply::Done)));
+    let first = [
+        Step::Send(false),
+        Step::Start("1", 1),
+        Step::Succeed(true),
+        Step::Send(false),
+        Step::Clear,
+        Step::Start("1", 1),
+    ];
+    for step in first {
+        let decision = world.decide(&step, NOW).unwrap();
+        if matches!(step, Step::Clear) {
+            let (_, effects, _) = rows(decision.clone());
+            assert!(matches!(effects[..], [Effect::Release { .. }]));
+        }
+        world = world.after(&step, decision);
+    }
+    let reset = Some(Reset::Cleared);
+    let running = world.thread.running().unwrap();
+    assert_eq!(running.session, Plan::Fresh { reset });
+    // The message that waited belongs to the new context.
+    assert!(!world.thread.remembers(&turn("t0"), 1));
+    assert!(world.thread.remembers(&turn("t1"), 2));
+
+    let world = World::new(bot.clone(), new_thread(&bot, false));
+    assert_eq!(world.decide(&Step::Clear, NOW), Err(Refusal::OnlyMain));
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {

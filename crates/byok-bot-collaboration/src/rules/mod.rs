@@ -44,9 +44,9 @@ pub use retention::{Answer, Receipt};
 pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
-    AUTO_CLOSE_MS, Account, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX,
-    Queued, QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State, Status, Thread,
-    Title, TitleError,
+    AUTO_CLOSE_MS, Account, Block, Cleared, Idle, Lane, Last, Live, Need, Open, Origin, Plan,
+    QUEUE_MAX, Queued, QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State,
+    Status, Thread, Title, TitleError,
 };
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
@@ -228,6 +228,10 @@ pub enum Command<'a> {
     ReopenThread {
         thread: &'a Thread,
     },
+    /// The owner clears the context of the main thread. The other threads and all messages stay.
+    ClearContext {
+        thread: &'a Thread,
+    },
     RenameThread {
         thread: &'a Thread,
         title: Title,
@@ -384,6 +388,8 @@ pub enum Refusal {
     ThreadClosed,
     #[error("the main thread does not allow this")]
     MainThread,
+    #[error("only the main thread allows this")]
+    OnlyMain,
     #[error("the routine of the thread has not ended")]
     RoutineActive,
     #[error("too many turns wait in the thread")]
@@ -793,6 +799,20 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let mut next = thread.clone();
             next.reopen(now);
             Ok(commit(vec![Row::Thread(next)], Reply::Done))
+        }
+        Command::ClearContext { thread } => {
+            if !thread.is_main() {
+                return Err(Refusal::OnlyMain);
+            }
+            let mut next = thread.clone();
+            let Some(effects) = next.clear(now)? else {
+                return Ok(Decision::Unchanged(Reply::Done));
+            };
+            Ok(Decision::Commit {
+                rows: vec![Row::Thread(next)],
+                effects,
+                reply: Reply::Done,
+            })
         }
         Command::RenameThread { thread, title } => {
             if thread.is_main() {

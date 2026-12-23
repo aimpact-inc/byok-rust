@@ -161,6 +161,10 @@ pub enum Intent {
     ReopenThread {
         thread: ThreadId,
     },
+    /// See [`Command::ClearContext`].
+    ClearContext {
+        thread: ThreadId,
+    },
     RenameThread {
         thread: ThreadId,
         title: Title,
@@ -903,6 +907,7 @@ impl Loaded {
             | Intent::CloseThread { thread, .. }
             | Intent::CloseIdleThread { thread, .. }
             | Intent::ReopenThread { thread }
+            | Intent::ClearContext { thread }
             | Intent::RenameThread { thread, .. }
             | Intent::ViewThread { thread, .. }
             | Intent::ReviewThread { thread, .. } => {
@@ -1190,6 +1195,9 @@ impl Loaded {
                 live,
             },
             Intent::ReopenThread { .. } => Command::ReopenThread {
+                thread: the_thread()?,
+            },
+            Intent::ClearContext { .. } => Command::ClearContext {
                 thread: the_thread()?,
             },
             Intent::RenameThread { title, .. } => Command::RenameThread {

@@ -363,9 +363,10 @@ async fn act(bots: &Bots, what: Do, now: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Covers a message that joins, work that the main thread hands out, a resumed session, one that got lost, a Bot that stops while one
-/// run waits for its device and another works, a cancellation, a deadline, an action that the owner
-/// approves, an answer and a close.
+/// Covers a message that joins, work that the main thread hands out, a resumed session, one
+/// that got lost, a Bot that stops while one run waits for its device and another works, a
+/// cleared context, a cancellation, a deadline, an action that the owner approves, an answer
+/// and a close.
 fn story() -> Vec<Do> {
     let cancel = run::Command::Cancel {
         reason: "stopped".into(),
@@ -419,6 +420,13 @@ fn story() -> Vec<Do> {
         Do::Done,
         complete("r5.1", "s2"),
         standing("go", Standing::Active),
+        Do::Call(
+            Some("clear"),
+            Intent::ClearContext {
+                thread: thread("main"),
+            },
+        ),
+        Do::Done,
         Do::Call(Some("m6"), send("main", "t5")),
         Do::Call(
             None,
@@ -703,6 +711,15 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         ),
         (Do::Call(None, passes_on("t0", "f1")), 10),
         (Do::Call(None, news("t2", "n1")), 10 + REPORT_MS),
+        (
+            Do::Call(
+                None,
+                Intent::ClearContext {
+                    thread: thread("main"),
+                },
+            ),
+            10,
+        ),
         (
             Do::Call(
                 None,
