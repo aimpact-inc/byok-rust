@@ -79,7 +79,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
-      - run: cargo test --package byok-worker --test recovery --test session --test tools --test tools_killed --locked --no-fail-fast -- --nocapture
+      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked --no-fail-fast
 
   # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
   interop:
