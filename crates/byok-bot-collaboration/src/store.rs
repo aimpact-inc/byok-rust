@@ -14,10 +14,10 @@ pub use rows::Find;
 
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
-    Decision, Effect, Failure, Kind, Limits, Live, Message, NewAsk, Offer, OnCard, OnQuestion,
-    Outcome, Plan, Proposal, Question, QuestionEnd, Receipt, Refusal, Reply, Report, Room, Root,
-    Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn, TurnEnd, Usage, Verdict,
-    decide, decide_once,
+    Decision, Effect, Failure, Gone, Kind, Limits, Live, Message, NewAsk, Offer, OnCard,
+    OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Receipt, Refusal, Reply, Report,
+    Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn,
+    TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -168,11 +168,18 @@ pub enum Intent {
         shown: String,
         verdict: Verdict,
     },
+    /// See [`OnCard::End`].
     EndAction {
         card: CardId,
         new: TurnId,
-        claim: ClaimId,
         report: ActionReport,
+    },
+    /// See [`OnCard::Lose`].
+    LoseAction {
+        card: CardId,
+        new: TurnId,
+        claim: ClaimId,
+        why: Gone,
     },
     CancelAction {
         card: CardId,
@@ -197,11 +204,13 @@ pub enum Intent {
         by: PersonId,
         scope: Scope,
         kind: Kind,
+        target: Target,
     },
     Revoke {
         by: PersonId,
         scope: Scope,
         action: String,
+        connection: Option<String>,
     },
 }
 
@@ -367,8 +376,10 @@ impl Bots {
         owner: &PersonId,
         scope: &Scope,
         action: &str,
+        connection: Option<&str>,
     ) -> Result<Option<Rule>, StoreError> {
-        self.get(tenant, &rule_key(owner, scope, action)).await
+        let key = rule_key(owner, scope, action, connection);
+        self.get(tenant, &key).await
     }
 
     /// Threads in the order of their index, after the last one of an earlier page. A thread that
@@ -749,11 +760,13 @@ impl Loaded {
             } => {
                 loaded.with_card(rows, card, new).await?;
                 loaded.with_rule_of(rows, by, *verdict).await?;
-                if !loaded.lists(|ask| matches!(ask, Ask::Card { card: it, .. } if it == card)) {
-                    loaded.card_end = rows.read(card.as_str()).await?;
-                }
+                loaded.with_card_end(rows, card).await?;
             }
-            Intent::EndAction { card, new, .. }
+            Intent::EndAction { card, new, .. } => {
+                loaded.with_card(rows, card, new).await?;
+                loaded.with_card_end(rows, card).await?;
+            }
+            Intent::LoseAction { card, new, .. }
             | Intent::CancelAction { card, new, .. }
             | Intent::ExpireCard { card, new } => loaded.with_card(rows, card, new).await?,
             Intent::Answer { question, new, .. } => {
@@ -767,11 +780,23 @@ impl Loaded {
             Intent::ExpireQuestion { question, new } => {
                 loaded.with_question(rows, question, new).await?;
             }
-            Intent::Allow { by, scope, kind } => {
-                loaded.rule = rows.read(&rule_key(by, scope, &kind.action)).await?;
+            Intent::Allow {
+                by,
+                scope,
+                kind,
+                target,
+            } => {
+                let key = rule_key(by, scope, &kind.action, target.connection());
+                loaded.rule = rows.read(&key).await?;
             }
-            Intent::Revoke { by, scope, action } => {
-                loaded.rule = rows.read(&rule_key(by, scope, action)).await?;
+            Intent::Revoke {
+                by,
+                scope,
+                action,
+                connection,
+            } => {
+                let key = rule_key(by, scope, action, connection.as_deref());
+                loaded.rule = rows.read(&key).await?;
             }
         }
         Ok(loaded)
@@ -793,6 +818,14 @@ impl Loaded {
         self.with_bot(rows, &card.about.thread).await?;
         self.card = Some(card);
         Ok(rows.new_row::<Turn>(new.as_str()).await?)
+    }
+
+    /// The end of the card, unless its thread still lists it.
+    async fn with_card_end(&mut self, rows: &mut Rows<'_>, card: &CardId) -> Result<(), Error> {
+        if !self.lists(|ask| matches!(ask, Ask::Card { card: it, .. } if it == card)) {
+            self.card_end = rows.read(card.as_str()).await?;
+        }
+        Ok(())
     }
 
     async fn with_question(
@@ -819,14 +852,15 @@ impl Loaded {
         let (Some(card), Some(bot)) = (&self.card, &self.bot) else {
             return Ok(());
         };
-        let kind = match (verdict, &card.proposal) {
-            (Verdict::Approve, Proposal::Rule { kind, .. }) => kind,
-            (Verdict::ApproveAlways, Proposal::Action(action)) => &action.kind,
+        let (kind, target) = match (verdict, &card.proposal) {
+            (Verdict::Approve, Proposal::Rule { kind, target, .. }) => (kind, target),
+            (Verdict::ApproveAlways, Proposal::Action(action)) => (&action.kind, &action.target),
             (Verdict::Approve | Verdict::Reject, Proposal::Action(_))
             | (Verdict::ApproveAlways | Verdict::Reject, Proposal::Rule { .. }) => return Ok(()),
         };
         let scope = Scope::Bot(bot.id().clone());
-        self.rule = rows.read(&rule_key(by, &scope, &kind.action)).await?;
+        let key = rule_key(by, &scope, &kind.action, target.connection());
+        self.rule = rows.read(&key).await?;
         Ok(())
     }
 
@@ -846,7 +880,8 @@ impl Loaded {
             Ask::Card { .. } | Ask::Question { .. } => None,
         });
         if let (Some(scope), Proposal::Action(action)) = (scope, &card.proposal) {
-            let key = rule_key(&card.about.owner, scope, &action.kind.action);
+            let connection = action.target.connection();
+            let key = rule_key(&card.about.owner, scope, &action.kind.action, connection);
             self.rule = rows.read(&key).await?;
         }
         Ok(())
@@ -1005,11 +1040,15 @@ impl Loaded {
                 };
                 return on_card(new, decide);
             }
-            Intent::EndAction {
-                new, claim, report, ..
+            Intent::EndAction { new, report, .. } => {
+                let (report, end) = (report.clone(), self.card_end.as_ref());
+                return on_card(new, OnCard::End { report, end });
+            }
+            Intent::LoseAction {
+                new, claim, why, ..
             } => {
-                let (claim, report) = (claim.clone(), report.clone());
-                return on_card(new, OnCard::End { claim, report });
+                let (claim, why) = (claim.clone(), *why);
+                return on_card(new, OnCard::Lose { claim, why });
             }
             Intent::CancelAction { new, by, .. } => {
                 return on_card(new, OnCard::Cancel { by: by.clone() });
@@ -1026,11 +1065,17 @@ impl Loaded {
                 return on_question(new, answer);
             }
             Intent::ExpireQuestion { new, .. } => return on_question(new, OnQuestion::Expire),
-            Intent::Allow { by, scope, kind } => Command::Allow {
+            Intent::Allow {
+                by,
+                scope,
+                kind,
+                target,
+            } => Command::Allow {
                 rule: self.rule.as_ref(),
                 by: by.clone(),
                 scope: scope.clone(),
                 kind,
+                target,
             },
             Intent::Revoke { by, .. } => Command::Revoke {
                 rule: self.rule.as_ref().ok_or(Error::NotFound)?,
@@ -1215,13 +1260,16 @@ async fn asked(
             NewAsk::Rule { id, .. } => rows.new_row::<Card>(id.as_str()).await?,
             NewAsk::Action { id, action, .. } => {
                 rows.new_row::<Card>(id.as_str()).await?;
-                actions.insert(action.kind.action.as_str());
+                actions.insert((action.kind.action.as_str(), action.target.connection()));
             }
         }
     }
-    for action in actions {
+    for (action, connection) in actions {
         for scope in [Scope::Bot(bot.clone()), Scope::All] {
-            rules.extend(rows.read(&rule_key(owner, &scope, action)).await?);
+            rules.extend(
+                rows.read(&rule_key(owner, &scope, action, connection))
+                    .await?,
+            );
         }
     }
     Ok(rules)
