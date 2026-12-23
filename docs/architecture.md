@@ -40,6 +40,12 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
 
+**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
+
+- 内置 Pi 只留 `read`。
+- Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
+- Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
+
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
@@ -191,19 +197,21 @@ sequenceDiagram
 | `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
-| `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer |
-| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+| `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
+| `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱和账本，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
+- `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
 - 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
 - 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
 - 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
 
-`byok run` 启动时依次做：确认上次留下的 agent 全部结束，做完没做完的配对，恢复账本里的任务，再连接 Host。agent 拿到的是这条命令的环境，去掉 `CLAUDECODE` 和 `BYOK_*`，所以服务管理器要给它合适的 `PATH`。
+`byok run` 启动时依次做：确认上次留下的 agent 全部结束，做完没做完的配对，探测每个 agent，恢复账本里的任务，再连接 Host。hello 里列出能用的 agent，和不能用的原因；没有档案能用时，内置 Pi 算没有配置。探测只在启动时做一次，之后装的 agent 要重启才会出现在 hello 里，但每个 offer 到来时还会再探测。agent 拿到的是这条命令的环境，去掉 `CLAUDECODE` 和 `BYOK_*`，所以服务管理器要给它合适的 `PATH`。
 
-- `--agent <id>` 指定用哪些 agent 和先后顺序，`--agent <id>=<程序>` 同时指定程序的位置。不写就用 worker 认识的全部 agent；内置 Pi 必须写明程序位置。
+- `--agent <id>` 指定用哪些 agent 和先后顺序，`--agent <id>=<程序>` 同时指定程序的位置。不写就用配置文件里的，再没有就用 worker 认识的全部 agent；内置 Pi 必须写明程序位置。
 - 收到停止信号后不再接新任务。已经启动过 agent 的任务报告失败，不可重试，因为它可能已经做了事；还没启动的可以重试；还没认领的留在账本里，下次启动再处理。确认 agent 全部结束后，最多再等 5 秒把报告送出去，送不完的下次启动再送。
 - 第二个信号立刻退出，剩下的由下次启动收尾，和被强杀一样。
+- 有 agent 证明不了已经结束，只有重启才能清理时，它照样先停下别的任务，再以退出码 6 结束，让服务管理器重新启动它。
 
 ## 内置 agent 的工具
 
@@ -272,7 +280,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 - **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
-- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；列表变了就报 `NotResumable`，要开新会话（I12）。
+- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。会话开始时，设备把 `Serving::digest` 按 sessionRef 记进账本。要重开的会话如果现在有别的工具，设备在认领之前就以 `reader_session_unavailable` 拒绝，Host 听到后自己开新会话（I12）。没有记录就是当时没有工具。
 - **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
@@ -293,9 +301,20 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 
 合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。违反一条，Host 就拒绝整份结果，而回合已经付了钱。所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
-一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。
+一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。结果从 agent 直接到网关，不经过 worker 的替换，所以里面有 provider key 或网关地址的结果不收，理由里不重复它们。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
+
+## 设备和任务的断言
+
+产品自己的服务要认出一台设备，或者一个任务里的一个工具，又不想再发一份凭证。`byok_device::assertions` 用设备的密钥签一份短期的说明，格式是 `byok-wire` 里的两种断言。
+
+- **没有别的进程能要。** 没有 socket、文件或环境变量通到这里。`Assertions` 是设备程序里的一个值，属于产品自己的代码；工具从设备手里拿到 `ToolAssertions`，任务、agent 和工具集都已经填好，工具改不了。agent 只看到工具的地址和答案，看不到断言。所以同一个用户的其他程序，和 agent 自己的 shell，都不能冒充设备或任务。
+- **给谁用写死。** 产品的程序列出全部 audience，逐字比较。一个都不列，就什么也不签。
+- **活 120 秒，每次新签一份。** `jti` 是 128 位随机数，不缓存。检查的一方不容忍时钟误差，设备的时钟快了就会被拒绝。
+- **吊销、解除配对和任务结束。** 读配对和签名在同一把锁里，中间插不进吊销。`TaskAssertions` 被丢掉以后，这个任务的工具再也签不出来，正在同时签的也一样。任务只属于它开始时的那次配对：设备重新配对以后，旧任务的工具不会用新身份签。
+
+发出去的断言收不回来。收的一方必须当场查设备有没有被吊销、任务还在不在跑，而且同一个 `jti` 只收一次。这里也挡不住能读系统密钥库的程序。
 
 ## Run 和队列
 
@@ -320,6 +339,35 @@ stateDiagram-v2
 ```
 
 除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
+
+## Bot 的回合
+
+`byok_bot_collaboration::turns::Turns` 把规则、存储、`Runs` 和 `Actions` 接成一个 Host 的一部分。产品实现 `Product`，说明回合在哪里跑、Bot 能选什么；它的整个 Host 都用 `Turns::runs`，包括和 Bot 无关的 Run。这样不管谁让一个 Run 结束，回合都在同一次提交里结束。
+
+```mermaid
+sequenceDiagram
+  participant O as 主人
+  participant T as Turns
+  participant S as store
+  participant D as 设备
+  O->>T: say
+  T->>S: 回合进队列
+  T->>S: start：回合、槽位和 Run 一次提交
+  S->>D: offer
+  D->>S: task.complete
+  Note over S: Run 结束、回合结束、答案、卡片和新回合一次提交
+  T->>O: answers
+```
+
+**一个会话只付一次固定部分的钱。** 人设、长期指示、工具、动作和结果的 schema 是 `Opening`，只在新会话开始时发，它的摘要是 `Setup::opening`。续接的回合只发新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。`Opening` 有任何变化就开新会话，并带上最近 12 个回合。
+
+**没有槽位的线程不轮询。** 它在自己的行上登记等哪一处，腾出槽位的那次提交留一条记号，`advance` 按等待的先后把它们启动。
+
+**时钟归产品。** `Turns::advance` 和 `next_wake` 不等外部系统；到期、投递和等待都是带时间的行，换一个进程接着做。`Actions` 有自己的时钟。
+
+**动作只发生一次。** 卡片的 id 就是动作的 key。卡片进入“执行中”和动作开始在同一次提交里，结束也是。`advance` 交出已批准的卡片，产品给每张卡片开一个任务去调用 `Turns::act`；没人接手，一分钟后再交一次。主人停止时，同一个进程里的动作马上中断，之后由 `Actions` 去查结果。查得晚了，不新开回合，写进这个线程的下一条消息。
+
+**只有主人说了算。** `Turns::command` 是人下命令的唯一入口，先认 Bot 的主人。模型给不了任何 id：新线程、回合、提问和卡片的 id 都由 Host 从回合算出来，重读同一份结果得到同样的 id。
 
 ## HTTP 应用
 
@@ -357,7 +405,7 @@ stateDiagram-v2
 
 - 每条消息一行，记着 Run、Attempt 和设备给的名字、类型、内容或 blob。重复发来的同一条得到同样的答复，不会多一行。
 - 设备只能引用自己上传过、或本来就能读的 blob。只知道摘要不够。
-- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件。
+- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
 - 加密任务的产物原样保存，Host 打不开。
 - offer 或产物引用了 blob，同一次提交就在 `blob-uses` 记下这个 Run 需要它，两种原因各记一行。清理时从 Run 和从 blob 两边都查得到，可以只结束其中一种。
 

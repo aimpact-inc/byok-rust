@@ -95,10 +95,12 @@ impl Admission for TaskAdmission {
             target,
             time_limit,
             is_reader: _,
+            coordinator,
             result,
         } = Assignment::read(content)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
+        launch.read_only = coordinator;
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let mut chosen = chosen.await.map_err(Declined::Unable)?;
         // A scope needs somebody who decides about the commands, because it does not hold for them.

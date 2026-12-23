@@ -77,6 +77,7 @@ fn descriptor() -> Descriptor {
         effort: false,
         instructions: true,
         file_scope: true,
+        read_only: true,
         provider: true,
         subscription: false,
     }
@@ -215,7 +216,13 @@ impl Runtime for Pi {
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
         configured(&launch)?;
-        let program = spawn_blocking(move || program(&launch));
+        let program = spawn_blocking(move || {
+            // Before anybody claims the task.
+            if launch.resume.is_some() {
+                directory(&launch)?;
+            }
+            program(&launch)
+        });
         Ok(Found {
             executable: program.await.map_err(failed)??,
             version: None,
@@ -230,7 +237,11 @@ impl Runtime for Pi {
         let spawned = spawn_blocking(move || {
             let built_in = Tools::open(&start, trees.clone());
             let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
-            let tools = PiTools { built_in, host };
+            let tools = PiTools {
+                read_only: start.read_only,
+                built_in,
+                host,
+            };
             let (session, directory) = directory(&start)?;
             let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
             let root = root(&start, &session.0, &directory, config)?;
