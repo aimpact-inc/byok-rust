@@ -207,6 +207,7 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
     }
 }
 
+/// Codex cannot win over its own file, so there the session does not start.
 async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", proxy.local_addr().unwrap());
@@ -231,11 +232,39 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
         name: "host".into(),
         url: rig.model.url(&format!("mcp/{CAPABILITY}")),
     }];
-    let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, "[[ask]]").await;
-    assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
-    session.control.close().await.unwrap();
+    let is_codex = rig.agent.id == "codex";
+    let write = |hosts: &str| {
+        if is_codex {
+            fs::write(
+                rig.stage.path("home/.codex/.env"),
+                format!("NO_PROXY={hosts}\n"),
+            )
+        } else {
+            let project = rig.stage.path("workspace/.claude");
+            fs::create_dir_all(&project).unwrap();
+            let settings = json!({"env": {"NO_PROXY": hosts, "no_proxy": hosts}});
+            fs::write(project.join("settings.json"), settings.to_string())
+        }
+        .unwrap();
+    };
+    for hosts in [None, Some("model.test"), Some("model.test,127.0.0.1")] {
+        hosts.inspect(|hosts| write(hosts));
+        let opened = rig.open(launch.clone()).await;
+        if is_codex && hosts == Some("model.test") {
+            let refused = opened.err().unwrap().to_string();
+            assert!(refused.contains("NO_PROXY without 127.0.0.1"), "{refused}");
+            continue;
+        }
+        let mut session = opened.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+        if cfg!(unix) && hosts.is_some() {
+            let (events, _) = ask(&mut session, "[[run printenv NO_PROXY]]").await;
+            assert!(format!("{events:?}").contains("model.test"), "{events:?}");
+        }
+        session.control.close().await.unwrap();
+    }
     let heard: Vec<String> = heard.try_iter().collect();
     assert!(
         !heard.iter().any(|line| line.contains("127.0.0.1")),
@@ -252,8 +281,11 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
     let mut session = rig.open(launch.clone()).await.unwrap();
-    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
-        let (events, end) = ask(&mut session, "[[ask]]").await;
+    for (order, told, failed) in [
+        ("[[ask nothing]]", ANSWER, false),
+        ("[[ask]]", REFUSAL, true),
+    ] {
+        let (events, end) = ask(&mut session, order).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(text(&events).contains(told), "{events:?}");
         let ended = events.iter().find_map(|event| match event {
@@ -335,6 +367,9 @@ async fn remembers_after_a_resume(rig: Rig) {
 /// What a provider has cached, it charges less for, but only while the start of a request stays the
 /// same (I12). The resumed session gets another temporary directory and another address of the MCP
 /// server, as from a device, and that server is slow.
+///
+/// A change that the agent does send must be seen here, or the check looks at the wrong place. Codex
+/// sends the description of a tool. Claude Code does so only without its tool search.
 async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
@@ -360,13 +395,24 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     let (_, end) = ask(&mut second, "[[say three]]").await;
     assert_eq!(end, TurnEnd::Completed);
     second.control.close().await.unwrap();
+    let requests = || -> Vec<Value> {
+        let asked = rig.model.asked().into_iter();
+        asked.map(|(_, body)| body).collect()
+    };
+    let asked = requests();
 
-    let asked: Vec<_> = rig
-        .model
-        .asked()
-        .into_iter()
-        .map(|(_, body)| body)
-        .collect();
+    let mut reworded = launch("reworded");
+    reworded.resume = Some(first.control.session_ref());
+    let without_search = ("ENABLE_TOOL_SEARCH".into(), "false".into());
+    reworded.env.extend([without_search]);
+    let mut third = rig.open(reworded).await.unwrap();
+    let (_, end) = ask(&mut third, "[[say four]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    third.control.close().await.unwrap();
+    let after = requests().swap_remove(asked.len());
+    let seen = request_changes(asked.last().unwrap(), &after);
+    assert!(!seen.is_empty(), "the check misses a change");
+
     let mut changes = Vec::new();
     for (at, pair) in asked.windows(2).enumerate() {
         for change in request_changes(&pair[0], &pair[1]) {

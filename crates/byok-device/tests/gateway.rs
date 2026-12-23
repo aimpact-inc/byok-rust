@@ -303,6 +303,10 @@ async fn a_call_ends_when_nobody_waits_for_it() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.text().await.unwrap(), "");
 
+    let echo = json!({"name": "echo"});
+    let (_, answer) = agent.ask(6, "tools/call", echo).await;
+    assert!(answer.contains(r#""text":"{}""#), "{answer}");
+
     let running = agent.start(8, "wait", json!({}));
     assert_eq!(rig.hears().await, "started");
     running.abort();
