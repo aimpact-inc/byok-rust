@@ -79,7 +79,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --all-targets --locked -- -D warnings
-      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
+      # An unused import, which the authors on macOS cannot see, must not hide what the tests say.
+      - if: ${{ !cancelled() }}
+        run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
 
   # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
   interop:
