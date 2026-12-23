@@ -17,6 +17,7 @@ async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }
+byok-store = { path = "crates/byok-store" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
 hkdf = "0.13"
@@ -28,6 +29,9 @@ log = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 percent-encoding = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+# The version and the features that `oar` asks for, so that both share one TLS library. Without the
+# feature `system-proxy`: it links Core Foundation, which changes the environment of the process.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,7 +40,6 @@ tempfile = "3"
 thiserror = "2"
 tokio = "1"
 toml = "1"
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "2"
 windows-sys = "0.61"
 zeroize = "1"
