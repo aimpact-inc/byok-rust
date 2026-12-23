@@ -2,31 +2,65 @@
 
 use super::App;
 use super::answer::{Stop, internal};
-use byok_kernel::run::{Retry, Submission};
+use byok_kernel::run::{Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
 use byok_store::runs::RunError;
 use byok_store::{Applied, StoreError};
-use byok_wire::v9::offer::Offer;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v9::offer::{HomeAccess, Offer};
+use byok_wire::v9::{Checked, MessageType, Payload, PayloadError};
+
+/// Not every offer can be one of a reader.
+fn with_access(offer: Offer, access: Option<HomeAccess>) -> Result<Offer, PayloadError> {
+    Ok(match offer {
+        Offer::Plain(offer) => {
+            let mut offer = offer.into_inner();
+            offer.terms.home_access = access;
+            Offer::Plain(Checked::new(offer)?)
+        }
+        Offer::Sealed(offer) => {
+            let mut offer = offer.into_inner();
+            offer.terms.home_access = access;
+            Offer::Sealed(Checked::new(offer)?)
+        }
+    })
+}
+
+/// A request of a user for a device. All but the offer are the parts of a [`Submission`], whose
+/// Agent is the one that the offer names.
+#[derive(Clone, Debug)]
+pub struct Work {
+    pub run: RunId,
+    pub installation: InstallationId,
+    /// Its home access follows from `home`, whatever it was.
+    pub offer: Offer,
+    pub home: Home,
+    pub wait: u64,
+    pub retry: Retry,
+}
 
 impl App {
-    /// Accepts a request of a user for a device. Every attempt of the run offers the same content,
-    /// and the queue is the one of the Agent that the offer names. `wait` and `retry` are the ones
-    /// of [`Submission`].
-    pub async fn submit(
-        &self,
-        tenant: &TenantId,
-        run: RunId,
-        installation: InstallationId,
-        offer: Offer,
-        wait: u64,
-        retry: Retry,
-    ) -> Result<Applied, RunError> {
+    /// Accepts work. Every attempt of the run offers the same content.
+    pub async fn submit(&self, tenant: &TenantId, work: Work) -> Result<Applied, RunError> {
+        let Work {
+            run,
+            installation,
+            offer,
+            home,
+            wait,
+            retry,
+        } = work;
+        let access = match &home {
+            Home::Writer => None,
+            Home::Reader { .. } => Some(HomeAccess::MemoryReader),
+        };
+        let offer =
+            with_access(offer, access).map_err(|error| StoreError::Backend(error.into()))?;
         let submission = Submission {
             id: run,
             installation,
             agent: AgentId::new(offer.terms().agent_ref.agent_id.as_str())
                 .map_err(|error| StoreError::Backend(error.into()))?,
+            home,
             wait,
             retry,
         };
