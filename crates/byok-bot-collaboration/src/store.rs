@@ -11,7 +11,6 @@
 mod retention;
 pub(crate) mod rows;
 
-pub use retention::Cleaned;
 pub use rows::{Find, NEWEST_FIRST};
 
 use crate::rules::{

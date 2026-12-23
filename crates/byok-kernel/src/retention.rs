@@ -22,4 +22,9 @@ impl Keep {
     pub fn after(self, at: u64) -> u64 {
         at.saturating_add(self.0)
     }
+
+    /// The last moment whose period is over at `now`, or 0.
+    pub fn before(self, now: u64) -> u64 {
+        now.saturating_sub(self.0)
+    }
 }

@@ -93,6 +93,7 @@ impl Admission for World {
             prompt: prompt.into(),
             host_approves: prompt == "tool",
             time_limit: None,
+            result: None,
         })
     }
 }
@@ -439,8 +440,10 @@ fn run(stage: &Stage, prompt: &str, point: Option<&str>) -> Option<Option<Execut
     if stopped.exists() {
         let second = DeviceRoot::open(&stage.path("root"));
         assert!(matches!(second, Err(HomeError::Busy)), "{second:?}");
-        if stage.is_up("worker") && !stage.is_dead("worker") {
-            stage.kill_worker();
+        let lives = stage.is_up("worker") && !stage.is_dead("worker");
+        // It may just have ended by itself.
+        if lives && !stage::try_kill(&stage.pid("worker")) {
+            stage.until("the worker has ended", || stage.is_dead("worker"));
         }
     }
     // Nothing happens to one that has exited.
