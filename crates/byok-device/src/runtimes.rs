@@ -112,6 +112,7 @@ impl Runtimes {
         let scratch = homes.scratch()?;
         let place = Place {
             home: scratch.clone(),
+            reads: None,
             scratch: scratch.clone(),
             state: scratch.clone(),
         };
