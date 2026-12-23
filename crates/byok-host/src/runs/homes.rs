@@ -7,7 +7,7 @@
 use super::Runs;
 use crate::http::secret::{content_hash, uuid_of};
 use byok_kernel::{AgentId, InstallationId, TenantId};
-use byok_store::runs::{RowChange, RowCheck, tell, write_rows};
+use byok_store::runs::{RowChange, RowCheck, RunStore, tell, write_rows};
 use byok_store::{StoreError, Versioned};
 use byok_wire::v9::PayloadError;
 use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
@@ -35,14 +35,14 @@ pub struct Home {
 
 /// What the device did with the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Answer {
-    pub taken: Taken,
-    pub at: u64,
+struct Answer {
+    taken: Taken,
+    at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Taken {
+enum Taken {
     Applied,
     /// It had this revision with this text already.
     Idempotent,
@@ -87,7 +87,7 @@ pub enum HomeError {
 
 /// Why the answer of a device is not stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NotTaken {
+pub enum NotTaken {
     /// The Host never asked, or it asked again with another text.
     Unknown,
     /// The answer is about something else than the question.
@@ -97,6 +97,25 @@ pub(crate) enum NotTaken {
 }
 
 impl Home {
+    /// What an installation was given for an agent, and the check that nothing newer was given.
+    pub async fn load(
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        agent: &AgentId,
+    ) -> Result<Option<(Self, RowCheck)>, StoreError> {
+        let key = key(installation, agent);
+        let Some(row) = load(store, tenant, &key).await? else {
+            return Ok(None);
+        };
+        let check = RowCheck {
+            area: AREA.into(),
+            key,
+            revision: row.revision,
+        };
+        Ok(Some((row.value, check)))
+    }
+
     pub fn installation(&self) -> &InstallationId {
         &self.installation
     }
@@ -115,6 +134,12 @@ impl Home {
         matches!(answer, Some(Taken::Applied | Taken::Idempotent))
     }
 
+    /// When the device said that it does not take the text.
+    pub fn refused_at(&self) -> Option<u64> {
+        let answer = self.answer.filter(|_| !self.is_there());
+        answer.map(|answer| answer.at)
+    }
+
     /// Since when the device owes an answer.
     pub fn waits_since(&self) -> Option<u64> {
         self.answer.is_none().then_some(self.sent_at)
@@ -129,10 +154,6 @@ impl Home {
         self.sent_at
     }
 
-    pub(crate) fn answer(&self) -> Option<Answer> {
-        self.answer
-    }
-
     /// The name of the question that the device answers.
     pub(crate) fn request(&self, tenant: &TenantId) -> String {
         uuid_of(&[
@@ -144,7 +165,8 @@ impl Home {
         ])
     }
 
-    pub(crate) fn message(&self, tenant: &TenantId) -> Result<HomeProjectionPush, HomeError> {
+    /// What the device reads.
+    pub fn message(&self, tenant: &TenantId) -> Result<HomeProjectionPush, HomeError> {
         // The names stand in the order of canonical JSON, whose text the hash is about.
         let projection = [
             ("persona", &*self.text),
@@ -179,42 +201,31 @@ fn key(installation: &InstallationId, agent: &AgentId) -> String {
     uuid_of(&["byok-agent-home-v1", installation.as_str(), agent.as_str()])
 }
 
+async fn load(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    key: &str,
+) -> Result<Option<Versioned<Home>>, StoreError> {
+    let Some(row) = store.load_row(tenant, AREA, key).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Versioned {
+        revision: row.revision,
+        value: serde_json::from_str(&row.value).map_err(backend)?,
+    }))
+}
+
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::Backend(error.into())
 }
 
 impl Runs {
-    /// What an installation was given for an agent, and the check that nothing newer was given.
-    pub async fn home(
-        &self,
-        tenant: &TenantId,
-        installation: &InstallationId,
-        agent: &AgentId,
-    ) -> Result<Option<(Home, RowCheck)>, StoreError> {
-        let key = key(installation, agent);
-        let Some(row) = self.load_home(tenant, &key).await? else {
-            return Ok(None);
-        };
-        let check = RowCheck {
-            area: AREA.into(),
-            key,
-            revision: row.revision,
-        };
-        Ok(Some((row.value, check)))
-    }
-
     pub(crate) async fn load_home(
         &self,
         tenant: &TenantId,
         key: &str,
     ) -> Result<Option<Versioned<Home>>, StoreError> {
-        let Some(row) = self.store.load_row(tenant, AREA, key).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Versioned {
-            revision: row.revision,
-            value: serde_json::from_str(&row.value).map_err(backend)?,
-        }))
+        load(&*self.store, tenant, key).await
     }
 
     /// Gives an installation the text of an agent. It changes nothing while the device has this text
@@ -228,7 +239,7 @@ impl Runs {
         now: u64,
     ) -> Result<(Home, RowCheck), HomeError> {
         for _ in 0..MAX_CONFLICTS {
-            let before = self.home(tenant, installation, agent).await?;
+            let before = Home::load(&*self.store, tenant, installation, agent).await?;
             if let Some((home, check)) = &before
                 && home.text == text
                 && (home.is_there() || home.answer.is_none())
@@ -255,14 +266,15 @@ impl Runs {
         Err(StoreError::Conflict.into())
     }
 
-    /// Stores what a device says about its question. A repetition gets the same answer.
-    pub(crate) async fn take_home(
+    /// Stores what a device says about its question, and gives the time of its first answer. A
+    /// repetition gets the same.
+    pub async fn take_home(
         &self,
         tenant: &TenantId,
         installation: &InstallationId,
         said: &HomeProjectionCompletion,
         now: u64,
-    ) -> Result<Result<Answer, NotTaken>, StoreError> {
+    ) -> Result<Result<u64, NotTaken>, StoreError> {
         let taken = Taken::from(said.outcome);
         let Ok(agent) = AgentId::new(said.agent_ref.agent_id.as_str()) else {
             return Ok(Err(NotTaken::Unknown));
@@ -284,15 +296,14 @@ impl Runs {
             }
             if let Some(answer) = home.answer {
                 let same = answer.taken == taken;
-                return Ok(same.then_some(answer).ok_or(NotTaken::Answered));
+                return Ok(same.then_some(answer.at).ok_or(NotTaken::Answered));
             }
-            let answer = Answer { taken, at: now };
-            home.answer = Some(answer);
+            home.answer = Some(Answer { taken, at: now });
             let mut rows = vec![home.row(Some(row.revision))?];
             let follower = self.follower.home(&*self.store, tenant, &home, now);
             rows.extend(follower.await?);
             match write_rows(&*self.store, tenant, Vec::new(), rows).await {
-                Ok(()) => return Ok(Ok(answer)),
+                Ok(()) => return Ok(Ok(now)),
                 Err(StoreError::Conflict) => {}
                 Err(error) => return Err(error),
             }
