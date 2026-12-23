@@ -4,7 +4,8 @@
 use async_trait::async_trait;
 use byok_kernel::TenantId;
 use byok_store::blobs::{
-    BlobError, BlobId, BlobStore, CHUNK, Limits, Reader, Stage, Unchecked, Upload, put, read,
+    BlobError, BlobId, BlobStore, CHUNK, Limits, Reader, Stage, Unchecked, Upload, Version, put,
+    read,
 };
 use std::sync::{Arc, Mutex};
 
@@ -241,6 +242,44 @@ pub async fn a_repair_counts_once(
     assert!(matches!(more, Err(BlobError::NoRoom)));
 }
 
+/// Only the copy that was looked at goes, and its room is free then.
+pub async fn removal(open: impl AsyncFn(Limits) -> Store) {
+    let limits = Limits {
+        blob: 60,
+        tenant: 100,
+        uploads: 2,
+    };
+    let (owner, other) = (tenant("a"), tenant("b"));
+    let first = open(limits).await;
+    let id = put(&*first, &owner, &[1; 60]).await.unwrap();
+    put(&*first, &other, &[1; 60]).await.unwrap();
+    drop(first);
+    let store = open(limits).await;
+    let version = async || store.version(&owner, id).await.unwrap();
+    let old = version().await.unwrap();
+    // This upload began before the removal and ends after it.
+    let mut open = Upload::begin(&*store, &owner, id, 60).await.unwrap();
+    open.write(&[1; 60]).await.unwrap();
+    put(&*store, &owner, &[1; 60]).await.unwrap();
+    store.remove(&owner, id, old).await.unwrap();
+    assert!(!is_missing(&store, &owner, id).await);
+
+    let new = version().await.unwrap();
+    store.remove(&owner, id, new).await.unwrap();
+    assert!(is_missing(&store, &owner, id).await);
+    assert_eq!(version().await, None);
+    open.finish().await.unwrap();
+    store.remove(&owner, id, new).await.unwrap();
+    assert_eq!(stream(&store, &owner, id).await.unwrap(), [1; 60]);
+
+    let last = version().await.unwrap();
+    store.remove(&owner, id, last).await.unwrap();
+    for filler in [2, 3] {
+        put(&*store, &owner, &[filler; 50]).await.unwrap();
+    }
+    assert!(!is_missing(&store, &other, id).await);
+}
+
 /// A store whose next load does not come through.
 struct Faulty {
     store: Store,
@@ -262,6 +301,19 @@ impl BlobStore for Faulty {
         size: u64,
     ) -> Result<Box<dyn Stage>, BlobError> {
         self.store.stage(tenant, id, size).await
+    }
+
+    async fn version(&self, tenant: &TenantId, id: BlobId) -> Result<Option<Version>, BlobError> {
+        self.store.version(tenant, id).await
+    }
+
+    async fn remove(
+        &self,
+        tenant: &TenantId,
+        id: BlobId,
+        version: Version,
+    ) -> Result<(), BlobError> {
+        self.store.remove(tenant, id, version).await
     }
 
     async fn size(&self, tenant: &TenantId, id: BlobId) -> Result<Option<u64>, BlobError> {

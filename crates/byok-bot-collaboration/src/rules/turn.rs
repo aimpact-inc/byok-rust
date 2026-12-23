@@ -1,4 +1,4 @@
-use super::{Quote, Refusal, Refused};
+use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +69,7 @@ pub struct Message {
     /// Words of somebody else that the owner sent along: what he forwarded, or what he replied to.
     /// They are data for the Bot and ask for nothing.
     pub quoted: Vec<String>,
-    /// References to stored images. The Host checked them at its border.
+    /// The ids of stored blobs. They stay as long as the message.
     pub images: Vec<String>,
     pub received_at: u64,
 }
@@ -190,6 +190,24 @@ impl Message {
 }
 
 impl Turn {
+    /// The images that its messages name, or the message that it passes on.
+    pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
+        let messages = match &self.source {
+            Source::Owner { messages, .. } => &messages[..],
+            Source::Forward { quote, .. } => match &quote.said {
+                Said::Message { message } => std::slice::from_ref(message),
+                Said::Reply { .. } => &[],
+            },
+            Source::Event { .. }
+            | Source::Bot { .. }
+            | Source::Reports { .. }
+            | Source::Answer { .. }
+            | Source::Action { .. } => &[],
+        };
+        let images = messages.iter().flat_map(|message| &message.images);
+        images.map(|image| (self.id.clone(), image.clone()))
+    }
+
     /// This turn with one more message, or `None` when the message needs a turn of its own.
     pub(super) fn join(&self, from: &str, message: &Message, limits: &Coalesce) -> Option<Self> {
         let Source::Owner { sender, messages } = &self.source else {

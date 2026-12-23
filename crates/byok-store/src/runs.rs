@@ -8,7 +8,7 @@
 
 use crate::blobs::BlobId;
 use crate::devices::DeviceStore;
-use crate::{Applied, AttemptStore, Mail, StoreError, Versioned, without_nul};
+use crate::{Applied, AttemptStore, Mail, StoreError, Versioned, blob_rows, without_nul};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
 use byok_kernel::retention::Keep;
@@ -226,7 +226,7 @@ pub struct Cleaned<T> {
     pub failed: Vec<(T, StoreError)>,
 }
 
-/// Ends when an installation may have news. See [`RunStore::listen`].
+/// Ends when there may be news. See [`RunStore::listen`] and [`RunStore::listen_tenant`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The number of rows that a call reads or writes depends neither on the runs that ended nor on
@@ -303,10 +303,16 @@ pub trait RunStore: AttemptStore + DeviceStore {
         limit: u32,
     ) -> Result<Vec<Due>, StoreError>;
 
-    /// Stores a run that [`Run::forget`] made, and removes its content and the messages about its
-    /// attempts, all in one durable transaction. [`StoreError::Conflict`] when the stored run has
-    /// not ended or has no content any more.
-    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError>;
+    /// Stores a run that [`Run::forget`] made with these rows, and removes its content and the
+    /// messages about its attempts, all in one durable transaction. [`StoreError::Conflict`] when
+    /// the stored run has not ended or has no content any more, and for the rows as in
+    /// [`Self::commit_runs`].
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError>;
 
     /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
     async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
@@ -320,6 +326,13 @@ pub trait RunStore: AttemptStore + DeviceStore {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<News, StoreError>;
+
+    /// Like [`Self::listen`], but the result ends after the next commit of this tenant that changes a
+    /// run, a row or an action. It does not tell what changed, and several commits may be one piece
+    /// of news. The commit of another process is told soon after it, or not at all when that process
+    /// dies in between, so also read again after some time without news. Do not write each time that
+    /// it ends: a writer hears its own commits.
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.
@@ -426,7 +439,8 @@ pub async fn tell(
     store.commit_runs(tenant, commit).await
 }
 
-/// Removes what [`Run::forget`] lets go. Without a change when it is too early or was done before.
+/// Removes what [`Run::forget`] lets go, and ends what its offer names. Without a change when it is
+/// too early or was done before.
 pub async fn forget(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -434,20 +448,23 @@ pub async fn forget(
     keep: Keep,
     now: u64,
 ) -> Result<(), StoreError> {
-    let Some(stored) = store.load_run(tenant, run).await? else {
-        return Ok(());
-    };
-    let Some(content) = store.request(tenant, run).await? else {
-        return Ok(());
-    };
-    let Some(next) = stored.forget(digest(&content)?, keep, now) else {
-        return Ok(());
-    };
-    match store.forget_run(tenant, &next).await {
-        // Nothing but another clean-up changes a run that ended.
-        Ok(()) | Err(StoreError::Conflict) => Ok(()),
-        Err(error) => Err(error),
+    for _ in 0..MAX_CONFLICTS {
+        let Some(stored) = store.load_run(tenant, run).await? else {
+            return Ok(());
+        };
+        let Some(content) = store.request(tenant, run).await? else {
+            return Ok(());
+        };
+        let Some(next) = stored.forget(digest(&content)?, keep, now) else {
+            return Ok(());
+        };
+        let rows = blob_rows::release(store, tenant, run, now).await?;
+        match store.forget_run(tenant, &next, &rows).await {
+            Err(StoreError::Conflict) => {}
+            written => return written,
+        }
     }
+    Err(StoreError::Conflict)
 }
 
 fn digest(content: &str) -> Result<Digest, StoreError> {

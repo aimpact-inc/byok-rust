@@ -278,6 +278,14 @@ impl Directory {
         sys::remove(&parent.0, leaf)
     }
 
+    /// Moves whatever has the name, also a directory with all that it holds, into another directory
+    /// of the same volume. A link moves itself, and not what it leads to.
+    pub fn move_to(&self, path: &Path, to: &Self, new: &Path) -> io::Result<()> {
+        let (from, old) = self.parent(path)?;
+        let (to, new) = to.parent(new)?;
+        sys::rename(&from.0, old, &to.0, new)
+    }
+
     fn current(&self, leaf: &OsStr) -> io::Result<Option<File>> {
         match self.regular(leaf, Open::ReadWrite) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
