@@ -47,6 +47,7 @@ pub struct Answer {
     pub status: u16,
     /// The pause that the server asks for.
     pub retry_after: Option<Duration>,
+    /// Empty when the status is no success and the body cannot be read.
     pub text: String,
 }
 
@@ -138,7 +139,22 @@ impl Client {
 
 async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError> {
     let status = response.status().as_u16();
+    let succeeded = response.status().is_success();
     let retry_after = response.headers().get("retry-after").and_then(pause);
+    let text = match read_text(&mut response, limit).await {
+        Ok(text) => text,
+        // The status says enough without the page of a gateway.
+        Err(_) if !succeeded => String::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(Answer {
+        status,
+        retry_after,
+        text,
+    })
+}
+
+async fn read_text(response: &mut Response, limit: usize) -> Result<String, HttpError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len() + chunk.len() > limit {
@@ -146,12 +162,7 @@ async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError>
         }
         bytes.extend_from_slice(&chunk);
     }
-    let text = String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))?;
-    Ok(Answer {
-        status,
-        retry_after,
-        text,
-    })
+    String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))
 }
 
 /// Seconds, or a date by the clock of this machine. Anything else names no pause.

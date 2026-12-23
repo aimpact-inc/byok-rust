@@ -24,7 +24,7 @@ use byok_runtime::{
     ToolText, TurnEnd, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
-use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
+use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::fs;
@@ -616,7 +616,10 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     session.control.close().await.unwrap();
     assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
     // The search finds what is there.
-    assert_eq!(rig.stage.files_with(OWN_KEY), ["home/.codex/auth.json"]);
+    assert_eq!(
+        rig.stage.files_with(real::OWN_KEY),
+        ["home/.codex/auth.json"]
+    );
 
     // Codex passes on what the provider says, and keeps it in its own files.
     let mut launch = rig.launch();
