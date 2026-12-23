@@ -267,11 +267,14 @@ impl Turns {
                     state.active = false;
                     state.now.turn += 1;
                     self.changed.notify_waiters();
-                    state.end = Some(match outcome {
-                        TurnOutcome::Completed { .. } => TurnEnd::Completed,
-                        TurnOutcome::Aborted => TurnEnd::Interrupted,
-                        TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
-                    });
+                    // Claude Code can still answer a steer in a turn of its own after an interrupt.
+                    if state.end != Some(TurnEnd::Interrupted) {
+                        state.end = Some(match outcome {
+                            TurnOutcome::Completed { .. } => TurnEnd::Completed,
+                            TurnOutcome::Aborted => TurnEnd::Interrupted,
+                            TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                        });
+                    }
                     self.settle(state);
                 }
             }
@@ -359,8 +362,12 @@ mod tests {
     const ACTIVE: E = E::TurnActive { input_id: None };
 
     fn ended(inputs: &[&str]) -> E {
+        ended_as(TurnOutcome::completed(), inputs)
+    }
+
+    fn ended_as(outcome: TurnOutcome, inputs: &[&str]) -> E {
         E::TurnEnded {
-            outcome: TurnOutcome::completed(),
+            outcome,
             input_id: None,
             input_ids: Some(inputs.iter().map(ToString::to_string).collect()),
             fork_anchor: None,
@@ -423,6 +430,20 @@ mod tests {
         assert_eq!(sent(&mut events), []);
         turns.drop_input("b", None);
         let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_prompt_stays_interrupted_when_a_steer_is_answered() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        turns.active(None, Some("b")).await.unwrap();
+        let aborted = ended_as(TurnOutcome::Aborted, &["a"]);
+        frame(&turns, Value::Null, vec![aborted]);
+        becomes(&turns, "b", "started");
+        frame(&turns, Value::Null, vec![ended(&["b"])]);
+        let end = Event::TurnEnded(TurnEnd::Interrupted);
         assert_eq!(sent(&mut events), [end]);
     }
 
