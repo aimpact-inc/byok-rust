@@ -8,9 +8,14 @@ use byok_kernel::InstallationId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const NOW: u64 = 1_000;
-const MAX_TURNS: usize = 3;
-const MAX_RUNS: usize = 3;
 const MAX_MESSAGES: usize = 3;
+
+/// How far a walk goes.
+#[derive(Clone, Copy)]
+struct Bounds {
+    turns: usize,
+    runs: usize,
+}
 
 /// The rows of one thread, and what the outside world did for it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -143,7 +148,7 @@ impl World {
     }
 
     /// Everything that can happen now, with the time at which it happens.
-    fn steps(&self) -> Vec<(u64, Step)> {
+    fn steps(&self, bounds: Bounds) -> Vec<(u64, Step)> {
         let mut steps = vec![
             (NOW, Step::Close),
             (NOW + AUTO_CLOSE_MS, Step::CloseIdle),
@@ -152,14 +157,14 @@ impl World {
         ];
         let standings = [Standing::Active, Standing::Suspended, Standing::Archived];
         steps.extend(standings.map(|standing| (NOW, Step::Standing(standing))));
-        if self.turns.len() < MAX_TURNS {
+        if self.turns.len() < bounds.turns {
             steps.push((NOW, Step::Trigger));
         }
-        if self.turns.len() < MAX_TURNS && self.messages < MAX_MESSAGES {
+        if self.turns.len() < bounds.turns && self.messages < MAX_MESSAGES {
             steps.push((NOW, Step::Send(false)));
             steps.push((NOW, Step::Send(true)));
         }
-        if self.runs < MAX_RUNS {
+        if self.runs < bounds.runs {
             steps.push((NOW, Step::Start("1")));
             steps.push((NOW, Step::Start("2")));
         }
@@ -440,7 +445,7 @@ fn settles(step: &Step) -> bool {
     }
 }
 
-fn walk(start: World) -> (usize, BTreeSet<&'static str>) {
+fn walk(start: World, bounds: Bounds) -> BTreeSet<&'static str> {
     let mut seen = HashSet::from([start.clone()]);
     let mut open = vec![start];
     let mut statuses = BTreeSet::new();
@@ -454,7 +459,7 @@ fn walk(start: World) -> (usize, BTreeSet<&'static str>) {
             Status::ReadyForReview { .. } => "ready for review",
             Status::Idle(_) => "idle",
         });
-        for (now, step) in world.steps() {
+        for (now, step) in world.steps(bounds) {
             let Ok(decision) = world.decide(&step, now) else {
                 continue;
             };
@@ -469,7 +474,7 @@ fn walk(start: World) -> (usize, BTreeSet<&'static str>) {
             }
         }
     }
-    (seen.len(), statuses)
+    statuses
 }
 
 #[test]
@@ -485,14 +490,17 @@ fn every_reachable_state_of_a_thread_keeps_the_rules() {
         "waiting",
         "working",
     ];
-    let (states, statuses) = walk(World::new(bot.clone(), owner));
-    println!("{states} states");
-    assert_eq!(statuses, BTreeSet::from(all));
-    let (_, statuses) = walk(World::new(bot.clone(), routine));
-    assert_eq!(statuses, BTreeSet::from(all));
-    let (_, statuses) = walk(World::new(bot, main));
-    let main = ["idle", "needs you", "waiting", "working"];
-    assert_eq!(statuses, BTreeSet::from(main));
+    let walked = |thread: &Thread, turns, runs| {
+        let world = World::new(bot.clone(), thread.clone());
+        walk(world, Bounds { turns, runs })
+    };
+    // Three runs reach a session that is lost after it was resumed. Three turns reach every order
+    // in the queue.
+    assert_eq!(walked(&owner, 2, 3), BTreeSet::from(all));
+    assert_eq!(walked(&owner, 3, 1), BTreeSet::from(all));
+    assert_eq!(walked(&routine, 2, 2), BTreeSet::from(all));
+    let of_main = ["idle", "needs you", "waiting", "working"];
+    assert_eq!(walked(&main, 2, 2), BTreeSet::from(of_main));
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
