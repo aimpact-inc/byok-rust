@@ -25,6 +25,7 @@ use std::ffi::OsString;
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 /// The version of the release that both programs belong to.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
@@ -155,10 +156,34 @@ pub enum PipeError {
     Broken(#[from] io::Error),
 }
 
-pub fn encode(frame: &impl Serialize) -> Result<Vec<u8>, PipeError> {
-    let mut bytes = vec![0; 4];
-    serde_json::to_writer(&mut bytes, frame)
+/// A buffer that leaves nothing behind when it grows or ends, because a frame can hold the key.
+struct Wiped(Zeroizing<Vec<u8>>);
+
+impl io::Write for Wiped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            // The vector would free its old memory as it is.
+            let mut larger = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity())));
+            larger.extend_from_slice(&self.0);
+            self.0 = larger;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The frame is wiped when it is dropped.
+pub fn encode(frame: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, PipeError> {
+    let mut wiped = Wiped(Zeroizing::new(Vec::with_capacity(256)));
+    wiped.0.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut wiped, frame)
         .map_err(|error| PipeError::Malformed(error.column()))?;
+    let mut bytes = wiped.0;
     let length = bytes.len() - 4;
     if length > MAX_FRAME {
         return Err(PipeError::TooLong(length));
@@ -177,6 +202,9 @@ pub async fn write(
 
 /// `None` when the pipe ended between two frames. Do not drop the future before it is ready: the
 /// bytes that it has read would be lost.
+///
+/// The bytes of the frame are wiped. `serde_json` copies a text with an escape to a buffer of its
+/// own first, which nobody can wipe.
 pub async fn read<T: DeserializeOwned>(
     pipe: &mut (impl AsyncRead + Unpin),
 ) -> Result<Option<T>, PipeError> {
@@ -189,7 +217,7 @@ pub async fn read<T: DeserializeOwned>(
     if length > MAX_FRAME {
         return Err(PipeError::TooLong(length));
     }
-    let mut frame = vec![0; length];
+    let mut frame = Zeroizing::new(vec![0; length]);
     pipe.read_exact(&mut frame).await?;
     match serde_json::from_slice(&frame) {
         Ok(frame) => Ok(Some(frame)),

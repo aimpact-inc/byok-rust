@@ -1,5 +1,6 @@
-use super::{SqliteStore, backend, tell};
+use super::SqliteStore;
 use crate::StoreError;
+use crate::adapter::backend;
 use crate::devices::{
     AccessToken, Device, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
@@ -235,7 +236,7 @@ impl DeviceStore for SqliteStore {
                     ..
                 } = &enrolled
                 {
-                    tell(&news, &former.tenant, &former.installation);
+                    news.tell(&former.tenant, &former.installation);
                 }
                 Ok(enrolled)
             })
@@ -320,7 +321,7 @@ impl DeviceStore for SqliteStore {
             let transaction = write(connection)?;
             let found = revoke(&transaction, &revocation)?;
             transaction.commit()?;
-            tell(&news, &revocation.tenant, &revocation.installation);
+            news.tell(&revocation.tenant, &revocation.installation);
             Ok(found)
         });
         write.await

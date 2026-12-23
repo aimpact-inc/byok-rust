@@ -30,11 +30,13 @@ use byok_platform::key_store::{KeyStore, KeyStoreError};
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
-use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, SecretText, TenantId};
+pub use byok_wire::v9::http::DeviceName;
+use byok_wire::v9::http::{DeviceId, PairRequest, PairResponse, SecretText, TenantId};
 pub(crate) use entry::hex;
 use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::panic::resume_unwind;
 use std::path::Path;
@@ -148,6 +150,61 @@ pub struct Installation {
     pub device_id: DeviceId,
 }
 
+/// What a finished pairing recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPairing {
+    /// Of the Host.
+    pub origin: String,
+    pub product_id: String,
+    pub installation: Installation,
+}
+
+/// What a device root knows without its Host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub paired: Option<StoredPairing>,
+    /// The origin of the Host that an unfinished pairing goes to.
+    pub unfinished: Option<String>,
+}
+
+/// Reads what the pairings of this root left. It takes no lock and makes no file, so it also works
+/// beside a running device.
+pub fn stored(root: &Path, secrets: &dyn Secrets) -> Result<Stored> {
+    let entry = match existing_slot(root).map_err(IdentityError::Slot)? {
+        Some(slot) => read_entry(secrets, &slot)?.ok_or(IdentityError::Entry)?,
+        None => Entry::default(),
+    };
+    Ok(Stored {
+        paired: entry.enrollment.map(|enrollment| StoredPairing {
+            origin: enrollment.origin,
+            product_id: enrollment.product_id,
+            installation: enrollment.installation,
+        }),
+        unfinished: entry.attempt.map(|attempt| attempt.origin),
+    })
+}
+
+/// [`Identity::unpair`] for somebody who does not know the Host, also when nobody can decode the
+/// entry. `false` when `secrets` had no entry: the pairing may be in another key store.
+pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<bool> {
+    let Some(slot) = existing_slot(root.path()).map_err(IdentityError::Slot)? else {
+        return Ok(false);
+    };
+    if secrets.read(&slot)?.map(Zeroizing::new).is_none() {
+        return Ok(false);
+    }
+    secrets.delete(&slot)?;
+    Ok(true)
+}
+
+/// `None` for an entry that this version did not write.
+fn read_entry(secrets: &dyn Secrets, slot: &str) -> Result<Option<Entry>> {
+    Ok(match secrets.read(slot)?.map(Zeroizing::new) {
+        Some(bytes) => Entry::decode(&bytes),
+        None => Some(Entry::default()),
+    })
+}
+
 /// The identity of the installation in one device root.
 ///
 /// `pair`, `resume`, `access_token`, `abandon_pairing_elsewhere` and `unpair` run in a task of their
@@ -201,10 +258,7 @@ impl Identity {
     pub fn open(root: &DeviceRoot, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
         let host = Host::new(Client::new(&settings.server_url)?);
         let slot = slot(root.path()).map_err(IdentityError::Slot)?;
-        let entry = match secrets.read(&slot)?.map(Zeroizing::new) {
-            Some(bytes) => Entry::decode(&bytes),
-            None => Some(Entry::default()),
-        };
+        let entry = read_entry(&*secrets, &slot)?;
         Ok(Self(Arc::new(Inner {
             _root: root.share(),
             secrets,
@@ -373,8 +427,12 @@ impl Inner {
     async fn pair(self: Arc<Self>, code: SecretText) -> Result<Installation> {
         // An entry that cannot be read has nothing to finish.
         let staged = self.state().entry.clone().and_then(|entry| entry.attempt);
-        if let Some(staged) = staged {
+        if let Some(mut staged) = staged {
             let is_same = staged.request.pairing_code == code;
+            if is_same {
+                // The user may have corrected it. The request has only digests of it, and stays.
+                staged.product_id.clone_from(&self.settings.product_id);
+            }
             match self.finish(staged).await {
                 Ok(_) | Err(IdentityError::CodeRejected) if !is_same => {}
                 decided => return decided,
@@ -411,6 +469,7 @@ impl Inner {
             };
             let attempt = Attempt {
                 origin,
+                product_id: product.clone(),
                 key,
                 request,
             };
@@ -459,6 +518,7 @@ impl Inner {
         let entry = Entry {
             enrollment: Some(Enrollment {
                 origin: attempt.origin,
+                product_id: attempt.product_id,
                 installation: installation.clone(),
                 key: attempt.key,
             }),
@@ -619,13 +679,8 @@ impl Held {
 /// that is cut short names none.
 fn slot(root: &Path) -> io::Result<String> {
     let mut file = Directory::open(root)?.open_or_create_file(Path::new(SLOT_FILE))?;
-    let mut text = Vec::new();
-    file.read_to_end(&mut text)?;
-    if let Ok(name) = String::from_utf8(text)
-        && name.len() == SLOT_CHARS
-        && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Ok(format!("byok-device-{name}"));
+    if let Some(slot) = named_slot(&mut file)? {
+        return Ok(slot);
     }
     let mut random = [0; SLOT_CHARS / 2];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
@@ -635,4 +690,22 @@ fn slot(root: &Path) -> io::Result<String> {
     file.write_all(name.as_bytes())?;
     file.sync_all()?;
     Ok(format!("byok-device-{name}"))
+}
+
+/// Without a root, or without a whole name in it, no pairing has begun.
+fn existing_slot(root: &Path) -> io::Result<Option<String>> {
+    let file = Directory::open(root).and_then(|root| root.open_file(Path::new(SLOT_FILE)));
+    match file {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        file => named_slot(&mut file?),
+    }
+}
+
+fn named_slot(file: &mut File) -> io::Result<Option<String>> {
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    let name = String::from_utf8(text).ok().filter(|name| {
+        name.len() == SLOT_CHARS && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    Ok(name.map(|name| format!("byok-device-{name}")))
 }

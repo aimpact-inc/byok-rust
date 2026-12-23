@@ -14,6 +14,7 @@ mod card;
 mod deed;
 mod question;
 mod quote;
+mod retention;
 mod rule;
 mod slots;
 mod thread;
@@ -24,7 +25,8 @@ pub use bot::{Bot, Mode, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
 pub use card::{
     APPROVAL_MS, Action, ActionOutcome, ActionReport, Approval, Approver, CARD_MS, Card, CardEnd,
-    CardEnding, ERROR_MAX_CHARS, Lost, NotRun, Offer, OfferError, OnCard, Proposal, Step, Verdict,
+    CardEnding, ERROR_MAX_CHARS, Gone, Later, Lost, NotRun, Offer, OfferError, OnCard, Proposal,
+    Step, Verdict,
 };
 pub use deed::{
     ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, FORWARDS_PER_TURN,
@@ -36,7 +38,8 @@ pub use question::{
     QuestionEnd, QuestionEnding,
 };
 pub use quote::{Forwarded, Quote, Said};
-pub use rule::{Kind, Rule, Scope};
+pub use retention::{Answer, Receipt};
+pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
     AUTO_CLOSE_MS, Account, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX,
@@ -156,8 +159,8 @@ pub enum Command<'a> {
         turn: &'a Turn,
         /// Who has to answer what the Bot asks.
         owner: &'a PersonId,
-        /// The rules of this owner for the actions that the Bot asks for: for each action at most
-        /// one for this Bot and one for all.
+        /// The rules of this owner for the actions that the Bot asks for: for each action and
+        /// connection at most one for this Bot and one for all.
         rules: &'a [Rule],
         reach: &'a Reach<'a>,
         report: Report,
@@ -179,12 +182,13 @@ pub enum Command<'a> {
     },
     /// The owner allows an action for good, in the settings.
     Allow {
-        /// The row of this person, scope and action.
+        /// The row of this person, scope, action and connection.
         rule: Option<&'a Rule>,
         /// It becomes the owner of the rule. The rule covers only the Bots of this person.
         by: PersonId,
         scope: Scope,
         kind: &'a Kind,
+        target: &'a Target,
     },
     /// The owner wants to be asked again. What the owner approved on a card stays approved. What
     /// the rule approved does not start any more.
@@ -307,7 +311,7 @@ pub enum Effect {
     CancelRun {
         run: RunId,
     },
-    /// Whoever carries out the action should stop. Its result does not count any more.
+    /// Whoever carries out the action should stop, if it still can.
     StopAction {
         card: CardId,
     },
@@ -348,7 +352,7 @@ pub enum Reply {
     Turn(TurnId),
     /// The caller, and nobody else, now carries out the action of the card. It is a reply and not
     /// an effect, because an effect can arrive twice and an action outside must not. When the
-    /// caller dies, the action has an unknown end: [`ActionReport::HostRestarted`].
+    /// caller dies, the action has an unknown end: [`OnCard::Lose`].
     Act {
         card: CardId,
         until: u64,
@@ -403,6 +407,9 @@ pub enum Refusal {
     AlwaysAsk,
     #[error("the request was already used for something else")]
     RequestReused,
+    /// It was carried out. See [`Receipt::forget`].
+    #[error("the request is so old that its answer is forgotten")]
+    RequestExpired,
     /// The caller loaded a row that the command is not about.
     #[error("the rows do not belong together")]
     WrongRow,
@@ -419,13 +426,6 @@ pub struct Request<'a> {
     pub receipt: Option<&'a Receipt>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Receipt {
-    pub key: String,
-    pub digest: String,
-    pub reply: Reply,
-}
-
 /// Decides a request that may arrive more than once. A refusal leaves no receipt, so the same
 /// request can succeed later.
 pub fn decide_once(
@@ -437,10 +437,11 @@ pub fn decide_once(
         if receipt.key != request.key {
             return Err(Refusal::WrongRow);
         }
-        if receipt.digest != request.digest {
+        let answer = receipt.answer.as_ref().ok_or(Refusal::RequestExpired)?;
+        if answer.digest != request.digest {
             return Err(Refusal::RequestReused);
         }
-        return Ok(Decision::Unchanged(receipt.reply.clone()));
+        return Ok(Decision::Unchanged(answer.reply.clone()));
     }
     let (mut rows, effects, reply) = match decide(command, now)? {
         Decision::Commit {
@@ -450,15 +451,13 @@ pub fn decide_once(
         } => (rows, effects, reply),
         Decision::Unchanged(reply) => (Vec::new(), Vec::new(), reply),
     };
-    rows.push(Row::Receipt(Receipt {
-        key: request.key.to_owned(),
-        digest: request.digest.to_owned(),
-        reply: match &reply {
-            // A repeated request must not carry out the action again.
-            Reply::Act { .. } => Reply::Done,
-            Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
-        },
-    }));
+    let again = match &reply {
+        // A repeated request must not carry out the action again.
+        Reply::Act { .. } => Reply::Done,
+        Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
+    };
+    let receipt = Receipt::new(request.key, request.digest, again, now);
+    rows.push(Row::Receipt(receipt));
     Ok(Decision::Commit {
         rows,
         effects,
@@ -718,8 +717,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             by,
             scope,
             kind,
+            target,
         } => {
-            let row = Rule::allow(rule, &by, scope, kind, now)?;
+            let row = Rule::allow(rule, &by, scope, kind, target, now)?;
             Ok(commit_or_nothing(row))
         }
         Command::Revoke { rule, by } => Ok(commit_or_nothing(rule.revoke(&by, now)?)),

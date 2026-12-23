@@ -1,7 +1,7 @@
 //! Drives the command line programs of Codex and Claude Code. No type of `oar` leaves this module.
 //!
 //! `oar` starts an agent with the environment of this process, and that is the environment that the
-//! device made for the agent. So the overlay of `oar` stays empty.
+//! device made for the agent. The overlay of `oar` only adds to it what the proxy must not see.
 //!
 //! `oar` also starts the processes itself. It ends what it can still find, but not a process that a
 //! tool of the agent detached, and it does not say so. Only the device can prove the end, through
@@ -12,6 +12,7 @@
 
 mod subscription;
 mod turns;
+mod without_proxy;
 
 use crate::Driver;
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ use std::time::Duration;
 use subscription::Account;
 use tokio::time::{Instant, timeout};
 use turns::{Running, Turns};
+use without_proxy::WithoutProxy;
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many.
 const EVENTS: usize = 64 * 1024;
@@ -73,6 +75,10 @@ struct Agent {
     /// `oar` turns the approvals of an agent off when it is not told otherwise.
     native_permissions: Option<&'static str>,
     args: &'static [&'static str],
+    /// The arguments after which the agent runs every tool of these MCP servers without asking. The
+    /// device asks for those itself. What the user forbids stays forbidden.
+    allow_servers: fn(&[&str]) -> Vec<String>,
+    without_proxy: WithoutProxy,
     /// See [`Turns`].
     names_inputs: bool,
     account: Account,
@@ -86,6 +92,13 @@ const CODEX: Agent = Agent {
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
     native_permissions: Some("inherit"),
     args: &[],
+    // Codex has a setting for this, but `oar` replaces every other setting of a server that it adds.
+    // So Codex asks for a tool that does not say of itself that it is harmless, and is refused.
+    allow_servers: |_| Vec::new(),
+    without_proxy: WithoutProxy {
+        files: without_proxy::env_file,
+        settings: None,
+    },
     names_inputs: false,
     account: Account::AppServer,
     reports_mcp: true,
@@ -99,6 +112,15 @@ const CLAUDE: Agent = Agent {
     // rules of the user do, and everything else is denied.
     native_permissions: None,
     args: &["--permission-mode", "default"],
+    allow_servers: |names| {
+        let servers = names.iter().map(|name| format!("mcp__{name}"));
+        let servers = servers.collect::<Vec<_>>().join(",");
+        vec![format!("--allowedTools={servers}")]
+    },
+    without_proxy: WithoutProxy {
+        files: without_proxy::claude_settings,
+        settings: Some("--settings"),
+    },
     names_inputs: true,
     account: Account::AuthStatus,
     reports_mcp: false,
@@ -183,7 +205,11 @@ impl Agent {
         Ok(found)
     }
 
-    fn options(&self, launch: Launch) -> SessionOptions {
+    fn options(&self, launch: Launch) -> Result<SessionOptions, OpenError> {
+        let exempt = match &launch.mcp_servers[..] {
+            [] => None,
+            _ => Some(self.without_proxy.of(&launch)?),
+        };
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
         options.effort = launch.effort;
@@ -193,11 +219,18 @@ impl Agent {
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
         let args = self.args.iter().chain(key_args.into_iter().flatten());
         options.launch_args = args.map(ToString::to_string).collect();
+        if let Some((env, args)) = exempt {
+            let names = launch.mcp_servers.iter().map(|server| &*server.name);
+            let allowed = (self.allow_servers)(&names.collect::<Vec<_>>());
+            options.launch_args.extend(allowed);
+            options.launch_args.extend(args);
+            options.env = env;
+        }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
             .map(|server| McpServer::http(server.name, server.url))
             .collect();
-        options
+        Ok(options)
     }
 }
 
@@ -251,7 +284,7 @@ impl Runtime for Cli {
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
-        let options = self.agent.options(launch);
+        let options = self.agent.options(launch)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)

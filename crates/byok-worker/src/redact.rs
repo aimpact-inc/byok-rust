@@ -1,32 +1,49 @@
-//! Keeps the provider key out of everything that the worker tells the device.
+//! Keeps the provider key and the addresses of the MCP servers out of everything that the worker
+//! tells the device.
 //!
-//! An agent can pass on a message of the provider that quotes the key, and a model can read the key
+//! An agent can pass on a message of the provider that quotes the key, and a model can read either
 //! from a file that the agent wrote. No driver can know every such way, so this is the one place
 //! that all of them pass.
 
-use byok_runtime::{Event, FailureClass, ProviderKey, ToolText, TurnEnd};
+use byok_runtime::{Event, FailureClass, McpServer, ProviderKey, ToolText, TurnEnd};
 
 const REDACTED: &str = "[redacted]";
 
 pub(crate) struct Redactor {
-    key: Option<ProviderKey>,
-    /// The end of the text so far, when the key may go on in the next piece.
+    secrets: Vec<String>,
+    /// The end of the text so far, when a secret may go on in the next piece.
     held: String,
 }
 
 impl Redactor {
-    pub(crate) fn new(key: Option<ProviderKey>) -> Self {
+    pub(crate) fn new(key: Option<&ProviderKey>, servers: &[McpServer]) -> Self {
+        // Programs also write the path without the host, as in the first line of a request. The host
+        // alone is no secret.
+        let addresses = servers.iter().map(|server| {
+            let host = server.url.find("://").map_or(0, |scheme| scheme + 3);
+            let path = server.url[host..].find('/').map(|path| host + path);
+            &server.url[path.unwrap_or(0)..]
+        });
+        // `curl -O` names a file after the last part. A short one is a word such as `mcp`.
+        let last = servers.iter().filter_map(|server| {
+            let (_, last) = server.url.rsplit_once('/')?;
+            (last.len() >= 20).then_some(last)
+        });
+        let secrets = key
+            .map(ProviderKey::expose)
+            .into_iter()
+            .chain(addresses)
+            .chain(last);
+        let secrets = secrets.filter(|secret| !secret.is_empty());
         Self {
-            key: key.filter(|key| !key.expose().is_empty()),
+            secrets: secrets.map(Into::into).collect(),
             held: String::new(),
         }
     }
 
     pub(crate) fn text(&self, text: String) -> String {
-        match &self.key {
-            Some(key) => text.replace(key.expose(), REDACTED),
-            None => text,
-        }
+        let secrets = self.secrets.iter();
+        secrets.fold(text, |text, secret| text.replace(secret, REDACTED))
     }
 
     fn tool_text(&self, text: ToolText) -> ToolText {
@@ -82,15 +99,15 @@ impl Redactor {
         self.rest().into_iter().chain([event]).collect()
     }
 
-    /// A model writes the key in more than one piece.
+    /// A model writes a secret in more than one piece.
     fn piece(&mut self, delta: &str) -> Option<Event> {
         let text = std::mem::take(&mut self.held) + delta;
         let mut text = self.text(text);
-        if let Some(key) = &self.key {
-            let starts = key.expose().char_indices().map(|(at, _)| at).skip(1);
-            let begun = starts.filter(|at| text.ends_with(&key.expose()[..*at]));
-            self.held = text.split_off(text.len() - begun.max().unwrap_or(0));
-        }
+        let begun = self.secrets.iter().filter_map(|secret| {
+            let starts = secret.char_indices().map(|(at, _)| at).skip(1);
+            starts.filter(|at| text.ends_with(&secret[..*at])).max()
+        });
+        self.held = text.split_off(text.len() - begun.max().unwrap_or(0));
         (!text.is_empty()).then_some(Event::Text { delta: text })
     }
 
@@ -105,6 +122,8 @@ impl Redactor {
 mod tests {
     use super::*;
     use byok_runtime::{Evidence, MAX_TOOL_TEXT};
+
+    const RANDOM: &str = "9f86d081884c7d659a2feaa0c55ad015";
 
     fn told(delta: &str) -> Event {
         let delta = delta.into();
@@ -121,9 +140,21 @@ mod tests {
         })
     }
 
+    fn redactor() -> Redactor {
+        let server = McpServer {
+            name: "host".into(),
+            url: "http://127.0.0.1:80/mcp/s3".into(),
+        };
+        let random = McpServer {
+            name: "device".into(),
+            url: format!("http://127.0.0.1:80/mcp/{RANDOM}"),
+        };
+        Redactor::new(Some(&ProviderKey::new("sk-1".into())), &[server, random])
+    }
+
     #[test]
-    fn the_key_leaves_in_no_event() {
-        let mut redactor = Redactor::new(Some(ProviderKey::new("sk-1".into())));
+    fn no_secret_leaves_in_an_event() {
+        let mut redactor = redactor();
         let mut heard = |events: Vec<Event>| -> Vec<Event> {
             let heard = events.into_iter().flat_map(|event| redactor.event(event));
             heard.collect()
@@ -136,11 +167,33 @@ mod tests {
             heard(vec![told("a row"), told("s"), failed("bad key: sk-1.")]),
             [told("a row"), told("s"), failed("bad key: [redacted].")]
         );
+        let (start, end) = RANDOM.split_at(9);
+        assert_eq!(
+            heard(vec![
+                told(&format!("saved {start}")),
+                told(&format!("{end}."))
+            ]),
+            [told("saved "), told("[redacted].")]
+        );
+        // Without the host too, and one secret does not hide the start of the other.
+        assert_eq!(
+            heard(vec![
+                told("http://127.0.0.1:80/m"),
+                told("cp/s3 or GET /"),
+                told("mcp/s3, sk")
+            ]),
+            [
+                told("http://127.0.0.1:80"),
+                told("[redacted] or GET "),
+                told("[redacted], ")
+            ]
+        );
+        assert_eq!(redactor.rest(), Some(told("sk")));
     }
 
     #[test]
     fn no_part_of_the_key_is_left_where_a_long_output_is_cut() {
-        let redactor = Redactor::new(Some(ProviderKey::new("sk-1".into())));
+        let redactor = redactor();
         let half = MAX_TOOL_TEXT / 2;
         let text = "é".repeat(half / 2 - 1) + "sk-1" + &"é".repeat(half);
         let cut = redactor.tool_text(ToolText::Whole(text));

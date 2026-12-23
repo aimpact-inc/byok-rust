@@ -4,14 +4,16 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::executions::{Declined, Executions, Unacknowledged, Work};
+use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, Secrets, Settings};
 use byok_device::mailbox::{Answer, Connection, Halt, Incoming, Receiver};
-use byok_device::tasks::{Assignment, CAPABILITIES, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::device::Offer;
+use byok_device::providers::Providers;
+use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
+use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::{Executor, InstallationId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
@@ -19,7 +21,7 @@ use byok_runtime::{Descriptor, Runtime as _};
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::{DeviceName, RefusalReason};
+use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::{Envelope, List, MessageType};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,25 +51,14 @@ impl Secrets for Memory {
     }
 }
 
-/// Gives every task to an agent that repeats its instruction.
-struct Admit;
-
-#[async_trait]
-impl Admission for Admit {
-    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
-        let assignment = Assignment::read(content)?;
-        // The offer asks for this executor.
-        let id = Executor::new("pi").unwrap();
-        Ok(Work {
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
-                id,
-                ..ScriptedRuntime::plain().descriptor().clone()
-            })),
-            launch: place.launch(BTreeMap::new()),
-            prompt: assignment.instruction,
-            host_approves: false,
-            time_limit: assignment.time_limit,
-        })
+/// The agent of every offer. It repeats its instruction.
+fn pi() -> Candidate {
+    Candidate {
+        runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            id: Executor::new("pi").unwrap(),
+            ..ScriptedRuntime::plain().descriptor().clone()
+        })),
+        executable: None,
     }
 }
 
@@ -109,9 +100,12 @@ async fn run(
     let store = SqliteMailbox::open(&place.join(&file)).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
     let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
+    let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
     let homes = root.recover().await;
-    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(Admit)));
-    let journal = SqliteJournal::open(&place.join(format!("journal-{file}"))).unwrap();
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
+    let journal = SqliteJournal::open(&place.join(transport.journal_file())).unwrap();
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let receiver = Arc::new(Watched {
         tasks: Tasks::new(executions.await.unwrap(), outbox),
@@ -154,15 +148,12 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
             tokio::time::sleep(Duration::from_millis(2_500)).await;
         }
         let mut answers = worker.answers.lock().unwrap().clone();
-        // This Host does not take progress yet, and it is told of it once.
-        let progress = (
-            MessageType::TaskProgress,
-            Answer::Rejected(RefusalReason::TypeUnsupported),
-        );
-        answers.retain(|answer| *answer != progress);
+        // How many messages the progress takes depends on the time.
+        answers.dedup();
         let task = [
             MessageType::TaskClaim,
             MessageType::TaskStarted,
+            MessageType::TaskProgress,
             MessageType::TaskComplete,
         ];
         let accepted = task.map(|kind| (kind, Answer::Accepted));
