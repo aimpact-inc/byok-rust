@@ -8,7 +8,7 @@ use crate::tasks::Assignment;
 use crate::workspaces::{Admission, Place};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
-use byok_runtime::pipe;
+use byok_runtime::{FileRoot, pipe};
 use byok_wire::v9::common::BlobRef;
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
@@ -88,6 +88,10 @@ impl fmt::Debug for TaskAdmission {
 
 #[async_trait]
 impl Admission for TaskAdmission {
+    fn is_reader(&self, content: &str) -> bool {
+        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    }
+
     async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         let Assignment {
             agent,
@@ -95,6 +99,7 @@ impl Admission for TaskAdmission {
             resume,
             target,
             time_limit,
+            is_reader: _,
             coordinator,
             result,
         } = Assignment::read(content)?;
@@ -104,7 +109,23 @@ impl Admission for TaskAdmission {
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
-        let chosen = chosen.await.map_err(Declined::Unable)?;
+        let mut chosen = chosen.await.map_err(Declined::Unable)?;
+        // A scope needs somebody who decides about the commands, because it does not hold for them.
+        if let Some(home) = &place.reads
+            && self.host_approves
+            && chosen.runtime.descriptor().file_scope
+        {
+            chosen.launch.file_scope = Some(vec![
+                FileRoot {
+                    path: home.clone(),
+                    writable: false,
+                },
+                FileRoot {
+                    path: place.home.clone(),
+                    writable: true,
+                },
+            ]);
+        }
         let prompt = match instruction {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,

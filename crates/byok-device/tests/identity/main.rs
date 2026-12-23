@@ -13,7 +13,7 @@ mod ts;
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
-    Identity, IdentityError, Settings, Stored, StoredPairing, forget, stored,
+    Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
 };
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
@@ -679,8 +679,10 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    assert!(!forget(&device.lock(), &device::Nothing).unwrap());
-    assert!(forget(&device.lock(), &device.secrets()).unwrap());
-    assert!(!forget(&device.lock(), &device.secrets()).unwrap());
+    let secrets = device.secrets();
+    let forgotten = |secrets: &dyn Secrets| forget(&device.lock(), secrets).unwrap();
+    assert_eq!(forgotten(&device::Nothing), None);
+    assert_eq!(forgotten(&secrets), Some(nothing.clone()));
+    assert_eq!(forgotten(&secrets), None);
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

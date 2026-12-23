@@ -6,6 +6,7 @@
 
 use super::quoted;
 use super::{Proposable, Role};
+use crate::rules::Prompt;
 use byok_wire::v9::json::Json;
 
 /// What a model can do for each kind in one result.
@@ -52,6 +53,37 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
                     ("provider", text(160)),
                     ("reason", text(80)),
                 ]),
+            ),
+            (
+                "create_routine",
+                up_to(
+                    1,
+                    &closed(
+                        &[
+                            ("localId", text(24)),
+                            ("schedule", schedule()),
+                            ("prompt", text(Prompt::MAX_CHARS)),
+                        ],
+                        &[],
+                    ),
+                ),
+            ),
+            (
+                "update_routine",
+                up_to(
+                    1,
+                    &closed(
+                        &[("routineId", text(160))],
+                        &[
+                            ("schedule", schedule()),
+                            ("prompt", text(Prompt::MAX_CHARS)),
+                        ],
+                    ),
+                ),
+            ),
+            (
+                "cancel_routine",
+                up_to(2, &closed(&[("routineId", text(160))], &[])),
             ),
             ("status_note", text(120)),
         ],
@@ -142,7 +174,29 @@ fn react() -> String {
 }
 
 fn items(item: &str) -> String {
-    format!(r#"{{"type":"array","minItems":1,"maxItems":{ITEMS},"items":{item}}}"#)
+    up_to(ITEMS, item)
+}
+
+fn up_to(most: usize, item: &str) -> String {
+    format!(r#"{{"type":"array","minItems":1,"maxItems":{most},"items":{item}}}"#)
+}
+
+/// The fields of a [`Schedule`](byok_host::schedule::Schedule), which knows what fits together.
+fn schedule() -> String {
+    let number = |from, to| format!(r#"{{"type":"integer","minimum":{from},"maximum":{to}}}"#);
+    let days = r#"{"enum":["mon","tue","wed","thu","fri","sat","sun"]}"#;
+    closed(
+        &[
+            ("minute", number(0, 59)),
+            ("hour", number(0, 23)),
+            ("tz", text(64)),
+        ],
+        &[
+            ("daysOfWeek", up_to(7, days)),
+            ("dayOfMonth", number(1, 31)),
+            ("month", number(1, 12)),
+        ],
+    )
 }
 
 fn ask_user() -> String {

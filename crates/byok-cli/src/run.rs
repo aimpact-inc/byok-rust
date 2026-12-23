@@ -1,24 +1,24 @@
 //! `byok run`: the device at work, until somebody stops it or the Host ends it.
 
+use crate::config::{Agent, Config};
 use crate::failure::{Exit, Failure};
-use crate::{pairing, runtime, say};
+use crate::{pairing, runtime, say, service};
 use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
 use byok_device::executions::Executions;
 use byok_device::home::{DeviceRoot, Homes};
-use byok_device::identity::{
-    DeviceName, Identity, IdentityError, Secrets, Settings, StoredPairing, stored,
-};
+use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, stored};
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
+use byok_device::restart::RestartNeeded;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
 #[cfg(unix)]
 use byok_platform::machine::ignores_hangup;
-use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore};
+use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Display;
@@ -35,6 +35,8 @@ use tokio::time::{sleep, timeout};
 
 /// The program that runs an agent. It is installed beside this one, see ADR-0004.
 const WORKER: &str = "byok-worker";
+/// The agents of a machine that somebody set up for a Host run by their own rules.
+pub(crate) const HOST_APPROVES: bool = false;
 /// Longer than a worker may take to end its agent and the device to prove it.
 const STOP_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last reports may take to the Host. What is left goes out after the next start.
@@ -44,32 +46,37 @@ const DELIVER_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) struct Run {
     /// An agent that may take tasks, with its program when it is not the one that you installed.
     /// Repeat it for more. A task that leaves the choice to this device gets the first one that can
-    /// do it. The default is every agent that byok knows
+    /// do it. The default is the list of the config file, and without one every agent that byok
+    /// knows
     #[arg(long = "agent", value_name = "ID[=PROGRAM]")]
-    agents: Vec<String>,
+    agents: Vec<Agent>,
+    /// For a service manager, as `byok service install` sets it up: writes to service.log in the
+    /// device root, takes the PATH of your login shell, waits longer after each early end, and ends
+    /// with 0 when another start would not help. It needs --root
+    #[arg(long)]
+    pub as_service: bool,
 }
 
 pub(crate) fn run(
     options: &Run,
+    config: &Config,
     path: &Path,
     open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
+    if options.as_service && !service::is_prepared() {
+        service::prepare(path, config)?;
+    }
     let secrets = open_keys()?;
     let known = stored(path, &*secrets)?;
     let Some(pairing) = known.paired else {
         return Err(pairing::not_paired(known.unfinished));
     };
-    let StoredPairing {
-        origin, product_id, ..
-    } = pairing;
-    let device_name = DeviceName::new("byok")
-        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
-    let settings = Settings {
-        server_url: origin,
-        product_id,
-        // Only a new pairing sends it.
-        device_name,
+    config.check(&pairing.origin, &pairing.product_id)?;
+    let agents = match &options.agents[..] {
+        [] => config.agents.as_deref().unwrap_or_default(),
+        named => named,
     };
+    let settings = pairing::settings_of(&pairing)?;
     let root = DeviceRoot::open(path)?;
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
@@ -77,9 +84,13 @@ pub(crate) fn run(
         root,
         path: path.to_owned(),
         worker: worker()?,
+        pairing,
     };
     let runtime = runtime()?;
-    let result = runtime.block_on(work(options, parts));
+    if options.as_service {
+        runtime.spawn(service::keep(path.to_owned()));
+    }
+    let result = runtime.block_on(work(agents, parts));
     // A call that blocks may be left when the device could not stop in time.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result.map(|()| "Stopped.\n".to_owned())
@@ -92,6 +103,8 @@ struct Parts {
     root: DeviceRoot,
     path: PathBuf,
     worker: PathBuf,
+    /// The one before an unfinished pairing ends.
+    pairing: StoredPairing,
 }
 
 /// A device that exchanges messages with its Host.
@@ -99,13 +112,23 @@ struct Running {
     exchange: JoinHandle<Halt>,
     executions: Executions,
     mailbox: SqliteMailbox,
+    restart: watch::Receiver<Vec<RestartNeeded>>,
+}
+
+/// Why a device that runs has to stop.
+enum Cause {
+    Asked,
+    Host(Halt),
+    /// The exchange with the Host panicked.
+    Broken,
+    Lost(Vec<RestartNeeded>),
 }
 
 fn failed(error: impl Display) -> Failure {
     Failure::new(Exit::Failed, error)
 }
 
-fn worker() -> Result<PathBuf, Failure> {
+pub(crate) fn worker() -> Result<PathBuf, Failure> {
     // Somebody may have put a link to this program into a directory of the `PATH`.
     let own = std::env::current_exe().and_then(|own| own.canonicalize());
     let program = own
@@ -118,13 +141,14 @@ fn worker() -> Result<PathBuf, Failure> {
     Ok(program)
 }
 
-async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
+async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
     let Parts {
         identity,
         providers,
         root,
         path,
         worker,
+        pairing,
     } = parts;
     let mut stop = Signals::listen().map_err(failed)?;
     let unfinished = || {
@@ -147,8 +171,9 @@ async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
         },
         () = stop.next() => return Ok(()),
     }
+    pairing::drop_replaced(&path, Some(&pairing), &identity);
     // It starts workers, so it is not dropped when somebody asks to stop.
-    let mut beginning = pin!(begin(options, homes, &path, worker, identity, providers));
+    let mut beginning = pin!(begin(agents, homes, &path, worker, identity, providers));
     let mut is_asked = false;
     let mut running = loop {
         tokio::select! {
@@ -161,60 +186,91 @@ async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
             }
         }
     };
-    let halt = if is_asked {
-        None
+    let cause = if is_asked {
+        Cause::Asked
     } else {
         tokio::select! {
             // The agents have to end in order also after a panic of the exchange.
-            halt = &mut running.exchange => Some(halt.ok()),
-            () = stop.next() => None,
+            halt = &mut running.exchange => halt.map_or(Cause::Broken, Cause::Host),
+            () = stop.next() => Cause::Asked,
+            lost = running.restart.wait_for(|causes| !causes.is_empty()) => {
+                Cause::Lost(lost.map_err(failed)?.clone())
+            }
         }
     };
     say("stopping");
-    tokio::select! {
-        ended = end(&running, halt.is_none()) => ended?,
-        () = stop.next() => return Err(unfinished()),
+    let delivers = matches!(cause, Cause::Asked | Cause::Lost(_));
+    let ended = tokio::select! {
+        ended = end(&running, delivers) => ended,
+        () = stop.next() => Err(unfinished()),
+    };
+    if let Cause::Lost(causes) = cause {
+        // It says more than the agent that has not ended.
+        let why = format!("lost track of an agent: {causes:?}");
+        return Err(Failure::new(Exit::Restart, why).hint("Start `byok run` again"));
     }
-    match halt {
-        None => Ok(()),
-        Some(None) => Err(failed("the exchange with the Host broke down")),
-        Some(Some(Halt::Revoked)) => Err(Failure::new(
-            Exit::Refused,
-            "the Host revoked this installation",
-        )),
-        Some(Some(Halt::HelloRefused(why))) => {
+    ended?;
+    Err(match cause {
+        Cause::Asked | Cause::Lost(_) => return Ok(()),
+        Cause::Broken => failed("the exchange with the Host broke down"),
+        Cause::Host(Halt::Revoked) => {
+            Failure::new(Exit::Refused, "the Host revoked this installation")
+        }
+        Cause::Host(Halt::HelloRefused(why)) => {
             let why = format!("the Host does not accept this device: {why}");
-            Err(Failure::new(Exit::Refused, why))
+            Failure::new(Exit::Refused, why)
         }
-        Some(Some(Halt::Identity(why))) => Err(failed(why)),
-        Some(Some(Halt::CursorTooOld)) => {
+        Cause::Host(Halt::Identity(why)) => failed(why),
+        Cause::Host(Halt::CursorTooOld) => {
             let why = "the Host has deleted messages that this device never got";
-            Err(failed(why).hint("Pair it again"))
+            failed(why).hint("Pair it again")
         }
-    }
+    })
 }
 
 async fn begin(
-    options: &Run,
+    agents: &[Agent],
     homes: Homes,
     path: &Path,
     worker: PathBuf,
     identity: Arc<Identity>,
     providers: Arc<Providers>,
 ) -> Result<Running, Failure> {
-    tell(homes.restart_needed(), |causes| {
-        let last = causes.last()?;
-        Some(format!("only a restart of byok clears this up: {last:?}"))
-    });
-    let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"));
-    let transport = HttpTransport::new(identity, introduction)?;
-    if let Err(error) = transport.remove_old_files(path) {
-        say(format!(
-            "the files of an old pairing stay in the device root: {error}"
-        ));
+    let restart = homes.restart_needed();
+    let env = environment::of_agents(std::env::vars_os());
+    let workers = homes.workers(worker);
+    let known = workers.runtimes(env.clone()).await.map_err(failed)?;
+    let candidates = candidates(known, agents)?;
+    let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
+    let runtimes = Runtimes::new(candidates, providers);
+    let scan = runtimes
+        .scan(&homes, env.clone(), HOST_APPROVES)
+        .await
+        .map_err(failed)?;
+    for agent in &scan.unavailable {
+        let (id, cause) = (agent.id.as_str(), agent.cause.as_str());
+        say(format!("{id} is not available: {cause}"));
+        if cause == "not_installed" {
+            // Whoever starts byok for a person may have set up less than the shell of that person.
+            say(format!(
+                "byok looked for {id} in its own PATH, so extend that, or name the program with \
+                 --agent {id}=PROGRAM or in the config file"
+            ));
+        }
     }
+    let version = env!("CARGO_PKG_VERSION");
+    let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
+    let transport = HttpTransport::new(identity, introduction)?;
     let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
-    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(failed)?;
+    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(|error| {
+        let is_of_another_build = matches!(error, StoreError::Format { .. });
+        let failure = failed(format!("the journal of the tasks: {error}"));
+        if is_of_another_build {
+            failure.hint("Pair this device again with `byok pair`, which begins a new journal")
+        } else {
+            failure
+        }
+    })?;
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
@@ -229,14 +285,8 @@ async fn begin(
     ));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
-    let env = environment::of_agents(std::env::vars_os());
-    let workers = homes.workers(worker);
-    let known = workers.runtimes(env.clone()).await.map_err(failed)?;
-    let candidates = candidates(known, &options.agents)?;
-    let names: Vec<_> = candidates.iter().map(id).collect();
     say(format!("running with {}", names.join(", ")));
-    let runtimes = Runtimes::new(candidates, providers);
-    let admission = TaskAdmission::new(runtimes, env, false, transport.blobs(), profiles);
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, transport.blobs(), profiles);
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
@@ -248,6 +298,7 @@ async fn begin(
         exchange,
         executions,
         mailbox,
+        restart,
     })
 }
 
@@ -281,7 +332,10 @@ fn id(candidate: &Candidate) -> &str {
 }
 
 /// The `known` runtimes, or those that `named` says, in its order.
-fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candidate>, Failure> {
+pub(crate) fn candidates(
+    known: Vec<WorkerRuntime>,
+    named: &[Agent],
+) -> Result<Vec<Candidate>, Failure> {
     let known = known.into_iter().map(|runtime| Candidate {
         runtime: Arc::new(runtime),
         executable: None,
@@ -290,24 +344,28 @@ fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candida
     if named.is_empty() {
         return Ok(known);
     }
-    let of_name = |named: &String| {
-        let (name, program) = match named.split_once('=') {
-            Some((name, program)) => (name, Some(program)),
-            None => (named.as_str(), None),
-        };
-        let Some(candidate) = known.iter().find(|candidate| id(candidate) == name) else {
+    let of_name = |named: &Agent| {
+        let Some(candidate) = known.iter().find(|candidate| id(candidate) == named.id) else {
             let names: Vec<_> = known.iter().map(id).collect();
-            let why = format!("byok knows no agent `{name}`, only {}", names.join(", "));
+            let (name, names) = (&named.id, names.join(", "));
+            let why = format!("byok knows no agent `{name}`, only {names}");
             return Err(Failure::new(Exit::Usage, why));
         };
-        let program = program.map(std::path::absolute).transpose();
         Ok(Candidate {
-            executable: program
-                .map_err(|error| Failure::new(Exit::Usage, format!("--agent {name}: {error}")))?,
+            executable: named.program.clone(),
             ..candidate.clone()
         })
     };
-    named.iter().map(of_name).collect()
+    let chosen = named
+        .iter()
+        .map(of_name)
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let mut seen = BTreeSet::new();
+    if let Some(twice) = chosen.iter().find(|candidate| !seen.insert(id(candidate))) {
+        let why = format!("the agent `{}` is named twice", id(twice));
+        return Err(Failure::new(Exit::Usage, why));
+    }
+    Ok(chosen)
 }
 
 /// Shows every change that is worth a line.

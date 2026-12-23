@@ -43,9 +43,8 @@ use crate::executions::{
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use crate::profiles::{Profiles, ProjectionError};
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use byok_runtime::{Descriptor, FailureClass, ToolCall};
@@ -62,8 +61,9 @@ use byok_wire::v9::lifecycle::{
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
+    TokenCount,
 };
 use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
 use offer::Stored;
@@ -192,10 +192,15 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = AgentEvidence {
+        let terms = stored.offer.terms();
+        let mut evidence = AgentEvidence {
             home_projection: self.profiles.of(&execution.offer().attempt),
-            ..evidence(Some(stored.offer.terms().agent_ref.clone()))
+            ..evidence(Some(terms.agent_ref.clone()))
         };
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -210,7 +215,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -411,7 +416,7 @@ fn protect(
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
     let is_closed = match report {
-        Report::Completed { .. } => false,
+        Report::Completed => false,
         Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
         Report::Declined { reason, .. } => closed_decline(reason).is_some(),
         // They have no reason of their own.
@@ -586,7 +591,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, self::evidence(evidence.agent_ref)).into())
+        Some(cancelled(executor, None, evidence).into())
     } else {
         None
     }

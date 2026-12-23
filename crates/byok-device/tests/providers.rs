@@ -200,7 +200,7 @@ fn an_offer_gets_exactly_the_profile_that_its_binding_names() {
 fn a_killed_change_leaves_the_old_state_or_the_new_one() {
     type Change = fn(&Providers) -> Result<(), ProviderError>;
     let state = |providers: &Providers| -> Vec<_> {
-        let profiles = providers.list().unwrap();
+        let profiles = listed(providers);
         let summary = |profile: &Profile| {
             let place = profile.provider.base_url.clone();
             (place, key_of(providers, profile))
@@ -213,7 +213,10 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
         |providers| put(providers, "second", service(THERE), set("new")).map(|_| ());
     let replace: Change =
         |providers| put(providers, "first", service(THERE), set("new")).map(|_| ());
-    let remove: Change = |providers| providers.remove(&name("first")).map(drop);
+    let remove: Change = |providers| {
+        assert!(providers.remove(&name("first"))?);
+        Ok(())
+    };
     let changes = [
         (
             "create",
@@ -249,12 +252,15 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
             };
             assert_eq!(state(&providers), expected, "{what}");
             if !is_done {
-                assert_eq!(providers.list().unwrap(), [first], "{what}");
+                assert_eq!(listed(&providers), [first], "{what}");
             }
             change(&providers).unwrap();
             assert_eq!(state(&providers), after, "{what}");
             let entries = device.memory.entries.lock().unwrap().len();
             assert_eq!(entries, after.len(), "{what}: no key is left over");
+            let index = fs::read_to_string(&file).unwrap();
+            let is_named = index.contains("first");
+            assert_eq!(is_named, !after.is_empty(), "{what}: {index}");
         }
     }
 }
@@ -274,7 +280,7 @@ fn a_key_stays_only_with_the_address_that_it_was_given_for() {
         let refused = put(&providers, profile, moved, KeyChange::Keep);
         assert!(matches!(refused, Err(ProviderError::NothingToKeep)));
     }
-    assert_eq!(providers.list().unwrap(), [first]);
+    assert_eq!(listed(&providers), [first]);
 
     let mut larger = service(HERE);
     larger.output_tokens = 16_000;
@@ -346,6 +352,11 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
 }
 
 /// Windows locks a file, the other systems lock the directory.
+fn listed(providers: &Providers) -> Vec<Profile> {
+    let profiles = providers.list().unwrap().into_iter();
+    profiles.map(Result::unwrap).collect()
+}
+
 fn files_of_the_lock() -> usize {
     usize::from(cfg!(windows))
 }
@@ -363,7 +374,7 @@ fn a_key_is_in_no_file_and_in_no_text() {
     for entry in device.memory.entries.lock().unwrap().values_mut() {
         *entry = format!("{{\"record\":\"{MARKER}\"}}").into_bytes();
     }
-    let error = providers.list().unwrap_err();
+    let error = providers.list().unwrap().remove(0).unwrap_err();
     assert!(matches!(error, ProviderError::Entry(_)));
     texts.push(format!("{error} {error:?}"));
     for file in device.files() {
