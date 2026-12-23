@@ -176,9 +176,9 @@ impl PostgresStore {
     /// schema with another format or another owner is refused and stays unchanged.
     ///
     /// The URL must say `sslmode=require` or `sslmode=disable`. With `require`, `tls` has to check
-    /// the certificate of the server. `disable` is for a server on the same machine. The mode
-    /// `prefer` is refused, also when it is only the default: a server that says that it has no TLS
-    /// would get the password and the data in the clear.
+    /// the certificate of the server, as `tokio-postgres-rustls` does. `disable` is for a server on
+    /// the same machine. The mode `prefer` is refused, also when it is only the default: a server
+    /// that says that it has no TLS would get the password and the data in the clear.
     ///
     /// The store keeps at most `connections` open, and one more that hears of the commits of other
     /// processes. They cannot go through a proxy that gives each transaction another session.

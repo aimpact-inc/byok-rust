@@ -25,9 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 async fn client(config: &Config) -> Client {
     let (client, connection) = config.connect(NoTls).await.unwrap();
@@ -64,6 +67,14 @@ impl Database {
 
     async fn open(&self) -> PostgresStore {
         self.connect().await.unwrap()
+    }
+
+    fn address(&self) -> String {
+        let (Host::Tcp(host), port) = (&self.config.get_hosts()[0], self.config.get_ports()[0])
+        else {
+            panic!("the test needs a TCP address");
+        };
+        format!("{host}:{port}")
     }
 
     /// A connection beside the store.
@@ -257,10 +268,7 @@ struct Proxy {
 
 async fn proxy(database: &Database) -> Proxy {
     let config = &database.config;
-    let (Host::Tcp(host), port) = (&config.get_hosts()[0], config.get_ports()[0]) else {
-        panic!("the test needs a TCP address");
-    };
-    let server = format!("{host}:{port}");
+    let server = database.address();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
@@ -338,6 +346,80 @@ async fn a_url_must_choose_and_stays_secret() {
         let shown = format!("{error} {error:?} {:?}", error.source());
         assert!(shown.contains("the URL of the database"), "{shown}");
         assert!(!shown.contains("SECRET"), "{url}");
+    }
+}
+
+/// A certificate for `localhost`: a server with it, and a client that trusts only it.
+fn certificate() -> (ServerConfig, MakeRustlsConnect) {
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let certificate = made.cert.der().clone();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let server = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    (server, MakeRustlsConnect::new(client))
+}
+
+/// Answers to the question for TLS like a server with this certificate, or like one without TLS.
+/// Tells how much the client sent after a refusal.
+async fn encrypted(database: &Database, tls: Option<ServerConfig>) -> (String, JoinHandle<usize>) {
+    let config = &database.config;
+    let server = database.address();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let user = config.get_user().unwrap_or("postgres");
+    let name = config.get_dbname().unwrap();
+    let url = format!(
+        "host=localhost hostaddr=127.0.0.1 port={port} dbname={name} user='{user}' \
+         password=secret sslmode=require"
+    );
+    let tls = tls.map(|tls| TlsAcceptor::from(Arc::new(tls)));
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut question = [0; 8];
+            client.read_exact(&mut question).await.unwrap();
+            assert_eq!(question, [0, 0, 0, 8, 4, 210, 22, 47]);
+            let Some(tls) = tls.clone() else {
+                client.write_all(b"N").await.unwrap();
+                let mut rest = Vec::new();
+                return client.read_to_end(&mut rest).await.unwrap();
+            };
+            client.write_all(b"S").await.unwrap();
+            let Ok(mut client) = tls.accept(client).await else {
+                return 0;
+            };
+            let mut server = TcpStream::connect(&server).await.unwrap();
+            tokio::spawn(async move {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (url, task)
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_required_encryption_checks_the_server() {
+    let database = Database::new("tls").await;
+    let (server, client) = certificate();
+    let (url, _) = encrypted(&database, Some(server)).await;
+    let store = PostgresStore::connect(&url, client.clone(), 2).await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store.unwrap(), &tenant, &id).await;
+
+    let (other, _) = certificate();
+    for tls in [Some(other), None] {
+        let (url, server) = encrypted(&database, tls).await;
+        let refused = PostgresStore::connect(&url, client.clone(), 2).await;
+        assert!(matches!(refused, Err(StoreError::Backend(_))));
+        assert_eq!(server.await.unwrap(), 0, "it told a stranger something");
     }
 }
 
