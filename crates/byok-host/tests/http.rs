@@ -6,6 +6,7 @@ mod support;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::Owner;
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
 use byok_kernel::{InstallationId, Lane};
 use bytes::Bytes;
@@ -123,6 +124,44 @@ async fn a_cancelled_offer_is_not_delivered_and_its_cancellation_is() {
         page["events"][0]["payload"],
         json!({ "reason": "not needed" })
     );
+}
+
+#[tokio::test]
+async fn a_device_can_go_on_after_its_old_work_was_forgotten() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    for run in ["done", "withdrawn", "open"] {
+        host.offer("a", run, &device.id).await;
+    }
+    for report in [claim(1, "done.1", &device), complete(2, "done.1")] {
+        assert_eq!(host.outcome_of(&device, report).await, "accepted -");
+    }
+    let runs = &host.app.runs;
+    runs.cancel(&tenant("a"), &run_id("withdrawn"), "".into(), START)
+        .await
+        .unwrap();
+    let late = Keep::DEFAULT.after(START);
+    let page = runs.clean(Keep::DEFAULT, late, None, 1).await.unwrap();
+    assert!(page.failed.is_empty() && page.next.is_some());
+    let page = runs.clean(Keep::DEFAULT, late, page.next.as_ref(), 9).await;
+    assert_eq!(page.unwrap().next, None);
+
+    // Its position is that of a message that is gone.
+    for query in ["cursor=0", "cursor=1", "cursor=2"] {
+        let (status, page) = host.poll(&device, query).await;
+        let page: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!((status, &page["cursor"]), (StatusCode::OK, &json!(3)));
+        assert_eq!(page["events"][0]["task_id"], "open.1");
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    }
+    for (report, expected) in [
+        (complete(3, "done.1"), "duplicate -"),
+        (claim(4, "done.1", &device), "rejected state_conflict"),
+        (claim(5, "withdrawn.1", &device), "rejected state_conflict"),
+        (complete(6, "withdrawn.1"), "rejected state_conflict"),
+    ] {
+        assert_eq!(host.outcome_of(&device, report).await, expected);
+    }
 }
 
 #[tokio::test]

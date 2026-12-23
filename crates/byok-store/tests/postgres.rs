@@ -151,6 +151,7 @@ contract! {
     an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
     due_actions_come_in_order_and_page_by_page: actions::due_in_order;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
+    a_forgotten_run_still_knows_a_repetition_and_a_late_report: runs::forgotten_runs;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
     a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
 }

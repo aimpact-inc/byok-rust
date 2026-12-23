@@ -70,7 +70,8 @@ impl Work {
 }
 
 impl Runs {
-    /// What was offered as this attempt.
+    /// What was offered as this attempt. `None` when there is no such attempt, or when the run ended
+    /// so long ago that [`Runs::clean`] removed it.
     pub async fn offer(
         &self,
         tenant: &TenantId,
@@ -81,7 +82,12 @@ impl Runs {
             return Ok(None);
         };
         let Some(request) = self.store.request(tenant, run).await? else {
-            return Ok(None);
+            let run = self.store.load_run(tenant, run).await?;
+            return if run.is_some_and(|run| run.forgotten().is_some()) {
+                Ok(None)
+            } else {
+                Err(StoreError::Backend("a run has no stored request".into()))
+            };
         };
         match Payload::decode(MessageType::TaskOffer, &request) {
             Ok(Payload::TaskOffer(offer)) => Ok(Some(*offer)),
