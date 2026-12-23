@@ -33,7 +33,11 @@ macro_rules! bodies {
             }
 
             fn encode(&self) -> String {
-                self.write().to_text()
+                let tree = self.write();
+                let text = tree.to_text();
+                // The tree of a pairing or token body holds a copy of its secret.
+                tree.wipe();
+                text
             }
         }
     )+};

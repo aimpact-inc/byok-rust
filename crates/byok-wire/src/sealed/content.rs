@@ -368,6 +368,8 @@ fn is_canonical(text: &str) -> bool {
     let Ok(Json::Object(content)) = Json::parse(text) else {
         return false;
     };
-    content.iter().next().is_some()
-        && canonical_content(&content).is_ok_and(|canonical| *canonical == *text)
+    let canonical = content.iter().next().is_some()
+        && canonical_content(&content).is_ok_and(|canonical| *canonical == *text);
+    content.wipe();
+    canonical
 }

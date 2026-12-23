@@ -6,6 +6,7 @@
 use indexmap::IndexMap;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+use zeroize::Zeroize;
 
 /// Nesting of containers. A result schema may use 128 levels (`RESULT_JSON_MAX_DEPTH`), and it sits
 /// two levels deep in an offer. Other free-form JSON has no limit in TypeScript but the stack.
@@ -51,6 +52,13 @@ impl Object {
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Json)> {
         self.0.iter().map(|(key, value)| (key.as_str(), value))
+    }
+
+    pub(crate) fn wipe(self) {
+        for (mut key, value) in self.0 {
+            key.zeroize();
+            value.wipe();
+        }
     }
 
     /// Takes a field out and leaves the order of the others as it was.
@@ -100,6 +108,17 @@ impl Json {
         let mut out = String::new();
         self.write(&mut out);
         out
+    }
+
+    /// Drops the tree and overwrites its texts, for one that held a key or a secret. A `Drop`
+    /// would forbid callers to move a value out of a variant.
+    pub(crate) fn wipe(self) {
+        match self {
+            Self::String(mut text) => text.zeroize(),
+            Self::Array(items) => items.into_iter().for_each(Self::wipe),
+            Self::Object(object) => object.wipe(),
+            Self::Null | Self::Bool(_) | Self::Number(_) => {}
+        }
     }
 
     pub(crate) fn write(&self, out: &mut String) {
