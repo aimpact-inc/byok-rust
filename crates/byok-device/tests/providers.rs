@@ -367,6 +367,10 @@ fn a_key_is_in_no_file_and_in_no_text() {
     assert!(matches!(error, ProviderError::Entry(_)));
     texts.push(format!("{error} {error:?}"));
     for file in device.files() {
+        // Windows lets nobody read it while the lock is held, and nothing ever writes to it.
+        if file.ends_with(".byok-device.lock") {
+            continue;
+        }
         let bytes = fs::read(file).unwrap();
         texts.push(String::from_utf8(bytes).unwrap());
     }

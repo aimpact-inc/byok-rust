@@ -29,6 +29,8 @@ mod sqlite;
 mod sqlite_journal;
 #[cfg(feature = "sqlite")]
 mod sqlite_mailbox;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 #[cfg(feature = "files")]
 pub use file_blobs::FileBlobs;

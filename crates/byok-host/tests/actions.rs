@@ -110,7 +110,11 @@ impl Action for Send {
 }
 
 /// A card that shows how its action stands.
-struct Cards(SqliteStore);
+struct Cards {
+    store: SqliteStore,
+    /// So many ends cannot be written.
+    failing: AtomicU32,
+}
 
 fn card(expected: Option<u64>, body: String) -> RowChange {
     RowChange {
@@ -123,8 +127,13 @@ fn card(expected: Option<u64>, body: String) -> RowChange {
 }
 
 impl Cards {
+    fn new(store: SqliteStore) -> Self {
+        let failing = 0.into();
+        Self { store, failing }
+    }
+
     async fn shown(&self) -> Option<Versioned<String>> {
-        let row = self.0.load_row(&tenant(), "cards", "card-1").await;
+        let row = self.store.load_row(&tenant(), "cards", "card-1").await;
         row.unwrap()
     }
 }
@@ -138,6 +147,10 @@ impl Asker for Cards {
         ending: &Ending,
     ) -> Result<Vec<RowChange>, StoreError> {
         assert_eq!(request.key, "card-1");
+        let fails = |left: u32| left.checked_sub(1);
+        if self.failing.try_update(SeqCst, SeqCst, fails).is_ok() {
+            return Err(StoreError::Backend("no card".into()));
+        }
         let shown = self.shown().await.unwrap();
         assert_eq!(shown.value, "acting", "it ends once");
         Ok(vec![card(Some(shown.revision), format!("{ending:?}"))])
@@ -164,7 +177,7 @@ impl Host {
             registry: Arc::default(),
             store: Arc::new(store.clone()),
             environment: clock.clone(),
-            asker: Arc::new(Cards(store.clone())),
+            asker: Arc::new(Cards::new(store.clone())),
         };
         let mut host = Self {
             actions,
@@ -201,7 +214,7 @@ impl Host {
     }
 
     async fn shown(&self) -> String {
-        let shown = Cards(self.store.clone()).shown().await;
+        let shown = Cards::new(self.store.clone()).shown().await;
         shown.map_or(String::new(), |shown| shown.value)
     }
 
@@ -278,6 +291,72 @@ async fn an_end_that_nobody_finds_out_is_unknown_and_not_repeated() {
     let ended = Progress::Ended(Ending::Unknown);
     assert_eq!(host.start().await.unwrap(), ended);
     assert_eq!(host.sent(), 1);
+}
+
+#[tokio::test]
+async fn a_host_that_was_away_looks_more_than_once_before_it_gives_up() {
+    let host = Host::new(Line::Mute, 9);
+    host.start().await.unwrap();
+    host.clock.now.fetch_add(3 * GIVE_UP_MS, SeqCst);
+    // One look came with the start. The network is not there yet for the next eight.
+    for _ in 0..8 {
+        assert!(host.advance().await);
+        assert_eq!(host.shown().await, "acting");
+    }
+    assert!(host.advance().await);
+    assert!(host.shown().await.starts_with("Done"));
+
+    let host = Host::new(Line::Mute, u32::MAX);
+    host.start().await.unwrap();
+    host.clock.now.fetch_add(3 * GIVE_UP_MS, SeqCst);
+    let mut looks = 0;
+    while host.advance().await {
+        looks += 1;
+    }
+    assert_eq!((looks, host.shown().await.as_str()), (10, "Unknown"));
+}
+
+#[tokio::test]
+async fn a_host_that_always_looks_late_gives_up_too() {
+    let host = Host::new(Line::Mute, u32::MAX);
+    host.start().await.unwrap();
+    let mut looks = 1;
+    while let Some(wake) = host.actions.next_wake().await.unwrap() {
+        host.clock.now.store(wake + 11 * 60_000, SeqCst);
+        assert!(host.actions.advance().await.unwrap().is_empty());
+        looks += 1;
+        assert!(looks <= 150, "it never gives up");
+    }
+    assert!(host.clock.now() >= START + GIVE_UP_MS);
+    assert_eq!(host.shown().await, "Unknown");
+}
+
+#[tokio::test]
+async fn a_receipt_is_kept_while_its_asker_fails() {
+    let mut host = Host::new(Line::Good, 0);
+    host.actions.asker = Arc::new(Cards {
+        store: host.store.clone(),
+        failing: 3.into(),
+    });
+    let failed = host.start().await.unwrap_err();
+    assert_eq!(failed.to_string(), "no card");
+    let known = host.start().await.unwrap();
+    assert!(matches!(known, Progress::Ended(Ending::Done { .. })));
+    // Nobody could look any more, and nobody has to.
+    host.actions.registry = Arc::default();
+    for _ in 0..2 {
+        let wake = host.actions.next_wake().await.unwrap().unwrap();
+        assert!(wake > host.clock.now());
+        host.clock.now.store(wake, SeqCst);
+        let failed = host.actions.advance().await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(host.shown().await, "acting");
+    }
+    assert!(host.advance().await);
+    assert!(host.shown().await.starts_with("Done"));
+    assert!(!host.advance().await);
+    assert_eq!(host.sent(), 1);
+    assert!(host.clock.failures.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -508,7 +587,7 @@ async fn host() {
             stopping,
         }),
         environment: Arc::new(RealTime),
-        asker: Arc::new(Cards(store)),
+        asker: Arc::new(Cards::new(store)),
     };
     let started = actions.start(&tenant(), request, acting()).await;
     started.unwrap();
@@ -582,7 +661,7 @@ async fn kill_everywhere(mute: bool, first: Option<&str>) -> Vec<String> {
 /// The card and the receipt say the same, and it is what the other system says.
 async fn check(stage: &Path) -> String {
     let store = SqliteStore::open(&stage.join("store")).unwrap();
-    let shown = Cards(store.clone()).shown().await.unwrap().value;
+    let shown = Cards::new(store.clone()).shown().await.unwrap().value;
     let stored = store.load_action(&tenant(), "card-1").await;
     let stored = stored.unwrap().unwrap().value;
     let sent = fs::read_to_string(stage.join("system")).unwrap_or_default();

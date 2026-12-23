@@ -16,19 +16,27 @@ mod gateway_stage;
 mod real;
 mod stage;
 
-use byok_device::gateway::{Gateway, Limits};
+use byok_device::gateway::{Gateway, Limits, SubmitResult};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
+use byok_wire::v9::ResultSchema;
+use byok_wire::v9::json::Json;
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
-use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
+#[cfg(unix)]
+use real::processes;
+use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
@@ -50,41 +58,6 @@ impl Rig {
 
     async fn session(&self) -> Session {
         self.open(self.launch()).await.unwrap()
-    }
-}
-
-#[cfg(unix)]
-mod processes {
-    use std::process::Command;
-
-    fn lines(command: &mut Command) -> Vec<String> {
-        let output = command.output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines().map(|line| line.trim().to_owned()).collect()
-    }
-
-    impl super::Rig {
-        pub fn worker(&self) -> String {
-            let path = self.stage.path("byok-worker");
-            let found = lines(Command::new("pgrep").arg("-f").arg(path));
-            assert_eq!(found.len(), 1, "{found:?}");
-            found[0].clone()
-        }
-
-        pub fn agent_process(&self) -> String {
-            let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
-            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
-            children.into_iter().find(is_agent).unwrap()
-        }
-    }
-
-    pub fn args_and_env(pid: &str) -> String {
-        lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
-    }
-
-    pub fn kill(pid: &str) {
-        let status = Command::new("kill").args(["-9", pid]).status().unwrap();
-        assert!(status.success());
     }
 }
 
@@ -145,7 +118,9 @@ tests! {
     codex claude
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
+    tells_the_proxy_of_the_user_no_address
     calls_a_tool_of_the_gateway_while_it_has_the_grant
+    submits_a_result
     remembers_after_a_resume
     keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
@@ -202,6 +177,71 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     session.control.close().await.unwrap();
 }
 
+/// The device decides about these tools, so Claude Code does not. It still refuses everything else that
+/// the user did not allow, and what the user wants to be asked about.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real Claude Code in BYOK_TEST_CLAUDE"]
+async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
+    let rig = Rig::new(&CLAUDE);
+    for ask_first in [&[][..], &["mcp__host__ask"]] {
+        let mut launch = rig.launch();
+        let settings = json!({"permissions": {"allow": [], "ask": ask_first}});
+        let file = rig.stage.path("home/.claude/settings.json");
+        fs::write(file, settings.to_string()).unwrap();
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: rig.model.url(&format!("mcp/{CAPABILITY}")),
+        }];
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        let answered = text(&events).contains(TOOL_ANSWER);
+        assert_eq!(answered, ask_first.is_empty(), "{events:?}");
+        let file = rig.stage.path("workspace/file");
+        let order = format!("[[run touch {}]]", file.display());
+        let (events, end) = ask(&mut session, &order).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(!file.exists(), "{events:?}");
+        session.control.close().await.unwrap();
+    }
+}
+
+async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let (told, heard) = channel();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+            let _ = told.send(line);
+        }
+    });
+    let mut launch = rig.launch();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        for name in [name.into(), name.to_lowercase()] {
+            launch.env.insert(name.into(), address.clone().into());
+        }
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        launch.env.remove(OsStr::new(name));
+    }
+    launch.mcp_servers = vec![McpServer {
+        name: "host".into(),
+        url: rig.model.url(&format!("mcp/{CAPABILITY}")),
+    }];
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+    session.control.close().await.unwrap();
+    let heard: Vec<String> = heard.try_iter().collect();
+    assert!(
+        !heard.iter().any(|line| line.contains("127.0.0.1")),
+        "{heard:?}"
+    );
+}
+
 /// The resumed session has another address, and the same words about its tools (I12).
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
@@ -211,8 +251,11 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
     let mut session = rig.open(launch.clone()).await.unwrap();
-    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
-        let (events, end) = ask(&mut session, "[[ask]]").await;
+    for (order, told, failed) in [
+        ("[[ask nothing]]", ANSWER, false),
+        ("[[ask]]", REFUSAL, true),
+    ] {
+        let (events, end) = ask(&mut session, order).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(text(&events).contains(told), "{events:?}");
         let ended = events.iter().find_map(|event| match event {
@@ -251,6 +294,26 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
         let received = rig.model.received();
         assert!(!received.iter().any(|request| request.contains(secret)));
     }
+}
+
+/// Codex too, whose user wants to be asked about every tool that can do harm.
+async fn submits_a_result(rig: Rig) {
+    let mut launch = rig.launch();
+    let config = rig.stage.path("home/.codex/config.toml");
+    if let Ok(text) = fs::read_to_string(&config) {
+        fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+    }
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
+    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
+    let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
+    launch.mcp_servers = vec![serving.address().clone()];
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    let answer = "the outcome is accepted";
+    assert!(text(&events).contains(answer), "{events:?}");
+    session.control.close().await.unwrap();
 }
 
 async fn remembers_after_a_resume(rig: Rig) {
@@ -602,7 +665,10 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     session.control.close().await.unwrap();
     assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
     // The search finds what is there.
-    assert_eq!(rig.stage.files_with(OWN_KEY), ["home/.codex/auth.json"]);
+    assert_eq!(
+        rig.stage.files_with(real::OWN_KEY),
+        ["home/.codex/auth.json"]
+    );
 
     // Codex passes on what the provider says, and keeps it in its own files.
     let mut launch = rig.launch();

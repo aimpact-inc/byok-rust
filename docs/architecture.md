@@ -99,11 +99,21 @@ sequenceDiagram
 | 409 `cursor_too_old` | 停下 |
 | 409 `storage_entitlement_missing`、408、425、429、500 以外的 5xx、3xx、超时 | 暂时不可用。等 2 秒，逐次加倍到 64 秒；`Retry-After` 更长就按它等，最多一小时 |
 | 其他 4xx、500、读不懂的应答 | 可能是这批消息引起的，改成一条一条发 |
-| 只有 `conn.hello` 的请求得到 400、404 等 4xx，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备 |
+| 只有 `conn.hello` 的请求得到 400，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备。404 不算，正在部署的 Host 也会这样答 |
 
-身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。
+身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的收发文件和账本。
 
-数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
+换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
+
+- 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
+- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
+- Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾。
+
+加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
+
+数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。device root 里的目录都是 0700，root 本身别人能读时也一样。Windows 上权限来自所在目录，由调用方选只有本用户能读的目录，比如 `%LOCALAPPDATA%` 里的。
 
 ## 准入
 
@@ -167,6 +177,23 @@ sequenceDiagram
 
 吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
 
+条目里还有产品 id。`byok_device::identity::stored` 不加锁、不联系 Host 就能读出这些，所以设备运行时也能查看。
+
+## 命令行
+
+`byok-cli` 只把各部分装在一起，程序名是 `byok`。
+
+| 命令 | 做什么 |
+| --- | --- |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok status` | 显示本机记录的配对，不问 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+
+- 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
+- 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
+- 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
+- 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
+
 ## 内置 agent 的工具
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit` 和 `write`。它们移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样。`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。
@@ -228,9 +255,10 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
 
-- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里如果有它，现在还不会被换掉。
+- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
 - **定义只读一次。** 工具按名字排序，schema 一字不改。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；工具变了就报 `NotResumable`，要开新会话（I12）。
+- **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
 
@@ -246,7 +274,9 @@ runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问
 
 ### 任务的结果文档
 
-offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，它改好可以再交。收下一份以后不再改。
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`；其他工具则收到 `{}`，因为模型写了空文字时 Codex 会省掉它。
+
+合约名以 `bot-turn-outcome.` 开头的 offer，`SubmitResult::new` 一律拒绝：这类结果还有 schema 写不出的规则，设备现在没有，收下的结果可能到 Host 才被拒。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；没有结果，任务就是失败。
 
@@ -333,6 +363,8 @@ stateDiagram-v2
   Open --> Ended: 执行完，或查到了结果
   Open --> Open: 还查不到，过一会儿再查
   Open --> Ended: 24 小时都查不到，记为未知
+  Open --> Known: 结果知道了，提出方的行写不进去
+  Known --> Ended: 稍后写进去，不再查
   Ended --> [*]
 ```
 
@@ -340,13 +372,16 @@ stateDiagram-v2
 - `Action::run` 对一个键最多调用一次。回执丢了、超时了、进程被杀了，都改为调用只读的 `Action::find` 去查，不会重做。“已开始”提交之后、发出之前被杀，动作就没有执行，`find` 能确定时记为没有执行，由人决定要不要再来一次。
 - `find` 没找到不等于没发生，请求可能还在路上，所以拿不准就要答 `Unknown`。
 - 扩展拿到的 `Call::id` 在所有租户里唯一，可以当作对方系统的幂等键，或者写进新建的对象里，供 `find` 查找。
-- 回执和提出方的行（`Asker::ended`）在同一次提交里写入，所以卡片和回执不会说法不同。
-- 确认时记下 `Offered::contract`，它是名字、说明和 schema 的摘要。产品升级后含义变了，旧的确认就作废。
+- Host 停过一段时间再启动，至少还要查 10 次才放弃，前后 40 多分钟，因为刚开机时可能还没有网络。所以总时间可以超过 24 小时。定时器每次都晚 10 分钟以上的 Host 看起来一直刚回来，所以查满 100 次也算够了。
+- 回执和提出方的行（`Asker::ended`）在同一次提交里写入，所以卡片和回执不会说法不同。`Asker::ended` 报错时先单独存下回执，之后只重试写提出方的行。
+- 回执和 `NotDone` 的原因会经卡片给人看，也会回到模型那里，扩展不要在里面写内部信息。`Unknown` 的原因只进日志。
+- 确认时记下 `Offered::contract`，它是名字、说明、schema 和 connector 的摘要。产品升级后含义变了，旧的确认就作废。
 - 部署方在启动时和 `Actions::next_wake` 给出的时间调用 `Actions::advance`。几个进程共用一个库时，它们的时钟要对准：执行的期限和别人开始查的时间是同一个时刻。
 
 **连接**（`Connector`）通向另一个系统的账号。登录、保存和刷新凭据都归产品，Host 的库里只有连接的 id。
 
 - 一个 id 永远是同一个账号，换账号登录就是新的 id。动作记下确认时的连接，之后查结果也只用它，不会换成另一个账号。
-- 每次调用前都向 `Connector` 要一次凭据。连接收回后，下一次工具调用被拒绝，新的动作不会开始；已经发出的动作不中断，等连接恢复再查，最多等 24 小时。
-- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。只认 `Credential::new` 列出的原文，编码过的（例如 base64）认不出来，扩展自己不要写进文字。
+- 不需要 connector 的工具集和动作如果收到连接，直接拒绝，不会悄悄忽略。
+- 每次调用前都向 `Connector` 要一次凭据，动作最多等 30 秒。连接收回后，下一次工具调用被拒绝，新的动作不会开始；已经发出的动作不中断，等连接恢复再查，最多等 24 小时。
+- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。认得 `Credential::new` 列出的原文，它在 JSON、Rust 的 `{:?}` 和 URL 里转义后的样子，以及它在 base64 里的样子（7 个字节以上）。算过摘要或拆成几段的认不出来，扩展自己不要写进文字。
 - 读不到凭据时只说读不到（`Unavailable`），原因由 `Connector` 自己记，因为那段文字里可能有 Host 不认识的密钥。

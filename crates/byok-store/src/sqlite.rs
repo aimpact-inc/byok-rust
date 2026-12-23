@@ -151,7 +151,7 @@ CREATE INDEX waking_actions ON actions (wake, tenant, key) WHERE wake IS NOT NUL
 /// One file, one writer connection.
 #[derive(Clone, Debug)]
 pub(crate) struct Database {
-    connection: Arc<Mutex<Connection>>,
+    pub connection: Arc<Mutex<Connection>>,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -271,7 +271,7 @@ impl Database {
 /// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
-    database: Database,
+    pub(crate) database: Database,
     news: Listeners,
 }
 

@@ -11,6 +11,7 @@ publish.workspace = true
 files = ["dep:tokio"]
 postgres = ["dep:bytes", "dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres"]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
+testing = ["sqlite", "rusqlite/trace"]
 
 [dependencies]
 async-trait.workspace = true
@@ -25,9 +26,9 @@ tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
+byok-store = { path = ".", features = ["files", "postgres", "sqlite", "testing"] }
 log.workspace = true
-byok-store = { path = ".", features = ["files", "postgres", "sqlite"] }
-rusqlite = { workspace = true, features = ["trace"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
