@@ -30,6 +30,8 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// The longest frame without its length.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+// JSON writes one byte as six at most.
+const _: () = assert!(6 * crate::MAX_TOOL_TEXT < MAX_FRAME);
 
 /// How many [`ToDevice::Ask`] may wait for their [`ToWorker::Verdict`] at one time. The device ends a
 /// session that asks more.
