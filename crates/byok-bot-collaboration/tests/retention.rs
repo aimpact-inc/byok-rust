@@ -231,12 +231,13 @@ async fn past(bots: &Bots, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kill_at_any_write_of_a_clean_up_loses_nothing_that_was_not_due() {
-    const TEST: &str = "a_kill_at_any_write_of_a_clean_up_loses_nothing_that_was_not_due";
+async fn a_kill_at_any_commit_of_a_clean_up_loses_nothing_that_was_not_due() {
+    const TEST: &str = "a_kill_at_any_commit_of_a_clean_up_loses_nothing_that_was_not_due";
     const NOW: u64 = 1 + WEEK;
     if let Some(point) = testing::point() {
         let store = SqliteStore::open(Path::new(FILE)).unwrap();
-        testing::stop_at_write(&store, point);
+        testing::relax(&store);
+        testing::stop_at_commit(&store, point);
         return clean(&support::bots(Arc::new(store)), Keep::DEFAULT, NOW).await;
     }
     let prepared = TempDir::new().unwrap();
@@ -271,17 +272,17 @@ async fn a_kill_at_any_write_of_a_clean_up_loses_nothing_that_was_not_due() {
         let killed = testing::kill_at_write(TEST, dir.path(), point);
         // Each row is as it was or as it has to be.
         for (row, (old, new)) in dump(&path).iter().zip(before.iter().zip(&after)) {
-            assert!(row == old || row == new, "write {point}: {row}");
+            assert!(row == old || row == new, "commit {point}: {row}");
         }
         again(&path).await;
-        assert_eq!(dump(&path), after, "after write {point}");
+        assert_eq!(dump(&path), after, "after commit {point}");
         if !killed {
             break;
         }
         stopped += 1;
     }
     // Each of the six rows has a transaction of its own.
-    assert!(stopped > 6 * 2, "{stopped}");
+    assert_eq!(stopped, 6 * 2);
 }
 
 /// The cost of one page, and of a message that comes in between.
