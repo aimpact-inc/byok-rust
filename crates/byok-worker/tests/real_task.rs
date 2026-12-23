@@ -359,8 +359,6 @@ impl Agent {
 struct Scene {
     device: Device,
     env: BTreeMap<OsString, OsString>,
-    /// What `byok run` gets as its agent.
-    named: String,
     target: Value,
     coordinator: Coordinator,
     installation: InstallationId,
@@ -370,18 +368,22 @@ struct Scene {
 impl Scene {
     async fn new(agent: Agent) -> Self {
         let coordinator = Coordinator::start().await;
-        let (program, id, env, named) = match &agent {
+        let (program, id, env, executable) = match &agent {
             Agent::Scripted { stage, .. } => {
                 let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
-                (program, "scripted", stage.env(), "scripted".to_owned())
+                (program, "scripted", stage.env(), None)
             }
             Agent::Real(rig) => {
                 let (launch, id) = (rig.launch(), rig.agent.id);
-                let named = format!("{id}={}", launch.executable.unwrap().display());
-                (real::PROGRAM, id, launch.env, named)
+                (real::PROGRAM, id, launch.env, launch.executable)
             }
         };
         let device = Device::new(&agent.stage().0, program);
+        let mut config = format!("[[agents]]\nid = {id:?}\n");
+        if let Some(program) = executable {
+            config.push_str(&format!("program = {program:?}\n"));
+        }
+        fs::write(device.place.join("config.toml"), config).unwrap();
         let selection = match &agent {
             Agent::Real(rig) if rig.agent.needs_profile => {
                 let url = rig.model.url("");
@@ -404,14 +406,14 @@ impl Scene {
             target: json!({"lane": "harness", "harnessId": id, "selection": selection}),
             device,
             env,
-            named,
             coordinator,
             agent,
         }
     }
 
     fn start(&self) -> Started {
-        let run = ["run", "--agent", &self.named];
+        let config = self.device.place.join("config.toml");
+        let run = ["run", "--config", config.to_str().unwrap()];
         self.device.start(&self.env, &run)
     }
 

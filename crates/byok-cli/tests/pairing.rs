@@ -165,6 +165,45 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_config_file_answers_what_the_command_leaves_out() {
+    let (coordinator, machine) = (Coordinator::start().await, Machine::new());
+    let file = machine.path("config.toml");
+    let config = async |text: &str, arguments: &[&str], input: &str| {
+        fs::write(&file, text).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byok-with-files"));
+        command.env("BYOK_TEST_KEYS", machine.path("keys"));
+        command.arg("--config").arg(&file).args(arguments);
+        run(&mut command, input).await
+    };
+    let root = machine.path("root");
+    let place = |host: &str| format!("root = {root:?}\nhost = {host:?}\nproduct = {PRODUCT:?}\n");
+    let own = place(&coordinator.server);
+    let code = coordinator.host.code("a").await;
+    let paired = config(&own, &["pair"], &code).await;
+    assert_eq!(paired.exit, 0, "{}", paired.text);
+    assert_eq!(config(&own, &["status"], "").await.exit, 0);
+    let other_root = machine.path("other");
+    let other_root = ["status", "--root", other_root.to_str().unwrap()];
+    assert_eq!(config(&own, &other_root, "").await.exit, 3);
+
+    let other = config(&place("https://other.example"), &["run"], "").await;
+    assert_eq!(other.exit, 3, "{}", other.text);
+    assert!(other.text.contains("https://other.example"));
+    for (wrong, why) in [
+        ("rot = 'x'", "unknown field `rot`"),
+        ("product = ['sk-test-1111']\n", "line 1: "),
+        ("agents = 'sk-test-1111'", "a value has the wrong type"),
+        ("root = 'root'", "not an absolute path"),
+        ("agents = []", "names none"),
+    ] {
+        let refused = config(wrong, &["status"], "").await;
+        assert_eq!(refused.exit, 2, "{}", refused.text);
+        assert!(refused.text.contains(why), "{}", refused.text);
+        assert!(!refused.text.contains("sk-test"), "{}", refused.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     const KEY: &str = "sk-test-1111";
     let machine = Machine::new();

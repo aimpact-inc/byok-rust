@@ -1,5 +1,6 @@
 //! `byok run`: the device at work, until somebody stops it or the Host ends it.
 
+use crate::config::{Agent, Config};
 use crate::failure::{Exit, Failure};
 use crate::{pairing, runtime, say};
 use byok_device::admission::TaskAdmission;
@@ -47,13 +48,15 @@ const DELIVER_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) struct Run {
     /// An agent that may take tasks, with its program when it is not the one that you installed.
     /// Repeat it for more. A task that leaves the choice to this device gets the first one that can
-    /// do it. The default is every agent that byok knows
+    /// do it. The default is the list of the config file, and without one every agent that byok
+    /// knows
     #[arg(long = "agent", value_name = "ID[=PROGRAM]")]
-    agents: Vec<String>,
+    agents: Vec<Agent>,
 }
 
 pub(crate) fn run(
     options: &Run,
+    config: &Config,
     path: &Path,
     open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
@@ -65,6 +68,11 @@ pub(crate) fn run(
     let StoredPairing {
         origin, product_id, ..
     } = pairing;
+    config.check(&origin, &product_id)?;
+    let agents = match &options.agents[..] {
+        [] => config.agents.as_deref().unwrap_or_default(),
+        named => named,
+    };
     let device_name = DeviceName::new("byok")
         .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
     let settings = Settings {
@@ -82,7 +90,7 @@ pub(crate) fn run(
         worker: worker()?,
     };
     let runtime = runtime()?;
-    let result = runtime.block_on(work(options, parts));
+    let result = runtime.block_on(work(agents, parts));
     // A call that blocks may be left when the device could not stop in time.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result.map(|()| "Stopped.\n".to_owned())
@@ -131,7 +139,7 @@ fn worker() -> Result<PathBuf, Failure> {
     Ok(program)
 }
 
-async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
+async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
     let Parts {
         identity,
         providers,
@@ -161,7 +169,7 @@ async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
         () = stop.next() => return Ok(()),
     }
     // It starts workers, so it is not dropped when somebody asks to stop.
-    let mut beginning = pin!(begin(options, homes, &path, worker, identity, providers));
+    let mut beginning = pin!(begin(agents, homes, &path, worker, identity, providers));
     let mut is_asked = false;
     let mut running = loop {
         tokio::select! {
@@ -217,7 +225,7 @@ async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
 }
 
 async fn begin(
-    options: &Run,
+    agents: &[Agent],
     homes: Homes,
     path: &Path,
     worker: PathBuf,
@@ -228,7 +236,7 @@ async fn begin(
     let env = environment::of_agents(std::env::vars_os());
     let workers = homes.workers(worker);
     let known = workers.runtimes(env.clone()).await.map_err(failed)?;
-    let candidates = candidates(known, &options.agents)?;
+    let candidates = candidates(known, agents)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
     let runtimes = Runtimes::new(candidates, providers);
     let scan = runtimes
@@ -238,6 +246,13 @@ async fn begin(
     for agent in &scan.unavailable {
         let (id, cause) = (agent.id.as_str(), agent.cause.as_str());
         say(format!("{id} is not available: {cause}"));
+        if cause == "not_installed" {
+            // Whoever starts byok for a person may have set up less than the shell of that person.
+            say(format!(
+                "byok looked for {id} in its own PATH, so extend that, or name the program with \
+                 --agent {id}=PROGRAM or in the config file"
+            ));
+        }
     }
     let version = env!("CARGO_PKG_VERSION");
     let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
@@ -302,7 +317,7 @@ fn id(candidate: &Candidate) -> &str {
 }
 
 /// The `known` runtimes, or those that `named` says, in its order.
-fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candidate>, Failure> {
+fn candidates(known: Vec<WorkerRuntime>, named: &[Agent]) -> Result<Vec<Candidate>, Failure> {
     let known = known.into_iter().map(|runtime| Candidate {
         runtime: Arc::new(runtime),
         executable: None,
@@ -311,20 +326,15 @@ fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candida
     if named.is_empty() {
         return Ok(known);
     }
-    let of_name = |named: &String| {
-        let (name, program) = match named.split_once('=') {
-            Some((name, program)) => (name, Some(program)),
-            None => (named.as_str(), None),
-        };
-        let Some(candidate) = known.iter().find(|candidate| id(candidate) == name) else {
+    let of_name = |named: &Agent| {
+        let Some(candidate) = known.iter().find(|candidate| id(candidate) == named.id) else {
             let names: Vec<_> = known.iter().map(id).collect();
-            let why = format!("byok knows no agent `{name}`, only {}", names.join(", "));
+            let (name, names) = (&named.id, names.join(", "));
+            let why = format!("byok knows no agent `{name}`, only {names}");
             return Err(Failure::new(Exit::Usage, why));
         };
-        let program = program.map(std::path::absolute).transpose();
         Ok(Candidate {
-            executable: program
-                .map_err(|error| Failure::new(Exit::Usage, format!("--agent {name}: {error}")))?,
+            executable: named.program.clone(),
             ..candidate.clone()
         })
     };
@@ -334,7 +344,7 @@ fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candida
         .collect::<Result<Vec<_>, Failure>>()?;
     let mut seen = BTreeSet::new();
     if let Some(twice) = chosen.iter().find(|candidate| !seen.insert(id(candidate))) {
-        let why = format!("--agent names `{}` twice", id(twice));
+        let why = format!("the agent `{}` is named twice", id(twice));
         return Err(Failure::new(Exit::Usage, why));
     }
     Ok(chosen)

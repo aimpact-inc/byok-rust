@@ -1,5 +1,6 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
+use crate::config::Config;
 use crate::failure::{Exit, Failure};
 use crate::{has_root, runtime, secret};
 use byok_device::connection::remove_all_files;
@@ -13,12 +14,13 @@ use std::path::Path;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Pair {
-    /// The address of the Host, such as https://host.example
+    /// The address of the Host, such as https://host.example. The default is `host` of the config
+    /// file
     #[arg(value_name = "HOST URL")]
-    host: String,
-    /// The id of the product, as its Host knows it
+    host: Option<String>,
+    /// The id of the product, as its Host knows it. The default is `product` of the config file
     #[arg(long, value_name = "ID")]
-    product: String,
+    product: Option<String>,
     /// What the Host calls this device. The default is the name of this machine
     #[arg(long)]
     name: Option<String>,
@@ -29,6 +31,7 @@ pub(crate) struct Pair {
 
 pub(crate) fn pair(
     options: Pair,
+    config: &Config,
     root: &Path,
     secrets: Box<dyn Secrets>,
 ) -> Result<String, Failure> {
@@ -38,9 +41,12 @@ pub(crate) fn pair(
     };
     let device_name = DeviceName::new(name)
         .map_err(|error| Failure::new(Exit::Usage, format!("the name of the device: {error}")))?;
+    let missing = |what| Failure::new(Exit::Usage, format!("{what} is missing"));
+    let host = options.host.or_else(|| config.host.clone());
+    let product = options.product.or_else(|| config.product.clone());
     let settings = Settings {
-        server_url: options.host,
-        product_id: options.product,
+        server_url: host.ok_or_else(|| missing("the address of the Host"))?,
+        product_id: product.ok_or_else(|| missing("--product"))?,
         device_name,
     };
     // Before the question, so that nobody types a code for nothing.
