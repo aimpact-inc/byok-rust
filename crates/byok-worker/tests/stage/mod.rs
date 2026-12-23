@@ -70,6 +70,8 @@ impl Stage {
         file.lock().unwrap();
         std::mem::forget(file);
         let mut seen: Vec<String> = std::env::vars_os()
+            // Every macOS program that links CoreFoundation sets this for itself.
+            .filter(|(name, _)| name != "__CF_USER_TEXT_ENCODING")
             .map(|(name, value)| format!("{name:?}={value:?}"))
             .collect();
         seen.sort();
