@@ -178,8 +178,10 @@ impl Device {
             .open(self.place.join("log"));
         let log = log.unwrap();
         command.env_clear();
-        // Windows opens no socket without it.
-        command.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
+        // Windows opens no socket without the first, and keeps the name of the machine in the second.
+        for name in ["SystemRoot", "COMPUTERNAME"] {
+            command.envs(std::env::var_os(name).map(|value| (name, value)));
+        }
         command
             .env("HOME", &self.place)
             .envs(env)
