@@ -27,7 +27,9 @@ use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
 use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
-use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
+#[cfg(unix)]
+use real::processes;
+use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::ffi::OsStr;
@@ -57,41 +59,6 @@ impl Rig {
 
     async fn session(&self) -> Session {
         self.open(self.launch()).await.unwrap()
-    }
-}
-
-#[cfg(unix)]
-mod processes {
-    use std::process::Command;
-
-    fn lines(command: &mut Command) -> Vec<String> {
-        let output = command.output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines().map(|line| line.trim().to_owned()).collect()
-    }
-
-    impl super::Rig {
-        pub fn worker(&self) -> String {
-            let path = self.stage.path("byok-worker");
-            let found = lines(Command::new("pgrep").arg("-f").arg(path));
-            assert_eq!(found.len(), 1, "{found:?}");
-            found[0].clone()
-        }
-
-        pub fn agent_process(&self) -> String {
-            let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
-            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
-            children.into_iter().find(is_agent).unwrap()
-        }
-    }
-
-    pub fn args_and_env(pid: &str) -> String {
-        lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
-    }
-
-    pub fn kill(pid: &str) {
-        let status = Command::new("kill").args(["-9", pid]).status().unwrap();
-        assert!(status.success());
     }
 }
 
@@ -285,8 +252,11 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
     let mut session = rig.open(launch.clone()).await.unwrap();
-    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
-        let (events, end) = ask(&mut session, "[[ask]]").await;
+    for (order, told, failed) in [
+        ("[[ask nothing]]", ANSWER, false),
+        ("[[ask]]", REFUSAL, true),
+    ] {
+        let (events, end) = ask(&mut session, order).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(text(&events).contains(told), "{events:?}");
         let ended = events.iter().find_map(|event| match event {
@@ -698,7 +668,10 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     session.control.close().await.unwrap();
     assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
     // The search finds what is there.
-    assert_eq!(rig.stage.files_with(OWN_KEY), ["home/.codex/auth.json"]);
+    assert_eq!(
+        rig.stage.files_with(real::OWN_KEY),
+        ["home/.codex/auth.json"]
+    );
 
     // Codex passes on what the provider says, and keeps it in its own files.
     let mut launch = rig.launch();
