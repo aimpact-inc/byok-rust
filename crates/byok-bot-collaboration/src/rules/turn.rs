@@ -1,4 +1,4 @@
-use super::{Refusal, Refused};
+use super::{Quote, Refusal, Refused};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,13 @@ pub enum Source {
         thread: ThreadId,
         turn: TurnId,
         request: String,
+    },
+    /// Something that was said elsewhere. The owner passed it on when the turn is its own root, and
+    /// the main thread of the Bot otherwise.
+    Forward {
+        quote: Quote,
+        /// Words of whoever passed it on. They weigh no more than the turn.
+        note: Option<String>,
     },
     /// A question of the Bot has its answer: see the [`QuestionEnd`](super::QuestionEnd).
     Answer { question: QuestionId },

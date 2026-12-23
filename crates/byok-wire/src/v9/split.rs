@@ -96,6 +96,9 @@ impl Payload {
     /// How a task that seals its output sends this message. `None` when it must not: an artifact,
     /// because this version gives it no id to bind, and every message with content that has no sealed
     /// form for a task output.
+    ///
+    /// It is for a task that seals no `memory-projection`: that category would also move the evidence of
+    /// the memory, which stays in plain here. A device has to decline such an offer.
     pub fn into_output(self) -> Option<Output> {
         let message_type = self.message_type();
         if matches!(

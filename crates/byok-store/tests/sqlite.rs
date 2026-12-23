@@ -142,6 +142,14 @@ async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
     contract::devices::revocation_survives_reopen(async || open(&dir)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_misses_no_message_of_concurrent_writers() {
+    let dir = TempDir::new().unwrap();
+    // Several connections to one file can wait for its lock until they give up.
+    let store = open(&dir);
+    contract::runs::one_stream(async || store.clone()).await;
+}
+
 #[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();

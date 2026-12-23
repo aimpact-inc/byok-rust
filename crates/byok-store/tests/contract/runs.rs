@@ -26,7 +26,7 @@ fn attempt(id: &str) -> AttemptId {
     AttemptId::new(id).unwrap()
 }
 
-fn submission(id: &str) -> Submission {
+pub fn submission(id: &str) -> Submission {
     Submission {
         id: run_id(id),
         installation: installation(),
@@ -699,4 +699,47 @@ pub async fn one_moment<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     }
     done.store(true, Ordering::Relaxed);
     assert!(reads.await.unwrap() > RUNS);
+}
+
+/// Many processes work for one installation at once, each on a queue of its own. A reader that goes
+/// on after the last message it saw must not miss one.
+pub async fn one_stream<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    const WRITERS: usize = 8;
+    const RUNS: usize = 10;
+    let reader = open().await;
+    register(&reader, &tenant("a"), &installation()).await;
+    let mut writers = JoinSet::new();
+    for writer in 0..WRITERS {
+        let store = open().await;
+        writers.spawn(async move {
+            for number in 0..RUNS {
+                let mut submission = submission(&format!("r{writer}-{number}"));
+                submission.agent = AgentId::new(format!("agent-{writer}")).unwrap();
+                let first = attempt(&format!("{}.1", submission.id));
+                submit(&store, &tenant("a"), submission, "".into(), 0)
+                    .await
+                    .unwrap();
+                for command in [claim("codex"), complete()] {
+                    report(&store, &tenant("a"), &first, command, 1)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+    }
+    let (mut seen, mut last) = (0, 0);
+    while seen < WRITERS * RUNS {
+        let writing = !writers.is_empty();
+        while writers.try_join_next().is_some_and(|end| end.is_ok()) {}
+        let page = reader
+            .deliveries(&tenant("a"), &installation(), last, 100)
+            .await
+            .unwrap();
+        assert!(writing || !page.is_empty(), "{seen} messages, then none");
+        for delivery in page {
+            assert_eq!(delivery.seq, last + 1);
+            (last, seen) = (delivery.seq, seen + 1);
+        }
+    }
+    writers.join_all().await;
 }
