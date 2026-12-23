@@ -7,14 +7,15 @@ mod register;
 mod support;
 
 use async_trait::async_trait;
-use byok_host::runs::{Refused, Runs, Work};
+use byok_host::runs::{Added, Join, Refused, Runs, Step, Work};
 use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
-use byok_kernel::run::{Home, Retry};
+use byok_kernel::run::{Change, Home, Retry};
 use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version, read};
-use byok_store::runs::{RunError, RunStore as _};
+use byok_store::runs::{JoinError, RunError, RunStore as _};
 use byok_store::{FileBlobs, SqliteStore, blob_rows, testing};
 use serde_json::json;
+use std::convert::Infallible;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -287,6 +288,33 @@ async fn whoever_names_or_stores_a_blob_during_its_removal_has_it_or_hears_of_it
     }
 }
 
+/// A clean-up between the look at the blob of a run and the commit of the run.
+struct Cleaning<'a>(&'a Host);
+
+#[async_trait]
+impl Join for Cleaning<'_> {
+    type Refusal = Infallible;
+
+    async fn join(&self, _: &Change) -> Result<Added, JoinError<Infallible>> {
+        self.0.clean(DAY).await;
+        Ok(Added::default())
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_saw_its_blob_before_the_removal_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir).await;
+    host.put(b"content", 0).await;
+    let step = Step::Submit(Box::new(work("run", b"content")));
+    let submitted = host.runs.apply(&owner(), step, DAY, &Cleaning(&host)).await;
+    assert!(matches!(
+        submitted,
+        Err(RunError::JoinRefused(Refused::Blob(_)))
+    ));
+    assert!(host.is_gone(b"content").await);
+}
+
 #[tokio::test]
 async fn a_clean_up_during_an_upload_leaves_the_upload_whole() {
     let dir = TempDir::new().unwrap();
@@ -357,10 +385,18 @@ async fn a_kill_at_any_write_loses_no_blob_that_a_run_names() {
         let host = Host::open(dir.path());
         testing::relax(&host.store);
         let named = [("again", &b"again"[..]), ("new", b"new")];
+        let mut exist = Vec::new();
         for (run, content) in runs.into_iter().chain(named) {
             let request = host.store.request(&owner(), &run_id(run)).await.unwrap();
+            exist.push(request.is_some());
             let whole = host.is_whole(content).await;
             assert!(request.is_none() || whole, "write {point}: {run}");
+        }
+        // Whatever the dead process left without a name goes in the end.
+        host.clean(3 * WEEK).await;
+        for ((run, content), exists) in named.into_iter().zip(&exist[runs.len()..]) {
+            let left = (host.is_whole(content).await, host.is_gone(content).await);
+            assert_eq!(left, (*exists, !exists), "write {point}: {run}");
         }
         day(&host).await;
         for (content, stays) in [
