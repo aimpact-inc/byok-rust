@@ -127,6 +127,17 @@ const DIFFERENCES: &[Difference] = &[
               authority of the turn that asked.",
     },
     Difference {
+        rule: "settleCardRun",
+        results: &[
+            (1, "unknown: deadline", "done: {\"sent\":true}"),
+            (1, "unknown: deadline", "unknown, then done"),
+            (1, "unknown: cancelled", "unknown, then done"),
+            (1, "unknown: restart", "unknown, then done"),
+        ],
+        why: "Intended (owner, 2026-12-23): what somebody learns about an action is never too late. \
+              It ends a card that still waits for it, and an unknown end takes it once.",
+    },
+    Difference {
         rule: "admitDeviceSlot",
         results: &[(
             1,
@@ -163,7 +174,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 687);
+    assert_eq!(matches, 683);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -1550,7 +1561,15 @@ fn say_end(ending: &CardEnding) -> String {
             ActionOutcome::Done { result } => format!("done: {}", result.as_ref().unwrap()),
             ActionOutcome::Failed { error } => format!("failed: {error}"),
             ActionOutcome::NotRun { why } => format!("not run: {}", word(json!(why))),
-            ActionOutcome::Unknown { why } => match why {
+            ActionOutcome::Unknown {
+                later:
+                    Later::Learned {
+                        report: ActionReport::Done { .. },
+                        ..
+                    },
+                ..
+            } => "unknown, then done".into(),
+            ActionOutcome::Unknown { why, .. } => match why {
                 Lost::HostRestarted => "unknown: restart".into(),
                 why => format!("unknown: {}", word(json!(why))),
             },
@@ -1575,11 +1594,15 @@ impl Asked {
                 "authority": turn["authority"], "owner": "owner" },
             "proposal": { "proposal": "action", "summary": action["summary"],
                 "draft": action["draft"].to_string(),
+                "target": Target::NoAccount,
                 "kind": { "action": action["action"], "contract": "1", "repeatable": true } } });
         let approval = json!({ "by": "owner", "at": 0 });
         let ending = match say(card).split(':').next().unwrap() {
             "pending" | "acting until" => None,
             ended @ ("rejected" | "expired") => Some(json!({ "ending": ended })),
+            "unknown" => Some(json!({ "ending": "approved", "approval": approval,
+                "outcome": { "outcome": "unknown", "why": "deadline",
+                    "later": { "later": "open" } } })),
             _ if card["result"].is_null() && card["error"].is_null() => None,
             _ => Some(json!({ "ending": "approved", "approval": approval,
                 "outcome": { "outcome": "done", "result": "" } })),
@@ -1683,13 +1706,7 @@ fn cards(case: &Value) -> (String, String) {
             "done" | "failed" | "unknown" | "not run" => {
                 open["run"] = json!({ "deadlineAt": u64::MAX });
                 let report = report(card);
-                (
-                    OnCard::End {
-                        claim: claim(),
-                        report,
-                    },
-                    1000,
-                )
+                (OnCard::End { report, end: None }, 1000)
             }
             _ => {
                 here.push(String::new());
@@ -1722,6 +1739,7 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         "authority": "owner", "ordinal": 1, "conclusion": "succeeded" });
     state["cards"][text(&card["id"])] = card.clone();
     let asked = Asked::new(&state, card);
+    let end = asked.end.as_ref();
     let after = &case["after"]["card"];
     let active = bot(Standing::Active);
     let outcome = match text(&case["rule"]) {
@@ -1740,11 +1758,11 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         }
         "endCardRun" => {
             assert_eq!(args[0], "restart");
-            let report = ActionReport::HostRestarted;
+            let why = Gone::HostRestarted;
             asked.ask(
-                OnCard::End {
+                OnCard::Lose {
                     claim: claim(),
-                    report,
+                    why,
                 },
                 0,
             )
@@ -1760,28 +1778,19 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         }
         "settleCardCall" => {
             let report = report(after);
-            asked.ask(
-                OnCard::End {
-                    claim: claim(),
-                    report,
-                },
-                0,
-            )
+            asked.ask(OnCard::End { report, end }, 0)
         }
         _ => {
             let report = report(&args[0]);
-            asked.ask(
-                OnCard::End {
-                    claim: claim(),
-                    report,
-                },
-                number(&args[1]),
-            )
+            asked.ask(OnCard::End { report, end }, number(&args[1]))
         }
     };
     let here = match outcome {
         Err(Refusal::CardNotReady) => say(card),
-        outcome => asked.after(&outcome.unwrap()).0.unwrap(),
+        outcome => asked
+            .after(&outcome.unwrap())
+            .0
+            .unwrap_or_else(|| say(card)),
     };
     Ok((say(after), here))
 }
@@ -1854,15 +1863,15 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         let step = json!({ "step": "acting", "claim": "claim", "until": 1, "approval": { "by": "owner", "at": 0 } });
         let ask = json!({ "ask": "card", "card": "c", "step": step });
         let card = json!({ "id": "c", "about": about, "digest": "", "proposal": {
-            "proposal": "action", "summary": "", "draft": "{}",
+            "proposal": "action", "summary": "", "draft": "{}", "target": Target::NoAccount,
             "kind": { "action": "a", "contract": "1", "repeatable": false } } });
         let command = Command::Card {
             thread: &with_asks(row, &[ask]),
             card: &serde_json::from_value(card).unwrap(),
             new: turn_id(id),
             step: OnCard::End {
-                claim: claim(),
                 report: ActionReport::Done { result: None },
+                end: None,
             },
         };
         decide(command, 0)
@@ -2108,6 +2117,7 @@ fn ask(case: &Value) -> (String, String) {
             digest: "digest".into(),
             action: Action {
                 kind: kind(&action["action"]),
+                target: Target::NoAccount,
                 summary: text(&action["summary"]).to_owned(),
                 draft: action["draft"].to_string(),
             },
@@ -2119,6 +2129,7 @@ fn ask(case: &Value) -> (String, String) {
             id: CardId::new("rule").unwrap(),
             digest: "digest".into(),
             kind: kind(&proposal["action"]),
+            target: Target::NoAccount,
             reason: text(&proposal["reason"]).to_owned(),
         });
     }
@@ -2130,7 +2141,8 @@ fn ask(case: &Value) -> (String, String) {
             &proposal["action"],
         ];
         for action in actions.into_iter().filter(|action| !action.is_null()) {
-            let row = json!({ "owner": owner(), "scope": "all", "action": action, "allowed": "1", "changed_at": 0 });
+            let row = json!({ "owner": owner(), "scope": "all", "action": action, "allowed": "1",
+                "target": Target::NoAccount, "changed_at": 0 });
             rules.push(serde_json::from_value(row).unwrap());
         }
     }
