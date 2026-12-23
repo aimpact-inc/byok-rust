@@ -136,7 +136,7 @@ impl Rig {
 
     fn serve(&self) -> Serving {
         let shelf = self.shelf(&["wait", "echo", "long", "fail"], SCHEMA);
-        let serving = self.gateway.serve(shelf, self.grants.clone(), None);
+        let serving = self.gateway.serve(shelf, self.grants.clone());
         serving.unwrap()
     }
 
@@ -325,12 +325,13 @@ async fn a_call_ends_when_nobody_waits_for_it() {
 #[tokio::test]
 async fn the_model_always_reads_the_same_about_the_tools() {
     let rig = Rig::new(Limits::default()).await;
-    let serve = |names: &[&'static str], schema, began_with| {
+    let serve = |names: &[&'static str], schema| {
         let shelf = rig.shelf(names, schema);
-        rig.gateway.serve(shelf, rig.grants.clone(), began_with)
+        rig.gateway.serve(shelf, rig.grants.clone())
     };
-    let first = serve(&["wait", "echo"], SCHEMA, None).unwrap();
-    let again = serve(&["echo", "wait"], SCHEMA, Some(first.digest())).unwrap();
+    let first = serve(&["wait", "echo"], SCHEMA).unwrap();
+    let again = serve(&["echo", "wait"], SCHEMA).unwrap();
+    assert_eq!(first.digest(), again.digest());
     let mut lists = Vec::new();
     for serving in [&first, &again, &first] {
         let agent = Agent::connect(serving).await;
@@ -349,8 +350,8 @@ async fn the_model_always_reads_the_same_about_the_tools() {
         (&["echo"][..], SCHEMA),
         (&["echo", "wait"], r#"{"type":"object"}"#),
     ] {
-        let refused = serve(names, schema, Some(first.digest())).unwrap_err();
-        assert!(matches!(refused, OpenError::NotResumable(_)), "{refused}");
+        let changed = serve(names, schema).unwrap();
+        assert_ne!(first.digest(), changed.digest());
     }
     for names in [&["echo", "echo"][..], &["a tool"], &[""], &["x"; 65]] {
         let name = names.join("");
@@ -359,7 +360,7 @@ async fn the_model_always_reads_the_same_about_the_tools() {
         } else {
             names.to_vec()
         };
-        let refused = serve(&names, SCHEMA, None).unwrap_err();
+        let refused = serve(&names, SCHEMA).unwrap_err();
         assert!(matches!(refused, OpenError::Failed(_)), "{refused}");
     }
 }
@@ -471,7 +472,7 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
     };
     let submit = Arc::new(submitted(SUBMITTED));
-    let serving = gateway.serve(submit.clone(), submit.clone(), None);
+    let serving = gateway.serve(submit.clone(), submit.clone());
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
     let (_, list) = agent.ask(1, "tools/list", json!({})).await;
@@ -534,7 +535,7 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         (Some(long), Some(StatusCode::PAYLOAD_TOO_LARGE)),
     ] {
         let submit = Arc::new(submitted(r#"{"type":"object"}"#));
-        let serving = gateway.serve(submit.clone(), submit.clone(), None);
+        let serving = gateway.serve(submit.clone(), submit.clone());
         let serving = serving.unwrap();
         let agent = Agent::connect(&serving).await;
         agent.ask(1, "tools/list", json!({})).await;

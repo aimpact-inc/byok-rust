@@ -8,7 +8,7 @@ use super::events::{ingress, offer_id};
 use super::live::Step;
 use super::{App, secret};
 use crate::runs::NotKept;
-use byok_kernel::attempt::{Attempt, Command, Refusal, Report};
+use byok_kernel::attempt::{Attempt, Command, Decision, Refusal, Report};
 use byok_kernel::run;
 use byok_kernel::{AttemptId, Digest, Executor};
 use byok_store::Applied;
@@ -86,7 +86,7 @@ impl From<NotKept> for Unapplied {
         match error {
             NotKept::Refused(refusal) => refusal.into(),
             NotKept::IdReused => Self::Rejected(RefusalReason::StateConflict),
-            NotKept::TooMany => Self::Rejected(RefusalReason::LimitExceeded),
+            NotKept::TooMuch => Self::Rejected(RefusalReason::LimitExceeded),
             // Also for a blob that another device made.
             NotKept::Blob(_) => Self::Rejected(RefusalReason::NotPermitted),
             NotKept::Store(error) => Self::Stopped(internal(error)),
@@ -280,7 +280,14 @@ impl App {
         reported: Reported<'_>,
         said: &Payload,
     ) -> Result<Received, Unapplied> {
-        let offer = self.offer(&device.tenant, attempt.id()).await?;
+        let offer = self.runs.offer(&device.tenant, attempt.id()).await;
+        let Some(offer) = offer.map_err(internal)? else {
+            // The run ended long ago, and what this would be compared with is forgotten.
+            return match attempt.decide(reported.command)? {
+                Decision::Replay => Ok(Received::Report(Applied::Replayed)),
+                Decision::Commit { .. } => Err(RefusalReason::StateConflict.into()),
+            };
+        };
         let terms = offer.terms();
         let admitted = match (&terms.target, reported.executor) {
             (ExecutionTarget::Harness(target), Some(executor)) => target.harness_id == executor.id,

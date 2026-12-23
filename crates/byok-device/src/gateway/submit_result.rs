@@ -7,8 +7,9 @@ use byok_wire::v9::ResultContract;
 use byok_wire::v9::json::Json;
 use byok_wire::v9::terminal::ResultDocument;
 use serde_json::value::RawValue;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::task::spawn_blocking;
+use zeroize::Zeroizing;
 
 const SERVER: &str = "byokagentresult";
 const TOOL: &str = "submit_result";
@@ -25,6 +26,7 @@ pub struct SubmitResult {
     contract: Arc<ResultContract>,
     state: Mutex<State>,
     grant: (GrantHolder, Grant),
+    secrets: OnceLock<Vec<Zeroizing<String>>>,
 }
 
 #[derive(Debug)]
@@ -44,7 +46,29 @@ impl SubmitResult {
             contract: Arc::new(contract),
             state: Mutex::new(State::NotCalled),
             grant: Grant::new(),
+            secrets: OnceLock::new(),
         }
+    }
+
+    /// Refuses every result that contains one of these. The result goes to the Host, and the worker,
+    /// which keeps secrets out of everything else, never sees it. Call it before the agent starts.
+    pub fn keep_back<'a>(&self, secrets: impl Iterator<Item = &'a str>) {
+        let secrets = secrets.filter(|secret| !secret.is_empty());
+        // As a text of the result has it.
+        let written = secrets.map(|secret| {
+            let Ok(text) = serde_json::to_string(secret) else {
+                unreachable!("a text is always JSON")
+            };
+            let text = Zeroizing::new(text);
+            Zeroizing::new(text[1..text.len() - 1].to_owned())
+        });
+        let _ = self.secrets.set(written.collect());
+    }
+
+    fn has_secret(&self, result: &ResultDocument) -> bool {
+        let text = result.json().to_text();
+        let mut secrets = self.secrets.get().into_iter().flatten();
+        secrets.any(|secret| text.contains(secret.as_str()))
     }
 
     /// What the task has to report when its turn has completed. An agent that had nothing to submit
@@ -103,6 +127,13 @@ impl Tools for SubmitResult {
         // It can take long.
         let result = spawn_blocking(move || admit(&contract, &arguments)).await;
         let result = result.unwrap_or_else(|error| Err(error.to_string()));
+        let result = match result {
+            Ok(result) if self.has_secret(&result) => Err(
+                "it contains the provider key or the address of this server. Submit it without them"
+                    .into(),
+            ),
+            result => result,
+        };
         let mut state = self.state();
         match (&*state, result) {
             // Equal, but perhaps in another order: the bytes of the first one stay.

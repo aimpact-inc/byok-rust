@@ -27,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 6,
+    version: 7,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -40,9 +40,11 @@ CREATE TABLE mailbox (
     tenant       TEXT    NOT NULL,
     installation TEXT    NOT NULL,
     seq          INTEGER NOT NULL,
+    attempt      TEXT    NOT NULL,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, installation, seq)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX messages_of_attempts ON mailbox (tenant, attempt);
 CREATE TABLE runs (
     tenant       TEXT    NOT NULL,
     id           TEXT    NOT NULL,
@@ -51,12 +53,14 @@ CREATE TABLE runs (
     lane         TEXT    NOT NULL,
     queued_at    INTEGER,
     wake         INTEGER,
+    ended        INTEGER,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, id)
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX queued_runs ON runs (tenant, installation, agent, lane, queued_at)
     WHERE queued_at IS NOT NULL;
 CREATE INDEX waking_runs ON runs (wake, tenant, id) WHERE wake IS NOT NULL;
+CREATE INDEX ended_runs ON runs (ended, tenant, id) WHERE ended IS NOT NULL;
 CREATE TABLE requests (
     tenant TEXT NOT NULL,
     run    TEXT NOT NULL,
@@ -357,8 +361,15 @@ fn deliver(
             |row| row.get(0),
         )?;
         transaction.execute(
-            "INSERT INTO mailbox (tenant, installation, seq, body) VALUES (?1, ?2, ?3, ?4)",
-            params![tenant, installation, seq, serde_json::to_string(message)?],
+            "INSERT INTO mailbox (tenant, installation, seq, attempt, body)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                tenant,
+                installation,
+                seq,
+                message.attempt().as_str(),
+                serde_json::to_string(message)?
+            ],
         )?;
     }
     Ok(())
@@ -416,6 +427,23 @@ impl AttemptStore for SqliteStore {
                     })
                 })
                 .collect()
+            })
+            .await
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let (tenant, installation) = (tenant.clone(), installation.clone());
+        self.database
+            .run(move |connection| {
+                let sql = "SELECT last_seq FROM streams WHERE tenant = ?1 AND installation = ?2";
+                let mut statement = connection.prepare_cached(sql)?;
+                let names = [tenant.as_str(), installation.as_str()];
+                let last = statement.query_row(names, |row| row.get(0)).optional()?;
+                Ok(last.unwrap_or(0))
             })
             .await
     }

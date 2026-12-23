@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_device::blobs::{BlobError, Upload};
 use byok_device::connection::Speaker;
 use byok_device::executions::{
     Declined, Executions, MESSAGE_REFUSED, RESULT_NOT_SUBMITTED, Refusal, Work,
@@ -17,11 +18,11 @@ use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
-use byok_wire::v9::common::{ClientVersion, RuntimeUnavailableCause};
+use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse,
@@ -44,6 +45,8 @@ const SUBMIT: &str = "submit ";
 /// The begin of a prompt whose rest the agent sends as its message.
 const SEND: &str = "send ";
 const SEND_TOOL: &str = "send_agent_message";
+/// The provider key of every task. JSON writes it in another way.
+const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
@@ -51,6 +54,7 @@ const ABSENT: &str = "absent";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
+const ADMISSION: Duration = Duration::from_millis(40);
 const HOLD: Duration = Duration::from_secs(50);
 const MOST_BATCH: usize = 100_000;
 
@@ -127,12 +131,20 @@ impl Control for Playing {
             return Ok(());
         }
         if let Some(result) = text.strip_prefix(SUBMIT) {
+            let result = &result.replace("<address>", &self.servers[0].url);
             let result: Value = serde_json::from_str(result).unwrap();
             self.call(SubmitResult::NAME, "submit_result", result).await;
         }
         if let Some(body) = text.strip_prefix(SEND) {
             let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
-            for (body, is_wrong) in [("", true), (body, false), (body, false), ("other", true)] {
+            let wrong = format!("my key is {KEY}");
+            for (body, is_wrong) in [
+                ("", true),
+                (&*wrong, true),
+                (body, false),
+                (body, false),
+                ("other", true),
+            ] {
                 let answer = self.call(&name, SEND_TOOL, json!({ "body": body })).await;
                 assert_eq!(answer["result"]["isError"] == true, is_wrong, "{answer}");
             }
@@ -177,6 +189,7 @@ struct Admit(Agent);
 #[async_trait]
 impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
         let Instruction::Text(prompt) = assignment.instruction else {
             panic!("the instructions here are short")
@@ -189,9 +202,12 @@ impl Admission for Admit {
                 retryable: true,
             }));
         }
+        let mut launch = place.launch(BTreeMap::new());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch.resume = assignment.resume;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
-            launch: place.launch(BTreeMap::new()),
+            launch,
             host_approves: prompt == ASK || prompt.starts_with(SUBMIT) || prompt.starts_with(SEND),
             prompt,
             time_limit: assignment.time_limit,
@@ -233,6 +249,10 @@ struct Host {
 
 impl Host {
     fn send(&self, name: &str, payload: &Value) {
+        self.send_for("task-1", name, payload);
+    }
+
+    fn send_for(&self, task: &str, name: &str, payload: &Value) {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
@@ -244,7 +264,7 @@ impl Host {
             "payload": payload,
         });
         if name.starts_with("task.") || name == "agent.message.disposition" {
-            message["task_id"] = json!("task-1");
+            message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
         self.changed.notify_one();
@@ -361,6 +381,10 @@ struct Device {
 impl Device {
     /// An agent that plays `events`, connected with its Host.
     async fn start(events: Vec<Event>) -> Self {
+        Self::storing(events, None).await
+    }
+
+    async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
         let place = tempfile::tempdir().unwrap();
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -374,7 +398,7 @@ impl Device {
             client_version: Some(ClientVersion::new("1.2.3").unwrap()),
             ingress: watch::channel(Some(ingress)).1,
         };
-        let outbox = Arc::new(TaskOutbox::new(post, speaker));
+        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads));
         let homes = DeviceRoot::open(&path.join("root"))
             .unwrap()
             .recover()
@@ -384,6 +408,8 @@ impl Device {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
+                provider_key: true,
+                resume: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -440,6 +466,12 @@ fn policy() -> Value {
     })
 }
 
+fn message_egress(most_bytes: usize) -> Value {
+    json!({
+        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": most_bytes,
+    })
+}
+
 // --- A task -------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -486,6 +518,11 @@ async fn a_task_goes_from_its_offer_to_its_report() {
 
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
+        "capabilities": {
+            "steer": true, "resume": false, "approvalInteractive": false,
+            "images": false, "mcpToolsets": false,
+        },
+        "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
     assert_eq!(host.received("task.claim"), [claim]);
     let mut expected = json!({
@@ -543,7 +580,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
 
     let spilled = [
         (&events[3], "input", deep.len(), "nests"),
-        (&events[4], "output", long.len(), "long"),
+        (&events[4], "output", json!(long).to_string().len(), "long"),
         (&events[5], "input", deepest.len(), "nests"),
         (&events[6], "output", 3_000_000, "long"),
     ];
@@ -567,6 +604,86 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             .unwrap()
             .ends_with('t')
     );
+}
+
+/// Has each content after as many seconds as its first number says.
+#[derive(Default)]
+struct Shelf(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Upload for Shelf {
+    async fn upload(&self, content: Vec<u8>, content_type: &str) -> Result<BlobRef, BlobError> {
+        let content = String::from_utf8(content).unwrap();
+        let seconds = content.split('"').nth(1).unwrap().split(' ').next();
+        let seconds = seconds.unwrap().parse().unwrap();
+        sleep(Duration::from_secs(seconds)).await;
+        if seconds == 2 {
+            return Err(BlobError::Unavailable("full".into()));
+        }
+        let size = Count::new(content.len() as i64).unwrap();
+        self.0.lock().unwrap().push(content);
+        Ok(BlobRef {
+            blob_id: format!("blob-{seconds}"),
+            content_hash: ContentHash::new(format!("sha256:{:064}", seconds)).unwrap(),
+            size,
+            content_type: content_type.to_owned(),
+            url: None,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_value_of_a_tool_lies_at_the_host() {
+    let long = |seconds: u32| format!("{seconds} {}", "a".repeat(100_000));
+    let listed = json!([long(3)]).to_string();
+    let ended = |output: String| Event::ToolEnded {
+        call: "1".into(),
+        failed: false,
+        output: Some(ToolText::Whole(output)),
+    };
+    let events = vec![
+        ended(listed.clone()),
+        ended(long(1)),
+        ended(long(2)),
+        ended("short".into()),
+        ended(long(1000)),
+        say("Done."),
+        end(),
+    ];
+    let shelf = Arc::<Shelf>::default();
+    let device = Device::storing(events, Some(shelf.clone())).await;
+    device.host.send("task.offer", &offer(SLOW));
+    device.host.until("task.complete", 1).await;
+
+    let batches = device.host.received("task.progress");
+    let events = batches
+        .iter()
+        .flat_map(|batch| batch["events"].as_array().unwrap());
+    let events: Vec<_> = events.collect();
+    // The slow one holds back the others, and the order stays.
+    let blobs: Vec<_> = events
+        .iter()
+        .map(|event| &event["spill"]["blob"]["blobId"])
+        .collect();
+    let expected = [json!("blob-3"), json!("blob-1")];
+    assert_eq!(blobs[..2], expected.each_ref());
+    assert_eq!(events[0]["spill"]["totalBytes"], listed.len());
+    let contents = shelf.0.lock().unwrap().clone();
+    assert_eq!(contents, [json!(long(1)).to_string(), listed]);
+
+    let why = |event: &Value| {
+        event["spill"]["unstoredReason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(why(events[2]), "it could not be stored: full");
+    assert_eq!(events[3]["output"], "short");
+    // The report does not wait for it.
+    assert_eq!(why(events[4]), "it could not be stored: it took too long");
+    assert_eq!(events[5]["text"], "Done.");
+    assert_eq!(events[6], &json!({ "type": "turn_end" }));
+    assert_eq!(events.len(), 7);
 }
 
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
@@ -677,13 +794,22 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
 /// but nobody asks it about this one.
 #[tokio::test]
 async fn a_task_returns_the_document_that_its_offer_asks_for() {
-    for (result, is_right) in [(r#"{"done":true}"#, true), (r#"{"done":7}"#, false)] {
+    for (result, is_right) in [
+        (r#"{"done":true}"#, true),
+        (r#"{"done":7}"#, false),
+        (r#"{"done":true,"note":"it is \u0073k-\"1"}"#, false),
+        (r#"{"done":true,"note":"GET <address>"}"#, false),
+    ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
+        offer["session"] = json!({ "mode": "fresh" });
+        offer["egressPolicy"] = policy();
         offer["terminalProjection"] = json!({
             "mode": "result-document", "contract": "c",
             "schema": {
-                "type": "object", "properties": { "done": { "type": "boolean" } },
+                "type": "object", "properties": {
+                    "done": { "type": "boolean" }, "note": { "type": "string" },
+                },
                 "required": ["done"], "additionalProperties": false,
             },
         });
@@ -705,6 +831,58 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
             "{names:?}"
         );
     }
+}
+
+/// The home of the agent is free after each refusal, or the next offer would hear that it is busy.
+#[tokio::test(start_paused = true)]
+async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
+    let document =
+        |schema: Value| json!({ "mode": "result-document", "contract": "c", "schema": schema });
+    let (any, other) = (
+        document(json!({ "type": "object" })),
+        document(json!({ "type": "object", "properties": { "a": { "type": "string" } } })),
+    );
+    let none = json!({ "mode": "none" });
+    let (fresh, resume) = (
+        json!({ "mode": "fresh" }),
+        json!({ "mode": "resume", "sessionRef": "session-1" }),
+    );
+    let device = Device::start(vec![end()]).await;
+    let (mut completed, mut declined) = (0, 0);
+    for (number, (session, projection, goes_on)) in [
+        (&fresh, &any, true),
+        (&resume, &any, true),
+        (&resume, &other, false),
+        (&resume, &none, false),
+        (&fresh, &other, true),
+        (&resume, &other, true),
+        // With a message that the session did not have.
+        (&resume, &other, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut offer = offer("go");
+        offer["session"] = session.clone();
+        offer["egressPolicy"] = policy();
+        offer["terminalProjection"] = projection.clone();
+        if number == 6 {
+            offer["messageEgress"] = message_egress(20);
+        }
+        let task = format!("task-{number}");
+        device.host.send_for(&task, "task.offer", &offer);
+        if goes_on {
+            completed += 1;
+            device.host.until("task.complete", completed).await;
+        } else {
+            declined += 1;
+            let decline = device.host.until("task.decline", declined).await;
+            let decline = decline.last().unwrap();
+            assert_eq!(decline["code"], "reader_session_unavailable", "{number}");
+            assert_eq!(decline["retryable"], false);
+        }
+    }
+    assert_eq!(device.host.received("task.claim").len(), completed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -941,10 +1119,8 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
         }
         let mut offer = offer(prompt);
         offer["egressPolicy"] = policy();
-        offer["messageEgress"] = json!({
-            "mode": "required", "contract": "c", "contentType": "text/plain",
-            "maxBytes": most_bytes,
-        });
+        offer["session"] = json!({ "mode": "fresh" });
+        offer["messageEgress"] = message_egress(most_bytes);
         host.send("task.offer", &offer);
         if !sent.is_empty() {
             let message = host.until("agent.message.publish", 1).await.remove(0);

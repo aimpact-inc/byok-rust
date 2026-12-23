@@ -16,7 +16,7 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Phase};
-use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, MessageId, TenantId};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, MessageId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Launch, Runtime, SessionRef};
 use byok_store::{
@@ -166,6 +166,14 @@ impl Journal for Stored<SqliteJournal> {
 
     async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
         self.store.remove(attempts).await
+    }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.store.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.store.keep_session_tools(session, tools).await
     }
 }
 

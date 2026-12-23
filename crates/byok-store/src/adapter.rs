@@ -1,6 +1,8 @@
 //! What the adapters share.
 
-use crate::StoreError;
+use crate::actions::ActionChange;
+use crate::runs::check_texts;
+use crate::{StoreError, without_nul};
 use byok_kernel::run::Home;
 use byok_kernel::{InstallationId, TenantId};
 use tokio::sync::broadcast;
@@ -13,6 +15,12 @@ impl From<serde_json::Error> for StoreError {
     fn from(error: serde_json::Error) -> Self {
         backend(error)
     }
+}
+
+/// See [`StoreError::Nul`].
+pub fn check_action(change: &ActionChange) -> Result<(), StoreError> {
+    without_nul([change.key.as_str(), change.body.as_str()])?;
+    check_texts(&change.checks, &change.rows)
 }
 
 /// The column of a queue that tells its lane. No lane is empty, so an empty one names the writers.

@@ -360,15 +360,16 @@ impl Identity {
 
     /// Signs what the installation says of itself, with its key, which never leaves this value. No
     /// revocation, `unpair` or new pairing comes between the ids that `claims` gets and the
-    /// signature.
-    pub fn sign<C: Claims>(
+    /// signature. `claims` can refuse to speak for the pairing that it gets.
+    pub fn sign<C: Claims, E: From<IdentityError>>(
         &self,
-        claims: impl FnOnce(&StoredPairing) -> Result<Valid<C>, ClaimError>,
-    ) -> Result<Envelope<C>> {
+        claims: impl FnOnce(&StoredPairing) -> Result<Valid<C>, E>,
+    ) -> Result<Envelope<C>, E> {
         let state = self.0.state();
         let enrollment = state.enrollment()?;
         let claims = claims(&enrollment.pairing())?;
-        Ok(Envelope::sign(claims, &enrollment.key.signing_key())?)
+        let signed = Envelope::sign(claims, &enrollment.key.signing_key());
+        Ok(signed.map_err(IdentityError::from)?)
     }
 
     /// Gives up an unfinished pairing that goes to another Host than the one of this identity, as
