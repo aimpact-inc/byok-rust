@@ -1,7 +1,7 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
 use crate::failure::{Exit, Failure};
-use crate::{has_root, secret};
+use crate::{has_root, runtime, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
@@ -45,10 +45,7 @@ pub(crate) fn pair(
     // Before the question, so that nobody types a code for nothing.
     let identity = Identity::open(&DeviceRoot::open(root)?, settings, secrets)?;
     let code = secret::read("pairing code")?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Failure::new(Exit::Failed, error))?;
+    let runtime = runtime()?;
     let paired = runtime.block_on(async {
         if options.abandon_other {
             match identity.abandon_pairing_elsewhere().await {
@@ -75,7 +72,7 @@ pub(crate) fn pair(
 }
 
 /// `unfinished` is the Host of a pairing that has begun.
-fn not_paired(unfinished: Option<String>) -> Failure {
+pub(crate) fn not_paired(unfinished: Option<String>) -> Failure {
     let failure = Failure::new(Exit::NotPaired, "this device is not paired");
     match unfinished {
         Some(origin) => failure.hint(finish(&origin)),

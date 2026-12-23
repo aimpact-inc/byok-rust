@@ -1420,6 +1420,71 @@ async fn the_main_thread_hands_out_work_while_few_threads_are_active() {
     assert_eq!(idle.unwrap().title().as_str(), "Later");
 }
 
+/// The stop and the result read the same rows. Whichever comes second sees the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_beside_a_result_leaves_no_work_that_starts_later() {
+    let mut came_first = 0;
+    for turn_only in [true, false].repeat(12) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        let bots = working(&path).await;
+        act(&bots, Do::Start(start("work", "t1", "r1")), 1)
+            .await
+            .unwrap();
+        act(&bots, claim("r1.1"), 1).await.unwrap();
+        let goes_on = Deed::Continue {
+            turn: turn("t2"),
+            request: "next".into(),
+        };
+        let stop = if turn_only {
+            Do::Call(
+                None,
+                Intent::CancelTurn {
+                    thread: thread("work"),
+                    turn: turn("t1"),
+                },
+            )
+        } else {
+            standing("stop", Standing::Suspended)
+        };
+        let mut both = JoinSet::new();
+        for what in [result("r1.1", "s1", Vec::new(), vec![goes_on]), stop] {
+            let (_, bots) = open(&path).await;
+            both.spawn(async move { act(&bots, what, 2).await.unwrap() });
+        }
+        both.join_all().await;
+        if !turn_only {
+            // The Bot works again before anybody ended its work.
+            act(&bots, standing("go", Standing::Active), 3)
+                .await
+                .unwrap();
+            let withdraw = Intent::Withdraw {
+                thread: thread("work"),
+            };
+            call(&bots, None, withdraw, 3).await.unwrap();
+        }
+        let end = async |id| bots.turn_end(&tenant(), &turn(id)).await.unwrap();
+        let first = end("t1").await.unwrap();
+        assert_eq!(first.ending, Ending::Succeeded { note: None });
+        let why = if turn_only {
+            WhyNot::TurnStopped
+        } else {
+            WhyNot::BotStopped
+        };
+        match (first.refused.as_slice(), end("t2").await) {
+            ([refused], None) => {
+                assert_eq!(refused.why, why);
+                came_first += 1;
+            }
+            ([], Some(next)) => assert_eq!(next.ending, Ending::Cancelled),
+            other => panic!("{other:?}"),
+        }
+        let row = bots.thread(&tenant(), &thread("work")).await.unwrap();
+        assert!(row.unwrap().queue().is_empty());
+    }
+    eprintln!("the stop came first {came_first} times of 24");
+}
+
 #[tokio::test]
 async fn what_was_said_goes_on_in_its_words_and_gets_reactions() {
     let dir = TempDir::new().unwrap();

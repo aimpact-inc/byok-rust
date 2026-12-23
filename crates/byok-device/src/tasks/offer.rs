@@ -19,7 +19,7 @@ use std::time::Duration;
 #[derive(Clone, PartialEq)]
 pub struct Assignment {
     pub agent: AgentRef,
-    pub instruction: String,
+    pub instruction: Instruction,
     /// Without it the task begins a session.
     pub resume: Option<SessionRef>,
     pub target: ExecutionTarget,
@@ -138,13 +138,8 @@ impl Assignment {
                 return Err(missing(what));
             }
         }
-        let instruction = match instruction {
-            Some(Instruction::Text(text)) => text,
-            Some(Instruction::Blob(_)) => {
-                let code = DeclineCode::UnsupportedInput;
-                return Err(never(code, "this device reads no instruction from a blob"));
-            }
-            None => unreachable!("only a prepared offer has no instruction"),
+        let Some(instruction) = instruction else {
+            unreachable!("only a prepared offer has no instruction")
         };
         let limit = limits.and_then(|TaskLimits { max_duration_ms }| max_duration_ms);
         Ok(Self {
