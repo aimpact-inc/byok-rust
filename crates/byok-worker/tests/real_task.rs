@@ -587,7 +587,8 @@ macro_rules! real_agent {
             async fn a_task_comes_back_to_the_host() {
                 let (rig, host) = scene().await;
                 completes(&rig.stage, host, "[[say hi]]", "hi").await;
-                assert_eq!(rig.model.asked().len(), 1);
+                let keys = rig.model.asked().into_iter().map(|(key, _)| key);
+                assert_eq!(keys.collect::<Vec<_>>(), [real::OWN_KEY]);
             }
 
             #[tokio::test(flavor = "multi_thread")]
