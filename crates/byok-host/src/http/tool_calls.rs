@@ -5,11 +5,13 @@
 
 use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::{Environment, Failure};
-use crate::extensions::{Caller, Registry, ToolError};
+use crate::extensions::{Caller, Registry, ToolError, Tools};
 use crate::runs::Runs;
 use ::http::{Method, Request, Response, StatusCode};
 use async_trait::async_trait;
+use byok_kernel::attempt::Attempt;
 use byok_kernel::{AgentId, AttemptId, InstallationId};
+use byok_store::devices::Device;
 use byok_wire::proof::{
     Claims as _, DEVICE_ASSERTION_MAX_TTL_MS, DeviceKeyRow, Envelope, ExpectedBinding,
     TaskAssertionClaims,
@@ -40,6 +42,10 @@ pub trait Accounts: Send + Sync {
 ///
 /// These tools change nothing. So a repeated call runs again, and no answer is stored under its
 /// request id.
+///
+/// A body may have 5 MiB, and it is read before anybody knows who sent it, because the assertion is
+/// in it. So the server in front has to limit how long a body may take, and how many requests of
+/// one source it takes at once.
 #[derive(Clone)]
 pub struct ToolCalls {
     pub runs: Runs,
@@ -134,10 +140,7 @@ impl ToolCalls {
         verified.map_err(|_| not_permitted())?;
 
         let id = AttemptId::new(&*claims.task_id).map_err(|_| malformed())?;
-        let attempt = self.runs.store().load(&device.tenant, &id).await;
-        let attempt = attempt.map_err(internal)?.ok_or_else(not_permitted)?.value;
-        let admitted = attempt.admits_calls(&device.installation);
-        admitted.map_err(|_| not_permitted())?;
+        let attempt = self.at_work(&device, &id).await?;
         let run = attempt.run().ok_or_else(not_permitted)?;
         let offer = self.runs.offer(&device.tenant, &id).await;
         let offer = offer.map_err(internal)?.ok_or_else(not_permitted)?;
@@ -152,8 +155,16 @@ impl ToolCalls {
             return Err(not_permitted());
         }
 
-        // Last, so that only a call that runs uses its assertion up. A revocation that came in the
-        // meantime wins.
+        let caller = Caller {
+            tenant: &device.tenant,
+            agent: &AgentId::new(&*agent.agent_id).map_err(internal)?,
+            run,
+            attempt: &id,
+        };
+        let tools = self.tools(caller, &call.toolset).await?;
+
+        // So late that a call that cannot run does not use its assertion up. A revocation that came
+        // in the meantime wins, and so does a cancellation or an end.
         let word = format!("{} {}", TaskAssertionClaims::SCHEMA, claims.jti);
         let used = self
             .runs
@@ -168,34 +179,43 @@ impl ToolCalls {
         if !used.map_err(internal)? {
             return Err(not_permitted());
         }
-        let caller = Caller {
-            tenant: &device.tenant,
-            agent: &AgentId::new(&*agent.agent_id).map_err(internal)?,
-            run,
-            attempt: &id,
-        };
-        let said = self.run(caller, &call).await.map_err(Stop::Failed)?;
-        let said = match said {
+        self.at_work(&device, &id).await?;
+        let answer = tools.call(caller, &call.toolset, &call.tool, call.input.get());
+        let said = match answer.await {
             Ok(result) => serde_json::json!({ "result": result }),
-            Err(error) => serde_json::json!({ "error": error }),
+            Err(error) => {
+                if let ToolError::Failed(failure) = &error {
+                    self.environment.failed(failure);
+                }
+                serde_json::json!({ "error": error.to_string() })
+            }
         };
         Ok(json(StatusCode::OK, said.to_string()))
     }
 
-    async fn run(
-        &self,
-        caller: Caller<'_>,
-        call: &Call<'_>,
-    ) -> Result<Result<String, String>, Failure> {
-        let connection = self.accounts.connection(caller, &call.toolset).await?;
-        let tools = [(&*call.toolset, connection.as_deref())];
-        let tools = self.registry.tools(&tools)?;
-        let answer = tools.call(caller, &call.toolset, &call.tool, call.input.get());
-        Ok(answer.await.map_err(|error| {
-            if let ToolError::Failed(failure) = &error {
-                self.environment.failed(failure);
-            }
-            error.to_string()
-        }))
+    /// The attempt, if its device may still call a tool.
+    async fn at_work(&self, device: &Device, id: &AttemptId) -> Result<Attempt, Stop> {
+        let attempt = self.runs.store().load(&device.tenant, id).await;
+        let attempt = attempt.map_err(internal)?.ok_or_else(not_permitted)?.value;
+        let admitted = attempt.admits_calls(&device.installation);
+        admitted.map_err(|_| not_permitted())?;
+        Ok(attempt)
+    }
+
+    async fn tools(&self, caller: Caller<'_>, toolset: &str) -> Result<Tools, Stop> {
+        let select = |connection: Option<&str>| {
+            self.registry
+                .tools(&[(toolset, connection)])
+                .map_err(|error| {
+                    // A mistake of the product. The device would repeat a call that got a 500.
+                    self.environment.failed(&error.into());
+                    let why = "the product does not offer this toolset";
+                    Stop::from(refuse(StatusCode::NOT_FOUND, why))
+                })
+        };
+        // The accounts know only the toolsets that there are.
+        select(None)?;
+        let connection = self.accounts.connection(caller, toolset).await;
+        select(connection.map_err(Stop::Failed)?.as_deref())
     }
 }

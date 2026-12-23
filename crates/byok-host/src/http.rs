@@ -91,7 +91,8 @@ pub trait Environment: Send + Sync {
     async fn sleep(&self, at_most: u64);
 
     /// The request that caused it got a 500, or the answer broke off. It also hears
-    /// of a report that counts although it names a blob that is not here.
+    /// of a report that counts although it names a blob that is not here, and of a toolset that an
+    /// offer names and the [`Registry`](crate::extensions::Registry) cannot give.
     fn failed(&self, failure: &Failure);
 }
 
