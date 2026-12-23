@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -385,9 +385,14 @@ struct Device {
     host: Arc<Host>,
     exchange: AbortHandle,
     _place: TempDir,
+    _running: SemaphorePermit<'static>,
 }
 
-/// Its files are closed too. A test can have many devices, and macOS allows few open files.
+/// macOS allows 256 open files, and a device has more than ten. So a test drops one before it starts
+/// another.
+static RUNNING: Semaphore = Semaphore::const_new(8);
+
+/// Its files are closed too.
 impl Drop for Device {
     fn drop(&mut self) {
         self.exchange.abort();
@@ -401,6 +406,7 @@ impl Device {
     }
 
     async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
+        let running = RUNNING.acquire().await.unwrap();
         let place = tempfile::tempdir().unwrap();
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -449,6 +455,7 @@ impl Device {
             host,
             exchange: exchange.abort_handle(),
             _place: place,
+            _running: running,
         }
     }
 
@@ -1130,6 +1137,7 @@ async fn a_question_reaches_the_host_and_one_that_it_does_not_take_is_answered_n
     let complete = device.host.until("task.complete", 1).await.remove(0);
     assert_eq!(complete["summary"], format!("{:?}", Verdict::Allow));
 
+    drop(device);
     let device = Device::start(vec![]).await;
     device
         .host
@@ -1148,6 +1156,7 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 4);
 
+    drop(device);
     let device = Device::start(events).await;
     device.host.refuse("task.progress", &["type_unsupported"]);
     device.host.send("task.offer", &offer(SLOW));
