@@ -1,113 +1,17 @@
 //! The JSON messages. Every rule that one field can carry is checked while it is read, and
 //! unknown or repeated fields are refused.
 
-use std::fmt;
-
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::framing::PROTOCOL_MAX_FRAMES_PER_KEY;
 use super::keys::{HostKeyId, PhoneId};
 use super::session::SessionId;
 use super::{Error, VERSION};
+use crate::base64url::{Base64, Bytes, optional_point, point};
 use crate::hpke::P256PublicKey;
 use crate::object;
-
-/// JavaScript cannot hold a larger integer exactly.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
-/// Bytes as base64url without padding. The decoder takes the canonical form only.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Base64<const N: usize>(pub [u8; N]);
-
-impl<const N: usize> Base64<N> {
-    pub fn decode(text: &str) -> Option<Self> {
-        let mut bytes = [0; N];
-        let length = URL_SAFE_NO_PAD.decode_slice(text, &mut bytes).ok()?;
-        (length == N).then_some(Self(bytes))
-    }
-}
-
-impl<const N: usize> fmt::Display for Base64<N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&URL_SAFE_NO_PAD.encode(self.0))
-    }
-}
-
-impl<const N: usize> fmt::Debug for Base64<N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl<const N: usize> Serialize for Base64<N> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de, const N: usize> Deserialize<'de> for Base64<N> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::decode(&String::deserialize(deserializer)?)
-            .ok_or_else(|| de::Error::custom("not canonical base64url of the right length"))
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Ciphertext(pub Vec<u8>);
-
-impl Serialize for Ciphertext {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(&self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for Ciphertext {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        URL_SAFE_NO_PAD
-            .decode(String::deserialize(deserializer)?)
-            .map(Self)
-            .map_err(de::Error::custom)
-    }
-}
-
-pub(super) mod point {
-    use super::{Base64, Deserialize, Deserializer, P256PublicKey, Serialize, Serializer, de};
-
-    pub fn serialize<S: Serializer>(key: &P256PublicKey, serializer: S) -> Result<S::Ok, S::Error> {
-        Base64(key.to_bytes()).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<P256PublicKey, D::Error> {
-        let bytes = Base64::<65>::deserialize(deserializer)?;
-        P256PublicKey::from_bytes(&bytes.0).map_err(de::Error::custom)
-    }
-}
-
-/// An optional key that may be absent but not `null`.
-mod optional_point {
-    use super::{Deserializer, P256PublicKey, Serializer, point};
-
-    pub fn serialize<S: Serializer>(
-        key: &Option<P256PublicKey>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match key {
-            Some(key) => point::serialize(key, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<P256PublicKey>, D::Error> {
-        point::deserialize(deserializer).map(Some)
-    }
-}
+use crate::scalar::MAX_SAFE_INTEGER;
 
 /// `v: 1`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -230,7 +134,7 @@ pub(super) struct PairingRequest {
     pub phone_pair_eph_pub: P256PublicKey,
     pub client_pairing_nonce: Base64<32>,
     pub issued_at_ms: Millis,
-    pub ciphertext: Ciphertext,
+    pub ciphertext: Bytes,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -240,7 +144,7 @@ pub(super) struct PairingConfirmation {
     pub suite: Suite,
     pub trust_mode: TrustMode,
     pub host_key_id: HostKeyId,
-    pub ciphertext: Ciphertext,
+    pub ciphertext: Bytes,
     pub host_confirm_sig: Base64<64>,
 }
 

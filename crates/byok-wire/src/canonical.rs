@@ -3,7 +3,7 @@
 
 use serde_json::{Number, Value};
 
-use super::MAX_SAFE_INTEGER;
+use crate::scalar::MAX_SAFE_INTEGER;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CanonicalError {
