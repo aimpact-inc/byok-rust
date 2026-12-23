@@ -44,6 +44,7 @@ use posix as sys;
 #[cfg(windows)]
 use windows as sys;
 
+use crate::output::Output;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -118,6 +119,33 @@ impl ProcessTrees {
     }
 
     pub fn spawn(&self, root: Root) -> Result<(OwnedTree, Pipes), SpawnError> {
+        let mut tree = self.start(root, Stdio::piped())?;
+        let child = &mut tree.child;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            unreachable!("the three streams are piped")
+        };
+        let pipes = Pipes {
+            stdin,
+            stdout,
+            stderr,
+        };
+        Ok((tree, pipes))
+    }
+
+    /// Nobody will send the root anything. Its input is the null device, because some programs take
+    /// a pipe for their input even if it is closed: `rg word` would search that and not the files.
+    pub fn spawn_without_input(&self, root: Root) -> Result<(OwnedTree, Output), SpawnError> {
+        let mut tree = self.start(root, Stdio::null())?;
+        let (Some(stdout), Some(stderr)) = (tree.child.stdout.take(), tree.child.stderr.take())
+        else {
+            unreachable!("both streams are piped")
+        };
+        Ok((tree, Output::new(stdout, stderr)))
+    }
+
+    fn start(&self, root: Root, stdin: Stdio) -> Result<OwnedTree, SpawnError> {
         if !root.program.is_absolute() {
             return Err(SpawnError::Start(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -130,28 +158,15 @@ impl ProcessTrees {
             .env_clear()
             .envs(root.env)
             .current_dir(root.cwd)
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, tree) = self.0.spawn(command)?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            unreachable!("the three streams are piped")
-        };
-        let tree = OwnedTree {
+        let (child, tree) = self.0.spawn(command)?;
+        Ok(OwnedTree {
             child,
             tree,
             ended: false,
-        };
-        Ok((
-            tree,
-            Pipes {
-                stdin,
-                stdout,
-                stderr,
-            },
-        ))
+        })
     }
 
     /// Ends every recorded tree whose owner is dead, with the trees that those trees own. Call it
