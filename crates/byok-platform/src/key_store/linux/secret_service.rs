@@ -235,12 +235,14 @@ fn finish(
     let mut output = Zeroizing::new(vec![0; MAX_OUTPUT]);
     let mut filled = 0;
     while filled < MAX_OUTPUT {
-        match receive(ours, &mut output[filled..], deadline)? {
-            0 => {
+        match receive(ours, &mut output[filled..], deadline) {
+            // It may end without reading its input, which resets the socket. Its status tells why.
+            Ok(0) | Err(KeyStoreError::System(libc::ECONNRESET)) => {
                 output.truncate(filled);
                 return Ok((wait(child, deadline)?, output));
             }
-            length => filled += length,
+            Ok(length) => filled += length,
+            Err(error) => return Err(error),
         }
     }
     Err(KeyStoreError::Refused("secret-tool prints too much"))
