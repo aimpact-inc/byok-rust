@@ -247,6 +247,16 @@ async fn no_command_costs_more_after_ten_times_the_past() {
         eprintln!("{work:?} {name}");
         assert_eq!(work.scanned, 0, "{name}");
     }
+    let most = |count: fn(&Work) -> u64| short.iter().map(|(_, work)| count(work)).max();
+    let written = most(|work| work.rows_written).unwrap();
+    let returned = most(|work| work.rows_returned.into()).unwrap();
+    // The test harness does not hide what goes to the stream itself.
+    let mut out = std::io::stderr();
+    writeln!(
+        out,
+        "one command: at most {written} rows written, {returned} returned"
+    )
+    .unwrap();
     assert_eq!(short, costs(200, 10).await, "ten times the runs that ended");
     assert_eq!(short, costs(20, 100).await, "ten times the runs that wait");
 }
@@ -391,6 +401,7 @@ async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
         }
         assert_eq!(&dump(&path), complete, "after a kill at write {point}");
     }
-    eprintln!("kills that left each state: {reached:?}");
+    let mut out = std::io::stderr();
+    writeln!(out, "kills that left each state: {reached:?}").unwrap();
     assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
 }

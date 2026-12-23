@@ -253,7 +253,8 @@ pub async fn apply(
     now: u64,
     join: &dyn Join,
 ) -> Result<Applied, RunError> {
-    for _ in 0..MAX_CONFLICTS {
+    let mut lost = RunError::from(StoreError::Conflict);
+    'again: for _ in 0..MAX_CONFLICTS {
         let Some(change) = decide(store, tenant, &step, now).await? else {
             return Ok(Applied::Replayed);
         };
@@ -261,7 +262,9 @@ pub async fn apply(
         let mut runs = vec![change];
         for (submission, request) in joined.submissions {
             if store.load_run(tenant, &submission.id).await?.is_some() {
-                return Err(RunError::IdReused);
+                // Another writer may have made it after `join` read its rows.
+                lost = RunError::IdReused;
+                continue 'again;
             }
             let change = create(store, tenant, &submission, &request, now, &runs).await?;
             runs.push(change);
@@ -269,11 +272,11 @@ pub async fn apply(
         let rows = joined.rows;
         match store.commit_runs(tenant, Commit { runs, rows }).await {
             Ok(()) => return Ok(Applied::Committed),
-            Err(StoreError::Conflict) => {}
+            Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),
             Err(error) => return Err(error.into()),
         }
     }
-    Err(StoreError::Conflict.into())
+    Err(lost)
 }
 
 /// The change of a step, or nothing when it was already taken.
