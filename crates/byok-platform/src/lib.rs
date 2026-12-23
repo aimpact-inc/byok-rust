@@ -2,3 +2,4 @@
 
 pub mod directory;
 pub mod process_tree;
+pub mod shell;
