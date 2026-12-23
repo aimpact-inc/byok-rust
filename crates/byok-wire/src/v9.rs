@@ -25,6 +25,7 @@ pub mod sealed;
 pub mod terminal;
 
 pub use failure_reason::FailureReason;
+pub use format::date_time;
 pub use payload::Payload;
 pub use result_schema::{Mismatch, ResultSchema};
 pub use schema::{

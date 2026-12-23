@@ -115,6 +115,7 @@ const cases = [
 
   ['bash', { command: 'echo one; echo two >&2 2>&1' }, {}],
   ['bash', { command: 'cat; true' }, {}],
+  ['bash', { command: '[ -p /dev/stdin ] && echo pipe || echo no pipe' }, {}],
   ['bash', { command: 'printf "no end"; exit 3' }, {}],
   ['bash', { command: 'exit 4' }, {}],
   ['bash', { command: 'cat a' }, { 'work/a': 'here\n' }],
@@ -125,6 +126,7 @@ const cases = [
   ['bash', { command: "printf 'x\\n%.0s' {1..3000}; exit 1" }, {}],
   ['bash', { command: "printf 'line of thirty characters 1234\\n%.0s' {1..1900}" }, {}],
   ['bash', { command: "printf 'x%.0s' {1..60000}" }, {}],
+  ['bash', { command: "printf 'x%.0s' {1..300000}; printf '\\nend\\n'" }, {}],
   ['bash', { command: "printf 'é%.0s' {1..60000}; printf '\\n\\n'" }, {}],
   ['bash', { command: 'echo a; sleep 30', timeout: 1.5 }, {}],
   ['bash', { command: 'sleep 30', timeout: 1 }, {}],

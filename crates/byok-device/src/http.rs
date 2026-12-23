@@ -1,11 +1,12 @@
 //! Requests to the Host. Every one goes to the same origin.
 
 use byok_wire::v9::http::SecretText;
+use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
 use reqwest::{Method, Response};
 use std::error::Error as _;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use url::{Host, Url};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +45,8 @@ impl fmt::Debug for Request<'_> {
 /// Any status.
 pub struct Answer {
     pub status: u16,
+    /// The pause that the server asks for.
+    pub retry_after: Option<Duration>,
     pub text: String,
 }
 
@@ -135,6 +138,7 @@ impl Client {
 
 async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError> {
     let status = response.status().as_u16();
+    let retry_after = response.headers().get("retry-after").and_then(pause);
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len() + chunk.len() > limit {
@@ -143,7 +147,22 @@ async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError>
         bytes.extend_from_slice(&chunk);
     }
     let text = String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))?;
-    Ok(Answer { status, text })
+    Ok(Answer {
+        status,
+        retry_after,
+        text,
+    })
+}
+
+/// Seconds, or a date by the clock of this machine. Anything else names no pause.
+fn pause(value: &HeaderValue) -> Option<Duration> {
+    let value = value.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    // A date that is over names no pause.
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
 /// With the causes, because the outer error only says that the request failed.

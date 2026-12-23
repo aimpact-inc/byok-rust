@@ -12,8 +12,8 @@ use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, TurnEnd,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
+    Session, SessionRef, StillRunning, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use std::fmt;
@@ -154,6 +154,8 @@ impl Workspaces for Seams {
                 env: [].into(),
                 executable: None,
                 model: None,
+                effort: None,
+                instructions: None,
                 provider: None,
                 resume: None,
                 provider_key: None,
@@ -467,13 +469,14 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
 
 #[tokio::test(start_paused = true)]
 async fn a_report_holds_the_session_and_what_its_turn_used() {
-    let turn = |text: &str, usage| {
+    let turn = |text: &str, usage, failure| {
         let session = SessionRef("scripted".into());
         let text = text.into();
         let turn = Turn {
             session,
             text,
             usage,
+            failure,
         };
         Some(format!("{:?}", Some(turn)))
     };
@@ -487,13 +490,29 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
         cache_write_tokens: None,
     };
     let (_, report) = device.next_with_report().await;
-    assert_eq!(report, turn("all done", Some(usage)));
+    assert_eq!(report, turn("all done", Some(usage), None));
+
+    let mut device = Device::open(None, Plan::default()).await;
+    device.run().await;
+    let quota = || FailureClass::Quota {
+        resets_at: Some("at noon".into()),
+    };
+    let end = Event::TurnEnded(TurnEnd::Failed {
+        message: "no more".into(),
+        evidence: Evidence::Structured,
+        class: quota(),
+    });
+    device.script.event(end).await;
+    assert_eq!(
+        device.next_with_report().await.1,
+        turn("", None, Some(quota()))
+    );
 
     // A turn that is cut off, and an execution without a session.
     let mut device = Device::open(None, Plan::default()).await;
     device.run().await;
     device.executions.cancel(&attempt()).await.unwrap();
-    assert_eq!(device.next_with_report().await.1, turn("", None));
+    assert_eq!(device.next_with_report().await.1, turn("", None, None));
     let mut device = Device::open(Some(running()), Plan::default()).await;
     assert_eq!(device.next_with_report().await.1, Some("None".into()));
 }

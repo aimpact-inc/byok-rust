@@ -93,9 +93,15 @@ impl Runs {
         cause: &str,
         now: u64,
     ) -> Result<(), RunError> {
+        let mut last = None;
         while let Some(run) = self.store.open_run(tenant, installation).await? {
+            if last.as_ref() == Some(&run) {
+                let damaged = format!("the store still lists run {run} as open after its end");
+                return Err(StoreError::Backend(damaged.into()).into());
+            }
             let cause = cause.into();
             execute(&*self.store, tenant, &run, Command::Retire { cause }, now).await?;
+            last = Some(run);
         }
         Ok(())
     }

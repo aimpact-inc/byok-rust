@@ -13,6 +13,7 @@ use super::schema::{
 use crate::base64url::decoded_length;
 use crate::padding::{frame_length, padded_length};
 use crate::scalar::{is_base64url, is_digest};
+use crate::sealed::is_category_list;
 
 /// A longer padded frame travels as a blob.
 pub(crate) const INLINE_MAX_PADDED_BYTES: usize = 256 * 1024;
@@ -250,10 +251,8 @@ pub struct SealedCategories(List<SealedCategory, 1, 4>);
 
 impl SealedCategories {
     pub fn new(categories: Vec<SealedCategory>) -> Result<Self, PayloadError> {
-        if !categories
-            .windows(2)
-            .all(|pair| (pair[0] as u8) < (pair[1] as u8))
-        {
+        let categories = List::new(categories)?;
+        if !is_category_list(&categories) {
             return Err(Rule::Relation("must be unique and in canonical order").into());
         }
         if categories.contains(&SealedCategory::MemoryProjection)
@@ -262,7 +261,7 @@ impl SealedCategories {
             // A terminal carries the memory evidence inside its sealed output.
             return Err(Rule::Relation("needs `task-output` with `memory-projection`").into());
         }
-        List::new(categories).map(Self)
+        Ok(Self(categories))
     }
 
     /// In canonical order.

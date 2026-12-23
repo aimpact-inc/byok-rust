@@ -302,6 +302,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "log",
@@ -313,6 +314,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -322,7 +324,9 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "byok-device",
  "byok-kernel",
+ "byok-platform",
  "byok-store",
  "byok-wire",
  "bytes",

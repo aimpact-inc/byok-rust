@@ -5,8 +5,8 @@ use super::SqliteStore;
 use crate::runs::{RunError, RunStore, execute, report, submit};
 use crate::{Applied, AttemptStore};
 use byok_kernel::attempt::{self, Report};
-use byok_kernel::run::{Command, Retry, Submission};
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
+use byok_kernel::run::{Command, Home, Retry, Submission};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, Lane, RunId, TenantId};
 use rusqlite::StatementStatus;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::io::{Read, Write};
@@ -29,7 +29,8 @@ fn open(path: &Path) -> SqliteStore {
     let store = SqliteStore::open(path).unwrap();
     let connection = store.database.connection.lock().unwrap();
     let register = "INSERT INTO devices (installation, tenant, product, name, public_key)
-                    VALUES ('installation-1', 'tenant-1', '', '', '') ON CONFLICT DO NOTHING";
+                    VALUES ('installation-1', 'tenant-1', '', '', ''),
+                           ('installation-2', 'tenant-1', '', '', '') ON CONFLICT DO NOTHING";
     connection.execute(register, []).unwrap();
     drop(connection);
     store
@@ -43,22 +44,24 @@ enum Step {
     Report(String, attempt::Command),
 }
 
+fn request(id: &str) -> Submission {
+    Submission {
+        id: RunId::new(id).unwrap(),
+        installation: installation(),
+        agent: AgentId::new("agent-1").unwrap(),
+        home: Home::Writer,
+        wait: 1_000_000,
+        retry: Retry {
+            delays: vec![10],
+            failures: true,
+        },
+    }
+}
+
 async fn take(store: &SqliteStore, step: Step, now: u64) -> Result<Applied, RunError> {
     let tenant = tenant();
     match step {
-        Step::Submit(id) => {
-            let submission = Submission {
-                id: RunId::new(id).unwrap(),
-                installation: installation(),
-                agent: AgentId::new("agent-1").unwrap(),
-                wait: 1_000_000,
-                retry: Retry {
-                    delays: vec![10],
-                    failures: true,
-                },
-            };
-            submit(store, &tenant, submission, "content".into(), now).await
-        }
+        Step::Submit(id) => submit(store, &tenant, request(&id), "content".into(), now).await,
         Step::Execute(id, command) => {
             execute(store, &tenant, &RunId::new(id).unwrap(), command, now).await
         }
@@ -175,8 +178,28 @@ impl Meter {
     }
 }
 
-/// Runs that ended, each after a retry, and then runs that wait. One more run works.
-async fn past(path: &Path, ended: usize, queued: usize) {
+/// This one has lanes of readers only.
+fn readers() -> InstallationId {
+    InstallationId::new("installation-2").unwrap()
+}
+
+/// How much the store has seen.
+#[derive(Clone, Copy)]
+struct Past {
+    /// Runs that ended, each after a retry.
+    ended: usize,
+    /// Runs of one queue that are open. The first one was offered.
+    queued: usize,
+    /// Lanes of readers on both installations. Only the last one of [`readers`] holds a run.
+    lanes: usize,
+}
+
+async fn past(path: &Path, before: Past) {
+    let Past {
+        ended,
+        queued,
+        lanes,
+    } = before;
     let store = open(path);
     // Only this preparation does without the disk.
     let relaxed = "PRAGMA synchronous = OFF";
@@ -202,13 +225,30 @@ async fn past(path: &Path, ended: usize, queued: usize) {
         let step = submission(&format!("queued-{number}"));
         take(&store, step, 20).await.unwrap();
     }
+    for number in 0..lanes {
+        for installation in [installation(), readers()] {
+            let id = format!("{installation}-{number:03}");
+            let last = number + 1 == lanes && installation == readers();
+            let mut submission = request(&id);
+            submission.installation = installation;
+            submission.home = Home::Reader {
+                lane: Lane::new(&id).unwrap(),
+            };
+            submit(&store, &tenant(), submission, "content".into(), 20)
+                .await
+                .unwrap();
+            if !last {
+                take(&store, cancel(&id), 20).await.unwrap();
+            }
+        }
+    }
 }
 
 /// Every command once, on an Agent with this past.
-async fn costs(ended: usize, queued: usize) -> Vec<(String, Work)> {
+async fn costs(before: Past) -> Vec<(String, Work)> {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("byok.sqlite");
-    past(&path, ended, queued).await;
+    past(&path, before).await;
     let meter = Meter::new(SqliteStore::open(&path).unwrap());
     let mut costs = Vec::new();
     let steps = [
@@ -245,9 +285,11 @@ async fn costs(ended: usize, queued: usize) -> Vec<(String, Work)> {
     assert_eq!(next.unwrap(), Some(1_000_020));
     costs.push(("next_wake".into(), work));
     let (tenant, installation) = (tenant(), installation());
-    let (work, open) = meter.measure(store.open_run(&tenant, &installation)).await;
-    assert!(open.unwrap().is_some());
-    costs.push(("open_run".into(), work));
+    for of in [&installation, &readers()] {
+        let (work, open) = meter.measure(store.open_run(&tenant, of)).await;
+        assert!(open.unwrap().is_some());
+        costs.push((format!("open_run {of}"), work));
+    }
     let (work, mail) = meter
         .measure(store.deliveries(&tenant, &installation, 10, 5))
         .await;
@@ -258,7 +300,12 @@ async fn costs(ended: usize, queued: usize) -> Vec<(String, Work)> {
 
 #[tokio::test]
 async fn no_command_costs_more_after_ten_times_the_past() {
-    let short = costs(20, 10).await;
+    let little = Past {
+        ended: 20,
+        queued: 10,
+        lanes: 5,
+    };
+    let short = costs(little).await;
     for (name, work) in &short {
         eprintln!("{work:?} {name}");
         assert_eq!(work.scanned, 0, "{name}");
@@ -273,8 +320,23 @@ async fn no_command_costs_more_after_ten_times_the_past() {
         "one command: at most {written} rows written, {returned} returned"
     )
     .unwrap();
-    assert_eq!(short, costs(200, 10).await, "ten times the runs that ended");
-    assert_eq!(short, costs(20, 100).await, "ten times the runs that wait");
+    let ended = Past {
+        ended: 200,
+        ..little
+    };
+    let queued = Past {
+        queued: 100,
+        ..little
+    };
+    let lanes = Past {
+        lanes: 50,
+        ..little
+    };
+    for (more, before) in [("ended", ended), ("queued", queued), ("lanes", lanes)] {
+        for (short, long) in short.iter().zip(costs(before).await) {
+            assert_eq!(short, &long, "with ten times more: {more}");
+        }
+    }
 }
 
 /// The number of the write at which the child waits for its killer.

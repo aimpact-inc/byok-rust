@@ -21,9 +21,9 @@ use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    CacheRetention, ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol,
-    Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict,
-    open,
+    CacheRetention, ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError,
+    Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, ToolText,
+    TurnEnd, Verdict, open,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -508,16 +508,29 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         };
         assert!(text(&events).contains(told), "{events:?}");
         let started = events.iter().find_map(|event| {
-            if let Event::ToolStarted { call, name } = event {
-                Some((call.clone(), name.as_str()))
+            if let Event::ToolStarted { call, name, input } = event {
+                Some((call.clone(), name.as_str(), input.clone()))
             } else {
                 None
             }
         });
-        let (call, name) = started.unwrap();
-        assert_eq!(name, ASK);
-        let failed = !allowed;
-        assert!(events.contains(&Event::ToolEnded { call, failed }));
+        let (call, name, input) = started.unwrap();
+        assert_eq!((name, input), (ASK, Some(ToolText::Whole("{}".into()))));
+        let ended = events.iter().find_map(|event| {
+            if let Event::ToolEnded {
+                call: of,
+                failed,
+                output: Some(ToolText::Whole(output)),
+            } = event
+                && *of == call
+            {
+                Some((*failed, output.as_str()))
+            } else {
+                None
+            }
+        });
+        let (failed, output) = ended.unwrap();
+        assert!(failed != allowed && output.contains(told), "{output}");
         let used = Event::Usage {
             input_tokens: Some(7),
             output_tokens: Some(3),
@@ -640,12 +653,13 @@ async fn stops_at_once_after_a_prompt() {
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn remembers_after_a_resume() {
     let rig = Rig::new();
-    let mut first = rig.open(rig.launch()).await.unwrap();
+    let mut launch = rig.launch();
+    launch.instructions = Some("call me Pi".into());
+    let mut first = rig.open(launch.clone()).await.unwrap();
     let (_, end) = ask(&mut first, "[[say one]]").await;
     assert_eq!(end, TurnEnd::Completed);
     first.control.close().await.unwrap();
 
-    let mut launch = rig.launch();
     launch.resume = Some(first.control.session_ref());
     let mut second = rig.open(launch).await.unwrap();
     assert_eq!(second.control.session_ref(), first.control.session_ref());
@@ -653,6 +667,13 @@ async fn remembers_after_a_resume() {
     assert_eq!(end, TurnEnd::Completed);
     assert_eq!(text(&events), "say one, recall");
     second.control.close().await.unwrap();
+    let bodies = rig.bodies();
+    assert!(
+        bodies
+            .iter()
+            .all(|body| body["system"].to_string().contains("call me Pi"))
+    );
+    go_on(&bodies);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -660,10 +681,19 @@ async fn remembers_after_a_resume() {
 async fn fails_only_when_the_provider_does() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
-    for status in [401, 500] {
+    for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
         let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
-        let structured = |end: &TurnEnd| matches!(end, TurnEnd::Failed { evidence, .. } if *evidence == Evidence::Structured);
-        assert!(structured(&end), "{status}: {end:?}");
+        let TurnEnd::Failed {
+            evidence, class, ..
+        } = end
+        else {
+            panic!("{status}: {end:?}");
+        };
+        assert_eq!(
+            (evidence, class),
+            (Evidence::Structured, expected),
+            "{status}"
+        );
     }
     let words = "http error 401: unauthorized";
     let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
@@ -1009,6 +1039,7 @@ mod with_a_fake {
         let hung = TurnEnd::Failed {
             message: "pi did not end the turn in time".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Unknown,
         };
         assert_eq!(end, hung);
         assert_eq!(next(&mut session.events).await, None);
@@ -1021,6 +1052,7 @@ mod with_a_fake {
         let schema = json!({"type": "object", "properties": {}, "required": []});
         let host = Host::start(&rig, schema, Some("seen"));
         let (mut launch, questions) = launch(&rig, &host);
+        launch.instructions = Some("call me Pi".into());
         let mut session = rig.open(launch.clone()).await.unwrap();
         let (_, end) = ask(&mut session, "die").await;
         assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
@@ -1036,6 +1068,9 @@ mod with_a_fake {
             "a call ran again"
         );
         assert_eq!(host.runs(), 0);
+        let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+        assert_eq!(config["systemPrompt"], "call me Pi");
 
         let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
         let frames = heard
@@ -1099,20 +1134,22 @@ mod with_a_fake {
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());
-        let mut launches = [(); 5].map(|()| launch.clone());
+        let mut launches = [(); 6].map(|()| launch.clone());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
+        launches[2].instructions = Some("be brief".into());
         let mut changed = [(); 3].map(|()| provider.clone());
         changed[0].model = "another".into();
         changed[1].base_url = rig.model.url("v1");
         changed[2].vendor = Some("anthropic".into());
-        for (launch, provider) in launches[2..].iter_mut().zip(changed) {
+        for (launch, provider) in launches[3..].iter_mut().zip(changed) {
             launch.provider = Some(provider);
         }
         for (launch, why) in launches.into_iter().zip([
             "no session 0198c0de",
             "other tools",
+            "other instructions",
             "another `model`",
             "another `base_url`",
             "another `vendor`",
@@ -1176,6 +1213,7 @@ mod on_unix {
         let died = TurnEnd::Failed {
             message: "pi exited".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::RuntimeExited,
         };
         assert_eq!(end, died);
         assert_eq!(next(&mut session.events).await, None);

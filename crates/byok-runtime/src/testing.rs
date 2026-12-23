@@ -2,7 +2,7 @@
 
 use crate::{
     Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open,
 };
 use async_trait::async_trait;
 use byok_kernel::Executor;
@@ -98,6 +98,8 @@ impl ScriptedRuntime {
             mcp_servers: false,
             tool_gate: false,
             provider_key: false,
+            effort: false,
+            instructions: false,
             provider: false,
         })
     }
@@ -138,6 +140,7 @@ impl ScriptedControl {
                 let started = Event::ToolStarted {
                     call: "1".into(),
                     name: call.name.clone(),
+                    input: Some(ToolText::Whole(call.arguments.clone())),
                 };
                 events.send(started).await.ok()?;
                 let verdict = match &self.tool_gate {
@@ -147,6 +150,7 @@ impl ScriptedControl {
                 let ended = Event::ToolEnded {
                     call: "1".into(),
                     failed: verdict != Verdict::Allow,
+                    output: None,
                 };
                 events.send(ended).await.ok()?;
                 if let Verdict::Deny { reason } = verdict {

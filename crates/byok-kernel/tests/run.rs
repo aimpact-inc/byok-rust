@@ -5,13 +5,14 @@
 //! ended, with its attempts, because no later decision about the queue reads them. Before that, it
 //! gives every command to them once more.
 //!
-//! Not covered: several queues, because a decision reads one; other lengths of times and delays;
+//! Not covered: several queues, because a decision reads one and never looks at its key; other lengths of times and delays;
 //! and the text of reasons, which the rules only pass on. `attempt.rs` checks the attempt alone.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_kernel::attempt::{self, Attempt, Message, Report, Settlement};
 use byok_kernel::run::{
-    Change, Command, Conclusion, Decision, Phase, Queue, Refusal, Retry, Run, State, Submission,
+    Change, Command, Conclusion, Decision, Home, Phase, Queue, Refusal, Retry, Run, State,
+    Submission,
 };
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -32,6 +33,7 @@ fn submission(name: &str, failures: bool) -> Submission {
         id: RunId::new(name).unwrap(),
         installation: installation(),
         agent: AgentId::new("agent-1").unwrap(),
+        home: Home::Writer,
         wait: 3,
         retry: Retry {
             delays: vec![0, 1],
@@ -74,7 +76,7 @@ impl World {
         match step {
             Step::Tick => unreachable!("time is no command"),
             Step::Submit(submission) => {
-                let change = Run::submit(submission.clone(), &self.queue, self.now);
+                let change = Run::submit(submission.clone(), &self.queue, self.now)?;
                 Ok(Decision::Commit(change.into()))
             }
             Step::Decide(id, command) => {
@@ -274,6 +276,14 @@ fn every_reachable_state_keeps_the_rules() {
         .state(run, None)
         .decide(Command::Retire { cause: "x".into() }, 0);
     reached.refusal(missing.unwrap_err());
+    // The times of the walk are small.
+    let mut long = submission("b", false);
+    long.wait = u64::try_from(i64::MAX).unwrap() - 6;
+    assert!(Run::submit(long.clone(), &world.queue, 6).is_ok());
+    for (now, wait) in [(7, long.wait), (1, u64::MAX)] {
+        long.wait = wait;
+        reached.refusal(Run::submit(long.clone(), &world.queue, now).unwrap_err());
+    }
 
     // The test harness does not hide what goes to the stream itself.
     let Reached(reached) = reached;
@@ -289,6 +299,7 @@ fn every_reachable_state_keeps_the_rules() {
         "Attempt(WrongInstallation)",
         "AttemptMissing",
         "Ended",
+        "WaitTooLong",
         "ended: cancelled",
         "ended: completed",
         "ended: declined",
@@ -499,4 +510,49 @@ fn a_retry_waits_for_its_delay_unless_the_deadline_comes_first() {
         run(&world).conclusion(),
         Some(&Conclusion::Declined { reason })
     );
+}
+
+/// The answer to the claim of `a` was lost, and the Host cancelled. The installation claims again,
+/// is refused, and declines without the name of an executor.
+#[test]
+fn a_cancellation_after_a_lost_claim_answer_frees_the_queue() {
+    let mut world = World::default();
+    let run = |name| RunId::new(name).unwrap();
+    let first = AttemptId::new("a.1").unwrap();
+    let report = |command| Step::Report(first.clone(), command);
+    let claim = || attempt::Command::Claim {
+        by: installation(),
+        executor: Executor::new("codex").unwrap(),
+    };
+    let decline = attempt::Command::Settle {
+        by: installation(),
+        executor: None,
+        report: Report::Declined {
+            reason: "claim refused".into(),
+            retryable: false,
+        },
+    };
+    let reason = || "user".to_owned();
+    for (step, accepted) in [
+        (Step::Submit(submission("a", false)), true),
+        (Step::Submit(submission("b", false)), true),
+        (report(claim()), true),
+        (
+            Step::Decide(run("a"), Command::Cancel { reason: reason() }),
+            true,
+        ),
+        (report(claim()), false),
+        (report(decline), true),
+    ] {
+        match world.take(&step) {
+            Ok(Decision::Commit(change)) if accepted => world = world.write(*change),
+            other => assert!(!accepted && other.is_err(), "{step:?}: {other:?}"),
+        }
+        invariants(&world);
+    }
+    let cancelled = Conclusion::Cancelled {
+        reason: Some(reason()),
+    };
+    assert_eq!(world.runs[&run("a")].conclusion(), Some(&cancelled));
+    assert_eq!(world.runs[&run("b")].phase(), &Phase::Offered);
 }
