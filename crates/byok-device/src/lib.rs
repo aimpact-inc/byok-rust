@@ -11,6 +11,7 @@ pub mod mailbox;
 pub mod providers;
 pub mod restart;
 pub mod runtimes;
+pub mod sealed;
 pub mod tasks;
 pub mod worker;
 pub mod workspaces;

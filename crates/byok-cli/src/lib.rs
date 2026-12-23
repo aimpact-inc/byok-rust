@@ -6,6 +6,8 @@
 mod failure;
 pub mod keys;
 mod pairing;
+mod provider;
+mod secret;
 
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
@@ -47,6 +49,10 @@ enum Action {
     Pair(pairing::Pair),
     /// Shows the pairing that this device has. Does not ask the Host
     Status,
+    /// The model services for an agent that has no configuration of its own, such as the built-in Pi.
+    /// Stop `byok run` before you change one
+    #[command(subcommand)]
+    Provider(provider::Action),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -95,8 +101,14 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
     match command.action {
         Action::Pair(options) => pairing::pair(options, &root, secrets),
         Action::Status => pairing::status(&root, &*secrets),
+        Action::Provider(action) => provider::act(action, &root, secrets),
         Action::Unpair => pairing::unpair(&root, &*secrets),
     }
+}
+
+fn has_root(root: &Path) -> Result<bool, Failure> {
+    root.try_exists()
+        .map_err(|error| Failure::new(Exit::Failed, format!("the device root: {error}")))
 }
 
 fn default_root() -> Result<PathBuf, Failure> {
@@ -109,7 +121,7 @@ fn default_root() -> Result<PathBuf, Failure> {
     Ok(home.join(DEFAULT_ROOT))
 }
 
-/// `clap` quotes an argument that it does not expect, and that may be a pairing code. So only the
+/// `clap` quotes an argument that it does not expect, and that may be a secret. So only the
 /// kinds that quote nothing are shown as they are.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn usage(error: &clap::Error) -> ExitCode {
@@ -126,8 +138,8 @@ fn usage(error: &clap::Error) -> ExitCode {
         kind => {
             let _ = writeln!(
                 std::io::stderr(),
-                "byok: {}. See `byok --help`. A pairing code is no argument: every user of this \
-                 machine could read it. `byok pair` asks for it.",
+                "byok: {}. See `byok --help`. A pairing code or a key is no argument: every \
+                 user of this machine could read it. `byok` asks for it.",
                 kind.as_str().unwrap_or("wrong arguments"),
             );
         }
