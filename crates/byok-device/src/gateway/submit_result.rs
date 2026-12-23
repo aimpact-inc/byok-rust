@@ -91,6 +91,11 @@ impl Tools for SubmitResult {
         true
     }
 
+    /// The result is only the one of its own task.
+    fn is_for_read_only(&self, _: &str) -> bool {
+        true
+    }
+
     fn attempted(&self) {
         let mut state = self.state();
         if matches!(&*state, State::NotCalled) {

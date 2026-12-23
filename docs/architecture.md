@@ -40,6 +40,12 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
 
+**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
+
+- 内置 Pi 只留 `read`。
+- Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
+- Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
+
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
@@ -295,6 +301,17 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
 
+## 设备和任务的断言
+
+产品自己的服务要认出一台设备，或者一个任务里的一个工具，又不想再发一份凭证。`byok_device::assertions` 用设备的密钥签一份短期的说明，格式是 `byok-wire` 里的两种断言。
+
+- **没有别的进程能要。** 没有 socket、文件或环境变量通到这里。`Assertions` 是设备程序里的一个值，属于产品自己的代码；工具从设备手里拿到 `ToolAssertions`，任务、agent 和工具集都已经填好，工具改不了。agent 只看到工具的地址和答案，看不到断言。所以同一个用户的其他程序，和 agent 自己的 shell，都不能冒充设备或任务。
+- **给谁用写死。** 产品的程序列出全部 audience，逐字比较。一个都不列，就什么也不签。
+- **活 120 秒，每次新签一份。** `jti` 是 128 位随机数，不缓存。检查的一方不容忍时钟误差，设备的时钟快了就会被拒绝。
+- **吊销、解除配对和任务结束。** 读配对和签名在同一把锁里，中间插不进吊销。`TaskAssertions` 被丢掉以后，这个任务的工具再也签不出来，正在同时签的也一样。任务只属于它开始时的那次配对：设备重新配对以后，旧任务的工具不会用新身份签。
+
+发出去的断言收不回来。收的一方必须当场查设备有没有被吊销、任务还在不在跑，而且同一个 `jti` 只收一次。这里也挡不住能读系统密钥库的程序。
+
 ## Run 和队列
 
 一个 Installation 上的一个 Agent 有一个写者队列；只读 home 的 Run 每个 lane 一个队列，互不等待。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
@@ -318,6 +335,35 @@ stateDiagram-v2
 ```
 
 除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
+
+## Bot 的回合
+
+`byok_bot_collaboration::turns::Turns` 把规则、存储、`Runs` 和 `Actions` 接成一个 Host 的一部分。产品实现 `Product`，说明回合在哪里跑、Bot 能选什么；它的整个 Host 都用 `Turns::runs`，包括和 Bot 无关的 Run。这样不管谁让一个 Run 结束，回合都在同一次提交里结束。
+
+```mermaid
+sequenceDiagram
+  participant O as 主人
+  participant T as Turns
+  participant S as store
+  participant D as 设备
+  O->>T: say
+  T->>S: 回合进队列
+  T->>S: start：回合、槽位和 Run 一次提交
+  S->>D: offer
+  D->>S: task.complete
+  Note over S: Run 结束、回合结束、答案、卡片和新回合一次提交
+  T->>O: answers
+```
+
+**一个会话只付一次固定部分的钱。** 人设、长期指示、工具、动作和结果的 schema 是 `Opening`，只在新会话开始时发，它的摘要是 `Setup::opening`。续接的回合只发新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。`Opening` 有任何变化就开新会话，并带上最近 12 个回合。
+
+**没有槽位的线程不轮询。** 它在自己的行上登记等哪一处，腾出槽位的那次提交留一条记号，`advance` 按等待的先后把它们启动。
+
+**时钟归产品。** `Turns::advance` 和 `next_wake` 不等外部系统；到期、投递和等待都是带时间的行，换一个进程接着做。`Actions` 有自己的时钟。
+
+**动作只发生一次。** 卡片的 id 就是动作的 key。卡片进入“执行中”和动作开始在同一次提交里，结束也是。`advance` 交出已批准的卡片，产品给每张卡片开一个任务去调用 `Turns::act`；没人接手，一分钟后再交一次。主人停止时，同一个进程里的动作马上中断，之后由 `Actions` 去查结果。查得晚了，不新开回合，写进这个线程的下一条消息。
+
+**只有主人说了算。** `Turns::command` 是人下命令的唯一入口，先认 Bot 的主人。模型给不了任何 id：新线程、回合、提问和卡片的 id 都由 Host 从回合算出来，重读同一份结果得到同样的 id。
 
 ## HTTP 应用
 

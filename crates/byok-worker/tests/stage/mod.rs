@@ -74,6 +74,7 @@ impl Stage {
             mcp_servers: Vec::new(),
             tool_gate: None,
             file_scope: None,
+            read_only: false,
         }
     }
 
