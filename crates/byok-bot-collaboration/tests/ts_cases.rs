@@ -384,7 +384,7 @@ fn asks(state: &Value, thread: &str) -> Vec<Value> {
         .filter(here)
         .filter(|question| question["answer"].is_null() && question["closed"] != true)
         .map(|question| {
-            json!({ "ask": "question", "question": question["id"],
+            json!({ "ask": "question", "root": "r", "question": question["id"],
                 "expires_at": question["expiresAt"] })
         });
     let cards = rows(&state["cards"]).filter(here).filter_map(|card| {
@@ -400,7 +400,7 @@ fn asks(state: &Value, thread: &str) -> Vec<Value> {
                 "until": card["run"]["deadlineAt"] }),
             _ => return None,
         };
-        Some(json!({ "ask": "card", "card": card["id"], "step": step }))
+        Some(json!({ "ask": "card", "root": "r", "card": card["id"], "step": step }))
     });
     questions.chain(cards).collect()
 }
@@ -603,15 +603,15 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
     let thread = thread(&state, id, &json!({ "submitted": submitted }));
     let asks = list(&facts["questions"])
         .into_iter()
-        .map(|id| json!({ "ask": "question", "question": id, "expires_at": null }));
+        .map(|id| json!({ "ask": "question", "root": "r", "question": id, "expires_at": null }));
     let step = json!({ "step": "pending", "expires_at": 0 });
     let pending = list(&facts["cards"])
         .into_iter()
-        .map(|id| json!({ "ask": "card", "card": id, "step": step }));
+        .map(|id| json!({ "ask": "card", "root": "r", "card": id, "step": step }));
     let step = json!({ "step": "approved", "approval": { "by": "owner", "at": 0 } });
     let actions = list(&facts["actions"])
         .into_iter()
-        .map(|id| json!({ "ask": "card", "card": id, "step": step }));
+        .map(|id| json!({ "ask": "card", "root": "r", "card": id, "step": step }));
     let asks: Vec<Value> = actions.chain(pending).chain(asks).collect();
     let thread = with_asks(&thread, &asks);
     let quota = &facts["providerExhausted"];
@@ -900,7 +900,7 @@ fn root(state: &Value, id: &str) -> Root {
     let running: BTreeMap<String, Value> = active.into_iter().map(started).collect();
     let policy = &budget["policy"];
     let root = json!({
-        "id": id, "running": running,
+        "id": id, "of_main": true, "running": running,
         "spent": { "ms": budget["spentDurationMs"].as_u64().unwrap_or(0),
             "tokens": budget["spentTokens"].as_u64().unwrap_or(0) },
         "limits": { "ms": policy["maxDurationMs"], "tokens": policy["maxTokens"] },
@@ -1640,7 +1640,7 @@ impl Asked {
         let action = &card["action"];
         let row = json!({ "id": card["id"], "digest": "digest",
             "about": { "thread": id, "turn": turn["id"], "root": turn["root"],
-                "authority": turn["authority"], "owner": "owner" },
+                "authority": turn["authority"], "owner": "owner", "of_main": true },
             "proposal": { "proposal": "action", "summary": action["summary"],
                 "draft": action["draft"].to_string(),
                 "target": Target::NoAccount,
@@ -1678,7 +1678,7 @@ impl Asked {
     fn after(&self, outcome: &Applied) -> (Option<String>, Option<String>) {
         let thread = outcome.thread.as_ref().unwrap_or(&self.thread);
         let step = thread.asks().iter().find_map(|ask| match ask {
-            Ask::Card { card, step } if *card == self.card.id => Some(say_step(step)),
+            Ask::Card { card, step, .. } if *card == self.card.id => Some(say_step(step)),
             _ => None,
         });
         let end = outcome.card_ends.first().map(|end| say_end(&end.ending));
@@ -1885,10 +1885,10 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
     let turn = &case["args"];
     let (id, thread) = (text(&turn["id"]), row.id().as_str());
     let about = json!({ "thread": thread, "turn": "asked", "root": turn["root"],
-        "authority": turn["authority"], "owner": "owner" });
+        "authority": turn["authority"], "owner": "owner", "of_main": true });
     let active = bot(Standing::Active);
     let decision = if turn["source"] == "answer" {
-        let ask = json!({ "ask": "question", "question": "q", "expires_at": null });
+        let ask = json!({ "ask": "question", "root": "r", "question": "q", "expires_at": null });
         let question =
             json!({ "id": "q", "about": about, "text": "", "answers": { "answers": "text" } });
         let end = QuestionEnd {
@@ -1910,7 +1910,7 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         decide(command, 0)
     } else {
         let step = json!({ "step": "acting", "claim": "claim", "until": 1, "approval": { "by": "owner", "at": 0 } });
-        let ask = json!({ "ask": "card", "card": "c", "step": step });
+        let ask = json!({ "ask": "card", "root": "r", "card": "c", "step": step });
         let card = json!({ "id": "c", "about": about, "digest": "", "proposal": {
             "proposal": "action", "summary": "", "draft": "{}", "target": Target::NoAccount,
             "kind": { "action": "a", "contract": "1", "repeatable": false } } });
@@ -1976,7 +1976,7 @@ fn question(
     let turn = &state["turns"][text(&row["turnId"])];
     let id = text(&turn["threadId"]);
     let about = json!({ "thread": id, "turn": turn["id"], "root": turn["root"],
-        "authority": turn["authority"], "owner": "owner" });
+        "authority": turn["authority"], "owner": "owner", "of_main": true });
     let question = Question {
         id: QuestionId::new(text(&row["id"])).unwrap(),
         about: serde_json::from_value(about).unwrap(),
@@ -2235,7 +2235,7 @@ fn ask(case: &Value) -> (String, String) {
     for ask in thread.asks() {
         here.push(match ask {
             Ask::Question { expires_at, .. } => format!("question {expires_at:?}"),
-            Ask::Card { card, step } => {
+            Ask::Card { card, step, .. } => {
                 let card = outcome.cards.iter().find(|row| row.id == *card).unwrap();
                 let action = match &card.proposal {
                     Proposal::Action(action) => action.kind.action.as_str(),

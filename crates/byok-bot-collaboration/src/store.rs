@@ -1031,6 +1031,7 @@ impl Loaded {
             Ask::Card {
                 card: it,
                 step: rules::Step::Approved { approval },
+                ..
             } if *it == card.id => match &approval.by {
                 Approver::Rule(scope) => Some(scope),
                 Approver::Owner => None,

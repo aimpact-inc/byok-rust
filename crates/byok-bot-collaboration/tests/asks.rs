@@ -186,17 +186,24 @@ impl World {
             allowed: BTreeSet::new(),
             acted: BTreeSet::new(),
         };
+        world = world.event(authority);
+        world.step(&Move::Run)
+    }
+
+    /// Something outside happened, which is a root of its own.
+    fn event(&self, authority: Authority) -> Self {
         let command = Command::Trigger {
-            bot: &world.bot,
-            thread: &world.thread,
-            new: turn("t0"),
+            bot: &self.bot,
+            thread: &self.thread,
+            new: turn(&format!("t{}", self.turns.len())),
             request: "event".into(),
             authority,
         };
-        let decision = decide(command, NOW).unwrap();
-        world = world.after(&Move::Reopen, decision);
-        let decision = world.decide(&Move::Run).unwrap();
-        world.after(&Move::Run, decision)
+        self.after(&Move::Reopen, decide(command, NOW).unwrap())
+    }
+
+    fn step(&self, step: &Move) -> Self {
+        self.after(step, self.decide(step).unwrap())
     }
 
     fn steps(&self, bounds: Bounds) -> Vec<Move> {
@@ -543,7 +550,13 @@ impl World {
                     assert_eq!(*rule.owner(), owner());
                     next.rules.insert(connection(rule.target()), rule);
                 }
-                Row::Root(_) | Row::Slots(_) | Row::Reactions(_) => {}
+                Row::Root(root) => {
+                    // An answer belongs to the work that asked.
+                    let row = serde_json::to_value(&root).unwrap();
+                    let answers = matches!(step, Move::Answer(..));
+                    assert!(!answers || row["of_main"] == true, "{step:?}");
+                }
+                Row::Slots(_) | Row::Reactions(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }
@@ -552,7 +565,7 @@ impl World {
             assert!(matches!(step, Move::Start(_, Some("1"), NOW)), "{step:?}");
             assert_eq!(self.bot.standing(), Standing::Active);
             let by_rule = self.thread.asks().iter().any(|ask| {
-                matches!(ask, Ask::Card { card: id, step: Step::Approved { approval } }
+                matches!(ask, Ask::Card { card: id, step: Step::Approved { approval }, .. }
                     if *id == card && approval.by != Approver::Owner)
             });
             assert!(!by_rule || self.allows(&self.cards[&card].proposal));
@@ -603,7 +616,7 @@ impl World {
         let mut statuses = [None, None];
         for ask in self.thread.asks() {
             match ask {
-                Ask::Card { card, step } => {
+                Ask::Card { card, step, .. } => {
                     assert!(cards.insert(card), "{self:?}");
                     let pending = matches!(step, Step::Pending { .. });
                     assert!(pending || self.allowed.contains(card), "{self:?}");
@@ -662,7 +675,7 @@ impl World {
 }
 
 fn root(id: &TurnId) -> Root {
-    let row = json!({ "id": id, "spent": { "ms": 0, "tokens": 0 }, "running": {},
+    let row = json!({ "id": id, "of_main": true, "spent": { "ms": 0, "tokens": 0 }, "running": {},
         "limits": { "ms": null, "tokens": null }, "opened": 0, "messages": 0, "continued": {} });
     serde_json::from_value(row).unwrap()
 }
@@ -767,6 +780,39 @@ fn content_from_outside_can_ask_but_not_act() {
     let world = world.after(&step, world.decide(&step).unwrap());
     let next = &world.turns[&world.thread.next().unwrap().turn];
     assert_eq!(next.authority, Authority::Outside);
+}
+
+/// An approved action brings a turn of its own, and that one tells the main thread. The work of
+/// another root does not wait for it.
+#[test]
+fn the_main_thread_hears_about_work_when_its_actions_ended() {
+    let noted = |world: &World| {
+        let Decision::Commit { rows, .. } = world.end_turn(vec![], NOW).unwrap() else {
+            panic!()
+        };
+        let root = rows.iter().find_map(|row| match row {
+            Row::Root(root) => Some(root.reports().is_some()),
+            _ => None,
+        });
+        root.unwrap()
+    };
+    let card = CardId::new("c0").unwrap();
+    let world = World::new(Authority::Bot).step(&Move::Ask("a"));
+    let world = world.step(&Move::Decide(card.clone(), Verdict::Approve));
+    let other = world.event(Authority::Bot).step(&Move::Run);
+    assert!(noted(&other));
+    // The same work goes on beside its action.
+    let mut same = other.clone();
+    let mut row = serde_json::to_value(&other.thread).unwrap();
+    row["running"]["root"] = json!("t0");
+    same.thread = serde_json::from_value(row).unwrap();
+    same.turns.get_mut(&turn("t1")).unwrap().root = turn("t0");
+    assert!(!noted(&same));
+
+    let world = world.step(&Move::Start(card.clone(), Some("1"), NOW));
+    let done = ActionReport::Done { result: None };
+    let world = world.step(&Move::End(card, done, NOW)).step(&Move::Run);
+    assert!(noted(&world));
 }
 
 /// The step of the only card after `t0` proposed an action of this kind under this rule.

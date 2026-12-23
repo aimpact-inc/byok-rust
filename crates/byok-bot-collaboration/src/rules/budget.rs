@@ -14,6 +14,9 @@ use std::num::NonZeroU64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Root {
     id: TurnId,
+    /// The work came to the main thread, which hears how other threads end their part of it. It has
+    /// no part in what the owner says to another thread, or in what a routine does.
+    pub(super) of_main: bool,
     spent: Spent,
     /// When a device took each run that has not ended. A run counts from then on, not while it
     /// waits for its device.
@@ -62,9 +65,10 @@ pub struct Usage {
 }
 
 impl Root {
-    pub(super) fn new(id: TurnId) -> Self {
+    pub(super) fn new(id: TurnId, of_main: bool) -> Self {
         Self {
             id,
+            of_main,
             spent: Spent::default(),
             running: BTreeMap::new(),
             limits: Limits::default(),
