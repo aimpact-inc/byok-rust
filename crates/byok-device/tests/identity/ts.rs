@@ -148,6 +148,9 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     identity.pair(&server.text("code")).await.unwrap();
 
     let inventory = json!({
+        "protocolVersions": [9],
+        "deviceId": "",
+        "productId": "",
         "capabilities": CAPABILITIES,
         "harnesses": [{
             "id": "pi",
