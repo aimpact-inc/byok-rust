@@ -310,8 +310,10 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         }
         "ask" => {
             let mut call = host_tool(body);
-            if rest == "nothing" {
-                call.arguments.clear();
+            match rest {
+                "" => {}
+                "nothing" => call.arguments.clear(),
+                arguments => call.arguments = arguments.into(),
             }
             reply.call(&call)?;
             return reply.close("tool_use");

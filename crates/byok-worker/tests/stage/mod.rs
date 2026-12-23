@@ -28,6 +28,8 @@ pub const HOLD: &str = "SCRIPTED_HOLD";
 
 /// The file with the frames that the fake pi has read.
 pub const HEARD: &str = "pi.heard";
+/// The file with the instructions of each start of the fake pi.
+pub const INSTRUCTIONS: &str = "pi.instructions";
 
 /// macOS can hold up a new executable for more than a minute.
 pub const LONG: Duration = Duration::from_secs(180);
