@@ -246,6 +246,11 @@ impl Drop for Serving {
 }
 
 impl Serving {
+    /// What the address has that nobody else may know.
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
+    }
+
     /// For [`byok_runtime::Launch::mcp_servers`].
     pub fn address(&self) -> &McpServer {
         &self.address

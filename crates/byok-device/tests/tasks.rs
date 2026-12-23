@@ -15,8 +15,8 @@ use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{ClientVersion, RuntimeUnavailableCause};
@@ -38,6 +38,8 @@ use tokio::time::{Instant, sleep, timeout};
 const ASK: &str = "ask";
 /// The begin of a prompt whose rest the agent submits as its result.
 const SUBMIT: &str = "submit ";
+/// The provider key of every task. JSON writes it in another way.
+const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
@@ -100,6 +102,7 @@ impl Control for Playing {
             return Ok(());
         }
         if let Some(result) = text.strip_prefix(SUBMIT) {
+            let result = &result.replace("<address>", &self.servers[0].url);
             let call = ToolCall {
                 name: SubmitResult::NAME.into(),
                 arguments: result.into(),
@@ -164,9 +167,11 @@ impl Admission for Admit {
                 retryable: true,
             }));
         }
+        let mut launch = place.launch(BTreeMap::new());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
-            launch: place.launch(BTreeMap::new()),
+            launch,
             host_approves: assignment.instruction == ASK
                 || assignment.instruction.starts_with(SUBMIT),
             prompt: assignment.instruction,
@@ -358,6 +363,7 @@ impl Device {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
+                provider_key: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -659,13 +665,20 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
 /// but nobody asks it about this one.
 #[tokio::test]
 async fn a_task_returns_the_document_that_its_offer_asks_for() {
-    for (result, is_right) in [(r#"{"done":true}"#, true), (r#"{"done":7}"#, false)] {
+    for (result, is_right) in [
+        (r#"{"done":true}"#, true),
+        (r#"{"done":7}"#, false),
+        (r#"{"done":true,"note":"it is \u0073k-\"1"}"#, false),
+        (r#"{"done":true,"note":"GET <address>"}"#, false),
+    ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
         offer["terminalProjection"] = json!({
             "mode": "result-document", "contract": "c",
             "schema": {
-                "type": "object", "properties": { "done": { "type": "boolean" } },
+                "type": "object", "properties": {
+                    "done": { "type": "boolean" }, "note": { "type": "string" },
+                },
                 "required": ["done"], "additionalProperties": false,
             },
         });

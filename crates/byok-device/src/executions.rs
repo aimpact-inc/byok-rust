@@ -17,8 +17,8 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, Evidence, FailureClass, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Event, Evidence, FailureClass, Launch, OpenError, ProviderKey, Runtime,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
@@ -424,6 +424,7 @@ impl Shared {
     async fn serve(
         &self,
         contract: Option<ResultContract>,
+        key: Option<&ProviderKey>,
     ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
         let Some(contract) = contract else {
             return Ok(None);
@@ -433,6 +434,8 @@ impl Shared {
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let submit = Arc::new(SubmitResult::new(contract));
         let serving = gateway.serve(submit.clone(), submit.clone(), None)?;
+        let key = key.map(ProviderKey::expose);
+        submit.keep_back(key.into_iter().chain([serving.secret()]));
         Ok(Some((submit, serving)))
     }
 
@@ -806,7 +809,7 @@ async fn run_worker(
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result).await {
+    let opened = match at.shared.serve(result, launch.provider_key.as_ref()).await {
         Ok(served) => {
             let servers = served.iter().map(|(_, serving)| serving.address().clone());
             launch.mcp_servers.extend(servers);
