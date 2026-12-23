@@ -47,10 +47,10 @@ impl Host {
                 failures: false,
             },
         };
-        let accepted = self
-            .runs
-            .submit(&tenant(tenant_id), submission, format!("do {run}"), now);
-        accepted.await.unwrap();
+        self.runs
+            .submit(&tenant(tenant_id), submission, format!("do {run}"), now)
+            .await
+            .unwrap();
     }
 
     async fn report(
@@ -74,8 +74,9 @@ impl Host {
     async fn mail(&self, tenant_id: &str) -> Vec<String> {
         let mail = self
             .store
-            .deliveries(&tenant(tenant_id), &installation(), 0, 100);
-        let mail = mail.await.unwrap().into_iter();
+            .deliveries(&tenant(tenant_id), &installation(), 0, 100)
+            .await;
+        let mail = mail.unwrap().into_iter();
         mail.map(|delivery| match delivery.message {
             Message::Offer { attempt, .. } => format!("offer {attempt}"),
             Message::Cancel { attempt, reason } => format!("cancel {attempt} {reason}"),
@@ -178,15 +179,17 @@ async fn a_revoked_installation_leaves_no_open_run() {
     host.report("a", "r.1", claim(), 1).await.unwrap();
     host.report("a", "v.1", claim(), 1).await.unwrap();
     let reason = "user".to_owned();
-    let stop = host.runs.cancel(&tenant("a"), &run_id("v"), reason, 2);
-    stop.await.unwrap();
+    host.runs
+        .cancel(&tenant("a"), &run_id("v"), reason, 2)
+        .await
+        .unwrap();
     assert_eq!(host.phase("a", "v").await, Phase::Stopping);
 
     for _ in 0..2 {
-        let retired = host
-            .runs
-            .retire(&tenant("a"), &installation(), "revoked", 3);
-        retired.await.unwrap();
+        host.runs
+            .retire(&tenant("a"), &installation(), "revoked", 3)
+            .await
+            .unwrap();
     }
     for (run, reason) in [
         ("r", "revoked"),

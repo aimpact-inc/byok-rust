@@ -45,8 +45,10 @@ fn complete() -> attempt::Command {
 }
 
 async fn offers(store: &dyn RunStore, tenant_id: &str) -> Vec<String> {
-    let mail = store.deliveries(&tenant(tenant_id), &installation(), 0, 100);
-    let mail = mail.await.unwrap().into_iter();
+    let mail = store
+        .deliveries(&tenant(tenant_id), &installation(), 0, 100)
+        .await;
+    let mail = mail.unwrap().into_iter();
     mail.filter_map(|delivery| match delivery.message {
         Message::Offer { attempt, .. } => Some(attempt.to_string()),
         Message::Cancel { .. } => None,
@@ -98,8 +100,9 @@ pub async fn one_successor<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
         let name = format!("tenant-{round}");
         let stores = [Arc::new(open().await), Arc::new(open().await)];
         for id in ["r", "s", "t"] {
-            let accepted = submit(&*stores[0], &tenant(&name), submission(id), "".into(), 0);
-            accepted.await.unwrap();
+            submit(&*stores[0], &tenant(&name), submission(id), "".into(), 0)
+                .await
+                .unwrap();
         }
         for command in [
             claim("codex"),
@@ -140,8 +143,9 @@ pub async fn one_successor<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
 
 pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
-    let accepted = submit(&store, &tenant("a"), submission("r"), "".into(), 0).await;
-    accepted.unwrap();
+    submit(&store, &tenant("a"), submission("r"), "".into(), 0)
+        .await
+        .unwrap();
 
     let foreign = tenant("b");
     let retire = Command::Retire { cause: "x".into() };
@@ -165,8 +169,9 @@ pub async fn isolation<S: RunStore>(open: impl AsyncFn() -> S) {
 /// The commands of a lone attempt would leave the run behind.
 pub async fn no_way_around_the_run<S: RunStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
-    let accepted = submit(&store, &tenant("a"), submission("r"), "".into(), 0).await;
-    accepted.unwrap();
+    submit(&store, &tenant("a"), submission("r"), "".into(), 0)
+        .await
+        .unwrap();
     let around = byok_store::execute(&store, &tenant("a"), &attempt("r.1"), claim("codex")).await;
     assert!(matches!(around, Err(ExecuteError::OfRun)), "{around:?}");
     let early = report(&store, &tenant("a"), &attempt("r.1"), complete(), 0).await;
@@ -183,15 +188,17 @@ pub async fn interrupted_successor<S: RunStore>(
     let (store, reader) = (open().await, open().await);
     let tenant = tenant("a");
     for id in ["r", "s"] {
-        let accepted = submit(&store, &tenant, submission(id), "".into(), 0).await;
-        accepted.unwrap();
+        submit(&store, &tenant, submission(id), "".into(), 0)
+            .await
+            .unwrap();
     }
     for command in [
         claim("codex"),
         attempt::Command::Start { by: installation() },
     ] {
-        let applied = report(&store, &tenant, &attempt("r.1"), command, 1).await;
-        applied.unwrap();
+        report(&store, &tenant, &attempt("r.1"), command, 1)
+            .await
+            .unwrap();
     }
     let before = reader.scope(&tenant, &run_id("r"), None).await.unwrap();
     let error = report(&store, &tenant, &attempt("r.1"), complete(), 2).await;
@@ -217,8 +224,9 @@ pub async fn due_in_order<S: RunStore>(open: impl AsyncFn() -> S) {
     for (name, id, submitted) in [("b", "r", 5), ("a", "s", 7), ("a", "r", 5), ("a", "t", 5)] {
         let mut submission = submission(id);
         submission.agent = AgentId::new(id).unwrap();
-        let accepted = submit(&store, &tenant(name), submission, "".into(), submitted).await;
-        accepted.unwrap();
+        submit(&store, &tenant(name), submission, "".into(), submitted)
+            .await
+            .unwrap();
     }
     let mut found = Vec::new();
     let mut last: Option<Due> = None;
@@ -244,8 +252,8 @@ struct Counter<'a> {
 
 impl Counter<'_> {
     async fn count(&self) -> Option<Versioned<String>> {
-        let row = self.store.load_row(&tenant("a"), "counter", "ended");
-        row.await.unwrap()
+        let row = self.store.load_row(&tenant("a"), "counter", "ended").await;
+        row.unwrap()
     }
 }
 
@@ -297,8 +305,9 @@ pub async fn joined_rows<S: RunStore>(open: impl AsyncFn() -> S) {
         claim("codex"),
         attempt::Command::Start { by: installation() },
     ] {
-        let applied = report(&store, &tenant, &attempt("r.1"), command, 1).await;
-        applied.unwrap();
+        report(&store, &tenant, &attempt("r.1"), command, 1)
+            .await
+            .unwrap();
     }
     let counter = Counter {
         store: &store,
