@@ -1,8 +1,9 @@
 #[cfg(test)]
 mod tests;
 
-use super::{SqliteStore, backend, deliver, put_attempt, read_attempt};
-use crate::runs::{Commit, Due, RowChange, RunChange, RunStore, Scope};
+use super::devices::is_registered;
+use super::{SqliteStore, backend, deliver, put_attempt, read_attempt, tell};
+use crate::runs::{Commit, Due, News, RowChange, RunChange, RunStore, Scope};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::run::{Queue, Run};
@@ -163,7 +164,7 @@ fn put_queue(
     one(changed)
 }
 
-/// A new run comes with its request.
+/// A new run comes with its request, and only for an installation that can receive it.
 fn put_run(
     transaction: &Transaction<'_>,
     tenant: &str,
@@ -190,7 +191,11 @@ fn put_run(
         "INSERT INTO requests (tenant, run, body) VALUES (?1, ?2, ?3)",
         params![tenant, id, request],
     )?;
-    Ok(())
+    if is_registered(transaction, tenant, installation)? {
+        Ok(())
+    } else {
+        Err(StoreError::NotRegistered)
+    }
 }
 
 fn one(changed: usize) -> Result<(), StoreError> {
@@ -288,9 +293,17 @@ impl RunStore for SqliteStore {
     }
 
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
-        let tenant = tenant.clone();
+        let (tenant, news) = (tenant.clone(), self.news.clone());
         self.database
-            .run(move |connection| write(connection, tenant.as_str(), &commit))
+            .run(move |connection| {
+                write(connection, tenant.as_str(), &commit)?;
+                for change in commit.runs() {
+                    if !change.change().messages.is_empty() {
+                        tell(&news, &tenant, change.installation());
+                    }
+                }
+                Ok(())
+            })
             .await
     }
 
@@ -333,6 +346,19 @@ impl RunStore for SqliteStore {
                 Ok(statement.query_row([], |row| row.get(0)).optional()?)
             })
             .await
+    }
+
+    async fn listen(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<News, StoreError> {
+        let mut news = self.news.subscribe();
+        let key = (tenant.clone(), installation.clone());
+        Ok(Box::pin(async move {
+            // An error means that some were missed, and this key may be one of them.
+            while news.recv().await.is_ok_and(|told| told != key) {}
+        }))
     }
 
     async fn open_run(

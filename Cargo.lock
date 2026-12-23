@@ -317,11 +317,24 @@ dependencies = [
 name = "byok-host"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "base64 0.23.1",
  "byok-kernel",
  "byok-store",
  "byok-wire",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
  "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

@@ -195,6 +195,11 @@ impl Run {
         &self.submission
     }
 
+    /// When the store accepted the submission.
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+
     pub fn phase(&self) -> &Phase {
         &self.phase
     }

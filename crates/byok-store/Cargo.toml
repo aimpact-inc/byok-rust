@@ -16,7 +16,7 @@ byok-kernel.workspace = true
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 
 [dev-dependencies]
 byok-store = { path = ".", features = ["sqlite"] }

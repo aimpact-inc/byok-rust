@@ -24,6 +24,17 @@ fn installation() -> InstallationId {
     InstallationId::new("installation-1").unwrap()
 }
 
+/// Opens the store, with the installation in it.
+fn open(path: &Path) -> SqliteStore {
+    let store = SqliteStore::open(path).unwrap();
+    let connection = store.database.connection.lock().unwrap();
+    let register = "INSERT INTO devices (installation, tenant, product, name, public_key)
+                    VALUES ('installation-1', 'tenant-1', '', '', '') ON CONFLICT DO NOTHING";
+    connection.execute(register, []).unwrap();
+    drop(connection);
+    store
+}
+
 /// What happens to a run or an attempt, and when.
 #[derive(Clone, Debug)]
 enum Step {
@@ -166,7 +177,7 @@ impl Meter {
 
 /// Runs that ended, each after a retry, and then runs that wait. One more run works.
 async fn past(path: &Path, ended: usize, queued: usize) {
-    let store = SqliteStore::open(path).unwrap();
+    let store = open(path);
     // Only this preparation does without the disk.
     let relaxed = "PRAGMA synchronous = OFF";
     let connection = store.database.connection.clone();
@@ -313,7 +324,7 @@ fn dump(path: &Path) -> Vec<String> {
 /// Runs the story, and stops for its killer before or after the statement with this number. A
 /// statement that only reads is not counted.
 async fn victim(path: &Path, point: usize) {
-    let store = SqliteStore::open(path).unwrap();
+    let store = open(path);
     let mut passed = 0;
     let stop = move |event: TraceEvent<'_>| {
         let sql = match &event {
@@ -351,7 +362,7 @@ async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
     // The states between two steps, without any kill.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);
-    let store = SqliteStore::open(&path).unwrap();
+    let store = open(&path);
     let mut states = vec![dump(&path)];
     for (step, now) in story() {
         assert_eq!(take(&store, step, now).await.unwrap(), Applied::Committed);

@@ -33,8 +33,9 @@ impl Runs {
         Self { store }
     }
 
-    /// Accepts a request of a user. `request` is its content, which no rule here reads. Whether the
-    /// installation exists and may receive work is for the caller to check.
+    /// Accepts a request of a user. `request` is its content, which no rule here reads. For a device
+    /// of the HTTP application, use [`App::submit`](crate::http::App::submit). The store refuses a
+    /// new run for an installation that is not registered in this tenant.
     pub async fn submit(
         &self,
         tenant: &TenantId,
@@ -83,8 +84,8 @@ impl Runs {
         report(&*self.store, tenant, attempt, command, now).await
     }
 
-    /// Ends every open run of a revoked installation. The caller already refuses its new
-    /// submissions. After an error, a repetition continues.
+    /// Ends every open run of a revoked installation, which gets no new ones. After an error, a
+    /// repetition continues.
     pub async fn retire(
         &self,
         tenant: &TenantId,

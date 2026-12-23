@@ -201,6 +201,31 @@ stateDiagram-v2
 
 除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
 
+## HTTP 应用
+
+`byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。Run、Attempt、设备、配对码和 token 都在 Host 的同一个库里。产品在自己的进程里用 `App::submit` 提交 Run。
+
+| 路径 | 谁调用 | 凭证 |
+| --- | --- | --- |
+| `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
+| `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
+| `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
+
+- 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
+- 别的租户的任务和不存在的任务得到同一个应答。
+- 配对码和 token 在库里只有 SHA-256。
+- 吊销立即生效，等待中的 poll 也会结束。删除凭证和记下“待关闭”是同一次提交；接着每个没结束的 Run 提交一次；最后删除登记行。
+- 新的 Run 在自己的提交里检查设备已登记、没有被吊销，所以“待关闭”的 Run 只会变少。
+- 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
+- poll 先开始监听，再读，最后等待。读和等待之间写入的消息或吊销会立刻结束等待。监听由 store 提供（`RunStore::listen`），任何入口写入的消息都算，产品不用另外通知。别的进程写入的可能听不到，要靠 `Environment::sleep` 提前返回再读一次。
+
+部署方要做三件事：
+
+- **限速。** TLS、限速和请求超时由前面的服务器负责，其中 `/byok/pair` 必须按来源地址限速。没有配对码的人也能猜中某个码的前 4 位（共 2^20 种），猜中 5 次就让它作废。每个地址每分钟最多 10 次时，它在 10 分钟内废掉某一个码的机会约为 1/52000。请求经隧道或代理进来、看不到可信的来源地址时，改为限制总数。
+- **定时器。** 启动时和之后每隔几秒调用 `finish_revocations` 和 `Runs::advance`。替换旧设备的配对请求如果中途断开，不会有人重复它，旧设备的 Run 只能靠定时器关闭。没有要做的事时，两者各查一次索引。
+- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。
+
 ## 扩展
 
 第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。用户和第三方用进程外的 MCP server 加一份声明。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
