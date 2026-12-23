@@ -301,6 +301,10 @@ dependencies = [
  "byok-wire",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
  "log",
  "reqwest",
  "serde",
@@ -310,6 +314,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -319,7 +324,9 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "byok-device",
  "byok-kernel",
+ "byok-platform",
  "byok-store",
  "byok-wire",
  "bytes",
@@ -336,6 +343,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -380,6 +388,7 @@ dependencies = [
  "byok-store",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -412,11 +421,14 @@ name = "byok-worker"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "byok-device",
+ "byok-host",
  "byok-kernel",
  "byok-platform",
  "byok-runtime",
  "byok-store",
+ "byok-wire",
  "byok-worker",
  "image",
  "oar",
@@ -424,6 +436,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "unicode-normalization",

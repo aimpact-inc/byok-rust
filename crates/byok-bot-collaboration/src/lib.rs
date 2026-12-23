@@ -6,4 +6,4 @@
 mod ids;
 pub mod rules;
 
-pub use ids::{BotId, IdError, RunId, ThreadId, TurnId};
+pub use ids::{BotId, CardId, ClaimId, IdError, PersonId, QuestionId, ThreadId, TurnId};

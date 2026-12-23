@@ -15,14 +15,15 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, McpServer, OpenError, Provider, ProviderKey, SessionRef,
-    ToolCall, Verdict,
+    ControlError, Descriptor, Event, FileRoot, Found, McpServer, OpenError, Provider, ProviderKey,
+    SessionRef, ToolCall, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The version of the release that both programs belong to.
@@ -30,10 +31,16 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// The longest frame without its length.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+// JSON writes one byte as six at most.
+const _: () = assert!(6 * crate::MAX_TOOL_TEXT < MAX_FRAME);
 
 /// How many [`ToDevice::Ask`] may wait for their [`ToWorker::Verdict`] at one time. The device ends a
 /// session that asks more.
 pub const QUESTIONS: usize = 32;
+
+/// How long the device waits after [`ToWorker::Close`] for the worker to exit, before it ends the
+/// process tree of the worker.
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// The first frame in both directions. Everything after it may differ between two builds.
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,6 +67,8 @@ impl Hello {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToWorker {
     Launch(Box<Launch>),
+    /// In place of a launch: tell whether it could start, and exit. The key is not in it.
+    Probe(Box<Launch>),
     Key(#[serde(with = "key")] ProviderKey),
     Call {
         id: u64,
@@ -81,6 +90,8 @@ pub enum ToWorker {
 pub enum ToDevice {
     /// What this worker can run.
     Runtimes(Vec<Descriptor>),
+    /// The answer to [`ToWorker::Probe`], and the last frame then.
+    Found(Found),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),
@@ -108,10 +119,14 @@ pub struct Launch {
     pub state: OsString,
     pub executable: Option<OsString>,
     pub model: Option<String>,
+    pub effort: Option<String>,
+    pub instructions: Option<String>,
     pub provider: Option<Provider>,
+    pub subscription: bool,
     pub resume: Option<SessionRef>,
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,
+    pub file_scope: Option<Vec<FileRoot>>,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
 }
@@ -179,6 +194,21 @@ pub async fn read<T: DeserializeOwned>(
     match serde_json::from_slice(&frame) {
         Ok(frame) => Ok(Some(frame)),
         Err(error) => Err(PipeError::Malformed(error.column())),
+    }
+}
+
+/// A path itself can only be serialized when it is Unicode.
+pub(crate) mod path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
+        OsString::deserialize(from).map(PathBuf::from)
     }
 }
 

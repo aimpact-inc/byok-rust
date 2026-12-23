@@ -1,12 +1,12 @@
 //! Drives pi-runtime, a program of its own, over the JSON lines of its host profile.
 //!
-//! pi only runs the loop around the model. It has no tools: it asks this process to run a tool of
-//! the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It reads nothing but the
-//! file that this module writes for it, and keeps the session in [`Launch::state`].
+//! pi only runs the loop around the model. It has no tools: it asks this process to run one of
+//! [`crate::tools`] or of the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It
+//! reads nothing but the file that this module writes for it, and keeps the session in
+//! [`Launch::state`].
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
-//! always has the model and the tools that it began with, see [`pinned`], and no system prompt that
-//! could change.
+//! always has the model, the tools and the instructions that it began with, see [`pinned`].
 //!
 //! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
@@ -15,12 +15,13 @@ mod session;
 mod tools;
 
 use crate::Driver;
+use crate::tools::Tools;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Provider, Runtime, Session,
-    SessionRef, StillRunning,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Provider, Runtime, Session,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, pipe,
 };
 use serde_json::{Value, json};
 use session::Link;
@@ -33,13 +34,19 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
-use tools::HostTools;
+use tools::{HostTools, PiTools};
 use uuid::Uuid;
 
-/// How long pi may take to end by itself. With [`END_WITHIN`] it is shorter than the device waits
-/// for this process.
+/// How long pi may take to end by itself.
 const EXIT_WITHIN: Duration = Duration::from_secs(2);
-const END_WITHIN: Duration = Duration::from_secs(2);
+const END_WITHIN: Duration = Duration::from_millis(1500);
+/// How long a session may take to end, with pi and every tool. The rest of the time that the device
+/// waits is for the end of this process.
+const CLOSE_WITHIN: Duration = Duration::from_secs(4);
+const _: () = {
+    assert!(EXIT_WITHIN.as_millis() + END_WITHIN.as_millis() < CLOSE_WITHIN.as_millis());
+    assert!(CLOSE_WITHIN.as_millis() < pipe::CLOSE_WITHIN.as_millis());
+};
 /// How much of the end of stderr tells why pi did not start.
 const REASON_BYTES: usize = 1024;
 
@@ -66,7 +73,12 @@ fn descriptor() -> Descriptor {
         mcp_servers: true,
         tool_gate: true,
         provider_key: true,
+        // pi passes on any word, also to a service that ignores it, so nobody could tell.
+        effort: false,
+        instructions: true,
+        file_scope: true,
         provider: true,
+        subscription: false,
     }
 }
 
@@ -99,14 +111,18 @@ fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
 /// a server may write the same definitions in another order the next time, and the model service
 /// would not know them again.
 fn pinned(
-    resumed: bool,
+    launch: &Launch,
     directory: &Path,
     provider: &Provider,
     tools: Value,
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
-    let now = json!({"service": service::identity(provider), "tools": tools});
-    if !resumed {
+    let now = json!({
+        "service": service::identity(provider),
+        "tools": tools,
+        "instructions": launch.instructions,
+    });
+    if launch.resume.is_none() {
         fs::write(file, now.to_string()).map_err(failed)?;
         return Ok(tools);
     }
@@ -118,6 +134,10 @@ fn pinned(
             let reason = format!("it began with another `{name}` of the provider");
             return Err(OpenError::NotResumable(reason));
         }
+    }
+    if first["instructions"] != now["instructions"] {
+        let reason = "it began with other instructions";
+        return Err(OpenError::NotResumable(reason.into()));
     }
     if first["tools"] != tools {
         let names = |tools: &Value| -> Vec<String> {
@@ -133,23 +153,33 @@ fn pinned(
     Ok(first["tools"].take())
 }
 
+/// The device brings pi along, so nobody searches for it.
+fn program(launch: &Launch) -> Result<PathBuf, OpenError> {
+    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
+    let program = launch.executable.clone();
+    let program = program.ok_or_else(|| OpenError::Missing("executable".into()))?;
+    if !program.is_absolute() || !program.is_file() {
+        let reason = format!("{} is no absolute path of a file", program.display());
+        return Err(unavailable(UnavailableCause::NotInstalled, &reason));
+    }
+    Ok(program)
+}
+
+fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
+    let reason = format!("pi: {reason}");
+    OpenError::Unavailable(Unavailable { cause, reason })
+}
+
 /// `config` is what pi reads when it starts. The key is not in it. Blocks, because it writes that.
 fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Result<Root, OpenError> {
-    let program = launch.executable.clone().filter(|path| path.is_absolute());
-    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
-    let program = program.ok_or_else(|| {
-        OpenError::Unavailable("pi: the launch names no absolute executable".into())
-    })?;
-    if !program.is_file() {
-        let program = program.display();
-        return Err(OpenError::Unavailable(format!(
-            "pi: {program} does not exist"
-        )));
-    }
+    let program = program(launch)?;
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
     config["sessionDir"] = path.into();
     config["sessionId"] = id.into();
+    if let Some(instructions) = &launch.instructions {
+        config["systemPrompt"] = instructions.as_str().into();
+    }
     let file = launch.scratch.join("pi.json");
     fs::write(&file, config.to_string()).map_err(failed)?;
     let mut args = vec![
@@ -169,31 +199,50 @@ fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Resul
     })
 }
 
+/// The model service of `launch`, and the start of what pi reads about it.
+fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
+    let provider = launch.provider.clone();
+    let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
+    let config = service::config(&provider)?;
+    Ok((provider, config))
+}
+
 #[async_trait]
 impl Runtime for Pi {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        configured(&launch)?;
+        let program = spawn_blocking(move || program(&launch));
+        Ok(Found {
+            executable: program.await.map_err(failed)??,
+            version: None,
+        })
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
-        let provider = launch.provider.clone();
-        let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-        let config = service::config(&provider)?;
-        let tools = HostTools::connect(&launch.mcp_servers).await;
-        let tools = tools.map_err(OpenError::Failed)?;
+        let (provider, config) = configured(&launch)?;
+        let host = HostTools::connect(&launch.mcp_servers).await;
+        let host = host.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
-        let definitions = tools.definitions();
         let spawned = spawn_blocking(move || {
+            let built_in = Tools::open(&start, trees.clone());
+            let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
+            let tools = PiTools { built_in, host };
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(start.resume.is_some(), &directory, &provider, definitions)?;
+            let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
             let root = root(&start, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
-                SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),
+                SpawnError::Start(error) => {
+                    unavailable(UnavailableCause::NotExecutable, &error.to_string())
+                }
                 SpawnError::Own(_) => failed(error),
             })?;
-            Ok::<_, OpenError>((session, definitions, tree, pipes))
+            Ok::<_, OpenError>((session, tools, definitions, tree, pipes))
         });
-        let (session, definitions, tree, pipes) = spawned.await.map_err(failed)??;
+        let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
         let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
         match connected {
@@ -244,7 +293,7 @@ async fn connect(
     pipes: Pipes,
     session: &SessionRef,
     launch: Launch,
-    tools: HostTools,
+    tools: PiTools,
     definitions: Value,
 ) -> (Connected, JoinHandle<String>) {
     let Pipes {
@@ -344,12 +393,19 @@ impl Control for PiControl {
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
-        self.link.close().await;
-        let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-        self.tree.end().await?;
-        // What pi wrote last is still in the pipe.
-        let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-        self.link.finish("the session is closed");
-        Ok(())
+        self.link.close();
+        let pi = async {
+            let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
+            self.tree.end().await?;
+            // What pi wrote last is still in the pipe. Whoever holds that open still runs.
+            self.link.ended().await;
+            Ok(())
+        };
+        let both = async {
+            let (pi, tools) = tokio::join!(pi, self.link.end_tools(CLOSE_WITHIN));
+            pi.and(tools)
+        };
+        let ended = timeout(CLOSE_WITHIN, both).await;
+        ended.unwrap_or_else(|_| Err(StillRunning("the session did not end in time".into())))
     }
 }

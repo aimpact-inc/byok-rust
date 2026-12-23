@@ -75,6 +75,12 @@ async fn the_end_of_an_attempt_starts_one_successor() {
 }
 
 #[tokio::test]
+async fn readers_of_a_home_wait_only_for_their_own_lane() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::lanes(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_tenant_cannot_reach_the_run_of_another() {
     let dir = TempDir::new().unwrap();
     contract::runs::isolation(async || open(&dir)).await;
@@ -100,6 +106,12 @@ async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
     contract::runs::joined_rows(async || open(&dir)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_reads_one_moment() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::one_moment(async || open(&dir)).await;
+}
+
 #[tokio::test]
 async fn a_run_needs_an_installation_until_its_commit() {
     let dir = TempDir::new().unwrap();
@@ -122,6 +134,18 @@ async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn an_action_and_the_rows_of_its_asker_commit_together() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::one_commit_with_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn due_actions_come_in_order_and_page_by_page() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::due_in_order(async || open(&dir)).await;
 }
 
 #[test]

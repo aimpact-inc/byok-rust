@@ -1,14 +1,14 @@
 //! One session: which prompt runs, what pi asks for, and what the device hears of it.
 
 use super::read;
-use super::tools::HostTools;
+use super::tools::PiTools;
 use crate::redact::Redactor;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, Protocol, ProviderKey, ToolCall, ToolGate, TurnEnd,
-    Verdict,
+    ControlError, Event, Evidence, FailureClass, Launch, Protocol, ProviderKey, StillRunning,
+    ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -16,8 +16,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Notify, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::sleep;
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many. pi stops
@@ -25,7 +24,7 @@ use tokio::time::sleep;
 const EVENTS: usize = 64 * 1024;
 /// How many lines wait for pi.
 const LINES: usize = 256;
-/// How long pi may take to end a turn that was interrupted, or that it has settled with calls open.
+/// How long a turn may take to end after an interrupt, or after pi has settled it with calls open.
 const TURN_WITHIN: Duration = Duration::from_secs(10);
 /// How much of the reason for a failed call the model reads. More could make the frame too long, and
 /// then pi would wait for a day.
@@ -42,7 +41,7 @@ pub(super) struct Link {
     protocol: Option<Protocol>,
     key: Option<ProviderKey>,
     gate: Option<Arc<dyn ToolGate>>,
-    tools: HostTools,
+    tools: PiTools,
     /// What pi and the model know about them.
     definitions: Value,
     /// The longest line that pi reads.
@@ -58,8 +57,9 @@ struct State {
     leaving: Option<Leaving>,
     frames: u64,
     asked: BTreeMap<u64, oneshot::Sender<Result<Value, Refused>>>,
-    /// The tools that run for pi, by the id of its request.
-    calls: BTreeMap<String, JoinHandle<()>>,
+    /// The tools that run for pi, by the id of its request, with whether they have to stop. A call
+    /// stays here until nothing runs for it any more.
+    calls: BTreeMap<String, watch::Sender<bool>>,
     closing: bool,
     /// Why the session has ended.
     reason: String,
@@ -125,7 +125,7 @@ impl Link {
         stdout: BufReader<ChildStdout>,
         ready: &Value,
         launch: Launch,
-        tools: HostTools,
+        tools: PiTools,
         mut definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Event>) {
         // Neither of the two reaches the model.
@@ -146,7 +146,7 @@ impl Link {
         places: usize,
         frame_bytes: u64,
         launch: Launch,
-        tools: HostTools,
+        tools: PiTools,
         definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Event>) {
         let (events, received) = mpsc::channel(places + 1);
@@ -225,9 +225,10 @@ impl Link {
     async fn register(&self) -> Result<(), Refused> {
         let configured = self.configure(self.definitions.clone()).await?;
         let active = configured["activeTools"].as_array();
-        let names = active.into_iter().flatten().map(Value::as_str);
-        if !names.eq(self.tools.names().map(Some)) {
-            let reason = format!("pi has other tools than those of the Host: {configured}");
+        // pi sorts them.
+        let names: BTreeSet<_> = active.into_iter().flatten().map(Value::as_str).collect();
+        if names != self.tools.names().map(Some).collect() {
+            let reason = format!("pi has other tools than it was given: {configured}");
             return Err(Refused::Because(reason));
         }
         Ok(())
@@ -341,7 +342,8 @@ impl Link {
             }
             Err(Refused::Closed) => return Err(ControlError::Closed),
             Err(refused) => {
-                self.event(&mut state, Event::TurnEnded(failed(refused.to_string())));
+                let end = failed(refused.to_string(), FailureClass::Unknown);
+                self.event(&mut state, Event::TurnEnded(end));
             }
         }
         Ok(())
@@ -399,7 +401,7 @@ impl Link {
         if !again {
             self.limit(frame, false);
         }
-        stop(&mut state.calls);
+        stop(&state.calls);
         let sent = self.send(&mut state, json!({"type": "abort"}));
         sent.map(drop).map_err(|_| ControlError::Closed)
     }
@@ -417,18 +419,24 @@ impl Link {
         });
     }
 
-    /// Asks pi to exit. When it returns, no tool runs any more.
-    pub(super) async fn close(&self) {
-        let calls = {
-            let mut state = self.state();
-            state.closing = true;
-            state.stdin = None;
-            std::mem::take(&mut state.calls)
-        };
-        for call in calls.into_values() {
-            call.abort();
-            let _ = call.await;
-        }
+    /// Asks pi to exit, and every call to stop.
+    pub(super) fn close(&self) {
+        let mut state = self.state();
+        state.closing = true;
+        state.stdin = None;
+        stop(&state.calls);
+    }
+
+    /// Call it after [`Self::close`]. `Ok` proves that nothing runs that a tool had started here.
+    pub(super) async fn end_tools(&self, within: Duration) -> Result<(), StillRunning> {
+        self.tools.built_in.close(within).await?;
+        self.idle().await;
+        Ok(())
+    }
+
+    async fn idle(&self) {
+        self.wait(|state| state.calls.is_empty().then_some(()))
+            .await;
     }
 
     pub(super) async fn ended(&self) {
@@ -448,6 +456,10 @@ impl Link {
     }
 
     fn end(&self, state: &mut State, reason: &str) {
+        self.end_as(state, reason, FailureClass::Unknown);
+    }
+
+    fn end_as(&self, state: &mut State, reason: &str, class: FailureClass) {
         let Some(out) = state.out.take() else { return };
         state.reason = reason.into();
         if state.turn.take().is_some() {
@@ -455,7 +467,7 @@ impl Link {
             out.last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
-                failed(reason.into())
+                failed(reason.into(), class)
             }));
         }
         self.let_go(state);
@@ -464,7 +476,7 @@ impl Link {
     fn let_go(&self, state: &mut State) {
         state.stdin = None;
         state.asked.clear();
-        stop(&mut state.calls);
+        stop(&state.calls);
         self.changed.notify_waiters();
     }
 
@@ -497,7 +509,6 @@ impl Link {
 
     fn turn_ended(&self, state: &mut State, end: TurnEnd) {
         state.turn = None;
-        stop(&mut state.calls);
         self.event(state, Event::TurnEnded(end));
     }
 
@@ -509,7 +520,7 @@ impl Link {
                 Err(error) => break error.to_string(),
             }
         };
-        self.finish(&reason);
+        self.end_as(&mut self.state(), &reason, FailureClass::RuntimeExited);
     }
 
     fn frame(self: &Arc<Self>, frame: &Value) {
@@ -539,8 +550,8 @@ impl Link {
                 return;
             }
             "external_tool_request_closed" => {
-                if let Some(call) = state.calls.remove(&text("requestId")) {
-                    call.abort();
+                if let Some(call) = state.calls.get(&text("requestId")) {
+                    call.send_replace(true);
                 }
                 return;
             }
@@ -567,11 +578,17 @@ impl Link {
             }
             "tool_execution_start" => {
                 let (call, name) = (text("toolCallId"), text("toolName"));
-                self.event(state, Event::ToolStarted { call, name });
+                let input = Some(ToolText::Whole(frame["args"].to_string()));
+                self.event(state, Event::ToolStarted { call, name, input });
             }
             "tool_execution_end" => {
                 let (call, failed) = (text("toolCallId"), frame["isError"] == true);
-                self.event(state, Event::ToolEnded { call, failed });
+                let ended = Event::ToolEnded {
+                    call,
+                    failed,
+                    output: output(&frame["result"]),
+                };
+                self.event(state, ended);
             }
             "agent_settled" => {
                 let end = match frame["outcome"].as_str() {
@@ -579,18 +596,29 @@ impl Link {
                     Some("aborted") => TurnEnd::Interrupted,
                     // An interrupt that meets a running tool is a failure for pi.
                     _ if turn.interrupted => TurnEnd::Interrupted,
-                    _ => failed(frame["error"].as_str().unwrap_or("no reason").into()),
+                    _ => {
+                        let reason = frame["error"].as_str().unwrap_or("no reason");
+                        failed(reason.into(), class(&frame["failure"]))
+                    }
                 };
-                if frame["pendingOperations"] == json!([]) {
+                stop(&state.calls);
+                let resolved = frame["pendingOperations"] == json!([]);
+                if resolved && state.calls.is_empty() {
                     return self.turn_ended(state, end);
                 }
                 turn.settled = true;
                 turn.steers.clear();
                 self.limit(turn.frame, true);
-                stop(&mut state.calls);
                 let link = self.clone();
                 tokio::spawn(async move {
-                    match link.prepare().await {
+                    // The next prompt must not meet a command of this one.
+                    link.idle().await;
+                    let ready = if resolved {
+                        Ok(())
+                    } else {
+                        link.prepare().await
+                    };
+                    match ready {
                         Ok(()) => link.turn_ended(&mut link.state(), end),
                         // Nothing happens when that is why.
                         Err(refused) => link.finish(&refused.to_string()),
@@ -622,7 +650,7 @@ impl Link {
         } else if let Some(turn) = state.turn.as_mut().filter(|turn| turn.frame == id) {
             match answer {
                 Ok(mut data) => turn.id = data["turnId"].take(),
-                Err(reason) => self.turn_ended(state, failed(reason)),
+                Err(reason) => self.turn_ended(state, failed(reason, FailureClass::Unknown)),
             }
         } else if let (Some(turn), Err(_)) = (&mut state.turn, answer) {
             // pi has no turn any more, and its end is on the way.
@@ -630,25 +658,56 @@ impl Link {
         }
     }
 
-    /// pi closes every request, and that removes the call again.
     fn call(self: &Arc<Self>, state: &mut State, request: String, name: String, arguments: &Value) {
         let call = ToolCall {
             name,
             arguments: arguments.to_string(),
         };
-        let (link, id, arguments) = (self.clone(), request.clone(), arguments.clone());
-        let task = tokio::spawn(async move {
-            let verdict = match &link.gate {
-                Some(gate) => gate.authorize(&call).await,
-                None => Verdict::Allow,
-            };
-            let result = match verdict {
-                Verdict::Allow => link.tools.call(&call.name, arguments).await,
-                Verdict::Deny { reason } => Err(reason),
-            };
-            link.answer(&id, result).await;
+        let (stop, stopped) = watch::channel(false);
+        state.calls.insert(request.clone(), stop);
+        let (link, arguments) = (self.clone(), arguments.clone());
+        tokio::spawn(async move {
+            link.run(&request, &call, arguments, stopped).await;
+            link.state().calls.remove(&request);
+            link.changed.notify_waiters();
         });
-        state.calls.insert(request, task);
+    }
+
+    /// The only way to a tool, whoever it belongs to.
+    async fn run(
+        &self,
+        request: &str,
+        call: &ToolCall,
+        arguments: Value,
+        stopped: watch::Receiver<bool>,
+    ) {
+        let cancelled = || {
+            let mut stopped = stopped.clone();
+            async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            }
+        };
+        let verdict = async {
+            match &self.gate {
+                Some(gate) => gate.authorize(call).await,
+                None => Verdict::Allow,
+            }
+        };
+        let verdict = tokio::select! {
+            biased;
+            () = cancelled() => return,
+            verdict = verdict => verdict,
+        };
+        let result = match verdict {
+            Verdict::Allow => self.tools.call(&call.name, arguments, cancelled()).await,
+            Verdict::Deny { reason } => Err(reason),
+        };
+        // pi waits for no answer to a call that had to stop.
+        tokio::select! {
+            biased;
+            () = cancelled() => {}
+            () = self.answer(request, result) => {}
+        }
     }
 
     async fn answer(&self, request: &str, result: Result<Value, String>) {
@@ -672,18 +731,47 @@ impl Link {
     }
 }
 
-/// pi says that a run failed in a field of its own, never in what the model wrote. It also says why,
-/// in `failure`, but [`TurnEnd`] has no place for that. `message` is only for people.
-fn failed(message: String) -> TurnEnd {
+fn output(result: &Value) -> Option<ToolText> {
+    let parts = result["content"].as_array()?.iter().map(|part| {
+        let kind = part["mimeType"].as_str().or(part["type"].as_str());
+        let text = part["text"].as_str().map(ToOwned::to_owned);
+        text.unwrap_or_else(|| format!("[{}]", kind.unwrap_or("unknown")))
+    });
+    Some(ToolText::Whole(parts.collect::<Vec<_>>().join("\n")))
+}
+
+/// pi says that a run failed in a field of its own, never in what the model wrote.
+fn failed(message: String, class: FailureClass) -> TurnEnd {
     TurnEnd::Failed {
         message,
         evidence: Evidence::Structured,
+        class,
     }
 }
 
-fn stop(calls: &mut BTreeMap<String, JoinHandle<()>>) {
-    for call in std::mem::take(calls).into_values() {
-        call.abort();
+/// `failure` is what pi says about the cause. The status counts for a cause that pi has no kind for,
+/// and means the same as it does to `oar`.
+fn class(failure: &Value) -> FailureClass {
+    match failure["kind"].as_str().unwrap_or_default() {
+        "auth" => FailureClass::Auth,
+        "quota" => FailureClass::Quota { resets_at: None },
+        "rate_limit" => FailureClass::RateLimited,
+        "model_not_found" => FailureClass::ModelUnavailable,
+        "context_overflow" => FailureClass::InputTooLarge,
+        _ => match failure["httpStatus"].as_u64() {
+            Some(400) => FailureClass::InvalidRequest,
+            Some(402) => FailureClass::Billing,
+            Some(503 | 529) => FailureClass::Overloaded,
+            Some(500..=599) => FailureClass::Provider,
+            // Also a connection that broke, which can be the fault of either side.
+            _ => FailureClass::Unknown,
+        },
+    }
+}
+
+fn stop(calls: &BTreeMap<String, watch::Sender<bool>>) {
+    for call in calls.values() {
+        call.send_replace(true);
     }
 }
 
@@ -725,7 +813,11 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::Receiver<Vec<u8>>) {
 /// What the real pi does only by chance. The tests with the real program show the rest.
 #[cfg(test)]
 mod tests {
+    use super::super::tools::HostTools;
     use super::*;
+    use crate::tools::Tools;
+    use byok_platform::process_tree::ProcessTrees;
+    use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
     const KEY: &str = "sk-1";
@@ -746,14 +838,23 @@ mod tests {
                 env: BTreeMap::new(),
                 executable: None,
                 model: None,
+                effort: None,
+                instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
                 mcp_servers: Vec::new(),
                 tool_gate: None,
+                file_scope: None,
             };
-            let (link, lines, events) =
-                Link::new(places, 200, launch, HostTools::default(), json!([]));
+            let records = tempfile::tempdir().unwrap();
+            let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
+            let tools = PiTools {
+                built_in: Tools::open(&launch, trees).unwrap(),
+                host: HostTools::default(),
+            };
+            let (link, lines, events) = Link::new(places, 200, launch, tools, json!([]));
             link.prompt("a").unwrap();
             link.frame(&json!({"type": "response", "id": 1, "success": true,
                 "data": {"turnId": "t"}}));
@@ -789,6 +890,46 @@ mod tests {
         TurnEnd::Failed {
             message: message.into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Unknown,
+        }
+    }
+
+    #[test]
+    fn the_cause_of_a_failure_has_one_class() {
+        let cases = [
+            (
+                json!({"kind": "quota", "httpStatus": 429}),
+                FailureClass::Quota { resets_at: None },
+            ),
+            (
+                json!({"kind": "rate_limit", "httpStatus": 429}),
+                FailureClass::RateLimited,
+            ),
+            (
+                json!({"kind": "model_not_found", "httpStatus": 404}),
+                FailureClass::ModelUnavailable,
+            ),
+            (
+                json!({"kind": "context_overflow", "httpStatus": 400}),
+                FailureClass::InputTooLarge,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 400}),
+                FailureClass::InvalidRequest,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 402}),
+                FailureClass::Billing,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 529}),
+                FailureClass::Overloaded,
+            ),
+            (json!({"kind": "connection"}), FailureClass::Unknown),
+            (json!({"kind": "a new one"}), FailureClass::Unknown),
+        ];
+        for (failure, expected) in cases {
+            assert_eq!(class(&failure), expected, "{failure}");
         }
     }
 

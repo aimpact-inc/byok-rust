@@ -13,16 +13,20 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod gateway_stage;
 mod stage;
+mod tool_stage;
 
 use async_trait::async_trait;
+use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    CacheRetention, ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol,
-    Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict,
-    open,
+    CacheRetention, ControlError, Event, Evidence, FailureClass, FileRoot, Launch, McpServer,
+    OpenError, Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate,
+    ToolText, TurnEnd, Verdict, open,
 };
+use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
 use stage::model::Model;
 use stage::{LONG, Stage};
@@ -505,16 +509,29 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         };
         assert!(text(&events).contains(told), "{events:?}");
         let started = events.iter().find_map(|event| {
-            if let Event::ToolStarted { call, name } = event {
-                Some((call.clone(), name.as_str()))
+            if let Event::ToolStarted { call, name, input } = event {
+                Some((call.clone(), name.as_str(), input.clone()))
             } else {
                 None
             }
         });
-        let (call, name) = started.unwrap();
-        assert_eq!(name, ASK);
-        let failed = !allowed;
-        assert!(events.contains(&Event::ToolEnded { call, failed }));
+        let (call, name, input) = started.unwrap();
+        assert_eq!((name, input), (ASK, Some(ToolText::Whole("{}".into()))));
+        let ended = events.iter().find_map(|event| {
+            if let Event::ToolEnded {
+                call: of,
+                failed,
+                output: Some(ToolText::Whole(output)),
+            } = event
+                && *of == call
+            {
+                Some((*failed, output.as_str()))
+            } else {
+                None
+            }
+        });
+        let (failed, output) = ended.unwrap();
+        assert!(failed != allowed && output.contains(told), "{output}");
         let used = Event::Usage {
             input_tokens: Some(7),
             output_tokens: Some(3),
@@ -526,11 +543,11 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     }
     session.control.close().await.unwrap();
 
-    // The model has no other tool than that of the host.
+    // The model has these tools, in the order of pi, and no other.
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        assert_eq!(names, [ASK, LOOK]);
+        assert_eq!(names, ["bash", "edit", ASK, LOOK, "read", "write"]);
     }
     let bodies = rig.bodies();
     go_on(&bodies);
@@ -637,12 +654,13 @@ async fn stops_at_once_after_a_prompt() {
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn remembers_after_a_resume() {
     let rig = Rig::new();
-    let mut first = rig.open(rig.launch()).await.unwrap();
+    let mut launch = rig.launch();
+    launch.instructions = Some("call me Pi".into());
+    let mut first = rig.open(launch.clone()).await.unwrap();
     let (_, end) = ask(&mut first, "[[say one]]").await;
     assert_eq!(end, TurnEnd::Completed);
     first.control.close().await.unwrap();
 
-    let mut launch = rig.launch();
     launch.resume = Some(first.control.session_ref());
     let mut second = rig.open(launch).await.unwrap();
     assert_eq!(second.control.session_ref(), first.control.session_ref());
@@ -650,6 +668,13 @@ async fn remembers_after_a_resume() {
     assert_eq!(end, TurnEnd::Completed);
     assert_eq!(text(&events), "say one, recall");
     second.control.close().await.unwrap();
+    let bodies = rig.bodies();
+    assert!(
+        bodies
+            .iter()
+            .all(|body| body["system"].to_string().contains("call me Pi"))
+    );
+    go_on(&bodies);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -657,10 +682,19 @@ async fn remembers_after_a_resume() {
 async fn fails_only_when_the_provider_does() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
-    for status in [401, 500] {
+    for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
         let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
-        let structured = |end: &TurnEnd| matches!(end, TurnEnd::Failed { evidence, .. } if *evidence == Evidence::Structured);
-        assert!(structured(&end), "{status}: {end:?}");
+        let TurnEnd::Failed {
+            evidence, class, ..
+        } = end
+        else {
+            panic!("{status}: {end:?}");
+        };
+        assert_eq!(
+            (evidence, class),
+            (Evidence::Structured, expected),
+            "{status}"
+        );
     }
     let words = "http error 401: unauthorized";
     let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
@@ -873,6 +907,7 @@ async fn uses_the_proxy_of_the_user_but_not_for_this_machine() {
 /// What the driver does on its own, on every platform. See `stage/fake_pi.rs`.
 mod with_a_fake {
     use super::*;
+    use byok_platform::process_tree::ProcessTrees;
     use byok_runtime::pipe::QUESTIONS;
     use stage::HEARD;
 
@@ -952,6 +987,155 @@ mod with_a_fake {
         session.control.close().await.unwrap();
     }
 
+    async fn allow(
+        session: &mut Session,
+        questions: &Questions,
+        tool: &str,
+        arguments: Value,
+    ) -> String {
+        let prompt = format!("use {tool} {arguments}");
+        session.control.prompt(prompt).await.unwrap();
+        let (call, answer) = question(questions).await;
+        let asked: Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!((call.name.as_str(), asked), (tool, arguments));
+        answer.send(Verdict::Allow).unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        text(&events)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_built_in_tool_passes_the_gate_and_stays_in_the_scope() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.file_scope = Some(vec![FileRoot {
+            path: rig.stage.path("workspace"),
+            writable: true,
+        }]);
+        let mut session = rig.open(launch).await.unwrap();
+        let note = rig.stage.path("workspace/note");
+        let write = json!({"path": "note", "content": "changed"});
+
+        let prompt = format!("use write {write}");
+        session.control.prompt(prompt).await.unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "write");
+        // Enough for a call that does not wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!note.exists(), "the tool ran before the verdict");
+        let reason = "nobody may write".to_owned();
+        answer.send(Verdict::Deny { reason }).unwrap();
+        let (events, _) = turn(&mut session.events).await;
+        assert!(text(&events) == "nobody may write" && !note.exists());
+
+        let mut allowed =
+            async |tool, arguments| allow(&mut session, &questions, tool, arguments).await;
+        allowed("write", write).await;
+        assert_eq!(fs::read(&note).unwrap(), b"changed");
+
+        let outside = json!({"path": "../home/note", "content": "changed"});
+        let refused = allowed("write", outside).await;
+        assert!(refused.starts_with("file_scope_denied: "), "{refused}");
+        assert!(is_empty(rig.stage.path("home")));
+
+        let dot = image::RgbImage::new(1, 1);
+        dot.save(rig.stage.path("workspace/dot.png")).unwrap();
+        allowed("read", json!({"path": "dot.png"})).await;
+        session.control.close().await.unwrap();
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        let last: Value = serde_json::from_str(heard.lines().last().unwrap()).unwrap();
+        let image = &last["result"]["content"][1];
+        assert_eq!(image["type"], "image", "{last}");
+        // How every PNG begins.
+        assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    }
+
+    /// Without the device, which would end everything too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_is_dead_after_an_interrupt_and_after_the_end() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.env.extend(tool_stage::launch(&rig.stage).env);
+        launch.env.insert("COPY".into(), KEY.into());
+        let drivers = byok_worker::drivers();
+        let driver = drivers.iter().find(|driver| driver.descriptor.provider);
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.unwrap().runtime)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*runtime, launch))
+            .await
+            .unwrap()
+            .unwrap();
+        let assert_dead = |actors: &[&str]| {
+            let dead = || actors.iter().all(|actor| rig.stage.is_dead(actor));
+            // Only Windows releases a lock later.
+            if cfg!(windows) {
+                rig.stage.until("the processes are gone", dead);
+            }
+            assert!(dead(), "a process of {actors:?} still runs");
+        };
+
+        let server = format!("{} >/dev/null 2>&1 &", tool_stage::run_actor("server"));
+        let server = json!({"command": server});
+        allow(&mut session, &questions, "bash", server).await;
+        rig.stage
+            .until("the server is up", || rig.stage.is_up("server"));
+        let command = json!({"command": tool_stage::run_actor("parent")});
+        for closes in [false, true] {
+            let prompt = format!("use bash {command}");
+            session.control.prompt(prompt).await.unwrap();
+            question(&questions).await.1.send(Verdict::Allow).unwrap();
+            rig.stage
+                .until("the child is up", || rig.stage.is_up("child"));
+            if closes {
+                session.control.close().await.unwrap();
+                assert_dead(&["parent", "child", "server"]);
+            } else {
+                session.control.interrupt().await.unwrap();
+            }
+            let (_, end) = turn(&mut session.events).await;
+            assert_eq!(end, TurnEnd::Interrupted);
+            assert_dead(&["parent", "child"]);
+            assert_eq!(rig.stage.is_dead("server"), closes);
+            let env = fs::read_to_string(rig.stage.path("parent.env")).unwrap();
+            assert!(!env.contains(KEY), "{env}");
+            for actor in ["parent.pid", "child.pid"] {
+                fs::remove_file(rig.stage.path(actor)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_of_the_gateway_runs_while_it_has_the_grant() {
+        let rig = Rig::new();
+        let gateway = Gateway::open(Limits::default()).await.unwrap();
+        let grants = Arc::new(OneGrant::new());
+        let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+        let first = first.unwrap();
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.mcp_servers = vec![first.address().clone()];
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        for told in [ANSWER, REFUSAL] {
+            let (events, end) = ask(&mut session, "ask").await;
+            assert_eq!((&*text(&events), end), (told, TurnEnd::Completed));
+            grants.revoke();
+        }
+        session.control.close().await.unwrap();
+
+        // The driver compares the definitions too.
+        let grants = Arc::new(OneGrant::new());
+        let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+        let second = second.unwrap();
+        first.close().await;
+        launch.mcp_servers = vec![second.address().clone()];
+        launch.resume = Some(session.control.session_ref());
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, _) = ask(&mut session, "ask").await;
+        assert_eq!(text(&events), ANSWER);
+        session.control.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn no_call_runs_after_an_interrupt_and_a_pi_that_hangs_ends() {
         let rig = Rig::new();
@@ -976,6 +1160,7 @@ mod with_a_fake {
         let hung = TurnEnd::Failed {
             message: "pi did not end the turn in time".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Unknown,
         };
         assert_eq!(end, hung);
         assert_eq!(next(&mut session.events).await, None);
@@ -988,6 +1173,7 @@ mod with_a_fake {
         let schema = json!({"type": "object", "properties": {}, "required": []});
         let host = Host::start(&rig, schema, Some("seen"));
         let (mut launch, questions) = launch(&rig, &host);
+        launch.instructions = Some("call me Pi".into());
         let mut session = rig.open(launch.clone()).await.unwrap();
         let (_, end) = ask(&mut session, "die").await;
         assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
@@ -1003,6 +1189,9 @@ mod with_a_fake {
             "a call ran again"
         );
         assert_eq!(host.runs(), 0);
+        let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+        assert_eq!(config["systemPrompt"], "call me Pi");
 
         let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
         let frames = heard
@@ -1021,6 +1210,11 @@ mod with_a_fake {
         assert_eq!(resolved, ["first", "second"]);
         // The server turned them round in between.
         assert_eq!(words.first(), words.last());
+        let tools: Vec<Value> = serde_json::from_str(&words[0]).unwrap();
+        let tools = tools.iter().map(|tool| (&tool["name"], &tool["parallel"]));
+        let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
+        assert_eq!(names, ["read", "bash", "edit", "write", ASK, LOOK]);
+        assert_eq!(parallel, [true, false, false, false, false, true]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1066,20 +1260,22 @@ mod with_a_fake {
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());
-        let mut launches = [(); 5].map(|()| launch.clone());
+        let mut launches = [(); 6].map(|()| launch.clone());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
+        launches[2].instructions = Some("be brief".into());
         let mut changed = [(); 3].map(|()| provider.clone());
         changed[0].model = "another".into();
         changed[1].base_url = rig.model.url("v1");
         changed[2].vendor = Some("anthropic".into());
-        for (launch, provider) in launches[2..].iter_mut().zip(changed) {
+        for (launch, provider) in launches[3..].iter_mut().zip(changed) {
             launch.provider = Some(provider);
         }
         for (launch, why) in launches.into_iter().zip([
             "no session 0198c0de",
             "other tools",
+            "other instructions",
             "another `model`",
             "another `base_url`",
             "another `vendor`",
@@ -1143,6 +1339,7 @@ mod on_unix {
         let died = TurnEnd::Failed {
             message: "pi exited".into(),
             evidence: Evidence::Structured,
+            class: FailureClass::RuntimeExited,
         };
         assert_eq!(end, died);
         assert_eq!(next(&mut session.events).await, None);
@@ -1250,4 +1447,9 @@ mod on_unix {
         // The search finds what is there.
         assert!(!rig.stage.files_with("test-model").is_empty());
     }
+}
+
+#[test]
+fn actor() {
+    tool_stage::enter();
 }

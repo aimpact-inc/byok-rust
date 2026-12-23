@@ -29,9 +29,18 @@ pub struct Descriptor {
     pub tool_gate: bool,
     /// The runtime takes its provider key from byok and not from its own login.
     pub provider_key: bool,
+    /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
+    pub effort: bool,
+    /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
+    /// the user from `cwd` by itself.
+    pub instructions: bool,
+    /// The runtime keeps its file tools inside [`Launch::file_scope`].
+    pub file_scope: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
+    pub subscription: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -51,12 +60,34 @@ pub struct Launch {
     pub executable: Option<PathBuf>,
     /// A model of the agent's own configuration. A [`Provider`] names its model itself.
     pub model: Option<String>,
+    /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
+    /// the agent decides.
+    pub effort: Option<String>,
+    /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
+    /// names the same text. Whatever changes, such as the date, belongs into a prompt.
+    pub instructions: Option<String>,
     pub provider: Option<Provider>,
+    /// The agent must be signed in with a subscription of its user. Otherwise it does not start, so
+    /// that nothing goes to an account that pays by use.
+    pub subscription: bool,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
+    /// The only directories that the file tools may use. `None` means every path of the user. It does
+    /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
+    /// is named.
+    pub file_scope: Option<Vec<FileRoot>>,
+}
+
+/// A directory that a task may use, with everything below it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRoot {
+    #[serde(with = "pipe::path")]
+    pub path: PathBuf,
+    /// Without it the files can only be read.
+    pub writable: bool,
 }
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
@@ -160,18 +191,52 @@ pub trait ToolGate: fmt::Debug + Send + Sync {
     async fn authorize(&self, call: &ToolCall) -> Verdict;
 }
 
+/// The longest [`ToolText::Whole`] that a worker sends.
+pub const MAX_TOOL_TEXT: usize = 1024 * 1024;
+
+/// What went into a tool or came out of it, in the words of the agent. Only some of it is JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolText {
+    Whole(String),
+    /// The start and the end of a text of `total` bytes.
+    Cut {
+        head: String,
+        tail: String,
+        total: usize,
+    },
+}
+
+impl ToolText {
+    /// A driver gives the whole text. The worker calls this after it has taken out the provider key,
+    /// because nobody finds a key that is cut in two.
+    pub fn bounded(text: String) -> Self {
+        if text.len() <= MAX_TOOL_TEXT {
+            return Self::Whole(text);
+        }
+        let half = MAX_TOOL_TEXT / 2;
+        Self::Cut {
+            head: text[..text.floor_char_boundary(half)].into(),
+            tail: text[text.ceil_char_boundary(text.len() - half)..].into(),
+            total: text.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
     },
+    /// Sent when the whole input is known, and at the latest before the end of the call.
     ToolStarted {
         call: String,
         name: String,
+        input: Option<ToolText>,
     },
     ToolEnded {
         call: String,
         failed: bool,
+        output: Option<ToolText>,
     },
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
@@ -192,7 +257,37 @@ pub enum Event {
 pub enum TurnEnd {
     Completed,
     Interrupted,
-    Failed { message: String, evidence: Evidence },
+    Failed {
+        /// For people. No decision may depend on it.
+        message: String,
+        evidence: Evidence,
+        class: FailureClass,
+    },
+}
+
+/// Why a turn failed, as far as the agent says it outside of its text. These are the classes that a
+/// Host can be told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureClass {
+    Auth,
+    /// `resets_at` is in the words of the agent, and nobody has checked it.
+    Quota {
+        resets_at: Option<String>,
+    },
+    RateLimited,
+    Billing,
+    ModelUnavailable,
+    InputTooLarge,
+    InvalidRequest,
+    Overloaded,
+    /// The model service failed.
+    Provider,
+    /// The agent or its worker ended inside the turn.
+    RuntimeExited,
+    LimitReached,
+    OutputSchema,
+    /// The agent gave no cause, or one that has no class here.
+    Unknown,
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
@@ -206,6 +301,7 @@ pub enum Evidence {
 pub enum OpenError {
     #[error("the runtime cannot honor `{0}`")]
     Unsupported(String),
+    /// The launch does not name it, or the agent does not have it.
     #[error("the runtime needs `{0}`")]
     Missing(String),
     /// Another try cannot help. The session began with something that this launch does not have, such
@@ -213,12 +309,42 @@ pub enum OpenError {
     #[error("the session cannot be resumed: {0}")]
     NotResumable(String),
     #[error("the runtime is not available: {0}")]
-    Unavailable(String),
+    Unavailable(Unavailable),
     #[error("the runtime did not start: {0}")]
     Failed(String),
     /// The start failed, and what it had started may still run.
     #[error(transparent)]
     StillRunning(#[from] StillRunning),
+}
+
+/// Why the agent cannot run on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{reason}")]
+pub struct Unavailable {
+    pub cause: UnavailableCause,
+    /// May name a path of the user, so only the cause may leave the device.
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnavailableCause {
+    NotInstalled,
+    /// The system does not start it, or it fails at once.
+    NotExecutable,
+    TooOld,
+    /// It did not answer in time. Another try can help.
+    TimedOut,
+    /// It gave another answer than the agent does.
+    Unrecognized,
+}
+
+/// The agent that a launch would start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    /// Absolute. It belongs into [`Launch::executable`].
+    #[serde(with = "pipe::path")]
+    pub executable: PathBuf,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -243,6 +369,10 @@ pub struct StillRunning(pub String);
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn descriptor(&self) -> &Descriptor;
+
+    /// Looks for the agent without starting a session or changing anything. Call [`probe`], which
+    /// first checks the launch against the descriptor.
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError>;
 
     /// Starts a session. Call [`open`], which first checks the launch against the descriptor.
     ///
@@ -274,7 +404,18 @@ pub struct Session {
 
 /// Starts a session, and refuses an option that the runtime would ignore or that it misses.
 pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, OpenError> {
-    let can = runtime.descriptor();
+    check(runtime.descriptor(), &launch)?;
+    runtime.start(launch).await
+}
+
+/// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without
+/// [`Launch::executable`] it searches where the user could have installed the agent.
+pub async fn probe(runtime: &dyn Runtime, launch: Launch) -> Result<Found, OpenError> {
+    check(runtime.descriptor(), &launch)?;
+    runtime.probe(launch).await
+}
+
+fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     for (requested, supported, option) in [
         (launch.resume.is_some(), can.resume, "resume"),
         (
@@ -288,11 +429,23 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             can.provider_key,
             "provider_key",
         ),
+        (launch.effort.is_some(), can.effort, "effort"),
+        (
+            launch.instructions.is_some(),
+            can.instructions,
+            "instructions",
+        ),
+        (launch.file_scope.is_some(), can.file_scope, "file_scope"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
             false,
             "model",
+        ),
+        (
+            launch.subscription,
+            can.subscription && launch.provider_key.is_none(),
+            "subscription",
         ),
     ] {
         if requested && !supported {
@@ -302,5 +455,8 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
     }
-    runtime.start(launch).await
+    if launch.file_scope.is_some() && launch.tool_gate.is_none() {
+        return Err(OpenError::Missing("tool_gate".into()));
+    }
+    Ok(())
 }

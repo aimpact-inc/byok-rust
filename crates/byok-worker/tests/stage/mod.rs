@@ -34,6 +34,16 @@ pub const PROMPTS: Prompts = Prompts {
     endless: "endless",
 };
 
+/// A device root must not be reached through a link, and macOS puts the temporary directory behind
+/// one.
+pub fn real(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        path.to_owned()
+    } else {
+        path.canonicalize().unwrap()
+    }
+}
+
 pub struct Stage(pub PathBuf);
 
 impl Stage {
@@ -52,11 +62,15 @@ impl Stage {
             env: self.env(),
             executable: None,
             model: None,
+            effort: None,
+            instructions: None,
             provider: None,
+            subscription: false,
             resume: None,
             provider_key: None,
             mcp_servers: Vec::new(),
             tool_gate: None,
+            file_scope: None,
         }
     }
 

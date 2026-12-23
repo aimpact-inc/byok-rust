@@ -1,14 +1,16 @@
 //! A coordinator with real SQLite files, and a device that knows only the wire.
 #![allow(dead_code)] // Each test binary uses its own part.
 
+pub mod server;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
-    Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
+    Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings, Work,
 };
 use byok_kernel::attempt::Outcome;
-use byok_kernel::run::{Phase, Retry};
+use byok_kernel::run::{Home, Phase, Retry};
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_store::SqliteStore;
 use byok_wire::v9::{MessageType, Payload};
@@ -126,21 +128,31 @@ pub fn run_id(id: &str) -> RunId {
 }
 
 pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
+    submit_as(app, owner, run, installation, Home::Writer, retry).await;
+}
+
+pub async fn submit_as(
+    app: &App,
+    owner: &str,
+    run: &str,
+    installation: &str,
+    home: Home,
+    retry: Retry,
+) {
     let offer = offer_payload("agent").to_string();
     let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, &offer).unwrap() else {
         unreachable!()
     };
     let installation = InstallationId::new(installation).unwrap();
-    app.submit(
-        &tenant(owner),
-        run_id(run),
+    let work = Work {
+        run: run_id(run),
         installation,
-        *offer,
-        WAIT,
+        offer: *offer,
+        home,
+        wait: WAIT,
         retry,
-    )
-    .await
-    .unwrap();
+    };
+    app.submit(&tenant(owner), work).await.unwrap();
 }
 
 pub struct Host {

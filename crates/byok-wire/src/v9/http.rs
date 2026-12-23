@@ -19,6 +19,9 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 /// A body of one HTTP surface.
+///
+/// The text given to `decode`, the text that `encode` returns and any buffer that was outgrown while
+/// reading or writing it are not wiped. Whoever holds a body with a secret owns those copies.
 pub trait Body: Sized {
     fn decode(text: &str) -> Result<Self, PayloadError>;
     /// The bytes that a TypeScript peer makes of the same body.
@@ -58,12 +61,18 @@ bodies!(
     MessagesSendResponse
 );
 
+mod blob;
+pub use blob::{BlobDownloadUrlResponse, CreateBlobRequest, CreateBlobResponse};
+
 fn parse(text: &str) -> Result<Json, PayloadError> {
     Json::parse(text).map_err(|error| Rule::Json(error.to_string()).into())
 }
 
 /// A pairing code, an access token or the signature that buys one. `Debug` does not print it, and
 /// the text is wiped on drop.
+///
+/// Only this copy is wiped. The input text, the result of [`Body::encode`] and a buffer that was
+/// outgrown are not.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretText(Zeroizing<String>);
 

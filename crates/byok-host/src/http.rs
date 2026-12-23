@@ -18,11 +18,12 @@ mod auth;
 mod events;
 mod host;
 mod messages;
-mod secret;
+pub(crate) mod secret;
 mod work;
 
 pub use answer::Answer;
 pub use host::IssuedCode;
+pub use work::Work;
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::runs::Runs;

@@ -6,8 +6,8 @@ mod support;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::Owner;
-use byok_kernel::InstallationId;
-use byok_kernel::run::{Conclusion, Phase, Retry};
+use byok_kernel::run::{Conclusion, Home, Phase, Retry};
+use byok_kernel::{InstallationId, Lane};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -441,6 +441,24 @@ async fn news_at_any_moment_ends_a_waiting_poll() {
             assert_eq!(now, START, "after {looks} looks, the poll slept");
         }
     }
+}
+
+#[tokio::test]
+async fn a_run_that_reads_the_home_is_offered_beside_its_writer() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    host.offer("a", "writer", &device.id).await;
+    let lane = Lane::new("thread").unwrap();
+    let home = Home::Reader { lane };
+    let retry = Retry::default();
+    support::submit_as(&host.app, "a", "reader", &device.id, home, retry).await;
+    let (_, page) = host.poll(&device, "cursor=0").await;
+    let page: Value = serde_json::from_str(&page).unwrap();
+    let access = |index: usize| &page["events"][index]["payload"]["homeAccess"];
+    assert_eq!(
+        (access(0), access(1)),
+        (&Value::Null, &json!("memory-reader"))
+    );
 }
 
 #[tokio::test]

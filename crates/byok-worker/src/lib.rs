@@ -15,7 +15,10 @@ pub mod tools;
 
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
-use byok_runtime::{Control, Descriptor, Event, Launch, OpenError, Runtime, Session};
+use byok_runtime::{
+    Control, Descriptor, Event, Found, Launch, OpenError, Runtime, Session, Unavailable,
+    UnavailableCause,
+};
 use gate::{DeviceGate, PipeGate};
 use redact::Redactor;
 use std::io::{self, Read};
@@ -160,6 +163,11 @@ async fn write_frames(
     }
 }
 
+enum Answer {
+    Found(Found),
+    Session(Session),
+}
+
 /// Returns when the device is gone or the session is over. `opened` still has to be closed then.
 async fn session(
     drivers: Vec<Driver>,
@@ -170,10 +178,11 @@ async fn session(
 ) -> Result<(), PipeError> {
     let runtimes = drivers.iter().map(|driver| driver.descriptor.clone());
     send(out, ToDevice::Runtimes(runtimes.collect())).await;
-    let launch = match frames.recv().await.transpose()? {
+    let (launch, is_probe) = match frames.recv().await.transpose()? {
         // The device only wanted to know what this program can run.
         None => return Ok(()),
-        Some(ToWorker::Launch(launch)) => *launch,
+        Some(ToWorker::Launch(launch)) => (*launch, false),
+        Some(ToWorker::Probe(launch)) => (*launch, true),
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -203,23 +212,36 @@ async fn session(
             env: std::env::vars_os().collect(),
             executable: launch.executable.map(Into::into),
             model: launch.model,
+            effort: launch.effort,
+            instructions: launch.instructions,
             provider: launch.provider,
+            subscription: launch.subscription,
             resume: launch.resume,
             provider_key,
             mcp_servers: launch.mcp_servers,
             tool_gate: gate,
+            file_scope: launch.file_scope,
         };
-        byok_runtime::open(&*runtime, launch).await
+        if is_probe {
+            let found = byok_runtime::probe(&*runtime, launch).await;
+            return found.map(Answer::Found);
+        }
+        let session = byok_runtime::open(&*runtime, launch).await;
+        session.map(Answer::Session)
     };
-    let session = tokio::select! {
-        session = opening => session,
+    let answer = tokio::select! {
+        answer = opening => answer,
         frame = frames.recv() => return match frame.transpose()? {
             None => Ok(()),
             Some(_) => Err(PipeError::Unexpected("the session is not open yet")),
         },
     };
-    let Session { control, events } = match session {
-        Ok(session) => session,
+    let Session { control, events } = match answer {
+        Ok(Answer::Session(session)) => session,
+        Ok(Answer::Found(found)) => {
+            send(out, ToDevice::Found(found)).await;
+            return Ok(());
+        }
         Err(error) => {
             send(out, ToDevice::Refused(refusal(error, &redactor))).await;
             return Ok(());
@@ -257,7 +279,7 @@ async fn session(
                 // After it the events end, and with them this loop.
                 tokio::spawn(async move { control.close().await });
             }
-            Some(ToWorker::Launch(_) | ToWorker::Key(_)) => {
+            Some(ToWorker::Launch(_) | ToWorker::Probe(_) | ToWorker::Key(_)) => {
                 return Err(PipeError::Unexpected("the session is already open"));
             }
         }
@@ -268,7 +290,12 @@ fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, O
     let driver = drivers
         .iter()
         .find(|driver| driver.descriptor.id == launch.runtime)
-        .ok_or_else(|| OpenError::Unavailable("this worker does not have it".into()))?;
+        .ok_or_else(|| {
+            OpenError::Unavailable(Unavailable {
+                cause: UnavailableCause::NotInstalled,
+                reason: "this worker does not have it".into(),
+            })
+        })?;
     let trees = ProcessTrees::open(Path::new(&launch.records))
         .map_err(|error| OpenError::Failed(error.to_string()))?;
     Ok((driver.runtime)(Arc::new(trees)))
@@ -276,7 +303,10 @@ fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, O
 
 fn refusal(error: OpenError, redactor: &Redactor) -> OpenError {
     match error {
-        OpenError::Unavailable(reason) => OpenError::Unavailable(redactor.text(reason)),
+        OpenError::Unavailable(Unavailable { cause, reason }) => {
+            let reason = redactor.text(reason);
+            OpenError::Unavailable(Unavailable { cause, reason })
+        }
         OpenError::NotResumable(reason) => OpenError::NotResumable(redactor.text(reason)),
         OpenError::Failed(reason) => OpenError::Failed(redactor.text(reason)),
         // The device ends whatever still runs.

@@ -1,3 +1,4 @@
+mod actions;
 mod devices;
 mod runs;
 
@@ -26,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 3,
+    version: 5,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -47,12 +48,13 @@ CREATE TABLE runs (
     id           TEXT    NOT NULL,
     installation TEXT    NOT NULL,
     agent        TEXT    NOT NULL,
+    lane         TEXT    NOT NULL,
     queued_at    INTEGER,
     wake         INTEGER,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, id)
 ) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX queued_runs ON runs (tenant, installation, agent, queued_at)
+CREATE UNIQUE INDEX queued_runs ON runs (tenant, installation, agent, lane, queued_at)
     WHERE queued_at IS NOT NULL;
 CREATE INDEX waking_runs ON runs (wake, tenant, id) WHERE wake IS NOT NULL;
 CREATE TABLE requests (
@@ -65,11 +67,13 @@ CREATE TABLE queues (
     tenant       TEXT    NOT NULL,
     installation TEXT    NOT NULL,
     agent        TEXT    NOT NULL,
+    lane         TEXT    NOT NULL,
     revision     INTEGER NOT NULL,
     last         INTEGER NOT NULL,
     holder       TEXT,
-    PRIMARY KEY (tenant, installation, agent)
+    PRIMARY KEY (tenant, installation, agent, lane)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX held_queues ON queues (tenant, installation) WHERE holder IS NOT NULL;
 CREATE TABLE extension_rows (
     tenant   TEXT    NOT NULL,
     area     TEXT    NOT NULL,
@@ -120,6 +124,15 @@ CREATE TABLE nonces (
     PRIMARY KEY (installation, nonce)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX expiring_nonces ON nonces (expires_at);
+CREATE TABLE actions (
+    tenant   TEXT    NOT NULL,
+    key      TEXT    NOT NULL,
+    revision INTEGER NOT NULL,
+    wake     INTEGER,
+    body     TEXT    NOT NULL,
+    PRIMARY KEY (tenant, key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX waking_actions ON actions (wake, tenant, key) WHERE wake IS NOT NULL;
 ",
 };
 
