@@ -198,11 +198,17 @@ impl Routine {
     /// After its time has come. What passed is over, and `became` says what it did.
     pub fn passed(&self, became: Option<(Start, Became)>, now: u64) -> Self {
         let mut next = self.clone();
-        next.next = self.schedule.next(now);
         if let Some((Start { planned, .. }, became)) = became {
             next.last = Some(Passed { planned, became });
         }
+        next.next = next.after(now);
         next
+    }
+
+    /// The next time. One that has passed never comes again, also when this clock is slow.
+    fn after(&self, now: u64) -> Option<u64> {
+        let last = self.last.as_ref().map_or(0, |last| last.planned);
+        self.schedule.next(now.max(last))
     }
 
     /// The same when its thread took no turn.
@@ -260,8 +266,14 @@ impl Routine {
             (Lifecycle::Paused, Edit::Resume) => next.lifecycle = Lifecycle::Active,
             (_, Edit::End) => next.lifecycle = Lifecycle::Ended,
         }
+        // It does not start any more, and the owner can see that.
+        if let Some(Come::Start(Start { planned, .. })) = self.come(now) {
+            let why = "it was changed before it could start".into();
+            let became = Became::Nothing { why };
+            next.last = Some(Passed { planned, became });
+        }
         next.next = match next.lifecycle {
-            Lifecycle::Active => next.schedule.next(now),
+            Lifecycle::Active => next.after(now),
             Lifecycle::Paused | Lifecycle::Ended => None,
         };
         Ok(next)
@@ -278,9 +290,6 @@ impl Doing<'_> {
     ) -> Result<Thread, WhyNot> {
         let (bot, turn) = (self.asking.bot, self.asking.turn);
         self.may_plan()?;
-        if bot.mode() == Mode::Observe && !turn.is_asked_by_owner() {
-            return Err(WhyNot::OnlyObserves);
-        }
         let open = self.open_routines();
         let open = open.with(id).ok_or(WhyNot::TooManyRoutines)?;
         self.affordable(true)?;
@@ -317,10 +326,15 @@ impl Doing<'_> {
         Ok(())
     }
 
-    /// Words from outside must not start work again and again.
+    /// Words from outside must not start work again and again, and a Bot that only observes changes
+    /// no plan by itself.
     fn may_plan(&self) -> Result<(), WhyNot> {
-        if self.asking.turn.authority == Authority::Outside {
+        let (bot, turn) = (self.asking.bot, self.asking.turn);
+        if turn.authority == Authority::Outside {
             return Err(WhyNot::FromOutside);
+        }
+        if bot.mode() == Mode::Observe && !turn.is_asked_by_owner() {
+            return Err(WhyNot::OnlyObserves);
         }
         Ok(())
     }

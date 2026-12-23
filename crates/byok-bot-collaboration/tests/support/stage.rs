@@ -5,6 +5,7 @@
 use crate::register;
 use crate::support::{NoBlobs, offer};
 use async_trait::async_trait;
+use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
@@ -22,6 +23,7 @@ use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use tempfile::TempDir;
@@ -81,6 +83,19 @@ impl Product for Fixed {
     }
 }
 
+struct Silent;
+
+#[async_trait]
+impl Channel for Silent {
+    async fn send(&self, _: Outgoing<'_>) -> Sent {
+        unreachable!()
+    }
+
+    async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
+        unreachable!()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Clock(Arc<AtomicU64>);
 
@@ -105,8 +120,11 @@ impl Environment for Clock {
 }
 
 pub struct Stage {
-    dir: TempDir,
+    dir: PathBuf,
+    /// Until the end of the test, in the process that made it.
+    _made: Option<TempDir>,
     pub clock: Clock,
+    channel: Arc<dyn Channel>,
     /// The last delivery that the device read.
     seen: u64,
 }
@@ -119,12 +137,15 @@ pub struct Work {
 }
 
 impl Stage {
+    /// Without a channel.
     pub async fn new(now: u64) -> Self {
-        let stage = Self {
-            dir: TempDir::new().unwrap(),
-            clock: Clock(Arc::new(AtomicU64::new(now))),
-            seen: 0,
-        };
+        Self::with(Arc::new(Silent), now).await
+    }
+
+    pub async fn with(channel: Arc<dyn Channel>, now: u64) -> Self {
+        let made = TempDir::new().unwrap();
+        let mut stage = Self::at(made.path(), channel, now);
+        stage._made = Some(made);
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
             bot: bot(),
@@ -139,8 +160,27 @@ impl Stage {
         stage
     }
 
+    /// What another process made here.
+    pub fn at(dir: &Path, channel: Arc<dyn Channel>, now: u64) -> Self {
+        Self {
+            dir: dir.into(),
+            _made: None,
+            clock: Clock(Arc::new(AtomicU64::new(now))),
+            channel,
+            seen: 0,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn now(&self) -> u64 {
         self.clock.now()
+    }
+
+    pub fn pass(&self, ms: u64) {
+        self.clock.0.fetch_add(ms, SeqCst);
     }
 
     pub fn set(&self, now: u64) {
@@ -148,23 +188,39 @@ impl Stage {
     }
 
     pub fn store(&self) -> Arc<SqliteStore> {
-        let store = SqliteStore::open(&self.dir.path().join("byok.sqlite")).unwrap();
+        let store = SqliteStore::open(&self.dir.join("byok.sqlite")).unwrap();
         testing::relax(&store);
         Arc::new(store)
+    }
+
+    /// All bytes that the store holds.
+    pub fn stored(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        for file in std::fs::read_dir(&self.dir).unwrap() {
+            all.extend(std::fs::read(file.unwrap().path()).unwrap());
+        }
+        all
     }
 
     /// A new process of the Host.
     pub fn host(&self) -> Turns {
         let store = self.store();
+        let mut registry = Registry::default();
+        let send = send_action(store.clone(), self.channel.clone());
+        registry.add_action(send).unwrap();
         Turns::new(Parts {
             store: store.clone(),
             actions: store,
             blobs: Arc::new(NoBlobs),
-            registry: Arc::new(Registry::default()),
+            registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
             product: Arc::new(Fixed),
             keep: Keep::DEFAULT,
         })
+    }
+
+    pub fn channels(&self) -> Channels {
+        Channels::new(self.store(), self.host().actions().clone())
     }
 
     pub fn routines(&self) -> Routines {
@@ -179,6 +235,7 @@ impl Stage {
             message: Message {
                 id: id.into(),
                 text: text.into(),
+                quoted: Vec::new(),
                 images: Vec::new(),
                 received_at: self.now(),
             },
@@ -196,7 +253,7 @@ impl Stage {
         turn
     }
 
-    /// Lets the Host do everything that waits, except for the routines.
+    /// Lets the Host do everything that waits, except for the channel and the routines.
     pub async fn advance(&self) {
         let done = self.host().advance(self.now()).await.unwrap();
         assert!(done.failed.is_empty(), "{:?}", done.failed);
