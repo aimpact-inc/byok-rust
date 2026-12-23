@@ -1,6 +1,6 @@
 //! Which input a turn answers, and what the device hears of it.
 
-use byok_runtime::{ControlError, Event, Evidence, TurnEnd};
+use byok_runtime::{ControlError, Event, Evidence, FailureClass, TurnEnd};
 use oar::{EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolResult, TurnOutcome};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -173,19 +173,24 @@ impl Turns {
 
     /// Ends the session.
     pub(super) fn finish(&self, reason: &str) {
-        self.break_off(&mut self.state(), reason);
+        self.break_off(&mut self.state(), reason, FailureClass::Unknown);
     }
 
-    fn break_off(&self, state: &mut State, reason: &str) {
+    fn break_off(&self, state: &mut State, reason: &str, class: FailureClass) {
         let Some(out) = state.out.take() else { return };
         if !std::mem::take(&mut state.inputs).is_empty() {
             out.last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
-                failed(reason.into())
+                failed(reason.into(), class)
             }));
         }
         self.changed.notify_waiters();
+    }
+
+    /// Ends a session that this process cannot follow any more.
+    fn lose(&self, state: &mut State, reason: &str) {
+        self.break_off(state, reason, FailureClass::Unknown);
     }
 
     fn send(&self, state: &mut State, event: Event) {
@@ -200,8 +205,8 @@ impl Turns {
                     out.last.send(end);
                 }
             }
-            Err(TrySendError::Full(_)) => self.break_off(state, "nobody takes the events"),
-            Err(TrySendError::Closed(_)) => self.break_off(state, "nobody listens"),
+            Err(TrySendError::Full(_)) => self.lose(state, "nobody takes the events"),
+            Err(TrySendError::Closed(_)) => self.lose(state, "nobody listens"),
         }
     }
 
@@ -231,7 +236,8 @@ impl Turns {
                 ..
             } => {
                 let code = code.map_or("without a code".into(), |code| format!("with code {code}"));
-                self.break_off(&mut state, &format!("the agent exited {code}"));
+                let reason = format!("the agent exited {code}");
+                self.break_off(&mut state, &reason, FailureClass::RuntimeExited);
             }
             Record::Frame { body } => {
                 if body.ty == "command_lifecycle" {
@@ -266,7 +272,7 @@ impl Turns {
             }
             // Not the end, because the result of the turn can come later.
             Some("queued" | "completed") => {}
-            _ => self.break_off(state, "the agent reported an unknown state of an input"),
+            _ => self.lose(state, "the agent reported an unknown state of an input"),
         }
     }
 
@@ -289,13 +295,13 @@ impl Turns {
                     if ours.peek().is_none() {
                         // Nobody asked for this turn, or the agent does not name inputs any more.
                         if state.is_active() {
-                            self.break_off(state, "a turn ended without the name of its input");
+                            self.lose(state, "a turn ended without the name of its input");
                         }
                         return;
                     }
                     let completed = matches!(outcome, TurnOutcome::Completed { .. });
                     if completed && !ours.all(|started| *started) {
-                        self.break_off(state, "a turn completed for an input that never started");
+                        self.lose(state, "a turn completed for an input that never started");
                         return;
                     }
                     for input in named() {
@@ -312,7 +318,12 @@ impl Turns {
                 state.note(match outcome {
                     TurnOutcome::Completed { .. } => TurnEnd::Completed,
                     TurnOutcome::Aborted => TurnEnd::Interrupted,
-                    TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                    TurnOutcome::Failed {
+                        reason,
+                        failure,
+                        resets_at,
+                        ..
+                    } => failed(reason.clone(), class(*failure, resets_at.clone())),
                 });
                 self.settle(state);
             }
@@ -363,10 +374,31 @@ impl Turns {
 }
 
 /// `oar` takes a failure from the protocol of the agent, never from what the model wrote.
-pub(super) fn failed(message: String) -> TurnEnd {
+pub(super) fn failed(message: String, class: FailureClass) -> TurnEnd {
     TurnEnd::Failed {
         message,
         evidence: Evidence::Structured,
+        class,
+    }
+}
+
+fn class(failure: oar::FailureClass, resets_at: Option<String>) -> FailureClass {
+    use oar::FailureClass as Oar;
+    match failure {
+        Oar::Auth => FailureClass::Auth,
+        Oar::Quota => FailureClass::Quota { resets_at },
+        Oar::RateLimited => FailureClass::RateLimited,
+        Oar::Billing => FailureClass::Billing,
+        Oar::ModelUnavailable => FailureClass::ModelUnavailable,
+        Oar::InputTooLarge => FailureClass::InputTooLarge,
+        Oar::InvalidRequest => FailureClass::InvalidRequest,
+        Oar::Overloaded => FailureClass::Overloaded,
+        Oar::Provider => FailureClass::Provider,
+        Oar::RuntimeExited => FailureClass::RuntimeExited,
+        Oar::LimitReached => FailureClass::LimitReached,
+        Oar::OutputSchema => FailureClass::OutputSchema,
+        // A Host has no word for a refusal of the model.
+        Oar::ModelRefused | Oar::Unknown => FailureClass::Unknown,
     }
 }
 
@@ -407,7 +439,7 @@ mod tests {
 
     /// The end that a session gets when it is broken off in the prompt "a".
     fn assert_broken_off(turns: &Turns, events: &mut mpsc::Receiver<Event>, reason: &str) {
-        let end = Event::TurnEnded(failed(reason.into()));
+        let end = Event::TurnEnded(failed(reason.into(), FailureClass::Unknown));
         assert_eq!(sent(events), [end]);
         assert!(events.is_closed());
         assert_eq!(turns.begin("b"), Err(ControlError::Closed));
@@ -569,7 +601,7 @@ mod tests {
 
     #[test]
     fn events_that_nobody_takes_end_the_session() {
-        let broken = failed("nobody takes the events".into());
+        let broken = failed("nobody takes the events".into(), FailureClass::Unknown);
         for (last, end) in [(E::text("3"), broken), (ended(&[]), TurnEnd::Completed)] {
             let (turns, mut events) = Turns::new(false, 2);
             turns.begin("a").unwrap();
