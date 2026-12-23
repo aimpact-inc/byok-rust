@@ -140,7 +140,7 @@ fn write_runs(
 }
 
 /// The transaction is the only writer, so the revision stays until its end.
-fn check_row(
+pub(super) fn check_row(
     transaction: &Transaction<'_>,
     tenant: &str,
     row: &RowCheck,
