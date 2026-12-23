@@ -21,8 +21,16 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 fn main() -> ExitCode {
-    if std::env::args_os().len() > 1 {
-        agent();
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        // What a tool of a real agent leaves behind.
+        Some(role) if role == "detached" => {
+            Stage(args.next().unwrap().into()).appear("detached");
+            std::thread::sleep(LONG * 4);
+            return ExitCode::SUCCESS;
+        }
+        Some(_) => agent(),
+        None => {}
     }
     if let Ok(way) = std::env::var(BREAK) {
         tokio::runtime::Builder::new_current_thread()

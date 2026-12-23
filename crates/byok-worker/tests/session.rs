@@ -16,8 +16,6 @@ use byok_runtime::{
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -85,42 +83,61 @@ async fn a_worker_process_passes_the_checks_of_a_driver() {
     stage.assert_gone();
 }
 
-// --- The key ------------------------------------------------------------------------------------
+/// The scripted agent gets the environment of its worker.
+#[tokio::test]
+async fn a_worker_gets_the_environment_of_the_launch_but_no_settings_of_its_library() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert("OAR_CODEX_BIN".into(), "other".into());
+    launch.env.insert("USER_SETTING".into(), "kept".into());
+    let scratch = launch.scratch.clone();
+    session(&stage, launch).await.control.close().await.unwrap();
+    let env = fs::read_to_string(stage.path("worker.env")).unwrap();
+    assert!(
+        env.contains("USER_SETTING") && !env.contains("OAR_"),
+        "{env}"
+    );
+    assert!(env.contains(&format!("\"TMPDIR\"={scratch:?}")), "{env}");
+}
 
-/// Names every file below the stage that holds the marker.
-fn leaks(stage: &Stage) -> Vec<String> {
-    fn search(root: &Path, directory: &Path, found: &mut Vec<String>) {
-        for entry in fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-            assert!(!name.contains(MARKER), "{name}");
-            // Empty, and Windows lets nobody read a file that is locked.
-            if ["worker", "agent"].contains(&name) {
-                continue;
-            }
-            if path.is_dir() {
-                search(root, &path, found);
-                continue;
-            }
-            let bytes = match fs::read(&path) {
-                // An owner replaces and removes its records at any time.
-                Err(error)
-                    if error.kind() == ErrorKind::NotFound && directory == root.join("records") =>
-                {
-                    continue;
-                }
-                bytes => bytes.unwrap(),
+/// The program that ships, without any agent on the machine.
+#[tokio::test]
+async fn an_agent_that_cannot_run_is_not_available() {
+    let (_directory, stage) = stage();
+    let workers = Workers::open(
+        env!("CARGO_BIN_EXE_byok-worker").into(),
+        &stage.path("records"),
+    );
+    let mut launch = stage.launch();
+    for name in ["HOME", "USERPROFILE"] {
+        launch.env.insert(name.into(), stage.path("tmp").into());
+    }
+    let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
+    assert_eq!(runtimes.len(), 2);
+    for runtime in &runtimes {
+        for (executable, reason) in [
+            (None, "names no absolute executable"),
+            (Some(stage.path("nothing")), "does not exist"),
+            // Some other program.
+            (
+                std::env::current_exe().ok(),
+                runtime.descriptor().id.as_str(),
+            ),
+        ] {
+            let launch = Launch {
+                executable,
+                ..launch.clone()
             };
-            if String::from_utf8_lossy(&bytes).contains(MARKER) {
-                found.push(name.replace('\\', "/"));
-            }
+            let refused = open(runtime, launch).await.unwrap_err();
+            assert!(
+                matches!(&refused, OpenError::Unavailable(why) if why.contains(reason)),
+                "{refused}"
+            );
         }
     }
-    let mut found = Vec::new();
-    search(&stage.0, &stage.0, &mut found);
-    found.sort();
-    found
 }
+
+// --- The key ------------------------------------------------------------------------------------
 
 /// The agent writes the key down backwards, so that the search does not find it.
 fn assert_agent_has_the_key(stage: &Stage) {
@@ -150,7 +167,7 @@ async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, 
         let seen = fs::read_to_string(stage.path(&format!("{actor}.env"))).unwrap();
         assert_eq!(seen, env.join("\n"), "{actor}");
     }
-    let mut early = leaks(&stage);
+    let mut early = stage.files_with(MARKER);
 
     let mut stderr = Vec::new();
     drop(worker.stdin);
@@ -158,7 +175,7 @@ async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, 
     fs::write(stage.path("stderr"), &stderr).unwrap();
     assert!(!stderr.is_empty());
     stage.until_gone();
-    early.extend(leaks(&stage));
+    early.extend(stage.files_with(MARKER));
     early.sort();
     early.dedup();
     (early, stage, directory)
@@ -198,11 +215,11 @@ async fn a_device_does_not_leak_the_key() {
     let Session { control, .. } = session(&stage, launch).await;
     assert_agent_has_the_key(&stage);
     assert!(!format!("{control:?}").contains(MARKER));
-    assert_eq!(leaks(&stage), Vec::<String>::new());
+    assert_eq!(stage.files_with(MARKER), Vec::<String>::new());
     let args = fs::read_to_string(stage.path("worker.args")).unwrap();
     assert_eq!(args, format!("{:?}", [PROGRAM]));
     control.close().await.unwrap();
-    assert_eq!(leaks(&stage), Vec::<String>::new());
+    assert_eq!(stage.files_with(MARKER), Vec::<String>::new());
 }
 
 // --- A session that breaks ----------------------------------------------------------------------

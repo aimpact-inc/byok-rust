@@ -20,7 +20,7 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 | `byok-store` | 状态和消息一次提交，SQLite 实现 |
 | `byok-wire` | wire v9 信封帧，562 行 TS golden 逐字节往返；task payload 已有类型，其他 payload 还没做 |
 | `byok-runtime` | 与 coding agent 的合约，每个 driver 都要过的检查，以及设备与 worker 之间的帧 |
-| `byok-worker` | 每个 session 一个的 worker 进程；还没有真实 agent 的 driver |
+| `byok-worker` | 每个 session 一个的 worker 进程，能驱动 Codex 和 Claude Code；还没有 pi-rust 的 driver |
 | `byok-device` | 目前只有启动 worker 的部分 |
 
 ## 开发
@@ -30,6 +30,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo xtask arch
+```
+
+真实 CLI 的测试默认不跑，要给出程序的绝对路径。测试用本机的假模型、假 key 和临时 HOME，不碰你的登录：
+
+```bash
+BYOK_TEST_CODEX=/path/to/codex BYOK_TEST_CLAUDE=/path/to/claude \
+  cargo test --package byok-worker --test cli -- --ignored
 ```
 
 `cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，并确认纯 crate 能编译到 WASM。

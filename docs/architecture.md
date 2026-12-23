@@ -34,7 +34,11 @@ flowchart TB
 
 `byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。两边说的帧和编解码在 `byok_runtime::pipe`，因为它就是合约跨进程的形式。对设备来说，worker 只是一个普通的 `Runtime`。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
 
-worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
+worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过 `ProcessTrees`，工具脱离出去的进程 `oar` 也看不全。所以这类 driver 的 `close()` 只负责好好收尾，从不声称进程已经结束；证明由设备给出，靠它手里 worker 的那棵进程树。
+
+权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
+
+内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 

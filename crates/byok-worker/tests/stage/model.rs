@@ -196,7 +196,10 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         // Every order of the conversation, so also those from before a resume.
         "recall" => {
             let messages = body["input"].as_array().or(body["messages"].as_array());
-            let users = messages.into_iter().flatten().filter(|m| m["role"] == "user");
+            let users = messages
+                .into_iter()
+                .flatten()
+                .filter(|m| m["role"] == "user");
             let told: String = users.map(|m| text(&m["content"])).collect();
             reply.text(&[&orders(&told).join(", ")])?;
         }
@@ -248,9 +251,17 @@ fn tools(body: &Value) -> Vec<(Option<String>, String)> {
 fn shell(body: &Value, command: &str) -> ToolCall {
     let tools = tools(body);
     let known = ["exec_command", "shell_command", "Bash", "PowerShell"];
-    let mut found = known.iter().filter(|name| tools.iter().any(|tool| tool.1 == **name));
-    let name = found.next().unwrap_or_else(|| panic!("no shell in {tools:?}"));
-    let argument = if *name == "exec_command" { "cmd" } else { "command" };
+    let mut found = known
+        .iter()
+        .filter(|name| tools.iter().any(|tool| tool.1 == **name));
+    let name = found
+        .next()
+        .unwrap_or_else(|| panic!("no shell in {tools:?}"));
+    let argument = if *name == "exec_command" {
+        "cmd"
+    } else {
+        "command"
+    };
     ToolCall {
         name: (*name).into(),
         namespace: None,
@@ -359,8 +370,10 @@ impl Reply {
             return self.event(json!({"type": "response.output_item.done",
                 "output_index": 0, "item": item}));
         }
-        self.event(json!({"type": "content_block_start", "index": 0, "content_block": {
-            "type": "tool_use", "id": "call-1", "name": call.name, "input": {}}}))?;
+        self.event(
+            json!({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "call-1", "name": call.name, "input": {}}}),
+        )?;
         self.event(json!({"type": "content_block_delta", "index": 0, "delta": {
             "type": "input_json_delta", "partial_json": arguments}}))?;
         self.event(json!({"type": "content_block_stop", "index": 0}))

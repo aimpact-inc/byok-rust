@@ -34,12 +34,14 @@ const EXIT_WITHIN: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Driver {
     pub descriptor: Descriptor,
-    /// Everything that the runtime starts belongs into the trees. A tree that it still holds when
-    /// the process exits is dropped, and so ended.
+    /// What the runtime starts itself belongs into the trees. A tree that it still holds when the
+    /// process exits is dropped, and so ended. A runtime whose library starts the agent uses no
+    /// tree, and leaves the end of its processes to the device.
     pub runtime: fn(Arc<ProcessTrees>) -> Box<dyn Runtime>,
 }
 
-/// Runs one session over stdin and stdout, and returns when everything that it started has ended.
+/// Runs one session over stdin and stdout. What still runs when it returns is in the tree that the
+/// device holds of this process.
 pub fn run(drivers: Vec<Driver>) -> ExitCode {
     // The second thread still sees the device go when a driver blocks the first.
     let runtime = tokio::runtime::Builder::new_multi_thread()

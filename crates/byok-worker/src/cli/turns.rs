@@ -290,3 +290,150 @@ pub(super) fn failed(message: String) -> TurnEnd {
         evidence: Evidence::Structured,
     }
 }
+
+/// What the real agents do only by chance. The tests with the real programs show the rest.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oar::{EventBody as E, FrameBody, RecordEnvelope};
+    use serde_json::{Value, json};
+
+    const ROOT: &str = "root";
+
+    fn frame(turns: &Turns, native: Value, events: Vec<E>) {
+        let body = FrameBody::new("frame", native, events);
+        let (record, envelope) = (Record::Frame { body }, envelope(&[]));
+        turns.record(ROOT, &RawEvent { record, envelope });
+    }
+
+    fn envelope(agent_path: &[&str]) -> RecordEnvelope {
+        RecordEnvelope {
+            session_id: ROOT.into(),
+            agent_path: agent_path.iter().map(ToString::to_string).collect(),
+            ..RecordEnvelope::default()
+        }
+    }
+
+    fn active(input: &str) -> E {
+        let input_id = Some(input.into());
+        E::TurnActive { input_id }
+    }
+
+    fn ended(inputs: &[&str]) -> E {
+        E::TurnEnded {
+            outcome: TurnOutcome::completed(),
+            input_id: None,
+            input_ids: Some(inputs.iter().map(ToString::to_string).collect()),
+            fork_anchor: None,
+        }
+    }
+
+    fn dropped(input: &str) -> E {
+        E::InputDropped {
+            reason: InputDrop::TurnInterrupted,
+            input_id: Some(input.into()),
+            request_id: None,
+            failure: None,
+            message: None,
+        }
+    }
+
+    fn sent(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    fn told(text: &str) -> Event {
+        let delta = text.into();
+        Event::Text { delta }
+    }
+
+    #[test]
+    fn only_the_turn_of_an_input_counts() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        let of_nobody = vec![
+            E::TurnActive { input_id: None },
+            E::text("a task is done"),
+            ended(&[]),
+        ];
+        frame(&turns, Value::Null, of_nobody);
+        assert_eq!(sent(&mut events), []);
+
+        frame(
+            &turns,
+            Value::Null,
+            vec![active("a"), E::text("yes"), ended(&["a"])],
+        );
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(sent(&mut events), [told("yes"), end]);
+    }
+
+    #[test]
+    fn a_child_of_the_agent_ends_no_turn() {
+        let (turns, mut events) = Turns::new(false, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![active("a")]);
+        let body = FrameBody::new("frame", Value::Null, vec![E::text("child"), ended(&["a"])]);
+        let (record, envelope) = (Record::Frame { body }, envelope(&["call"]));
+        turns.record(ROOT, &RawEvent { record, envelope });
+        assert_eq!(sent(&mut events), []);
+    }
+
+    #[test]
+    fn an_input_that_never_got_a_turn_still_ends() {
+        let interrupted = Event::TurnEnded(TurnEnd::Interrupted);
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![dropped("a")]);
+        assert_eq!(sent(&mut events), [interrupted]);
+        assert!(!turns.drop_input("a", None), "the prompt was accepted");
+        turns.begin("b").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_steer_gives_back_the_end_of_the_turn() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![active("a")]);
+        turns.active(Some("b")).await.unwrap();
+        frame(&turns, Value::Null, vec![ended(&["a"])]);
+        assert_eq!(turns.begin("c"), Err(ControlError::Busy));
+        assert_eq!(sent(&mut events), []);
+        turns.drop_input("b", None);
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[test]
+    fn a_declined_call_has_failed() {
+        let (turns, mut events) = Turns::new(false, 8);
+        turns.begin("a").unwrap();
+        let native = json!({"item": {"status": "declined"}});
+        frame(
+            &turns,
+            native,
+            vec![active("a"), E::tool_end("1", None, None)],
+        );
+        let call = "1".into();
+        assert_eq!(sent(&mut events), [Event::ToolEnded { call, failed: true }]);
+    }
+
+    #[test]
+    fn events_that_nobody_takes_end_the_session() {
+        let (turns, mut events) = Turns::new(false, 2);
+        turns.begin("a").unwrap();
+        let words = ["1", "2", "3", "4"].map(E::text);
+        frame(
+            &turns,
+            Value::Null,
+            [vec![active("a")], words.to_vec()].concat(),
+        );
+        let end = failed("nobody takes the events".into());
+        assert_eq!(
+            sent(&mut events),
+            [told("1"), told("2"), Event::TurnEnded(end)]
+        );
+        assert!(events.is_closed());
+        assert_eq!(turns.begin("b"), Err(ControlError::Closed));
+    }
+}
