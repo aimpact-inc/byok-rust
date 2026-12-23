@@ -26,7 +26,7 @@ use byok_device::worker::Workers;
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Refusal, Report};
 use byok_kernel::device::{self, Execution, Message, Phase};
-use byok_kernel::run::{self, Conclusion, Retry, Submission};
+use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::{Launch, Runtime, StillRunning};
@@ -141,6 +141,7 @@ impl Host {
             id: run_id(),
             installation: installation(),
             agent: AgentId::new(AGENT).unwrap(),
+            home: Home::Writer,
             wait: 60_000,
             retry: Retry::default(),
         };
