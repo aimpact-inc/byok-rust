@@ -1,6 +1,6 @@
 //! The tool for the result of a task whose offer asks for a document.
 
-use super::{Definition, Grant, GrantHolder, Permission, Tools};
+use super::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use async_trait::async_trait;
 use byok_runtime::ToolCall;
 use byok_wire::v9::ResultContract;
@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::task::spawn_blocking;
 
+const SERVER: &str = "byokagentresult";
 const TOOL: &str = "submit_result";
 const DESCRIPTION: &str = "Submit the structured outcome of this execution, at most once. When the \
     schema accepts an empty outcome, not calling it records an empty outcome. An accepted outcome \
@@ -35,9 +36,6 @@ enum State {
 }
 
 impl SubmitResult {
-    /// The name for [`super::Gateway::serve`].
-    pub const SERVER: &str = "byokagentresult";
-
     pub fn new(contract: ResultContract) -> Self {
         Self {
             contract: Arc::new(contract),
@@ -70,18 +68,19 @@ impl SubmitResult {
 
 #[async_trait]
 impl Tools for SubmitResult {
-    fn definitions(&self) -> Vec<Definition> {
+    fn listed(&self) -> Listed {
         let Ok(input_schema) = RawValue::from_string(self.contract.schema().json().to_text())
         else {
             unreachable!("the text of JSON is JSON")
         };
-        vec![Definition {
+        let definition = Definition {
             name: TOOL.into(),
             description: DESCRIPTION.into(),
             input_schema,
             only_reads: false,
             is_harmless: true,
-        }]
+        };
+        Listed::new(SERVER, vec![definition])
     }
 
     /// An agent that lost its outcome must not look like one that has an empty one.
