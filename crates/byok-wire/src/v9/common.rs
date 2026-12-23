@@ -1,12 +1,10 @@
 //! Shapes that more than one message uses.
 
-use super::format::{
-    Fraction, Zone, bytes, has_control, is_ascii_token, is_date_time, is_digest, is_js_space,
-    is_slug, is_uuid, length, matches,
-};
+use super::format::{bytes, is_ascii_token, is_uuid, length, matches};
 use super::schema::{
     Check, Count, Int, List, PayloadError, Rule, UniqueList, closed, open, record, text,
 };
+use crate::scalar::{Fraction, Zone, has_control, is_date_time, is_digest, is_js_space, is_slug};
 
 const SLUG: &str = "lowercase letters and digits joined by single separators";
 const NO_CONTROL: &str = "text without control characters";
