@@ -96,6 +96,7 @@ impl Admission for TaskAdmission {
             target,
             time_limit,
             coordinator,
+            result,
         } = Assignment::read(content)?;
         let mut launch = place.launch(self.env.clone());
         let mut brief = self.profiles.brief(&agent).await?;
@@ -115,6 +116,7 @@ impl Admission for TaskAdmission {
             prompt,
             host_approves: self.host_approves,
             time_limit,
+            result,
         })
     }
 }

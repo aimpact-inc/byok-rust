@@ -368,6 +368,7 @@ impl Receipts for Session {
             path: &completion.path(),
             token: None,
             ask: Ask::Put(&completion.encode()),
+            idempotency_key: None,
             deadline: DEADLINE,
             max_answer_bytes: MOST_ANSWER_BYTES,
         };

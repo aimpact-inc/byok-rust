@@ -3,6 +3,7 @@
 use crate::connection::transport;
 use crate::device::{Device, Nothing, until_stopped};
 use byok_device::admission::TaskAdmission;
+use byok_device::blobs::Upload as _;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;
@@ -154,13 +155,19 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         configured_toolsets: None,
     };
     let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
+    let blobs = transport.blobs();
     let place = tempfile::tempdir().unwrap();
     let place = place.path().canonicalize().unwrap();
     let store = SqliteMailbox::open(&place.join("mailbox")).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
     let store = SqliteProfileStore::open(&place.join("profiles")).unwrap();
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), profiles.clone()));
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(Arc::new(transport.blobs())),
+        profiles.clone(),
+    ));
     let root = DeviceRoot::open(&place.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
     let pi = Candidate {
@@ -188,6 +195,10 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     while server.ask("harnesses") != json!(["pi"]) {
         sleep(Duration::from_millis(50)).await;
     }
+
+    let stored = blobs.upload(b"[1]".to_vec(), "application/json").await;
+    let read = blobs.fetch(&stored.unwrap(), 3).await;
+    assert_eq!(read.unwrap(), b"[1]");
 
     let id = identity.installation().unwrap().device_id;
     let started = Instant::now();
@@ -221,6 +232,7 @@ async fn assert_accepted(url: &str, identity: &Identity) {
         token: Some(&token),
         ask: Ask::Post(r#"{"messages":[]}"#),
         deadline: Duration::from_secs(15),
+        idempotency_key: None,
         max_answer_bytes: 1000,
     };
     let answer = Client::new(url).unwrap().send(&request).await;

@@ -128,6 +128,7 @@ impl Host {
             token: None,
             ask: Ask::Post(body),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MAX_ANSWER_BYTES,
         };
         let answer = self.0.send(&request).await?;

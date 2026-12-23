@@ -283,6 +283,7 @@ impl Transport for HttpTransport {
                 token: None,
                 ask: Ask::Post(&batch(&hello).encode()),
                 deadline: HELLO_DEADLINE,
+                idempotency_key: None,
                 max_answer_bytes: MOST_OUTCOME_BYTES,
             })
             .await?;
@@ -332,6 +333,7 @@ impl Transport for HttpTransport {
             token: None,
             ask: Ask::Get,
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_PAGE_BYTES,
         };
         let mut introduced = self.introduced().clone();
@@ -352,6 +354,7 @@ impl Transport for HttpTransport {
             token: None,
             ask: Ask::Post(&request.encode()),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_OUTCOME_BYTES,
         };
         read(

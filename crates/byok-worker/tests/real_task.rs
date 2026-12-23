@@ -42,7 +42,7 @@ use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqlitePr
 use byok_wire::v9::common::ProviderProfileRef;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::terminal::Complete;
+use byok_wire::v9::terminal::{Complete, PlainComplete};
 use byok_wire::v9::{Envelope, List, MessageType, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,7 +206,12 @@ async fn play(
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
     let store = SqliteProfileStore::open(&stage.path("profiles")).unwrap();
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), profiles.clone()));
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(Arc::new(transport.blobs())),
+        profiles.clone(),
+    ));
     let providers = Arc::new(Providers::open(&root, secrets(stage)).unwrap());
 
     let homes = root.recover().await;
@@ -348,14 +353,15 @@ impl Host {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
-        self.submit_in(run, prompt, None).await;
+        self.submit_with(run, prompt, &json!({})).await;
     }
 
-    /// Goes on with `session`, or begins one.
-    async fn submit_in(&self, run: &str, prompt: &str, session: Option<&str>) {
+    /// `changes` are fields of the offer.
+    async fn submit_with(&self, run: &str, prompt: &str, changes: &Value) {
         let mut offer = offer_payload("agent-1");
-        if let Some(session) = session {
-            offer["session"] = json!({"mode": "resume", "sessionRef": session});
+        offer["terminalProjection"] = json!({ "mode": "none" });
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
         }
         offer["instruction"] = prompt.into();
         offer["target"]["harnessId"] = self.agent.runtime.as_str().into();
@@ -431,6 +437,12 @@ impl Host {
 
     /// The Host has what the agent said. Returns the session.
     async fn assert_completed(&self, run: &str, answer: &str) -> String {
+        let complete = self.completed(run).await;
+        assert_eq!(complete.summary, answer);
+        complete.session_ref
+    }
+
+    async fn completed(&self, run: &str) -> PlainComplete {
         let phase = self.phase(run).await;
         let run::Phase::Ended {
             conclusion: Conclusion::Completed { result },
@@ -448,9 +460,8 @@ impl Host {
         let Complete::Plain(complete) = *complete else {
             panic!("nothing is sealed")
         };
-        assert_eq!(complete.summary, answer);
         assert!(!complete.session_ref.is_empty());
-        complete.session_ref
+        complete
     }
 }
 
@@ -648,6 +659,21 @@ macro_rules! real_agent {
 
             #[tokio::test(flavor = "multi_thread")]
             #[ignore = $why]
+            async fn a_result_document_comes_back_to_the_host() {
+                let (rig, host) = scene().await;
+                let result = json!({ "terminalProjection": {
+                    "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+                }});
+                host.submit_with(RUN, "[[ask]]", &result).await;
+                host.play(&rig.stage, |_| {}).await;
+                let document = host.completed(RUN).await.document.unwrap();
+                assert_eq!(document.json().to_text(), "{}");
+                let log = format!("{:?}", rig.model.asked());
+                assert!(log.contains("the outcome is accepted"), "{log}");
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            #[ignore = $why]
             async fn a_device_that_is_killed_at_work_reports_it_and_frees_the_home() {
                 let (rig, host) = scene().await;
                 let works = || {
@@ -688,7 +714,9 @@ macro_rules! real_agent {
                 host.play(&rig.stage, |_| {}).await;
                 let session = host.assert_completed(RUN, "one").await;
 
-                host.submit_in(NEXT, "[[endless]]", Some(&session)).await;
+                let resumed =
+                    json!({ "session": { "mode": "resume", "sessionRef": session } });
+                host.submit_with(NEXT, "[[endless]]", &resumed).await;
                 let device = host.start_device(&rig.stage, false);
                 let deadline = Instant::now() + LONG;
                 while rig.model.asked().len() < 2 {
@@ -697,8 +725,7 @@ macro_rules! real_agent {
                 }
                 device.kill();
 
-                host.submit_in("run-3", "[[say three]]", Some(&session))
-                    .await;
+                host.submit_with("run-3", "[[say three]]", &resumed).await;
                 host.play(&rig.stage, |_| {}).await;
                 host.assert_completed("run-3", "three").await;
                 let asked = rig.model.asked();

@@ -220,7 +220,13 @@ async fn begin(
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
     let store = SqliteProfileStore::open(&path.join(transport.profiles_file())).map_err(failed)?;
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), profiles.clone()));
+    let uploads = Arc::new(transport.blobs());
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(uploads),
+        profiles.clone(),
+    ));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     let env = environment::of_agents(std::env::vars_os());

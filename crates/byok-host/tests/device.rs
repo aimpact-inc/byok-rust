@@ -5,6 +5,7 @@ mod support;
 
 use async_trait::async_trait;
 use byok_device::admission::TaskAdmission;
+use byok_device::blobs::Upload as _;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
@@ -103,7 +104,12 @@ async fn run(
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
     let store = SqliteProfileStore::open(&place.join(transport.profiles_file())).unwrap();
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), profiles.clone()));
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(Arc::new(transport.blobs())),
+        profiles.clone(),
+    ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
     let admission = TaskAdmission::new(
@@ -121,6 +127,9 @@ async fn run(
         tasks: Tasks::new(executions.await.unwrap(), outbox),
         answers: Mutex::default(),
     });
+    let blobs = transport.blobs();
+    let stored = blobs.upload(b"[1]".to_vec(), "application/json");
+    assert_eq!(stored.await.unwrap().size.get(), 3);
     let id = identity.installation().unwrap().device_id;
     let watched = receiver.clone();
     let running = tokio::spawn(async move { connection.run(&transport, receiver).await });

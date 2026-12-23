@@ -17,6 +17,7 @@ fn request(deadline: Duration) -> Request<'static> {
         token: None,
         ask: Ask::Get,
         deadline,
+        idempotency_key: None,
         max_answer_bytes: 100,
     }
 }
