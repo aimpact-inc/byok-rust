@@ -126,10 +126,10 @@ impl Control for Playing {
     }
 }
 
-/// Every report, with what the agent said.
-struct Reports(mpsc::UnboundedSender<(Report, Option<String>)>);
+/// Every message about the execution, a report with what the agent said.
+struct Post(mpsc::UnboundedSender<(Message, Option<String>)>);
 
-impl Outbox for Reports {
+impl Outbox for Post {
     fn encode(
         &self,
         _: &Execution,
@@ -142,12 +142,10 @@ impl Outbox for Reports {
 
     fn send(&self, _: &AttemptId, outgoing: Outgoing) {
         if let Outgoing::Execution {
-            message: Message::Settle { report, .. },
-            report: said,
-            ..
+            message, report, ..
         } = outgoing
         {
-            let _ = self.0.send((report, said));
+            let _ = self.0.send((message, report));
         }
     }
 }
@@ -173,6 +171,7 @@ impl Stage {
             runtime: Arc::new(Agent(Descriptor {
                 id: Executor::new(id).unwrap(),
                 mcp_servers,
+                resume: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -262,7 +261,7 @@ fn content(toolset: &str, target: &Value) -> String {
         "payload": {
             "instruction": r#"{"order":7}"#,
             "agentRef": { "agentId": "agent-1", "profileRevision": "3" },
-            "session": { "mode": "fresh" },
+            "session": { "mode": "resume", "sessionRef": "earlier" },
             "target": target,
             "requiredToolsets": [toolset],
         },
@@ -368,15 +367,20 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
             stage.host.state().forced = vec![(200, r#"{"result":"found"}"#.into())];
         }
         let host = stage.host.clone();
-        let (reports, mut arrived) = mpsc::unbounded_channel();
+        let (post, mut arrived) = mpsc::unbounded_channel();
         let workspaces = AgentWorkspaces::new(&stage.homes, Arc::new(stage.admission));
         let journal = SqliteJournal::open(&stage.directory.path().join("journal")).unwrap();
-        let (journal, outbox) = (Arc::new(journal), Arc::new(Reports(reports)));
+        let (journal, outbox) = (Arc::new(journal), Arc::new(Post(post)));
         let executions = Executions::open(stage.homes, journal, Arc::new(workspaces), outbox);
         let executions = executions.await.unwrap();
         let (offer, content) = (offer(), content(TOOLSET, &auto()));
         let attempt = offer.attempt.clone();
         executions.offer(offer, content).await.unwrap();
+        let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
+        executions.claim_accepted(&attempt);
+        let (start, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        assert_eq!(start, Message::Start);
         if is_cancelled {
             // The service has the call, and says nothing.
             while host.state().calls.is_empty() {
@@ -384,7 +388,11 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
             }
             executions.cancel(&attempt).await.unwrap();
         }
-        let (report, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        let (message, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        let Message::Settle { report, .. } = message else {
+            panic!("{message:?}")
+        };
+        executions.report_answered(&attempt);
         if is_cancelled {
             assert!(matches!(report, Report::Cancelled), "{report:?}");
         } else {

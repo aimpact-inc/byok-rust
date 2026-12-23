@@ -238,9 +238,11 @@ impl HostTools {
             ),
             // Something between here and the service, or a service that has no time.
             408 | 425 | 429 => Sent::Lost,
-            status @ 400..=499 => Sent::NotRun(match said {
+            400..=499 => Sent::NotRun(match said {
                 Some(Err(why)) => why,
-                Some(Ok(_)) | None => format!("the service refused the call with status {status}"),
+                Some(Ok(_)) | None => {
+                    format!("the service refused the call with status {}", answer.status)
+                }
             }),
             _ => Sent::Lost,
         }
