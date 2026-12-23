@@ -20,13 +20,13 @@ mod blobs;
 mod events;
 mod host;
 mod messages;
-mod secret;
+pub(crate) mod secret;
 mod work;
 
 pub use answer::Answer;
-pub use blobs::AddressKey;
+pub use blobs::{AddressKey, UnknownBlob};
 pub use host::IssuedCode;
-pub use work::SubmitError;
+pub use work::Work;
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::runs::Runs;

@@ -17,7 +17,8 @@ use byok_kernel::run::Change;
 use byok_kernel::{InstallationId, TenantId};
 use byok_store::StoreError;
 use byok_store::blobs::{BlobError, BlobId, Reader, Upload};
-use byok_store::runs::{Join, Joined, RowChange, RunStore};
+use byok_store::runs::{Join, JoinError, Joined, RowChange};
+use byok_wire::v9::common::InputImage;
 use byok_wire::v9::http::{
     BlobDownloadUrlResponse, Body, CreateBlobRequest, CreateBlobResponse, SecretText,
 };
@@ -28,10 +29,10 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use http::request::Parts;
 use http::{Method, Response, StatusCode};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Arc;
 
 const PATH: &str = "/byok/blobs/";
 /// The TypeScript server uses the same time, and its client asks for an address right before it
@@ -136,27 +137,43 @@ fn missing() -> Stop {
     refuse(StatusCode::NOT_FOUND, "blob not found").into()
 }
 
-/// The names of the blobs in an offer, as it writes them: the id, the digest and the size.
-fn named(offer: &Offer) -> Vec<(&str, &str, i64)> {
-    let mut named = Vec::new();
-    if let Offer::Plain(plain) = offer
-        && let Some(Instruction::Blob(blob)) = &plain.instruction
-    {
-        named.push(blob);
+/// The offer names a blob by another id than its digest, or one that the tenant does not have with
+/// this size.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the tenant has no such blob: {0:?}")]
+pub struct UnknownBlob(pub String);
+
+/// The blobs that an offer names, each once, with their sizes.
+fn named(offer: &Offer) -> Result<BTreeMap<BlobId, u64>, UnknownBlob> {
+    let mut found = Vec::new();
+    match offer {
+        Offer::Plain(offer) => {
+            if let Some(Instruction::Blob(blob)) = &offer.instruction {
+                found.push((&blob.blob_id, &blob.content_hash, blob.size));
+            }
+        }
+        Offer::Sealed(offer) => {
+            if let Some(sealed) = &offer.sealed
+                && let Ciphertext::Blob(blob) = &sealed.ciphertext
+            {
+                found.push((&blob.blob_id, &blob.content_hash, blob.size));
+            }
+        }
     }
     let images = offer.terms().images.iter().flat_map(|images| images.iter());
-    named.extend(images.map(|image| &image.blob));
-    let mut named: Vec<_> = named
-        .into_iter()
-        .map(|blob| (&*blob.blob_id, blob.content_hash.as_str(), blob.size.get()))
-        .collect();
-    if let Offer::Sealed(offer) = offer
-        && let Some(sealed) = &offer.sealed
-        && let Ciphertext::Blob(blob) = &sealed.ciphertext
-    {
-        named.push((&blob.blob_id, blob.content_hash.as_str(), blob.size.get()));
+    found.extend(
+        images.map(|InputImage { blob, .. }| (&blob.blob_id, &blob.content_hash, blob.size)),
+    );
+    let mut named = BTreeMap::new();
+    for (name, hash, size) in found {
+        let unknown = || UnknownBlob(name.clone());
+        let id = BlobId::parse(name).filter(|_| *name == hash.as_str());
+        let (id, size) = id.zip(size.get().try_into().ok()).ok_or_else(unknown)?;
+        if named.insert(id, size).is_some_and(|other| other != size) {
+            return Err(unknown());
+        }
     }
-    named
+    Ok(named)
 }
 
 const READERS: &str = "blob-readers";
@@ -165,21 +182,44 @@ fn reader_key(device: &InstallationId, id: BlobId) -> String {
     format!("{device}/{}", id.hex())
 }
 
-/// Records with a new run that its device may read these blobs.
-pub(super) struct Readers {
-    pub store: Arc<dyn RunStore>,
-    pub tenant: TenantId,
-    pub device: InstallationId,
-    pub blobs: Vec<BlobId>,
+/// Lets a device read the blobs of a new run, from the commit of the run on.
+pub(super) struct Readers<'a> {
+    app: &'a App,
+    tenant: &'a TenantId,
+    device: InstallationId,
+    blobs: BTreeMap<BlobId, u64>,
+}
+
+impl<'a> Readers<'a> {
+    pub fn new(
+        app: &'a App,
+        tenant: &'a TenantId,
+        device: &InstallationId,
+        offer: &Offer,
+    ) -> Result<Self, UnknownBlob> {
+        Ok(Self {
+            app,
+            tenant,
+            device: device.clone(),
+            blobs: named(offer)?,
+        })
+    }
 }
 
 #[async_trait]
-impl Join for Readers {
-    async fn join(&self, _: &Change) -> Result<Joined, StoreError> {
+impl Join for Readers<'_> {
+    type Refusal = UnknownBlob;
+
+    async fn join(&self, _: &Change) -> Result<Joined, JoinError<UnknownBlob>> {
         let mut joined = Joined::default();
-        for id in &self.blobs {
+        for (id, size) in &self.blobs {
+            let stored = self.app.blobs.size(self.tenant, *id).await;
+            let stored = stored.map_err(|error| StoreError::Backend(error.into()))?;
+            if stored != Some(*size) {
+                return Err(JoinError::Refused(UnknownBlob(id.to_string())));
+            }
             let key = reader_key(&self.device, *id);
-            let row = self.store.load_row(&self.tenant, READERS, &key).await?;
+            let row = self.app.store.load_row(self.tenant, READERS, &key).await?;
             if row.is_none() {
                 joined.rows.push(RowChange {
                     area: READERS.into(),
@@ -194,31 +234,6 @@ impl Join for Readers {
 }
 
 impl App {
-    /// The blobs that an offer names, each once. `Err` has the name of one that the tenant does not
-    /// have like this.
-    pub(super) async fn blobs_of(
-        &self,
-        tenant: &TenantId,
-        offer: &Offer,
-    ) -> Result<Result<Vec<BlobId>, String>, BlobError> {
-        let mut ids = Vec::new();
-        for (name, hash, size) in named(offer) {
-            let id = BlobId::parse(hash).filter(|_| name == hash);
-            let stored = match id {
-                Some(id) => self.blobs.size(tenant, id).await?,
-                None => None,
-            };
-            let same = stored.is_some_and(|stored| u64::try_from(size) == Ok(stored));
-            let Some(id) = id.filter(|_| same) else {
-                return Ok(Err(name.to_owned()));
-            };
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        Ok(Ok(ids))
-    }
-
     /// The paths below [`PATH`].
     pub(super) async fn blob<B: http_body::Body>(
         &self,

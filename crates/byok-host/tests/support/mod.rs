@@ -1,19 +1,21 @@
 //! A coordinator with real SQLite files, and a device that knows only the wire.
 #![allow(dead_code)] // Each test binary uses its own part.
 
+pub mod server;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
     AddressKey, Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
-    SubmitError,
+    UnknownBlob, Work,
 };
 use byok_kernel::attempt::Outcome;
-use byok_kernel::run::{Phase, Retry};
+use byok_kernel::run::{Home, Phase, Retry};
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_store::blobs::Limits;
+use byok_store::runs::RunError;
 use byok_store::{Applied, FileBlobs, SqliteStore};
-use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http::request::Parts;
@@ -134,19 +136,20 @@ pub fn run_id(id: &str) -> RunId {
     RunId::new(id).unwrap()
 }
 
-pub fn offer(payload: &Value) -> Offer {
-    let payload = Payload::decode(MessageType::TaskOffer, &payload.to_string());
-    let Payload::TaskOffer(offer) = payload.unwrap() else {
-        unreachable!()
-    };
-    *offer
+pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
+    submit_as(app, owner, run, installation, Home::Writer, retry).await;
 }
 
-pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
-    let payload = offer_payload("agent");
-    submit_offer(app, owner, run, installation, &payload, retry)
-        .await
-        .unwrap();
+pub async fn submit_as(
+    app: &App,
+    owner: &str,
+    run: &str,
+    installation: &str,
+    home: Home,
+    retry: Retry,
+) {
+    let work = work(run, installation, &offer_payload("agent"), home, retry);
+    app.submit(&tenant(owner), work).await.unwrap();
 }
 
 pub async fn submit_offer(
@@ -155,18 +158,24 @@ pub async fn submit_offer(
     run: &str,
     installation: &str,
     payload: &Value,
-    retry: Retry,
-) -> Result<Applied, SubmitError> {
-    let installation = InstallationId::new(installation).unwrap();
-    app.submit(
-        &tenant(owner),
-        run_id(run),
-        installation,
-        offer(payload),
-        WAIT,
+) -> Result<Applied, RunError<UnknownBlob>> {
+    let work = work(run, installation, payload, Home::Writer, Retry::default());
+    app.submit(&tenant(owner), work).await
+}
+
+fn work(run: &str, installation: &str, offer: &Value, home: Home, retry: Retry) -> Work {
+    let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
+    let Payload::TaskOffer(offer) = offer.unwrap() else {
+        unreachable!()
+    };
+    Work {
+        run: run_id(run),
+        installation: InstallationId::new(installation).unwrap(),
+        offer: *offer,
+        home,
+        wait: WAIT,
         retry,
-    )
-    .await
+    }
 }
 
 pub struct Host {

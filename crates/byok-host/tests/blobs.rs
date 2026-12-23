@@ -3,10 +3,11 @@
 
 mod support;
 
-use byok_host::http::{AddressKey, Answer, SubmitError};
+use byok_host::http::{AddressKey, Answer};
 use byok_kernel::InstallationId;
-use byok_kernel::run::Retry;
+use byok_store::Applied;
 use byok_store::blobs::{BlobId, put};
+use byok_store::runs::RunError;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
@@ -103,14 +104,7 @@ async fn instruct(host: &Host, owner: &str, run: &str, device: &Device, bytes: &
     let id = put(&*host.app.blobs, &tenant(owner), bytes).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": reference(bytes) });
-    let submitted = submit_offer(
-        &host.app,
-        owner,
-        run,
-        &device.id,
-        &payload,
-        Retry::default(),
-    );
+    let submitted = submit_offer(&host.app, owner, run, &device.id, &payload);
     submitted.await.unwrap();
     id
 }
@@ -212,16 +206,9 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
     let mut blob = reference(b"image");
     blob["contentType"] = json!("image/png");
     payload["images"] = json!([{ "blob": blob, "mediaType": "image/png" }]);
-    submit_offer(
-        &host.app,
-        "a",
-        "image",
-        &neighbour.id,
-        &payload,
-        Retry::default(),
-    )
-    .await
-    .unwrap();
+    submit_offer(&host.app, "a", "image", &neighbour.id, &payload)
+        .await
+        .unwrap();
     assert!(address(&host, &neighbour, image).await.is_ok());
 }
 
@@ -243,8 +230,11 @@ async fn an_offer_with_a_blob_that_the_tenant_lacks_is_refused() {
         let mut payload = offer_payload("agent");
         payload["instruction"] = json!({ "blobRef": blob });
         let run = format!("wrong-{wrong}");
-        let refused = submit_offer(&host.app, "a", &run, &device.id, &payload, Retry::default());
-        assert!(matches!(refused.await, Err(SubmitError::Blob(_))), "{blob}");
+        let refused = submit_offer(&host.app, "a", &run, &device.id, &payload);
+        assert!(
+            matches!(refused.await, Err(RunError::JoinRefused(_))),
+            "{blob}"
+        );
         let found = host
             .app
             .runs()
@@ -252,6 +242,14 @@ async fn an_offer_with_a_blob_that_the_tenant_lacks_is_refused() {
             .await;
         assert!(found.unwrap().is_none());
     }
+
+    // A repeated request is no new one, whatever became of its blob.
+    let id = instruct(&host, "a", "task", &device, b"content").await;
+    std::fs::remove_file(file(&host, id)).unwrap();
+    let mut payload = offer_payload("agent");
+    payload["instruction"] = json!({ "blobRef": reference(b"content") });
+    let repeated = submit_offer(&host.app, "a", "task", &device.id, &payload).await;
+    assert_eq!(repeated.unwrap(), Applied::Replayed);
 }
 
 #[tokio::test]

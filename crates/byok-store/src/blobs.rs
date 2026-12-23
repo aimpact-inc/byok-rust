@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// How much a transfer holds in memory.
 pub const CHUNK: usize = 256 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlobId([u8; 32]);
 
 impl BlobId {

@@ -2,59 +2,80 @@
 
 use super::App;
 use super::answer::{Stop, internal};
-use super::blobs::Readers;
-use byok_kernel::run::{Retry, Submission};
+use super::blobs::{Readers, UnknownBlob};
+use byok_kernel::run::{Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
-use byok_store::blobs::BlobError;
 use byok_store::runs::{RunError, Step, apply};
 use byok_store::{Applied, StoreError};
-use byok_wire::v9::offer::Offer;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v9::offer::{HomeAccess, Offer};
+use byok_wire::v9::{Checked, MessageType, Payload, PayloadError};
 
-#[derive(Debug, thiserror::Error)]
-pub enum SubmitError {
-    /// The id is not the digest, the tenant has no such blob, or it has another size.
-    #[error("the offer names the blob {0:?}, which the tenant does not have like this")]
-    Blob(String),
-    #[error(transparent)]
-    Blobs(#[from] BlobError),
-    #[error(transparent)]
-    Run(#[from] RunError),
+/// Not every offer can be one of a reader.
+fn with_access(offer: Offer, access: Option<HomeAccess>) -> Result<Offer, PayloadError> {
+    Ok(match offer {
+        Offer::Plain(offer) => {
+            let mut offer = offer.into_inner();
+            offer.terms.home_access = access;
+            Offer::Plain(Checked::new(offer)?)
+        }
+        Offer::Sealed(offer) => {
+            let mut offer = offer.into_inner();
+            offer.terms.home_access = access;
+            Offer::Sealed(Checked::new(offer)?)
+        }
+    })
+}
+
+/// A request of a user for a device. All but the offer are the parts of a [`Submission`], whose
+/// Agent is the one that the offer names.
+#[derive(Clone, Debug)]
+pub struct Work {
+    pub run: RunId,
+    pub installation: InstallationId,
+    /// Its home access follows from `home`, whatever it was.
+    pub offer: Offer,
+    pub home: Home,
+    pub wait: u64,
+    pub retry: Retry,
 }
 
 impl App {
-    /// Accepts a request of a user for a device. Every attempt of the run offers the same content,
-    /// and the queue is the one of the Agent that the offer names. `wait` and `retry` are the ones
-    /// of [`Submission`]. The blobs that the offer names are in [`App::blobs`] already, and from the
-    /// same commit on the device may read them.
+    /// Accepts work. Every attempt of the run offers the same content. The blobs that the offer names
+    /// are in [`App::blobs`] already, and the commit of the run lets the device read them.
     pub async fn submit(
         &self,
         tenant: &TenantId,
-        run: RunId,
-        installation: InstallationId,
-        offer: Offer,
-        wait: u64,
-        retry: Retry,
-    ) -> Result<Applied, SubmitError> {
-        let blobs = self.blobs_of(tenant, &offer).await?;
-        let readers = Readers {
-            store: self.store.clone(),
-            tenant: tenant.clone(),
-            device: installation.clone(),
-            blobs: blobs.map_err(SubmitError::Blob)?,
+        work: Work,
+    ) -> Result<Applied, RunError<UnknownBlob>> {
+        let Work {
+            run,
+            installation,
+            offer,
+            home,
+            wait,
+            retry,
+        } = work;
+        let access = match &home {
+            Home::Writer => None,
+            Home::Reader { .. } => Some(HomeAccess::MemoryReader),
         };
+        let offer =
+            with_access(offer, access).map_err(|error| StoreError::Backend(error.into()))?;
+        let readers =
+            Readers::new(self, tenant, &installation, &offer).map_err(RunError::JoinRefused)?;
         let submission = Submission {
             id: run,
             installation,
             agent: AgentId::new(offer.terms().agent_ref.agent_id.as_str())
-                .map_err(|error| RunError::Store(StoreError::Backend(error.into())))?,
+                .map_err(|error| StoreError::Backend(error.into()))?,
+            home,
             wait,
             retry,
         };
         let request = Payload::from(offer).encode();
         let now = self.environment.now();
         let step = Step::Submit(submission, request);
-        Ok(apply(&*self.store, tenant, step, now, &readers).await?)
+        apply(&*self.store, tenant, step, now, &readers).await
     }
 
     /// What was offered as this attempt.

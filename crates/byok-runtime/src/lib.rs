@@ -29,6 +29,11 @@ pub struct Descriptor {
     pub tool_gate: bool,
     /// The runtime takes its provider key from byok and not from its own login.
     pub provider_key: bool,
+    /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
+    pub effort: bool,
+    /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
+    /// the user from `cwd` by itself.
+    pub instructions: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -51,6 +56,12 @@ pub struct Launch {
     pub executable: Option<PathBuf>,
     /// A model of the agent's own configuration. A [`Provider`] names its model itself.
     pub model: Option<String>,
+    /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
+    /// the agent decides.
+    pub effort: Option<String>,
+    /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
+    /// names the same text. Whatever changes, such as the date, belongs into a prompt.
+    pub instructions: Option<String>,
     pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
@@ -160,18 +171,52 @@ pub trait ToolGate: fmt::Debug + Send + Sync {
     async fn authorize(&self, call: &ToolCall) -> Verdict;
 }
 
+/// The longest [`ToolText::Whole`] that a worker sends.
+pub const MAX_TOOL_TEXT: usize = 1024 * 1024;
+
+/// What went into a tool or came out of it, in the words of the agent. Only some of it is JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolText {
+    Whole(String),
+    /// The start and the end of a text of `total` bytes.
+    Cut {
+        head: String,
+        tail: String,
+        total: usize,
+    },
+}
+
+impl ToolText {
+    /// A driver gives the whole text. The worker calls this after it has taken out the provider key,
+    /// because nobody finds a key that is cut in two.
+    pub fn bounded(text: String) -> Self {
+        if text.len() <= MAX_TOOL_TEXT {
+            return Self::Whole(text);
+        }
+        let half = MAX_TOOL_TEXT / 2;
+        Self::Cut {
+            head: text[..text.floor_char_boundary(half)].into(),
+            tail: text[text.ceil_char_boundary(text.len() - half)..].into(),
+            total: text.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
     },
+    /// Sent when the whole input is known, and at the latest before the end of the call.
     ToolStarted {
         call: String,
         name: String,
+        input: Option<ToolText>,
     },
     ToolEnded {
         call: String,
         failed: bool,
+        output: Option<ToolText>,
     },
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
@@ -192,7 +237,37 @@ pub enum Event {
 pub enum TurnEnd {
     Completed,
     Interrupted,
-    Failed { message: String, evidence: Evidence },
+    Failed {
+        /// For people. No decision may depend on it.
+        message: String,
+        evidence: Evidence,
+        class: FailureClass,
+    },
+}
+
+/// Why a turn failed, as far as the agent says it outside of its text. These are the classes that a
+/// Host can be told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureClass {
+    Auth,
+    /// `resets_at` is in the words of the agent, and nobody has checked it.
+    Quota {
+        resets_at: Option<String>,
+    },
+    RateLimited,
+    Billing,
+    ModelUnavailable,
+    InputTooLarge,
+    InvalidRequest,
+    Overloaded,
+    /// The model service failed.
+    Provider,
+    /// The agent or its worker ended inside the turn.
+    RuntimeExited,
+    LimitReached,
+    OutputSchema,
+    /// The agent gave no cause, or one that has no class here.
+    Unknown,
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
@@ -287,6 +362,12 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             launch.provider_key.is_some(),
             can.provider_key,
             "provider_key",
+        ),
+        (launch.effort.is_some(), can.effort, "effort"),
+        (
+            launch.instructions.is_some(),
+            can.instructions,
+            "instructions",
         ),
         (launch.provider.is_some(), can.provider, "provider"),
         (
