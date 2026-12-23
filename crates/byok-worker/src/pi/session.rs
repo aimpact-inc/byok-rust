@@ -847,10 +847,12 @@ mod tests {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
                 file_scope: None,
+                read_only: false,
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
             let tools = PiTools {
+                read_only: false,
                 built_in: Tools::open(&launch, trees).unwrap(),
                 host: HostTools::default(),
             };
