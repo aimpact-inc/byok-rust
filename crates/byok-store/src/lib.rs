@@ -13,15 +13,11 @@ pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-mod sqlite_devices;
-#[cfg(feature = "sqlite")]
 mod sqlite_journal;
 
 pub use journal::{Entry, Journal};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
-#[cfg(feature = "sqlite")]
-pub use sqlite_devices::SqliteDevices;
 #[cfg(feature = "sqlite")]
 pub use sqlite_journal::SqliteJournal;
 
@@ -73,6 +69,8 @@ pub enum StoreError {
     Format { found: i64, expected: i64 },
     #[error("the file is not a byok store")]
     Foreign,
+    #[error("the tenant has no such installation, or it was revoked")]
+    NotRegistered,
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }

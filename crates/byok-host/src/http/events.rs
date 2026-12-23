@@ -1,9 +1,9 @@
 //! `GET /byok/events`: the messages to one installation, in order.
 
 use super::answer::{Answer, Stop, internal, json, refuse};
-use super::{App, Offered, secret};
+use super::{App, secret};
+use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
-use byok_kernel::{AgentId, AttemptId};
 use byok_store::Delivery;
 use byok_store::devices::Device;
 use byok_wire::v9::http::{ActivityIngress, Body, Entry, EventsPollResponse};
@@ -11,6 +11,8 @@ use byok_wire::v9::lifecycle::Cancel;
 use byok_wire::v9::{Envelope, Header, Int, Payload, Positive, SafeInteger};
 use http::request::Parts;
 use http::{Response, StatusCode};
+use std::future::poll_fn;
+use std::task::Poll;
 
 const PAGE: usize = 50;
 /// How far a client may read ahead of what it acknowledges.
@@ -60,7 +62,7 @@ fn position(query: &str) -> Option<u64> {
 
 impl App {
     pub(super) async fn events(&self, parts: &Parts) -> Result<Response<Answer>, Stop> {
-        let mut device = self.authenticate(parts).await?;
+        let device = self.authenticate(parts).await?;
         let mut after = position(parts.uri.query().unwrap_or_default())
             .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "invalid cursor or afterSeq"))?;
         if after > 0 && !self.has_message(&device, after).await? {
@@ -71,8 +73,12 @@ impl App {
         }
         let until = self.environment.now() + self.settings.hold_ms;
         loop {
+            // The order matters: news between any of the reads and the wait ends the wait.
+            let news = self.store.listen(&device.tenant, &device.installation);
+            let mut news = news.await.map_err(internal)?;
+            self.authenticate(parts).await?;
             let page = self
-                .attempts
+                .store
                 .deliveries(&device.tenant, &device.installation, after, PAGE as u32)
                 .await
                 .map_err(internal)?;
@@ -91,10 +97,16 @@ impl App {
                 return Ok(json(StatusCode::OK, body.encode()));
             }
             if page.is_empty() {
-                self.environment
-                    .wait(&device.tenant, &device.installation, until - now)
-                    .await;
-                device = self.authenticate(parts).await?;
+                let mut sleep = self.environment.sleep(until - now);
+                poll_fn(|context| {
+                    let woken = news.as_mut().poll(context).is_ready();
+                    if woken || sleep.as_mut().poll(context).is_ready() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
             }
         }
     }
@@ -102,7 +114,7 @@ impl App {
     /// No message is ever removed, so the last one that a client saw is still there.
     async fn has_message(&self, device: &Device, seq: u64) -> Result<bool, Stop> {
         let found = self
-            .attempts
+            .store
             .deliveries(&device.tenant, &device.installation, seq - 1, 1)
             .await
             .map_err(internal)?;
@@ -110,38 +122,35 @@ impl App {
     }
 
     async fn render(&self, device: &Device, delivery: &Delivery) -> Result<Option<Entry>, Stop> {
-        let (attempt, id, payload, at) = match &delivery.message {
-            Message::Offer { attempt, agent } => {
-                let state = self
-                    .attempts
-                    .load(&device.tenant, attempt)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| internal("a stored offer has no attempt"))?;
+        let tenant = &device.tenant;
+        let (Message::Offer { attempt, .. } | Message::Cancel { attempt, .. }) = &delivery.message;
+        let state = self.store.load(tenant, attempt).await.map_err(internal)?;
+        let state = state.ok_or_else(|| internal("a stored message has no attempt"))?;
+        let (id, payload) = match &delivery.message {
+            Message::Offer { .. } => {
                 // A device that was away does not start work that the Host gave up.
                 if matches!(state.value.outcome(), Some(Outcome::Cancelled { .. })) {
                     return Ok(None);
                 }
-                let Offered { offer, at } = self.offered(device, attempt).await?;
-                if !names(&offer.terms().agent_ref, agent) {
-                    return Err(internal("the content of an offer is for another Agent"));
-                }
-                (attempt, offer_id(device, attempt), Payload::from(offer), at)
+                let offer = self.offer(tenant, attempt).await?;
+                (offer_id(device, attempt), Payload::from(offer))
             }
-            Message::Cancel { attempt, reason } => {
-                let Offered { at, .. } = self.offered(device, attempt).await?;
-                let cancel = Cancel {
-                    reason: Some(reason.clone()),
-                };
+            Message::Cancel { reason, .. } => {
+                let reason = Some(reason.clone());
                 let id = message_id("cancel", device, attempt);
-                (attempt, id, Payload::from(cancel), at)
+                (id, Payload::from(Cancel { reason }))
             }
         };
+        let run = match state.value.run() {
+            Some(run) => self.store.load_run(tenant, run).await.map_err(internal)?,
+            None => None,
+        };
+        let run = run.ok_or_else(|| internal("a stored message has no run"))?;
         let header = Header {
             id,
-            // Of the offer, for a cancellation too: the store keeps no time of a message, and the
-            // same message must have the same bytes in every poll.
-            ts: date_time(at),
+            // The store keeps no time of a message, and the same message must have the same bytes
+            // in every poll.
+            ts: date_time(run.submitted()),
             task_id: Some(attempt.as_str().to_owned()),
             session_ref: None,
             seq: Some(safe(delivery.seq)?.get()),
@@ -150,21 +159,6 @@ impl App {
         let text = envelope.encode().map_err(internal)?;
         Entry::new(&text).map(Some).map_err(internal)
     }
-
-    pub(super) async fn offered(
-        &self,
-        device: &Device,
-        attempt: &AttemptId,
-    ) -> Result<Offered, Stop> {
-        self.work
-            .offer(&device.tenant, attempt)
-            .await?
-            .ok_or_else(|| internal("an attempt has no stored offer"))
-    }
-}
-
-fn names(agent: &byok_wire::v9::common::AgentRef, id: &AgentId) -> bool {
-    agent.agent_id.as_str() == id.as_str()
 }
 
 fn safe(seq: u64) -> Result<SafeInteger, Stop> {

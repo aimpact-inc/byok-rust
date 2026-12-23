@@ -7,16 +7,18 @@ use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};
 use super::{App, secret};
 use byok_kernel::attempt::{Command, Refusal, Report};
+use byok_kernel::run;
 use byok_kernel::{AttemptId, Digest, Executor};
+use byok_store::Applied;
 use byok_store::devices::Device;
-use byok_store::{Applied, ExecuteError};
+use byok_store::runs::RunError;
 use byok_wire::v9::common::{AgentRef, ClaimedExecutor, Uuid};
 use byok_wire::v9::conn::Hello;
 use byok_wire::v9::http::{
     Body, Entry, MessageOutcome, MessagesSendRequest, MessagesSendResponse, RefusalReason,
     SendOutcome,
 };
-use byok_wire::v9::lifecycle::Decline;
+use byok_wire::v9::lifecycle::{Decline, DeclineCode};
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
 use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
@@ -46,24 +48,31 @@ impl From<Stop> for Unapplied {
     }
 }
 
-impl From<ExecuteError> for Unapplied {
-    /// `not_permitted` is the answer for everything that would tell a device about work which is
-    /// not its own.
-    fn from(error: ExecuteError) -> Self {
-        Self::Rejected(match error {
-            ExecuteError::NotFound => RefusalReason::NotPermitted,
-            ExecuteError::Refused(refusal) => match refusal {
-                Refusal::WrongInstallation | Refusal::ExecutorMismatch | Refusal::NotClaimed => {
-                    RefusalReason::NotPermitted
-                }
-                Refusal::AlreadyClaimed | Refusal::Cancelled | Refusal::AlreadySettled => {
-                    RefusalReason::StateConflict
-                }
-            },
-            ExecuteError::IdReused | ExecuteError::OfRun | ExecuteError::Store(_) => {
-                return Self::Stopped(internal(error));
+/// `not_permitted` is the answer for everything that would tell a device about work which is not
+/// its own.
+impl From<Refusal> for Unapplied {
+    fn from(refusal: Refusal) -> Self {
+        Self::Rejected(match refusal {
+            Refusal::WrongInstallation | Refusal::ExecutorMismatch | Refusal::NotClaimed => {
+                RefusalReason::NotPermitted
+            }
+            Refusal::AlreadyClaimed | Refusal::Cancelled | Refusal::AlreadySettled => {
+                RefusalReason::StateConflict
             }
         })
+    }
+}
+
+impl From<RunError> for Unapplied {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::NotFound => Self::Rejected(RefusalReason::NotPermitted),
+            RunError::Refused(run::Refusal::Attempt(refusal)) => refusal.into(),
+            // No report causes these.
+            RunError::Refused(run::Refusal::Ended | run::Refusal::AttemptMissing)
+            | RunError::IdReused
+            | RunError::Store(_) => Self::Stopped(internal(error)),
+        }
     }
 }
 
@@ -146,8 +155,7 @@ impl App {
                 let by = device.installation.clone();
                 let attempt = attempt_id(&envelope)?;
                 let command = Command::Start { by };
-                let applied = self.apply(&device.tenant, &attempt, command).await?;
-                return Ok(Received::Report(applied));
+                return Ok(self.apply(device, &attempt, command).await?);
             }
             Payload::TaskClaim(claim) => Reported {
                 agent: claim.agent_ref.as_ref(),
@@ -197,9 +205,21 @@ impl App {
             return Err(RefusalReason::NotPermitted.into());
         }
         let attempt = attempt_id(&envelope)?;
-        self.report(device, &attempt, reported)
-            .await
-            .map(Received::Report)
+        self.report(device, &attempt, reported).await
+    }
+
+    async fn apply(
+        &self,
+        device: &Device,
+        attempt: &AttemptId,
+        command: Command,
+    ) -> Result<Received, RunError> {
+        let now = self.environment.now();
+        let applied = self
+            .runs()
+            .report(&device.tenant, attempt, command, now)
+            .await?;
+        Ok(Received::Report(applied))
     }
 
     async fn report(
@@ -207,16 +227,16 @@ impl App {
         device: &Device,
         attempt: &AttemptId,
         reported: Reported<'_>,
-    ) -> Result<Applied, Unapplied> {
+    ) -> Result<Received, Unapplied> {
         let state = self
-            .attempts
+            .store
             .load(&device.tenant, attempt)
             .await
             .map_err(internal)?
             .filter(|state| *state.value.installation() == device.installation)
             .ok_or(RefusalReason::NotPermitted)?;
-        let offered = self.offered(device, attempt).await?;
-        let terms = offered.offer.terms();
+        let offer = self.offer(&device.tenant, attempt).await?;
+        let terms = offer.terms();
         let admitted = match (&terms.target, reported.executor) {
             (ExecutionTarget::Harness(target), Some(executor)) => target.harness_id == executor.id,
             (ExecutionTarget::Auto, _) | (ExecutionTarget::Harness(_), None) => true,
@@ -231,18 +251,13 @@ impl App {
         }
         if let Some(content) = reported.content {
             // A refused report must not leave its content behind.
-            state
-                .value
-                .decide(reported.command.clone())
-                .map_err(ExecuteError::from)?;
-            self.work
+            state.value.decide(reported.command.clone())?;
+            self.results
                 .keep(&device.tenant, attempt, &digest(content)?, content)
                 .await
                 .map_err(Stop::from)?;
         }
-        Ok(self
-            .apply(&device.tenant, attempt, reported.command)
-            .await?)
+        Ok(self.apply(device, attempt, reported.command).await?)
     }
 }
 
@@ -313,6 +328,10 @@ fn declined<'a>(device: &Device, decline: &'a Decline) -> Reported<'a> {
         Decline::Plain(plain) => (plain.reason.as_str(), &plain.details),
         Decline::Sealed(sealed) => (SEALED, &sealed.details),
     };
+    let busy = matches!(
+        details.code,
+        Some(DeclineCode::AgentHomeWriterBusy | DeclineCode::AgentHomeReaderBusy)
+    );
     Reported {
         agent: details.agent_ref.as_ref(),
         executor: None,
@@ -322,7 +341,8 @@ fn declined<'a>(device: &Device, decline: &'a Decline) -> Reported<'a> {
             executor: None,
             report: Report::Declined {
                 reason: reason.to_owned(),
-                retryable: details.retryable.unwrap_or(false),
+                // Of the causes to decline, only a busy home goes away without a new offer.
+                retryable: details.retryable == Some(true) && busy,
             },
         },
         content: None,
@@ -369,7 +389,7 @@ fn failed<'a>(device: &Device, fail: &'a Fail) -> Result<Reported<'a>, Unapplied
     } else {
         Report::Failed {
             reason: reason.to_owned(),
-            retryable: retryable.unwrap_or(false),
+            retryable: retryable.unwrap_or(true),
         }
     };
     let reported = settle(

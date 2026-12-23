@@ -3,20 +3,23 @@
 
 mod support;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::Owner;
 use byok_kernel::InstallationId;
-use byok_wire::proof::{DEVICE_PROOF_HEADER, DeviceProofClaims, DeviceSigningKey, Envelope, Valid};
+use byok_kernel::run::{Conclusion, Phase, Retry};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::convert::Infallible;
-use std::pin::Pin;
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll};
-use support::{Device, Host, PRODUCT, START, message, tenant, text};
+use support::{Device, Host, PRODUCT, START, message, run_id, submit, tenant, text};
 
 const MINUTE: u64 = 60_000;
 
@@ -53,7 +56,7 @@ fn hello(number: u8, device: &Device) -> Value {
 async fn a_device_gets_its_task_and_reports_the_terminal() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    host.offer("a", "task-1", &device.id).await;
+    host.offer("a", "task", &device.id).await;
 
     let (status, page) = host.poll(&device, "cursor=0").await;
     assert_eq!(status, StatusCode::OK);
@@ -62,7 +65,7 @@ async fn a_device_gets_its_task_and_reports_the_terminal() {
     assert_eq!(body["cursor"], 1);
     assert_eq!(
         (&offer["seq"], &offer["task_id"]),
-        (&json!(1), &json!("task-1"))
+        (&json!(1), &json!("task.1"))
     );
     assert_eq!(offer["payload"], support::offer_payload("agent"));
 
@@ -72,10 +75,10 @@ async fn a_device_gets_its_task_and_reports_the_terminal() {
         (&json!(1), &json!(0))
     );
     assert_eq!(body["ingress"]["activityMaxEvents"], 50);
-    let complete = complete(4, "task-1");
+    let complete = complete(4, "task.1");
     let reports = [
-        claim(2, "task-1", &device),
-        started(3, "task-1"),
+        claim(2, "task.1", &device),
+        started(3, "task.1"),
         complete.clone(),
     ];
     for report in &reports {
@@ -93,7 +96,7 @@ async fn a_device_gets_its_task_and_reports_the_terminal() {
     let kept = host.contents.kept.lock().unwrap().clone();
     assert_eq!(kept[0].1, content);
     let digest = kept[0].0.as_str().to_owned();
-    assert!(host.outcome("a", "task-1").await.unwrap().contains(&digest));
+    assert!(host.outcome("a", "task.1").await.unwrap().contains(&digest));
 
     // A device refuses a message that it knows with other bytes.
     host.advance(MINUTE);
@@ -104,17 +107,12 @@ async fn a_device_gets_its_task_and_reports_the_terminal() {
 async fn a_cancelled_offer_is_not_delivered_and_its_cancellation_is() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    host.offer("a", "task-1", &device.id).await;
+    host.offer("a", "task", &device.id).await;
     let reason = "not needed".to_owned();
-    let cancel = byok_kernel::attempt::Command::Cancel { reason };
-    byok_store::execute(
-        &*host.app.attempts,
-        &tenant("a"),
-        &support::attempt("task-1"),
-        cancel,
-    )
-    .await
-    .unwrap();
+    let runs = host.app.runs();
+    runs.cancel(&tenant("a"), &run_id("task"), reason, START)
+        .await
+        .unwrap();
 
     let (_, page) = host.poll(&device, "cursor=0").await;
     let page: Value = serde_json::from_str(&page).unwrap();
@@ -167,6 +165,11 @@ async fn a_pairing_code_makes_one_device() {
     assert_ne!(again["accessToken"], first["accessToken"]);
 
     let used = host.post("/byok/pair", Device::new(2).pairing(&code)).await;
+    for (name, value) in [("deviceName", "other"), ("machineId", &"a".repeat(64))] {
+        let mut other = device.pairing(&code);
+        other[name] = json!(value);
+        assert_eq!(host.post("/byok/pair", other).await, used, "{name}");
+    }
     let unknown = host
         .post("/byok/pair", Device::new(2).pairing("22222222222"))
         .await;
@@ -185,17 +188,58 @@ async fn a_pairing_code_makes_one_device() {
 #[tokio::test]
 async fn a_pairing_code_allows_few_wrong_tries() {
     let host = Host::new();
+    let outdated = |code: &str| {
+        let mut device = Device::new(3);
+        device.machine = Some("a".repeat(64));
+        device.expected = Some("x".repeat(43));
+        device.pairing(code)
+    };
+    let guess = |code: &str| Device::new(3).pairing(&format!("{}00000000", &code[..4]));
     for (tries, expected) in [(4, StatusCode::OK), (5, StatusCode::UNAUTHORIZED)] {
-        let code = host.code("a").await;
-        for _ in 0..tries {
-            let guess = format!("{}00000000", &code[..4]);
-            let (status, _) = host
-                .post("/byok/pair", Device::new(3).pairing(&guess))
-                .await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for (wrong, refused) in [
+            (&guess as &dyn Fn(&str) -> Value, StatusCode::UNAUTHORIZED),
+            (&outdated, StatusCode::CONFLICT),
+        ] {
+            let code = host.code("a").await;
+            for _ in 0..tries {
+                assert_eq!(host.post("/byok/pair", wrong(&code)).await.0, refused);
+            }
+            let (status, _) = host.post("/byok/pair", Device::new(3).pairing(&code)).await;
+            assert_eq!(status, expected, "after {tries} times {refused}");
         }
-        let (status, _) = host.post("/byok/pair", Device::new(3).pairing(&code)).await;
-        assert_eq!(status, expected, "after {tries} wrong tries");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_proves_nothing_is_refused_before_the_code_is_used() {
+    let host = Host::new();
+    let code = host.code("a").await;
+    let first = |byte: u8| {
+        let mut key = [0; 32];
+        key[0] = byte;
+        BASE64URL.encode(key)
+    };
+    // The neutral element accepts signatures of everybody, and 2 is no point of the curve.
+    for key in [first(1), first(2), BASE64URL.encode([9; 31]), "?".into()] {
+        let mut pairing = Device::new(1).pairing(&code);
+        pairing["devicePublicKey"] = json!(key);
+        let (status, _) = host.post("/byok/pair", pairing).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
+    }
+    let (status, _) = host.post("/byok/pair", Device::new(1).pairing(&code)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_product_id_has_a_limit() {
+    let host = Host::new();
+    for (length, accepted) in [(64, true), (65, false)] {
+        let owner = Owner {
+            tenant: tenant("a"),
+            product: "p".repeat(length),
+        };
+        let issued = host.app.issue_pairing_code(owner).await;
+        assert_eq!(issued.is_ok(), accepted, "{length}");
     }
 }
 
@@ -208,7 +252,7 @@ async fn a_machine_replaces_its_device_only_when_it_knows_the_current_one() {
         .post("/byok/pair", device.pairing(&host.code("a").await))
         .await;
     device.accept(&body);
-    host.offer("a", "task-1", &device.id).await;
+    host.offer("a", "task", &device.id).await;
 
     let mut next = Device::new(2);
     next.machine.clone_from(&device.machine);
@@ -227,7 +271,7 @@ async fn a_machine_replaces_its_device_only_when_it_knows_the_current_one() {
         host.poll(&device, "cursor=0").await.0,
         StatusCode::UNAUTHORIZED
     );
-    let outcome = host.outcome("a", "task-1").await.unwrap();
+    let outcome = host.outcome("a", "task.1").await.unwrap();
     assert!(outcome.contains("device_superseded"), "{outcome}");
 }
 
@@ -254,7 +298,12 @@ async fn an_access_token_expires_and_a_signed_nonce_gets_one_more() {
         host.post("/byok/token", forger.signed(&first)).await,
         refused
     );
-    // The wrong signature did not use up the nonce, and the right one does.
+    let neighbor = host.pair("a", 2).await;
+    assert_eq!(
+        host.post("/byok/token", neighbor.signed(&first)).await,
+        refused
+    );
+    // Neither used up the nonce, and its own device does.
     let (status, renewed) = host.post("/byok/token", device.signed(&first)).await;
     assert_eq!(
         (status, &renewed["expiresIn"]),
@@ -279,20 +328,21 @@ async fn an_access_token_expires_and_a_signed_nonce_gets_one_more() {
 async fn a_revocation_ends_a_waiting_poll_and_the_open_work() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    host.offer("a", "task-1", &device.id).await;
+    host.offer("a", "task", &device.id).await;
     let app = host.app.clone();
     let installation = InstallationId::new(&*device.id).unwrap();
-    *host.clock.meanwhile.lock().unwrap() = Some(Box::pin(async move {
+    let revoke = Box::pin(async move {
         assert!(app.revoke(&tenant("a"), &installation).await.unwrap());
-    }));
+    });
+    *host.clock.meanwhile.lock().unwrap() = Some((usize::MAX, revoke));
 
     assert_eq!(
         host.poll(&device, "cursor=1").await.0,
         StatusCode::UNAUTHORIZED
     );
-    let (status, _) = host.report(&device, &[claim(1, "task-1", &device)]).await;
+    let (status, _) = host.report(&device, &[claim(1, "task.1", &device)]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let outcome = host.outcome("a", "task-1").await.unwrap();
+    let outcome = host.outcome("a", "task.1").await.unwrap();
     assert!(outcome.contains("device_revoked"), "{outcome}");
 
     // With this code the client stops, and does not try to renew.
@@ -308,21 +358,170 @@ async fn a_revocation_ends_a_waiting_poll_and_the_open_work() {
 }
 
 #[tokio::test]
-async fn a_revocation_that_was_interrupted_is_finished_later() {
+async fn work_that_a_dead_pairing_left_open_is_closed_later() {
+    let host = Host::new();
+    let mut device = Device::new(1);
+    device.machine = Some("a".repeat(64));
+    let pairing = device.pairing(&host.code("a").await);
+    let (_, body) = host.post("/byok/pair", pairing).await;
+    device.accept(&body);
+    host.offer("a", "task", &device.id).await;
+    let mut next = Device::new(2);
+    next.machine.clone_from(&device.machine);
+    let code = host.code("a").await;
+    let (_, body) = host.post("/byok/pair", next.pairing(&code)).await;
+    next.expected = Some(body["currentDeviceDigest"].as_str().unwrap().to_owned());
+
+    // The request is dropped as soon as the commit that replaces the device is in the file.
+    let file = host.file();
+    let replaced = || {
+        let sql = "SELECT count(*) FROM devices WHERE revoked IS NOT NULL";
+        file.query_row(sql, [], |row| row.get(0)) == Ok(1)
+    };
+    let pairing = next.pairing(&code);
+    let request = Request::post("/byok/pair").body(pairing.to_string());
+    {
+        let mut request = pin!(host.app.handle(request.unwrap()));
+        poll_fn(|context| {
+            assert!(request.as_mut().poll(context).is_pending());
+            if replaced() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+    assert_eq!(
+        host.poll(&device, "").await.0,
+        StatusCode::UNAUTHORIZED,
+        "it has no access any more"
+    );
+    // The client repeats its request, and that finds no former device.
+    assert_eq!(host.post("/byok/pair", pairing).await.0, StatusCode::OK);
+    assert_eq!(host.phase("a", "task").await, Phase::Offered);
+
+    // Until the work is closed, the store remembers that it has to be.
+    let stop = "CREATE TRIGGER stop BEFORE UPDATE ON runs
+                BEGIN SELECT RAISE(ABORT, 'stopped'); END;";
+    file.execute_batch(stop).unwrap();
+    assert_eq!(host.app.finish_revocations().await.unwrap().len(), 1);
+    assert_eq!(host.app.store.revocations().await.unwrap().len(), 1);
+    file.execute_batch("DROP TRIGGER stop").unwrap();
+    assert!(host.app.finish_revocations().await.unwrap().is_empty());
+    let reason = Some("device_superseded".into());
+    let conclusion = Conclusion::Cancelled { reason };
+    assert_eq!(host.phase("a", "task").await, Phase::Ended { conclusion });
+    assert_eq!(host.app.store.revocations().await.unwrap(), []);
+}
+
+/// Something happens between two steps of a poll, wherever that is.
+#[tokio::test]
+async fn news_at_any_moment_ends_a_waiting_poll() {
+    for (revoked, expected) in [(false, StatusCode::OK), (true, StatusCode::UNAUTHORIZED)] {
+        for looks in 0..8 {
+            let host = Host::new();
+            let device = host.pair("a", 1).await;
+            let (app, id) = (host.app.clone(), device.id.clone());
+            let news = Box::pin(async move {
+                if revoked {
+                    let installation = InstallationId::new(id).unwrap();
+                    assert!(app.revoke(&tenant("a"), &installation).await.unwrap());
+                } else {
+                    submit(&app, "a", "task", &id, Retry::default()).await;
+                }
+            });
+            *host.clock.meanwhile.lock().unwrap() = Some((looks, news));
+
+            let (status, page) = host.poll(&device, "cursor=0").await;
+            assert_eq!(status, expected, "after {looks} looks");
+            assert_eq!(page.contains("task.offer"), !revoked);
+            assert!(host.clock.meanwhile.lock().unwrap().is_none());
+            let now = host.clock.now.load(SeqCst);
+            assert_eq!(now, START, "after {looks} looks, the poll slept");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_may_be_repeated_brings_the_next_attempt() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    host.offer("a", "task-1", &device.id).await;
-    let revocation = byok_store::devices::Revocation {
-        tenant: tenant("a"),
-        installation: InstallationId::new(&*device.id).unwrap(),
-        cause: "device_revoked".into(),
+    let retry = Retry {
+        delays: vec![MINUTE],
+        failures: true,
     };
-    assert!(host.app.devices.revoke(&revocation).await.unwrap());
-    assert_eq!(host.outcome("a", "task-1").await, None);
+    submit(&host.app, "a", "task", &device.id, retry).await;
+    let offers = async |query: &str| {
+        let (_, page) = host.poll(&device, query).await;
+        let page: Value = serde_json::from_str(&page).unwrap();
+        page["events"].as_array().unwrap().clone()
+    };
+    let first = offers("cursor=0").await;
+    // Without `retryable`, a failure may be repeated.
+    let failure = message(3, "task.fail", "task.1", json!({ "reason": "overloaded" }));
+    for report in [claim(1, "task.1", &device), started(2, "task.1"), failure] {
+        assert_eq!(host.outcome_of(&device, report).await, "accepted -");
+    }
+    let until = START + MINUTE;
+    assert_eq!(host.phase("a", "task").await, Phase::Waiting { until });
+    assert_eq!(host.app.runs().next_wake(START).await.unwrap(), Some(until));
 
-    host.app.finish_revocations().await.unwrap();
-    assert!(host.outcome("a", "task-1").await.is_some());
-    assert_eq!(host.app.devices.revocations().await.unwrap(), []);
+    host.advance(MINUTE);
+    assert!(host.app.runs().advance(until).await.unwrap().is_empty());
+    let second = offers("cursor=1").await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["task_id"], "task.2");
+    assert_ne!(second[0]["id"], first[0]["id"]);
+    assert_eq!(second[0]["payload"], first[0]["payload"]);
+    for (report, expected) in [
+        (complete(4, "task.1"), "rejected state_conflict"),
+        (claim(5, "task.2", &device), "accepted -"),
+        // The device restarted, and its start got lost.
+        (complete(6, "task.2"), "accepted -"),
+    ] {
+        assert_eq!(host.outcome_of(&device, report).await, expected);
+    }
+    let result = host.contents.kept.lock().unwrap()[0].0.clone();
+    let conclusion = Conclusion::Completed { result };
+    assert_eq!(host.phase("a", "task").await, Phase::Ended { conclusion });
+}
+
+#[tokio::test]
+async fn a_decline_is_repeated_only_when_the_home_is_busy() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    for (number, (code, retryable, repeats)) in [
+        (Some("agent_home_writer_busy"), Some(true), true),
+        (Some("agent_home_reader_busy"), Some(true), true),
+        (Some("agent_home_writer_busy"), None, false),
+        (Some("agent_home_writer_busy"), Some(false), false),
+        (Some("runtime_unavailable"), Some(true), false),
+        (None, Some(true), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = format!("task-{number}");
+        host.offer("a", &run, &device.id).await;
+        let mut payload = json!({ "reason": "busy", "executor": null });
+        if let Some(code) = code {
+            payload["code"] = json!(code);
+        }
+        if let Some(retryable) = retryable {
+            payload["retryable"] = json!(retryable);
+        }
+        let decline = message(1, "task.decline", &format!("{run}.1"), payload);
+        assert_eq!(host.outcome_of(&device, decline).await, "accepted -");
+        let phase = host.phase("a", &run).await;
+        let waits = matches!(phase, Phase::Waiting { .. });
+        assert_eq!(waits, repeats, "{code:?} {retryable:?}: {phase:?}");
+        let reason = "next case".to_owned();
+        let runs = host.app.runs();
+        _ = runs
+            .cancel(&tenant("a"), &run_id(&run), reason, START)
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -330,7 +529,7 @@ async fn another_tenant_cannot_tell_whether_a_target_exists() {
     let host = Host::new();
     let owner = host.pair("a", 1).await;
     let other = host.pair("b", 2).await;
-    host.offer("a", "task-1", &owner.id).await;
+    host.offer("a", "task", &owner.id).await;
 
     let reports = |task: &str| {
         [
@@ -342,7 +541,7 @@ async fn another_tenant_cannot_tell_whether_a_target_exists() {
             message(6, "task.cancelled", task, json!({})),
         ]
     };
-    let existing = host.report(&other, &reports("task-1")).await;
+    let existing = host.report(&other, &reports("task.1")).await;
     assert_eq!(existing, host.report(&other, &reports("missing")).await);
     assert_eq!(existing.1["accepted"], 0);
     for outcome in existing.1["outcomes"].as_array().unwrap() {
@@ -350,11 +549,11 @@ async fn another_tenant_cannot_tell_whether_a_target_exists() {
     }
     // Two devices of one tenant are as far apart.
     let neighbor = host.pair("a", 3).await;
-    let existing = host.report(&neighbor, &reports("task-1")).await;
+    let existing = host.report(&neighbor, &reports("task.1")).await;
     assert_eq!(existing, host.report(&neighbor, &reports("missing")).await);
 
     let (_, page) = host.poll(&other, "cursor=0").await;
-    assert!(!page.contains("task-1"));
+    assert!(!page.contains("task.1"));
     let revoke = async |id: &str| {
         let body = json!({ "deviceId": id, "tenant": "a" });
         assert_eq!(
@@ -369,9 +568,9 @@ async fn another_tenant_cannot_tell_whether_a_target_exists() {
     assert_eq!(existing.0, StatusCode::NOT_FOUND);
     assert_eq!(existing, revoke("dev_missing").await);
 
-    assert_eq!(host.outcome("a", "task-1").await, None);
+    assert_eq!(host.outcome("a", "task.1").await, None);
     assert_eq!(
-        host.outcome_of(&owner, claim(7, "task-1", &owner)).await,
+        host.outcome_of(&owner, claim(7, "task.1", &owner)).await,
         "accepted -"
     );
 }
@@ -401,14 +600,14 @@ async fn the_product_acts_for_the_tenant_of_its_session() {
 async fn every_report_is_checked_against_the_offer() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    host.offer("a", "task-1", &device.id).await;
+    host.offer("a", "task", &device.id).await;
     let with = |mut message: Value, name: &str, value: Value| {
         message[name] = value;
         message
     };
     let other_agent = json!({ "agentId": "agent", "profileRevision": "2" });
     let claim_as = |name: &str, value: Value| {
-        let mut claim = claim(1, "task-1", &device);
+        let mut claim = claim(1, "task.1", &device);
         claim["payload"][name] = value;
         claim
     };
@@ -417,7 +616,7 @@ async fn every_report_is_checked_against_the_offer() {
         let payload = json!({
             "reason": "daemon_interrupted", "retryable": false, "recovery": recovery,
         });
-        message(6, "task.fail", "task-1", payload)
+        message(6, "task.fail", "task.1", payload)
     };
     let (_, page) = host.poll(&device, "cursor=0").await;
     let page: Value = serde_json::from_str(&page).unwrap();
@@ -431,7 +630,7 @@ async fn every_report_is_checked_against_the_offer() {
     let progress = message(
         5,
         "task.progress",
-        "task-1",
+        "task.1",
         json!({ "seq": 1, "events": [] }),
     );
     for (sent, expected) in [
@@ -464,11 +663,10 @@ async fn every_report_is_checked_against_the_offer() {
             recovery("00000000-0000-4000-8000-000000000099"),
             "rejected not_permitted",
         ),
-        (started(2, "task-1"), "rejected not_permitted"),
-        (claim(1, "task-1", &device), "accepted -"),
-        (complete(3, "task-1"), "rejected state_conflict"),
+        (started(2, "task.1"), "rejected not_permitted"),
+        (claim(1, "task.1", &device), "accepted -"),
         (recovery(offer_id), "accepted -"),
-        (complete(3, "task-1"), "rejected state_conflict"),
+        (complete(3, "task.1"), "rejected state_conflict"),
     ] {
         assert_eq!(
             host.outcome_of(&device, sent.clone()).await,
@@ -477,81 +675,8 @@ async fn every_report_is_checked_against_the_offer() {
         );
     }
     assert!(host.contents.kept.lock().unwrap().is_empty());
-    let outcome = host.outcome("a", "task-1").await.unwrap();
+    let outcome = host.outcome("a", "task.1").await.unwrap();
     assert!(outcome.contains("interrupted"), "{outcome}");
-}
-
-#[tokio::test]
-async fn a_device_proof_is_good_for_one_request() {
-    let host = Host::new();
-    let device = host.pair("a", 1).await;
-    let body = b"body";
-    let claims = |request: &str| {
-        let hash = Sha256::digest(body);
-        let hash = hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        DeviceProofClaims {
-            version: 1,
-            tenant_id: "a".into(),
-            product_id: PRODUCT.into(),
-            device_id: device.id.clone(),
-            key_id: "identity".into(),
-            key_epoch: 0,
-            request_id: request.into(),
-            operation: "records.write".into(),
-            resource: "record-1".into(),
-            method: Some("POST".into()),
-            path: Some("/product/records?x=1".into()),
-            operation_id: None,
-            body_sha256: format!("sha256:{hash}"),
-            body_size: 4,
-            // The time of the clock.
-            issued_at: "2027-01-15T08:00:00.000Z".into(),
-            expires_at: None,
-            nonce: None,
-        }
-    };
-    let verify = async |claims: DeviceProofClaims, seed: [u8; 32], path: &str, body: &[u8]| {
-        let key = DeviceSigningKey::from_seed(&seed);
-        let proof = Envelope::sign(Valid::new(claims).unwrap(), &key).unwrap();
-        let request = Request::post(path)
-            .header(DEVICE_PROOF_HEADER, proof.encode_header().unwrap())
-            .body(())
-            .unwrap();
-        let (parts, ()) = request.into_parts();
-        let verified = host
-            .app
-            .verify_proof(&parts, body, "records.write", "record-1")
-            .await;
-        verified
-            .unwrap()
-            .map(|device| device.installation.to_string())
-    };
-    let path = "/product/records?x=1";
-    let signed_by_another = verify(claims("1"), [9; 32], path, body).await;
-    assert_eq!(signed_by_another, None);
-    assert_eq!(
-        verify(claims("1"), device.seed, "/product/records", body).await,
-        None
-    );
-    assert_eq!(verify(claims("1"), device.seed, path, b"other").await, None);
-    // None of the refusals used up the id.
-    assert_eq!(
-        verify(claims("1"), device.seed, path, body).await,
-        Some(device.id.clone())
-    );
-    assert_eq!(verify(claims("1"), device.seed, path, body).await, None);
-
-    host.advance(MINUTE);
-    assert_eq!(verify(claims("1"), device.seed, path, body).await, None);
-    assert_eq!(
-        verify(claims("2"), device.seed, path, body).await,
-        Some(device.id.clone())
-    );
-    host.advance(1);
-    assert_eq!(verify(claims("3"), device.seed, path, body).await, None);
 }
 
 /// Sends chunks of 1 KiB and counts them.
@@ -630,13 +755,13 @@ async fn no_secret_is_stored_or_printed() {
     device.accept(&serde_json::from_str(&body).unwrap());
 
     // An offer whose content is missing: the client learns nothing about the cause.
-    host.offer("a", "task-1", &device.id).await;
-    host.contents.offers.lock().unwrap().clear();
+    host.offer("a", "task", &device.id).await;
+    host.file().execute("DELETE FROM requests", []).unwrap();
     let (status, body) = host.poll(&device, "cursor=0").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body, r#"{"error":"internal error"}"#);
     let failures = host.clock.failures.lock().unwrap().join("\n");
-    assert!(failures.contains("no stored offer"), "{failures}");
+    assert!(failures.contains("no stored request"), "{failures}");
 
     let printed = printed + &failures;
     let mut files = Vec::new();

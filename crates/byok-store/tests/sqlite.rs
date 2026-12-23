@@ -100,6 +100,24 @@ async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
 }
 
 #[tokio::test]
+async fn a_run_needs_an_installation_until_its_commit() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::registered_until_the_commit(async || open(&dir)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_and_a_nonce_are_used_once_among_concurrent_writers() {
+    let dir = TempDir::new().unwrap();
+    contract::devices::single_use(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn a_revocation_ends_all_access_and_waits_until_it_is_finished() {
+    let dir = TempDir::new().unwrap();
+    contract::devices::revocation_survives_reopen(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;

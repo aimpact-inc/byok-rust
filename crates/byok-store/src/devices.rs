@@ -77,7 +77,7 @@ pub enum Enrolled {
     CodeRefused,
 }
 
-/// A device that lost its access while its open attempts may still have to be closed.
+/// A device that lost its access while its open runs may still have to be closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revocation {
     pub tenant: TenantId,
@@ -124,21 +124,13 @@ pub trait DeviceStore: Send + Sync {
         now: u64,
     ) -> Result<Option<Device>, StoreError>;
 
-    /// Records the request id of a verified device proof. Returns `false` when it was used before.
-    async fn use_proof(
-        &self,
-        id: &InstallationId,
-        request: &str,
-        expires_at: u64,
-        now: u64,
-    ) -> Result<bool, StoreError>;
-
-    /// Ends every access of the device at once. Returns `false` when the tenant has no such device.
+    /// Ends every access of the device at once, and records in the same commit that its open runs
+    /// must be closed. Returns `false` when the tenant has no such device.
     async fn revoke(&self, revocation: &Revocation) -> Result<bool, StoreError>;
 
     /// Every revocation that [`Self::forget`] has not finished.
     async fn revocations(&self) -> Result<Vec<Revocation>, StoreError>;
 
-    /// Removes a revoked device, after its attempts were closed.
+    /// Removes a revoked device, after its runs were closed.
     async fn forget(&self, revocation: &Revocation) -> Result<(), StoreError>;
 }

@@ -5,17 +5,17 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
-    Answer, App, Environment, Failure, IssuedCode, Login, Offered, Owner, Settings, Work,
+    Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
 };
 use byok_kernel::attempt::Outcome;
-use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
-use byok_store::{SqliteDevices, SqliteStore};
-use byok_wire::v9::{Envelope, Payload};
+use byok_kernel::run::{Phase, Retry};
+use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
+use byok_store::SqliteStore;
+use byok_wire::v9::{MessageType, Payload};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -23,19 +23,39 @@ use tempfile::TempDir;
 
 pub const PRODUCT: &str = "product";
 pub const START: u64 = 1_800_000_000_000;
+/// How long a run may wait for its claim.
+const WAIT: u64 = 24 * 60 * 60_000;
+const FILE: &str = "byok.sqlite";
 
 pub type Later = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// A wait passes at once, after what the test does in the meantime.
+/// Its time passes only while somebody sleeps, and then at once.
 pub struct TestClock {
     pub now: AtomicU64,
-    pub meanwhile: Mutex<Option<Later>>,
+    /// Work of somebody else. It comes after this many looks at the clock, or at the next sleep.
+    pub meanwhile: Mutex<Option<(usize, Later)>>,
     pub failures: Mutex<Vec<String>>,
+}
+
+impl TestClock {
+    fn moment(&self, sleeps: bool) {
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        if let Some((looks, work)) = meanwhile.take() {
+            if looks > 0 && !sleeps {
+                *meanwhile = Some((looks - 1, work));
+                return;
+            }
+            drop(meanwhile);
+            let elsewhere = || tokio::runtime::Runtime::new().unwrap().block_on(work);
+            std::thread::spawn(elsewhere).join().unwrap();
+        }
+    }
 }
 
 #[async_trait]
 impl Environment for TestClock {
     fn now(&self) -> u64 {
+        self.moment(false);
         self.now.load(SeqCst)
     }
 
@@ -43,12 +63,11 @@ impl Environment for TestClock {
         getrandom::fill(bytes).unwrap();
     }
 
-    async fn wait(&self, _: &TenantId, _: &InstallationId, at_most: u64) {
-        let meanwhile = self.meanwhile.lock().unwrap().take();
-        match meanwhile {
-            Some(work) => work.await,
-            None => _ = self.now.fetch_add(at_most, SeqCst),
-        }
+    async fn sleep(&self, at_most: u64) {
+        self.moment(true);
+        // Whoever heard news in the meantime does not come back to this sleep.
+        tokio::task::yield_now().await;
+        self.now.fetch_add(at_most, SeqCst);
     }
 
     fn failed(&self, failure: &Failure) {
@@ -59,25 +78,14 @@ impl Environment for TestClock {
     }
 }
 
-/// What a product and a store of contents would hold.
+/// What a store of contents would hold.
 #[derive(Default)]
 pub struct Contents {
-    pub offers: Mutex<HashMap<(TenantId, AttemptId), byok_wire::v9::offer::Offer>>,
     pub kept: Mutex<Vec<(Digest, String)>>,
 }
 
 #[async_trait]
-impl Work for Contents {
-    async fn offer(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-    ) -> Result<Option<Offered>, Failure> {
-        let key = (tenant.clone(), attempt.clone());
-        let offer = self.offers.lock().unwrap().get(&key).cloned();
-        Ok(offer.map(|offer| Offered { offer, at: START }))
-    }
-
+impl Results for Contents {
     async fn keep(
         &self,
         _: &TenantId,
@@ -111,6 +119,28 @@ pub fn tenant(id: &str) -> TenantId {
 
 pub fn attempt(id: &str) -> AttemptId {
     AttemptId::new(id).unwrap()
+}
+
+pub fn run_id(id: &str) -> RunId {
+    RunId::new(id).unwrap()
+}
+
+pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
+    let offer = offer_payload("agent").to_string();
+    let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, &offer).unwrap() else {
+        unreachable!()
+    };
+    let installation = InstallationId::new(installation).unwrap();
+    app.submit(
+        &tenant(owner),
+        run_id(run),
+        installation,
+        *offer,
+        WAIT,
+        retry,
+    )
+    .await
+    .unwrap();
 }
 
 pub struct Host {
@@ -165,9 +195,8 @@ impl Host {
         let dir = TempDir::new().unwrap();
         let contents = Arc::<Contents>::default();
         let app = App {
-            attempts: Arc::new(SqliteStore::open(&dir.path().join("attempts")).unwrap()),
-            devices: Arc::new(SqliteDevices::open(&dir.path().join("devices")).unwrap()),
-            work: contents.clone(),
+            store: Arc::new(SqliteStore::open(&dir.path().join(FILE)).unwrap()),
+            results: contents.clone(),
             login: Arc::new(Sessions),
             environment,
             settings,
@@ -193,31 +222,24 @@ impl Host {
         code
     }
 
-    pub async fn offer(&self, owner: &str, id: &str, installation: &str) {
-        let envelope = json!({
-            "v": 9, "id": "00000000-0000-4000-8000-000000000000", "ts": "2026-01-01T00:00:00Z",
-            "type": "task.offer", "task_id": id, "seq": 1, "payload": offer_payload("agent"),
-        });
-        let envelope = Envelope::decode(&envelope.to_string()).unwrap();
-        let Payload::TaskOffer(offer) = envelope.typed().unwrap() else {
-            unreachable!()
-        };
-        let key = (tenant(owner), attempt(id));
-        self.contents.offers.lock().unwrap().insert(key, *offer);
-        byok_store::offer(
-            &*self.app.attempts,
-            &tenant(owner),
-            attempt(id),
-            InstallationId::new(installation).unwrap(),
-            AgentId::new("agent").unwrap(),
-        )
-        .await
-        .unwrap();
+    /// Submits a run that never repeats a failure. Its first attempt is `<run>.1`.
+    pub async fn offer(&self, owner: &str, run: &str, installation: &str) {
+        submit(&self.app, owner, run, installation, Retry::default()).await;
+    }
+
+    pub async fn phase(&self, owner: &str, run: &str) -> Phase {
+        let run = self.app.runs().get(&tenant(owner), &run_id(run)).await;
+        run.unwrap().unwrap().phase().clone()
+    }
+
+    /// The file of the store, past the application.
+    pub fn file(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join(FILE)).unwrap()
     }
 
     /// Debug text of the outcome, or nothing for work that is still open.
     pub async fn outcome(&self, owner: &str, id: &str) -> Option<String> {
-        let state = self.app.attempts.load(&tenant(owner), &attempt(id)).await;
+        let state = self.app.store.load(&tenant(owner), &attempt(id)).await;
         let state = state.unwrap().unwrap().value;
         state
             .outcome()
@@ -284,7 +306,6 @@ pub fn text(answer: Response<Answer>) -> (StatusCode, String) {
 
 pub struct Device {
     pub key: SigningKey,
-    pub seed: [u8; 32],
     pub machine: Option<String>,
     pub expected: Option<String>,
     pub id: String,
@@ -293,10 +314,8 @@ pub struct Device {
 
 impl Device {
     pub fn new(seed: u8) -> Self {
-        let seed = [seed; 32];
         Self {
-            key: SigningKey::from_bytes(&seed),
-            seed,
+            key: SigningKey::from_bytes(&[seed; 32]),
             machine: None,
             expected: None,
             id: String::new(),

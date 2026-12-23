@@ -1,79 +1,11 @@
+use super::{SqliteStore, backend, tell};
+use crate::StoreError;
 use crate::devices::{
     AccessToken, Device, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
-use crate::sqlite::{Database, Format};
-use crate::{StoreError, sqlite::backend};
 use async_trait::async_trait;
 use byok_kernel::{InstallationId, TenantId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use std::path::Path;
-
-const DEVICES: Format = Format {
-    // "byoe" in ASCII.
-    owner: 0x6279_6f65,
-    version: 1,
-    schema: "
-CREATE TABLE devices (
-    installation TEXT NOT NULL PRIMARY KEY,
-    tenant       TEXT NOT NULL,
-    product      TEXT NOT NULL,
-    name         TEXT NOT NULL,
-    public_key   TEXT NOT NULL,
-    machine      TEXT,
-    revoked      TEXT
-) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX current_devices ON devices (tenant, product, machine)
-    WHERE machine IS NOT NULL AND revoked IS NULL;
-CREATE INDEX revoked_devices ON devices (installation) WHERE revoked IS NOT NULL;
-CREATE TABLE pairing_codes (
-    id         TEXT    NOT NULL PRIMARY KEY,
-    secret     BLOB    NOT NULL,
-    tenant     TEXT    NOT NULL,
-    product    TEXT    NOT NULL,
-    tries      INTEGER NOT NULL,
-    used_by    TEXT,
-    expires_at INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-CREATE INDEX expiring_codes ON pairing_codes (expires_at);
-CREATE TABLE tokens (
-    hash         BLOB    NOT NULL PRIMARY KEY,
-    installation TEXT    NOT NULL,
-    expires_at   INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-CREATE INDEX device_tokens ON tokens (installation);
-CREATE INDEX expiring_tokens ON tokens (expires_at);
-CREATE TABLE nonces (
-    installation TEXT    NOT NULL,
-    nonce        TEXT    NOT NULL,
-    expires_at   INTEGER NOT NULL,
-    PRIMARY KEY (installation, nonce)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX expiring_nonces ON nonces (expires_at);
-CREATE TABLE used_proofs (
-    installation TEXT    NOT NULL,
-    request      TEXT    NOT NULL,
-    expires_at   INTEGER NOT NULL,
-    PRIMARY KEY (installation, request)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX expiring_proofs ON used_proofs (expires_at);
-",
-};
-
-/// The devices of a coordinator in a file of their own.
-#[derive(Clone, Debug)]
-pub struct SqliteDevices {
-    database: Database,
-}
-
-impl SqliteDevices {
-    /// Opens or creates a store. A file with another format or another owner is refused before
-    /// anything is written to it.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        Ok(Self {
-            database: Database::open(path, &DEVICES)?,
-        })
-    }
-}
 
 fn write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     connection.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -114,6 +46,15 @@ fn device_by_id(connection: &Connection, id: &str) -> Result<Option<Device>, Sto
     one_device(connection, sql, params![id])
 }
 
+pub(super) fn is_registered(
+    connection: &Connection,
+    tenant: &str,
+    id: &str,
+) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM devices WHERE installation = ?1 AND tenant = ?2 AND revoked IS NULL";
+    Ok(connection.prepare_cached(sql)?.exists([id, tenant])?)
+}
+
 fn put_token(
     transaction: &Transaction<'_>,
     id: &str,
@@ -138,7 +79,6 @@ fn revoke(transaction: &Transaction<'_>, revocation: &Revocation) -> Result<bool
         for sql in [
             "DELETE FROM tokens WHERE installation = ?1",
             "DELETE FROM nonces WHERE installation = ?1",
-            "DELETE FROM used_proofs WHERE installation = ?1",
         ] {
             transaction.execute(sql, params![id])?;
         }
@@ -259,7 +199,7 @@ fn enroll(
 }
 
 #[async_trait]
-impl DeviceStore for SqliteDevices {
+impl DeviceStore for SqliteStore {
     async fn issue_code(&self, code: PairingCode, now: u64) -> Result<bool, StoreError> {
         let write = self.database.run(move |connection| {
             let transaction = write(connection)?;
@@ -286,8 +226,19 @@ impl DeviceStore for SqliteDevices {
     }
 
     async fn enroll(&self, enrollment: Enrollment, now: u64) -> Result<Enrolled, StoreError> {
+        let news = self.news.clone();
         self.database
-            .run(move |connection| enroll(connection, &enrollment, now))
+            .run(move |connection| {
+                let enrolled = enroll(connection, &enrollment, now)?;
+                if let Enrolled::Registered {
+                    superseded: Some(former),
+                    ..
+                } = &enrolled
+                {
+                    tell(&news, &former.tenant, &former.installation);
+                }
+                Ok(enrolled)
+            })
             .await
     }
 
@@ -363,37 +314,13 @@ impl DeviceStore for SqliteDevices {
         read.await
     }
 
-    async fn use_proof(
-        &self,
-        id: &InstallationId,
-        request: &str,
-        expires_at: u64,
-        now: u64,
-    ) -> Result<bool, StoreError> {
-        let (id, request) = (id.clone(), request.to_owned());
-        let write = self.database.run(move |connection| {
-            let transaction = write(connection)?;
-            transaction.execute(
-                "DELETE FROM used_proofs WHERE expires_at <= ?1",
-                params![now],
-            )?;
-            let added = transaction.execute(
-                "INSERT INTO used_proofs (installation, request, expires_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT DO NOTHING",
-                params![id.as_str(), request, expires_at],
-            )?;
-            transaction.commit()?;
-            Ok(added == 1)
-        });
-        write.await
-    }
-
     async fn revoke(&self, revocation: &Revocation) -> Result<bool, StoreError> {
-        let revocation = revocation.clone();
+        let (revocation, news) = (revocation.clone(), self.news.clone());
         let write = self.database.run(move |connection| {
             let transaction = write(connection)?;
             let found = revoke(&transaction, &revocation)?;
             transaction.commit()?;
+            tell(&news, &revocation.tenant, &revocation.installation);
             Ok(found)
         });
         write.await

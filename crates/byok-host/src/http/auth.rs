@@ -6,13 +6,10 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse, unauthorized};
 use super::{App, secret};
-use byok_kernel::attempt::{Command, Message};
 use byok_kernel::{InstallationId, TenantId};
+use byok_store::StoreError;
 use byok_store::devices::{AccessToken, Device, Enrolled, Enrollment, Revocation};
-use byok_store::{ExecuteError, StoreError};
-use byok_wire::proof::{
-    DEVICE_PROOF_HEADER, DeviceKeyRow, DeviceProofClaims, Envelope, ProofLimits, ProofRequest,
-};
+use byok_store::runs::RunError;
 use byok_wire::v9::http::{
     Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, InvalidCodeCode,
     InvalidCodeError, PairRequest, PairResponse, PairSupersededResponse,
@@ -24,10 +21,6 @@ use http::request::Parts;
 use http::{Response, StatusCode, header};
 
 const NONCE_MS: u64 = 5 * 60_000;
-
-/// A device has one key from its pairing to its revocation, which both sides name like this.
-const PROOF_KEY_ID: &str = "identity";
-const PROOF_KEY_EPOCH: u64 = 0;
 
 /// The client gives up at once on this code. Without it, it renews and tries again.
 fn not_registered() -> Response<Answer> {
@@ -77,12 +70,7 @@ impl App {
             token,
         };
         let now = self.environment.now();
-        match self
-            .devices
-            .enroll(enrollment, now)
-            .await
-            .map_err(internal)?
-        {
+        match self.store.enroll(enrollment, now).await.map_err(internal)? {
             Enrolled::CodeRefused => Ok(code_refused()),
             Enrolled::Outdated { current } => {
                 let current = current.map(DeviceDigest::new).transpose();
@@ -119,7 +107,7 @@ impl App {
         };
         let nonce = secret::random_text(&*self.environment);
         let now = self.environment.now();
-        self.devices
+        self.store
             .add_nonce(&device.installation, &nonce, now + NONCE_MS, now)
             .await
             .map_err(internal)?;
@@ -138,7 +126,7 @@ impl App {
         }
         let (access_token, token) = self.new_token();
         let redeemed = self
-            .devices
+            .store
             .redeem_nonce(
                 &device.installation,
                 &request.nonce,
@@ -161,7 +149,7 @@ impl App {
         let Ok(id) = InstallationId::new(id) else {
             return Ok(None);
         };
-        self.devices.device(&id).await.map_err(internal)
+        self.store.device(&id).await.map_err(internal)
     }
 
     fn new_token(&self) -> (String, AccessToken) {
@@ -189,124 +177,53 @@ impl App {
             .map(|(_, token)| secret::hash(token))
             .ok_or_else(unauthorized)?;
         let holder = self
-            .devices
+            .store
             .token_holder(&token, self.environment.now())
             .await;
         Ok(holder.map_err(internal)?.ok_or_else(unauthorized)?)
     }
 
-    /// Checks the device proof of a request and uses it up. `None` stands for every refusal, so
-    /// that a route has one answer for all of them.
-    ///
-    /// No route of this application needs a proof. A route of the product that does, passes the
-    /// body as it arrived.
-    pub async fn verify_proof(
-        &self,
-        request: &Parts,
-        body: &[u8],
-        operation: &str,
-        resource: &str,
-    ) -> Result<Option<Device>, StoreError> {
-        let proof = request
-            .headers
-            .get(DEVICE_PROOF_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| Envelope::<DeviceProofClaims>::decode_header(value).ok());
-        let Some(proof) = proof else {
-            return Ok(None);
-        };
-        let Ok(id) = InstallationId::new(proof.claims().device_id.as_str()) else {
-            return Ok(None);
-        };
-        let Some(device) = self.devices.device(&id).await? else {
-            return Ok(None);
-        };
-        let now = self.environment.now();
-        let limits = ProofLimits::default();
-        let verified = proof.verify(
-            &ProofRequest {
-                method: request.method.as_str(),
-                path: request
-                    .uri
-                    .path_and_query()
-                    .map_or("/", |path| path.as_str()),
-                operation,
-                resource,
-                body,
-            },
-            &DeviceKeyRow {
-                tenant_id: device.tenant.as_str(),
-                product_id: &device.product,
-                device_id: device.installation.as_str(),
-                public_key: &device.public_key,
-                proof_key_id: PROOF_KEY_ID,
-                proof_key_epoch: PROOF_KEY_EPOCH,
-                revoked: false,
-            },
-            i64::try_from(now).unwrap_or(i64::MAX),
-            limits,
-        );
-        if verified.is_err() {
-            return Ok(None);
-        }
-        // It may be issued up to one skew ahead of this clock, and is accepted up to one after it.
-        let expires_at = now + 2 * limits.clock_skew_ms + 1;
-        let fresh = self
-            .devices
-            .use_proof(&id, &proof.claims().request_id, expires_at, now)
-            .await?;
-        Ok(fresh.then_some(device))
-    }
-
-    /// Ends the access of a device and closes its open attempts. Returns `false` when the tenant
+    /// Ends the access of a device and closes its open runs. Returns `false` when the tenant
     /// has no such device. After an error, the same call finishes the work.
     pub async fn revoke(
         &self,
         tenant: &TenantId,
         installation: &InstallationId,
-    ) -> Result<bool, ExecuteError> {
+    ) -> Result<bool, RunError> {
         let revocation = Revocation {
             tenant: tenant.clone(),
             installation: installation.clone(),
             cause: "device_revoked".into(),
         };
-        let found = self.devices.revoke(&revocation).await?;
+        let found = self.store.revoke(&revocation).await?;
         if found {
             self.close(&revocation).await?;
         }
         Ok(found)
     }
 
-    /// Closes what a crash or an error left open. A server calls it when it starts.
-    pub async fn finish_revocations(&self) -> Result<(), ExecuteError> {
-        for revocation in self.devices.revocations().await? {
-            self.close(&revocation).await?;
+    /// Closes what a revocation left open: a pairing whose client went away, a crash or an error. A
+    /// server calls it when it starts and then on a timer, because nobody repeats such a request.
+    /// One that fails stops no other one, and stays for the next call.
+    pub async fn finish_revocations(&self) -> Result<Vec<(Revocation, RunError)>, StoreError> {
+        let mut failed = Vec::new();
+        for revocation in self.store.revocations().await? {
+            if let Err(error) = self.close(&revocation).await {
+                failed.push((revocation, error));
+            }
         }
-        Ok(())
+        Ok(failed)
     }
 
-    async fn close(&self, revocation: &Revocation) -> Result<(), ExecuteError> {
+    /// Takes one commit for each run, so the record of the revocation goes last.
+    async fn close(&self, revocation: &Revocation) -> Result<(), RunError> {
         let Revocation {
             tenant,
             installation,
             cause,
         } = revocation;
-        let mut after = 0;
-        loop {
-            let page = self
-                .attempts
-                .deliveries(tenant, installation, after, 256)
-                .await?;
-            let Some(last) = page.last() else { break };
-            after = last.seq;
-            for delivery in &page {
-                if let Message::Offer { attempt, .. } = &delivery.message {
-                    let cause = cause.clone();
-                    self.apply(tenant, attempt, Command::Retire { cause })
-                        .await?;
-                }
-            }
-        }
-        Ok(self.devices.forget(revocation).await?)
+        let now = self.environment.now();
+        self.runs().retire(tenant, installation, cause, now).await?;
+        Ok(self.store.forget(revocation).await?)
     }
 }

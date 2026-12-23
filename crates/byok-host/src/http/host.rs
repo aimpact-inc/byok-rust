@@ -12,6 +12,8 @@ use std::fmt;
 
 const CODE_MS: u64 = 10 * 60_000;
 const CODE_TRIES: u32 = 5;
+/// Every device keeps it, and every `conn.hello` repeats it.
+const PRODUCT_CHARS: usize = 64;
 
 /// A new pairing code. Whoever has it can add a device to the tenant.
 pub struct IssuedCode {
@@ -32,6 +34,9 @@ impl App {
     pub async fn issue_pairing_code(&self, owner: Owner) -> Result<IssuedCode, Failure> {
         // A device could not read the answer to its pairing otherwise.
         WireTenantId::new(owner.tenant.as_str())?;
+        if owner.product.chars().count() > PRODUCT_CHARS {
+            return Err("a product id has at most 64 characters".into());
+        }
         let now = self.environment.now();
         let expires_at = now + CODE_MS;
         loop {
@@ -45,7 +50,7 @@ impl App {
                 expires_at,
             };
             // There are 2^20 ids, so with few codes in use the next one is free.
-            if self.devices.issue_code(issued, now).await? {
+            if self.store.issue_code(issued, now).await? {
                 return Ok(IssuedCode { code, expires_at });
             }
         }

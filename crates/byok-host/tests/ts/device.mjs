@@ -73,6 +73,8 @@ device.subscribe((event) => {
   say(event);
   if (event.kind === 'lifecycle' && event.lifecycle?.phase === 'halted') process.exit(0);
 });
-const { deviceId } = await device.pair(code);
-say({ kind: 'paired', deviceId });
+if (code) {
+  const { deviceId } = await device.pair(code);
+  say({ kind: 'paired', deviceId });
+}
 await device.start();

@@ -2,7 +2,12 @@
 //!
 //! [`App::handle`] takes a request and returns an answer. It opens no socket, starts no task and
 //! reads no clock, so the same code runs behind hyper and in a Cloudflare Worker. The server in
-//! front of it terminates TLS, limits the time and the rate of requests, and writes logs.
+//! front of it terminates TLS, limits the time and the rate of requests, and writes logs. It must
+//! limit `/byok/pair` for each source address: a wrong guess counts against the pairing code that
+//! it hits, so without a limit anybody can use up the codes of others.
+//!
+//! The server also owns the timer. When it starts and then every few seconds, it calls
+//! [`App::finish_revocations`] and [`Runs::advance`].
 //!
 //! The tenant of a request is the one of its principal: the row of the device, or what the
 //! [`Login`] of the product says. No body, path or header names a tenant. What another tenant owns
@@ -14,18 +19,17 @@ mod events;
 mod host;
 mod messages;
 mod secret;
+mod work;
 
 pub use answer::Answer;
 pub use host::IssuedCode;
 
 use crate::http::answer::{Stop, read, refuse};
+use crate::runs::Runs;
 use ::http::{Method, Request, Response, StatusCode, header, request::Parts};
 use async_trait::async_trait;
-use byok_kernel::attempt::Command;
-use byok_kernel::{AttemptId, Digest, InstallationId, TenantId};
-use byok_store::devices::DeviceStore;
-use byok_store::{Applied, AttemptStore, ExecuteError};
-use byok_wire::v9::offer::Offer;
+use byok_kernel::{AttemptId, Digest, TenantId};
+use byok_store::runs::RunStore;
 use http_body::Body;
 use std::error::Error;
 use std::fmt;
@@ -49,24 +53,9 @@ pub trait Login: Send + Sync {
     async fn owner(&self, request: &Parts) -> Result<Option<Owner>, Failure>;
 }
 
-#[derive(Debug)]
-pub struct Offered {
-    pub offer: Offer,
-    /// When it was made, in milliseconds since the Unix epoch.
-    pub at: u64,
-}
-
-/// The contents of the work, which the state of an attempt does not hold.
+/// The contents of the results, of which an attempt holds only the digest.
 #[async_trait]
-pub trait Work: Send + Sync {
-    /// What was offered as this attempt, equal at every call: a device refuses a message that it
-    /// knows with other bytes.
-    async fn offer(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-    ) -> Result<Option<Offered>, Failure>;
-
+pub trait Results: Send + Sync {
     /// Keeps the payload of a `task.complete` under its digest. The commit that names the digest
     /// comes after it, and may still fail.
     async fn keep(
@@ -87,9 +76,10 @@ pub trait Environment: Send + Sync {
     /// From the secure random source of the platform.
     fn fill_random(&self, bytes: &mut [u8]);
 
-    /// Returns when the installation may have a new message, and after `at_most` milliseconds at
-    /// the latest. A hint that gets lost delays a message and loses nothing.
-    async fn wait(&self, tenant: &TenantId, installation: &InstallationId, at_most: u64);
+    /// Returns after `at_most` milliseconds at the latest. Every return makes a waiting poll read
+    /// again, so a shorter sleep finds earlier what [`RunStore::listen`] cannot hear: the commit of
+    /// another process.
+    async fn sleep(&self, at_most: u64);
 
     /// The request that caused it got a 500.
     fn failed(&self, failure: &Failure);
@@ -114,9 +104,9 @@ impl Default for Settings {
 
 #[derive(Clone)]
 pub struct App {
-    pub attempts: Arc<dyn AttemptStore>,
-    pub devices: Arc<dyn DeviceStore>,
-    pub work: Arc<dyn Work>,
+    /// Runs, attempts and devices, in one database.
+    pub store: Arc<dyn RunStore>,
+    pub results: Arc<dyn Results>,
     pub login: Arc<dyn Login>,
     pub environment: Arc<dyn Environment>,
     pub settings: Settings,
@@ -134,6 +124,10 @@ impl fmt::Debug for App {
 const SMALL_BODY: usize = 16 * 1024;
 
 impl App {
+    pub fn runs(&self) -> Runs {
+        Runs::new(self.store.clone())
+    }
+
     pub async fn handle<B: Body>(&self, request: Request<B>) -> Response<Answer> {
         let (mut parts, body) = request.into_parts();
         // The login of the product reads these parts, and may print them.
@@ -165,15 +159,5 @@ impl App {
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
             _ => Err(refuse(StatusCode::NOT_FOUND, "not found").into()),
         }
-    }
-
-    /// Every change of an attempt goes through here.
-    async fn apply(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-        command: Command,
-    ) -> Result<Applied, ExecuteError> {
-        byok_store::execute(&*self.attempts, tenant, attempt, command).await
     }
 }

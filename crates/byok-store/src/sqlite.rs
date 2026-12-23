@@ -1,3 +1,4 @@
+mod devices;
 mod runs;
 
 use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
@@ -8,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 /// What a file of this crate holds. Every kind of file has an owner id of its own.
 pub(crate) struct Format {
@@ -22,7 +24,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 2,
+    version: 3,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -80,6 +82,42 @@ CREATE TABLE streams (
     last_seq     INTEGER NOT NULL,
     PRIMARY KEY (tenant, installation)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE devices (
+    installation TEXT NOT NULL PRIMARY KEY,
+    tenant       TEXT NOT NULL,
+    product      TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    public_key   TEXT NOT NULL,
+    machine      TEXT,
+    revoked      TEXT
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX current_devices ON devices (tenant, product, machine)
+    WHERE machine IS NOT NULL AND revoked IS NULL;
+CREATE INDEX revoked_devices ON devices (installation) WHERE revoked IS NOT NULL;
+CREATE TABLE pairing_codes (
+    id         TEXT    NOT NULL PRIMARY KEY,
+    secret     BLOB    NOT NULL,
+    tenant     TEXT    NOT NULL,
+    product    TEXT    NOT NULL,
+    tries      INTEGER NOT NULL,
+    used_by    TEXT,
+    expires_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX expiring_codes ON pairing_codes (expires_at);
+CREATE TABLE tokens (
+    hash         BLOB    NOT NULL PRIMARY KEY,
+    installation TEXT    NOT NULL,
+    expires_at   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX device_tokens ON tokens (installation);
+CREATE INDEX expiring_tokens ON tokens (expires_at);
+CREATE TABLE nonces (
+    installation TEXT    NOT NULL,
+    nonce        TEXT    NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    PRIMARY KEY (installation, nonce)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX expiring_nonces ON nonces (expires_at);
 ",
 };
 
@@ -164,10 +202,19 @@ impl Database {
     }
 }
 
-/// The embedded store.
+type Listeners = broadcast::Sender<(TenantId, InstallationId)>;
+
+/// Nobody may listen, which is no error.
+fn tell(news: &Listeners, tenant: &TenantId, installation: &InstallationId) {
+    _ = news.send((tenant.clone(), installation.clone()));
+}
+
+/// The embedded store of a coordinator. Its clones hear each other, see
+/// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     database: Database,
+    news: Listeners,
 }
 
 impl SqliteStore {
@@ -176,6 +223,8 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             database: Database::open(path, &STORE)?,
+            // Whoever falls further behind than this wakes up and reads.
+            news: broadcast::Sender::new(256),
         })
     }
 }
@@ -272,9 +321,15 @@ impl AttemptStore for SqliteStore {
     }
 
     async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError> {
-        let tenant = tenant.clone();
+        let (tenant, news) = (tenant.clone(), self.news.clone());
         self.database
-            .run(move |connection| write(connection, tenant.as_str(), &change))
+            .run(move |connection| {
+                write(connection, tenant.as_str(), &change)?;
+                if !change.messages().is_empty() {
+                    tell(&news, &tenant, change.attempt().installation());
+                }
+                Ok(())
+            })
             .await
     }
 
