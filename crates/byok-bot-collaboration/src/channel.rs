@@ -15,6 +15,7 @@ mod route;
 pub use crate::rules::channel::{
     Became, Content, Delivery, Received, Refused, Sender, Shown, Strangers, Unheard, Waits,
 };
+pub(crate) use out::UNDELIVERED;
 pub use out::{ended, queue, send_action};
 pub use route::{Allowed, Reply, Token};
 
