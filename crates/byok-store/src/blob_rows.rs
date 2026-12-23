@@ -105,9 +105,17 @@ pub async fn find(
     tenant: &TenantId,
     id: BlobId,
 ) -> Result<Option<Found>, StoreError> {
-    let entry = load(store, tenant, id).await?;
-    let here = entry.filter(|entry| entry.value.state == State::Here);
-    Ok(here.map(|entry| Found {
+    let Some(entry) = load(store, tenant, id).await? else {
+        return Ok(None);
+    };
+    let is_here = match entry.value.state {
+        State::Absent => false,
+        State::Here => true,
+        // Such a name came before the mark, and the process that marked the blob died. Every other
+        // clean-up finds the name before it removes the bytes.
+        State::Leaving => is_named(store, tenant, id).await?,
+    };
+    Ok(is_here.then(|| Found {
         size: entry.value.size,
         check: RowCheck {
             area: BLOBS.into(),
@@ -115,6 +123,12 @@ pub async fn find(
             revision: entry.revision,
         },
     }))
+}
+
+async fn is_named(store: &dyn RunStore, tenant: &TenantId, id: BlobId) -> Result<bool, StoreError> {
+    let hex = id.hex();
+    let names = store.places(tenant, NAMES, BY_BLOB, &hex, None, 1);
+    Ok(!names.await?.is_empty())
 }
 
 /// What names a blob, and for how long.
@@ -301,11 +315,6 @@ async fn clean_one(
     if entry.value.until > now {
         return Ok(());
     }
-    let hex = id.hex();
-    let is_named = async || {
-        let names = store.places(tenant, NAMES, BY_BLOB, &hex, None, 1);
-        Ok::<_, StoreError>(!names.await?.is_empty())
-    };
     let set = async |state, expected, wake| {
         let next = Entry {
             state,
@@ -314,13 +323,13 @@ async fn clean_one(
         let row = next.row(id, Some(expected), wake);
         write_rows(store, tenant, Vec::new(), vec![row]).await
     };
-    if entry.value.state == State::Here && is_named().await? {
+    if entry.value.state == State::Here && is_named(store, tenant, id).await? {
         return set(State::Here, entry.revision, None).await;
     }
     let version = blobs.version(tenant, id).await.map_err(backend)?;
     set(State::Leaving, entry.revision, Some(row.at)).await?;
     let marked = entry.revision + 1;
-    if is_named().await? {
+    if is_named(store, tenant, id).await? {
         return set(State::Here, marked, None).await;
     }
     if let Some(version) = version {

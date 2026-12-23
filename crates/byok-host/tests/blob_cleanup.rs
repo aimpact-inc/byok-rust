@@ -12,7 +12,7 @@ use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Home, Retry};
 use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version, read};
-use byok_store::runs::{JoinError, RunError, RunStore as _};
+use byok_store::runs::{JoinError, RowChange, RunError, RunStore as _, write_rows};
 use byok_store::{FileBlobs, SqliteStore, blob_rows, testing};
 use serde_json::json;
 use std::convert::Infallible;
@@ -313,6 +313,30 @@ async fn a_run_that_saw_its_blob_before_the_removal_is_refused() {
         Err(RunError::JoinRefused(Refused::Blob(_)))
     ));
     assert!(host.is_gone(b"content").await);
+}
+
+#[tokio::test]
+async fn a_mark_that_a_dead_process_left_on_a_named_blob_stops_nobody() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir).await;
+    host.put(b"content", 0).await;
+    assert!(host.submit("run", b"content", 0).await);
+    let key = BlobId::of(b"content").hex();
+    let row = host.store.load_row(&owner(), "blobs", &key).await;
+    let mark = RowChange {
+        area: "blobs".into(),
+        key,
+        expected: Some(row.unwrap().unwrap().revision),
+        body: format!("leaving 7 {DAY}"),
+        wake: Some(DAY),
+        ..RowChange::default()
+    };
+    write_rows(&host.store, &owner(), Vec::new(), vec![mark])
+        .await
+        .unwrap();
+    assert!(host.submit("other", b"content", DAY).await);
+    host.clean(DAY).await;
+    assert!(host.is_whole(b"content").await);
 }
 
 #[tokio::test]

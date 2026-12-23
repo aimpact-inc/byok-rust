@@ -1,4 +1,4 @@
-use super::{Quote, Refusal, Refused};
+use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
@@ -168,13 +168,16 @@ impl Coalesce {
 }
 
 impl Turn {
-    /// The images that its messages name.
+    /// The images that its messages name, or the message that it passes on.
     pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
         let messages = match &self.source {
             Source::Owner { messages, .. } => &messages[..],
+            Source::Forward { quote, .. } => match &quote.said {
+                Said::Message { message } => std::slice::from_ref(message),
+                Said::Reply { .. } => &[],
+            },
             Source::Event { .. }
             | Source::Bot { .. }
-            | Source::Forward { .. }
             | Source::Answer { .. }
             | Source::Action { .. } => &[],
         };
