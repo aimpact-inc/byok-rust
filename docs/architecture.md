@@ -110,6 +110,8 @@ sequenceDiagram
 - Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
 - Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
+- 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
+- claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
 - `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。密文任务不传。
 
 加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
