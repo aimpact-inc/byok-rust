@@ -16,9 +16,10 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `@byok-sdk/worker` | `byok-worker` | 驱动具体的 agent，唯一认识 OAR 和 Pi 的地方 | `client/adapters`；`client/runtime` 里的 ACP 和 OAR 部分 |
 | `@byok-sdk/device` | `byok-device` | 一台设备：身份、账本、Agent home、投递 | `client/daemon`、`client/agent-home*.ts`、`client/mcp`、`client/tool-authorization*.ts`、`client/file-scope*.ts` |
 | `@byok-sdk/host` | `byok-host` | Run 和重试、HTTP 接口、认证、扩展注册 | `cloud` 的 `api`、`handlers`、`auth`、`inbound.ts`；`server` 的入口、唤醒和 `execution-core` |
+| `@byok-sdk/bot-collaboration` | `byok-bot-collaboration` | Bot、线程和回合的规则，卡片确认 | 就是现在的同名包，包名和公开的名字不变，只改内部引用 |
 | `@byok-sdk/cli` | `byok-cli` | 可执行程序，只做组合 | `client/bin`、`client/lifecycle`、`client/diagnostics` |
 
-搬完后，`protocol`、`core`、`client`、`cloud`、`server`、`cloud-dataplane` 和 `keys` 这七个包不再存在。
+搬完后，TS 公开的包是上面 10 个加 `market-data` 和 `watch-worker`。`protocol`、`core`、`client`、`cloud`、`server`、`cloud-dataplane` 和 `keys` 这七个包不再存在。
 
 有三处 TS 自己的约束：
 
@@ -32,8 +33,8 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 
 | 内容 | 去向 |
 | --- | --- |
-| Bot 协作（`bot-collaboration`）、行情（`market-data`） | 产品功能，已经是独立的包，不对应任何 crate。包名不动，只改内部引用。Bot 协作在 Rust 这边[先放 AiphaBee](plan.md#owner-已定的事) |
-| 盯盘和报告布局（`protocol/watch.ts`、`report-layout*`） | 产品功能，随 M5-6 移出协议包。盯盘并进 `watch-worker`，报告布局移到 AiphaBee |
+| 行情（`market-data`） | 产品功能，已经是独立的包，不对应任何 crate。包名不动，只改内部引用 |
+| 盯盘和报告布局（`protocol/watch.ts`、`report-layout*`） | 产品功能，随 M5-6 移出协议包。盯盘并进 `watch-worker`，这个包也不对应任何 crate；报告布局移到 AiphaBee |
 | 模型档案、厂商目录和选择界面用的逻辑（`protocol/model-profiles.ts`、`keys` 的 `model-route`、`pi-model-catalog*`） | 展示用的目录归产品，随 M5-6 移出 |
 | `conformance`、`testkit` | 仓内的检查，不发布，继续保留，按新的包改引用 |
 | `unsafe`、管道协议、worker 进程 | 只在 Rust |
@@ -46,14 +47,14 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 - 后台服务的安装、升级和回滚（`client/lifecycle`，约 5,400 行）
 - 厂商配置和密钥托管（`keys` 的 `registry`、`profile-store`、`custody`）
 - 技能包（`core/skill-pack.ts`、`client/daemon/skill-*`）
-- Agent 记忆（`client/daemon/agent-memory*`、`server/execution-core/memory*.ts`）
+- Agent 记忆，以及 Bot 协作里依赖它的做梦（`client/daemon/agent-memory*`、`server/execution-core/memory*.ts`）
 - 给扩展作者写 MCP server 的工具（`client/mcp-server`），AiphaBee 在用
 - 预先准备输入和 Agent home 投影。Salesko 的产品代码两样都引用了，而 Rust 版目前打算明确拒绝这两类请求
 
 ## 怎么搬
 
 1. Rust 版通过下游验收后开始，排在 M5-1 到 M5-6 之后。那时规则已经各自收拢，搬动时只移动代码，不改行为。
-2. 顺序从没有依赖的开始：`kernel`、`wire`、`store`、`platform`、`runtime`、`worker`、`device`、`host`、`cli`。
+2. 顺序从没有依赖的开始：`kernel`、`wire`、`store`、`platform`、`runtime`、`worker`、`device`、`host`、`bot-collaboration`、`cli`。
 3. 一次搬一个包，一个 PR。用 `git mv` 保留历史，改掉所有引用，现有测试除 import 路径外一字不改并全部通过，同一个 PR 里删掉旧的那份。不留转发和别名。
 4. 全部搬完再发一个版本，和 M5-6 合在一起，下游只改一次。
 

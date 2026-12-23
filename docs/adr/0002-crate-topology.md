@@ -1,4 +1,4 @@
-# ADR-0002 九个 crate，按依赖和安全边界拆
+# ADR-0002 十个 crate，按依赖和安全边界拆
 
 ## 决定
 
@@ -7,12 +7,13 @@ crate 清单和依赖方向写在 [architecture.toml](../../architecture.toml)�
 - 它要挡住一类依赖或能力。`byok-kernel` 挡 I/O，`byok-platform` 圈住 `unsafe`，`byok-worker` 圈住 `oar` 和 pi-rust 的 RPC。
 - 它有两个以上真实使用方。`byok-store`、`byok-wire` 和 `byok-runtime` 属于这类。
 - 它是一个可以单独部署的组合：`byok-device`、`byok-host`、`byok-cli`。
+- 它是一块只有部分产品要用的核心功能：`byok-bot-collaboration`，见 [ADR-0008](0008-bot-collaboration-crate.md)。
 
 TS 版最后按这套边界重新整理成对应的包，见[新旧对照](../module-map.md)。
 
 其余划分用模块。还没开工的 crate 在清单里标 `planned`，不建空壳。
 
-`byok-kernel`、`byok-wire`、`byok-store` 的端口部分和 `byok-host` 必须能编译到 `wasm32-unknown-unknown`，因为现有下游 Salesko 的协调端跑在 Cloudflare Workers 上。
+`byok-kernel`、`byok-wire`、`byok-store` 的端口部分、`byok-host` 和 `byok-bot-collaboration` 必须能编译到 `wasm32-unknown-unknown`，因为现有下游 Salesko 的协调端跑在 Cloudflare Workers 上。
 
 ## 理由
 
