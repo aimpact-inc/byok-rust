@@ -247,9 +247,9 @@ runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问
 
 ### 任务的结果文档
 
-offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultSchema::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`。
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultContract::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`。
 
-合约名以 `bot-turn-outcome.` 开头的 offer，`SubmitResult::new` 一律拒绝：这类结果还有 schema 写不出的规则，设备现在没有，收下的结果可能到 Host 才被拒。
+合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。Host 对整份结果要么全做要么全拒，所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；没有结果，任务就是失败。
 

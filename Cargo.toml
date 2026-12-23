@@ -19,12 +19,14 @@ byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }
 byok-store = { path = "crates/byok-store" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+emojis = { version = "0.9", default-features = false }
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
 hpke = { version = "0.15", default-features = false, features = ["aes", "alloc", "hkdfsha2", "nistp"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 indexmap = "2"
+jiff-tzdb = "1"
 libc = "0.2"
 log = "0.4"
 oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["sdk"] }

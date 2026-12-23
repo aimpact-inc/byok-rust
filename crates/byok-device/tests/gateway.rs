@@ -7,8 +7,9 @@ use byok_device::gateway::{
     Definition, Gateway, Grant, GrantHolder, Limits, Permission, Serving, SubmitResult, Tools,
 };
 use byok_runtime::{OpenError, ToolCall};
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -460,13 +461,12 @@ const SUBMITTED: &str = r#"{"type":"object","properties":{"z":{"type":"string"},
 #[tokio::test]
 async fn an_agent_submits_one_result_that_follows_the_schema() {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
-    let schema = |text| ResultSchema::new(Json::parse(text).unwrap()).unwrap();
-    let submitted = |text| SubmitResult::new("report.v1", schema(text));
-    for contract in ["bot-turn-outcome.v4", "bot-turn-outcome.v5"] {
-        let refused = SubmitResult::new(contract, schema(SUBMITTED));
-        assert!(refused.is_err(), "its rules would not run");
-    }
-    let submit = Arc::new(submitted(SUBMITTED).unwrap());
+    let submitted = |text| {
+        let contract = TerminalContract::new("report.v1").unwrap();
+        let schema = ResultSchema::new(Json::parse(text).unwrap()).unwrap();
+        SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
+    };
+    let submit = Arc::new(submitted(SUBMITTED));
     let serving = gateway.serve(SubmitResult::SERVER, submit.clone(), submit.clone(), None);
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
@@ -505,9 +505,9 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
     let result = submit.result().unwrap();
     assert_eq!(*result.json(), Json::parse(r#"{"a":1,"z":"one"}"#).unwrap());
 
-    let optional = submitted(r#"{"type":"object","additionalProperties":false}"#).unwrap();
+    let optional = submitted(r#"{"type":"object","additionalProperties":false}"#);
     assert_eq!(optional.result().unwrap().json().to_text(), "{}");
-    let open = submitted(r#"{"type":"object"}"#).unwrap();
+    let open = submitted(r#"{"type":"object"}"#);
     for same in [r#"{"b":2,"a":1}"#, r#"{"a":1,"b":2}"#] {
         assert!(open.call("submit_result", same).await.is_ok());
     }

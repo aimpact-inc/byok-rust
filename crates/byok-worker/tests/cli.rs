@@ -23,8 +23,9 @@ use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
@@ -335,7 +336,9 @@ async fn submits_a_result(rig: Rig) {
     }
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
-    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
+    let contract = TerminalContract::new("report.v1").unwrap();
+    let contract = ResultContract::new(&contract, schema).unwrap();
+    let submit = Arc::new(SubmitResult::new(contract));
     let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
     launch.mcp_servers = vec![serving.address().clone()];
     let mut session = rig.open(launch).await.unwrap();
