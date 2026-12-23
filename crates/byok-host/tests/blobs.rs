@@ -119,7 +119,9 @@ async fn address(host: &Host, device: &Device, id: BlobId) -> Result<String, Sta
 
 /// Offers a blob of the product as the instruction of a new run.
 async fn instruct(host: &Host, owner: &str, run: &str, device: &Device, bytes: &[u8]) -> BlobId {
-    let id = put(&*host.app.blobs, &tenant(owner), bytes).await.unwrap();
+    let id = put(host.app.runs.blobs(), &tenant(owner), bytes)
+        .await
+        .unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": reference(bytes) });
     let submitted = submit_offer(&host.app, owner, run, &device.id, &payload);
@@ -161,9 +163,12 @@ async fn a_device_uploads_what_it_declared_and_nothing_else() {
         let (status, _) = call(&host, &device, Method::POST, &finalize).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
-    let stored = host.app.blobs.size(&tenant("a"), id).await.unwrap();
+    let stored = host.app.runs.blobs().size(&tenant("a"), id).await.unwrap();
     assert_eq!(stored, Some(LONG as u64));
-    assert_eq!(host.app.blobs.size(&tenant("b"), id).await.unwrap(), None);
+    assert_eq!(
+        host.app.runs.blobs().size(&tenant("b"), id).await.unwrap(),
+        None
+    );
 
     // The limits answer before the client sends a byte.
     let mut large = declaration(&content);
@@ -172,7 +177,7 @@ async fn a_device_uploads_what_it_declared_and_nothing_else() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let part = BLOBS.blob as usize;
     for filler in 2..4 {
-        put(&*host.app.blobs, &tenant("a"), &vec![filler; part])
+        put(host.app.runs.blobs(), &tenant("a"), &vec![filler; part])
             .await
             .unwrap();
     }
@@ -213,7 +218,7 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
 
     // The same answer as for a blob that does not exist, also when the tenant of the stranger has
     // the same bytes.
-    put(&*host.app.blobs, &tenant("b"), &vec![1; LONG])
+    put(host.app.runs.blobs(), &tenant("b"), &vec![1; LONG])
         .await
         .unwrap();
     for (other, id) in [
@@ -225,7 +230,9 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
         assert_eq!(refused, Err(StatusCode::NOT_FOUND));
     }
     // Images count as well.
-    let image = put(&*host.app.blobs, &tenant("a"), b"image").await.unwrap();
+    let image = put(host.app.runs.blobs(), &tenant("a"), b"image")
+        .await
+        .unwrap();
     assert!(address(&host, &neighbour, image).await.is_err());
     let mut payload = offer_payload("agent");
     let mut blob = reference(b"image");
@@ -241,10 +248,10 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
 async fn an_offer_with_a_blob_that_the_tenant_lacks_is_refused() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    put(&*host.app.blobs, &tenant("a"), b"content")
+    put(host.app.runs.blobs(), &tenant("a"), b"content")
         .await
         .unwrap();
-    put(&*host.app.blobs, &tenant("b"), b"foreign")
+    put(host.app.runs.blobs(), &tenant("b"), b"foreign")
         .await
         .unwrap();
     let mut renamed = reference(b"content");
@@ -262,7 +269,7 @@ async fn an_offer_with_a_blob_that_the_tenant_lacks_is_refused() {
         );
         let found = host
             .app
-            .runs()
+            .runs
             .get(&tenant("a"), &support::run_id(&run))
             .await;
         assert!(found.unwrap().is_none());
@@ -354,7 +361,7 @@ async fn a_silent_upload_gives_its_place_back() {
     let to = body["uploadUrl"].as_str().unwrap();
     let id = BlobId::of(&content);
     let owner = tenant("a");
-    let begin = || Upload::begin(&*host.app.blobs, &owner, id, LONG as u64);
+    let begin = || Upload::begin(host.app.runs.blobs(), &owner, id, LONG as u64);
     // One place is left.
     let other = begin().await.unwrap();
     let silent = Request::put(to).body(Silent(Some(Bytes::from_static(&[1]))));

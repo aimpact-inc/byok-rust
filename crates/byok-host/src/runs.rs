@@ -6,20 +6,125 @@
 //! because each of them can bring an earlier one. A run that failed in [`Runs::advance`] stays due,
 //! so after a failure the caller waits for a pause of its own first. Times are milliseconds since
 //! the Unix epoch.
+//!
+//! Every change goes through here, whoever causes it. So the [`Follower`] sees each of them, and
+//! each new run passes the check of its blobs.
 
+mod readers;
+mod work;
+
+pub use readers::UnknownBlob;
+pub use work::Work;
+
+use async_trait::async_trait;
 use byok_kernel::attempt;
-use byok_kernel::run::{Command, Run, Submission};
+use byok_kernel::run::{Change, Command, Run};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
-use byok_store::runs::{Due, RunError, RunStore, execute, report, submit};
+use byok_store::blobs::BlobStore;
+use byok_store::runs::{self, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore};
 use byok_store::{Applied, StoreError};
+use byok_wire::v9::Payload;
+use byok_wire::v9::offer::Offer;
+use readers::Readers;
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
+use work::Ready;
 
 const PAGE: u32 = 64;
 
+/// What goes into the commit of a step beside its run.
+#[derive(Clone, Debug, Default)]
+pub struct Added {
+    /// Rows that must be unchanged. None of them is in `rows`.
+    pub checks: Vec<RowCheck>,
+    pub rows: Vec<RowChange>,
+    /// New runs. No [`Follower`] is asked about them.
+    pub work: Vec<Work>,
+}
+
+/// What another aggregate adds to one step of its own.
+#[async_trait]
+pub trait Join: Send + Sync {
+    /// Why the other aggregate can refuse the step.
+    type Refusal: Send;
+
+    /// Sees what the step is about to write. A lost race calls it again, so it reads its rows
+    /// inside of this call. It is not called for a replay. After a refusal nothing is written.
+    async fn join(&self, change: &Change) -> Result<Added, JoinError<Self::Refusal>>;
+}
+
+/// What else changes with a run, whoever changes it.
+#[async_trait]
+pub trait Follower: Send + Sync {
+    /// Like [`Join::join`], but it cannot refuse. An error writes nothing, and whoever took the
+    /// step repeats it. So a follower that fails at the same step every time keeps this report,
+    /// wake or revocation from ever being written: it returns an error only for what can pass.
+    async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
+}
+
+/// A step that is about to be written.
+#[derive(Clone, Copy)]
+pub struct Followed<'a> {
+    pub store: &'a dyn RunStore,
+    pub tenant: &'a TenantId,
+    pub step: &'a runs::Step,
+    /// The message of the device that caused the step.
+    pub said: Option<&'a Payload>,
+    pub change: &'a Change,
+    /// What the [`Join`] of this step adds.
+    pub added: &'a Added,
+    pub now: u64,
+}
+
+impl fmt::Debug for Followed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Followed")
+            .field("tenant", self.tenant)
+            .field("change", self.change)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Nothing else changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Alone;
+
+#[async_trait]
+impl Join for Alone {
+    type Refusal = Infallible;
+
+    async fn join(&self, _: &Change) -> Result<Added, JoinError<Infallible>> {
+        Ok(Added::default())
+    }
+}
+
+#[async_trait]
+impl Follower for Alone {
+    async fn follow(&self, _: Followed<'_>) -> Result<Added, StoreError> {
+        Ok(Added::default())
+    }
+}
+
+/// Why a step was refused, beside the reasons of the run itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused<R = Infallible> {
+    Blob(UnknownBlob),
+    Join(R),
+}
+
+/// A step that the product takes.
+#[derive(Clone, Debug)]
+pub enum Step {
+    Submit(Box<Work>),
+    Execute(RunId, Command),
+}
+
 #[derive(Clone)]
 pub struct Runs {
-    store: Arc<dyn RunStore>,
+    pub(crate) store: Arc<dyn RunStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    follower: Arc<dyn Follower>,
 }
 
 impl fmt::Debug for Runs {
@@ -28,39 +133,182 @@ impl fmt::Debug for Runs {
     }
 }
 
+/// Everything that goes into one commit.
+struct Together<'a, J> {
+    runs: &'a Runs,
+    tenant: &'a TenantId,
+    step: &'a runs::Step,
+    /// Of the run that the step itself creates.
+    offer: Option<(&'a InstallationId, &'a Offer)>,
+    said: Option<&'a Payload>,
+    now: u64,
+    join: &'a J,
+}
+
+#[async_trait]
+impl<J: Join> runs::Join for Together<'_, J> {
+    type Refusal = Refused<J::Refusal>;
+
+    async fn join(&self, change: &Change) -> Result<Joined, JoinError<Self::Refusal>> {
+        // Whoever took the step did not ask for the work of the follower.
+        let blob = |asked| {
+            move |error| match error {
+                JoinError::Refused(unknown) if asked => JoinError::Refused(Refused::Blob(unknown)),
+                JoinError::Refused(unknown) => StoreError::Backend(unknown.into()).into(),
+                JoinError::Store(error) => JoinError::Store(error),
+            }
+        };
+        let mut readers = Readers::default();
+        if let Some((device, offer)) = self.offer {
+            let admitted = readers.admit(self.runs, self.tenant, device, offer);
+            admitted.await.map_err(blob(true))?;
+        }
+        let added = self.join.join(change).await.map_err(|error| match error {
+            JoinError::Refused(refusal) => JoinError::Refused(Refused::Join(refusal)),
+            JoinError::Store(error) => JoinError::Store(error),
+        })?;
+        let followed = Followed {
+            store: &*self.runs.store,
+            tenant: self.tenant,
+            step: self.step,
+            said: self.said,
+            change,
+            added: &added,
+            now: self.now,
+        };
+        let followed = self.runs.follower.follow(followed).await?;
+        let mut joined = Joined::default();
+        for (added, asked) in [(added, true), (followed, false)] {
+            joined.checks.extend(added.checks);
+            joined.rows.extend(added.rows);
+            for work in added.work {
+                let ready = work.ready()?;
+                let device = &ready.submission.installation;
+                let admitted = readers.admit(self.runs, self.tenant, device, &ready.offer);
+                admitted.await.map_err(blob(asked))?;
+                joined.submissions.push((ready.submission, ready.request));
+            }
+        }
+        joined.rows.extend(readers.into_rows());
+        Ok(joined)
+    }
+}
+
+/// The error of a step that offers nothing and joins nothing.
+fn unrefused(error: RunError<Refused>) -> RunError {
+    match error {
+        RunError::NotFound => RunError::NotFound,
+        RunError::IdReused => RunError::IdReused,
+        RunError::Refused(refusal) => RunError::Refused(refusal),
+        RunError::JoinRefused(Refused::Blob(unknown)) => StoreError::Backend(unknown.into()).into(),
+        RunError::JoinRefused(Refused::Join(never)) => match never {},
+        RunError::Store(error) => RunError::Store(error),
+    }
+}
+
 impl Runs {
-    pub fn new(store: Arc<dyn RunStore>) -> Self {
-        Self { store }
+    pub fn new(
+        store: Arc<dyn RunStore>,
+        blobs: Arc<dyn BlobStore>,
+        follower: Arc<dyn Follower>,
+    ) -> Self {
+        Self {
+            store,
+            blobs,
+            follower,
+        }
     }
 
-    /// Accepts a request of a user. `request` is its content, which no rule here reads. For a device
-    /// of the HTTP application, use [`App::submit`](crate::http::App::submit). The store refuses a
-    /// new run for an installation that is not registered in this tenant.
+    /// Nothing else changes with a run.
+    pub fn alone(store: Arc<dyn RunStore>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self::new(store, blobs, Arc::new(Alone))
+    }
+
+    /// The product reads its own rows here. It changes runs only with the methods of this type.
+    pub fn store(&self) -> &dyn RunStore {
+        &*self.store
+    }
+
+    /// The product puts here what an offer names, before it submits the offer.
+    pub fn blobs(&self) -> &dyn BlobStore {
+        &*self.blobs
+    }
+
+    /// Accepts work. Every attempt of the run offers the same content. The commit of the run lets
+    /// the device read the blobs that the offer names. The store refuses a new run for an
+    /// installation that is not registered in this tenant.
     pub async fn submit(
         &self,
         tenant: &TenantId,
-        submission: Submission,
-        request: String,
+        work: Work,
+        now: u64,
+    ) -> Result<Applied, RunError<Refused>> {
+        let step = Step::Submit(Box::new(work));
+        self.apply(tenant, step, now, &Alone).await
+    }
+
+    /// Takes one step together with what `join` adds.
+    pub async fn apply<J: Join>(
+        &self,
+        tenant: &TenantId,
+        step: Step,
+        now: u64,
+        join: &J,
+    ) -> Result<Applied, RunError<Refused<J::Refusal>>> {
+        match step {
+            Step::Submit(work) => {
+                let Ready {
+                    submission,
+                    request,
+                    offer,
+                } = work.ready()?;
+                let device = submission.installation.clone();
+                let step = runs::Step::Submit(submission, request);
+                let offer = Some((&device, &offer));
+                self.take(tenant, &step, offer, None, now, join).await
+            }
+            Step::Execute(run, command) => {
+                let step = runs::Step::Execute(run, command);
+                self.take(tenant, &step, None, None, now, join).await
+            }
+        }
+    }
+
+    async fn take<J: Join>(
+        &self,
+        tenant: &TenantId,
+        step: &runs::Step,
+        offer: Option<(&InstallationId, &Offer)>,
+        said: Option<&Payload>,
+        now: u64,
+        join: &J,
+    ) -> Result<Applied, RunError<Refused<J::Refusal>>> {
+        let together = Together {
+            runs: self,
+            tenant,
+            step,
+            offer,
+            said,
+            now,
+            join,
+        };
+        runs::apply(&*self.store, tenant, step.clone(), now, &together).await
+    }
+
+    async fn execute(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        command: Command,
         now: u64,
     ) -> Result<Applied, RunError> {
-        submit(&*self.store, tenant, submission, request, now).await
+        let step = Step::Execute(run.clone(), command);
+        let applied = self.apply(tenant, step, now, &Alone).await;
+        applied.map_err(unrefused)
     }
 
     pub async fn get(&self, tenant: &TenantId, run: &RunId) -> Result<Option<Run>, StoreError> {
         self.store.load_run(tenant, run).await
-    }
-
-    /// The content of the request that an attempt serves.
-    pub async fn request(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-    ) -> Result<Option<String>, StoreError> {
-        let attempt = self.store.load(tenant, attempt).await?;
-        match attempt.as_ref().and_then(|attempt| attempt.value.run()) {
-            Some(run) => self.store.request(tenant, run).await,
-            None => Ok(None),
-        }
     }
 
     pub async fn cancel(
@@ -70,18 +318,22 @@ impl Runs {
         reason: String,
         now: u64,
     ) -> Result<Applied, RunError> {
-        execute(&*self.store, tenant, run, Command::Cancel { reason }, now).await
+        let command = Command::Cancel { reason };
+        self.execute(tenant, run, command, now).await
     }
 
-    /// Applies what an installation says about an attempt.
+    /// Applies what an installation says about an attempt. `said` is its message, if it sent one.
     pub async fn report(
         &self,
         tenant: &TenantId,
         attempt: &AttemptId,
         command: attempt::Command,
+        said: Option<&Payload>,
         now: u64,
     ) -> Result<Applied, RunError> {
-        report(&*self.store, tenant, attempt, command, now).await
+        let step = runs::Step::Report(attempt.clone(), command);
+        let applied = self.take(tenant, &step, None, said, now, &Alone).await;
+        applied.map_err(unrefused)
     }
 
     /// Ends every open run of a revoked installation, which gets no new ones. After an error, a
@@ -100,7 +352,8 @@ impl Runs {
                 return Err(StoreError::Backend(damaged.into()).into());
             }
             let cause = cause.into();
-            execute(&*self.store, tenant, &run, Command::Retire { cause }, now).await?;
+            self.execute(tenant, &run, Command::Retire { cause }, now)
+                .await?;
             last = Some(run);
         }
         Ok(())
@@ -113,7 +366,9 @@ impl Runs {
         loop {
             let page = self.store.due(now, last.as_ref(), PAGE).await?;
             for due in &page {
-                let done = execute(&*self.store, &due.tenant, &due.run, Command::Wake, now).await;
+                let done = self
+                    .execute(&due.tenant, &due.run, Command::Wake, now)
+                    .await;
                 if let Err(error) = done {
                     failed.push((due.clone(), error));
                 }

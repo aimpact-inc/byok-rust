@@ -25,7 +25,16 @@ impl Redactor {
             let path = server.url[host..].find('/').map(|path| host + path);
             &server.url[path.unwrap_or(0)..]
         });
-        let secrets = key.map(ProviderKey::expose).into_iter().chain(addresses);
+        // `curl -O` names a file after the last part. A short one is a word such as `mcp`.
+        let last = servers.iter().filter_map(|server| {
+            let (_, last) = server.url.rsplit_once('/')?;
+            (last.len() >= 20).then_some(last)
+        });
+        let secrets = key
+            .map(ProviderKey::expose)
+            .into_iter()
+            .chain(addresses)
+            .chain(last);
         let secrets = secrets.filter(|secret| !secret.is_empty());
         Self {
             secrets: secrets.map(str::to_owned).map(Zeroizing::new).collect(),
@@ -115,6 +124,8 @@ mod tests {
     use super::*;
     use byok_runtime::{Evidence, MAX_TOOL_TEXT};
 
+    const RANDOM: &str = "9f86d081884c7d659a2feaa0c55ad015";
+
     fn told(delta: &str) -> Event {
         let delta = delta.into();
         Event::Text { delta }
@@ -135,7 +146,11 @@ mod tests {
             name: "host".into(),
             url: "http://127.0.0.1:80/mcp/s3".into(),
         };
-        Redactor::new(Some(&ProviderKey::new("sk-1".into())), &[server])
+        let random = McpServer {
+            name: "device".into(),
+            url: format!("http://127.0.0.1:80/mcp/{RANDOM}"),
+        };
+        Redactor::new(Some(&ProviderKey::new("sk-1".into())), &[server, random])
     }
 
     #[test]
@@ -152,6 +167,14 @@ mod tests {
         assert_eq!(
             heard(vec![told("a row"), told("s"), failed("bad key: sk-1.")]),
             [told("a row"), told("s"), failed("bad key: [redacted].")]
+        );
+        let (start, end) = RANDOM.split_at(9);
+        assert_eq!(
+            heard(vec![
+                told(&format!("saved {start}")),
+                told(&format!("{end}."))
+            ]),
+            [told("saved "), told("[redacted].")]
         );
         // Without the host too, and one secret does not hide the start of the other.
         assert_eq!(
