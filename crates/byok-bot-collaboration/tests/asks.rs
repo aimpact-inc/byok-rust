@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,6 +23,10 @@ struct Bounds {
 
 fn owner() -> PersonId {
     PersonId::new("owner").unwrap()
+}
+
+fn claim(id: &str) -> ClaimId {
+    ClaimId::new(id).unwrap()
 }
 
 fn turn(id: &str) -> TurnId {
@@ -108,6 +112,8 @@ enum Move {
     Wrong(CardId, Verdict, &'static str),
     Start(CardId, Option<&'static str>, u64),
     End(CardId, ActionReport, u64),
+    /// Another process says how the action ended.
+    Meddle(CardId),
     CancelCard(CardId, &'static str),
     ExpireCard(CardId, u64),
     Answer(QuestionId, &'static str),
@@ -202,6 +208,7 @@ impl World {
             steps.push(Move::End(card.clone(), done.clone(), NOW));
             steps.push(Move::End(card.clone(), done, LATE));
             steps.push(Move::End(card.clone(), ActionReport::HostRestarted, NOW));
+            steps.push(Move::Meddle(card.clone()));
             steps.push(Move::CancelCard(card.clone(), "owner"));
             steps.push(Move::CancelCard(card.clone(), "somebody"));
             steps.push(Move::ExpireCard(card.clone(), NOW));
@@ -353,7 +360,8 @@ impl World {
             Move::Reopen => decide(Command::ReopenThread { thread }, NOW),
             Move::Revoke => {
                 let rule = self.rule.as_ref().unwrap();
-                decide(Command::Revoke { rule }, NOW)
+                let by = owner();
+                decide(Command::Revoke { rule, by }, NOW)
             }
             Move::Decide(card, verdict) => {
                 let shown = &self.cards[card].digest;
@@ -371,11 +379,22 @@ impl World {
                 let offer = contract.map(|contract| Offer::new(kind(contract), RUN_MS).unwrap());
                 let offer = offer.as_ref();
                 let rule = self.rule.as_ref();
-                self.on_card(card, OnCard::Start { bot, offer, rule }, *now)
+                let step = OnCard::Start {
+                    bot,
+                    claim: claim("mine"),
+                    offer,
+                    rule,
+                };
+                self.on_card(card, step, *now)
             }
             Move::End(card, report, now) => {
                 let report = report.clone();
-                self.on_card(card, OnCard::End { report }, *now)
+                let claim = claim("mine");
+                self.on_card(card, OnCard::End { claim, report }, *now)
+            }
+            Move::Meddle(card) => {
+                let (claim, report) = (claim("other"), ActionReport::HostRestarted);
+                self.on_card(card, OnCard::End { claim, report }, NOW)
             }
             Move::CancelCard(card, by) => {
                 let by = PersonId::new(*by).unwrap();
@@ -452,6 +471,7 @@ impl World {
                     };
                     assert!(asked, "{step:?} {rule:?}");
                     assert_eq!(*rule.scope(), Scope::Bot(self.bot.id().clone()));
+                    assert_eq!(*rule.owner(), owner());
                     next.rule = Some(rule);
                 }
                 Row::Root(_) | Row::Slots(_) => {}
@@ -585,7 +605,7 @@ fn walk(start: World, bounds: Bounds) -> usize {
             // What the wrong person says, or what the owner says about something else or too late,
             // changes nothing in any state.
             let wrong = match &step {
-                Move::Wrong(..) | Move::WrongAnswer(..) => true,
+                Move::Wrong(..) | Move::WrongAnswer(..) | Move::Meddle(_) => true,
                 Move::CancelCard(_, by) => *by != "owner",
                 _ => false,
             };
@@ -643,13 +663,19 @@ fn content_from_outside_can_ask_but_not_act() {
         Row::TurnEnd(end) => Some(end.refused.clone()),
         _ => None,
     });
-    let refused: Vec<(String, NoAsk)> = refused
-        .unwrap()
-        .into_iter()
-        .map(|refused| (refused.ask, refused.why))
-        .collect();
-    let outside = |id: &str| (id.to_owned(), NoAsk::FromOutside);
-    assert_eq!(refused, [outside("a"), outside("r")]);
+    let outside = |wanted| Refused {
+        wanted,
+        why: NoAsk::FromOutside,
+    };
+    let send = Wanted::Action {
+        action: "send".into(),
+        summary: "Send".into(),
+    };
+    let rule = Wanted::Rule {
+        action: "send".into(),
+        reason: "You always say yes".into(),
+    };
+    assert_eq!(refused.unwrap(), [outside(send), outside(rule)]);
     // The default answer, which the Bot chose itself, does not lift this.
     let world = world.after(&Move::Ask("q"), decision);
     let q = QuestionId::new("q").unwrap();
@@ -684,10 +710,11 @@ fn proposed(world: &World, rule: serde_json::Value, kind: Kind) -> Step {
 #[test]
 fn a_rule_covers_only_what_the_owner_allowed() {
     let world = World::new(Authority::Bot);
-    let rule = |scope: serde_json::Value, action: &str, allowed: Option<&str>| {
-        json!({ "scope": scope,
-        "action": action, "allowed": allowed, "changed_at": 0 })
+    let of = |owner: &str, scope: serde_json::Value, action: &str, allowed: Option<&str>| {
+        json!({ "owner": owner, "scope": scope, "action": action, "allowed": allowed,
+            "changed_at": 0 })
     };
+    let rule = |scope, action, allowed| of("owner", scope, action, allowed);
     let mine = || json!({ "bot": "bot" });
     for (rule, by) in [
         (
@@ -720,6 +747,8 @@ fn a_rule_covers_only_what_the_owner_allowed() {
         assert!(matches!(at, Step::Pending { .. }), "{at:?}");
     }
     for rule in [
+        of("somebody", mine(), "send", Some("1")),
+        of("somebody", json!("all"), "send", Some("1")),
         rule(json!({ "bot": "other" }), "send", Some("1")),
         rule(mine(), "pay", Some("1")),
         rule(mine(), "send", None),
@@ -732,8 +761,8 @@ fn a_rule_covers_only_what_the_owner_allowed() {
 #[test]
 fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
     let mut world = World::new(Authority::Bot);
-    let rule = json!({ "scope": { "bot": "bot" }, "action": "send", "allowed": "1",
-        "changed_at": 0 });
+    let rule = json!({ "owner": "owner", "scope": { "bot": "bot" }, "action": "send",
+        "allowed": "1", "changed_at": 0 });
     world.rule = Some(serde_json::from_value(rule).unwrap());
     let decision = world.end_turn(vec![action("c0")], NOW).unwrap();
     let by_rule = world.after(&Move::Ask("a"), decision);
@@ -751,6 +780,7 @@ fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
     let start = |world: &World| {
         let step = OnCard::Start {
             bot: &world.bot,
+            claim: claim("mine"),
             offer: Some(&offer),
             rule: world.rule.as_ref(),
         };
@@ -777,6 +807,46 @@ fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
 }
 
 #[test]
+fn only_the_person_who_made_a_rule_changes_it() {
+    let row = json!({ "owner": "owner", "scope": "all", "action": "send", "allowed": "1",
+        "changed_at": 0 });
+    let rule: Rule = serde_json::from_value(row).unwrap();
+    let by = || PersonId::new("somebody").unwrap();
+    let revoke = Command::Revoke {
+        rule: &rule,
+        by: by(),
+    };
+    assert_eq!(decide(revoke, NOW), Err(Refusal::NotTheOwner));
+    let allow = Command::Allow {
+        rule: Some(&rule),
+        by: by(),
+        scope: Scope::All,
+        kind: &kind("2"),
+    };
+    assert_eq!(decide(allow, NOW), Err(Refusal::WrongRow));
+}
+
+/// A question of a stopped Bot stays late. It does not hide the time of a card.
+#[test]
+fn questions_and_cards_have_times_of_their_own() {
+    let world = World::new(Authority::Bot);
+    let decision = world
+        .end_turn(vec![question("q"), action("c0")], NOW)
+        .unwrap();
+    let world = world.after(&Move::Ask("qa"), decision);
+    let due = |world: &World| (world.thread.question_due_at(), world.thread.card_due_at());
+    let question_due = Some(NOW + Choices::DEFAULT_AFTER_MIN_MS);
+    assert_eq!(due(&world), (question_due, Some(NOW + CARD_MS)));
+    let card = CardId::new("c0").unwrap();
+    let step = Move::Decide(card.clone(), Verdict::Approve);
+    let world = world.after(&step, world.decide(&step).unwrap());
+    assert_eq!(due(&world), (question_due, Some(NOW + APPROVAL_MS)));
+    let step = Move::Start(card, Some("1"), NOW);
+    let world = world.after(&step, world.decide(&step).unwrap());
+    assert_eq!(due(&world), (question_due, Some(NOW + RUN_MS)));
+}
+
+#[test]
 fn a_repeated_start_does_not_act_again() {
     let mut world = World::new(Authority::Bot);
     let card = CardId::new("c0").unwrap();
@@ -788,6 +858,7 @@ fn a_repeated_start_does_not_act_again() {
     let ask = |receipt| {
         let step = OnCard::Start {
             bot: &world.bot,
+            claim: claim("mine"),
             offer: Some(&offer),
             rule: None,
         };
@@ -833,7 +904,9 @@ fn an_open_ask_keeps_a_place_for_its_answer() {
         Row::TurnEnd(end) => Some(end.refused.clone()),
         _ => None,
     });
-    assert_eq!(refused.unwrap()[0].why, NoAsk::TooMany);
+    let wanted = Wanted::Question { text: "Go?".into() };
+    let why = NoAsk::TooMany;
+    assert_eq!(refused.unwrap(), [Refused { wanted, why }]);
     world = world.after(&Move::Ask("q"), decision);
     assert_eq!(world.thread.asks().len(), ASKS_MAX);
     let mut trigger = |id: String| {

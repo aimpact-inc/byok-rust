@@ -8,4 +8,4 @@ mod ids;
 pub mod rules;
 pub mod store;
 
-pub use ids::{BotId, CardId, IdError, PersonId, QuestionId, ThreadId, TurnId};
+pub use ids::{BotId, CardId, ClaimId, IdError, PersonId, QuestionId, ThreadId, TurnId};

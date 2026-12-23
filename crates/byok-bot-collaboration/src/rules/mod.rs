@@ -17,7 +17,7 @@ mod slots;
 mod thread;
 mod turn;
 
-pub use ask::{ASKS_MAX, About, Ask, NewAsk, NoAsk, Refused};
+pub use ask::{ASKS_MAX, About, Ask, NewAsk, NoAsk, Refused, Wanted};
 pub use bot::{Bot, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
 pub use card::{
@@ -133,8 +133,8 @@ pub enum Command<'a> {
         turn: &'a Turn,
         /// Who has to answer what the Bot asks.
         owner: &'a PersonId,
-        /// The owner's rules for the action that the Bot asks for: at most one for this Bot and
-        /// one for all.
+        /// The rules of this owner for the actions that the Bot asks for: for each action at most
+        /// one for this Bot and one for all.
         rules: &'a [Rule],
         report: Report,
     },
@@ -155,14 +155,18 @@ pub enum Command<'a> {
     },
     /// The owner allows an action for good, in the settings.
     Allow {
-        /// The row of this scope and action.
+        /// The row of this person, scope and action.
         rule: Option<&'a Rule>,
+        /// It becomes the owner of the rule. The rule covers only the Bots of this person.
+        by: PersonId,
         scope: Scope,
         kind: &'a Kind,
     },
-    /// The owner wants to be asked again. What was approved before stays approved.
+    /// The owner wants to be asked again. What the owner approved on a card stays approved. What
+    /// the rule approved does not start any more.
     Revoke {
         rule: &'a Rule,
+        by: PersonId,
     },
     CancelTurn {
         thread: &'a Thread,
@@ -365,6 +369,8 @@ pub enum Refusal {
     InvalidAnswer,
     #[error("the action of the card cannot start or end now")]
     CardNotReady,
+    #[error("somebody else carries out the action")]
+    ClaimedByAnother,
     #[error("the owner has to be asked about this every time")]
     AlwaysAsk,
     #[error("the request was already used for something else")]
@@ -660,11 +666,16 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             new,
             step,
         } => question::decide(bot, thread, question, new, step, now),
-        Command::Allow { rule, scope, kind } => {
-            let row = Rule::allow(rule, scope, kind, now)?;
+        Command::Allow {
+            rule,
+            by,
+            scope,
+            kind,
+        } => {
+            let row = Rule::allow(rule, &by, scope, kind, now)?;
             Ok(commit_or_nothing(row))
         }
-        Command::Revoke { rule } => Ok(commit_or_nothing(rule.revoke(now))),
+        Command::Revoke { rule, by } => Ok(commit_or_nothing(rule.revoke(&by, now)?)),
         Command::CancelTurn { thread, turn } => {
             let mut next = thread.clone();
             let mut rows: Vec<Row> = next.cancel_queued(&turn, now).into_iter().collect();
