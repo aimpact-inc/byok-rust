@@ -8,8 +8,10 @@
 //! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
 //! a turn ends together with its run.
 
+mod retention;
 mod rows;
 
+pub use retention::Cleaned;
 pub use rows::Find;
 
 use crate::rules::{
