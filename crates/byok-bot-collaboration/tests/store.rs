@@ -14,7 +14,7 @@ use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::runs::{RowCheck, RunStore, Step};
 use byok_store::testing::{self, Meter, Work, dump};
-use byok_store::{AttemptStore, SqliteStore};
+use byok_store::{AttemptStore, Mail as Letter, SqliteStore};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -556,9 +556,9 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
     let offers = mail
         .unwrap()
         .into_iter()
-        .filter_map(|mail| match mail.message {
-            Mail::Offer { attempt, .. } => Some(attempt.to_string()),
-            Mail::Cancel { .. } => None,
+        .filter_map(|mail| match mail.mail {
+            Letter::Attempt(Mail::Offer { attempt, .. }) => Some(attempt.to_string()),
+            Letter::Attempt(Mail::Cancel { .. }) | Letter::Row { .. } => None,
         });
     let runs = ["r1.1", "r2.1", "r3.1", "r4.1", "r5.1", "r6.1", "r7.1"];
     assert_eq!(offers.collect::<Vec<_>>(), runs);

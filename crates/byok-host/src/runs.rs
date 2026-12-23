@@ -10,9 +10,11 @@
 //! Every change goes through here, whoever causes it. So the [`Follower`] sees each of them, and
 //! each new run passes the check of its blobs.
 
+pub(crate) mod homes;
 mod readers;
 mod work;
 
+pub use homes::{Home, HomeError};
 pub use readers::UnknownBlob;
 pub use work::Work;
 
@@ -64,6 +66,17 @@ pub trait Follower: Send + Sync {
     /// step repeats it. So a follower that fails at the same step every time keeps this report,
     /// wake or revocation from ever being written: it returns an error only for what can pass.
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
+
+    /// Rows for the commit that stores what a device did with the text of [`Runs::give_home`].
+    async fn home(
+        &self,
+        _store: &dyn RunStore,
+        _tenant: &TenantId,
+        _home: &Home,
+        _now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// A step that is about to be written.
