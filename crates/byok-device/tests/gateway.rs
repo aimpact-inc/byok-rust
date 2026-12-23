@@ -4,7 +4,8 @@
 
 use async_trait::async_trait;
 use byok_device::gateway::{
-    Definition, Gateway, Grant, GrantHolder, Limits, Permission, Serving, SubmitResult, Tools,
+    Definition, Gateway, Grant, GrantHolder, Limits, Listed, Permission, Serving, SubmitResult,
+    Tools,
 };
 use byok_runtime::{OpenError, ToolCall};
 use byok_wire::v9::common::TerminalContract;
@@ -42,7 +43,7 @@ impl Drop for Stopped {
 
 #[async_trait]
 impl Tools for Shelf {
-    fn definitions(&self) -> Vec<Definition> {
+    fn listed(&self) -> Listed {
         let definition = |name: &&str| Definition {
             name: (*name).into(),
             description: format!("Does {name}"),
@@ -50,7 +51,7 @@ impl Tools for Shelf {
             only_reads: *name == "echo",
             is_harmless: false,
         };
-        self.names.iter().map(definition).collect()
+        Listed::new("host", self.names.iter().map(definition).collect())
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
@@ -135,7 +136,7 @@ impl Rig {
 
     fn serve(&self) -> Serving {
         let shelf = self.shelf(&["wait", "echo", "long", "fail"], SCHEMA);
-        let serving = self.gateway.serve("host", shelf, self.grants.clone(), None);
+        let serving = self.gateway.serve(shelf, self.grants.clone(), None);
         serving.unwrap()
     }
 
@@ -322,8 +323,7 @@ async fn the_model_always_reads_the_same_about_the_tools() {
     let rig = Rig::new(Limits::default()).await;
     let serve = |names: &[&'static str], schema, began_with| {
         let shelf = rig.shelf(names, schema);
-        rig.gateway
-            .serve("host", shelf, rig.grants.clone(), began_with)
+        rig.gateway.serve(shelf, rig.grants.clone(), began_with)
     };
     let first = serve(&["wait", "echo"], SCHEMA, None).unwrap();
     let again = serve(&["echo", "wait"], SCHEMA, Some(first.digest())).unwrap();
@@ -467,7 +467,7 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
     };
     let submit = Arc::new(submitted(SUBMITTED));
-    let serving = gateway.serve(SubmitResult::SERVER, submit.clone(), submit.clone(), None);
+    let serving = gateway.serve(submit.clone(), submit.clone(), None);
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
     let (_, list) = agent.ask(1, "tools/list", json!({})).await;

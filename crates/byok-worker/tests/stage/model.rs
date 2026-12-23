@@ -314,15 +314,19 @@ fn shell(body: &Value, command: &str) -> ToolCall {
     }
 }
 
+/// The servers of the tests, and that of the device.
+const SERVERS: [&str; 2] = ["mcp__host", "mcp__byokagentresult"];
+
 fn host_tool(body: &Value) -> ToolCall {
     let tools = tools(body);
     let of_host = |(namespace, name): &&(Option<String>, String)| {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
-        full.starts_with("mcp__host")
+        SERVERS.iter().any(|server| full.starts_with(server))
     };
     // An agent can name a tool in the conversation first and describe it later.
     let messages = body["messages"].to_string();
-    let named = messages.find("mcp__host__").map(|at| {
+    let named = SERVERS.iter().find_map(|server| messages.find(server));
+    let named = named.map(|at| {
         let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
         let name = messages[at..]
             .chars()
