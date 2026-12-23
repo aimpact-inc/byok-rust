@@ -34,6 +34,6 @@ Host 只有一个数据库，按聚合分行。扩展的数据放在按扩展命
 - **动态库插件。** Rust 没有稳定 ABI，插件还会进入 Host 的信任域。
 - **所有扩展都走 MCP。** 卡片、回执和恢复要参加 Host 的事务，MCP 表达不了。
 
-## 还没定
+## Bot 协作规则
 
-Bot 协作规则（TS 的 `packages/bot-collaboration`）只有 AiphaBee 一个使用方，按上面的条件先不进 SDK。M4 开工前由 owner 决定，见 [plan.md](../plan.md#要-owner-定的事)。
+TS 的 `packages/bot-collaboration` 只有 AiphaBee 一个使用方，按上面的条件先不进 SDK，出现第二个使用方再提。owner 在 2026-12-23 定下，见 [plan.md](../plan.md#owner-已定的事)。
