@@ -141,6 +141,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         number,
         blocks: 0,
         used: 7,
+        has_cache: false,
     };
     match next(&body) {
         Next::Result(text) => {
@@ -264,12 +265,13 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         let error = json!({"type": "error", "error": {"type": "refused", "message": "refused"}});
         return answer(&mut reply.stream, status, &error);
     }
+    reply.has_cache = verb == "cached";
     if verb == "count" {
         reply.used = rest.parse().unwrap();
     }
     reply.open()?;
     match verb {
-        "count" => reply.text(&["counted"])?,
+        "count" | "cached" => reply.text(&["counted"])?,
         "say" => reply.text(&[rest])?,
         // Every order of the conversation, so also those from before a resume.
         "recall" => {
@@ -411,6 +413,8 @@ struct Reply {
     blocks: u64,
     /// The tokens of the request, as the model counts them.
     used: u64,
+    /// Then a cache has given five more tokens and taken two, which the protocols count differently.
+    has_cache: bool,
 }
 
 impl Reply {
@@ -423,6 +427,11 @@ impl Reply {
     }
 
     fn open(&mut self) -> io::Result<()> {
+        let mut usage = json!({"input_tokens": self.used, "output_tokens": 1});
+        if self.has_cache {
+            usage["cache_read_input_tokens"] = json!(5);
+            usage["cache_creation_input_tokens"] = json!(2);
+        }
         write!(
             self.stream,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
@@ -432,7 +441,7 @@ impl Reply {
             Protocol::Anthropic => json!({"type": "message_start", "message": {
                 "id": format!("m{}", self.number), "type": "message", "role": "assistant", "content": [],
                 "model": "test-model", "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": self.used, "output_tokens": 1},
+                "usage": usage,
             }}),
             Protocol::Chat => self.chunk(&json!({"role": "assistant"}), None),
         })
@@ -508,9 +517,17 @@ impl Reply {
 
     fn close(&mut self, reason: &str) -> io::Result<()> {
         if let Protocol::OpenAi = self.protocol {
-            return self.event(json!({"type": "response.completed", "response": {
-                "id": "r", "usage": {"input_tokens": self.used, "output_tokens": 3, "total_tokens": self.used + 3,
-                    "input_tokens_details": null, "output_tokens_details": null}}}));
+            let mut usage = json!({"input_tokens": self.used, "output_tokens": 3,
+                "total_tokens": self.used + 3, "input_tokens_details": null,
+                "output_tokens_details": null});
+            if self.has_cache {
+                usage["input_tokens"] = json!(self.used + 7);
+                usage["total_tokens"] = json!(self.used + 10);
+                usage["input_tokens_details"] =
+                    json!({"cached_tokens": 5, "cache_write_tokens": 2});
+            }
+            return self.event(json!({"type": "response.completed",
+                "response": {"id": "r", "usage": usage}}));
         }
         if let Protocol::Chat = self.protocol {
             let reason = if reason == "tool_use" {

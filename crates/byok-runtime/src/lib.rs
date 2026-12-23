@@ -285,12 +285,14 @@ pub enum Event {
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
     Usage {
-        /// Everything that the model read, with the parts that a cache gave or took.
+        /// What the model read, as wire v9 counts it for this runtime: Claude Code leaves out the parts
+        /// that a cache gave or took, and Codex and pi have them in it. A product adds them up by the
+        /// runtime, so every driver brings its numbers into that form.
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
-        /// The part of the input that came from the cache of the service.
+        /// What came from the cache of the service.
         cache_read_tokens: Option<u64>,
-        /// The part of the input that the service put into its cache.
+        /// What the service put into its cache.
         cache_write_tokens: Option<u64>,
     },
     /// Sent exactly once for every accepted prompt.
