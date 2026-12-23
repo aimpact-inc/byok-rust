@@ -237,7 +237,7 @@ fn plain(value: &mut Value, device: &Device) {
             }
             for (name, value) in members.iter_mut() {
                 let is_new =
-                    ["clientVersion", "offerId", "revision", "totalMs"].contains(&name.as_str());
+                    ["clientVersion", "offerId", "revision", "admission"].contains(&name.as_str());
                 if is_new || name.ends_with("At") {
                     *value = json!("...");
                 } else if name == "capabilities" {
