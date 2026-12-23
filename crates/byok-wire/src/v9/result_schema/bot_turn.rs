@@ -1,7 +1,7 @@
 //! What a schema cannot say about the outcome of a Bot turn.
 //!
-//! The Host does everything in an outcome or refuses it as a whole. So these rules find what it could
-//! not do, or what a person could not read, while the model can still correct it.
+//! One broken rule makes the Host refuse the whole outcome, after the turn is paid. A device that knows
+//! the rules can tell the model while it can still correct the outcome.
 //!
 //! The Host makes the schema, and it can leave kinds out. A part that is not there breaks no rule, and
 //! neither does one of another shape, which the schema has allowed.
