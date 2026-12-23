@@ -791,7 +791,8 @@ impl Tasks {
                     Disposition::Held => return Ok(()),
                 };
                 let message = decided.identity.message_id;
-                self.message_decided(&attempt(), &message, accepted).await
+                self.message_decided(&attempt(), Some(&message), accepted)
+                    .await
             }
             // About messages that this device never sent.
             Payload::AgentEgressAck(_) => Ok(()),
@@ -846,10 +847,11 @@ impl Tasks {
     async fn message_decided(
         &self,
         attempt: &AttemptId,
-        message: &Uuid,
+        message: Option<&Uuid>,
         accepted: bool,
     ) -> Result<(), Unacknowledged> {
-        let Ok(message) = MessageId::new(message.as_str()) else {
+        let message = message.map(|message| MessageId::new(message.as_str()));
+        let Ok(message) = message.transpose() else {
             unreachable!("a UUID is not empty")
         };
         let decided = self.executions.message_decided(attempt, message, accepted);
@@ -930,9 +932,9 @@ impl Tasks {
             // The task waits for it, and nobody can say that this was a yes.
             let payload = json.as_ref().and_then(|json| member(json, "payload"));
             let message = payload.and_then(|payload| string(payload, "messageId"));
-            if let Some(message) = message.and_then(|message| Uuid::new(message).ok()) {
-                self.message_decided(&attempt, &message, false).await?;
-            }
+            let message = message.and_then(|message| Uuid::new(message).ok());
+            self.message_decided(&attempt, message.as_ref(), false)
+                .await?;
         } else if message_type == MessageType::TaskSteer {
             let id = json.as_ref().and_then(|json| string(json, "id"));
             if let Some(id) = id {
@@ -1081,7 +1083,9 @@ impl Receiver for Tasks {
                     return;
                 };
                 tokio::spawn(async move {
-                    let _ = executions.message_decided(&attempt, message, false).await;
+                    let _ = executions
+                        .message_decided(&attempt, Some(message), false)
+                        .await;
                 });
             }
             (MessageType::TaskProgress, Answer::Rejected(RefusalReason::TypeUnsupported)) => {

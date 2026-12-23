@@ -71,12 +71,16 @@ fn inputs() -> Vec<Input> {
         Input::WorkerStopped,
         Input::StopFailed,
         Input::Recover,
+        Input::MessageDecided {
+            message: None,
+            accepted: false,
+        },
     ];
     for id in ["a", "b"] {
         all.push(Input::Say(message(id)));
         for accepted in [true, false] {
             all.push(Input::MessageDecided {
-                message: message(id),
+                message: Some(message(id)),
                 accepted,
             });
         }
@@ -403,7 +407,7 @@ fn what_the_agent_said_is_sent_until_the_host_decides_and_a_completion_needs_its
             let open = decide(
                 edge.after.as_ref(),
                 Input::MessageDecided {
-                    message: sent.clone(),
+                    message: Some(sent.clone()),
                     accepted: true,
                 },
             );
@@ -696,7 +700,7 @@ fn the_journal_format_is_fixed() {
     step(
         &state,
         Input::MessageDecided {
-            message: message("a"),
+            message: Some(message("a")),
             accepted: true,
         },
         r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]},"said":{"message":"a","accepted":true}"#,

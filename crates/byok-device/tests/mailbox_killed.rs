@@ -519,7 +519,9 @@ impl Receiver for Device {
                     let message = decided.identity.message_id.as_str();
                     let message = MessageId::new(message).unwrap();
                     let attempt = attempt();
-                    let decided = self.executions.message_decided(&attempt, message, true);
+                    let decided = self
+                        .executions
+                        .message_decided(&attempt, Some(message), true);
                     decided.await
                 }
                 other => panic!("{other:?}"),

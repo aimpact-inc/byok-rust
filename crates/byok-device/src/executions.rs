@@ -422,13 +422,13 @@ impl Executions {
         self.message(attempt, input.into()).await
     }
 
-    /// What the Host did with a message of the agent.
+    /// What the Host did with a message of the agent. See [`Input::MessageDecided`].
     ///
     /// Queued by its first poll, see [`Executions`].
     pub async fn message_decided(
         &self,
         attempt: &AttemptId,
-        message: MessageId,
+        message: Option<MessageId>,
         accepted: bool,
     ) -> Result<(), Unacknowledged> {
         let input = Input::MessageDecided { message, accepted };

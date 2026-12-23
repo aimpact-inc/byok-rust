@@ -324,7 +324,7 @@ impl World {
                 Answer::Report => Input::ReportAnswered,
                 Answer::ReportTooEarly => Input::ReportTooEarly,
                 Answer::Message { accepted } => Input::MessageDecided {
-                    message: said(),
+                    message: Some(said()),
                     accepted: *accepted,
                 },
             }));
