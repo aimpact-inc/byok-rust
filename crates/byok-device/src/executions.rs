@@ -1,0 +1,651 @@
+//! Carries out what [`byok_kernel::device`] decides about the executions of an installation.
+//!
+//! A task per execution takes one input at a time. It decides, writes the next state to the journal
+//! and only then carries out the effects. A write that fails is repeated until it succeeds, before
+//! the task looks at the next input. So no later fact overtakes one that is not stored yet.
+//!
+//! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
+//! that wait. While an execution has neither, it lives in the journal alone.
+
+use async_trait::async_trait;
+use byok_kernel::device::{self, Decision, Effect, Execution, Input, Message, Offer, decide};
+use byok_kernel::{ApprovalId, AttemptId, Digest};
+use byok_runtime::{
+    Control, Event, Launch, OpenError, Runtime, Session, StillRunning, ToolCall, ToolGate, TurnEnd,
+    Verdict, open,
+};
+use byok_store::{Entry, Journal, StoreError};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::sleep;
+
+/// The pause before a failed write or stop is repeated.
+const AGAIN: Duration = Duration::from_millis(500);
+
+/// Decides what runs here, and holds the workspaces.
+#[async_trait]
+pub trait Workspaces: Send + Sync {
+    /// Checks that this device can run the offer, and locks its workspace. After a restart the
+    /// same offer can come again.
+    async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
+
+    /// Proves that no process is left of the workers that an earlier start of this device had.
+    async fn end_orphans(&self) -> Result<(), StillRunning>;
+
+    /// Releases what the execution holds, if anything. The call can be repeated, also after a
+    /// restart.
+    async fn release(&self, offer: &Offer);
+}
+
+/// What admission decided to run.
+pub struct Work {
+    pub runtime: Arc<dyn Runtime>,
+    pub launch: Launch,
+    pub prompt: String,
+    /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
+    pub host_approves: bool,
+}
+
+impl fmt::Debug for Work {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Work")
+            .field("runtime", self.runtime.descriptor())
+            .field("host_approves", &self.host_approves)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declined {
+    pub reason: String,
+    pub retryable: bool,
+}
+
+/// Where messages to the coordinator go. No call may wait for the coordinator.
+pub trait Outbox: Send + Sync {
+    /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
+    /// once. `result` is what the agent said, and empty unless the execution completed.
+    fn encode(&self, execution: &Execution, result: &str) -> String;
+
+    /// Delivers in order, and repeats until the coordinator answers.
+    fn send(&self, attempt: &AttemptId, outgoing: Outgoing);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outgoing {
+    Execution {
+        message: Message,
+        /// The stored bytes of a [`Message::Settle`].
+        report: Option<String>,
+    },
+    AskHost {
+        approval: ApprovalId,
+        call: ToolCall,
+        sealed: bool,
+    },
+    TellHost {
+        approval: ApprovalId,
+        allowed: bool,
+    },
+    RefuseSteer,
+}
+
+/// The message has not taken effect, or nobody knows. The coordinator must send it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the message is not acknowledged")]
+pub struct Unacknowledged;
+
+/// The executions of one installation. The methods take what the coordinator says.
+#[derive(Clone)]
+pub struct Executions(Arc<Shared>);
+
+impl fmt::Debug for Executions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Executions").finish_non_exhaustive()
+    }
+}
+
+impl Executions {
+    /// Recovers every execution of the journal, before anything else can reach it. Nothing is
+    /// recovered when one of them cannot be read. The caller makes sure that no other process uses
+    /// the journal.
+    pub async fn open(
+        journal: Arc<dyn Journal>,
+        workspaces: Arc<dyn Workspaces>,
+        outbox: Arc<dyn Outbox>,
+    ) -> Result<Self, StoreError> {
+        let stored = journal.executions().await?;
+        let shared = Arc::new(Shared {
+            journal,
+            workspaces,
+            outbox,
+            tasks: Mutex::default(),
+            trouble: watch::Sender::default(),
+        });
+        for execution in stored {
+            shared.give(&execution.offer().attempt, Given::from(Input::Recover));
+        }
+        Ok(Self(shared))
+    }
+
+    /// The latest reason why a write or a stop has to be repeated. Every failure is a change.
+    pub fn trouble(&self) -> watch::Receiver<String> {
+        self.0.trouble.subscribe()
+    }
+
+    /// `content` is stored for [`Workspaces::admit`]. Nothing that must not be in a file may be in
+    /// it.
+    pub async fn offer(&self, offer: Offer, content: String) -> Result<(), Unacknowledged> {
+        let attempt = offer.attempt.clone();
+        self.message(&attempt, Input::Offer(offer), content).await
+    }
+
+    pub async fn cancel(&self, attempt: &AttemptId) -> Result<(), Unacknowledged> {
+        self.message(attempt, Input::Cancel, String::new()).await
+    }
+
+    pub async fn steer(
+        &self,
+        attempt: &AttemptId,
+        sealed: bool,
+        text: String,
+    ) -> Result<(), Unacknowledged> {
+        self.message(attempt, Input::Steer { sealed }, text).await
+    }
+
+    pub async fn host_decided(
+        &self,
+        attempt: &AttemptId,
+        approval: ApprovalId,
+        verdict: device::Verdict,
+    ) -> Result<(), Unacknowledged> {
+        let input = Input::HostDecided { approval, verdict };
+        self.message(attempt, input, String::new()).await
+    }
+
+    pub fn claim_accepted(&self, attempt: &AttemptId) {
+        self.0.give(attempt, Input::ClaimAccepted.into());
+    }
+
+    pub fn claim_refused(&self, attempt: &AttemptId, reason: String) {
+        self.0.give(attempt, Input::ClaimRefused { reason }.into());
+    }
+
+    /// See [`Input::ReportAnswered`] for the refusals that are not an answer.
+    pub fn report_answered(&self, attempt: &AttemptId) {
+        self.0.give(attempt, Input::ReportAnswered.into());
+    }
+
+    async fn message(
+        &self,
+        attempt: &AttemptId,
+        input: Input,
+        content: String,
+    ) -> Result<(), Unacknowledged> {
+        let (acknowledge, acknowledged) = oneshot::channel();
+        let given = Given {
+            content,
+            acknowledge: Some(acknowledge),
+            ..input.into()
+        };
+        self.0.give(attempt, given);
+        acknowledged.await.map_err(|_| Unacknowledged)
+    }
+}
+
+/// An input, and what the rules do not see of it.
+struct Given {
+    input: Input,
+    /// The content of an offer, a steer or a result.
+    content: String,
+    /// With [`Input::Admitted`].
+    work: Option<Work>,
+    /// Dropped when the message has to come again.
+    acknowledge: Option<oneshot::Sender<()>>,
+}
+
+impl From<Input> for Given {
+    fn from(input: Input) -> Self {
+        Self {
+            input,
+            content: String::new(),
+            work: None,
+            acknowledge: None,
+        }
+    }
+}
+
+fn fail(reason: impl Into<String>, retryable: bool) -> Given {
+    let reason = reason.into();
+    Input::Fail { reason, retryable }.into()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Shared {
+    journal: Arc<dyn Journal>,
+    workspaces: Arc<dyn Workspaces>,
+    outbox: Arc<dyn Outbox>,
+    /// At most one task for an execution. It removes itself under this lock, when nothing waits.
+    tasks: Mutex<BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>>,
+    trouble: watch::Sender<String>,
+}
+
+impl Shared {
+    /// The queue has no bound of its own: a worker gives few facts, and everything else waits for
+    /// an answer.
+    fn give(self: &Arc<Self>, attempt: &AttemptId, given: Given) {
+        let mut tasks = lock(&self.tasks);
+        let task = tasks.entry(attempt.clone()).or_insert_with(|| {
+            let (task, inputs) = mpsc::unbounded_channel();
+            let at = At {
+                shared: self.clone(),
+                attempt: attempt.clone(),
+            };
+            tokio::spawn(at.run(inputs));
+            task
+        });
+        // This fails only after a panic of the task, and then nothing is acknowledged.
+        let _ = task.send(given);
+    }
+
+    async fn again(&self, error: impl fmt::Display) {
+        self.trouble.send_replace(error.to_string());
+        sleep(AGAIN).await;
+    }
+}
+
+/// One execution of the installation.
+#[derive(Clone)]
+struct At {
+    shared: Arc<Shared>,
+    attempt: AttemptId,
+}
+
+impl fmt::Debug for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.attempt.fmt(f)
+    }
+}
+
+impl At {
+    fn give(&self, given: Given) {
+        self.shared.give(&self.attempt, given);
+    }
+
+    async fn run(self, mut inputs: mpsc::UnboundedReceiver<Given>) {
+        let entry = loop {
+            match self.shared.journal.load(&self.attempt).await {
+                Ok(entry) => break entry,
+                Err(error) => self.shared.again(error).await,
+            }
+        };
+        let mut task = Task {
+            at: self,
+            entry,
+            work: None,
+            worker: None,
+        };
+        while let Some(given) = inputs.recv().await {
+            task.take(given).await;
+            if task.work.is_none() && task.worker.is_none() {
+                let mut tasks = lock(&task.at.shared.tasks);
+                if inputs.is_empty() {
+                    tasks.remove(&task.at.attempt);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct Task {
+    at: At,
+    /// What the journal holds.
+    entry: Option<Entry>,
+    /// Between the admission and the start.
+    work: Option<Work>,
+    /// Between the start and the proof that it ended.
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    tools: Arc<Tools>,
+    started: watch::Receiver<Option<Started>>,
+}
+
+#[derive(Clone)]
+enum Started {
+    Open(Arc<dyn Control>),
+    /// The start failed, and nothing of it runs.
+    Nothing,
+    /// The start failed, and nothing in this process can prove that it left nothing behind.
+    Unproven(StillRunning),
+}
+
+impl Task {
+    async fn take(&mut self, given: Given) {
+        let Given {
+            input,
+            content,
+            work,
+            mut acknowledge,
+        } = given;
+        let current = self.entry.as_ref().map(|entry| &entry.execution);
+        let effects = match decide(current, input) {
+            Decision::Commit { next, effects } => {
+                self.persist(next, &content).await;
+                if work.is_some() {
+                    self.work = work;
+                }
+                effects
+            }
+            Decision::Keep { effects } | Decision::Refuse { effects, .. } => effects,
+        };
+        let at = &self.at;
+        let shared = &at.shared;
+        for effect in effects {
+            match effect {
+                // Done above, so that nothing here can run without it.
+                Effect::Persist => {}
+                Effect::Acknowledge => {
+                    if let Some(acknowledge) = acknowledge.take() {
+                        let _ = acknowledge.send(());
+                    }
+                }
+                Effect::Admit => {
+                    let Entry {
+                        execution, offer, ..
+                    } = self.stored();
+                    tokio::spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
+                }
+                Effect::Send(message) => {
+                    let report = match &message {
+                        Message::Settle { .. } => self.stored().report.clone(),
+                        Message::Claim { .. } | Message::Start => None,
+                    };
+                    let outgoing = Outgoing::Execution { message, report };
+                    shared.outbox.send(&at.attempt, outgoing);
+                }
+                Effect::StartWorker => {
+                    let Some(work) = self.work.take() else {
+                        unreachable!("a claim from before a restart is never started")
+                    };
+                    let tools = Arc::new(Tools {
+                        at: at.clone(),
+                        calls: Mutex::default(),
+                    });
+                    let (sender, started) = watch::channel(None);
+                    tokio::spawn(run_worker(at.clone(), work, tools.clone(), sender));
+                    self.worker = Some(Worker { tools, started });
+                }
+                Effect::RevokeTools => {
+                    if let Some(worker) = &self.worker {
+                        worker.tools.revoke();
+                    }
+                }
+                Effect::StopWorker => {
+                    let started = self.worker.as_ref().map(|worker| worker.started.clone());
+                    tokio::spawn(stop_worker(at.clone(), started));
+                }
+                Effect::ReleaseWorkspace => {
+                    self.work = None;
+                    self.worker = None;
+                    let offer = self.stored().execution.offer();
+                    shared.workspaces.release(offer).await;
+                }
+                Effect::AskHost { approval, sealed } => {
+                    let call = self.worker.as_ref().and_then(|w| w.tools.call(&approval));
+                    if let Some(call) = call {
+                        let outgoing = Outgoing::AskHost {
+                            approval,
+                            call,
+                            sealed,
+                        };
+                        shared.outbox.send(&at.attempt, outgoing);
+                    }
+                }
+                Effect::TellHost { approval, allowed } => {
+                    let outgoing = Outgoing::TellHost { approval, allowed };
+                    shared.outbox.send(&at.attempt, outgoing);
+                }
+                Effect::Answer { approval, verdict } => {
+                    if let Some(worker) = &self.worker {
+                        worker.tools.answer(&approval, verdict);
+                    }
+                }
+                Effect::Steer => {
+                    // The runtime may take long to answer, and a cancellation must not wait for it.
+                    // So whoever hands the steer over also acknowledges it.
+                    let started = self.worker.as_ref().map(|worker| worker.started.clone());
+                    let (text, acknowledge) = (content.clone(), acknowledge.take());
+                    tokio::spawn(steer(started, text, acknowledge));
+                }
+                Effect::RefuseSteer => shared.outbox.send(&at.attempt, Outgoing::RefuseSteer),
+            }
+        }
+    }
+
+    /// Returns when the next state is stored. Until then the input has not happened.
+    async fn persist(&mut self, execution: Execution, content: &str) {
+        let shared = &self.at.shared;
+        let (offer, report) = match self.entry.take() {
+            Some(entry) => (entry.offer, entry.report),
+            None => (content.to_owned(), None),
+        };
+        // Encoded once: a write that failed may have reached the disk.
+        let report = report.or_else(|| {
+            execution.report()?;
+            Some(shared.outbox.encode(&execution, content))
+        });
+        let entry = Entry {
+            execution,
+            offer,
+            report,
+        };
+        while let Err(error) = shared.journal.commit(&entry).await {
+            shared.again(error).await;
+        }
+        self.entry = Some(entry);
+    }
+
+    fn stored(&self) -> &Entry {
+        let Some(entry) = &self.entry else {
+            unreachable!("the kernel asks this only for an execution that it knows")
+        };
+        entry
+    }
+}
+
+async fn admit(at: At, offer: Offer, content: String) {
+    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+        Ok(work) => {
+            let runtime = work.runtime.descriptor();
+            let runner = device::Runner {
+                executor: runtime.id.clone(),
+                steer: runtime.steer,
+            };
+            Given {
+                work: Some(work),
+                ..Input::Admitted(runner).into()
+            }
+        }
+        Err(Declined { reason, retryable }) => fail(reason, retryable),
+    });
+}
+
+/// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
+async fn run_worker(
+    at: At,
+    work: Work,
+    tools: Arc<Tools>,
+    started: watch::Sender<Option<Started>>,
+) {
+    let Work {
+        runtime,
+        mut launch,
+        prompt,
+        host_approves,
+    } = work;
+    if host_approves {
+        launch.tool_gate = Some(tools);
+    }
+    let Session {
+        control,
+        mut events,
+    } = match open(&*runtime, launch).await {
+        Ok(session) => session,
+        Err(error) => {
+            at.give(fail(
+                error.to_string(),
+                matches!(error, OpenError::Unavailable(_) | OpenError::Failed(_)),
+            ));
+            started.send_replace(Some(match error {
+                OpenError::StillRunning(error) => Started::Unproven(error),
+                OpenError::Unsupported(_) | OpenError::Unavailable(_) | OpenError::Failed(_) => {
+                    Started::Nothing
+                }
+            }));
+            return;
+        }
+    };
+    started.send_replace(Some(Started::Open(control.clone())));
+    // Before the prompt: a turn can ask for an approval before its prompt has returned.
+    at.give(Input::WorkerStarted.into());
+    // From here on the agent may have done something, so no failure is retryable.
+    if let Err(error) = control.prompt(prompt).await {
+        return at.give(fail(error.to_string(), false));
+    }
+
+    let mut result = String::new();
+    let end = loop {
+        match events.recv().await {
+            Some(Event::Text { delta }) => result.push_str(&delta),
+            Some(Event::TurnEnded(end)) => break Some(end),
+            Some(Event::ToolStarted { .. } | Event::ToolEnded { .. } | Event::Usage { .. }) => {}
+            None => break None,
+        }
+    };
+    at.give(match end {
+        Some(TurnEnd::Completed) => {
+            let digest = Sha256::digest(&result);
+            let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
+                unreachable!("the digest is not empty")
+            };
+            Given {
+                content: result,
+                ..Input::Completed { result: digest }.into()
+            }
+        }
+        Some(TurnEnd::Failed { message, .. }) => fail(message, false),
+        Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
+        None => fail("the session ended inside its turn", false),
+    });
+}
+
+/// Without a worker of this process, only an earlier start of the device can have left one.
+async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) {
+    let stopped = match started {
+        None => at.shared.workspaces.end_orphans().await,
+        // Whoever drops a start gets no proof, so this waits for it.
+        Some(mut started) => match opened(&mut started).await {
+            Some(Started::Open(control)) => control.close().await,
+            Some(Started::Nothing) => Ok(()),
+            Some(Started::Unproven(error)) => Err(error),
+            None => Err(StillRunning("the start broke off".into())),
+        },
+    };
+    match stopped {
+        Ok(()) => at.give(Input::WorkerStopped.into()),
+        Err(error) => {
+            at.shared.again(error).await;
+            at.give(Input::StopFailed.into());
+        }
+    }
+}
+
+async fn steer(
+    started: Option<watch::Receiver<Option<Started>>>,
+    text: String,
+    acknowledge: Option<oneshot::Sender<()>>,
+) {
+    let Some(mut started) = started else { return };
+    if let Some(Started::Open(control)) = opened(&mut started).await
+        && control.steer(text).await.is_ok()
+        && let Some(acknowledge) = acknowledge
+    {
+        let _ = acknowledge.send(());
+    }
+}
+
+async fn opened(started: &mut watch::Receiver<Option<Started>>) -> Option<Started> {
+    started.wait_for(Option::is_some).await.ok()?.clone()
+}
+
+/// The tool calls of a worker that wait for the Host.
+#[derive(Debug)]
+struct Tools {
+    at: At,
+    calls: Mutex<Calls>,
+}
+
+#[derive(Debug, Default)]
+struct Calls {
+    revoked: bool,
+    last: u64,
+    waiting: BTreeMap<ApprovalId, (ToolCall, oneshot::Sender<Verdict>)>,
+}
+
+impl Tools {
+    fn call(&self, approval: &ApprovalId) -> Option<ToolCall> {
+        let calls = lock(&self.calls);
+        calls.waiting.get(approval).map(|(call, _)| call.clone())
+    }
+
+    fn answer(&self, approval: &ApprovalId, verdict: device::Verdict) {
+        if let Some((_, answer)) = lock(&self.calls).waiting.remove(approval) {
+            let _ = answer.send(match verdict {
+                device::Verdict::Allow => Verdict::Allow,
+                device::Verdict::Deny { reason } => Verdict::Deny { reason },
+            });
+        }
+    }
+
+    /// Whoever waits is denied, because its sender is dropped.
+    fn revoke(&self) {
+        let mut calls = lock(&self.calls);
+        calls.revoked = true;
+        calls.waiting.clear();
+    }
+}
+
+#[async_trait]
+impl ToolGate for Tools {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut calls = lock(&self.calls);
+            calls.last += 1;
+            let Ok(approval) = ApprovalId::new(calls.last.to_string()) else {
+                unreachable!("a number is not empty")
+            };
+            if calls.revoked {
+                drop(answer);
+            } else {
+                let waiting = (call.clone(), answer);
+                calls.waiting.insert(approval.clone(), waiting);
+                self.at.give(Input::ApprovalRequested(approval).into());
+            }
+        }
+        answered.await.unwrap_or_else(|_| Verdict::Deny {
+            reason: "the execution has ended".into(),
+        })
+    }
+}
