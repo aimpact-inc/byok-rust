@@ -110,7 +110,10 @@ fn check(stage: &Stage) {
         let report = fs::read_to_string(desk::of(stage, attempt).path("report"));
         serde_json::from_str(&report.unwrap()).unwrap()
     };
-    assert_eq!(report("killed"), Report::Interrupted);
+    let killed = report("killed");
+    // Nobody freezes the device on Windows, so it may have stored the end of its worker.
+    let failed = cfg!(windows) && matches!(killed, Report::Failed { .. });
+    assert!(failed || killed == Report::Interrupted, "{killed:?}");
     assert!(matches!(report("next"), Report::Completed { .. }));
     desk::of(stage, "killed").assert_gone();
 }
