@@ -31,6 +31,9 @@ pub struct Descriptor {
     pub provider_key: bool,
     /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
     pub effort: bool,
+    /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
+    /// the user from `cwd` by itself.
+    pub instructions: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -56,6 +59,9 @@ pub struct Launch {
     /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
     /// the agent decides.
     pub effort: Option<String>,
+    /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
+    /// names the same text. Whatever changes, such as the date, belongs into a prompt.
+    pub instructions: Option<String>,
     pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
@@ -358,6 +364,11 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             "provider_key",
         ),
         (launch.effort.is_some(), can.effort, "effort"),
+        (
+            launch.instructions.is_some(),
+            can.instructions,
+            "instructions",
+        ),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),

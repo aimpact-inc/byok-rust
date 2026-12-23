@@ -99,6 +99,7 @@ impl ScriptedRuntime {
             tool_gate: false,
             provider_key: false,
             effort: false,
+            instructions: false,
             provider: false,
         })
     }
