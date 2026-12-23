@@ -102,8 +102,8 @@ pub enum Input {
     },
     /// The coordinator accepted the report, or refused it with `AlreadySettled`. Every other
     /// refusal leaves the attempt open, so it is not this input:
-    /// - `NotClaimed` and `NotStarted` mean that the report overtook a message that it needs. The
-    ///   device gives [`Input::Recover`], which sends those messages again before the report.
+    /// - `NotClaimed` means that the report overtook the claim. The device gives
+    ///   [`Input::Recover`], which sends the claim again before the report.
     /// - `WrongInstallation`, `ExecutorMismatch` and `AlreadyClaimed` do not happen between these
     ///   rules and [`crate::attempt`]. The device surfaces them as a defect and keeps the report.
     ReportAnswered,
