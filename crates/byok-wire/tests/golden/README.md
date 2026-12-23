@@ -12,7 +12,7 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 
 ## Payloads and HTTP bodies
 
-`generate-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.4.5.
+`generate-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.5.0.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 - `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 46 lines, 38 are `unchanged` and 8 are in schema key order.
 - `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
-An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritten: it keeps the received bytes. TypeScript writes such an entry from its parsed value, and in `MessagesSendRequest` it puts `v` and `id` first. The bytes differ only when the sender did not write them that way.
+An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritten: it keeps the received bytes. TypeScript writes such an entry from its parsed value, and in `MessagesSendRequest` it puts `v` and `id` first and drops a `__proto__` member. The bytes differ only when the sender did not write them that way.
 
 To replace these files, export the TypeScript sources, link their packages, and run the script:
 
