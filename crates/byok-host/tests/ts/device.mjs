@@ -34,7 +34,8 @@ async function* play(instruction, words) {
     yield { type: 'progress', text: `Steered: ${steered}` };
     await step();
   } else if (instruction.includes('[tool]') || instruction.includes('[long]')) {
-    const output = instruction.includes('[tool]') ? 'Say hello.' : '0123456789'.repeat(20_000);
+    const [, own] = instruction.split('[long]');
+    const output = own === undefined ? 'Say hello.' : '0123456789'.repeat(20_000) + own;
     yield { type: 'tool_use', tool: 'echo', input: { say: 'hello' }, toolCallId: 'call-1' };
     await step();
     yield { type: 'tool_result', tool: 'echo', output, toolCallId: 'call-1', isError: false };

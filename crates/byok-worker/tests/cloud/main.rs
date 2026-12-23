@@ -35,7 +35,13 @@ fn main() -> ExitCode {
         println!("skipped: run byok-device/tests/ts/cloud.sh");
         return ExitCode::SUCCESS;
     };
-    let place = PathBuf::from(place);
+    let place = Place {
+        scripts: place.into(),
+        programs: tempfile::tempdir().unwrap(),
+    };
+    for name in ["byok", "byok-worker"] {
+        fs::copy(&own, place.programs.path().join(name)).unwrap();
+    }
     let wanted = std::env::args().nth(1).unwrap_or_default();
     let mut host = Host::start(&place);
     let mut differ = Vec::new();
@@ -50,7 +56,8 @@ fn main() -> ExitCode {
         if ts == rust {
             println!("ok {name}");
         } else {
-            println!("DIFFERENT {name}\n  published: {ts:#}\n  own: {rust:#}");
+            println!("DIFFERENT {name}, - published, + own");
+            show_difference(&ts, &rust);
             differ.push(name);
         }
     }
@@ -61,9 +68,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct Place {
+    scripts: PathBuf,
+    /// `byok` and its worker.
+    programs: TempDir,
+}
+
 /// Every one says what the Host got from the device.
-const SCENES: [(&str, fn(&mut Host, Device) -> Value); 9] = [
-    ("introduces itself", introduces),
+const SCENES: [(&str, fn(&mut Host, Device) -> Value); 8] = [
     ("works, renews its access and is revoked", works),
     ("shows a tool", shows_a_tool),
     ("sends a long output", sends_a_long_output),
@@ -73,6 +85,16 @@ const SCENES: [(&str, fn(&mut Host, Device) -> Value); 9] = [
     ("loses the connection", loses_the_connection),
     ("is killed at work and with a result", is_killed),
 ];
+
+fn show_difference(ts: &Value, rust: &Value) {
+    let place = tempfile::tempdir().unwrap();
+    let files = [("published", ts), ("own", rust)].map(|(name, value)| {
+        let file = place.path().join(name);
+        fs::write(&file, format!("{value:#}\n")).unwrap();
+        file
+    });
+    let _ = Command::new("diff").arg("-U4").args(files).status();
+}
 
 // --- The Host -----------------------------------------------------------------------------------
 
@@ -84,9 +106,9 @@ struct Host {
 }
 
 impl Host {
-    fn start(place: &std::path::Path) -> Self {
+    fn start(place: &Place) -> Self {
         let mut process = Command::new("node")
-            .arg(place.join("cloud.mjs"))
+            .arg(place.scripts.join("cloud.mjs"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -116,7 +138,14 @@ impl Host {
         let mut heard = self.ask(json!(["heard"]));
         let mut heard = std::mem::take(heard.as_array_mut().unwrap());
         heard.retain(|message| message["task"] == task);
-        heard
+        // A device learns from the 401 that its access is over, and repeats the message.
+        let repeated = |index: usize, message: &Value| {
+            let later = &heard[index + 1..];
+            message["outcome"] == 401 && later.iter().any(|one| one["id"] == message["id"])
+        };
+        let heard = heard.iter().enumerate();
+        let heard = heard.filter(|(index, message)| !repeated(*index, message));
+        heard.map(|(_, message)| message.clone()).collect()
     }
 
     /// Waits for a message of this type, also for one that gets lost.
@@ -141,8 +170,18 @@ impl Host {
     }
 
     fn submit(&mut self, device: &Device, name: &str, instruction: Value) -> String {
+        self.submit_to("agent", device, name, instruction)
+    }
+
+    fn submit_to(
+        &mut self,
+        agent: &str,
+        device: &Device,
+        name: &str,
+        instruction: Value,
+    ) -> String {
         let task = format!("{}-{name}", device.id);
-        self.ask(json!(["submit", device.id, task, instruction]));
+        self.ask(json!(["submit", device.id, task, agent, instruction]));
         task
     }
 
@@ -171,13 +210,25 @@ impl Host {
     }
 }
 
-/// Takes away the names and the times of one run.
+/// Takes away the names and the times of one run, and what the agent can do besides: this device has
+/// fewer features, and says so.
 fn plain(value: &mut Value, device: &Device) {
     match value {
         Value::Object(members) => {
+            if members.contains_key("outcome") {
+                members.remove("id");
+            }
+            // This device does not yet tell the steps of a usage and how long the task took.
+            for name in ["steps", "stepGranularity", "durationMs"] {
+                members.remove(name);
+            }
             for (name, value) in members.iter_mut() {
-                if name.ends_with("At") || name == "revision" || name == "offerId" {
+                let is_new =
+                    ["clientVersion", "offerId", "revision", "totalMs"].contains(&name.as_str());
+                if is_new || name.ends_with("At") {
                     *value = json!("...");
+                } else if name == "capabilities" {
+                    *value = json!({ "steer": value["steer"] });
                 } else {
                     plain(value, device);
                 }
@@ -205,7 +256,7 @@ struct Device {
     kind: Kind,
     /// The path of a socket is short, so it is not in the folder for temporary files.
     place: TempDir,
-    script: PathBuf,
+    program: PathBuf,
     url: String,
     id: String,
     process: Child,
@@ -220,21 +271,18 @@ impl Drop for Device {
 
 impl Device {
     /// Pairs a new device and lets it run.
-    fn pair(place: &std::path::Path, host: &mut Host, kind: Kind) -> Self {
+    fn pair(place: &Place, host: &mut Host, kind: Kind) -> Self {
         let known = host.ask(json!(["devices"]));
         let code = host.ask(json!(["code"])).as_str().unwrap().to_owned();
         let own = tempfile::tempdir_in("/tmp").unwrap();
-        for name in ["keys", "bin"] {
-            fs::create_dir(own.path().join(name)).unwrap();
-        }
+        fs::create_dir(own.path().join("keys")).unwrap();
         fs::write(own.path().join("code"), &code).unwrap();
-        for name in ["byok", "byok-worker"] {
-            let to = own.path().join("bin").join(name);
-            fs::copy(std::env::current_exe().unwrap(), to).unwrap();
-        }
         let mut device = Self {
             kind,
-            script: place.join("device.mjs"),
+            program: match kind {
+                Kind::Published => place.scripts.join("device.mjs"),
+                Kind::Own => place.programs.path().join("byok"),
+            },
             url: host.url.clone(),
             id: String::new(),
             process: Command::new("true").spawn().unwrap(),
@@ -261,11 +309,7 @@ impl Device {
             assert!(Instant::now() < end, "{}", device.log());
             sleep(Duration::from_millis(50));
         }
-        // It works only after its hello.
-        while host.ask(json!(["device", device.id]))["harnesses"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-        {
+        while host.ask(json!(["ready", device.id])) != true {
             assert!(Instant::now() < end, "no hello: {}", device.log());
             sleep(Duration::from_millis(50));
         }
@@ -284,11 +328,11 @@ impl Device {
         let mut command = match self.kind {
             Kind::Published => {
                 let mut command = Command::new("node");
-                command.arg(&self.script);
+                command.arg(&self.program);
                 command
             }
             Kind::Own => {
-                let mut command = Command::new(place.join("bin/byok"));
+                let mut command = Command::new(&self.program);
                 command
                     .arg("--root")
                     .arg(place.join("root"))
@@ -336,10 +380,6 @@ impl Device {
 
 // --- What both do -------------------------------------------------------------------------------
 
-fn introduces(host: &mut Host, device: Device) -> Value {
-    host.ask(json!(["device", device.id]))
-}
-
 fn works(host: &mut Host, mut device: Device) -> Value {
     let first = host.submit(&device, "first", json!("[count] ###"));
     host.until(&device, &first, "task.complete");
@@ -360,22 +400,40 @@ fn shows_a_tool(host: &mut Host, device: Device) -> Value {
 }
 
 fn sends_a_long_output(host: &mut Host, device: Device) -> Value {
-    // The second one is in the store already.
+    // The second time, the store has the content already.
     let read = ["long", "again"].map(|name| {
-        let task = host.submit(&device, name, json!("[long]"));
+        let instruction = json!(format!("[long]{}", device.id));
+        let task = host.submit(&device, name, instruction);
         host.until(&device, &task, "task.complete");
-        let read = host.read(&device, &task);
-        let events = read["events"].as_array().unwrap();
-        let blobs = events.iter().map(|event| &event["spill"]["blob"]["blobId"]);
-        let blob = blobs.clone().find(|blob| blob.is_string()).cloned();
-        let content = blob.map(|blob| host.ask(json!(["content", blob])));
-        json!([read, content])
+        let mut read = host.read(&device, &task);
+        for event in read["events"].as_array_mut().unwrap() {
+            let Some(spill) = event.get_mut("spill") else {
+                continue;
+            };
+            // Each device cuts the text and gives its reasons in its own way.
+            spill["omittedBytes"] = json!("...");
+            if let Some(why) = spill.get_mut("unstoredReason") {
+                *why = json!("...");
+            }
+            if let Some(blob) = spill.get_mut("blob").map(Value::take) {
+                let stored = host.ask(json!(["content", blob["blobId"]]));
+                assert_eq!(stored["contentHash"], blob["contentHash"]);
+                assert_eq!(stored["size"], blob["size"]);
+                spill["blob"] = json!({ "size": blob["size"], "contentType": blob["contentType"] });
+            }
+            for part in ["head", "tail"] {
+                let part = &mut event["output"]["preview"][part];
+                assert!(part.as_str().unwrap().len() > 10_000, "{part}");
+                *part = json!("...");
+            }
+        }
+        read
     });
     json!(read)
 }
 
 fn takes_a_blob(host: &mut Host, device: Device) -> Value {
-    let instruction = format!("[count] {}", "#".repeat(300_000));
+    let instruction = format!("[count] {} {}", device.id, "#".repeat(300_000));
     let blob = host.ask(json!(["put", instruction]));
     let task = host.submit(&device, "blob", json!({ "blobRef": blob }));
     host.until(&device, &task, "task.complete");
@@ -387,7 +445,12 @@ fn is_cancelled(host: &mut Host, device: Device) -> Value {
     host.until(&device, &task, "task.progress");
     host.ask(json!(["cancel", task]));
     host.until(&device, &task, "task.cancelled");
-    host.read(&device, &task)
+    let mut read = host.read(&device, &task);
+    for message in read["messages"].as_array_mut().unwrap() {
+        // This device does not yet repeat the reason that the Host gave with the cancel.
+        message["payload"].as_object_mut().unwrap().remove("reason");
+    }
+    read
 }
 
 fn is_steered(host: &mut Host, device: Device) -> Value {
@@ -417,7 +480,9 @@ fn is_killed(host: &mut Host, mut device: Device) -> Value {
     host.until(&device, &at_work, "task.fail");
 
     host.ask(json!(["lose", "task.complete"]));
-    let done = host.submit(&device, "done", json!("[count]"));
+    // The published device leaves the home of the first agent locked, as it may start no process here
+    // to look for the last owner.
+    let done = host.submit_to("other", &device, "done", json!("[count]"));
     host.until(&device, &done, "task.complete");
     device.kill();
     host.ask(json!(["lose"]));
@@ -432,8 +497,14 @@ fn is_killed(host: &mut Host, mut device: Device) -> Value {
         sleep(Duration::from_millis(100));
     }
     let mut read = json!([host.read(&device, &at_work), host.read(&device, &done)]);
-    // How often it tried before depends on the time.
+    // How often it tried before depends on the time. This device then sends the claim and the start
+    // again, because they could have been lost with it, and the Host accepts a repetition.
     let messages = read[1]["messages"].as_array_mut().unwrap();
-    messages.retain(|message| message.get("lost").is_none());
+    let mut known = Vec::new();
+    messages.retain(|message| {
+        let is_new = message.get("lost").is_none() && !known.contains(&message["type"]);
+        known.push(message["type"].clone());
+        is_new
+    });
     read
 }

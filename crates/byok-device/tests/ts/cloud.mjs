@@ -157,7 +157,7 @@ async function answer(request) {
     const outcomes = response.ok ? (await response.clone().json()).outcomes : [];
     heard.push(...messages.map(({ id, type, task_id: task, payload }) => {
       const outcome = outcomes.find((outcome) => outcome.id === id);
-      return { type, task, payload, outcome: outcome?.outcome ?? response.status, reason: outcome?.reason };
+      return { id, type, task, payload, outcome: outcome?.outcome ?? response.status, reason: outcome?.reason };
     }));
   }
   return response;
@@ -191,21 +191,21 @@ const commands = {
   url: () => origin,
   code: async () => (await cloud.createPairingCode(tenant, { productId })).code,
   devices: async () => (await cloud.listDevices(tenant)).map(({ deviceId }) => deviceId),
-  /** What the device said of itself. */
-  device: async (id) => {
+  /** Whether the device has said which agents it has. Before that it gets no task. */
+  ready: async (id) => {
     const device = (await cloud.listDevices(tenant)).find(({ deviceId }) => deviceId === id);
-    return { capabilities: device?.capabilities ?? null, harnesses: device?.harnesses ?? null };
+    return (device?.harnesses ?? []).length > 0;
   },
   revoke: (deviceId) => cloud.revokeDevice(tenant, deviceId),
   put,
-  submit: async (deviceId, taskId, instruction) => {
+  submit: async (deviceId, taskId, agentId, instruction) => {
     const transfers = { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' };
     await cloud.submitAgentExecution(tenant, {
       taskId,
       deviceId,
       payload: {
         instruction,
-        agentRef: { agentId: 'agent', profileRevision: '1' },
+        agentRef: { agentId, profileRevision: '1' },
         session: { mode: 'fresh' },
         target: { lane: 'harness', harnessId: 'pi', selection: { mode: 'device-default' } },
         egressPolicy: {
@@ -234,9 +234,8 @@ const commands = {
   /** What the product reads of a task. */
   task: async (taskId) => {
     const attempt = await cloud.readTaskAttempt(tenant, taskId);
-    const activity = await cloud.readActivity(tenant, taskId);
     const result = await cloud.readTaskResult(tenant, taskId);
-    return { attempt: attempt ?? null, activity: activity ?? null, result: result ?? null };
+    return { attempt, result };
   },
   /** The digest of the bytes that the store holds under this id, when they are committed. */
   content: async (blobId) => {

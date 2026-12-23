@@ -17,7 +17,6 @@ use tokio::time::sleep;
 
 /// More than the pause of a device between two messages, so every event gets one of its own.
 const STEP: Duration = Duration::from_millis(400);
-pub const LONG: usize = 200_000;
 
 pub fn worker() -> ExitCode {
     byok_worker::run(vec![Driver {
@@ -134,7 +133,10 @@ async fn play(
     }
     let output = match text {
         text if text.contains("[tool]") => "Say hello.".to_owned(),
-        text if text.contains("[long]") => "0123456789".repeat(LONG / 10),
+        // No two devices send the same content.
+        text if let Some((_, own)) = text.split_once("[long]") => {
+            format!("{}{own}", "0123456789".repeat(20_000))
+        }
         // How much of a long instruction arrived.
         text => {
             let marks = text.matches('#').count();
