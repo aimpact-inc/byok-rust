@@ -255,13 +255,21 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     let [(_, reader)] = &found[..] else {
         panic!("{found:?}")
     };
+    let sessions = || {
+        let completes = bots.scene.completes().into_iter();
+        completes.map(|it| it.session_ref).collect::<Vec<_>>()
+    };
+    let count = || sessions().into_iter().collect::<BTreeSet<_>>().len();
+    // A message of the owner would go before the work that waits.
+    let has_answered = async || count() == 3;
+    bots.until("the first turn of the reader", has_answered)
+        .await;
     bots.works(reader, &nothing).await;
     // Each turn went on with the session of its thread, but for the one with new instructions.
-    let sessions = bots.scene.completes().into_iter();
-    let sessions: Vec<_> = sessions.map(|it| it.session_ref).collect();
+    let sessions = sessions();
     assert!(sessions.len() >= 5);
     assert_eq!(sessions[0], sessions[1]);
-    assert_eq!(sessions.iter().collect::<BTreeSet<_>>().len(), 3);
+    assert_eq!(count(), 3);
 
     let endless = "[[endless]]";
     let turns_at_work = [
