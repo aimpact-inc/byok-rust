@@ -2,11 +2,12 @@
 
 use crate::config::Config;
 use crate::failure::{Exit, Failure};
-use crate::{has_root, runtime, secret};
-use byok_device::connection::remove_all_files;
+use crate::{has_root, runtime, say, secret};
+use byok_device::connection::{has_files, remove_files};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
-    DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
+    DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, StoredPairing,
+    forget, stored,
 };
 use byok_platform::machine::host_name;
 use std::fmt::Write as _;
@@ -50,7 +51,13 @@ pub(crate) fn pair(
         device_name,
     };
     // Before the question, so that nobody types a code for nothing.
-    let identity = Identity::open(&DeviceRoot::open(root)?, settings, secrets)?;
+    let locked = DeviceRoot::open(root)?;
+    // The new pairing also replaces an entry that cannot be read.
+    let before = match stored(root, &*secrets) {
+        Err(IdentityError::Entry) => None,
+        known => known?.paired,
+    };
+    let identity = Identity::open(&locked, settings, secrets)?;
     let code = secret::read("pairing code")?;
     let runtime = runtime()?;
     let paired = runtime.block_on(async {
@@ -74,8 +81,22 @@ pub(crate) fn pair(
             failure
         }
     })?;
+    drop_replaced(root, before.as_ref(), &identity);
     let (device, tenant) = (device_id.as_str(), tenant_id.as_str());
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
+}
+
+/// The files of the pairing that `identity` had `before`, when it has another one now.
+pub(crate) fn drop_replaced(root: &Path, before: Option<&StoredPairing>, identity: &Identity) {
+    let now = identity.installation();
+    if let Some(before) = before
+        && now.is_some_and(|now| now != before.installation)
+        && let Err(error) = remove_files(root, before)
+    {
+        say(format!(
+            "the files of the old pairing stay in the device root: {error}"
+        ));
+    }
 }
 
 /// `unfinished` is the Host of a pairing that has begun.
@@ -119,16 +140,26 @@ pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     if !has_root(root)? {
         return Err(not_paired(None));
     }
-    let root = DeviceRoot::open(root)?;
-    if !forget(&root, secrets)? {
+    let locked = DeviceRoot::open(root)?;
+    let Some(forgotten) = forget(&locked, secrets)? else {
         return Err(not_paired(None));
+    };
+    if let Some(ended) = &forgotten.paired {
+        remove_files(root, ended).map_err(|error| {
+            let why = format!(
+                "the pairing is gone, but its messages are still in the device root: {error}"
+            );
+            Failure::new(Exit::Failed, why).hint("Delete the files mailbox-* and journal-* there")
+        })?;
     }
-    remove_all_files(&root).map_err(|error| {
-        let why =
-            format!("the pairing is gone, but its messages are still in the device root: {error}");
-        Failure::new(Exit::Failed, why).hint("Delete the files mailbox-* and journal-* there")
-    })?;
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";
-    Ok(text.to_owned())
+    let mut text = text.to_owned();
+    if has_files(root).map_err(|error| Failure::new(Exit::Failed, error))? {
+        text.push_str(
+            "The files mailbox-* and journal-* that are still in the device root belong to another \
+             pairing. Delete them only if no other key store has it.\n",
+        );
+    }
+    Ok(text)
 }

@@ -67,7 +67,7 @@ pub(crate) fn run(
     };
     let StoredPairing {
         origin, product_id, ..
-    } = pairing;
+    } = pairing.clone();
     config.check(&origin, &product_id)?;
     let agents = match &options.agents[..] {
         [] => config.agents.as_deref().unwrap_or_default(),
@@ -88,6 +88,7 @@ pub(crate) fn run(
         root,
         path: path.to_owned(),
         worker: worker()?,
+        pairing,
     };
     let runtime = runtime()?;
     let result = runtime.block_on(work(agents, parts));
@@ -103,6 +104,8 @@ struct Parts {
     root: DeviceRoot,
     path: PathBuf,
     worker: PathBuf,
+    /// The one before an unfinished pairing ends.
+    pairing: StoredPairing,
 }
 
 /// A device that exchanges messages with its Host.
@@ -146,6 +149,7 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
         root,
         path,
         worker,
+        pairing,
     } = parts;
     let mut stop = Signals::listen().map_err(failed)?;
     let unfinished = || {
@@ -168,6 +172,7 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
         },
         () = stop.next() => return Ok(()),
     }
+    pairing::drop_replaced(&path, Some(&pairing), &identity);
     // It starts workers, so it is not dropped when somebody asks to stop.
     let mut beginning = pin!(begin(agents, homes, &path, worker, identity, providers));
     let mut is_asked = false;
@@ -257,11 +262,6 @@ async fn begin(
     let version = env!("CARGO_PKG_VERSION");
     let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
     let transport = HttpTransport::new(identity, introduction)?;
-    if let Err(error) = transport.remove_old_files(path) {
-        say(format!(
-            "the files of an old pairing stay in the device root: {error}"
-        ));
-    }
     let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
     let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(failed)?;
     let store = Arc::new(mailbox.clone());
