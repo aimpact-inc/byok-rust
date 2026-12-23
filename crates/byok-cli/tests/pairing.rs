@@ -152,6 +152,50 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
     assert_eq!(empty.exit, 2, "{}", empty.text);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
+    const KEY: &str = "sk-test-1111";
+    let machine = Machine::new();
+    let set = async |url: &str, more: &[&str], input: &str| {
+        let service = [
+            "provider",
+            "set",
+            "mine",
+            "--url",
+            url,
+            "--model",
+            "test-model",
+        ];
+        let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
+        let protocol = ["--protocol", "anthropic-messages"];
+        machine
+            .byok(&[&service[..], &limits, &protocol, more].concat(), input)
+            .await
+    };
+    let service = "https://api.example";
+    let missing = set(service, &[], "").await;
+    assert_eq!(missing.exit, 2, "{}", missing.text);
+    let made = set(service, &["--images"], KEY).await;
+    assert_eq!(made.exit, 0, "{}", made.text);
+    assert!(made.text.contains("sha256:"), "{}", made.text);
+    let shown = machine.byok(&["provider", "list"], "").await;
+    assert_eq!(shown.text, made.text);
+    assert!(!made.text.contains(KEY));
+    assert!(machine.stored()[0].contains(KEY));
+
+    // The key does not follow to another service.
+    let moved = set("https://other.example", &["--keep-key"], "").await;
+    assert_eq!(moved.exit, 2, "{}", moved.text);
+    let kept = set(service, &["--keep-key"], "").await;
+    assert_eq!(kept.exit, 0, "{}", kept.text);
+    assert!(machine.stored()[0].contains(KEY));
+
+    let removed = machine.byok(&["provider", "remove", "mine"], "").await;
+    assert_eq!(removed.exit, 0, "{}", removed.text);
+    assert_eq!(machine.stored(), Vec::<String>::new());
+    assert_eq!(machine.byok(&["provider", "list"], "").await.text, "");
+}
+
 /// The shipped program. The other systems have no file for the keys, and there a test would write to
 /// the key store of whoever runs it.
 #[cfg(target_os = "linux")]

@@ -24,9 +24,7 @@ required-features = ["testing"]
 test = false
 
 [dependencies]
-async-trait.workspace = true
 byok-device.workspace = true
-byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-store = { workspace = true, features = ["sqlite"] }
 clap = { version = "4", features = ["derive"] }
@@ -35,9 +33,12 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 base64.workspace = true
 byok-cli = { path = ".", features = ["testing"] }
 byok-host = { path = "../byok-host" }
+byok-kernel.workspace = true
+byok-store = { workspace = true, features = ["files", "sqlite"] }
 byok-wire = { path = "../byok-wire" }
 ed25519-dalek.workspace = true
 getrandom.workspace = true

@@ -1,19 +1,14 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
 use crate::failure::{Exit, Failure};
-use crate::runtime;
+use crate::{runtime, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
 };
 use byok_platform::machine::host_name;
 use std::fmt::Write as _;
-use std::io::{self, BufRead as _, IsTerminal as _, Read as _};
 use std::path::Path;
-use zeroize::Zeroizing;
-
-/// Far more than any code has, so that a wrong pipe does not fill the memory.
-const MOST_CODE_BYTES: u64 = 1024;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Pair {
@@ -49,7 +44,7 @@ pub(crate) fn pair(
     };
     // Before the question, so that nobody types a code for nothing.
     let identity = Identity::open(&DeviceRoot::open(root)?, settings, secrets)?;
-    let code = code()?;
+    let code = secret::read("pairing code")?;
     let runtime = runtime()?;
     let paired = runtime.block_on(async {
         if options.abandon_other {
@@ -74,30 +69,6 @@ pub(crate) fn pair(
     })?;
     let (device, tenant) = (device_id.as_str(), tenant_id.as_str());
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
-}
-
-/// From a terminal without showing it, or else the first line of the standard input.
-fn code() -> Result<Zeroizing<String>, Failure> {
-    let failed = |error: io::Error| {
-        let why = format!("the pairing code cannot be read: {error}");
-        Failure::new(Exit::Failed, why)
-    };
-    let stdin = io::stdin();
-    let line = if stdin.is_terminal() {
-        rpassword::prompt_password("Pairing code: ").map_err(failed)?
-    } else {
-        let mut line = String::new();
-        let mut input = stdin.lock().take(MOST_CODE_BYTES);
-        input.read_line(&mut line).map_err(failed)?;
-        line
-    };
-    let line = Zeroizing::new(line);
-    let code = Zeroizing::new(line.trim().to_owned());
-    if code.is_empty() {
-        let why = "no pairing code came from the standard input";
-        return Err(Failure::new(Exit::Usage, why));
-    }
-    Ok(code)
 }
 
 /// `unfinished` is the Host of a pairing that has begun.

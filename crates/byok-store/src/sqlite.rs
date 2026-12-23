@@ -27,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 5,
+    version: 6,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -79,9 +79,21 @@ CREATE TABLE extension_rows (
     area     TEXT    NOT NULL,
     key      TEXT    NOT NULL,
     revision INTEGER NOT NULL,
+    wake     INTEGER,
     body     TEXT    NOT NULL,
     PRIMARY KEY (tenant, area, key)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX waking_rows ON extension_rows (area, wake, tenant, key) WHERE wake IS NOT NULL;
+CREATE TABLE extension_places (
+    tenant TEXT    NOT NULL,
+    area   TEXT    NOT NULL,
+    name   TEXT    NOT NULL,
+    grp    TEXT    NOT NULL,
+    at     INTEGER NOT NULL,
+    key    TEXT    NOT NULL,
+    PRIMARY KEY (tenant, area, name, grp, at, key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX places_of_rows ON extension_places (tenant, area, key);
 CREATE TABLE streams (
     tenant       TEXT    NOT NULL,
     installation TEXT    NOT NULL,

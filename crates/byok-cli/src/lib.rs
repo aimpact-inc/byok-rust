@@ -6,7 +6,9 @@
 mod failure;
 pub mod keys;
 mod pairing;
+mod provider;
 mod run;
+mod secret;
 
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
@@ -52,6 +54,10 @@ enum Action {
     /// Takes tasks from the Host and runs them, until it gets SIGINT or SIGTERM. The agents get the
     /// environment of this command
     Run(run::Run),
+    /// The model services for an agent that has no configuration of its own, such as the built-in Pi.
+    /// Stop `byok run` before you change one
+    #[command(subcommand)]
+    Provider(provider::Action),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -105,6 +111,7 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         Action::Pair(options) => pairing::pair(options, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) => run::run(&options, &root, open_keys),
+        Action::Provider(action) => provider::act(action, &root, open_keys()?),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
 }
@@ -132,7 +139,7 @@ fn default_root() -> Result<PathBuf, Failure> {
     Ok(home.join(DEFAULT_ROOT))
 }
 
-/// `clap` quotes an argument that it does not expect, and that may be a pairing code. So only the
+/// `clap` quotes an argument that it does not expect, and that may be a secret. So only the
 /// kinds that quote nothing are shown as they are.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn usage(error: &clap::Error) -> ExitCode {
@@ -149,8 +156,8 @@ fn usage(error: &clap::Error) -> ExitCode {
         kind => {
             let _ = writeln!(
                 std::io::stderr(),
-                "byok: {}. See `byok --help`. A pairing code is no argument: every user of this \
-                 machine could read it. `byok pair` asks for it.",
+                "byok: {}. See `byok --help`. A pairing code or a key is no argument: every \
+                 user of this machine could read it. `byok` asks for it.",
                 kind.as_str().unwrap_or("wrong arguments"),
             );
         }

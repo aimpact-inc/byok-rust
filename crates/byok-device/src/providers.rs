@@ -17,13 +17,9 @@ use crate::home::DeviceRoot;
 use crate::identity::Secrets;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
-use byok_runtime::{Provider, ProviderKey};
 use byok_wire::proof::canonical_json;
 use byok_wire::v9::UniqueList;
-use byok_wire::v9::common::{
-    ContentHash, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
-    ProviderProfileRevision,
-};
+use byok_wire::v9::common::{ContentHash, ProviderProfileRevision};
 use byok_wire::v9::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -35,6 +31,11 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
 use zeroize::Zeroizing;
+
+pub use byok_runtime::{CacheRetention, Protocol, Provider, ProviderKey};
+pub use byok_wire::v9::common::{
+    ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
+};
 
 const INDEX_FILE: &str = "provider-profiles";
 

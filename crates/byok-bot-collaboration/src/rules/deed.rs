@@ -1,0 +1,284 @@
+//! What a Bot does by itself with the result of a turn, inside of its own threads.
+//!
+//! The main thread directs the others: it opens them, gives them work and chooses their models.
+//! Every other thread can only go on with its own work. Threads never talk to each other, so work
+//! cannot go around in a circle that nobody oversees.
+
+use super::ask::Asking;
+use super::thread::New;
+use super::{
+    Authority, Lane, Limits, Mode, Origin, Refused, Root, Row, Source, Thread, Title, Turn, Wanted,
+    WhyNot,
+};
+use crate::{ThreadId, TurnId};
+use serde::{Deserialize, Serialize};
+
+/// Threads that all work of one root opens.
+pub const OPENED_PER_ROOT: usize = 4;
+/// Messages that the main thread sends to other threads in all work of one root.
+pub const MESSAGES_PER_ROOT: usize = 8;
+/// Turns with which one thread goes on by itself in all work of one root.
+pub const CONTINUED_PER_THREAD: usize = 4;
+/// The same for all threads of the root.
+pub const CONTINUED_PER_ROOT: usize = 16;
+/// Threads of one Bot that have work or wait for the owner. A Bot opens no more then.
+pub const ACTIVE_THREADS_MAX: usize = 16;
+
+/// One thing to do. The Host checked its form and gave it identifiers that are not in use.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "deed", rename_all = "snake_case")]
+pub enum Deed {
+    /// Opens a thread for one piece of work, which is its first turn.
+    Open {
+        thread: ThreadId,
+        turn: TurnId,
+        title: Title,
+        provider: String,
+        /// Why this model.
+        reason: String,
+        request: String,
+    },
+    /// Gives a thread more work or more to know.
+    Message {
+        thread: ThreadId,
+        turn: TurnId,
+        text: String,
+    },
+    /// Goes on in the same thread with another turn.
+    Continue {
+        turn: TurnId,
+        request: String,
+    },
+    Rename {
+        thread: ThreadId,
+        title: Title,
+    },
+    /// Another model does the work of the thread from its next turn on.
+    Retarget {
+        thread: ThreadId,
+        provider: String,
+        reason: String,
+    },
+}
+
+/// What the deeds of one turn can touch and what limits them.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach<'a> {
+    /// The threads that the deeds name, as far as they exist.
+    pub threads: &'a [Thread],
+    /// How many threads of the Bot satisfy [`Thread::is_active`].
+    pub active: usize,
+    /// The models that the Bot can use now.
+    pub providers: &'a [String],
+    /// Where the owner set nothing for the root.
+    pub limits: &'a Limits,
+}
+
+impl Turn {
+    /// The owner said or answered something, and this turn works on just that.
+    fn is_asked_by_owner(&self) -> bool {
+        // The default answer of a question stays in the root of the turn that asked.
+        let own_root = self.root == self.id;
+        match self.source {
+            Source::Owner { .. } | Source::Answer { .. } => {
+                own_root && self.authority == Authority::Owner
+            }
+            Source::Event { .. } | Source::Action { .. } | Source::Bot { .. } => false,
+        }
+    }
+}
+
+impl Asking<'_> {
+    /// Does what is allowed, in the given order. One refusal leaves the others and the result of
+    /// the turn.
+    pub(super) fn carry_out(
+        &self,
+        own: &mut Thread,
+        root: &mut Root,
+        deeds: Vec<Deed>,
+        now: u64,
+    ) -> (Vec<Row>, Vec<Refused>) {
+        let mut doing = Doing {
+            asking: self,
+            root,
+            now,
+            woken: 0,
+            changed: Vec::new(),
+            turns: Vec::new(),
+        };
+        let mut refused = Vec::new();
+        for deed in deeds {
+            if let Err(why) = doing.one(own, &deed) {
+                let wanted = Wanted::Deed(deed);
+                refused.push(Refused { wanted, why });
+            }
+        }
+        let threads = doing.changed.into_iter().map(Row::Thread);
+        let turns = doing.turns.into_iter().map(Row::Turn);
+        (threads.chain(turns).collect(), refused)
+    }
+}
+
+/// The work of [`Asking::carry_out`]. A deed sees what those before it changed.
+struct Doing<'a> {
+    asking: &'a Asking<'a>,
+    root: &'a mut Root,
+    now: u64,
+    /// Threads that had no work before.
+    woken: usize,
+    changed: Vec<Thread>,
+    turns: Vec<Turn>,
+}
+
+impl Doing<'_> {
+    fn one(&mut self, own: &mut Thread, deed: &Deed) -> Result<(), WhyNot> {
+        let Asking {
+            bot, turn, reach, ..
+        } = self.asking;
+        if bot.takes_work().is_err() {
+            return Err(WhyNot::BotStopped);
+        }
+        if !own.is_open() {
+            return Err(WhyNot::ThreadClosed);
+        }
+        match (deed, own.is_main()) {
+            (Deed::Continue { .. }, true) => return Err(WhyNot::MainThread),
+            (Deed::Continue { .. }, false) | (_, true) => {}
+            (_, false) => return Err(WhyNot::OnlyMain),
+        }
+        let changed = match deed {
+            Deed::Open {
+                thread,
+                turn: new,
+                title,
+                provider,
+                reason,
+                request,
+            } => {
+                if bot.mode() == Mode::Observe && !turn.is_asked_by_owner() {
+                    return Err(WhyNot::OnlyObserves);
+                }
+                self.offered(provider)?;
+                if reach.active + self.woken >= ACTIVE_THREADS_MAX {
+                    return Err(WhyNot::TooManyThreads);
+                }
+                self.affordable(self.root.opened < OPENED_PER_ROOT)?;
+                let origin = Origin::Bot {
+                    opened_in: own.id().clone(),
+                };
+                let (id, bot) = (thread.clone(), bot.id().clone());
+                let mut thread = Thread::new(id, bot, origin, title.clone(), None, self.now);
+                thread.retarget(provider.clone(), reason.clone());
+                let new = self.new_turn(new, request, turn.authority, Lane::Background);
+                self.give(&mut thread, new)?;
+                self.root.opened += 1;
+                thread
+            }
+            Deed::Message {
+                thread,
+                turn: new,
+                text,
+            } => {
+                let mut target = self.target(thread)?;
+                self.affordable(self.root.messages < MESSAGES_PER_ROOT)?;
+                // These are words of the Bot, whoever asked for them.
+                let authority = turn.authority.min(Authority::Bot);
+                let new = self.new_turn(new, text, authority, Lane::Background);
+                self.give(&mut target, new)?;
+                self.root.messages += 1;
+                target
+            }
+            Deed::Continue { turn: new, request } => {
+                // One turn has one next step.
+                if self.turns.iter().any(|turn| turn.thread == *own.id()) {
+                    return Err(WhyNot::LimitReached);
+                }
+                let here = self.root.continued.get(own.id()).copied().unwrap_or(0);
+                let all: usize = self.root.continued.values().sum();
+                self.affordable(here < CONTINUED_PER_THREAD && all < CONTINUED_PER_ROOT)?;
+                let new = self.new_turn(new, request, turn.authority, Lane::Foreground);
+                self.give(own, new)?;
+                self.root.continued.insert(own.id().clone(), here + 1);
+                // The caller has this thread and writes it.
+                return Ok(());
+            }
+            Deed::Rename { thread, title } => {
+                let mut target = self.target(thread)?;
+                target.title = title.clone();
+                target
+            }
+            Deed::Retarget {
+                thread,
+                provider,
+                reason,
+            } => {
+                let mut target = self.target(thread)?;
+                self.offered(provider)?;
+                target.retarget(provider.clone(), reason.clone());
+                target
+            }
+        };
+        self.changed.retain(|thread| thread.id() != changed.id());
+        self.changed.push(changed);
+        Ok(())
+    }
+
+    fn offered(&self, provider: &String) -> Result<(), WhyNot> {
+        if self.asking.reach.providers.contains(provider) {
+            Ok(())
+        } else {
+            Err(WhyNot::NoProvider)
+        }
+    }
+
+    fn affordable(&self, below_limit: bool) -> Result<(), WhyNot> {
+        if !below_limit {
+            Err(WhyNot::LimitReached)
+        } else if self.root.exhausted(self.asking.reach.limits, self.now) {
+            Err(WhyNot::BudgetExhausted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Another open thread of the Bot.
+    fn target(&self, id: &ThreadId) -> Result<Thread, WhyNot> {
+        let mut all = self.changed.iter().chain(self.asking.reach.threads);
+        let thread = all
+            .find(|thread| thread.id() == id)
+            .filter(|thread| thread.bot() == self.asking.bot.id())
+            .ok_or(WhyNot::NoThread)?;
+        if thread.is_main() {
+            Err(WhyNot::MainThread)
+        } else if !thread.is_open() {
+            Err(WhyNot::ThreadClosed)
+        } else {
+            Ok(thread.clone())
+        }
+    }
+
+    fn new_turn(&self, id: &TurnId, request: &str, authority: Authority, lane: Lane) -> New {
+        let by = self.asking.turn;
+        New {
+            id: id.clone(),
+            root: self.root.id().clone(),
+            lane,
+            authority,
+            source: Source::Bot {
+                thread: by.thread.clone(),
+                turn: by.id.clone(),
+                request: request.to_owned(),
+            },
+            joins_until: None,
+        }
+    }
+
+    fn give(&mut self, to: &mut Thread, new: New) -> Result<(), WhyNot> {
+        // The thread is open, so only its queue can refuse.
+        let idle = !to.is_active();
+        let turn = to.add(new, self.now).map_err(|_| WhyNot::QueueFull)?;
+        self.woken += usize::from(idle);
+        self.turns.push(turn);
+        Ok(())
+    }
+}

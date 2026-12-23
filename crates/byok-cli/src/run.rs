@@ -2,10 +2,10 @@
 
 use crate::failure::{Exit, Failure};
 use crate::{pairing, runtime, say};
-use async_trait::async_trait;
+use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
-use byok_device::executions::{Declined, Executions, Work};
+use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Secrets, Settings, StoredPairing, stored,
@@ -13,14 +13,12 @@ use byok_device::identity::{
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
-use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
+use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::device::Offer;
+use byok_device::workspaces::AgentWorkspaces;
 use byok_store::{Mailbox, SqliteJournal, SqliteMailbox};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
-use std::ffi::OsString;
 use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,7 +68,7 @@ pub(crate) fn run(
     let root = DeviceRoot::open(path)?;
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
-        providers: Arc::new(Providers::open(&root, open_keys()?).map_err(failed)?),
+        providers: Arc::new(Providers::open(&root, open_keys()?)?),
         root,
         path: path.to_owned(),
         worker: worker()?,
@@ -176,10 +174,13 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
     }
     let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"));
     let transport = HttpTransport::new(identity, introduction)?;
-    let file = transport.mailbox_file();
-    let mailbox = SqliteMailbox::open(&path.join(&file)).map_err(failed)?;
-    // A new pairing gets a new one of these too: its Host has never heard of the old tasks.
-    let journal = SqliteJournal::open(&path.join(format!("journal-{file}"))).map_err(failed)?;
+    if let Err(error) = transport.remove_old_files(&path) {
+        say(format!(
+            "the files of an old pairing stay in the device root: {error}"
+        ));
+    }
+    let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
+    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(failed)?;
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
@@ -192,10 +193,7 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
     let candidates = candidates(known, &options.agents)?;
     let names: Vec<_> = candidates.iter().map(id).collect();
     say(format!("running with {}", names.join(", ")));
-    let admission = Admit {
-        runtimes: Runtimes::new(candidates, providers),
-        env,
-    };
+    let admission = TaskAdmission::new(Runtimes::new(candidates, providers), env, false);
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
@@ -267,33 +265,6 @@ fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candida
         })
     };
     named.iter().map(of_name).collect()
-}
-
-/// Gives a task to the first agent that can do it.
-struct Admit {
-    runtimes: Runtimes,
-    env: BTreeMap<OsString, OsString>,
-}
-
-#[async_trait]
-impl Admission for Admit {
-    async fn admit(&self, _: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
-        let assignment = Assignment::read(content)?;
-        let mut launch = place.launch(self.env.clone());
-        launch.resume = assignment.resume;
-        let chosen = self
-            .runtimes
-            .choose(&assignment.target, launch, false)
-            .await;
-        let chosen = chosen.map_err(Declined::Unable)?;
-        Ok(Work {
-            runtime: chosen.runtime,
-            launch: chosen.launch,
-            prompt: assignment.instruction,
-            host_approves: false,
-            time_limit: assignment.time_limit,
-        })
-    }
 }
 
 /// Shows every change that is worth a line.

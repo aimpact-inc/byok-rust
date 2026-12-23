@@ -43,7 +43,7 @@ uuid.workspace = true
 byok-cli = { path = "../byok-cli" }
 byok-device.workspace = true
 byok-host = { path = "../byok-host" }
-byok-store = { workspace = true, features = ["sqlite"] }
+byok-store = { workspace = true, features = ["files", "sqlite"] }
 byok-wire = { path = "../byok-wire" }
 byok-worker = { path = ".", features = ["testing"] }
 ed25519-dalek.workspace = true
