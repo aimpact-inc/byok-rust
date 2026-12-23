@@ -5,6 +5,7 @@ mod support;
 
 use async_trait::async_trait;
 use byok_device::admission::TaskAdmission;
+use byok_device::blobs::Upload as _;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
@@ -18,7 +19,6 @@ use byok_kernel::{Executor, InstallationId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Runtime as _};
-use byok_store::blobs::put;
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
@@ -30,7 +30,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::server::Coordinator;
-use support::{PRODUCT, offer_payload, submit_offer, tenant};
+use support::{PRODUCT, START, offer_payload, submit_offer, tenant};
 use tokio::task::JoinHandle;
 
 /// Stands in for the key store of the system.
@@ -101,7 +101,11 @@ async fn run(
     let file = transport.mailbox_file();
     let store = SqliteMailbox::open(&place.join(&file)).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(Arc::new(transport.blobs())),
+    ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
     let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, transport.blobs());
@@ -113,6 +117,9 @@ async fn run(
         tasks: Tasks::new(executions.await.unwrap(), outbox),
         answers: Mutex::default(),
     });
+    let blobs = transport.blobs();
+    let stored = blobs.upload(b"[1]".to_vec(), "application/json");
+    assert_eq!(stored.await.unwrap().size.get(), 3);
     let id = identity.installation().unwrap().device_id;
     let watched = receiver.clone();
     let running = tokio::spawn(async move { connection.run(&transport, receiver).await });
@@ -151,7 +158,7 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
                 // Its instruction lies beside the messages.
                 let text = "Say hello, at length.";
                 let owner = tenant("a");
-                let blob = put(host.app.runs.blobs(), &owner, text.as_bytes());
+                let blob = host.app.runs.put(&owner, text.as_bytes(), START);
                 let blob = blob.await.unwrap().to_string();
                 let mut offer = offer_payload("agent");
                 offer["instruction"] = json!({ "blobRef": {

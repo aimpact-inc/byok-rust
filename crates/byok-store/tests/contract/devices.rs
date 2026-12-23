@@ -82,6 +82,9 @@ pub async fn single_use<S: DeviceStore + 'static>(open: impl AsyncFn() -> S) {
         async move { store.redeem_nonce(&id, "nonce", token, NOW).await.unwrap() }
     });
     assert_eq!(redeemed.await, 1);
+    let redeemed = open().await;
+    let redeemed = redeemed.redeem_nonce(&id, "a\0b", token(200), NOW).await;
+    assert!(!redeemed.unwrap());
 }
 
 pub async fn revocation_survives_reopen<S: DeviceStore>(open: impl AsyncFn() -> S) {

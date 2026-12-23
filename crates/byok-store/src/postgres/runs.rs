@@ -369,7 +369,7 @@ impl RunStore for PostgresStore {
         if let Some((installation, mail)) = commit.mail() {
             post(&transaction, tenant.as_str(), installation, mail).await?;
         }
-        super::commit(transaction).await?;
+        self.commit_change(tenant, transaction).await?;
         if let Some((installation, _)) = commit.mail() {
             self.news.tell(tenant, installation);
         }
@@ -466,7 +466,12 @@ impl RunStore for PostgresStore {
         self.in_time(sql, until, after, limit).await
     }
 
-    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError> {
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError> {
         let (tenant, id) = (tenant.as_str(), run.id().as_str());
         let body = serde_json::to_string(run)?;
         let mut client = self.client().await?;
@@ -480,6 +485,7 @@ impl RunStore for PostgresStore {
             let sql = "DELETE FROM byok.mailbox WHERE tenant = $1 AND attempt = $2";
             execute(&transaction, sql, &[&tenant, &attempt.as_str()]).await?;
         }
+        put_rows(&transaction, tenant, &[], rows).await?;
         super::commit(transaction).await
     }
 
@@ -495,6 +501,10 @@ impl RunStore for PostgresStore {
         installation: &InstallationId,
     ) -> Result<News, StoreError> {
         Ok(self.news.listen(tenant, installation))
+    }
+
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError> {
+        Ok(self.news.listen_tenant(tenant))
     }
 
     async fn open_run(

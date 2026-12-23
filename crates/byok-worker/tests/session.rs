@@ -682,6 +682,7 @@ impl RawWorker {
             mcp_servers: Vec::new(),
             tool_gate,
             file_scope: None,
+            read_only: false,
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

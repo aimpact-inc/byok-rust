@@ -157,6 +157,14 @@ async fn a_reader_misses_no_message_of_concurrent_writers() {
 }
 
 #[tokio::test]
+async fn who_listens_to_a_tenant_hears_of_each_change() {
+    let dir = TempDir::new().unwrap();
+    // Another store of the same file is not told.
+    let store = open(&dir);
+    contract::actions::told_changes(async || store.clone()).await;
+}
+
+#[tokio::test]
 async fn a_row_is_told_in_its_commit() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
@@ -173,6 +181,12 @@ async fn due_runs_come_in_order_and_page_by_page() {
 async fn an_action_and_the_rows_of_its_asker_commit_together() {
     let dir = TempDir::new().unwrap();
     contract::actions::one_commit_with_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn a_text_with_a_nul_byte_is_refused() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::no_nul(async || open(&dir)).await;
 }
 
 #[tokio::test]

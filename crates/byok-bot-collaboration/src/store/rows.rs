@@ -7,14 +7,18 @@ use crate::rules::{
     TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::runs::{Added, UnknownBlob};
+use byok_kernel::run::Submission;
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
-use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
+use byok_store::blob_rows::{self, Namer, names};
+use byok_store::blobs::BlobId;
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) trait Record: Serialize + DeserializeOwned {
+pub(crate) trait Record: Serialize + DeserializeOwned {
     const AREA: &'static str;
 
     fn key(&self) -> String;
@@ -36,6 +40,26 @@ pub(super) struct Work {
     pub turn: TurnId,
     /// Who has to answer what the Bot asks with the result.
     pub owner: PersonId,
+}
+
+impl Work {
+    pub fn name(run: &RunId) -> Name {
+        Name {
+            area: Self::AREA,
+            key: run.to_string(),
+        }
+    }
+}
+
+pub(super) struct Name {
+    area: &'static str,
+    pub key: String,
+}
+
+impl Name {
+    pub fn is(&self, row: &RowChange) -> bool {
+        row.area == self.area && row.key == self.key
+    }
 }
 
 /// An effect until somebody carried it out, and after.
@@ -63,6 +87,9 @@ pub enum Find<'a> {
     WithWork(&'a BotId),
     /// Threads of a Bot that count for [`ACTIVE_THREADS_MAX`].
     Active(&'a BotId),
+    /// Open threads of a Bot beside the main one. The one that changed last is first, and its
+    /// number says when: [`NEWEST_FIRST`] minus the time.
+    Open(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -72,8 +99,11 @@ pub enum Find<'a> {
     Acting,
 }
 
+/// A store keeps times as signed numbers.
+pub const NEWEST_FIRST: u64 = i64::MAX as u64;
+
 impl Find<'_> {
-    pub(super) fn index(&self) -> (&'static str, &str) {
+    pub(crate) fn index(&self) -> (&'static str, &str) {
         match self {
             Self::ReadyMain(bot) => ("ready.main", bot.as_str()),
             Self::Ready(bot, Lane::Foreground) => ("ready.foreground", bot.as_str()),
@@ -82,6 +112,7 @@ impl Find<'_> {
             Self::BlockedBy(root) => ("blocked_by", root.as_str()),
             Self::WithWork(bot) => ("with_work", bot.as_str()),
             Self::Active(bot) => ("active", bot.as_str()),
+            Self::Open(bot) => ("open", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -129,6 +160,10 @@ impl Record for Thread {
                 }
             }
         }
+        if self.is_open() && !self.is_main() {
+            let changed = self.last().map_or(self.created_at(), |last| last.at);
+            places.push(Find::Open(bot).at(NEWEST_FIRST.saturating_sub(changed)));
+        }
         if self.is_active() {
             places.push(Find::Active(bot).at(self.created_at()));
         }
@@ -162,12 +197,60 @@ impl Record for Thread {
 
 /// When something may have to happen to a thread although nobody asks for it.
 pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
+    let ready = thread.next().filter(|next| next.block.is_none());
+    let approved = thread.asks().iter().filter_map(|ask| match ask {
+        Ask::Card {
+            step: Step::Approved { approval },
+            ..
+        } => Some(approval.at),
+        Ask::Card { .. } | Ask::Question { .. } => None,
+    });
+    deadlines(thread)
+        .chain(ready.map(|next| next.since))
+        .chain(approved)
+}
+
+/// The same without the start of the next turn.
+fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
     let times = [
         thread.may_close_at(),
         thread.card_due_at(),
         thread.question_due_at(),
     ];
     times.into_iter().flatten()
+}
+
+/// Threads that wait for a slot, by what they wait for. It stands beside [`Record::places`] until
+/// the thread changes.
+pub(super) const WAITS: &str = "waits";
+
+/// A slot came free, and there are threads that wait for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Freeing {
+    /// See [`WAITS`].
+    pub key: String,
+    pub freed_at: Option<u64>,
+}
+
+impl Record for Freeing {
+    const AREA: &'static str = "bot.freed";
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.freed_at
+    }
+}
+
+pub(super) fn room_of(slots: &SlotsOf) -> String {
+    slots_key(slots)
+}
+
+/// The home that this run writes in.
+pub(super) fn room_of_home(run: &Submission) -> String {
+    format!("home/{}/{}", run.installation, run.agent)
 }
 
 impl Record for Card {
@@ -309,11 +392,11 @@ fn slots_key(of: &SlotsOf) -> String {
     }
 }
 
-pub(super) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
+pub(crate) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
     serde_json::from_str(body).map_err(|error| StoreError::Backend(error.into()))
 }
 
-pub(super) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
+pub(crate) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
     Ok(RowChange {
         area: T::AREA.into(),
         key: value.key(),
@@ -343,6 +426,11 @@ pub(super) struct Rows<'a> {
     /// Names of new rows that exist already.
     taken: BTreeSet<(&'static str, String)>,
     written: Vec<RowChange>,
+    /// Rows of a caller that must be unchanged too.
+    basis: Vec<RowCheck>,
+    beside: Vec<RowChange>,
+    /// What the messages of the written turns name.
+    images: BTreeSet<(TurnId, String)>,
 }
 
 impl<'a> Rows<'a> {
@@ -353,7 +441,19 @@ impl<'a> Rows<'a> {
             seen: BTreeMap::new(),
             taken: BTreeSet::new(),
             written: Vec::new(),
+            basis: Vec::new(),
+            beside: Vec::new(),
+            images: BTreeSet::new(),
         }
+    }
+
+    pub fn depend_on(&mut self, basis: &[RowCheck]) {
+        self.basis.extend_from_slice(basis);
+    }
+
+    /// Rows that no rule decides. They stand behind the decided ones, see [`Self::decided`].
+    pub fn add(&mut self, rows: Vec<RowChange>) {
+        self.beside.extend(rows);
     }
 
     pub async fn read<T: Record>(&mut self, key: &str) -> Result<Option<T>, StoreError> {
@@ -370,8 +470,14 @@ impl<'a> Rows<'a> {
         self.read(key).await?.ok_or(Error::NotFound)
     }
 
+    /// The row as this command left it.
     pub async fn slots(&mut self, of: SlotsOf) -> Result<Slots, StoreError> {
-        let found = self.read(&slots_key(&of)).await?;
+        let key = slots_key(&of);
+        let is = |row: &&RowChange| row.area == Slots::AREA && row.key == key;
+        if let Some(written) = self.written.iter().find(is) {
+            return decode(&written.body);
+        }
+        let found = self.read(&key).await?;
         Ok(found.unwrap_or_else(|| Slots::new(of)))
     }
 
@@ -418,6 +524,48 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
+    /// Like [`Self::put`], for a row that this command may have written before.
+    pub fn replace<T: Record>(&mut self, value: &T) -> Result<(), StoreError> {
+        let key = value.key();
+        let expected = self.seen.get(&(T::AREA, key.clone())).copied().flatten();
+        self.written
+            .retain(|row| row.area != T::AREA || row.key != key);
+        self.written.push(change(value, expected)?);
+        Ok(())
+    }
+
+    /// Lets a thread wait for a slot, without a time at which to try again.
+    pub fn wait(&mut self, thread: &Thread, room: String, since: u64) -> Result<(), StoreError> {
+        self.replace(thread)?;
+        if let Some(row) = self.written.last_mut() {
+            row.wake = deadlines(thread).min();
+            row.places.push(Place {
+                index: WAITS.into(),
+                group: room,
+                at: since,
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes for the threads that wait that there may be a slot now: in one of the rows of
+    /// [`Slots`] that this command wrote, or in one of these homes. The cost does not depend on
+    /// how many threads wait.
+    pub async fn tell_waiting(&mut self, homes: Vec<String>, now: u64) -> Result<(), StoreError> {
+        let slots = self.written.iter().filter(|row| row.area == Slots::AREA);
+        let rooms: Vec<String> = slots.map(|row| row.key.clone()).chain(homes).collect();
+        for key in rooms {
+            let area = Thread::AREA;
+            let first = self.store.places(self.tenant, area, WAITS, &key, None, 1);
+            if !first.await?.is_empty() {
+                self.read::<Freeing>(&key).await?;
+                let freed_at = Some(now);
+                self.replace(&Freeing { key, freed_at })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes a decision. The runs that it starts are for the caller, all other effects are rows.
     pub fn decided(
         &mut self,
@@ -429,7 +577,10 @@ impl<'a> Rows<'a> {
             match row {
                 Row::Bot(it) => self.put(it)?,
                 Row::Thread(it) => self.put(it)?,
-                Row::Turn(it) => self.put(it)?,
+                Row::Turn(it) => {
+                    self.put(it)?;
+                    self.images.extend(it.images());
+                }
                 Row::TurnEnd(it) => self.put(it)?,
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
@@ -440,6 +591,8 @@ impl<'a> Rows<'a> {
                 Row::CardEnd(it) => self.put(it)?,
                 Row::Rule(it) => self.put(it)?,
                 Row::Reactions(it) => self.put(it)?,
+                Row::Routine(it) => self.put(it)?,
+                Row::OpenRoutines(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.
@@ -466,8 +619,23 @@ impl<'a> Rows<'a> {
     }
 
     /// What the commit writes, and what must be unchanged. `basis` holds rows of the caller.
-    pub fn finish(self, basis: &[RowCheck]) -> Joined {
-        let written = self.written;
+    pub async fn finish(self, basis: &[RowCheck]) -> Result<Added, Error> {
+        let mut written = self.written;
+        written.extend(self.beside);
+        let mut checks = self.basis;
+        for (turn, image) in self.images {
+            let Some(id) = BlobId::parse(&image) else {
+                return Err(UnknownBlob(image).into());
+            };
+            let name = names(id, Namer::Turn(turn.as_str()));
+            let named = self.store.load_row(self.tenant, &name.area, &name.key);
+            // An earlier commit of this turn named it.
+            if named.await?.is_none() {
+                let found = blob_rows::find(self.store, self.tenant, id).await?;
+                checks.push(found.ok_or(UnknownBlob(image))?.check);
+                written.push(name);
+            }
+        }
         let read = self.seen.into_iter().filter_map(|((area, key), revision)| {
             Some(RowCheck {
                 area: area.into(),
@@ -475,14 +643,14 @@ impl<'a> Rows<'a> {
                 revision: revision?,
             })
         });
-        let mut checks: Vec<RowCheck> = basis.to_vec();
+        checks.extend_from_slice(basis);
         checks.extend(read);
         let is = |check: &RowCheck, row: &RowChange| check.area == row.area && check.key == row.key;
         checks.retain(|check| !written.iter().any(|row| is(check, row)));
-        Joined {
+        Ok(Added {
             checks,
             rows: written,
-            submissions: Vec::new(),
-        }
+            work: Vec::new(),
+        })
     }
 }

@@ -34,33 +34,34 @@ mod progress;
 
 pub use offer::Assignment;
 
+use crate::blobs::Upload;
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
+    Admitted, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
-use byok_runtime::{FailureClass, ToolCall};
+use byok_runtime::{Descriptor, FailureClass, ToolCall};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
-    UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeCapabilities, RuntimeId,
+    RuntimeUnavailable, Timestamp, UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::lifecycle::{
-    ApprovalDecision, ApprovalResolved, ApprovalResolver, AwaitApproval, Claim, Decline,
-    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, Started, Steer as WireSteer,
-    SteerRefusalReason, SteerRefused,
+    AdmissionMillis, AdmissionTimings, ApprovalDecision, ApprovalResolved, ApprovalResolver,
+    AwaitApproval, Claim, Decline, DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline,
+    Started, Steer as WireSteer, SteerRefusalReason, SteerRefused,
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
+    TokenCount,
 };
 use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
 use offer::Stored;
@@ -96,6 +97,26 @@ const AROUND_MESSAGE: usize = 64;
 /// How much of a tool call a person sees who has to approve it.
 const MOST_SUMMARY_BYTES: usize = 4096;
 
+/// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
+/// The Host steers only a task whose claim says that it can. See
+/// [`Work::host_approves`](crate::executions::Work::host_approves).
+pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        steer: Some(runtime.steer),
+        // This device refuses an offer with images, and one with tools of the Host.
+        images: Some(false),
+        mcp_toolsets: Some(false),
+        resume: Some(runtime.resume),
+        approval_interactive: Some(runtime.tool_gate && host_approves),
+        skills: None,
+        message_draft: None,
+        tool_authorization_auto: None,
+        durable_lane: None,
+        prepared_lane: None,
+        isolation: None,
+    }
+}
+
 /// Turns what the executions say into messages to the Host.
 pub struct TaskOutbox {
     post: Post,
@@ -111,9 +132,11 @@ impl fmt::Debug for TaskOutbox {
 }
 
 impl TaskOutbox {
-    pub fn new(post: Post, speaker: Speaker) -> Self {
+    /// Without `uploads`, the Host gets only the start and the end of a long input or output of a
+    /// tool.
+    pub fn new(post: Post, speaker: Speaker, uploads: Option<Arc<dyn Upload>>) -> Self {
         Self {
-            streams: Streams::new(post.clone(), speaker.clone()),
+            streams: Streams::new(post.clone(), speaker.clone(), uploads),
             post,
             speaker,
             trouble: watch::Sender::default(),
@@ -158,7 +181,12 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let terms = stored.offer.terms();
+        let mut evidence = evidence(Some(terms.agent_ref.clone()));
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -173,7 +201,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -184,7 +212,7 @@ impl TaskOutbox {
                     final_message: has_reply.then(|| turn.reply.clone()),
                     session_ref: turn.session.0.clone(),
                     artifact_refs: None,
-                    document: None,
+                    document: turn.document.clone(),
                     usage,
                     prepared_observation: None,
                     evidence,
@@ -210,7 +238,7 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => cancelled(executor, usage, evidence).into(),
         }
     }
 
@@ -235,13 +263,26 @@ impl TaskOutbox {
         })
     }
 
-    fn claim(&self, executor: &Executor, stored: &Stored) -> Claim {
+    fn claim(&self, executor: &Executor, stored: &Stored, admitted: Option<&Admitted>) -> Claim {
+        // The Host takes no longer time, and a shorter one would be wrong.
+        let took = admitted.and_then(|admitted| {
+            let ms = i64::try_from(admitted.took.as_millis()).ok()?;
+            AdmissionMillis::new(ms).ok()
+        });
         Claim {
             device_id: self.speaker.device_id.clone(),
             agent_ref: Some(stored.offer.terms().agent_ref.clone()),
             executor: claimed(executor),
-            capabilities: None,
-            admission: None,
+            capabilities: admitted
+                .map(|admitted| capabilities(&admitted.runtime, admitted.host_approves)),
+            admission: took.map(|total_ms| AdmissionTimings {
+                total_ms,
+                agent_home_wait_ms: None,
+                message_helper_preflight_ms: None,
+                result_helper_preflight_ms: None,
+                toolset_probe_ms: None,
+                runtime_launch_ms: None,
+            }),
         }
     }
 
@@ -290,11 +331,12 @@ impl Outbox for TaskOutbox {
                 message,
                 offer,
                 report,
+                admitted,
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
-                    self.streams.open(attempt, stored.offer.terms());
-                    self.post(task, self.claim(&executor, &stored));
+                    self.streams.open(attempt, &stored.offer);
+                    self.post(task, self.claim(&executor, &stored, admitted.as_ref()));
                 }
                 Message::Start => {
                     self.post(task, Started {});
@@ -359,7 +401,7 @@ fn protect(
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
     let is_closed = match report {
-        Report::Completed { .. } => false,
+        Report::Completed => false,
         Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
         Report::Declined { reason, .. } => closed_decline(reason).is_some(),
         // They have no reason of their own.
@@ -453,13 +495,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 fn cancelled(
     executor: Option<ClaimedExecutor>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
         reason: None,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
 }
 
@@ -534,7 +576,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, evidence).into())
     } else {
         None
     }
@@ -796,8 +838,7 @@ impl Tasks {
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+            self.outbox.post(task, cancelled(None, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"

@@ -227,6 +227,7 @@ fn the_outcome_of_a_bot_turn_has_rules_beyond_its_schema() {
         (routine(r#","dayOfMonth":1.5"#), schedule),
         (routine(r#","cron":"0 9 * * *""#), schedule),
         (routine("").replace("Asia/Shanghai", "Mars/Phobos"), schedule),
+        (routine("").replace("Asia/Shanghai", "Factory"), schedule),
     ] {
         let found = mismatches(&known, &bad);
         assert_eq!(found.len(), 1, "{bad}: {found:?}");

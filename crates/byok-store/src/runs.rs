@@ -8,7 +8,7 @@
 
 use crate::blobs::BlobId;
 use crate::devices::DeviceStore;
-use crate::{Applied, AttemptStore, Mail, StoreError, Versioned};
+use crate::{Applied, AttemptStore, Mail, StoreError, Versioned, blob_rows, without_nul};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
 use byok_kernel::retention::Keep;
@@ -96,6 +96,15 @@ pub struct Place {
     pub at: u64,
 }
 
+/// See [`StoreError::Nul`].
+pub(crate) fn check_texts(checks: &[RowCheck], rows: &[RowChange]) -> Result<(), StoreError> {
+    let checks = checks.iter().flat_map(|row| [&row.area, &row.key]);
+    let places = rows.iter().flat_map(|row| &row.places);
+    let places = places.flat_map(|place| [&place.index, &place.group]);
+    let rows = rows.iter().flat_map(|row| [&row.area, &row.key, &row.body]);
+    without_nul(checks.chain(places).chain(rows).map(String::as_str))
+}
+
 /// A row that a decision read and does not write, although it depends on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowCheck {
@@ -115,6 +124,22 @@ pub struct Commit {
 }
 
 impl Commit {
+    fn new(
+        runs: Vec<RunChange>,
+        checks: Vec<RowCheck>,
+        rows: Vec<RowChange>,
+        mail: Option<(InstallationId, Mail)>,
+    ) -> Result<Self, StoreError> {
+        without_nul(runs.iter().filter_map(RunChange::request))?;
+        check_texts(&checks, &rows)?;
+        Ok(Self {
+            runs,
+            checks,
+            rows,
+            mail,
+        })
+    }
+
     pub fn runs(&self) -> &[RunChange] {
         &self.runs
     }
@@ -201,7 +226,7 @@ pub struct Cleaned<T> {
     pub failed: Vec<(T, StoreError)>,
 }
 
-/// Ends when an installation may have news. See [`RunStore::listen`].
+/// Ends when there may be news. See [`RunStore::listen`] and [`RunStore::listen_tenant`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The number of rows that a call reads or writes depends neither on the runs that ended nor on
@@ -278,10 +303,16 @@ pub trait RunStore: AttemptStore + DeviceStore {
         limit: u32,
     ) -> Result<Vec<Due>, StoreError>;
 
-    /// Stores a run that [`Run::forget`] made, and removes its content and the messages about its
-    /// attempts, all in one durable transaction. [`StoreError::Conflict`] when the stored run has
-    /// not ended or has no content any more.
-    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError>;
+    /// Stores a run that [`Run::forget`] made with these rows, and removes its content and the
+    /// messages about its attempts, all in one durable transaction. [`StoreError::Conflict`] when
+    /// the stored run has not ended or has no content any more, and for the rows as in
+    /// [`Self::commit_runs`].
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError>;
 
     /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
     async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
@@ -295,6 +326,13 @@ pub trait RunStore: AttemptStore + DeviceStore {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<News, StoreError>;
+
+    /// Like [`Self::listen`], but the result ends after the next commit of this tenant that changes a
+    /// run, a row or an action. It does not tell what changed, and several commits may be one piece
+    /// of news. The commit of another process is told soon after it, or not at all when that process
+    /// dies in between, so also read again after some time without news. Do not write each time that
+    /// it ends: a writer hears its own commits.
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.
@@ -378,12 +416,7 @@ pub async fn write_rows(
     checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
 ) -> Result<(), StoreError> {
-    let commit = Commit {
-        runs: Vec::new(),
-        checks,
-        rows,
-        mail: None,
-    };
+    let commit = Commit::new(Vec::new(), checks, rows, None)?;
     store.commit_runs(tenant, commit).await
 }
 
@@ -401,16 +434,13 @@ pub async fn tell(
         key: row.key.clone(),
         version,
     };
-    let commit = Commit {
-        runs: Vec::new(),
-        checks: Vec::new(),
-        rows: vec![row],
-        mail: Some((installation.clone(), mail)),
-    };
+    let mail = Some((installation.clone(), mail));
+    let commit = Commit::new(Vec::new(), Vec::new(), vec![row], mail)?;
     store.commit_runs(tenant, commit).await
 }
 
-/// Removes what [`Run::forget`] lets go. Without a change when it is too early or was done before.
+/// Removes what [`Run::forget`] lets go, and ends what its offer names. Without a change when it is
+/// too early or was done before.
 pub async fn forget(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -418,20 +448,23 @@ pub async fn forget(
     keep: Keep,
     now: u64,
 ) -> Result<(), StoreError> {
-    let Some(stored) = store.load_run(tenant, run).await? else {
-        return Ok(());
-    };
-    let Some(content) = store.request(tenant, run).await? else {
-        return Ok(());
-    };
-    let Some(next) = stored.forget(digest(&content)?, keep, now) else {
-        return Ok(());
-    };
-    match store.forget_run(tenant, &next).await {
-        // Nothing but another clean-up changes a run that ended.
-        Ok(()) | Err(StoreError::Conflict) => Ok(()),
-        Err(error) => Err(error),
+    for _ in 0..MAX_CONFLICTS {
+        let Some(stored) = store.load_run(tenant, run).await? else {
+            return Ok(());
+        };
+        let Some(content) = store.request(tenant, run).await? else {
+            return Ok(());
+        };
+        let Some(next) = stored.forget(digest(&content)?, keep, now) else {
+            return Ok(());
+        };
+        let rows = blob_rows::release(store, tenant, run, now).await?;
+        match store.forget_run(tenant, &next, &rows).await {
+            Err(StoreError::Conflict) => {}
+            written => return written,
+        }
     }
+    Err(StoreError::Conflict)
 }
 
 fn digest(content: &str) -> Result<Digest, StoreError> {
@@ -485,12 +518,7 @@ pub async fn apply<J: Join + ?Sized>(
             let change = create(store, tenant, &submission, &request, now, &runs).await?;
             runs.push(change);
         }
-        let commit = Commit {
-            runs,
-            checks: joined.checks,
-            rows: joined.rows,
-            mail: None,
-        };
+        let commit = Commit::new(runs, joined.checks, joined.rows, None)?;
         match store.commit_runs(tenant, commit).await {
             Ok(()) => return Ok(Applied::Committed),
             Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),

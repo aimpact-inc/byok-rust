@@ -4,6 +4,7 @@ use crate::connection::{paired, transport};
 use crate::device::{Device, Nothing};
 use crate::host::Host;
 use byok_device::admission::TaskAdmission;
+use byok_device::blobs::{BlobError, Blobs, Upload as _};
 use byok_device::executions::{Declined, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::providers::Providers;
@@ -25,6 +26,7 @@ const TEXT: &str = "Say hello, at length.";
 struct Desk {
     host: Host,
     admission: TaskAdmission,
+    blobs: Blobs,
     place: Place,
     _directory: TempDir,
     _device: Device,
@@ -43,6 +45,7 @@ impl Desk {
                 id: Executor::new(id).unwrap(),
                 resume: can,
                 tool_gate: can,
+                read_only: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -52,9 +55,11 @@ impl Desk {
         let env = BTreeMap::from([("NAME".into(), "value".into())]);
         Self {
             host,
-            admission: TaskAdmission::new(runtimes, env, true, blobs),
+            admission: TaskAdmission::new(runtimes, env, true, blobs.clone()),
+            blobs,
             place: Place {
                 home: "/home".into(),
+                reads: None,
                 scratch: "/scratch".into(),
                 state: "/state".into(),
             },
@@ -83,6 +88,7 @@ impl Desk {
                 "session": { "mode": "resume", "sessionRef": "earlier" },
                 "target": target,
                 "limits": { "maxDurationMs": 5000 },
+                "coordinator": true,
             },
         });
         let content = content.to_string();
@@ -124,6 +130,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert_eq!(work.runtime.descriptor().id.as_str(), "able");
     assert_eq!((&*work.prompt, work.host_approves), ("go", true));
     assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
+    assert!(work.launch.read_only);
     assert_eq!(work.launch.resume.unwrap().0, "earlier");
     assert_eq!(work.launch.cwd, desk.place.home);
     assert_eq!(work.launch.env.len(), 1);
@@ -188,4 +195,37 @@ async fn an_instruction_can_lie_at_the_host() {
         assert!(desk.host.state().forced.is_empty(), "{what}");
     }
     assert_eq!(elsewhere.state().requests, 0);
+}
+
+#[tokio::test]
+async fn a_content_goes_to_the_host_in_three_steps() {
+    let desk = Desk::new().await;
+    let upload = || desk.blobs.upload(b"[1]".to_vec(), "application/json");
+    let created = json!({ "blobId": "a/b", "uploadUrl": "/put?sig=secret" }).to_string();
+    let answers = [(200, created), (204, String::new()), (204, String::new())];
+
+    let before = desk.host.state().requests;
+    desk.host.state().forced = answers.to_vec();
+    let blob = upload().await.unwrap();
+    assert_eq!((&*blob.blob_id, blob.size.get()), ("a/b", 3));
+    assert_eq!(&*blob.content_type, "application/json");
+    let last = desk.host.state().last.0.clone();
+    assert_eq!(last, "POST /byok/blobs/a%2Fb/finalize HTTP/1.1\r\n");
+    assert_eq!(desk.host.state().requests, before + 3);
+
+    // The second step has the bytes, and its address is its own credential.
+    let refused = (413, String::new());
+    desk.host.state().forced = vec![answers[0].clone(), refused.clone()];
+    let error = upload().await.unwrap_err();
+    assert_eq!(error.to_string(), "the Host answered 413");
+    assert_eq!(desk.host.state().body, json!([1]));
+    let last = desk.host.state().last.clone();
+    let expected = ("PUT /put?sig=secret HTTP/1.1\r\n".to_owned(), String::new());
+    assert_eq!(last, expected);
+
+    for answers in [vec![refused.clone()], [&answers[..2], &[refused]].concat()] {
+        desk.host.state().forced = answers;
+        assert!(matches!(upload().await, Err(BlobError::Unavailable(_))));
+        assert!(desk.host.state().forced.is_empty());
+    }
 }
