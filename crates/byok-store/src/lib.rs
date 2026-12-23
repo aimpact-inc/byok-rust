@@ -103,11 +103,22 @@ pub enum StoreError {
     Foreign,
     #[error("the tenant has no such installation, or it was revoked")]
     NotRegistered,
+    /// Nothing is written. A text of the change has a NUL byte, which Postgres cannot store. JSON
+    /// escapes it, so a body of JSON has none.
+    #[error("a stored text must not contain a NUL byte")]
+    Nul,
     /// The answer to the commit got lost. Repeating the same command tells what became of it.
     #[error("the commit may have happened")]
     Uncertain(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
+}
+
+fn without_nul<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<(), StoreError> {
+    if texts.into_iter().any(|text| text.contains('\0')) {
+        return Err(StoreError::Nul);
+    }
+    Ok(())
 }
 
 #[async_trait]

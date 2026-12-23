@@ -31,13 +31,14 @@ zeroize.workspace = true
 byok-device.workspace = true
 byok-platform.workspace = true
 byok-runtime = { workspace = true, features = ["testing"] }
-byok-store = { path = "../byok-store", features = ["files", "testing"] }
+byok-store = { path = "../byok-store", features = ["files", "postgres", "testing"] }
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
 
 [lints]
 workspace = true

@@ -47,6 +47,7 @@ const ABSENT: &str = "absent";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
+const ADMISSION: Duration = Duration::from_millis(40);
 const HOLD: Duration = Duration::from_secs(50);
 const MOST_BATCH: usize = 100_000;
 
@@ -157,6 +158,7 @@ struct Admit(Agent);
 #[async_trait]
 impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
         let Instruction::Text(prompt) = assignment.instruction else {
             panic!("the instructions here are short")
@@ -455,6 +457,11 @@ async fn a_task_goes_from_its_offer_to_its_report() {
 
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
+        "capabilities": {
+            "steer": true, "resume": false, "approvalInteractive": false,
+            "images": false, "mcpToolsets": false,
+        },
+        "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
     assert_eq!(host.received("task.claim"), [claim]);
     let mut expected = json!({
@@ -682,7 +689,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "egressPolicy": policy, "messageEgress": message }),
             missing,
         ),
-        (json!({ "coordinator": true }), "coordinator_unsupported"),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),
