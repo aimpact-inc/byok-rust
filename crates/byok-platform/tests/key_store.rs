@@ -1,9 +1,9 @@
 //! The key store of the system, used by a process of its own.
 //!
-//! On macOS that process gets a keychain file and a home directory of the test. So nothing here can
-//! touch the keychains of the person who runs it.
+//! On macOS that process gets a keychain file and a home directory of the test, and on Linux a key
+//! file or a session bus of the test. So nothing here can touch the secrets of the person who runs
+//! it.
 
-#![cfg(any(target_os = "macos", windows))]
 #![allow(clippy::unwrap_used)]
 
 use byok_platform::key_store::{KeyStore, KeyStoreError, MAX_SECRET_BYTES};
@@ -12,6 +12,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[path = "key_store/linux.rs"]
+mod linux;
+
 const ROLE: &str = "KEY_STORE_ROLE";
 const PLACE: &str = "KEY_STORE_PLACE";
 const NAME: &str = "KEY_STORE_NAME";
@@ -19,6 +23,9 @@ const NAME: &str = "KEY_STORE_NAME";
 struct Stage {
     directory: TempDir,
     name: String,
+    /// Without one, Linux uses a key file.
+    #[cfg(target_os = "linux")]
+    session: Option<linux::Session>,
 }
 
 impl Stage {
@@ -28,7 +35,12 @@ impl Stage {
             "byok-test-{}",
             directory.path().file_name().unwrap().display()
         );
-        let stage = Self { directory, name };
+        let stage = Self {
+            directory,
+            name,
+            #[cfg(target_os = "linux")]
+            session: None,
+        };
         #[cfg(target_os = "macos")]
         stage.security(&["create-keychain", "-p", "test"]);
         stage
@@ -47,7 +59,10 @@ impl Stage {
     }
 
     fn start(&self, role: &str) -> Child {
-        Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        #[cfg(target_os = "linux")]
+        linux::Session::pass(self.session.as_ref(), &mut command);
+        command
             .args(["actor", "--exact", "--nocapture"])
             .env(ROLE, role)
             .env(PLACE, self.directory.path())
@@ -87,6 +102,12 @@ fn actor() {
         assert!(place.exists());
         KeyStore::open()
     };
+    #[cfg(target_os = "linux")]
+    let open = |file: &str| linux::open(&place.join(file));
+    #[cfg(target_os = "linux")]
+    if linux::act(&role, &name) {
+        std::process::exit(0);
+    }
     let store = open("test.keychain-db").unwrap();
     let longest = vec![0xFF; MAX_SECRET_BYTES];
     match role.as_str() {
@@ -136,7 +157,10 @@ fn actor() {
 
 #[test]
 fn a_secret_outlives_the_process_that_wrote_it() {
-    let stage = Stage::new();
+    outlives_its_writer(&Stage::new());
+}
+
+fn outlives_its_writer(stage: &Stage) {
     for role in ["use", "read", "delete"] {
         stage.run(role);
     }
@@ -144,7 +168,10 @@ fn a_secret_outlives_the_process_that_wrote_it() {
 
 #[test]
 fn a_killed_writer_leaves_a_whole_secret() {
-    let stage = Stage::new();
+    survives_killed_writers(&Stage::new());
+}
+
+fn survives_killed_writers(stage: &Stage) {
     for round in 0..8 {
         let mut writer = stage.start("write for ever");
         let output = BufReader::new(writer.stdout.take().unwrap());

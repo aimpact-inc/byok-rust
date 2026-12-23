@@ -281,6 +281,11 @@ impl Directory {
         sys::id(&self.0)
     }
 
+    /// The open directory, to ask for its owner and mode, or to make a new name in it durable.
+    pub fn as_file(&self) -> &File {
+        &self.0
+    }
+
     /// Takes an exclusive device lock. Windows requires a regular file for LockFileEx.
     pub fn try_lock(&self) -> Result<DirectoryLock, TryLockError> {
         #[cfg(unix)]

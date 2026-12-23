@@ -23,6 +23,10 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 | `byok-worker` | 每个 session 一个的 worker 进程；还没有真实 agent 的 driver |
 | `byok-device` | 启动 worker，独占 device root 和 Agent home，与 Host 配对、换令牌；还不能收发消息 |
 
+## 在 Linux 上
+
+设备的密钥默认放进系统密钥库，需要装 `libsecret-tools`。没有桌面的服务器要指定一个只有本人能读的文件，见[规格](docs/spec.md#设备的密钥放在哪里)。
+
 ## 开发
 
 ```bash
