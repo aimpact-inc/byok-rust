@@ -42,6 +42,8 @@ const MIN_LOOKS: u32 = 10;
 /// So many looks are enough in any case, because a Host whose timer always comes late seems to be
 /// away before each of them. One that is never late takes less than half as many.
 const MAX_LOOKS: u32 = 100;
+/// So much of the reason why an end was not known at once is kept.
+const WHY_MAX_CHARS: usize = 1024;
 
 /// The pause after so many tries.
 fn pause(tries: u32) -> u64 {
@@ -276,11 +278,22 @@ impl Asker for Nobody {
     }
 }
 
+/// Why an end was not known at once.
+enum Unclear {
+    /// By the one who carried it out.
+    Told(String),
+    /// Whoever looked for the action. The other one can still tell.
+    NobodyTold,
+}
+
 /// What the store keeps of an action.
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     request: Request,
     begun: u64,
+    /// Why its end was not known at once, for whoever looks into a problem. No person or model
+    /// reads it otherwise.
+    unclear: Option<String>,
     state: State,
 }
 
@@ -430,6 +443,7 @@ impl Actions {
         let record = Record {
             request,
             begun,
+            unclear: None,
             state,
         };
         let change = record.change(None, rows).map_err(StoreError::Backend)?;
@@ -452,11 +466,14 @@ impl Actions {
         });
         let outcome = self.within(until, run).await;
         let mut outcome = hidden(credential.as_ref(), outcome);
-        if let Outcome::Unknown { .. } = outcome {
+        let mut unclear = None;
+        if let Outcome::Unknown { why } = &outcome {
+            unclear = Some(Unclear::Told(why.chars().take(WHY_MAX_CHARS).collect()));
             self.log(&record.request, &outcome);
             outcome = self.look(tenant, &record.request).await;
         }
-        Ok(self.learn(tenant, &record.request, &outcome).await?)
+        let request = &record.request;
+        Ok(self.learn(tenant, request, &outcome, unclear).await?)
     }
 
     /// Looks what became of every action whose time has come, in all tenants. One that fails stops
@@ -489,13 +506,17 @@ impl Actions {
     async fn settle(&self, tenant: &TenantId, key: &str) -> Result<(), StoreError> {
         let found = self.load(tenant, key).await?;
         let Record { request, state, .. } = found.ok_or(StoreError::Conflict)?.value;
-        let outcome = match state {
-            State::Open { .. } => self.look(tenant, &request).await,
+        let (outcome, unclear) = match state {
+            State::Open { .. } => {
+                let outcome = self.look(tenant, &request).await;
+                (outcome, Some(Unclear::NobodyTold))
+            }
             // Nobody has to look again, and nothing more is learned.
-            State::Known { .. } => Outcome::Unknown { why: String::new() },
+            State::Known { .. } => (Outcome::Unknown { why: String::new() }, None),
             State::Ended { .. } => return Ok(()),
         };
-        self.learn(tenant, &request, &outcome).await.map(drop)
+        let learned = self.learn(tenant, &request, &outcome, unclear);
+        learned.await.map(drop)
     }
 
     async fn look(&self, tenant: &TenantId, request: &Request) -> Outcome {
@@ -539,15 +560,23 @@ impl Actions {
         tenant: &TenantId,
         request: &Request,
         outcome: &Outcome,
+        unclear: Option<Unclear>,
     ) -> Result<Progress, StoreError> {
         for conflicts in 0..2 * MAX_CONFLICTS {
             let found = self.load(tenant, &request.key).await?;
             let Versioned { revision, value } = found.ok_or(StoreError::Conflict)?;
             let now = self.environment.now();
             let mut failure = None;
+            let told = match &unclear {
+                Some(Unclear::Told(why)) => Some(why),
+                Some(Unclear::NobodyTold) | None => None,
+            };
             let (state, rows) = match value.learn(outcome, now) {
-                State::Ended { ending } => return Ok(Progress::Ended(ending)),
-                state @ State::Open { .. } => (state, Vec::new()),
+                // A look at the same moment can end it before the one who knows why.
+                State::Ended { ending } if told.is_none() || told == value.unclear.as_ref() => {
+                    return Ok(Progress::Ended(ending));
+                }
+                state @ (State::Open { .. } | State::Ended { .. }) => (state, Vec::new()),
                 State::Known { ending, tries, .. } => {
                     let rows = if conflicts < MAX_CONFLICTS {
                         self.asker.ended(tenant, request, &ending).await
@@ -571,7 +600,14 @@ impl Actions {
                     }
                 }
             };
-            let next = Record { state, ..value };
+            let next = Record {
+                unclear: told.cloned().or(value.unclear).or_else(|| {
+                    let is_unclear = unclear.is_some();
+                    is_unclear.then(|| "it was interrupted".into())
+                }),
+                state,
+                ..value
+            };
             let change = next.change(Some(revision), rows);
             let change = change.map_err(StoreError::Backend)?;
             match self.store.commit_action(tenant, change).await {
@@ -717,6 +753,7 @@ mod tests {
                 connection: None,
             },
             begun: BEGUN,
+            unclear: None,
             state,
         };
         let json = |state: &State| serde_json::to_string(state).unwrap();

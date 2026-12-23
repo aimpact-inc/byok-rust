@@ -7,6 +7,7 @@ use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};
 use super::live::Step;
 use super::{App, secret};
+use crate::runs::NotKept;
 use byok_kernel::attempt::{Attempt, Command, Refusal, Report};
 use byok_kernel::run;
 use byok_kernel::{AttemptId, Digest, Executor};
@@ -76,6 +77,19 @@ impl From<RunError> for Unapplied {
             | RunError::IdReused
             | RunError::Store(_) => Self::Stopped(internal(error)),
             RunError::JoinRefused(never) => match never {},
+        }
+    }
+}
+
+impl From<NotKept> for Unapplied {
+    fn from(error: NotKept) -> Self {
+        match error {
+            NotKept::Refused(refusal) => refusal.into(),
+            NotKept::IdReused => Self::Rejected(RefusalReason::StateConflict),
+            NotKept::TooMany => Self::Rejected(RefusalReason::LimitExceeded),
+            // Also for a blob that another device made.
+            NotKept::Blob(_) => Self::Rejected(RefusalReason::NotPermitted),
+            NotKept::Store(error) => Self::Stopped(internal(error)),
         }
     }
 }
@@ -176,6 +190,12 @@ impl App {
                 }
                 return Ok(Received::Progress);
             }
+            Payload::TaskArtifact(artifact) => {
+                let attempt = self.own(device, &envelope).await?;
+                let (tenant, by, id) = (&device.tenant, &device.installation, envelope.id());
+                let kept = self.runs.keep(tenant, &attempt, by, id, artifact).await;
+                return Ok(Received::Report(kept?));
+            }
             Payload::TaskClaim(claim) => Reported {
                 agent: claim.agent_ref.as_ref(),
                 executor: Some(&claim.executor),
@@ -192,8 +212,7 @@ impl App {
             Payload::TaskCancelled(cancelled) => stopped(device, cancelled)?,
             // Nothing decides yet who may send these. The client stops sending a type that got
             // this answer, and keeps its work.
-            Payload::TaskArtifact(_)
-            | Payload::TaskAwaitApproval(_)
+            Payload::TaskAwaitApproval(_)
             | Payload::TaskApprovalResolved(_)
             | Payload::TaskSteerRefused(_)
             | Payload::AgentEgressReliable(_)

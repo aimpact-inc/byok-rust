@@ -1,31 +1,73 @@
 //! Joins what an offer asks for with what this device can run.
 
-use crate::executions::{Declined, Work};
+use crate::blobs::{BlobError, Blobs};
+use crate::executions::{Declined, Refusal, Work};
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
 use crate::workspaces::{Admission, Place};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
+use byok_runtime::pipe;
+use byok_wire::v9::common::BlobRef;
+use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+
+/// A worker takes no longer prompt.
+const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
 
 /// Takes every task that the device can do.
 pub struct TaskAdmission {
     runtimes: Runtimes,
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
+    blobs: Blobs,
 }
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
     /// use of a tool, and a runtime that cannot wait for it takes no task.
-    pub fn new(runtimes: Runtimes, env: BTreeMap<OsString, OsString>, host_approves: bool) -> Self {
+    pub fn new(
+        runtimes: Runtimes,
+        env: BTreeMap<OsString, OsString>,
+        host_approves: bool,
+        blobs: Blobs,
+    ) -> Self {
         Self {
             runtimes,
             env,
             host_approves,
+            blobs,
         }
+    }
+
+    /// Before the claim, so a task without its instruction is offered again, here or elsewhere.
+    async fn fetch(&self, blob: &BlobRef) -> Result<String, Declined> {
+        let bytes = self.blobs.fetch(blob, MOST_INSTRUCTION_BYTES).await;
+        let refused = |code: Option<DeclineCode>, why: String| {
+            let retryable = code.is_none();
+            Declined::Unable(Refusal {
+                reason: format!("the instruction cannot be read: {why}"),
+                code,
+                cause: None,
+                retryable,
+            })
+        };
+        let bytes = bytes.map_err(|error| {
+            let code = match error {
+                BlobError::Unavailable(_) => None,
+                BlobError::Missing => Some(DeclineCode::NotFound),
+                BlobError::TooLong(_) => Some(DeclineCode::LimitExceeded),
+                BlobError::Mismatch => Some(DeclineCode::InvalidRequest),
+            };
+            refused(code, error.to_string())
+        })?;
+        String::from_utf8(bytes).map_err(|_| {
+            let code = Some(DeclineCode::InvalidRequest);
+            refused(code, "it is not text".to_owned())
+        })
     }
 }
 
@@ -53,10 +95,14 @@ impl Admission for TaskAdmission {
         launch.resume = resume;
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let chosen = chosen.await.map_err(Declined::Unable)?;
+        let prompt = match instruction {
+            Instruction::Text(text) => text,
+            Instruction::Blob(blob) => self.fetch(&blob).await?,
+        };
         Ok(Work {
             runtime: chosen.runtime,
             launch: chosen.launch,
-            prompt: instruction,
+            prompt,
             host_approves: self.host_approves,
             time_limit,
         })

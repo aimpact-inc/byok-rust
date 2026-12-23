@@ -5,7 +5,7 @@ mod support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-use byok_host::http::Owner;
+use byok_host::http::{Owner, Source};
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
 use byok_kernel::{InstallationId, Lane};
 use bytes::Bytes;
@@ -797,4 +797,32 @@ async fn no_secret_is_stored_or_printed() {
             .windows(32)
             .any(|part| part == Sha256::digest(&device.token).as_slice())
     );
+}
+
+#[tokio::test]
+async fn one_source_has_few_attempts_in_a_minute() {
+    let host = Host::new();
+    let ask = async |path: &str, source: &str| {
+        let mut request = Request::post(path).body(String::new()).unwrap();
+        let source = Source(source.parse().unwrap());
+        request.extensions_mut().insert(source);
+        host.app.handle(request).await
+    };
+    for (path, allowed) in [("/byok/pair", 10), ("/byok/challenge", 120)] {
+        for number in 0..allowed {
+            // One client can have all of these.
+            let answer = ask(path, &format!("2001:db8::{number:x}")).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        }
+        let refused = ask(path, "2001:db8::ffff").await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "60");
+        let other = ask(path, "2001:db8:0:1::1").await;
+        assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    }
+    let token = ask("/byok/token", "2001:db8::1").await;
+    assert_eq!(token.status(), StatusCode::TOO_MANY_REQUESTS);
+    host.advance(MINUTE);
+    let later = ask("/byok/pair", "2001:db8::1").await;
+    assert_eq!(later.status(), StatusCode::BAD_REQUEST);
 }
