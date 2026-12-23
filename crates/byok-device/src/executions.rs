@@ -623,7 +623,7 @@ async fn run_worker(
     let Session {
         control,
         mut events,
-    } = match open_unless(&*runtime, launch, ended).await {
+    } = match open_unless(&*runtime, launch, ended.clone()).await {
         Ok(session) => session,
         Err(error) => {
             at.give(fail(
@@ -645,6 +645,10 @@ async fn run_worker(
         usage: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
+    // The session opened too late. The agent must not begin, because that costs money.
+    if *ended.borrow() {
+        return;
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.

@@ -73,6 +73,8 @@ struct Plan {
     start_unproven: bool,
     /// The answer to every steer.
     refusal: Option<ControlError>,
+    /// The session opens only when its execution has its report.
+    slow_start: bool,
     /// The call that panics.
     panic: Option<&'static str>,
 }
@@ -85,6 +87,8 @@ struct Script {
     log: Mutex<Vec<String>>,
     plan: Plan,
     proofs: AtomicUsize,
+    /// Each one lets the runtime open one session.
+    opens: Semaphore,
     /// Each one lets the runtime answer one steer.
     answers: Semaphore,
     events: Mutex<Option<mpsc::Sender<Event>>>,
@@ -186,6 +190,9 @@ impl Runtime for Seams {
             self.0.note("not started");
             return Err(StillRunning("scripted".into()).into());
         }
+        if self.0.plan.slow_start {
+            self.0.opens.acquire().await.unwrap().forget();
+        }
         let (sender, events) = mpsc::channel(1);
         *self.0.events.lock().unwrap() = Some(sender);
         Ok(Session {
@@ -202,6 +209,7 @@ impl Control for Seams {
     }
 
     async fn prompt(&self, _text: String) -> Result<(), ControlError> {
+        self.0.enter("prompt");
         Ok(())
     }
 
@@ -283,6 +291,7 @@ impl Device {
             log: Mutex::default(),
             plan,
             proofs: AtomicUsize::new(0),
+            opens: Semaphore::new(0),
             answers: Semaphore::new(0),
             events: Mutex::default(),
             unacknowledged: Mutex::default(),
@@ -471,6 +480,23 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
         device.script.until("released").await;
         assert_eq!(device.script.log()[1], "completed");
     }
+}
+
+/// The start has not seen the cancellation. Its session is closed, and the agent never begins.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
+    let plan = Plan {
+        slow_start: true,
+        panic: Some("prompt"),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    device.claim().await;
+    device.executions.cancel(&attempt()).await.unwrap();
+    device.script.opens.add_permits(1);
+    device.script.until("released").await;
+    assert_eq!(device.script.log(), ["proven", "cancelled", "released"]);
+    assert!(device.restart.borrow().is_empty());
 }
 
 // --- Reports ------------------------------------------------------------------------------------
