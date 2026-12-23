@@ -539,9 +539,10 @@ impl Link {
                     None => Err(PipeError::Unexpected("there is no tool gate")),
                 },
                 ToDevice::Failed(reason) => break reason,
-                ToDevice::Runtimes(_) | ToDevice::Opened(_) | ToDevice::Refused(_) => {
-                    Err(PipeError::Unexpected("the session is already open"))
-                }
+                ToDevice::Runtimes(_)
+                | ToDevice::Found(_)
+                | ToDevice::Opened(_)
+                | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };
             if let Err(error) = taken {
                 break error.to_string();
