@@ -247,8 +247,8 @@ impl Executions {
             journal,
             workspaces,
             outbox,
-            tasks: Mutex::default(),
-            task_ended: Notify::new(),
+            parts: Mutex::default(),
+            part_ended: Notify::new(),
             stops: watch::Sender::new(false),
             trouble: watch::Sender::default(),
         });
@@ -259,9 +259,9 @@ impl Executions {
         Ok(Self(shared))
     }
 
-    /// Ends the work of every execution, because the device stops. When it returns, no worker is left
-    /// but those of [`Homes::restart_needed`], and the outbox has the reports. It waits for a worker
-    /// that is not proven ended yet, so limit the time.
+    /// Ends the work of every execution, because the device stops. When it returns, no worker is
+    /// left but those of [`Homes::restart_needed`], not even one that an admission asked, and the
+    /// outbox has the reports. It waits for a worker that is not proven ended yet, so limit the time.
     ///
     /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
     /// in the journal for the next start.
@@ -269,10 +269,10 @@ impl Executions {
         let shared = &self.0;
         shared.stops.send_replace(true);
         loop {
-            let mut ended = pin!(shared.task_ended.notified());
+            let mut ended = pin!(shared.part_ended.notified());
             ended.as_mut().enable();
-            let is_stuck = |attempt| shared.homes.restart().is_stuck(attempt);
-            if lock(&shared.tasks).keys().all(is_stuck) {
+            let is_stuck = |attempt: &AttemptId| shared.homes.restart().is_stuck(attempt);
+            if lock(&shared.parts).are_over(is_stuck) {
                 return;
             }
             ended.await;
@@ -406,15 +406,47 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
     let _ = is_true.wait_for(|is_true| *is_true).await;
 }
 
+/// What of the executions runs, or can still start something.
+#[derive(Default)]
+struct Parts {
+    /// At most one for an execution. It removes itself under the lock, when nothing waits.
+    tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
+    /// How many admissions go on. The task of an execution does not wait for its own.
+    admissions: usize,
+}
+
+impl Parts {
+    /// A stuck execution ends only with this process.
+    fn are_over(&self, is_stuck: impl Fn(&AttemptId) -> bool) -> bool {
+        self.tasks.keys().all(is_stuck) && self.admissions == 0
+    }
+}
+
+/// Counts an admission until it is dropped, also by a panic.
+struct Admitting(Arc<Shared>);
+
+impl Admitting {
+    fn new(shared: &Arc<Shared>) -> Self {
+        lock(&shared.parts).admissions += 1;
+        Self(shared.clone())
+    }
+}
+
+impl Drop for Admitting {
+    fn drop(&mut self) {
+        lock(&self.0.parts).admissions -= 1;
+        self.0.part_ended.notify_waiters();
+    }
+}
+
 struct Shared {
     /// Keeps the lock of the device for as long as a worker may live.
     homes: Homes,
     journal: Arc<dyn Journal>,
     workspaces: Arc<dyn Workspaces>,
     outbox: Arc<dyn Outbox>,
-    /// At most one task for an execution. It removes itself under this lock, when nothing waits.
-    tasks: Mutex<BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>>,
-    task_ended: Notify,
+    parts: Mutex<Parts>,
+    part_ended: Notify,
     /// Becomes `true` once, in [`Executions::stop`].
     stops: watch::Sender<bool>,
     trouble: watch::Sender<String>,
@@ -424,12 +456,12 @@ impl Shared {
     /// The queue has no bound of its own: a worker gives few facts, and everything else waits for
     /// an answer.
     fn give(self: &Arc<Self>, attempt: &AttemptId, given: Given) {
-        let mut tasks = lock(&self.tasks);
+        let mut parts = lock(&self.parts);
         let begins = matches!(given.input, Input::Offer(_) | Input::Admitted(_));
         if begins && *self.stops.borrow() {
             return;
         }
-        let task = tasks.entry(attempt.clone()).or_insert_with(|| {
+        let task = parts.tasks.entry(attempt.clone()).or_insert_with(|| {
             let (task, inputs) = mpsc::unbounded_channel();
             let at = At {
                 shared: self.clone(),
@@ -473,7 +505,7 @@ impl At {
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
-        self.shared.task_ended.notify_waiters();
+        self.shared.part_ended.notify_waiters();
     }
 
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
@@ -511,22 +543,23 @@ impl At {
             let is_working = task.work.is_some() || task.worker.is_some();
             let given = tokio::select! {
                 biased;
+                // First, because it can be the end of the work.
+                given = inputs.recv() => match given {
+                    Some(given) => given,
+                    None => return,
+                },
                 () = until(&mut stops), if is_working && !is_told => {
                     is_told = true;
                     // An agent that was started may have done something.
                     fail("the device was stopped", task.worker.is_none())
                 }
-                given = inputs.recv() => match given {
-                    Some(given) => given,
-                    None => return,
-                },
             };
             task.take(given).await;
             if task.work.is_none() && task.worker.is_none() {
-                let mut tasks = lock(&task.at.shared.tasks);
+                let mut parts = lock(&task.at.shared.parts);
                 if inputs.is_empty() {
-                    tasks.remove(&task.at.attempt);
-                    task.at.shared.task_ended.notify_waiters();
+                    parts.tasks.remove(&task.at.attempt);
+                    task.at.shared.part_ended.notify_waiters();
                     return;
                 }
             }
@@ -609,7 +642,12 @@ impl Task {
                     let Entry {
                         execution, offer, ..
                     } = self.stored();
-                    at.spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
+                    let admission = admit(at.clone(), execution.offer().clone(), offer.clone());
+                    let admitting = Admitting::new(shared);
+                    at.spawn(async move {
+                        admission.await;
+                        drop(admitting);
+                    });
                 }
                 Effect::Send(message) => {
                     let stored = self.stored();

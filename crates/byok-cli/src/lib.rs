@@ -51,8 +51,8 @@ enum Action {
     Pair(pairing::Pair),
     /// Shows the pairing that this device has. Does not ask the Host
     Status,
-    /// Takes tasks from the Host and runs them, until it gets SIGINT or SIGTERM. The agents get the
-    /// environment of this command
+    /// Takes tasks from the Host and runs them, until it gets SIGINT, SIGTERM or SIGHUP. The agents
+    /// get the environment of this command
     Run(run::Run),
     /// The model services for an agent that has no configuration of its own, such as the built-in Pi.
     /// Stop `byok run` before you change one
