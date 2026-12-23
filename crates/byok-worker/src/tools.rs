@@ -9,9 +9,10 @@
 //! with a [`ToolGate`](byok_runtime::ToolGate), which whoever calls [`Tools::call`] asks before
 //! every call. Then each command is a decision of the Host.
 //!
-//! When a command ends, is cancelled or runs out of time, its whole process tree ends before the
-//! call returns. When this process dies, the owner of its tree ends the command, see
-//! [`byok_platform::process_tree`] for what can escape on each system.
+//! When a command is cancelled or runs out of time, its whole process tree ends before the call
+//! returns. What an ordinary command leaves in the background goes on until [`Tools::close`]. When
+//! this process dies, the owner of its tree ends all of it, see [`byok_platform::process_tree`] for
+//! what can escape on each system.
 //!
 //! What a model sees is the same as in Pi, byte for byte, except for what `docs/architecture.md`
 //! lists. `definitions.json` and the cases in `tests/pi_golden` come from there.
@@ -37,7 +38,7 @@ use std::ffi::OsString;
 use std::future::{Future, pending};
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
 use tokio::sync::watch;
@@ -326,15 +327,24 @@ impl Tools {
             return Err(StillRunning("a tool call has not come to an end".into()));
         }
         let session = self.0.clone();
+        // All at once: on Linux an orphan that several trees can have created is only ended when all
+        // of them are to end.
         let ended = spawn_blocking(move || {
-            let mut result = Ok(());
-            lock(&session.leftovers).retain_mut(|leftover| {
-                let ended = leftover.end();
-                let left = ended.is_err();
-                result = std::mem::replace(&mut result, Ok(())).and(ended);
-                left
+            let mut leftovers = lock(&session.leftovers);
+            let ended: Vec<Result<(), String>> = std::thread::scope(|scope| {
+                let ending: Vec<_> = leftovers
+                    .iter_mut()
+                    .map(|left| scope.spawn(|| left.end(|_, _| {})))
+                    .collect();
+                let broken = |_| Err("ending a command broke down".into());
+                let ended = ending.into_iter();
+                ended
+                    .map(|thread| thread.join().unwrap_or_else(broken))
+                    .collect()
             });
-            result
+            let mut left = ended.iter().map(Result::is_err);
+            leftovers.retain(|_| left.next().unwrap_or(true));
+            ended.into_iter().collect()
         });
         match ended.await {
             Ok(result) => result.map_err(StillRunning),
@@ -375,28 +385,20 @@ impl fmt::Display for Why {
 
 /// Tells the thread of a call to stop.
 #[derive(Debug, Default)]
-struct Stop {
-    why: Mutex<Option<Why>>,
-    changed: Condvar,
-}
+struct Stop(Mutex<Option<Why>>);
 
 impl Stop {
     fn now(&self, why: Why) {
-        lock(&self.why).get_or_insert(why);
-        self.changed.notify_all();
+        lock(&self.0).get_or_insert(why);
     }
 
-    fn wait(&self, time: Duration) -> Option<Why> {
-        let why = self
-            .changed
-            .wait_timeout_while(lock(&self.why), time, |why| why.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        *why.0
+    fn why(&self) -> Option<Why> {
+        *lock(&self.0)
     }
 
     /// For a call that has changed nothing yet.
     fn check(&self) -> Result<(), String> {
-        lock(&self.why).map_or(Ok(()), |why| Err(why.to_string()))
+        self.why().map_or(Ok(()), |why| Err(why.to_string()))
     }
 }
 

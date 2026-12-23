@@ -8,6 +8,9 @@ use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::Launch;
 use byok_worker::tools::Tools;
 use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,8 +64,30 @@ pub fn enter() {
             let tools = Tools::open(&launch(&stage), trees, None).unwrap();
             stage.appear(&role);
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let arguments = json!({ "command": run_actor("parent") });
-            runtime.block_on(tools.call("bash", arguments, std::future::pending()));
+            for command in [
+                format!("{} >/dev/null 2>&1 &", run_actor("server")),
+                run_actor("parent"),
+            ] {
+                let arguments = json!({ "command": command });
+                runtime.block_on(tools.call("bash", arguments, std::future::pending()));
+            }
+        }
+        "server" => {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            fs::write(stage.path("address"), address).unwrap();
+            stage.appear(&role);
+            for connection in listener.incoming() {
+                write!(connection.unwrap(), "the server says hello").unwrap();
+            }
+        }
+        "client" => {
+            stage.until("the server is up", || stage.is_up("server"));
+            let address = fs::read_to_string(stage.path("address")).unwrap();
+            let mut text = String::new();
+            let mut connection = TcpStream::connect(address).unwrap();
+            connection.read_to_string(&mut text).unwrap();
+            println!("{text}");
         }
         "parent" | "starter" => {
             stage.appear(&role);

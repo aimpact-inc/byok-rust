@@ -1,14 +1,14 @@
 use super::text::{Cut, Decoder, Limit, MAX_BYTES, MAX_LINES, size, tail};
 use super::{Answer, Call, Session, Stop, Why, lock};
 use byok_platform::directory::Directory;
+use byok_platform::output::{Output as Pipes, Stream};
 use byok_platform::process_tree::OwnedTree;
 use byok_platform::shell;
 use serde::Deserialize;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::thread::{JoinHandle, sleep};
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
@@ -17,6 +17,9 @@ const END_WITHIN: Duration = Duration::from_secs(10);
 const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// What runs on after the shell, as the reader of a pipe, may write until it pauses this long.
 const PAUSE: Duration = Duration::from_millis(100);
+/// How many commands may leave processes behind. Each of them costs a record and a part of every look
+/// at the process table.
+const MOST_LEFT: usize = 32;
 /// How much of the end of the output is held.
 const HELD: usize = 2 * MAX_BYTES;
 /// A command that never stops writing must not fill the disk.
@@ -34,6 +37,7 @@ pub(super) struct Bash {
 /// answer.
 struct Output {
     scratch: PathBuf,
+    decoders: [Decoder; 2],
     /// The bytes, until there is a file for them.
     early: Vec<u8>,
     saved: Option<Result<Saved, String>>,
@@ -74,6 +78,7 @@ impl Output {
     fn new(scratch: PathBuf) -> Self {
         Self {
             scratch,
+            decoders: Default::default(),
             early: Vec::new(),
             saved: None,
             text: String::new(),
@@ -88,6 +93,19 @@ impl Output {
 
     fn lines(&self) -> usize {
         self.ends + usize::from(self.last_line > 0)
+    }
+
+    fn read(&mut self, stream: Stream, bytes: &[u8]) {
+        let text = self.decoders[stream as usize].push(bytes);
+        self.push(bytes, &text);
+    }
+
+    /// Nothing comes any more, so half a character stays one.
+    fn finish(&mut self) {
+        for stream in 0..self.decoders.len() {
+            let text = self.decoders[stream].finish();
+            self.push(b"", text);
+        }
     }
 
     fn push(&mut self, bytes: &[u8], text: &str) {
@@ -172,56 +190,77 @@ impl Output {
     }
 }
 
-/// A command that is not proven ended.
+/// What a command has left: processes that run on in the background, or that could not be ended.
 pub(super) struct Leftover {
     tree: OwnedTree,
-    readers: Vec<JoinHandle<()>>,
+    pipes: Pipes,
 }
 
 impl Leftover {
-    fn drained(&self) -> bool {
-        self.readers.iter().all(JoinHandle::is_finished)
+    /// Whether nothing of it runs any more. This kills nothing.
+    pub(super) fn is_gone(&mut self) -> bool {
+        self.tree.is_gone() && self.drain(Duration::ZERO, |_, _| {}).is_ok()
     }
 
-    /// A process that holds the output still runs, even if the tree does not know it.
-    pub(super) fn end(&mut self) -> Result<(), String> {
+    pub(super) fn end(&mut self, got: impl FnMut(Stream, &[u8])) -> Result<(), String> {
         self.tree
             .end(END_WITHIN)
             .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + DRAIN_WITHIN;
-        while !self.drained() {
-            if Instant::now() >= deadline {
+        self.drain(DRAIN_WITHIN, got)
+    }
+
+    /// A process that holds the output still runs, even if the tree does not know it.
+    fn drain(
+        &mut self,
+        within: Duration,
+        mut got: impl FnMut(Stream, &[u8]),
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + within;
+        while !self.pipes.has_ended() {
+            let read = self.pipes.read(POLL.min(within), &mut got);
+            read.map_err(|error| error.to_string())?;
+            if Instant::now() >= deadline && !self.pipes.has_ended() {
                 return Err("something still holds the output of a command".into());
             }
-            sleep(Duration::from_millis(1));
         }
         Ok(())
     }
+}
 
-    fn read(
-        &mut self,
-        mut stream: impl Read + Send + 'static,
-        output: &Arc<Mutex<Output>>,
-    ) -> io::Result<()> {
-        let output = output.clone();
-        let read = move || {
-            let mut decoder = Decoder::default();
-            let mut piece = vec![0; 64 * 1024];
-            loop {
-                match stream.read(&mut piece) {
-                    Ok(length @ 1..) => {
-                        let bytes = &piece[..length];
-                        lock(&output).push(bytes, &decoder.push(bytes));
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Ok(0) | Err(_) => break,
-                }
+impl Session {
+    /// What a command leaves behind goes on, as a server does that is started in one call and asked
+    /// in the next one. It ends with the session.
+    fn keep(&self, mut left: Leftover) -> Result<(), String> {
+        if left.is_gone() {
+            return Ok(());
+        }
+        {
+            let mut leftovers = lock(&self.leftovers);
+            if leftovers.len() < MOST_LEFT {
+                leftovers.push(left);
+                return Ok(());
             }
-            lock(&output).push(b"", decoder.finish());
-        };
-        let thread = std::thread::Builder::new().name("byok-output".into());
-        self.readers.push(thread.spawn(read)?);
-        Ok(())
+        }
+        // An ordinary command may take a moment to be gone.
+        let deadline = Instant::now() + PAUSE;
+        while Instant::now() < deadline {
+            if left.is_gone() {
+                return Ok(());
+            }
+            sleep(POLL);
+        }
+        self.end(left, |_, _| {})?;
+        Err(format!(
+            "The background processes of this command were ended, because those of {MOST_LEFT} \
+             earlier commands still run. End some of them first."
+        ))
+    }
+
+    fn end(&self, mut left: Leftover, got: impl FnMut(Stream, &[u8])) -> Result<(), String> {
+        left.end(got).map_err(|error| {
+            lock(&self.leftovers).push(left);
+            format!("Processes of this command may still run: {error}.")
+        })
     }
 }
 
@@ -261,25 +300,23 @@ impl Call for Bash {
                 cwd.display()
             ));
         }
-        let failed = |error: io::Error| error.to_string();
-        let root = shell::bash(&self.command, session.env.clone(), cwd.clone()).map_err(failed)?;
+        lock(&session.leftovers).retain_mut(|left| !left.is_gone());
+        let root = shell::bash(&self.command, session.env.clone(), cwd.clone())
+            .map_err(|error| error.to_string())?;
         let (tree, pipes) = session
             .trees
             .spawn(root)
             .map_err(|error| error.to_string())?;
         drop(pipes.stdin);
-        let output = Arc::new(Mutex::new(Output::new(session.scratch.clone())));
+        let mut output = Output::new(session.scratch.clone());
         let mut running = Leftover {
             tree,
-            readers: Vec::new(),
+            pipes: Pipes::new(pipes.stdout, pipes.stderr),
         };
-        running
-            .read(pipes.stdout, &output)
-            .and_then(|()| running.read(pipes.stderr, &output))
-            .map_err(failed)?;
 
         let start = Instant::now();
         let mut exit = None;
+        let mut quiet = false;
         let stopped = loop {
             if exit.is_none() {
                 match running.tree.try_wait() {
@@ -290,17 +327,31 @@ impl Call for Bash {
                 }
             }
             if let Some((_, at)) = exit
-                && (running.drained() || at.max(lock(&output).written).elapsed() >= PAUSE)
+                && (running.pipes.has_ended() || quiet && at.max(output.written).elapsed() >= PAUSE)
             {
                 break None;
             }
-            if let Some(why) = stop.wait(POLL) {
+            if let Some(why) = stop.why() {
                 break Some(self.stopped(why) + &self.after_exit(why, exit, start));
             }
+            match running
+                .pipes
+                .read(POLL, |stream, bytes| output.read(stream, bytes))
+            {
+                Ok(any) => quiet = !any,
+                Err(error) => break Some(format!("The output cannot be read: {error}")),
+            }
         };
-        let ended = running.end();
+        let left = if stopped.is_some() {
+            session.end(running, |stream, bytes| output.read(stream, bytes))
+        } else {
+            // As in Pi: whoever writes later finds a broken pipe.
+            running.pipes.close();
+            session.keep(running)
+        };
+        output.finish();
         let mut failed = stopped.is_some();
-        let mut text = lock(&output).text(if failed { "" } else { "(no output)" });
+        let mut text = output.text(if failed { "" } else { "(no output)" });
         let mut add = |status: &str| {
             if !text.is_empty() {
                 text.push_str("\n\n");
@@ -315,12 +366,9 @@ impl Call for Bash {
             }
             (None, _) => {}
         }
-        if let Err(error) = ended {
+        if let Err(problem) = left {
             failed = true;
-            add(&format!(
-                "Processes of this command may still run: {error}."
-            ));
-            lock(&session.leftovers).push(running);
+            add(&problem);
         }
         Ok(Answer {
             failed,

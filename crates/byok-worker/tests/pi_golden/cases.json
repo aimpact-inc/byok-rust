@@ -1336,6 +1336,20 @@
     {
       "tool": "bash",
       "arguments": {
+        "command": "(sleep 1; /bin/echo late 2>c && echo open >b || echo closed >b) & echo a"
+      },
+      "files": {},
+      "failed": false,
+      "text": "a\n",
+      "next": {
+        "command": "until [ -s b ]; do sleep 0.1; done; cat b",
+        "failed": false,
+        "text": "closed\n"
+      }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
         "command": "echo a",
         "timeout": 0
       },

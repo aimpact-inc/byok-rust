@@ -100,9 +100,9 @@ impl Scene {
         call
     }
 
-    /// The call has returned, so nothing may be left. Only Windows releases a lock later.
-    fn assert_gone(&self) {
-        let gone = || self.stage.is_dead("parent") && self.stage.is_dead("child");
+    /// The proof was given, so nothing may be left. Only Windows releases a lock later.
+    fn assert_gone(&self, actors: &[&str]) {
+        let gone = || actors.iter().all(|actor| self.stage.is_dead(actor));
         if cfg!(windows) {
             self.stage.until("the processes are gone", gone);
         }
@@ -231,6 +231,13 @@ async fn every_answer_is_the_one_of_pi() {
             expected["after"] = content.clone();
             found["after"] = fs::read_to_string(stage.path(path)).ok().into();
         }
+        if let Some(next) = case.get("next") {
+            let command = json!({ "command": next["command"] });
+            let answer = tools.call(name, command, pending()).await;
+            found["next"] = json!([answer.failed, answer.text]);
+            expected["next"] = json!([next["failed"], next["text"]]);
+        }
+        tools.close().await.unwrap();
         if found != expected {
             let arguments = &case["arguments"];
             different.push(format!(
@@ -483,20 +490,61 @@ async fn a_command_gets_the_environment_of_the_launch_without_a_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_command_tells_its_output_and_status_and_leaves_nothing_behind() {
+async fn a_server_that_a_command_leaves_behind_answers_the_next_one_until_the_end() {
     let scene = scene();
-    // Its child runs on and holds the output open.
-    let text = scene
-        .ok("bash", json!({ "command": run_actor("starter") }))
-        .await;
-    assert!(text.contains("the starter is done"), "{text}");
-    if cfg!(windows) {
-        scene
-            .stage
-            .until("the child is gone", || scene.stage.is_dead("child"));
-    }
-    assert!(scene.stage.is_dead("child"));
+    let server = format!("{} >server.log 2>&1 &", run_actor("server"));
+    scene.ok("bash", json!({ "command": server })).await;
+    // Cancelling another call does not touch it.
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let call = scene.start(
+        async {
+            let _ = cancelled.await;
+        },
+        None,
+    );
+    cancel.send(()).unwrap();
+    call.await.unwrap();
+    scene.assert_gone(&["parent", "child"]);
+    let client = json!({ "command": run_actor("client") });
+    let text = scene.ok("bash", client).await;
+    assert!(text.contains("the server says hello"), "{text}");
+    assert!(!scene.stage.is_dead("server"));
 
+    scene.tools.close().await.unwrap();
+    scene.assert_gone(&["server"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_so_many_commands_leave_processes_behind() {
+    let scene = scene();
+    // The next call finds that these have ended.
+    scene.ok("bash", json!({ "command": "sleep 0.3 &" })).await;
+    let sleeping = json!({ "command": "sleep 250 & echo started" });
+    let mut left = 0;
+    let text = loop {
+        let answer = scene.call("bash", sleeping.clone()).await;
+        if answer.failed {
+            break answer.text;
+        }
+        left += 1;
+        assert!(left <= 32);
+    };
+    assert_eq!(left, 32, "{text}");
+    assert!(text.starts_with("started\n\n\nThe background processes of this command were ended"));
+    // Other commands still work.
+    scene.ok("bash", json!({ "command": "echo a" })).await;
+    if cfg!(unix) {
+        let records = fs::read_dir(scene.stage.path("records")).unwrap();
+        let paths = records.map(|entry| entry.unwrap().path());
+        let trees = paths.filter(|path| path.extension() == Some("tree".as_ref()));
+        assert_eq!(trees.count(), 32);
+    }
+    scene.tools.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_command_line_arrives_whole() {
+    let scene = scene();
     // Windows cuts such a line without a word when it is an argument.
     let command = format!("printf %s '{}' | wc -c", "x".repeat(20_000));
     let text = scene.ok("bash", json!({ "command": command })).await;
@@ -518,7 +566,7 @@ async fn a_command_that_runs_out_of_time_ends_with_its_tree() {
     let scene = scene();
     // Long enough for the actors to start on a busy machine, or `start` fails.
     let answer = scene.start(pending(), Some(30)).await.unwrap();
-    scene.assert_gone();
+    scene.assert_gone(&["parent", "child"]);
     assert!(answer.failed && answer.text.contains("timed out after 30 seconds"));
 }
 
@@ -532,7 +580,7 @@ async fn a_cancelled_command_ends_with_its_tree() {
     let call = scene.start(cancelled, None);
     cancel.send(()).unwrap();
     let answer = call.await.unwrap();
-    scene.assert_gone();
+    scene.assert_gone(&["parent", "child"]);
     assert!(answer.failed && answer.text.ends_with("Command aborted"));
 
     // A call that is cancelled before it starts does nothing.
@@ -549,7 +597,7 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
     scene.tools.close().await.unwrap();
-    scene.assert_gone();
+    scene.assert_gone(&["parent", "child"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -558,7 +606,7 @@ async fn closing_ends_every_command_and_refuses_the_next_call() {
     let call = scene.start(pending(), None);
     let start = Instant::now();
     scene.tools.close().await.unwrap();
-    scene.assert_gone();
+    scene.assert_gone(&["parent", "child"]);
     assert!(start.elapsed() < Duration::from_secs(60));
     assert!(call.await.unwrap().failed);
     let text = scene

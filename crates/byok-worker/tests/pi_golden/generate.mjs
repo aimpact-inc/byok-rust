@@ -129,6 +129,12 @@ const cases = [
   ['bash', { command: 'echo a; sleep 30', timeout: 1.5 }, {}],
   ['bash', { command: 'sleep 30', timeout: 1 }, {}],
   ['bash', { command: 'echo a', timeout: '30' }, {}],
+  // The background process holds the output, runs on after the answer and cannot write any more.
+  // The second command looks at it.
+  ['bash', {
+    command: '(sleep 1; /bin/echo late 2>c && echo open >b || echo closed >b) & echo a',
+    next: 'until [ -s b ]; do sleep 0.1; done; cat b',
+  }, {}],
   ['bash', { command: 'echo a', timeout: 0 }, {}],
   ['bash', { command: 'echo a', timeout: 2147484 }, {}],
 ];
@@ -152,7 +158,7 @@ async function definitions(cwd) {
   ];
 }
 
-async function run([name, args, files, only], stage) {
+async function run([name, { next, ...args }, files, only], stage) {
   if (homedir() !== stage) throw new Error('this is not the home directory of the case');
   const { validateToolArguments } = await import(
     path.join(realpathSync(path.join(installed, '..', 'pi-ai')), 'dist/utils/validation.js'));
@@ -172,6 +178,10 @@ async function run([name, args, files, only], stage) {
     const result = await tool.execute('1', validateToolArguments(tool, call));
     entry.failed = result.isError ?? false;
     entry.text = short(outOfStage(result.content[0].text));
+    if (next !== undefined) {
+      const second = await tool.execute('2', { command: next });
+      entry.next = { command: next, failed: second.isError ?? false, text: second.content[0].text };
+    }
     const image = result.content[1];
     if (image !== undefined) entry.image = image.mimeType;
   } catch (error) {
