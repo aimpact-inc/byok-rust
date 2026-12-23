@@ -300,6 +300,7 @@ impl Runtime for WorkerRuntime {
             provider_key,
             mcp_servers,
             tool_gate,
+            file_scope,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -320,6 +321,7 @@ impl Runtime for WorkerRuntime {
             resume,
             mcp_servers,
             tool_gate: tool_gate.is_some(),
+            file_scope,
             provider_key: provider_key.is_some(),
         };
         let opened = tokio::select! {

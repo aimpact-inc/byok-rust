@@ -138,6 +138,7 @@ impl TaskOutbox {
     fn payload(
         &self,
         execution: &Execution,
+        report: &Report,
         stored: &Stored,
         turn: Option<&Turn>,
         code: Option<&DeclineCode>,
@@ -166,8 +167,8 @@ impl TaskOutbox {
                 evidence: evidence.clone(),
             }))
         };
-        match execution.report() {
-            Some(Report::Completed { .. }) => {
+        match report {
+            Report::Completed { .. } => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -185,21 +186,20 @@ impl TaskOutbox {
                 };
                 Complete::Plain(complete).into()
             }
-            Some(Report::Failed { reason, retryable }) => failed(reason, *retryable, None),
-            Some(Report::Interrupted) => {
+            Report::Failed { reason, retryable } => failed(reason, *retryable, None),
+            Report::Interrupted => {
                 let recovery = Recovery {
                     kind: RecoveryKind::DaemonInterrupted,
                     offer_id: stored.id.clone(),
                 };
                 failed(INTERRUPTED, false, Some(recovery))
             }
-            Some(Report::Declined { reason, retryable }) => {
+            Report::Declined { reason, retryable } => {
                 // A fault of the seal is its own code.
                 let code = code.cloned().or_else(|| closed_decline(reason));
                 decline(reason, *retryable, code, evidence.agent_ref).into()
             }
-            Some(Report::Cancelled) => cancelled(executor, usage, evidence.agent_ref).into(),
-            None => unreachable!("only a report is encoded"),
+            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
         }
     }
 
@@ -257,15 +257,18 @@ impl Outbox for TaskOutbox {
         code: Option<&DeclineCode>,
     ) -> Result<String, Unsealable> {
         let stored = Stored::read(offer);
-        let payload = self.payload(execution, &stored, turn, code);
-        let payload = protect(execution.offer(), payload)?;
+        let Some(report) = execution.report() else {
+            unreachable!("only a report is encoded")
+        };
+        let payload = self.payload(execution, report, &stored, turn, code);
+        let payload = protect(execution.offer(), report, payload)?;
         let id = uuid::Uuid::new_v4().to_string();
         let task = execution.offer().attempt.as_str().to_owned();
-        let report = frame(id, Some(task), &payload);
-        if report.len() + AROUND_MESSAGE > MessagesSendRequest::MAX_BODY {
+        let message = frame(id, Some(task), &payload);
+        if message.len() + AROUND_MESSAGE > MessagesSendRequest::MAX_BODY {
             return Err(Unsealable::TooLong);
         }
-        Ok(report)
+        Ok(message)
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
@@ -339,21 +342,17 @@ impl Outbox for TaskOutbox {
 ///
 /// Progress and approvals need no such place yet. They come from a worker, and none starts without
 /// the keys.
-fn protect(offer: &device::Offer, payload: Payload) -> Result<Payload, Unsealable> {
-    let is_closed = match &payload {
-        Payload::TaskFail(fail) => match &**fail {
-            Fail::Plain(fail) => {
-                [INTERRUPTED, SEALED_KEY_UNAVAILABLE].contains(&fail.reason.as_str())
-            }
-            Fail::Sealed(_) => true,
-        },
-        Payload::TaskDecline(decline) => match &**decline {
-            Decline::Plain(decline) => closed_decline(decline.reason.as_str()).is_some(),
-            Decline::Sealed(_) => true,
-        },
-        // It has no reason.
-        Payload::TaskCancelled(_) => true,
-        _ => false,
+fn protect(
+    offer: &device::Offer,
+    report: &Report,
+    payload: Payload,
+) -> Result<Payload, Unsealable> {
+    let is_closed = match report {
+        Report::Completed { .. } => false,
+        Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
+        Report::Declined { reason, .. } => closed_decline(reason).is_some(),
+        // They have no reason of their own.
+        Report::Cancelled | Report::Interrupted => true,
     };
     if offer.seals_output && !is_closed {
         return Err(Unsealable::Key);
@@ -458,70 +457,67 @@ fn summary(call: &ToolCall) -> String {
 }
 
 /// What takes the place of a report that the Host will never take: the same outcome where it needs
-/// no content, or else a failure. A failure is not retryable, because the agent has worked.
+/// no content, or else a failure. That is not retryable, because the agent has worked.
 /// `None` when the refused one says no more than that already.
 ///
 /// TypeScript does it only for a sealed report whose ciphertext lies in a blob
 /// (`sealed-task.ts:470`), and the Host never hears of the end of any other task.
 fn bare(refused: Payload) -> Option<Payload> {
-    let failed = |executor, agent_ref, reason: &str| {
+    let failed = |executor, agent_ref, reason: &str, retryable| {
         Payload::from(Fail::Plain(PlainFail {
             recovery: None,
             executor,
             reason: FailureReason::new(reason),
-            retryable: Some(false),
+            retryable: Some(retryable),
             failure: Some(failure(None)),
             usage: None,
             prepared_observation: None,
             evidence: evidence(agent_ref),
         }))
     };
-    match refused {
-        Payload::TaskComplete(complete) => Some(match *complete {
-            Complete::Plain(it) => failed(Some(it.executor), it.evidence.agent_ref, REPORT_REFUSED),
-            Complete::Sealed(it) => failed(
-                Some(it.executor),
-                it.evidence.agent_ref,
-                SEALED_KEY_UNAVAILABLE,
-            ),
-        }),
-        Payload::TaskFail(fail) => match *fail {
+    if let Payload::TaskComplete(refused) = refused {
+        let (executor, evidence, reason) = match *refused {
+            Complete::Plain(it) => (it.executor, it.evidence, REPORT_REFUSED),
+            Complete::Sealed(it) => (it.executor, it.evidence, SEALED_KEY_UNAVAILABLE),
+        };
+        Some(failed(Some(executor), evidence.agent_ref, reason, false))
+    } else if let Payload::TaskFail(refused) = refused {
+        let (executor, evidence, reason, retryable) = match *refused {
             Fail::Plain(it) => {
                 let known = [REPORT_REFUSED, SEALED_KEY_UNAVAILABLE, INTERRUPTED];
-                let is_bare = known.contains(&it.reason.as_str());
-                (!is_bare).then(|| failed(it.executor, it.evidence.agent_ref, REPORT_REFUSED))
+                if known.contains(&it.reason.as_str()) {
+                    return None;
+                }
+                (it.executor, it.evidence, REPORT_REFUSED, it.retryable)
             }
-            Fail::Sealed(it) => Some(failed(
-                it.executor,
-                it.evidence.agent_ref,
-                SEALED_KEY_UNAVAILABLE,
-            )),
-        },
-        Payload::TaskDecline(refused) => match *refused {
+            Fail::Sealed(it) => (it.executor, it.evidence, SEALED_KEY_UNAVAILABLE, None),
+        };
+        let retryable = retryable == Some(true);
+        Some(failed(executor, evidence.agent_ref, reason, retryable))
+    } else if let Payload::TaskDecline(refused) = refused {
+        let (details, reason) = match *refused {
             Decline::Plain(it) => {
                 let it = it.into_inner();
                 let reason = it.reason.as_str();
-                let is_bare = reason == REPORT_REFUSED || closed_decline(reason).is_some();
-                let retryable = it.details.retryable == Some(true);
-                let agent_ref = it.details.agent_ref;
-                (!is_bare).then(|| decline(REPORT_REFUSED, retryable, None, agent_ref).into())
+                if reason == REPORT_REFUSED || closed_decline(reason).is_some() {
+                    return None;
+                }
+                (it.details, REPORT_REFUSED)
             }
-            Decline::Sealed(it) => {
-                let code = DeclineCode::SealedKeyUnavailable;
-                let agent_ref = it.into_inner().details.agent_ref;
-                Some(decline(SEALED_KEY_UNAVAILABLE, false, Some(code), agent_ref).into())
-            }
-        },
-        Payload::TaskCancelled(refused) => match *refused {
-            Cancelled::Plain(it) => it
-                .usage
-                .is_some()
-                .then(|| cancelled(it.executor, None, it.evidence.agent_ref).into()),
-            Cancelled::Sealed(it) => {
-                Some(cancelled(it.executor, None, it.evidence.agent_ref).into())
-            }
-        },
-        _ => None,
+            Decline::Sealed(it) => (it.into_inner().details, SEALED_KEY_UNAVAILABLE),
+        };
+        let code = closed_decline(reason);
+        let retryable = code.is_none() && details.retryable == Some(true);
+        Some(decline(reason, retryable, code, details.agent_ref).into())
+    } else if let Payload::TaskCancelled(refused) = refused {
+        let (executor, evidence) = match *refused {
+            Cancelled::Plain(it) if it.usage.is_none() => return None,
+            Cancelled::Plain(it) => (it.executor, it.evidence),
+            Cancelled::Sealed(it) => (it.executor, it.evidence),
+        };
+        Some(cancelled(executor, None, evidence.agent_ref).into())
+    } else {
+        None
     }
 }
 
@@ -563,9 +559,11 @@ impl Tasks {
 
     async fn message(&self, envelope: Envelope, payload: Payload) -> Result<(), Unacknowledged> {
         let name = envelope.message_type().as_str();
-        let attempt = attempt(envelope.task_id());
-        let Some(attempt) = attempt else {
-            return self.without_task(name, &payload);
+        let attempt = || {
+            let Some(attempt) = attempt(envelope.task_id()) else {
+                unreachable!("no message of a task is read without its id")
+            };
+            attempt
         };
         match payload {
             Payload::TaskOffer(offer) => {
@@ -580,7 +578,7 @@ impl Tasks {
                     }
                 };
                 let offer = device::Offer {
-                    attempt,
+                    attempt: attempt(),
                     agent,
                     seals_input: seals(SealedCategory::TaskInput),
                     seals_output: seals(SealedCategory::TaskOutput),
@@ -590,9 +588,9 @@ impl Tasks {
                 };
                 self.executions.offer(offer, content).await
             }
-            Payload::TaskCancel(_) => self.executions.cancel(&attempt).await,
+            Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
             Payload::TaskSteer(steer) => {
-                let message = envelope.id().to_owned();
+                let (attempt, message) = (attempt(), envelope.id().to_owned());
                 let (text, sealed) = match *steer {
                     WireSteer::Plain(steer) if steer.images.is_some() => {
                         let reason = SteerRefusalReason::SteerUnsupported;
@@ -612,17 +610,51 @@ impl Tasks {
             }
             Payload::TaskApprove(approve) => {
                 let approval = approve.approval_id.as_str();
-                self.decided(&attempt, approval, Verdict::Allow).await
+                self.decided(&attempt(), approval, Verdict::Allow).await
             }
             Payload::TaskReject(reject) => {
                 let reason = reject
                     .reason
                     .unwrap_or_else(|| "the Host refused it".into());
                 let approval = reject.approval_id.as_str();
-                self.decided(&attempt, approval, Verdict::Deny { reason })
+                self.decided(&attempt(), approval, Verdict::Deny { reason })
                     .await
             }
-            other => self.without_task(name, &other),
+            // About messages that this device never sent.
+            Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => Ok(()),
+            // A device without keys has no use for a package of them, and never has the capability
+            // that lets a Host ask for content.
+            Payload::E2eeKeyPackageAvailable(_) | Payload::AgentContentRead(_) => {
+                self.outbox
+                    .say(format!("this device does not support `{name}`"));
+                Ok(())
+            }
+            Payload::AgentHomeProjection(_)
+            | Payload::AgentInputPreparation(_)
+            | Payload::ProviderProvisioningAvailable(_)
+            | Payload::AgentMemoryIntentAvailable(_) => {
+                let trouble = format!("`{name}` waits for a device that supports it");
+                self.outbox.say(trouble);
+                Err(Unacknowledged)
+            }
+            Payload::ConnHello(_)
+            | Payload::TaskClaim(_)
+            | Payload::TaskStarted(_)
+            | Payload::TaskDecline(_)
+            | Payload::TaskProgress(_)
+            | Payload::TaskArtifact(_)
+            | Payload::TaskAwaitApproval(_)
+            | Payload::TaskComplete(_)
+            | Payload::TaskFail(_)
+            | Payload::TaskCancelled(_)
+            | Payload::TaskApprovalResolved(_)
+            | Payload::TaskSteerRefused(_)
+            | Payload::AgentEgressReliable(_)
+            | Payload::AgentMessageDraft(_)
+            | Payload::AgentMessagePublish(_)
+            | Payload::AgentContentReceipt(_) => {
+                unreachable!("the mailbox gives only what a Host sends")
+            }
         }
     }
 
@@ -637,23 +669,6 @@ impl Tasks {
         };
         let decided = self.executions.host_decided(attempt, approval, verdict);
         decided.await
-    }
-
-    /// Everything that no execution takes.
-    fn without_task(&self, name: &str, payload: &Payload) -> Result<(), Unacknowledged> {
-        let is_kept = match payload {
-            // About messages that this device never sent.
-            Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => return Ok(()),
-            // A device without keys has no use for a package of them, and never gets the capability
-            // that lets a Host ask for content.
-            Payload::E2eeKeyPackageAvailable(_) | Payload::AgentContentRead(_) => false,
-            _ => true,
-        };
-        let what = if is_kept { "waits for" } else { "needs" };
-        self.outbox.say(format!(
-            "a message `{name}` {what} a device that supports it"
-        ));
-        if is_kept { Err(Unacknowledged) } else { Ok(()) }
     }
 
     /// The Host sends the same bytes again, so this is the last word on them.
@@ -672,44 +687,40 @@ impl Tasks {
         };
         let task = attempt.as_str();
         let json = Json::parse(text).ok();
-        match message_type {
-            MessageType::TaskOffer => {
-                let payload = json.as_ref().and_then(|json| member(json, "payload"));
-                // The Host takes a decline only in the name of the agent.
-                let agent_ref = payload.and_then(|payload| {
-                    let agent = member(payload, "agentRef")?;
-                    Some(AgentRef {
-                        agent_id: byok_wire::v9::common::AgentId::new(string(agent, "agentId")?)
-                            .ok()?,
-                        profile_revision: byok_wire::v9::common::AgentProfileRevision::new(string(
-                            agent,
-                            "profileRevision",
-                        )?)
+        if message_type == MessageType::TaskOffer {
+            let payload = json.as_ref().and_then(|json| member(json, "payload"));
+            // The Host takes a decline only in the name of the agent.
+            let agent_ref = payload.and_then(|payload| {
+                let agent = member(payload, "agentRef")?;
+                Some(AgentRef {
+                    agent_id: byok_wire::v9::common::AgentId::new(string(agent, "agentId")?)
                         .ok()?,
-                    })
-                });
-                // What is wrong with a sealed offer is not said in plain.
-                let is_sealed = payload.is_some_and(|it| member(it, "sealing").is_some());
-                let (reason, code) = if is_sealed {
-                    (SEALED_KEY_UNAVAILABLE, DeclineCode::SealedKeyUnavailable)
-                } else {
-                    (&*trouble, DeclineCode::InvalidRequest)
-                };
-                let decline = decline(reason, false, Some(code), agent_ref);
-                self.outbox.post(task, decline);
-                Ok(())
-            }
+                    profile_revision: byok_wire::v9::common::AgentProfileRevision::new(string(
+                        agent,
+                        "profileRevision",
+                    )?)
+                    .ok()?,
+                })
+            });
+            // What is wrong with a sealed offer is not said in plain.
+            let is_sealed = payload.is_some_and(|it| member(it, "sealing").is_some());
+            let (reason, code) = if is_sealed {
+                (SEALED_KEY_UNAVAILABLE, DeclineCode::SealedKeyUnavailable)
+            } else {
+                (&*trouble, DeclineCode::InvalidRequest)
+            };
+            let decline = decline(reason, false, Some(code), agent_ref);
+            self.outbox.post(task, decline);
+        } else if message_type == MessageType::TaskCancel {
             // Only its reason can be wrong, and the work has to stop.
-            MessageType::TaskCancel => self.executions.cancel(&attempt).await,
-            MessageType::TaskSteer => {
-                let id = json.as_ref().and_then(|json| string(json, "id"));
-                if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
-                    self.outbox.refuse_steer(task, id, reason);
-                }
-                Ok(())
+            self.executions.cancel(&attempt).await?;
+        } else if message_type == MessageType::TaskSteer {
+            let id = json.as_ref().and_then(|json| string(json, "id"));
+            if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
+                self.outbox.refuse_steer(task, id, reason);
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     /// The Host refused a report, perhaps because the claim before it was lost.

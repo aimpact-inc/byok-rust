@@ -191,6 +191,7 @@ impl Workspaces for Seams {
                 provider_key: None,
                 mcp_servers: Vec::new(),
                 tool_gate: None,
+                file_scope: None,
             },
             prompt: prompt.into(),
             host_approves: false,

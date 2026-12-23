@@ -57,6 +57,9 @@ id! {
     TurnId;
     /// One thing that a Bot wants to do and that the owner has to allow.
     CardId;
+    /// One take-over of an action. The Host makes it, and can tell from it which of its processes
+    /// carries the action out.
+    ClaimId;
     /// One question of a Bot to the owner.
     QuestionId;
     /// A person as the Host verified them.

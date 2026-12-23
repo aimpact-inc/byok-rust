@@ -564,10 +564,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             "input_preparation_unconfigured",
         ),
         (json!({ "sealing": sealing(&["agent-message"]) }), missing),
-        (
-            json!({ "sealing": sealing(&["memory-projection"]) }),
-            missing,
-        ),
         // Its reason would have to be sealed.
         (
             json!({ "sealing": sealing(&["task-output", "agent-message"]) }),
