@@ -630,47 +630,6 @@ async fn starts_again(said: Value) {
 }
 
 #[tokio::test]
-async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
-    let mut stage = Stage::new().await;
-    stage.say("one").await;
-    let first = stage.offer().await;
-    stage.complete(&first, "answer one", "s1", None).await;
-    let clear = || Intent::ClearContext {
-        thread: main_thread(),
-    };
-    stage.say("two").await;
-    let resumed = stage.offer().await;
-    assert_eq!(resumed.session(), Some("s1"));
-    // The device lost the session of the turn that the owner's clear did not stop.
-    stage.command(&owner(), clear()).await.unwrap();
-    let said = json!({
-        "reason": "gone", "code": "reader_session_unavailable", "retryable": false,
-    });
-    let report = Report::Declined {
-        reason: "gone".into(),
-        retryable: false,
-    };
-    let kind = MessageType::TaskDecline;
-    stage.settle(&resumed, report, kind, said).await;
-    let again = stage.offer().await;
-    assert_eq!(again.session(), None);
-    assert!(again.text().contains("two") && !again.text().contains("answer one"));
-    stage.complete(&again, "answer two", "s2", None).await;
-
-    stage.say("three").await;
-    let third = stage.offer().await;
-    assert_eq!(third.session(), Some("s2"));
-    stage.complete(&third, "answer three", "s2", None).await;
-    stage.command(&owner(), clear()).await.unwrap();
-    stage.say("four").await;
-    let fourth = stage.offer().await;
-    assert_eq!(fourth.session(), None);
-    for old in ["answer two", "answer three"] {
-        assert!(!fourth.text().contains(old), "{old}");
-    }
-}
-
-#[tokio::test]
 async fn a_bot_works_only_where_its_newest_instructions_are() {
     let mut stage = Stage::new().await;
     stage.takes = None;
@@ -721,6 +680,47 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
     // The old session read the old instructions.
     assert_eq!(second.session(), None);
     assert!(second.text().contains("answer one"));
+}
+
+#[tokio::test]
+async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    stage.complete(&first, "answer one", "s1", None).await;
+    let clear = || Intent::ClearContext {
+        thread: main_thread(),
+    };
+    stage.say("two").await;
+    let resumed = stage.offer().await;
+    assert_eq!(resumed.session(), Some("s1"));
+    // The device lost the session of the turn that the owner's clear did not stop.
+    stage.command(&owner(), clear()).await.unwrap();
+    let said = json!({
+        "reason": "gone", "code": "reader_session_unavailable", "retryable": false,
+    });
+    let report = Report::Declined {
+        reason: "gone".into(),
+        retryable: false,
+    };
+    let kind = MessageType::TaskDecline;
+    stage.settle(&resumed, report, kind, said).await;
+    let again = stage.offer().await;
+    assert_eq!(again.session(), None);
+    assert!(again.text().contains("two") && !again.text().contains("answer one"));
+    stage.complete(&again, "answer two", "s2", None).await;
+
+    stage.say("three").await;
+    let third = stage.offer().await;
+    assert_eq!(third.session(), Some("s2"));
+    stage.complete(&third, "answer three", "s2", None).await;
+    stage.command(&owner(), clear()).await.unwrap();
+    stage.say("four").await;
+    let fourth = stage.offer().await;
+    assert_eq!(fourth.session(), None);
+    for old in ["answer two", "answer three"] {
+        assert!(!fourth.text().contains(old), "{old}");
+    }
 }
 
 #[tokio::test]
