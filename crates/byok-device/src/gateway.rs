@@ -72,6 +72,12 @@ pub trait Tools: Send + Sync {
         false
     }
 
+    /// Whether an agent that only reads gets this tool, although its definition does not say that it
+    /// only reads. For what changes nothing outside of the task.
+    fn is_for_read_only(&self, _tool: &str) -> bool {
+        false
+    }
+
     /// A call has arrived, or a request that nobody can read and that may be one. It can still be
     /// refused before it runs.
     fn attempted(&self) {}
@@ -183,15 +189,18 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session. The caller compares [`Serving::digest`] with that of the first
-    /// launch before it resumes a session.
+    /// Opens a server for one session. `read_only` is that of the launch, see
+    /// [`byok_runtime::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
+    /// first launch before it resumes a session: with other tools, or other words about them, its
+    /// whole history would cost the full price again.
     pub fn serve(
         &self,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
+        read_only: bool,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let listed = tools.listed();
+        let listed = listed(&*tools, read_only)?;
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
             server: name,
@@ -215,6 +224,16 @@ impl Gateway {
             _session: session,
         })
     }
+}
+
+/// What the agent sees. One that only reads neither sees nor calls a tool that changes something.
+/// This is the one place that decides it, because the agents do not agree about the hints of a tool.
+pub(crate) fn listed(tools: &dyn Tools, read_only: bool) -> Result<Listed, OpenError> {
+    let listed = tools.listed();
+    if !read_only {
+        return Ok(listed);
+    }
+    listed.for_read_only(|tool| tools.is_for_read_only(tool))
 }
 
 /// The tools of one session. Dropping it makes the address worthless and ends the calls that run.

@@ -23,6 +23,9 @@ pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.
 pub const LEAK: &str = "SCRIPTED_LEAK";
 
+/// Makes the worker open no session, after its agent is up.
+pub const HOLD: &str = "SCRIPTED_HOLD";
+
 /// The file with the frames that the fake pi has read.
 pub const HEARD: &str = "pi.heard";
 
@@ -71,6 +74,7 @@ impl Stage {
             mcp_servers: Vec::new(),
             tool_gate: None,
             file_scope: None,
+            read_only: false,
         }
     }
 

@@ -28,7 +28,6 @@ use byok_runtime::{
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::ResultDocument;
 pub(crate) use message::SendMessage;
 use servers::Servers;
@@ -322,8 +321,8 @@ impl Executions {
     }
 
     /// Ends the work of every execution, because the device stops. When it returns, no worker is
-    /// left, not even one that an admission asked, and the outbox has the reports. It waits for a
-    /// worker that cannot be proven ended, so limit the time.
+    /// left but those of [`Homes::restart_needed`], not even one that an admission asked, and the
+    /// outbox has the reports. It waits for a worker that is not proven ended yet, so limit the time.
     ///
     /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
     /// in the journal for the next start.
@@ -333,7 +332,8 @@ impl Executions {
         loop {
             let mut ended = pin!(shared.part_ended.notified());
             ended.as_mut().enable();
-            if lock(&shared.parts).are_over() {
+            let is_stuck = |attempt: &AttemptId| shared.homes.restart().is_stuck(attempt);
+            if lock(&shared.parts).are_over(is_stuck) {
                 return;
             }
             ended.await;
@@ -493,8 +493,9 @@ struct Parts {
 }
 
 impl Parts {
-    fn are_over(&self) -> bool {
-        self.tasks.is_empty() && self.admissions == 0
+    /// A stuck execution ends only with this process.
+    fn are_over(&self, is_stuck: impl Fn(&AttemptId) -> bool) -> bool {
+        self.tasks.keys().all(is_stuck) && self.admissions == 0
     }
 }
 
@@ -564,15 +565,17 @@ impl Shared {
                 Err(error) => self.again(error).await,
             }
         };
-        if began_with == Servers::new(at, work).digest() {
-            return Ok(());
-        }
-        Err(Declined::Unable(Refusal {
-            reason: "the session began with other tools".into(),
-            code: Some(DeclineCode::ReaderSessionUnavailable),
-            cause: None,
-            retryable: false,
-        }))
+        let refusal = match Servers::new(at, work).digest() {
+            Ok(tools) if tools == began_with => return Ok(()),
+            Ok(_) => Refusal::lost_session("the session began with other tools"),
+            Err(error) => Refusal {
+                reason: error.to_string(),
+                code: None,
+                cause: None,
+                retryable: false,
+            },
+        };
+        Err(Declined::Unable(refusal))
     }
 
     async fn serve(
@@ -580,16 +583,13 @@ impl Shared {
         servers: &Servers,
         key: Option<&ProviderKey>,
     ) -> Result<Vec<Serving>, OpenError> {
-        if servers.all().is_empty() {
+        if servers.is_empty() {
             return Ok(Vec::new());
         }
         let open = || Gateway::open(Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let all = servers.all().iter();
-        let servings =
-            all.map(|(tools, permission)| gateway.serve(tools.clone(), permission.clone()));
-        let servings: Vec<_> = servings.collect::<Result<_, _>>()?;
+        let servings = servers.open(gateway)?;
         let key = key.map(ProviderKey::expose);
         let addresses = servings.iter().map(Serving::secret);
         servers.keep_back(key.into_iter().chain(addresses));
@@ -627,6 +627,7 @@ impl At {
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
+        self.shared.part_ended.notify_waiters();
     }
 
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
@@ -1005,6 +1006,13 @@ impl Task {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
     let admitted = match at.shared.workspaces.admit(&offer, &content).await {
@@ -1117,7 +1125,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         return;
     }
     // Before the agent reads the tools: later nobody knows what the session began with.
-    if let Some(tools) = servers.digest() {
+    if let Some(tools) = of_session(served.iter().map(Serving::digest)) {
         let session = control.session_ref();
         let journal = &at.shared.journal;
         while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {

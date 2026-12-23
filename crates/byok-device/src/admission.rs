@@ -117,6 +117,7 @@ impl Admission for TaskAdmission {
             resume,
             target,
             time_limit,
+            coordinator,
             result,
             toolsets,
             message,
@@ -125,6 +126,7 @@ impl Admission for TaskAdmission {
         let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
+        launch.read_only = coordinator;
         if tools.is_some() || result.is_some() || message.is_some() {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.

@@ -106,9 +106,7 @@ impl Server {
     ) -> Result<Self, OpenError> {
         let name = &listed.server;
         let named: Result<Vec<Named>, _> = serde_json::from_str(&listed.tools);
-        let named = named.map_err(|error| {
-            OpenError::Failed(format!("the tools of {name} are no list: {error}"))
-        })?;
+        let named = named.map_err(|error| listed.no_list(&error))?;
         let names: Vec<_> = named.into_iter().map(|tool| tool.name).collect();
         for tool in &names {
             let full = full_name(name, tool);

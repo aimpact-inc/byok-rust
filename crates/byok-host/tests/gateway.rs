@@ -125,7 +125,7 @@ async fn an_agent_gets_the_toolsets_of_the_registry_as_they_are() {
     let (_holder, grant) = Grant::new();
     let always = Arc::new(Always(grant));
     let tools = served("Reads a price.");
-    let serving = gateway.serve(tools.clone(), always).unwrap();
+    let serving = gateway.serve(tools.clone(), always, true).unwrap();
     let url = &serving.address().url;
 
     let listed = tools.listed();

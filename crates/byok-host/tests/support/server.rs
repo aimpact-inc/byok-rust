@@ -46,6 +46,9 @@ impl Environment for Machine {
 /// `task.cancelled` that names an executor ends in `+executor`.
 pub type Log = Arc<Mutex<Vec<String>>>;
 
+/// The last request with a hello.
+pub type Hello = Arc<Mutex<Option<String>>>;
+
 /// What the network does with the reports that follow a claim.
 pub type Lost = Arc<AtomicBool>;
 
@@ -126,12 +129,21 @@ async fn handle(app: &App, request: http::Request<String>) -> (http::Response<Re
     }
 }
 
-pub async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Turns) {
+pub async fn serve(
+    listener: TcpListener,
+    app: App,
+    log: Log,
+    lost: Lost,
+    turns: Turns,
+    hello: Hello,
+) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let (app, log, lost, turns) = (app.clone(), log.clone(), lost.clone(), turns.clone());
+        let hello = hello.clone();
         let service = service_fn(move |request: http::Request<Incoming>| {
             let (app, log, lost, turns) = (app.clone(), log.clone(), lost.clone(), turns.clone());
+            let hello = hello.clone();
             async move {
                 let line = format!("{} {}", request.method(), request.uri().path());
                 if request.method() == http::Method::PUT {
@@ -143,6 +155,9 @@ pub async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns:
                 }
                 let (parts, body) = request.into_parts();
                 let body = text(body).await;
+                if body.contains("conn.hello") {
+                    *hello.lock().unwrap() = Some(body.clone());
+                }
                 let mut follows = vec!["task.started", "task.progress", "task.complete"];
                 follows.retain(|kind| body.contains(kind));
                 let lost = lost.load(SeqCst) && !follows.is_empty();
@@ -232,6 +247,7 @@ pub struct Coordinator {
     pub log: Log,
     pub lost: Lost,
     pub turns: Turns,
+    pub hello: Hello,
 }
 
 impl Coordinator {
@@ -250,6 +266,7 @@ impl Coordinator {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         let (log, lost, turns) = (Log::default(), Lost::default(), Turns::default());
+        let hello = Hello::default();
         let app = host.app.clone();
         tokio::spawn(serve(
             listener,
@@ -257,6 +274,7 @@ impl Coordinator {
             log.clone(),
             lost.clone(),
             turns.clone(),
+            hello.clone(),
         ));
         Self {
             host,
@@ -264,6 +282,7 @@ impl Coordinator {
             log,
             lost,
             turns,
+            hello,
         }
     }
 

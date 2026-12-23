@@ -36,6 +36,8 @@ pub trait Journal: Send + Sync {
     /// executions of the session.
     async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError>;
 
-    /// Stores the digest of the tools that this device gives to a session.
+    /// Stores the digest of the tools that this device gives to a session. Nothing
+    /// removes it before the pairing ends and the whole journal goes: the device never removes the
+    /// home of an agent, so a Host can resume every session until then.
     async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError>;
 }

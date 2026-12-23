@@ -3,6 +3,7 @@
 //! No output holds a key, a pairing code or a token. A code never comes from the arguments, because
 //! every user of the machine can read those.
 
+mod config;
 mod failure;
 pub mod keys;
 mod pairing;
@@ -14,6 +15,7 @@ use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
+use config::Config;
 use failure::{EXIT_CODES, Exit, Failure};
 use std::fmt::Display;
 use std::io::Write as _;
@@ -35,6 +37,11 @@ struct Command {
 
 #[derive(Debug, Args)]
 struct Place {
+    /// A TOML file with `root`, `key-file`, `host`, `product` and `[[agents]]` (`id` and, if you
+    /// want another one than you installed, `program`). An option of the command wins over it. Never
+    /// put a key or a pairing code into it
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// The directory of the device, without a symbolic link in its path. The default is
     /// .byok-device in your home directory. Every pairing needs its own
     #[arg(long, global = true, value_name = "DIRECTORY")]
@@ -86,8 +93,17 @@ pub fn run(open_keys: OpenKeys) -> ExitCode {
 }
 
 fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
-    let Place { root, key_file } = command.place;
-    let root = match root {
+    let Place {
+        config,
+        root,
+        key_file,
+    } = command.place;
+    let config = match config {
+        Some(path) => Config::read(&path)?,
+        None => Config::default(),
+    };
+    let key_file = key_file.or_else(|| config.key_file.clone());
+    let root = match root.or_else(|| config.root.clone()) {
         Some(root) => std::path::absolute(root)
             .map_err(|error| Failure::new(Exit::Usage, format!("--root: {error}")))?,
         None => default_root()?,
@@ -108,9 +124,9 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         })
     };
     match command.action {
-        Action::Pair(options) => pairing::pair(options, &root, open_keys()?),
+        Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
-        Action::Run(options) => run::run(&options, &root, open_keys),
+        Action::Run(options) => run::run(&options, &config, &root, open_keys),
         Action::Provider(action) => provider::act(action, &root, open_keys()?),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }

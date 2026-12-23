@@ -63,6 +63,10 @@ pub trait Secrets: Send + Sync {
     /// Replaces the secret in one step.
     fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
     fn delete(&self, name: &str) -> Result<(), KeyStoreError>;
+    /// `None` when it is the store of the system, and else the file that it is.
+    fn file(&self) -> Option<&Path> {
+        None
+    }
 }
 
 impl Secrets for KeyStore {
@@ -76,6 +80,10 @@ impl Secrets for KeyStore {
 
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         self.delete(name)
+    }
+
+    fn file(&self) -> Option<&Path> {
+        self.file()
     }
 }
 
@@ -176,23 +184,31 @@ pub fn stored(root: &Path, secrets: &dyn Secrets) -> Result<Stored> {
         Some(slot) => read_entry(secrets, &slot)?.ok_or(IdentityError::Entry)?,
         None => Entry::default(),
     };
-    Ok(Stored {
-        paired: entry.enrollment.map(|enrollment| enrollment.pairing()),
-        unfinished: entry.attempt.map(|attempt| attempt.origin),
-    })
+    Ok(Stored::of(entry))
+}
+
+impl Stored {
+    fn of(entry: Entry) -> Self {
+        Self {
+            paired: entry.enrollment.map(|enrollment| enrollment.pairing()),
+            unfinished: entry.attempt.map(|attempt| attempt.origin),
+        }
+    }
 }
 
 /// [`Identity::unpair`] for somebody who does not know the Host, also when nobody can decode the
-/// entry. `false` when `secrets` had no entry: the pairing may be in another key store.
-pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<bool> {
+/// entry. It gives what the entry said, which is nothing when nobody can decode it, and `None` when
+/// `secrets` had no entry: the pairing may be in another key store.
+pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<Option<Stored>> {
     let Some(slot) = existing_slot(root.path()).map_err(IdentityError::Slot)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if secrets.read(&slot)?.map(Zeroizing::new).is_none() {
-        return Ok(false);
-    }
+    let Some(bytes) = secrets.read(&slot)?.map(Zeroizing::new) else {
+        return Ok(None);
+    };
+    let entry = Entry::decode(&bytes).unwrap_or_default();
     secrets.delete(&slot)?;
-    Ok(true)
+    Ok(Some(Stored::of(entry)))
 }
 
 /// `None` for an entry that this version did not write.

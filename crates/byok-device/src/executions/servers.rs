@@ -1,9 +1,10 @@
 //! The MCP servers that the device itself gives the agent of a task.
 
-use super::{At, SendMessage, Work};
-use crate::gateway::{Listed, Permission, SubmitResult, Tools};
+use super::{At, SendMessage, Work, of_session};
+use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, listed};
 use async_trait::async_trait;
 use byok_kernel::Digest;
+use byok_runtime::OpenError;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
@@ -13,6 +14,8 @@ pub(super) struct Servers {
     pub message: Option<Arc<SendMessage>>,
     pub submit: Option<Arc<SubmitResult>>,
     all: Vec<Server>,
+    /// The agent only reads, see [`byok_runtime::Launch::read_only`].
+    read_only: bool,
     secrets: Arc<Secrets>,
 }
 
@@ -25,6 +28,7 @@ impl Servers {
             message: None,
             submit: None,
             all: Vec::new(),
+            read_only: work.launch.read_only,
             secrets: Arc::default(),
         };
         for tools in work.tools.iter().flat_map(|tools| &tools.tools) {
@@ -51,8 +55,8 @@ impl Servers {
         self.all.push((Arc::new(discreet), server));
     }
 
-    pub fn all(&self) -> &[Server] {
-        &self.all
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
     }
 
     /// What an agent calls the tools of the device itself. They take only what the offer asks for.
@@ -62,11 +66,18 @@ impl Servers {
         message.into_iter().chain(submit).collect()
     }
 
-    /// Stands for the tools of all servers. `None` when there is none.
-    pub fn digest(&self) -> Option<Digest> {
-        let digests = self.all.iter().map(|(tools, _)| tools.listed().digest);
-        let digests: Vec<_> = digests.map(String::from).collect();
-        Digest::new(digests.join(" ")).ok()
+    pub fn open(&self, gateway: &Gateway) -> Result<Vec<Serving>, OpenError> {
+        let open = |(tools, permission): &Server| {
+            gateway.serve(tools.clone(), permission.clone(), self.read_only)
+        };
+        self.all.iter().map(open).collect()
+    }
+
+    /// The [`of_session`] of what [`Self::open`] would serve.
+    pub fn digest(&self) -> Result<Option<Digest>, OpenError> {
+        let listed = |(tools, _): &Server| listed(&**tools, self.read_only);
+        let listed: Vec<_> = self.all.iter().map(listed).collect::<Result<_, _>>()?;
+        Ok(of_session(listed.iter().map(|listed| &listed.digest)))
     }
 
     /// What no tool may take out of the session. Call it before the agent starts.
@@ -114,6 +125,10 @@ impl Tools for Discreet {
 
     fn needs_arguments(&self) -> bool {
         self.tools.needs_arguments()
+    }
+
+    fn is_for_read_only(&self, tool: &str) -> bool {
+        self.tools.is_for_read_only(tool)
     }
 
     fn attempted(&self) {

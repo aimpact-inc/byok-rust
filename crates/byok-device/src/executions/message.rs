@@ -110,6 +110,11 @@ impl Tools for SendMessage {
         Listed::new(SERVER, vec![definition])
     }
 
+    /// The message is only the one of its own task.
+    fn is_for_read_only(&self, _: &str) -> bool {
+        true
+    }
+
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
         let arguments: Arguments = serde_json::from_str(arguments).map_err(|error| {
             format!("the message is a text in `body`, and nothing else: {error}")

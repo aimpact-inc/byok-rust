@@ -205,6 +205,7 @@ impl Admission for Admit {
         let mut launch = place.launch(BTreeMap::new());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.resume = assignment.resume;
+        launch.read_only = assignment.coordinator;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch,
@@ -733,7 +734,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         ),
         (json!({ "homeAccess": "memory-reader" }), missing),
         (json!({ "requiredSkills": ["mail"] }), missing),
-        (json!({ "coordinator": true }), "coordinator_unsupported"),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),
@@ -1121,6 +1121,8 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
         let mut offer = offer(prompt);
         offer["egressPolicy"] = policy();
         offer["session"] = json!({ "mode": "fresh" });
+        // An agent that only reads can send it too.
+        offer["coordinator"] = json!(true);
         offer["messageEgress"] = message_egress(most_bytes);
         host.send("task.offer", &offer);
         if !sent.is_empty() {
