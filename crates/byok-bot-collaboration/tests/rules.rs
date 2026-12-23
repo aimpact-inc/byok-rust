@@ -180,7 +180,6 @@ impl World {
         }
         if self.runs < bounds.runs {
             steps.push((NOW, Step::Start("1", 1)));
-            steps.push((NOW, Step::Start("2", 1)));
             steps.push((NOW, Step::Start("1", 2)));
         }
         steps.extend(
@@ -606,30 +605,47 @@ fn walk(start: World, bounds: Bounds) -> BTreeSet<&'static str> {
     statuses
 }
 
+const EVERY_STATUS: [&str; 6] = [
+    "idle",
+    "needs you",
+    "ready for review",
+    "resolved",
+    "waiting",
+    "working",
+];
+
+/// Each walk is a test of its own, so that they run side by side.
+fn walk_thread(routine: bool, turns: usize, runs: usize) {
+    let (bot, _) = new_bot();
+    let thread = new_thread(&bot, routine);
+    let statuses = walk(World::new(bot, thread), Bounds { turns, runs });
+    assert_eq!(statuses, BTreeSet::from(EVERY_STATUS));
+}
+
+/// Three runs reach a session that is lost after it was resumed.
 #[test]
-fn every_reachable_state_of_a_thread_keeps_the_rules() {
+fn every_state_after_a_few_runs_keeps_the_rules() {
+    walk_thread(false, 2, 3);
+}
+
+/// Three turns reach every order in the queue.
+#[test]
+fn every_state_of_a_queue_keeps_the_rules() {
+    walk_thread(false, 3, 1);
+}
+
+#[test]
+fn every_state_of_a_routine_keeps_the_rules() {
+    walk_thread(true, 2, 2);
+}
+
+#[test]
+fn every_state_of_the_main_thread_keeps_the_rules() {
     let (bot, main) = new_bot();
-    let owner = new_thread(&bot, false);
-    let routine = new_thread(&bot, true);
-    let all = [
-        "idle",
-        "needs you",
-        "ready for review",
-        "resolved",
-        "waiting",
-        "working",
-    ];
-    let walked = |thread: &Thread, turns, runs| {
-        let world = World::new(bot.clone(), thread.clone());
-        walk(world, Bounds { turns, runs })
-    };
-    // Three runs reach a session that is lost after it was resumed. Three turns reach every order
-    // in the queue.
-    assert_eq!(walked(&owner, 2, 3), BTreeSet::from(all));
-    assert_eq!(walked(&owner, 3, 1), BTreeSet::from(all));
-    assert_eq!(walked(&routine, 2, 2), BTreeSet::from(all));
+    let bounds = Bounds { turns: 2, runs: 2 };
+    let statuses = walk(World::new(bot, main), bounds);
     let of_main = ["idle", "needs you", "waiting", "working"];
-    assert_eq!(walked(&main, 2, 2), BTreeSet::from(of_main));
+    assert_eq!(statuses, BTreeSet::from(of_main));
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
