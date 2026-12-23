@@ -14,13 +14,14 @@
 use async_trait::async_trait;
 use byok_kernel::TenantId;
 use sha2::{Digest as _, Sha256};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
 /// How much a transfer holds in memory.
 pub const CHUNK: usize = 256 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobId([u8; 32]);
 
 impl BlobId {
@@ -30,7 +31,12 @@ impl BlobId {
 
     /// Reads `sha256:` and 64 lowercase hexadecimal digits. No blob has a second name.
     pub fn parse(text: &str) -> Option<Self> {
-        let digits = text.strip_prefix("sha256:")?.as_bytes();
+        Self::from_hex(text.strip_prefix("sha256:")?)
+    }
+
+    /// Reads what [`Self::hex`] writes.
+    pub fn from_hex(digits: &str) -> Option<Self> {
+        let digits = digits.as_bytes();
         let mut id = [0; 32];
         if digits.len() != 2 * id.len() {
             return None;
@@ -70,6 +76,8 @@ pub enum BlobError {
     TooLarge(u64),
     #[error("the tenant has no room for the blob")]
     NoRoom,
+    #[error("the tenant has too many uploads at once")]
+    Busy,
     #[error("the bytes are not the declared ones")]
     Mismatch,
     /// Somebody exchanged or damaged them. The next upload of the blob repairs it.
@@ -85,12 +93,15 @@ pub struct Limits {
     pub blob: u64,
     /// All blobs of one tenant. An upload counts from its start.
     pub tenant: u64,
+    /// How many uploads of one tenant may run at once.
+    pub uploads: u32,
 }
 
 #[async_trait]
 pub trait BlobStore: Send + Sync {
-    /// Takes the room for an upload, or refuses it with [`BlobError::TooLarge`] or
-    /// [`BlobError::NoRoom`]. A blob that is already here needs none.
+    /// Takes the room for an upload, or refuses it with [`BlobError::TooLarge`],
+    /// [`BlobError::NoRoom`] or [`BlobError::Busy`]. A blob that is already here, or on its way in
+    /// another upload, needs no more room.
     async fn stage(
         &self,
         tenant: &TenantId,
@@ -273,7 +284,8 @@ pub struct Reader {
     id: BlobId,
     size: u64,
     offset: u64,
-    chunks: std::vec::IntoIter<BlobId>,
+    /// The digests of the chunks that were not handed out yet, the next one first.
+    chunks: VecDeque<BlobId>,
 }
 
 impl fmt::Debug for Reader {
@@ -291,11 +303,11 @@ impl Reader {
         tenant: &TenantId,
         id: BlobId,
     ) -> Result<Option<Self>, BlobError> {
-        let (mut size, mut chunks) = (0, Vec::new());
+        let (mut size, mut chunks) = (0, VecDeque::new());
         let found = scan(&*store, tenant, id, |chunk| {
             size += chunk.len() as u64;
             if !chunk.is_empty() {
-                chunks.push(BlobId::of(chunk));
+                chunks.push_back(BlobId::of(chunk));
             }
             Ok(())
         });
@@ -305,7 +317,7 @@ impl Reader {
             id,
             size,
             offset: 0,
-            chunks: chunks.into_iter(),
+            chunks,
         }))
     }
 
@@ -313,9 +325,10 @@ impl Reader {
         self.size
     }
 
-    /// The next bytes, or nothing after the last ones.
+    /// The next bytes, or nothing after the last ones. After an error, or when the caller dropped
+    /// the call, the next call tries the same bytes again.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, BlobError> {
-        let Some(expected) = self.chunks.next() else {
+        let Some(expected) = self.chunks.front() else {
             return Ok(None);
         };
         let chunk = self
@@ -323,7 +336,8 @@ impl Reader {
             .load(&self.tenant, self.id, self.offset, CHUNK)
             .await?;
         match chunk {
-            Some(Unchecked(chunk)) if BlobId::of(&chunk) == expected => {
+            Some(Unchecked(chunk)) if BlobId::of(&chunk) == *expected => {
+                self.chunks.pop_front();
                 self.offset += chunk.len() as u64;
                 Ok(Some(chunk))
             }

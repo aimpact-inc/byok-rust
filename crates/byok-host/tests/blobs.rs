@@ -6,7 +6,7 @@ mod support;
 use byok_host::http::{AddressKey, Answer};
 use byok_kernel::InstallationId;
 use byok_store::Applied;
-use byok_store::blobs::{BlobId, put};
+use byok_store::blobs::{BlobId, Upload, put};
 use byok_store::runs::RunError;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -26,6 +26,24 @@ const LONG: usize = 600_000;
 
 /// A body in pieces that do not tell their sum.
 struct Pieces(VecDeque<Bytes>);
+
+/// A client that stays connected and sends nothing after its first piece.
+struct Silent(Option<Bytes>);
+
+impl Body for Silent {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.0.take() {
+            Some(piece) => Poll::Ready(Some(Ok(Frame::data(piece)))),
+            None => Poll::Pending,
+        }
+    }
+}
 
 impl Body for Pieces {
     type Data = Bytes;
@@ -183,7 +201,14 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
     let answer = fetch(&host, &address(&host, &device, id).await.unwrap()).await;
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(answer.body().size_hint().exact(), Some(LONG as u64));
-    assert_eq!(answer.headers()["x-content-type-options"], "nosniff");
+    for (name, value) in [
+        ("content-length", "600000"),
+        ("content-type", "text/plain"),
+        ("content-disposition", "attachment"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        assert_eq!(answer.headers()[name], value);
+    }
     assert!(bytes(answer).await == (content, true));
 
     // The same answer as for a blob that does not exist, also when the tenant of the stranger has
@@ -312,9 +337,32 @@ async fn exchanged_content_does_not_reach_a_device() {
     assert!(bytes(answer).await == (Vec::new(), false));
 
     // Exchanged before the request.
-    assert!(host.clock.failures.lock().unwrap().is_empty());
     let answer = fetch(&host, &read).await;
     assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(support::text(answer).1, r#"{"error":"blob_corrupt"}"#);
     let failures = host.clock.failures.lock().unwrap().clone();
-    assert!(failures[0].contains("Corrupt"), "{failures:?}");
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(|failure| failure.contains("Corrupt")));
+}
+
+#[tokio::test]
+async fn a_silent_upload_gives_its_place_back() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    let content = vec![1; LONG];
+    let (_, body) = declare(&host, &device, &declaration(&content)).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    let id = BlobId::of(&content);
+    let owner = tenant("a");
+    let begin = || Upload::begin(&*host.app.blobs, &owner, id, LONG as u64);
+    // One place is left.
+    let other = begin().await.unwrap();
+    let silent = Request::put(to).body(Silent(Some(Bytes::from_static(&[1]))));
+    let answer = host.app.handle(silent.unwrap()).await;
+    assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+    let another = begin().await.unwrap();
+    let status = upload(&host, to, &content).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    drop((other, another));
+    assert_eq!(upload(&host, to, &content).await, StatusCode::NO_CONTENT);
 }

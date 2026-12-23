@@ -10,8 +10,8 @@ use byok_runtime::pipe::{
     self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
 };
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
+    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -118,6 +118,10 @@ fn failed(error: impl fmt::Display) -> OpenError {
     OpenError::Failed(error.to_string())
 }
 
+fn unexpected() -> OpenError {
+    failed(PipeError::Unexpected("no session is open"))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -192,34 +196,48 @@ impl Worker {
         key: Option<byok_runtime::ProviderKey>,
         descriptor: &Descriptor,
     ) -> Result<SessionRef, OpenError> {
-        // `byok_runtime::open` has checked the launch against this descriptor.
+        let launch = ToWorker::Launch(Box::new(launch));
+        let frames = std::iter::once(launch).chain(key.map(ToWorker::Key));
+        let ToDevice::Opened(session) = self.ask(frames, descriptor).await? else {
+            return Err(unexpected());
+        };
+        Ok(session)
+    }
+
+    async fn probe(
+        &mut self,
+        launch: pipe::Launch,
+        descriptor: &Descriptor,
+    ) -> Result<Found, OpenError> {
+        let probe = ToWorker::Probe(Box::new(launch));
+        let answer = self.ask(std::iter::once(probe), descriptor).await?;
+        let ToDevice::Found(found) = answer else {
+            return Err(unexpected());
+        };
+        Ok(found)
+    }
+
+    /// The answer to the first frames.
+    async fn ask(
+        &mut self,
+        frames: impl Iterator<Item = ToWorker>,
+        descriptor: &Descriptor,
+    ) -> Result<ToDevice, OpenError> {
+        // `byok_runtime` has checked the launch against this descriptor.
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
-        let opening = self.open_session(launch, key);
-        timeout(OPEN_WITHIN, opening)
-            .await
-            .unwrap_or_else(|_| Err(failed("the worker did not open the session in time")))
-    }
-
-    async fn open_session(
-        &mut self,
-        launch: pipe::Launch,
-        key: Option<byok_runtime::ProviderKey>,
-    ) -> Result<SessionRef, OpenError> {
-        let frames =
-            std::iter::once(ToWorker::Launch(Box::new(launch))).chain(key.map(ToWorker::Key));
-        for frame in frames {
-            pipe::write(&mut self.stdin, &frame).await.map_err(failed)?;
-        }
-        match self.next().await.map_err(failed)? {
-            ToDevice::Opened(session) => Ok(session),
-            ToDevice::Refused(error) => Err(error),
-            ToDevice::Failed(reason) => Err(OpenError::Failed(reason)),
-            ToDevice::Runtimes(_)
-            | ToDevice::Event(_)
-            | ToDevice::Reply { .. }
-            | ToDevice::Ask { .. } => Err(failed(PipeError::Unexpected("no session is open"))),
+        let answer = async {
+            for frame in frames {
+                pipe::write(&mut self.stdin, &frame).await?;
+            }
+            self.next().await
+        };
+        match timeout(OPEN_WITHIN, answer).await {
+            Ok(Ok(ToDevice::Refused(error))) => Err(error),
+            Ok(Ok(ToDevice::Failed(reason))) => Err(OpenError::Failed(reason)),
+            Ok(answer) => answer.map_err(failed),
+            Err(_) => Err(failed("the worker did not answer in time")),
         }
     }
 }
@@ -237,7 +255,50 @@ impl Runtime for WorkerRuntime {
         &self.descriptor
     }
 
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let Parts {
+            env,
+            mut launch,
+            provider_key,
+            ..
+        } = self.parts(launch);
+        // Nobody needs the key to look for an agent.
+        drop(provider_key);
+        launch.provider_key = false;
+        let mut worker = self.workers.start(env, launch.cwd.clone().into()).await?;
+        let found = worker.probe(launch, &self.descriptor).await;
+        worker.tree.end().await?;
+        found
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let Parts {
+            env,
+            launch,
+            provider_key,
+            tool_gate,
+        } = self.parts(launch);
+        let mut worker = self.workers.start(env, launch.cwd.clone().into()).await?;
+        match worker.open(launch, provider_key, &self.descriptor).await {
+            Ok(session) => Ok(WorkerControl::start(worker, session, tool_gate)),
+            Err(error) => {
+                worker.tree.end().await?;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A launch in the ways that it takes to a worker.
+struct Parts {
+    env: BTreeMap<OsString, OsString>,
+    launch: pipe::Launch,
+    provider_key: Option<byok_runtime::ProviderKey>,
+    tool_gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl WorkerRuntime {
+    fn parts(&self, launch: Launch) -> Parts {
         let Launch {
             cwd,
             scratch,
@@ -248,6 +309,7 @@ impl Runtime for WorkerRuntime {
             effort,
             instructions,
             provider,
+            subscription,
             resume,
             provider_key,
             mcp_servers,
@@ -258,8 +320,7 @@ impl Runtime for WorkerRuntime {
         let temporary = ["TMPDIR", "TEMP", "TMP"];
         env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
         env.extend(temporary.map(|name| (name.into(), scratch.clone().into())));
-        let mut worker = self.workers.start(env, cwd.clone()).await?;
-        let launch = pipe::Launch {
+        let to_worker = pipe::Launch {
             runtime: self.descriptor.id.clone(),
             records: self.workers.records.clone().into(),
             cwd: cwd.into(),
@@ -270,18 +331,18 @@ impl Runtime for WorkerRuntime {
             effort,
             instructions,
             provider,
+            subscription,
             resume,
             mcp_servers,
             tool_gate: tool_gate.is_some(),
             file_scope,
             provider_key: provider_key.is_some(),
         };
-        match worker.open(launch, provider_key, &self.descriptor).await {
-            Ok(session) => Ok(WorkerControl::start(worker, session, tool_gate)),
-            Err(error) => {
-                worker.tree.end().await?;
-                Err(error)
-            }
+        Parts {
+            env,
+            launch: to_worker,
+            provider_key,
+            tool_gate,
         }
     }
 }
@@ -478,9 +539,10 @@ impl Link {
                     None => Err(PipeError::Unexpected("there is no tool gate")),
                 },
                 ToDevice::Failed(reason) => break reason,
-                ToDevice::Runtimes(_) | ToDevice::Opened(_) | ToDevice::Refused(_) => {
-                    Err(PipeError::Unexpected("the session is already open"))
-                }
+                ToDevice::Runtimes(_)
+                | ToDevice::Found(_)
+                | ToDevice::Opened(_)
+                | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };
             if let Err(error) = taken {
                 break error.to_string();

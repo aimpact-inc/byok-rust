@@ -86,7 +86,7 @@ pub trait Environment: Send + Sync {
     /// another process.
     async fn sleep(&self, at_most: u64);
 
-    /// The request that caused it got a 500.
+    /// The request that caused it got a 500, or the answer broke off.
     fn failed(&self, failure: &Failure);
 }
 

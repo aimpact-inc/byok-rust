@@ -1,13 +1,14 @@
 //! Bodies: how much of one is read, and what an answer looks like.
 
-use super::Failure;
-use byok_store::blobs::{BlobError, Reader};
+use super::{Environment, Failure};
+use byok_store::blobs::Reader;
 use bytes::{BufMut, Bytes};
 use http::{HeaderValue, Response, StatusCode, header};
 use http_body::{Body, Frame, SizeHint};
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 /// The body of an answer: JSON, or the bytes of a blob. JSON can hold a token, so `Debug` hides it.
@@ -18,14 +19,25 @@ enum Content {
     Blob { left: u64, next: Next },
 }
 
-/// The next bytes, and the reader for the ones after them.
-type Next = Pin<Box<dyn Future<Output = (Reader, Result<Option<Vec<u8>>, BlobError>)> + Send>>;
+/// The next bytes, and the source of the ones after them.
+type Next = Pin<Box<dyn Future<Output = (Source, Result<Option<Vec<u8>>, Failure>)> + Send>>;
 
-fn next(mut reader: Reader) -> Next {
-    Box::pin(async move {
-        let chunk = reader.next().await;
-        (reader, chunk)
-    })
+struct Source {
+    reader: Reader,
+    environment: Arc<dyn Environment>,
+}
+
+impl Source {
+    fn next(mut self) -> Next {
+        Box::pin(async move {
+            let chunk = self.reader.next().await.map_err(Failure::from);
+            // The status is sent already, so nobody else would tell of it.
+            if let Err(failure) = &chunk {
+                self.environment.failed(failure);
+            }
+            (self, chunk)
+        })
+    }
 }
 
 impl Default for Answer {
@@ -62,15 +74,15 @@ impl Body for Answer {
             Content::Whole(all) => std::mem::take(all),
             Content::Blob { left: 0, .. } => return Poll::Ready(None),
             Content::Blob { left, next: ready } => {
-                let (reader, chunk) = ready!(ready.as_mut().poll(context));
+                let (source, chunk) = ready!(ready.as_mut().poll(context));
                 let chunk = match chunk {
                     Ok(chunk) => chunk.unwrap_or_default(),
                     Err(error) => {
                         *left = 0;
-                        return Poll::Ready(Some(Err(error.into())));
+                        return Poll::Ready(Some(Err(error)));
                     }
                 };
-                *ready = next(reader);
+                *ready = source.next();
                 *left = left.saturating_sub(chunk.len() as u64);
                 chunk.into()
             }
@@ -128,20 +140,31 @@ pub(super) fn empty(status: StatusCode) -> Response<Answer> {
     answer
 }
 
-/// The reference to a blob has its type, and the client goes by that. A browser must not take what
-/// a device made for a page of this server.
-pub(super) fn blob(reader: Reader) -> Response<Answer> {
-    let mut answer = Response::new(Answer(Content::Blob {
-        left: reader.size(),
-        next: next(reader),
-    }));
+/// A browser must not take what a user or an agent made for a page of this server.
+pub(super) fn blob(
+    reader: Reader,
+    content_type: &str,
+    environment: Arc<dyn Environment>,
+) -> Response<Answer> {
+    let left = reader.size();
+    let source = Source {
+        reader,
+        environment,
+    };
+    let next = source.next();
+    let mut answer = Response::new(Answer(Content::Blob { left, next }));
     let headers = answer.headers_mut();
     for (name, value) in [
-        (header::CONTENT_TYPE, "application/octet-stream"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_DISPOSITION, "attachment"),
         (header::CACHE_CONTROL, "no-store"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers.insert(header::CONTENT_LENGTH, left.into());
+    // The protocol takes any text as a type, and a header does not.
+    if let Ok(content_type) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, content_type);
     }
     answer
 }

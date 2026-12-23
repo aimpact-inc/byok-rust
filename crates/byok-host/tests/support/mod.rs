@@ -35,6 +35,7 @@ const WAIT: u64 = 24 * 60 * 60_000;
 pub const BLOBS: Limits = Limits {
     blob: 1024 * 1024,
     tenant: 3 * 1024 * 1024,
+    uploads: 2,
 };
 const FILE: &str = "byok.sqlite";
 

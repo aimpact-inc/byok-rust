@@ -1,0 +1,270 @@
+//! Chooses the runtime of an offer before the claim, and refuses what this device cannot do.
+//!
+//! What a runtime can do is in its [`Descriptor`](byok_runtime::Descriptor), and [`probe`] compares
+//! the launch with it. So this module only fills the launch, and gives a refusal its name on the
+//! wire.
+
+use crate::providers::{ProviderError, Providers};
+use async_trait::async_trait;
+use byok_runtime::{
+    Launch, OpenError, Runtime, ToolCall, ToolGate, Unavailable, UnavailableCause, Verdict, probe,
+};
+use byok_wire::v9::common::RuntimeUnavailableCause;
+use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::task::spawn_blocking;
+
+/// A runtime that the product offers on this device.
+#[derive(Clone)]
+pub struct Candidate {
+    pub runtime: Arc<dyn Runtime>,
+    /// `None` takes the one that the user has installed.
+    pub executable: Option<PathBuf>,
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("runtime", self.runtime.descriptor())
+            .field("executable", &self.executable)
+            .finish()
+    }
+}
+
+/// See [`Runtimes::choose`].
+pub struct Runtimes {
+    candidates: Vec<Candidate>,
+    providers: Arc<Providers>,
+}
+
+impl fmt::Debug for Runtimes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(&self.candidates).finish()
+    }
+}
+
+/// What an offer runs with.
+#[derive(Clone)]
+pub struct Chosen {
+    pub runtime: Arc<dyn Runtime>,
+    pub launch: Launch,
+}
+
+impl fmt::Debug for Chosen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chosen")
+            .field("runtime", self.runtime.descriptor())
+            .field("launch", &self.launch)
+            .finish()
+    }
+}
+
+/// Why this device does not take an offer. All of it may go to the Host, so it names no path.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct Refusal {
+    pub reason: String,
+    pub code: Option<DeclineCode>,
+    /// Only with [`DeclineCode::RuntimeUnavailable`].
+    pub cause: Option<RuntimeUnavailableCause>,
+    /// The same offer can succeed later, or on another device.
+    pub retryable: bool,
+}
+
+impl Runtimes {
+    /// An offer that leaves the choice to the device gets the first of the `candidates` that can
+    /// run it.
+    pub fn new(candidates: Vec<Candidate>, providers: Arc<Providers>) -> Self {
+        Self {
+            candidates,
+            providers,
+        }
+    }
+
+    /// `launch` has everything that does not come from the `target`. It has no tool gate: when
+    /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
+    pub async fn choose(
+        &self,
+        target: &ExecutionTarget,
+        launch: Launch,
+        host_approves: bool,
+    ) -> Result<Chosen, Refusal> {
+        let ExecutionTarget::Harness(target) = target else {
+            return self.first(&launch, host_approves).await;
+        };
+        let id = target.harness_id.as_str();
+        let mut candidates = self.candidates.iter();
+        let candidate = candidates
+            .find(|one| one.runtime.descriptor().id.as_str() == id)
+            .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
+        let launch = self.fill(launch, target).await?;
+        let chosen = candidate.probe(launch, host_approves).await;
+        chosen.map_err(|error| Refusal::of(&error))
+    }
+
+    async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
+        let mut is_able = false;
+        for candidate in &self.candidates {
+            match candidate.probe(launch.clone(), host_approves).await {
+                Ok(chosen) => return Ok(chosen),
+                Err(OpenError::Unsupported(_) | OpenError::Missing(_)) => {}
+                Err(_) => is_able = true,
+            }
+        }
+        if is_able {
+            return Err(Refusal::unavailable(RuntimeUnavailableCause::NoneAvailable));
+        }
+        // Another device may have one.
+        Err(Refusal {
+            retryable: true,
+            ..Refusal::unable("no runtime of this device can run the offer".into())
+        })
+    }
+
+    async fn fill(&self, mut launch: Launch, target: &HarnessTarget) -> Result<Launch, Refusal> {
+        let absent = |what: &str| Refusal::of(&OpenError::Unsupported(what.into()));
+        // No runtime has these yet.
+        if target.service_tier.is_some() {
+            return Err(absent("service_tier"));
+        }
+        if target.account.is_some() {
+            return Err(absent("account"));
+        }
+        launch.effort = target.effort.as_ref().map(|word| word.as_str().to_owned());
+        match &target.selection {
+            HarnessSelection::DeviceDefault {} => {}
+            HarnessSelection::Subscription { model_id } => {
+                launch.model = Some(model_id.as_str().to_owned());
+                launch.subscription = true;
+            }
+            HarnessSelection::ByokProfile {
+                provider_profile,
+                model_id,
+            } => {
+                let providers = self.providers.clone();
+                let (binding, model) = (provider_profile.clone(), model_id.clone());
+                let resolved =
+                    spawn_blocking(move || providers.resolve(&binding, model.as_ref())).await;
+                let Ok(resolved) = resolved else {
+                    return Err(Refusal::unreadable());
+                };
+                let (provider, key) = resolved.map_err(|error| {
+                    let ProviderError::Refused(refusal) = error else {
+                        return Refusal::unreadable();
+                    };
+                    Refusal {
+                        reason: refusal.to_string(),
+                        code: DeclineCode::new(refusal.code()).ok(),
+                        cause: None,
+                        retryable: false,
+                    }
+                })?;
+                launch.provider = Some(provider);
+                launch.provider_key = key;
+            }
+            // Codex and Claude Code have them in no version of byok, and pi has only profiles.
+            HarnessSelection::AdapterModel { .. } => return Err(absent("adapter-model")),
+            HarnessSelection::Byok { .. } => return Err(absent("byok")),
+        }
+        Ok(launch)
+    }
+}
+
+impl Candidate {
+    async fn probe(&self, mut launch: Launch, host_approves: bool) -> Result<Chosen, OpenError> {
+        launch.executable.clone_from(&self.executable);
+        let gate = || Arc::new(NotYet) as Arc<dyn ToolGate>;
+        let probed = Launch {
+            tool_gate: host_approves.then(gate),
+            ..launch.clone()
+        };
+        let found = probe(&*self.runtime, probed).await?;
+        launch.executable = Some(found.executable);
+        Ok(Chosen {
+            runtime: self.runtime.clone(),
+            launch,
+        })
+    }
+}
+
+/// Stands for the gate of the claim. A probe calls no tool.
+#[derive(Debug)]
+struct NotYet;
+
+#[async_trait]
+impl ToolGate for NotYet {
+    async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        Verdict::Deny {
+            reason: "the offer is not claimed".into(),
+        }
+    }
+}
+
+impl Refusal {
+    fn of(error: &OpenError) -> Self {
+        let unable = Self::unable(error.to_string());
+        match error {
+            OpenError::Missing(what) if what == "subscription" => Self {
+                reason: "the agent does not use a subscription of its user".into(),
+                code: Some(DeclineCode::InvalidRequest),
+                ..unable
+            },
+            OpenError::Unsupported(what) if what == "tool_gate" => Self {
+                code: Some(DeclineCode::ToolAuthorizationUnsupported),
+                ..unable
+            },
+            OpenError::Unsupported(what) if what == "file_scope" => Self {
+                code: Some(DeclineCode::FileScopeUnsupported),
+                ..unable
+            },
+            OpenError::Unsupported(_) | OpenError::Missing(_) => unable,
+            OpenError::Unavailable(Unavailable { cause, .. }) => Self::unavailable(match cause {
+                UnavailableCause::NotInstalled => RuntimeUnavailableCause::NotInstalled,
+                UnavailableCause::NotExecutable => RuntimeUnavailableCause::NotExecutable,
+                UnavailableCause::TooOld => RuntimeUnavailableCause::VersionBlocked,
+                UnavailableCause::TimedOut => RuntimeUnavailableCause::ProbeTimeout,
+                UnavailableCause::Unrecognized => RuntimeUnavailableCause::ProbeFailed,
+            }),
+            // These may quote what the system or the agent said.
+            OpenError::NotResumable(_) | OpenError::Failed(_) | OpenError::StillRunning(_) => {
+                Self::unavailable(RuntimeUnavailableCause::ProbeFailed)
+            }
+        }
+    }
+
+    fn unable(reason: String) -> Self {
+        Self {
+            reason,
+            code: Some(DeclineCode::OfferCapabilityMissing),
+            cause: None,
+            retryable: false,
+        }
+    }
+
+    fn unavailable(cause: RuntimeUnavailableCause) -> Self {
+        // Both stay as they are until somebody changes this device.
+        let is_lasting = matches!(
+            cause,
+            RuntimeUnavailableCause::VersionBlocked | RuntimeUnavailableCause::RuntimeNotConfigured
+        );
+        Self {
+            reason: format!("the runtime is not available: {}", cause.as_str()),
+            code: Some(DeclineCode::RuntimeUnavailable),
+            cause: Some(cause),
+            retryable: !is_lasting,
+        }
+    }
+
+    /// Such as a key store that waits for its user.
+    fn unreadable() -> Self {
+        Self {
+            reason: "the provider profiles of this device cannot be read".into(),
+            code: None,
+            cause: None,
+            retryable: true,
+        }
+    }
+}

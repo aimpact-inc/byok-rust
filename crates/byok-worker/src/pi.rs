@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Provider, Runtime, Session,
-    SessionRef, StillRunning, pipe,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Provider, Runtime, Session,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, pipe,
 };
 use serde_json::{Value, json};
 use session::Link;
@@ -78,6 +78,7 @@ fn descriptor() -> Descriptor {
         instructions: true,
         file_scope: true,
         provider: true,
+        subscription: false,
     }
 }
 
@@ -152,19 +153,26 @@ fn pinned(
     Ok(first["tools"].take())
 }
 
+/// The device brings pi along, so nobody searches for it.
+fn program(launch: &Launch) -> Result<PathBuf, OpenError> {
+    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
+    let program = launch.executable.clone();
+    let program = program.ok_or_else(|| OpenError::Missing("executable".into()))?;
+    if !program.is_absolute() || !program.is_file() {
+        let reason = format!("{} is no absolute path of a file", program.display());
+        return Err(unavailable(UnavailableCause::NotInstalled, &reason));
+    }
+    Ok(program)
+}
+
+fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
+    let reason = format!("pi: {reason}");
+    OpenError::Unavailable(Unavailable { cause, reason })
+}
+
 /// `config` is what pi reads when it starts. The key is not in it. Blocks, because it writes that.
 fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Result<Root, OpenError> {
-    let program = launch.executable.clone().filter(|path| path.is_absolute());
-    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
-    let program = program.ok_or_else(|| {
-        OpenError::Unavailable("pi: the launch names no absolute executable".into())
-    })?;
-    if !program.is_file() {
-        let program = program.display();
-        return Err(OpenError::Unavailable(format!(
-            "pi: {program} does not exist"
-        )));
-    }
+    let program = program(launch)?;
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
     config["sessionDir"] = path.into();
@@ -191,16 +199,31 @@ fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Resul
     })
 }
 
+/// The model service of `launch`, and the start of what pi reads about it.
+fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
+    let provider = launch.provider.clone();
+    let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
+    let config = service::config(&provider)?;
+    Ok((provider, config))
+}
+
 #[async_trait]
 impl Runtime for Pi {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        configured(&launch)?;
+        let program = spawn_blocking(move || program(&launch));
+        Ok(Found {
+            executable: program.await.map_err(failed)??,
+            version: None,
+        })
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
-        let provider = launch.provider.clone();
-        let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-        let config = service::config(&provider)?;
+        let (provider, config) = configured(&launch)?;
         let host = HostTools::connect(&launch.mcp_servers).await;
         let host = host.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
@@ -212,7 +235,9 @@ impl Runtime for Pi {
             let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
             let root = root(&start, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
-                SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),
+                SpawnError::Start(error) => {
+                    unavailable(UnavailableCause::NotExecutable, &error.to_string())
+                }
                 SpawnError::Own(_) => failed(error),
             })?;
             Ok::<_, OpenError>((session, tools, definitions, tree, pipes))

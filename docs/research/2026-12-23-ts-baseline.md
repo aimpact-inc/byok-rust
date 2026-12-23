@@ -45,6 +45,7 @@
 | 20 | 一页里未知类型之前有空号就整页拒绝，说不出它保护什么 | `client/src/daemon/long-poll-transport.ts:192` | 不要这条。未知类型本来就挡住游标 | 删掉这项检查 |
 | 21 | 第一条消息前要先把游标 0 写盘，用“没有游标”和“0”表示两种状态 | `client/src/daemon/connection-manager.ts:910` | 游标总是一个数字，轮询总是带上它。少一次写入和一个状态 | 游标默认 0，删掉初始化分支。要先确认 Host 对 `cursor=0` 和省略游标的处理 |
 | 22 | 单写者靠租约标记文件，要比主机、启动次数、pid 和启动时间来猜写入者还在不在，Windows 上复用的 pid 会让标记留到重启 | `client/src/agent-home-writer.ts:18`、`:269` | 用系统文件锁，进程死了内核自己放开。不用推断 | Node 没有这个调用，要靠原生模块。不单独带回 |
+| 23 | runtime 做不做得到一个选项要查四遍：设备拿广播过的能力查一遍、拿 descriptor 查一遍，adapter 的 `prepare()` 再查，启动时又和 manifest 比一遍 | `client/src/daemon/task-runner/offer-runtime.ts:592`；`client/src/adapters/cursor/cursor-adapter.ts:154`、`:171` | 只有 `byok_runtime` 里的一个函数，认领前的 `probe` 和认领后的 `open` 都用它 | adapter 只填 descriptor，`prepare()` 和 `start()` 里的重复检查删掉 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 
