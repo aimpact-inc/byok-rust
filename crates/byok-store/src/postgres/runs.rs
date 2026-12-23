@@ -354,7 +354,7 @@ impl RunStore for PostgresStore {
             )
             .await?;
         }
-        super::commit(transaction).await?;
+        self.commit_change(tenant, transaction).await?;
         for change in commit.runs() {
             if !change.change().messages.is_empty() {
                 self.news.tell(tenant, change.installation());
@@ -477,6 +477,10 @@ impl RunStore for PostgresStore {
         installation: &InstallationId,
     ) -> Result<News, StoreError> {
         Ok(self.news.listen(tenant, installation))
+    }
+
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError> {
+        Ok(self.news.listen_tenant(tenant))
     }
 
     async fn open_run(

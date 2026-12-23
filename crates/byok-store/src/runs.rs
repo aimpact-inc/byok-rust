@@ -214,7 +214,7 @@ pub struct Cleaned<T> {
     pub failed: Vec<(T, StoreError)>,
 }
 
-/// Ends when an installation may have news. See [`RunStore::listen`].
+/// Ends when there may be news. See [`RunStore::listen`] and [`RunStore::listen_tenant`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The number of rows that a call reads or writes depends neither on the runs that ended nor on
@@ -307,6 +307,13 @@ pub trait RunStore: AttemptStore + DeviceStore {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<News, StoreError>;
+
+    /// Like [`Self::listen`], but the result ends after the next commit of this tenant that changes a
+    /// run, a row or an action. It does not tell what changed, and several commits may be one piece
+    /// of news. The commit of another process is told soon after it, or not at all when that process
+    /// dies in between, so also read again after some time without news. Do not write each time that
+    /// it ends: a writer hears its own commits.
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.

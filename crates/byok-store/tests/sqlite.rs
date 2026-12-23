@@ -157,6 +157,14 @@ async fn a_reader_misses_no_message_of_concurrent_writers() {
 }
 
 #[tokio::test]
+async fn who_listens_to_a_tenant_hears_of_each_change() {
+    let dir = TempDir::new().unwrap();
+    // Another store of the same file is not told.
+    let store = open(&dir);
+    contract::actions::told_changes(async || store.clone()).await;
+}
+
+#[tokio::test]
 async fn due_runs_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::runs::due_in_order(async || open(&dir)).await;

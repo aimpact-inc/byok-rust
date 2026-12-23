@@ -385,6 +385,7 @@ impl RunStore for SqliteStore {
         self.database
             .run(move |connection| {
                 write(connection, tenant.as_str(), &commit)?;
+                news.tell_tenant(&tenant);
                 for change in commit.runs() {
                     if !change.change().messages.is_empty() {
                         news.tell(&tenant, change.installation());
@@ -529,6 +530,10 @@ impl RunStore for SqliteStore {
         installation: &InstallationId,
     ) -> Result<News, StoreError> {
         Ok(self.news.listen(tenant, installation))
+    }
+
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError> {
+        Ok(self.news.listen_tenant(tenant))
     }
 
     async fn open_run(
