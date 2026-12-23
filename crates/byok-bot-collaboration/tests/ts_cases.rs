@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{CardId, PersonId, QuestionId, ThreadId, TurnId};
+use byok_bot_collaboration::{CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,7 +315,7 @@ fn asks(state: &Value, thread: &str) -> Vec<Value> {
             "confirmed" if card["run"].is_null() => {
                 json!({ "step": "approved", "approval": approval })
             }
-            "confirmed" => json!({ "step": "acting", "approval": approval,
+            "confirmed" => json!({ "step": "acting", "approval": approval, "claim": "claim",
                 "until": card["run"]["deadlineAt"] }),
             _ => return None,
         };
@@ -1633,7 +1633,13 @@ fn cards(case: &Value) -> (String, String) {
             "done" | "failed" | "unknown" | "not run" => {
                 open["run"] = json!({ "deadlineAt": u64::MAX });
                 let report = report(card);
-                (OnCard::End { report }, 1000)
+                (
+                    OnCard::End {
+                        claim: claim(),
+                        report,
+                    },
+                    1000,
+                )
             }
             _ => {
                 here.push(String::new());
@@ -1647,6 +1653,10 @@ fn cards(case: &Value) -> (String, String) {
         here.push(asked.after(&outcome).1.unwrap_or_default());
     }
     (format!("{ts:?}"), format!("{here:?}"))
+}
+
+fn claim() -> ClaimId {
+    ClaimId::new("claim").unwrap()
 }
 
 /// A step of one card, without the state around it.
@@ -1671,6 +1681,7 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
             };
             let offer = Offer::new(action.kind.clone(), number(&args[1])).unwrap();
             let step = OnCard::Start {
+                claim: claim(),
                 bot: &active,
                 offer: Some(&offer),
                 rule: None,
@@ -1680,10 +1691,17 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         "endCardRun" => {
             assert_eq!(args[0], "restart");
             let report = ActionReport::HostRestarted;
-            asked.ask(OnCard::End { report }, 0)
+            asked.ask(
+                OnCard::End {
+                    claim: claim(),
+                    report,
+                },
+                0,
+            )
         }
         "settleCardCall" if card["run"].is_null() => {
             let step = OnCard::Start {
+                claim: claim(),
                 bot: &active,
                 offer: None,
                 rule: None,
@@ -1692,11 +1710,23 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
         }
         "settleCardCall" => {
             let report = report(after);
-            asked.ask(OnCard::End { report }, 0)
+            asked.ask(
+                OnCard::End {
+                    claim: claim(),
+                    report,
+                },
+                0,
+            )
         }
         _ => {
             let report = report(&args[0]);
-            asked.ask(OnCard::End { report }, number(&args[1]))
+            asked.ask(
+                OnCard::End {
+                    claim: claim(),
+                    report,
+                },
+                number(&args[1]),
+            )
         }
     };
     let here = match outcome {
@@ -1771,7 +1801,7 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         };
         decide(command, 0)
     } else {
-        let step = json!({ "step": "acting", "until": 1, "approval": { "by": "owner", "at": 0 } });
+        let step = json!({ "step": "acting", "claim": "claim", "until": 1, "approval": { "by": "owner", "at": 0 } });
         let ask = json!({ "ask": "card", "card": "c", "step": step });
         let card = json!({ "id": "c", "about": about, "digest": "", "proposal": {
             "proposal": "action", "summary": "", "draft": "{}",
@@ -1781,6 +1811,7 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
             card: &serde_json::from_value(card).unwrap(),
             new: turn_id(id),
             step: OnCard::End {
+                claim: claim(),
                 report: ActionReport::Done { result: None },
             },
         };
@@ -1954,7 +1985,7 @@ fn questions_due(case: &Value) -> (String, String) {
         state["cards"] = json!({});
         state["questions"] = json!({ text(&row["id"]): row });
         let thread = text(&state["turns"][text(&row["turnId"])]["threadId"]).to_owned();
-        here.extend(self::thread(&state, &thread, &Value::Null).expires_at());
+        here.extend(self::thread(&state, &thread, &Value::Null).question_due_at());
     }
     let mut ts: Vec<u64> = case["result"]
         .as_array()
@@ -2049,7 +2080,7 @@ fn ask(case: &Value) -> (String, String) {
             &proposal["action"],
         ];
         for action in actions.into_iter().filter(|action| !action.is_null()) {
-            let row = json!({ "scope": "all", "action": action, "allowed": "1", "changed_at": 0 });
+            let row = json!({ "owner": owner(), "scope": "all", "action": action, "allowed": "1", "changed_at": 0 });
             rules.push(serde_json::from_value(row).unwrap());
         }
     }

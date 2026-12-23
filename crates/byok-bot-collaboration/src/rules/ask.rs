@@ -67,11 +67,20 @@ pub enum NewAsk {
 }
 
 /// Something that the Bot asked for and that nobody will see. The next turn of the thread tells
-/// the Bot.
+/// the Bot, so this says what it was.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refused {
-    pub ask: String,
+    pub wanted: Wanted,
     pub why: NoAsk,
+}
+
+/// What a refused request was about, in the words of the Bot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "wanted", rename_all = "snake_case")]
+pub enum Wanted {
+    Question { text: String },
+    Action { action: String, summary: String },
+    Rule { action: String, reason: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,10 +117,17 @@ impl About {
 }
 
 impl NewAsk {
-    fn id(&self) -> &str {
+    fn wanted(self) -> Wanted {
         match self {
-            Self::Question { id, .. } => id.as_str(),
-            Self::Action { id, .. } | Self::Rule { id, .. } => id.as_str(),
+            Self::Question { text, .. } => Wanted::Question { text },
+            Self::Action { action, .. } => Wanted::Action {
+                action: action.kind.action,
+                summary: action.summary,
+            },
+            Self::Rule { kind, reason, .. } => Wanted::Rule {
+                action: kind.action,
+                reason,
+            },
         }
     }
 }
@@ -134,10 +150,12 @@ impl Asking<'_> {
     ) -> (Vec<Row>, Vec<Refused>) {
         let (mut rows, mut refused) = (Vec::new(), Vec::new());
         for new in asks {
-            let id = new.id().to_owned();
             match self.check(thread, &new) {
                 Ok(()) => rows.push(self.open_one(thread, new, now)),
-                Err(why) => refused.push(Refused { ask: id, why }),
+                Err(why) => refused.push(Refused {
+                    wanted: new.wanted(),
+                    why,
+                }),
             }
         }
         (rows, refused)
@@ -201,7 +219,7 @@ impl Asking<'_> {
                 (ask, Row::Question(question))
             }
             NewAsk::Action { id, digest, action } => {
-                let covers = |rule: &&Rule| rule.covers(self.bot.id(), &action.kind);
+                let covers = |rule: &&Rule| rule.covers(self.owner, self.bot.id(), &action.kind);
                 // An owner who stopped the turn wants to see what it still asks for.
                 let stopping = thread.running().is_some_and(|running| running.cancelling);
                 let rule = self.rules.iter().find(covers).filter(|_| !stopping);
