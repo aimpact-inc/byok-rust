@@ -8,7 +8,7 @@
 
 use crate::blobs::BlobId;
 use crate::devices::DeviceStore;
-use crate::{Applied, AttemptStore, StoreError, Versioned, blob_rows, without_nul};
+use crate::{Applied, AttemptStore, Mail, StoreError, Versioned, blob_rows, without_nul};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
 use byok_kernel::retention::Keep;
@@ -120,6 +120,7 @@ pub struct Commit {
     runs: Vec<RunChange>,
     checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
+    mail: Option<(InstallationId, Mail)>,
 }
 
 impl Commit {
@@ -127,10 +128,16 @@ impl Commit {
         runs: Vec<RunChange>,
         checks: Vec<RowCheck>,
         rows: Vec<RowChange>,
+        mail: Option<(InstallationId, Mail)>,
     ) -> Result<Self, StoreError> {
         without_nul(runs.iter().filter_map(RunChange::request))?;
         check_texts(&checks, &rows)?;
-        Ok(Self { runs, checks, rows })
+        Ok(Self {
+            runs,
+            checks,
+            rows,
+            mail,
+        })
     }
 
     pub fn runs(&self) -> &[RunChange] {
@@ -144,6 +151,11 @@ impl Commit {
 
     pub fn rows(&self) -> &[RowChange] {
         &self.rows
+    }
+
+    /// A message beside those of the runs.
+    pub fn mail(&self) -> Option<&(InstallationId, Mail)> {
+        self.mail.as_ref()
     }
 }
 
@@ -214,7 +226,7 @@ pub struct Cleaned<T> {
     pub failed: Vec<(T, StoreError)>,
 }
 
-/// Ends when an installation may have news. See [`RunStore::listen`].
+/// Ends when there may be news. See [`RunStore::listen`] and [`RunStore::listen_tenant`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The number of rows that a call reads or writes depends neither on the runs that ended nor on
@@ -245,8 +257,9 @@ pub trait RunStore: AttemptStore + DeviceStore {
     /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
     /// run, an attempt or a row that it creates exists. A row of [`Commit::checks`] keeps its
     /// revision until the transaction ends. A later change of a queue expects the revision that an
-    /// earlier one of the same commit makes. A new run for an installation that
-    /// [`DeviceStore::device`] does not find in this tenant is [`StoreError::NotRegistered`].
+    /// earlier one of the same commit makes. A new run or a message of [`tell`] for an installation
+    /// that [`DeviceStore::device`] does not find in this tenant is
+    /// [`StoreError::NotRegistered`].
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError>;
 
     /// The row of another aggregate.
@@ -313,6 +326,13 @@ pub trait RunStore: AttemptStore + DeviceStore {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<News, StoreError>;
+
+    /// Like [`Self::listen`], but the result ends after the next commit of this tenant that changes a
+    /// run, a row or an action. It does not tell what changed, and several commits may be one piece
+    /// of news. The commit of another process is told soon after it, or not at all when that process
+    /// dies in between, so also read again after some time without news. Do not write each time that
+    /// it ends: a writer hears its own commits.
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.
@@ -396,7 +416,26 @@ pub async fn write_rows(
     checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
 ) -> Result<(), StoreError> {
-    let commit = Commit::new(Vec::new(), checks, rows)?;
+    let commit = Commit::new(Vec::new(), checks, rows, None)?;
+    store.commit_runs(tenant, commit).await
+}
+
+/// Writes a row and tells an installation about it. See [`Mail::Row`]. The errors are those of
+/// [`RunStore::commit_runs`].
+pub async fn tell(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    installation: &InstallationId,
+    row: RowChange,
+    version: String,
+) -> Result<(), StoreError> {
+    let mail = Mail::Row {
+        area: row.area.clone(),
+        key: row.key.clone(),
+        version,
+    };
+    let mail = Some((installation.clone(), mail));
+    let commit = Commit::new(Vec::new(), Vec::new(), vec![row], mail)?;
     store.commit_runs(tenant, commit).await
 }
 
@@ -479,7 +518,7 @@ pub async fn apply<J: Join + ?Sized>(
             let change = create(store, tenant, &submission, &request, now, &runs).await?;
             runs.push(change);
         }
-        let commit = Commit::new(runs, joined.checks, joined.rows)?;
+        let commit = Commit::new(runs, joined.checks, joined.rows, None)?;
         match store.commit_runs(tenant, commit).await {
             Ok(()) => return Ok(Applied::Committed),
             Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),

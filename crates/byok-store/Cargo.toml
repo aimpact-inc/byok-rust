@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 files = ["dep:tokio"]
-postgres = ["dep:bytes", "dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres", "tokio/time"]
+postgres = ["dep:bytes", "dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres", "tokio/macros", "tokio/time"]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
 testing = ["sqlite", "rusqlite/trace"]
 
@@ -19,6 +19,7 @@ byok-kernel.workspace = true
 bytes = { version = "1", optional = true }
 deadpool-postgres = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
+serde.workspace = true
 serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
