@@ -23,7 +23,8 @@ pub use bot::{Bot, Mode, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
 pub use card::{
     APPROVAL_MS, Action, ActionOutcome, ActionReport, Approval, Approver, CARD_MS, Card, CardEnd,
-    CardEnding, ERROR_MAX_CHARS, Lost, NotRun, Offer, OfferError, OnCard, Proposal, Step, Verdict,
+    CardEnding, ERROR_MAX_CHARS, Gone, Later, Lost, NotRun, Offer, OfferError, OnCard, Proposal,
+    Step, Verdict,
 };
 pub use deed::{
     ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, MESSAGES_PER_ROOT,
@@ -33,7 +34,7 @@ pub use question::{
     AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
     QuestionEnd, QuestionEnding,
 };
-pub use rule::{Kind, Rule, Scope};
+pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
     AUTO_CLOSE_MS, Account, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX,
@@ -145,8 +146,8 @@ pub enum Command<'a> {
         turn: &'a Turn,
         /// Who has to answer what the Bot asks.
         owner: &'a PersonId,
-        /// The rules of this owner for the actions that the Bot asks for: for each action at most
-        /// one for this Bot and one for all.
+        /// The rules of this owner for the actions that the Bot asks for: for each action and
+        /// connection at most one for this Bot and one for all.
         rules: &'a [Rule],
         reach: &'a Reach<'a>,
         report: Report,
@@ -168,12 +169,13 @@ pub enum Command<'a> {
     },
     /// The owner allows an action for good, in the settings.
     Allow {
-        /// The row of this person, scope and action.
+        /// The row of this person, scope, action and connection.
         rule: Option<&'a Rule>,
         /// It becomes the owner of the rule. The rule covers only the Bots of this person.
         by: PersonId,
         scope: Scope,
         kind: &'a Kind,
+        target: &'a Target,
     },
     /// The owner wants to be asked again. What the owner approved on a card stays approved. What
     /// the rule approved does not start any more.
@@ -295,7 +297,7 @@ pub enum Effect {
     CancelRun {
         run: RunId,
     },
-    /// Whoever carries out the action should stop. Its result does not count any more.
+    /// Whoever carries out the action should stop, if it still can.
     StopAction {
         card: CardId,
     },
@@ -336,7 +338,7 @@ pub enum Reply {
     Turn(TurnId),
     /// The caller, and nobody else, now carries out the action of the card. It is a reply and not
     /// an effect, because an effect can arrive twice and an action outside must not. When the
-    /// caller dies, the action has an unknown end: [`ActionReport::HostRestarted`].
+    /// caller dies, the action has an unknown end: [`OnCard::Lose`].
     Act {
         card: CardId,
         until: u64,
@@ -697,8 +699,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             by,
             scope,
             kind,
+            target,
         } => {
-            let row = Rule::allow(rule, &by, scope, kind, now)?;
+            let row = Rule::allow(rule, &by, scope, kind, target, now)?;
             Ok(commit_or_nothing(row))
         }
         Command::Revoke { rule, by } => Ok(commit_or_nothing(rule.revoke(&by, now)?)),
