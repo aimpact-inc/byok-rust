@@ -203,6 +203,8 @@ async fn session(
             env: std::env::vars_os().collect(),
             executable: launch.executable.map(Into::into),
             model: launch.model,
+            effort: launch.effort,
+            instructions: launch.instructions,
             provider: launch.provider,
             resume: launch.resume,
             provider_key,

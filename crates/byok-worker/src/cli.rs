@@ -16,8 +16,8 @@ use crate::Driver;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Launch, OpenError, ProviderKey, Runtime, Session,
-    SessionRef, StillRunning,
+    Control, ControlError, Descriptor, FailureClass, Launch, OpenError, ProviderKey, Runtime,
+    Session, SessionRef, StillRunning,
 };
 use oar::{
     ControlOutcome, EventBody, Input, Installation, McpServer, McpStartupStatus, ProbeOptions,
@@ -110,6 +110,8 @@ impl Agent {
             // An agent runs some of its tools without asking.
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
+            effort: true,
+            instructions: false,
             provider: false,
         }
     }
@@ -140,6 +142,7 @@ impl Agent {
     fn options(&self, launch: Launch) -> SessionOptions {
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
+        options.effort = launch.effort;
         options.resume = launch.resume.map(|session| session.0);
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = self.native_permissions.map(Into::into);
@@ -170,7 +173,11 @@ impl Cli {
 }
 
 fn failed(error: oar::Error) -> OpenError {
-    OpenError::Failed(error.to_string())
+    match error {
+        // Another try cannot help.
+        oar::Error::UnsupportedOption { option, .. } => OpenError::Unsupported(option),
+        error => OpenError::Failed(error.to_string()),
+    }
 }
 
 #[async_trait]
@@ -343,7 +350,10 @@ impl Control for CliControl {
             RejectionCode::Busy => (None, Err(ControlError::Busy)),
             code if is_closed(code) => (None, Err(ControlError::Closed)),
             // The reason has no other way to the device than the end of the turn.
-            _ => (Some(turns::failed(refusal.reason)), Ok(())),
+            _ => {
+                let end = turns::failed(refusal.reason, FailureClass::Unknown);
+                (Some(end), Ok(()))
+            }
         };
         if self.turns.drop_input(&input, end) {
             error

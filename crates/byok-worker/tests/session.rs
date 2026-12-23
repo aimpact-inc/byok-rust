@@ -10,8 +10,8 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
+    ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
@@ -69,6 +69,7 @@ fn failure(events: &[Event]) -> &str {
         Some(Event::TurnEnded(TurnEnd::Failed {
             message,
             evidence: Evidence::Structured,
+            class: FailureClass::RuntimeExited,
         })) => message,
         other => panic!("{other:?}"),
     }
@@ -470,6 +471,7 @@ async fn the_gate_of_the_device_decides() {
         let ended = Event::ToolEnded {
             call: "1".into(),
             failed: verdict != Verdict::Allow,
+            output: None,
         };
         assert_eq!(next(&mut events).await, Some(ended));
         if let Verdict::Deny { reason } = verdict {
@@ -509,6 +511,7 @@ async fn a_question_is_dropped_with_its_turn() {
     let ended = Event::ToolEnded {
         call: "1".into(),
         failed: false,
+        output: None,
     };
     while next(&mut events).await.unwrap() != ended {}
     control.close().await.unwrap();
@@ -583,6 +586,8 @@ impl RawWorker {
             state: stage.path("state").into(),
             executable: None,
             model: None,
+            effort: None,
+            instructions: None,
             provider: None,
             resume: None,
             mcp_servers: Vec::new(),

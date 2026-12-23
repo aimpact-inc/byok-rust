@@ -82,8 +82,9 @@ pub struct MemberChain {
     /// The head after each entry, so the one of `seq` 1 is first.
     heads: Vec<SealedChainHead>,
     members: BTreeMap<MemberId, MemberBundle>,
-    /// A removed id is final. A device that pairs again is a new member.
-    removed: BTreeSet<MemberId>,
+    /// The position of each removal. A removed id is final: a device that pairs again is a new
+    /// member.
+    removed: BTreeMap<MemberId, Positive>,
     /// Every policy that a scope had, oldest first. A shred keeps them.
     scopes: BTreeMap<String, Vec<ScopePolicy>>,
     shredded: BTreeSet<String>,
@@ -223,7 +224,7 @@ impl MemberChain {
             tenant_id,
             heads: Vec::new(),
             members: BTreeMap::new(),
-            removed: BTreeSet::new(),
+            removed: BTreeMap::new(),
             scopes: BTreeMap::new(),
             shredded: BTreeSet::new(),
         }
@@ -331,6 +332,23 @@ impl MemberChain {
         versions.iter().rev().find(|policy| policy.seq <= seq)
     }
 
+    /// Whether an entry after `seq` took a scope away from a member: a removal of one that any policy
+    /// of the scope named, or a policy without a member of the one before. That member may hold every
+    /// key that was made up to `seq`, so nothing new is sealed with such a key.
+    pub fn lost_reader_since(&self, scope_id: &str, seq: Positive) -> bool {
+        let Some(versions) = self.scopes.get(scope_id) else {
+            return false;
+        };
+        let removed = |id| self.removed.get(id).is_some_and(|at| *at > seq);
+        versions
+            .iter()
+            .any(|policy| policy.members.iter().any(removed))
+            || versions.windows(2).any(|pair| {
+                let (old, new) = (&pair[0], &pair[1]);
+                new.seq > seq && old.members.iter().any(|id| !new.members.contains(id))
+            })
+    }
+
     /// The members that get the key of a scope: those of its policy that are still current.
     pub fn recipients(&self, scope_id: &str) -> impl Iterator<Item = &MemberBundle> {
         self.scope(scope_id)
@@ -415,7 +433,8 @@ impl MemberChain {
                 let member = MemberBundle::from_value(Value::Object(member))
                     .map_err(|_: MemberError| ChainFailure::Subject)?;
                 ensure(
-                    !self.members.contains_key(member.id()) && !self.removed.contains(member.id()),
+                    !self.members.contains_key(member.id())
+                        && !self.removed.contains_key(member.id()),
                 )?;
                 self.members.insert(member.id().clone(), member.clone());
                 return Ok(Some(member));
@@ -424,7 +443,7 @@ impl MemberChain {
                 let Remove { member_id } = subject(entry.subject)?;
                 // Without a member nobody could ever sign again.
                 ensure(self.members.len() > 1 && self.members.remove(&member_id).is_some())?;
-                self.removed.insert(member_id);
+                self.removed.insert(member_id, entry.seq);
             }
             "rotate" => {
                 let rotate: Rotate = subject(entry.subject)?;

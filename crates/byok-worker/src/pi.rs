@@ -5,8 +5,7 @@
 //! file that this module writes for it, and keeps the session in [`Launch::state`].
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
-//! always has the model and the tools that it began with, see [`pinned`], and no system prompt that
-//! could change.
+//! always has the model, the tools and the instructions that it began with, see [`pinned`].
 //!
 //! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
@@ -66,6 +65,9 @@ fn descriptor() -> Descriptor {
         mcp_servers: true,
         tool_gate: true,
         provider_key: true,
+        // pi passes on any word, also to a service that ignores it, so nobody could tell.
+        effort: false,
+        instructions: true,
         provider: true,
     }
 }
@@ -99,14 +101,18 @@ fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
 /// a server may write the same definitions in another order the next time, and the model service
 /// would not know them again.
 fn pinned(
-    resumed: bool,
+    launch: &Launch,
     directory: &Path,
     provider: &Provider,
     tools: Value,
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
-    let now = json!({"service": service::identity(provider), "tools": tools});
-    if !resumed {
+    let now = json!({
+        "service": service::identity(provider),
+        "tools": tools,
+        "instructions": launch.instructions,
+    });
+    if launch.resume.is_none() {
         fs::write(file, now.to_string()).map_err(failed)?;
         return Ok(tools);
     }
@@ -118,6 +124,10 @@ fn pinned(
             let reason = format!("it began with another `{name}` of the provider");
             return Err(OpenError::NotResumable(reason));
         }
+    }
+    if first["instructions"] != now["instructions"] {
+        let reason = "it began with other instructions";
+        return Err(OpenError::NotResumable(reason.into()));
     }
     if first["tools"] != tools {
         let names = |tools: &Value| -> Vec<String> {
@@ -150,6 +160,9 @@ fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Resul
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
     config["sessionDir"] = path.into();
     config["sessionId"] = id.into();
+    if let Some(instructions) = &launch.instructions {
+        config["systemPrompt"] = instructions.as_str().into();
+    }
     let file = launch.scratch.join("pi.json");
     fs::write(&file, config.to_string()).map_err(failed)?;
     let mut args = vec![
@@ -185,7 +198,7 @@ impl Runtime for Pi {
         let definitions = tools.definitions();
         let spawned = spawn_blocking(move || {
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(start.resume.is_some(), &directory, &provider, definitions)?;
+            let definitions = pinned(&start, &directory, &provider, definitions)?;
             let root = root(&start, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),

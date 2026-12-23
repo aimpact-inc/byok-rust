@@ -1,11 +1,15 @@
 //! The published TypeScript server. `tests/ts/run.sh` installs it and starts this test.
 
+use crate::connection::transport;
 use crate::device::{Device, until_stopped};
 use byok_device::http::{Client, Request};
 use byok_device::identity::{Identity, IdentityError};
+use byok_device::mailbox::Transport as _;
+use byok_wire::v9::Count;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// `server.mjs` answers each line with one line of JSON.
@@ -96,6 +100,10 @@ async fn the_typescript_server_agrees() {
     identity.pair(&server.text("code")).await.unwrap();
     assert_eq!(server.ask("devices"), id(&identity));
     assert_accepted(&url, &identity).await;
+
+    let identity = Arc::new(identity);
+    let greeted = transport(&identity).connect(Count::new(0).unwrap()).await;
+    assert_eq!(greeted, Ok(()));
 }
 
 async fn assert_accepted(url: &str, identity: &Identity) {

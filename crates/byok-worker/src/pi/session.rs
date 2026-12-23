@@ -4,8 +4,8 @@ use super::read;
 use super::tools::HostTools;
 use crate::redact::Redactor;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, Protocol, ProviderKey, ToolCall, ToolGate, TurnEnd,
-    Verdict,
+    ControlError, Event, Evidence, FailureClass, Launch, Protocol, ProviderKey, ToolCall, ToolGate,
+    ToolText, TurnEnd, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -341,7 +341,8 @@ impl Link {
             }
             Err(Refused::Closed) => return Err(ControlError::Closed),
             Err(refused) => {
-                self.event(&mut state, Event::TurnEnded(failed(refused.to_string())));
+                let end = failed(refused.to_string(), FailureClass::Unknown);
+                self.event(&mut state, Event::TurnEnded(end));
             }
         }
         Ok(())
@@ -448,6 +449,10 @@ impl Link {
     }
 
     fn end(&self, state: &mut State, reason: &str) {
+        self.end_as(state, reason, FailureClass::Unknown);
+    }
+
+    fn end_as(&self, state: &mut State, reason: &str, class: FailureClass) {
         let Some(out) = state.out.take() else { return };
         state.reason = reason.into();
         if state.turn.take().is_some() {
@@ -455,7 +460,7 @@ impl Link {
             out.last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
-                failed(reason.into())
+                failed(reason.into(), class)
             }));
         }
         self.let_go(state);
@@ -509,7 +514,7 @@ impl Link {
                 Err(error) => break error.to_string(),
             }
         };
-        self.finish(&reason);
+        self.end_as(&mut self.state(), &reason, FailureClass::RuntimeExited);
     }
 
     fn frame(self: &Arc<Self>, frame: &Value) {
@@ -567,11 +572,17 @@ impl Link {
             }
             "tool_execution_start" => {
                 let (call, name) = (text("toolCallId"), text("toolName"));
-                self.event(state, Event::ToolStarted { call, name });
+                let input = Some(ToolText::Whole(frame["args"].to_string()));
+                self.event(state, Event::ToolStarted { call, name, input });
             }
             "tool_execution_end" => {
                 let (call, failed) = (text("toolCallId"), frame["isError"] == true);
-                self.event(state, Event::ToolEnded { call, failed });
+                let ended = Event::ToolEnded {
+                    call,
+                    failed,
+                    output: output(&frame["result"]),
+                };
+                self.event(state, ended);
             }
             "agent_settled" => {
                 let end = match frame["outcome"].as_str() {
@@ -579,7 +590,10 @@ impl Link {
                     Some("aborted") => TurnEnd::Interrupted,
                     // An interrupt that meets a running tool is a failure for pi.
                     _ if turn.interrupted => TurnEnd::Interrupted,
-                    _ => failed(frame["error"].as_str().unwrap_or("no reason").into()),
+                    _ => {
+                        let reason = frame["error"].as_str().unwrap_or("no reason");
+                        failed(reason.into(), class(&frame["failure"]))
+                    }
                 };
                 if frame["pendingOperations"] == json!([]) {
                     return self.turn_ended(state, end);
@@ -622,7 +636,7 @@ impl Link {
         } else if let Some(turn) = state.turn.as_mut().filter(|turn| turn.frame == id) {
             match answer {
                 Ok(mut data) => turn.id = data["turnId"].take(),
-                Err(reason) => self.turn_ended(state, failed(reason)),
+                Err(reason) => self.turn_ended(state, failed(reason, FailureClass::Unknown)),
             }
         } else if let (Some(turn), Err(_)) = (&mut state.turn, answer) {
             // pi has no turn any more, and its end is on the way.
@@ -672,12 +686,41 @@ impl Link {
     }
 }
 
-/// pi says that a run failed in a field of its own, never in what the model wrote. It also says why,
-/// in `failure`, but [`TurnEnd`] has no place for that. `message` is only for people.
-fn failed(message: String) -> TurnEnd {
+fn output(result: &Value) -> Option<ToolText> {
+    let parts = result["content"].as_array()?.iter().map(|part| {
+        let kind = part["mimeType"].as_str().or(part["type"].as_str());
+        let text = part["text"].as_str().map(ToOwned::to_owned);
+        text.unwrap_or_else(|| format!("[{}]", kind.unwrap_or("unknown")))
+    });
+    Some(ToolText::Whole(parts.collect::<Vec<_>>().join("\n")))
+}
+
+/// pi says that a run failed in a field of its own, never in what the model wrote.
+fn failed(message: String, class: FailureClass) -> TurnEnd {
     TurnEnd::Failed {
         message,
         evidence: Evidence::Structured,
+        class,
+    }
+}
+
+/// `failure` is what pi says about the cause. The status counts for a cause that pi has no kind for,
+/// and means the same as it does to `oar`.
+fn class(failure: &Value) -> FailureClass {
+    match failure["kind"].as_str().unwrap_or_default() {
+        "auth" => FailureClass::Auth,
+        "quota" => FailureClass::Quota { resets_at: None },
+        "rate_limit" => FailureClass::RateLimited,
+        "model_not_found" => FailureClass::ModelUnavailable,
+        "context_overflow" => FailureClass::InputTooLarge,
+        _ => match failure["httpStatus"].as_u64() {
+            Some(400) => FailureClass::InvalidRequest,
+            Some(402) => FailureClass::Billing,
+            Some(503 | 529) => FailureClass::Overloaded,
+            Some(500..=599) => FailureClass::Provider,
+            // Also a connection that broke, which can be the fault of either side.
+            _ => FailureClass::Unknown,
+        },
     }
 }
 
@@ -746,6 +789,8 @@ mod tests {
                 env: BTreeMap::new(),
                 executable: None,
                 model: None,
+                effort: None,
+                instructions: None,
                 provider: None,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
@@ -789,6 +834,46 @@ mod tests {
         TurnEnd::Failed {
             message: message.into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Unknown,
+        }
+    }
+
+    #[test]
+    fn the_cause_of_a_failure_has_one_class() {
+        let cases = [
+            (
+                json!({"kind": "quota", "httpStatus": 429}),
+                FailureClass::Quota { resets_at: None },
+            ),
+            (
+                json!({"kind": "rate_limit", "httpStatus": 429}),
+                FailureClass::RateLimited,
+            ),
+            (
+                json!({"kind": "model_not_found", "httpStatus": 404}),
+                FailureClass::ModelUnavailable,
+            ),
+            (
+                json!({"kind": "context_overflow", "httpStatus": 400}),
+                FailureClass::InputTooLarge,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 400}),
+                FailureClass::InvalidRequest,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 402}),
+                FailureClass::Billing,
+            ),
+            (
+                json!({"kind": "other", "httpStatus": 529}),
+                FailureClass::Overloaded,
+            ),
+            (json!({"kind": "connection"}), FailureClass::Unknown),
+            (json!({"kind": "a new one"}), FailureClass::Unknown),
+        ];
+        for (failure, expected) in cases {
+            assert_eq!(class(&failure), expected, "{failure}");
         }
     }
 

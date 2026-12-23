@@ -180,7 +180,7 @@ impl Output {
                 "last {} of line {first} (line is {whole})",
                 size(text.len())
             )
-        } else if by == Some(Limit::Bytes) {
+        } else if by.map_or(self.length > MAX_BYTES, |by| by == Limit::Bytes) {
             let most = size(MAX_BYTES);
             format!("lines {first}-{total} of {total} ({most} limit)")
         } else {
@@ -305,14 +305,10 @@ impl Call for Bash {
             .map_err(|error| error.to_string())?;
         let (tree, pipes) = session
             .trees
-            .spawn(root)
+            .spawn_without_input(root)
             .map_err(|error| error.to_string())?;
-        drop(pipes.stdin);
         let mut output = Output::new(session.scratch.clone());
-        let mut running = Leftover {
-            tree,
-            pipes: Pipes::new(pipes.stdout, pipes.stderr),
-        };
+        let mut running = Leftover { tree, pipes };
 
         let start = Instant::now();
         let mut exit = None;
@@ -412,4 +408,16 @@ fn only_the_end_of_an_endless_output_is_held() {
             .text("")
             .contains("[Showing lines 976-1000 of 1000 (50.0KB limit).")
     );
+}
+
+#[test]
+fn an_output_that_would_fill_the_disk_is_not_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut output = Output::new(directory.path().into());
+    output.push(&[b'a'; MAX_BYTES + 1], &"a".repeat(MAX_BYTES + 1));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    output.bytes = MAX_SAVED;
+    output.push(b"a", "a");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    assert!(output.text("").contains("Could not save the full output"));
 }
