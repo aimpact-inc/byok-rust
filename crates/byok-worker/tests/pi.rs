@@ -148,8 +148,10 @@ fn unmarked(value: &Value) -> Value {
 /// one ended.
 fn goes_on(before: &Value, after: &Value) -> bool {
     let [before, after] = [before, after].map(unmarked);
-    let same = |part: &str| before[part].to_string() == after[part].to_string();
-    let [before, after] = [&before, &after].map(|body| body["messages"].to_string());
+    // As text, because the order of the keys counts.
+    let text = |part: &str| [&before, &after].map(|body| body[part].to_string());
+    let same = |part: &str| text(part)[0] == text(part)[1];
+    let [before, after] = text("messages");
     same("tools") && same("system") && after.starts_with(before.strip_suffix(']').unwrap())
 }
 
