@@ -3,10 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::claim::{ClaimError, Claims, is_base64url, is_trimmed, require, unix_ms, unsigned};
+use super::claim::{ClaimError, Claims, require};
 use super::device_proof::{ensure, is_tenant_id};
 use super::envelope::{DeviceKeyRow, Envelope, VerifyError};
 use crate::object::object;
+use crate::scalar::{is_base64url, is_trimmed, unix_ms, unsigned};
 
 /// The hard ceiling on `issuedAt` to `expiresAt`, whoever minted the envelope.
 pub const DEVICE_ASSERTION_MAX_TTL_MS: u64 = 300_000;

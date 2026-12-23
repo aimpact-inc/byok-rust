@@ -102,7 +102,9 @@ dependencies = [
  "byok-platform",
  "byok-runtime",
  "byok-store",
+ "byok-wire",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
