@@ -63,6 +63,8 @@ fn what_is_no_schedule_is_refused() {
     for fits in [
         json!({}),
         json!({"minute": 59, "hour": 23}),
+        json!({"minute": 0.0, "hour": 9.0}),
+        json!({"dayOfMonth": 28.0, "month": 2.0}),
         json!({"daysOfWeek": ["mon"]}),
         json!({"daysOfWeek": week}),
         json!({"dayOfMonth": 31}),
@@ -84,6 +86,10 @@ fn what_is_no_schedule_is_refused() {
         json!({"minute": "5"}),
         json!({"hour": 24}),
         json!({"hour": null}),
+        json!({"minute": 1e30}),
+        json!({"daysOfWeek": null}),
+        json!({"dayOfMonth": null}),
+        json!({"dayOfMonth": 1, "month": null}),
         json!({"dayOfMonth": 0}),
         json!({"dayOfMonth": 32}),
         json!({"dayOfMonth": 1, "month": 13}),
@@ -114,6 +120,7 @@ fn what_is_no_schedule_is_refused() {
         "",
         "Asia/Shanghai ",
         "Etc/Unknown",
+        "Factory",
     ];
     for zone in zones {
         assert_eq!(why(json!({"tz": zone})), Unfit::Zone(zone.into()));
