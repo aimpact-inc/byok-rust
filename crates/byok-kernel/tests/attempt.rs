@@ -1,7 +1,9 @@
 //! Checks the attempt rules over every reachable state, not over chosen examples.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::{Attempt, Command, Decision, Message, Outcome, Phase, Refusal, Report};
+use byok_kernel::attempt::{
+    Attempt, Closing, Command, Decision, Message, Outcome, Phase, Refusal, Report, Settlement,
+};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId};
 use std::collections::{HashSet, VecDeque};
 
@@ -109,6 +111,42 @@ fn an_outcome_never_changes() {
         if let Some(outcome) = before.outcome() {
             assert_eq!(after.outcome(), Some(outcome), "{command:?}");
         }
+    }
+}
+
+#[test]
+fn a_retirement_records_its_cause_also_during_a_cancellation() {
+    let (states, _) = edges();
+    let cause = String::from("revoked");
+    for state in states {
+        let retire = Command::Retire {
+            cause: cause.clone(),
+        };
+        let Ok(Decision::Commit { next, .. }) = state.decide(retire) else {
+            assert!(matches!(state.phase(), Phase::Settled { .. }), "{state:?}");
+            continue;
+        };
+        let expected = match state.phase() {
+            Phase::Cancelling { executor, reason } => Settlement::Host {
+                executor: executor.clone(),
+                reason: reason.clone(),
+                closed_by: Closing::Retirement {
+                    cause: cause.clone(),
+                },
+            },
+            Phase::Offered
+            | Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Settled { .. } => Settlement::Retired {
+                cause: cause.clone(),
+            },
+        };
+        assert_eq!(
+            next.phase(),
+            &Phase::Settled {
+                settlement: expected
+            }
+        );
     }
 }
 
