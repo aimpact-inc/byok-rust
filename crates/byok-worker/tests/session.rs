@@ -221,6 +221,33 @@ async fn a_worker_of_another_build_is_refused() {
 }
 
 #[tokio::test]
+async fn a_worker_that_never_opens_its_session_is_given_up_and_ended() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(BREAK.into(), "silent".into());
+    let runtime = runtime(&stage, &launch).await.unwrap();
+    let opening = tokio::spawn(async move { open(&runtime, launch).await });
+    let deadline = Instant::now() + LONG;
+    while !stage.is_up("worker") {
+        assert!(Instant::now() < deadline, "the worker got no launch");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!opening.is_finished() && !stage.is_dead("worker"));
+    // The time of the device now flies until its limit. The end of the worker takes real time.
+    tokio::time::pause();
+    let refused = timeout(LONG * 4, opening).await.expect("no limit");
+    let refused = refused.unwrap().unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::Failed(reason) if reason.contains("in time")),
+        "{refused}"
+    );
+    if cfg!(windows) {
+        stage.until("the worker is gone", || stage.is_dead("worker"));
+    }
+    assert!(stage.is_dead("worker"));
+}
+
+#[tokio::test]
 async fn a_bad_frame_of_the_worker_ends_the_session() {
     for (way, reason) in [
         ("long", "longer than"),

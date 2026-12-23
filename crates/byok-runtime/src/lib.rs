@@ -119,6 +119,7 @@ pub enum Event {
         call: String,
         failed: bool,
     },
+    /// What was used since the last event of this kind.
     Usage {
         input_tokens: u64,
         output_tokens: u64,
