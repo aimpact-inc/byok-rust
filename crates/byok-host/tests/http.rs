@@ -5,7 +5,6 @@ mod support;
 
 use byok_host::http::Owner;
 use byok_kernel::InstallationId;
-use byok_store::devices::DeviceStore as _;
 use byok_wire::proof::{DEVICE_PROOF_HEADER, DeviceProofClaims, DeviceSigningKey, Envelope, Valid};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
