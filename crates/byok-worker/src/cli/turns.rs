@@ -3,11 +3,12 @@
 use byok_runtime::{ControlError, Event, Evidence, TurnEnd};
 use oar::{EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolResult, TurnOutcome};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, OwnedPermit};
+use tokio::time::{Instant, timeout_at};
 
 /// The turn that belongs to the last prompt.
 ///
@@ -34,15 +35,27 @@ pub(super) struct Running {
 struct State {
     /// `None` after the end of the session.
     out: Option<Out>,
-    /// Accepted by the agent, or on their way to it, and in no turn that has ended.
-    inputs: BTreeSet<String>,
-    /// The agent has begun to work on an input.
-    active: bool,
+    /// Accepted by the agent, or on their way to it, and in no turn that has ended. `true` when the
+    /// agent has begun to work on the input.
+    inputs: BTreeMap<String, bool>,
     now: Running,
     /// How the last turn ended while inputs were left.
     end: Option<TurnEnd>,
     used: TokenTotals,
     closing: bool,
+}
+
+impl State {
+    fn is_active(&self) -> bool {
+        self.inputs.values().any(|started| *started)
+    }
+
+    /// The agent can still answer a steer after an interrupt, and the prompt stays interrupted.
+    fn note(&mut self, end: TurnEnd) {
+        if self.end != Some(TurnEnd::Interrupted) {
+            self.end = Some(end);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -62,8 +75,7 @@ impl Turns {
         };
         let state = State {
             out: Some(Out { events, last }),
-            inputs: BTreeSet::new(),
-            active: false,
+            inputs: BTreeMap::new(),
             now: Running::default(),
             end: None,
             used: TokenTotals::default(),
@@ -90,7 +102,7 @@ impl Turns {
         if !state.inputs.is_empty() {
             return Err(ControlError::Busy);
         }
-        state.inputs.insert(input.into());
+        state.inputs.insert(input.into(), false);
         state.now.prompt += 1;
         Ok(())
     }
@@ -107,13 +119,15 @@ impl Turns {
         }
     }
 
-    /// Waits until the agent works on `prompt`, or on any prompt. `steer` then belongs to it.
+    /// Waits until the agent works on `prompt`, or on any prompt. `steer` then belongs to it. `None`
+    /// when the agent has not begun in time.
     pub(super) async fn active(
         &self,
         prompt: Option<u64>,
+        until: Instant,
         steer: Option<&str>,
-    ) -> Result<Running, ControlError> {
-        self.wait(|state| {
+    ) -> Result<Option<Running>, ControlError> {
+        let begun = self.wait(|state| {
             if state.out.is_none() || state.closing {
                 return Some(Err(ControlError::Closed));
             }
@@ -121,12 +135,14 @@ impl Turns {
             if state.inputs.is_empty() || is_other {
                 return Some(Err(ControlError::NotRunning));
             }
-            state.active.then(|| {
-                state.inputs.extend(steer.map(Into::into));
+            state.is_active().then(|| {
+                let steer = steer.map(|input| (input.to_owned(), false));
+                state.inputs.extend(steer);
                 Ok(state.now)
             })
-        })
-        .await
+        });
+        let begun = timeout_at(until, begun).await;
+        begun.map_or(Ok(None), |running| running.map(Some))
     }
 
     pub(super) async fn ended(&self, turn: Running) {
@@ -140,9 +156,11 @@ impl Turns {
     }
 
     fn take_out(&self, state: &mut State, input: &str, end: Option<TurnEnd>) -> bool {
-        let taken = state.inputs.remove(input);
+        let taken = state.inputs.remove(input).is_some();
         if taken {
-            state.end = state.end.take().or(end);
+            if let Some(end) = end {
+                state.note(end);
+            }
             self.settle(state);
         }
         taken
@@ -192,7 +210,6 @@ impl Turns {
         if !state.inputs.is_empty() {
             return;
         }
-        state.active = false;
         state.now.turn += 1;
         if let Some(end) = state.end.take() {
             self.send(state, Event::TurnEnded(end));
@@ -234,51 +251,72 @@ impl Turns {
     /// a steer.
     fn lifecycle(&self, state: &mut State, native: &Value) {
         let input = native["command_uuid"].as_str().unwrap_or_default();
+        let Some(started) = state.inputs.get_mut(input) else {
+            return;
+        };
         match native["state"].as_str() {
-            Some("started") if state.inputs.contains(input) => {
-                state.active = true;
+            Some("started") => {
+                *started = true;
                 self.changed.notify_waiters();
             }
             Some("cancelled") => {
-                self.take_out(state, input, Some(TurnEnd::Interrupted));
+                let has_failed = matches!(state.end, Some(TurnEnd::Failed { .. }));
+                let end = (!has_failed).then_some(TurnEnd::Interrupted);
+                self.take_out(state, input, end);
             }
-            _ => {}
+            // Not the end, because the result of the turn can come later.
+            Some("queued" | "completed") => {}
+            _ => self.break_off(state, "the agent reported an unknown state of an input"),
         }
     }
 
     fn event(&self, state: &mut State, event: &EventBody, declined: bool) {
         match event {
             EventBody::TurnActive { .. } if !self.names_inputs => {
-                state.active = !state.inputs.is_empty();
+                for started in state.inputs.values_mut() {
+                    *started = true;
+                }
                 self.changed.notify_waiters();
             }
             EventBody::TurnEnded {
                 outcome, input_ids, ..
             } => {
-                let before = state.inputs.len();
                 if self.names_inputs {
-                    for input in input_ids.iter().flatten() {
+                    let named = || input_ids.iter().flatten();
+                    let mut ours = named()
+                        .filter_map(|input| state.inputs.get(input))
+                        .peekable();
+                    if ours.peek().is_none() {
+                        // Nobody asked for this turn, or the agent does not name inputs any more.
+                        if state.is_active() {
+                            self.break_off(state, "a turn ended without the name of its input");
+                        }
+                        return;
+                    }
+                    let completed = matches!(outcome, TurnOutcome::Completed { .. });
+                    if completed && !ours.all(|started| *started) {
+                        self.break_off(state, "a turn completed for an input that never started");
+                        return;
+                    }
+                    for input in named() {
                         state.inputs.remove(input);
                     }
+                    state.inputs.retain(|_, started| !*started);
+                } else if state.inputs.is_empty() {
+                    return;
                 } else {
                     state.inputs.clear();
                 }
-                if state.inputs.len() < before {
-                    state.active = false;
-                    state.now.turn += 1;
-                    self.changed.notify_waiters();
-                    // Claude Code can still answer a steer in a turn of its own after an interrupt.
-                    if state.end != Some(TurnEnd::Interrupted) {
-                        state.end = Some(match outcome {
-                            TurnOutcome::Completed { .. } => TurnEnd::Completed,
-                            TurnOutcome::Aborted => TurnEnd::Interrupted,
-                            TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
-                        });
-                    }
-                    self.settle(state);
-                }
+                state.now.turn += 1;
+                self.changed.notify_waiters();
+                state.note(match outcome {
+                    TurnOutcome::Completed { .. } => TurnEnd::Completed,
+                    TurnOutcome::Aborted => TurnEnd::Interrupted,
+                    TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                });
+                self.settle(state);
             }
-            _ if !state.active => {}
+            _ if !state.is_active() => {}
             EventBody::TextDelta { text, .. } if !text.is_empty() => {
                 let delta = text.clone();
                 self.send(state, Event::Text { delta });
@@ -362,6 +400,19 @@ mod tests {
         turns.record(ROOT, &RawEvent { record, envelope });
     }
 
+    async fn steer(turns: &Turns, input: &str) {
+        let running = turns.active(None, Instant::now(), Some(input)).await;
+        assert!(running.unwrap().is_some());
+    }
+
+    /// The end that a session gets when it is broken off in the prompt "a".
+    fn assert_broken_off(turns: &Turns, events: &mut mpsc::Receiver<Event>, reason: &str) {
+        let end = Event::TurnEnded(failed(reason.into()));
+        assert_eq!(sent(events), [end]);
+        assert!(events.is_closed());
+        assert_eq!(turns.begin("b"), Err(ControlError::Closed));
+    }
+
     const ACTIVE: E = E::TurnActive { input_id: None };
 
     fn ended(inputs: &[&str]) -> E {
@@ -427,7 +478,7 @@ mod tests {
         let (turns, mut events) = Turns::new(true, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
-        turns.active(None, Some("b")).await.unwrap();
+        steer(&turns, "b").await;
         frame(&turns, Value::Null, vec![ended(&["a"])]);
         assert_eq!(turns.begin("c"), Err(ControlError::Busy));
         assert_eq!(sent(&mut events), []);
@@ -441,13 +492,69 @@ mod tests {
         let (turns, mut events) = Turns::new(true, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
-        turns.active(None, Some("b")).await.unwrap();
+        steer(&turns, "b").await;
         let aborted = ended_as(TurnOutcome::Aborted, &["a"]);
         frame(&turns, Value::Null, vec![aborted]);
         becomes(&turns, "b", "started");
         frame(&turns, Value::Null, vec![ended(&["b"])]);
         let end = Event::TurnEnded(TurnEnd::Interrupted);
         assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_with_a_cancelled_steer_is_interrupted() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        steer(&turns, "b").await;
+        frame(&turns, Value::Null, vec![ended(&["a"])]);
+        becomes(&turns, "b", "cancelled");
+        let end = Event::TurnEnded(TurnEnd::Interrupted);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[test]
+    fn a_turn_without_the_name_of_its_input_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        let nameless = E::TurnEnded {
+            outcome: TurnOutcome::completed(),
+            input_id: None,
+            input_ids: None,
+            fork_anchor: None,
+        };
+        frame(&turns, Value::Null, vec![nameless]);
+        let reason = "a turn ended without the name of its input";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[test]
+    fn an_answer_to_an_input_that_never_started_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![E::text("lost"), ended(&["a"])]);
+        let reason = "a turn completed for an input that never started";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[test]
+    fn an_unknown_state_of_an_input_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "of nobody", "paused");
+        becomes(&turns, "a", "paused");
+        let reason = "the agent reported an unknown state of an input";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_turn_has_a_limit() {
+        let (turns, _events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "completed");
+        let running = turns.active(None, Instant::now(), None).await;
+        assert_eq!(running, Ok(None));
     }
 
     #[test]

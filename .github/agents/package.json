@@ -1,0 +1,9 @@
+{
+  "name": "byok-test-agents",
+  "description": "The oldest versions that the drivers of byok-worker accept",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.353",
+    "@openai/codex": "0.179.0"
+  }
+}

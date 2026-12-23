@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// The capability in the address of the MCP server.
 pub const CAPABILITY: &str = "capability-51c8";
+/// How long an MCP server with `slow` in its path takes to list its tools.
+pub const SLOW: Duration = Duration::from_secs(3);
 /// What the MCP tool answers.
 pub const TOOL_ANSWER: &str = "the host says 4711";
 
@@ -87,13 +89,23 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let protocol = match path.as_str() {
         "/v1/responses" => Protocol::OpenAi,
         "/v1/messages" => Protocol::Anthropic,
-        _ if path.ends_with(CAPABILITY) && body.is_object() => return mcp(stream, &body),
+        _ if path.ends_with(CAPABILITY) && body.is_object() => {
+            if path.contains("/slow/") && body["method"] == "tools/list" {
+                std::thread::sleep(SLOW);
+            }
+            return mcp(stream, &body);
+        }
         _ => return answer(&mut stream, 404, &json!({"error": {"message": "not here"}})),
     };
-    shared.asked.lock().unwrap().push((key, body.clone()));
+    let number = {
+        let mut asked = shared.asked.lock().unwrap();
+        asked.push((key.clone(), body.clone()));
+        asked.len()
+    };
     let mut reply = Reply {
         stream,
         protocol,
+        number,
         blocks: 0,
     };
     match next(&body) {
@@ -101,6 +113,16 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             reply.open()?;
             reply.text(&[&format!("result: {text}")])?;
             reply.close("end_turn")
+        }
+        // Like a real provider that does not know the key.
+        Next::Order(order) if order == "quote" => {
+            let message = format!("Incorrect API key provided: {key}. Check it.");
+            let error = json!({"type": "invalid_request_error", "message": message});
+            answer(
+                &mut reply.stream,
+                401,
+                &json!({"type": "error", "error": error}),
+            )
         }
         Next::Order(order) => obey(&mut reply, &order, &body, shared),
     }
@@ -295,6 +317,8 @@ enum Protocol {
 struct Reply {
     stream: TcpStream,
     protocol: Protocol,
+    /// Makes its ids unique, because an agent puts parts with the same id together.
+    number: usize,
     /// How many blocks of text have started.
     blocks: u64,
 }
@@ -314,7 +338,7 @@ impl Reply {
         self.event(match self.protocol {
             Protocol::OpenAi => json!({"type": "response.created", "response": {"id": "r"}}),
             Protocol::Anthropic => json!({"type": "message_start", "message": {
-                "id": "m", "type": "message", "role": "assistant", "content": [],
+                "id": format!("m{}", self.number), "type": "message", "role": "assistant", "content": [],
                 "model": "test-model", "stop_reason": null, "stop_sequence": null,
                 "usage": {"input_tokens": 7, "output_tokens": 1},
             }}),
@@ -334,7 +358,7 @@ impl Reply {
         self.blocks += 1;
         self.event(match self.protocol {
             Protocol::OpenAi => json!({"type": "response.output_item.added",
-                "output_index": index, "item": message(index, "")}),
+                "output_index": index, "item": self.message(index, "")}),
             Protocol::Anthropic => json!({"type": "content_block_start",
                 "index": index, "content_block": {"type": "text", "text": ""}}),
         })
@@ -344,7 +368,7 @@ impl Reply {
         let index = self.blocks - 1;
         self.event(match self.protocol {
             Protocol::OpenAi => json!({"type": "response.output_text.delta",
-                "item_id": format!("i{index}"), "output_index": index, "content_index": 0,
+                "item_id": self.item(index), "output_index": index, "content_index": 0,
                 "delta": delta}),
             Protocol::Anthropic => json!({"type": "content_block_delta",
                 "index": index, "delta": {"type": "text_delta", "text": delta}}),
@@ -355,15 +379,16 @@ impl Reply {
         let index = self.blocks - 1;
         self.event(match self.protocol {
             Protocol::OpenAi => json!({"type": "response.output_item.done",
-                "output_index": index, "item": message(index, text)}),
+                "output_index": index, "item": self.message(index, text)}),
             Protocol::Anthropic => json!({"type": "content_block_stop", "index": index}),
         })
     }
 
     fn call(&mut self, call: &ToolCall) -> io::Result<()> {
         let arguments = call.arguments.to_string();
+        let id = format!("call-{}", self.number);
         if let Protocol::OpenAi = self.protocol {
-            let mut item = json!({"type": "function_call", "id": "f", "call_id": "call-1",
+            let mut item = json!({"type": "function_call", "id": format!("f{id}"), "call_id": id,
                 "name": call.name, "arguments": arguments});
             if let Some(namespace) = &call.namespace {
                 item["namespace"] = json!(namespace);
@@ -373,7 +398,7 @@ impl Reply {
         }
         self.event(
             json!({"type": "content_block_start", "index": 0, "content_block": {
-            "type": "tool_use", "id": "call-1", "name": call.name, "input": {}}}),
+            "type": "tool_use", "id": id, "name": call.name, "input": {}}}),
         )?;
         self.event(json!({"type": "content_block_delta", "index": 0, "delta": {
             "type": "input_json_delta", "partial_json": arguments}}))?;
@@ -391,10 +416,15 @@ impl Reply {
             "usage": {"output_tokens": 3}}))?;
         self.event(json!({"type": "message_stop"}))
     }
-}
 
-fn message(index: u64, text: &str) -> Value {
-    let content = json!([{"type": "output_text", "text": text, "annotations": []}]);
-    let content = if text.is_empty() { json!([]) } else { content };
-    json!({"type": "message", "id": format!("i{index}"), "role": "assistant", "content": content})
+    fn item(&self, index: u64) -> String {
+        format!("i{}-{index}", self.number)
+    }
+
+    fn message(&self, index: u64, text: &str) -> Value {
+        let content = json!([{"type": "output_text", "text": text, "annotations": []}]);
+        let content = if text.is_empty() { json!([]) } else { content };
+        let id = self.item(index);
+        json!({"type": "message", "id": id, "role": "assistant", "content": content})
+    }
 }

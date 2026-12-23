@@ -1,0 +1,10 @@
+{
+  "name": "byok-rust-interop",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "dependencies": {
+    "@byok-sdk/core": "0.57.0",
+    "@byok-sdk/protocol": "0.57.0"
+  }
+}

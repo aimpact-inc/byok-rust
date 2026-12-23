@@ -26,6 +26,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo xtask arch
+      - name: Check the exported rules without Rust
+        run: node crates/byok-kernel/rules/check.mjs
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # The check job covers Linux. Other systems compile other code, so they lint it too.
@@ -36,7 +38,7 @@ jobs:
         # GitHub often has no arm64 macOS runner for hours. The code has no part for one CPU only.
         os: [macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -45,6 +47,21 @@ jobs:
         run: rustup toolchain install
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
       - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked
+
+  # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - run: interop/run.sh
 
   # The real programs of the agents against a model on the loopback interface, with a key that is
   # worth nothing.
@@ -65,17 +82,16 @@ jobs:
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
       - name: Install the oldest versions that the drivers accept
+        working-directory: .github/agents
         run: |
-          npm install --global @openai/codex@0.179.0 @anthropic-ai/claude-code@2.1.353
+          npm ci
+          bin="$PWD/node_modules/.bin/"
           if [ "$RUNNER_OS" = Windows ]; then
-            codex="$(npm prefix --global)\\codex.cmd"
-            claude="$(npm prefix --global)\\claude.cmd"
-          else
-            codex="$(npm prefix --global)/bin/codex"
-            claude="$(npm prefix --global)/bin/claude"
+            bin=$(cygpath --windows "$bin")
+            suffix=.cmd
           fi
-          echo "BYOK_TEST_CODEX=$codex" >> "$GITHUB_ENV"
-          echo "BYOK_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+          echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
+          echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
 
   # The same for pi-runtime, which has no release yet, so this builds one commit of it.

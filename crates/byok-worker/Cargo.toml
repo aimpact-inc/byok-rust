@@ -31,8 +31,11 @@ uuid.workspace = true
 
 [dev-dependencies]
 byok-device.workspace = true
+byok-store = { workspace = true, features = ["sqlite"] }
 byok-worker = { path = ".", features = ["testing"] }
+rusqlite.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
