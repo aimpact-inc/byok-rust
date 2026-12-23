@@ -184,11 +184,13 @@ impl Turns {
     fn break_off(&self, state: &mut State, reason: &str, class: FailureClass) {
         let Some(out) = state.out.take() else { return };
         if !std::mem::take(&mut state.inputs).is_empty() {
-            out.last.send(Event::TurnEnded(if state.closing {
-                TurnEnd::Interrupted
-            } else {
-                failed(reason.into(), class)
-            }));
+            let is_interrupted = state.end == Some(TurnEnd::Interrupted);
+            out.last
+                .send(Event::TurnEnded(if state.closing || is_interrupted {
+                    TurnEnd::Interrupted
+                } else {
+                    failed(reason.into(), class)
+                }));
         }
         self.changed.notify_waiters();
     }
@@ -568,6 +570,20 @@ mod tests {
         frame(&turns, Value::Null, vec![aborted]);
         becomes(&turns, "b", "started");
         frame(&turns, Value::Null, vec![ended(&["b"])]);
+        let end = Event::TurnEnded(TurnEnd::Interrupted);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_prompt_stays_interrupted_when_the_session_breaks_off() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        steer(&turns, "b").await;
+        let aborted = ended_as(TurnOutcome::Aborted, &["a"]);
+        frame(&turns, Value::Null, vec![aborted]);
+        // The agent never begins with the steer.
+        turns.finish("the agent could not be interrupted");
         let end = Event::TurnEnded(TurnEnd::Interrupted);
         assert_eq!(sent(&mut events), [end]);
     }
