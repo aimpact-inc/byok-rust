@@ -364,9 +364,11 @@ dependencies = [
  "byok-runtime",
  "byok-worker",
  "oar",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
