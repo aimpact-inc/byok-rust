@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::claim::{ClaimError, Claims, require};
 use super::envelope::{DecodeError, DeviceKeyRow, Envelope, VerifyError};
 use crate::scalar::{
-    MAX_SAFE_INTEGER, content_hash, is_base64url, is_content_hash, is_trimmed, present, unix_ms,
-    unsigned,
+    MAX_SAFE_INTEGER, content_hash, is_base64url, is_digest, present, unix_ms, unsigned,
 };
+use crate::v9::http::TenantId;
 
 /// The HTTP header that carries the base64url envelope.
 pub const DEVICE_PROOF_HEADER: &str = "x-byok-device-proof";
@@ -17,7 +17,6 @@ pub const MAX_DEVICE_PROOF_HEADER_BYTES: usize = 16 * 1024;
 
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60_000;
 const MAX_LIFETIME_MS: u64 = 15 * 60_000;
-const TENANT_ID_MAX_UTF16: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HeaderError {
@@ -111,7 +110,7 @@ impl Claims for DeviceProofClaims {
             self.operation_id.as_ref().is_none_or(|id| !id.is_empty()),
             "operationId",
         )?;
-        require(is_content_hash(&self.body_sha256), "bodySha256")?;
+        require(is_digest(&self.body_sha256, "sha256:"), "bodySha256")?;
         require(self.body_size <= MAX_SAFE_INTEGER, "bodySize")?;
         require(unix_ms(&self.issued_at).is_some(), "issuedAt")?;
         require(
@@ -254,10 +253,7 @@ impl Envelope<DeviceProofClaims> {
 }
 
 pub(super) fn is_tenant_id(text: &str) -> bool {
-    !text.is_empty()
-        && is_trimmed(text)
-        && text.encode_utf16().count() <= TENANT_ID_MAX_UTF16
-        && !text.chars().any(char::is_control)
+    TenantId::new(text).is_ok()
 }
 
 pub(super) fn ensure(valid: bool, error: VerifyError) -> Result<(), VerifyError> {

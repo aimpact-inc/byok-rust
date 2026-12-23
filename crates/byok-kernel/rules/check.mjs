@@ -54,7 +54,7 @@ for (const s of queue) {
     if (table[decided.next][c].decision !== 'replay') fail(`${row}: applying it twice writes twice`);
     if (outcome !== null && !same(outcome, next.outcome)) fail(`${row}: the outcome changes`);
     if (holder(s) && holder(decided.next) && holder(s) !== holder(decided.next)) fail(`${row}: the claim moves`);
-    if (next.outcome?.status === 'completed' && phase.phase !== 'running') fail(`${row}: completed without running`);
+    if (next.outcome?.status === 'completed' && !holder(s)) fail(`${row}: completed without a claim`);
     if (!reached.has(decided.next)) {
       reached.add(decided.next);
       queue.push(decided.next);
