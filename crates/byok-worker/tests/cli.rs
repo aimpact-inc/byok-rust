@@ -11,6 +11,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "stage/real.rs"]
+mod real;
 mod stage;
 
 use byok_device::worker::{WorkerRuntime, Workers};
@@ -19,200 +21,16 @@ use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
+use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
-use stage::Stage;
-use stage::model::{CAPABILITY, Model, SLOW, TOOL_ANSWER};
-use std::ffi::OsString;
+use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
-use tempfile::TempDir;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const HELPER: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
-#[cfg(unix)]
-const START: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/start.sh");
-/// The key that the agent finds in its own configuration.
-const OWN_KEY: &str = "sk-own-0000000000000000";
-/// Includes the start of a program that the system has not seen before. Claude Code writes such a
-/// script into each new home, and a busy macOS held its first run for more than two minutes.
-const LONG: Duration = Duration::from_secs(300);
-
-/// What a test must know about an agent.
-struct Agent {
-    id: &'static str,
-    variable: &'static str,
-    /// An argument that tells its process from the others.
-    #[cfg_attr(windows, allow(dead_code))]
-    argument: &'static str,
-    /// Writes the configuration of the user, and adds to the environment what is part of it.
-    configure: fn(&Rig, &mut Launch),
-    /// Replaces the key of that configuration with a subscription, which is worth nothing either.
-    subscribe: fn(&Rig, &mut Launch),
-}
-
-const CODEX: Agent = Agent {
-    id: "codex",
-    variable: "BYOK_TEST_CODEX",
-    argument: "app-server",
-    configure: |rig, launch| {
-        let home = rig.stage.path("home/.codex");
-        fs::create_dir_all(&home).unwrap();
-        let config = format!(
-            r#"
-model = "test-model"
-model_provider = "loopback"
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
-check_for_update_on_startup = false
-[analytics]
-enabled = false
-[model_providers.loopback]
-name = "loopback"
-base_url = "{}"
-wire_api = "responses"
-requires_openai_auth = true
-request_max_retries = 0
-stream_max_retries = 0
-"#,
-            rig.model.url("v1")
-        );
-        fs::write(home.join("config.toml"), config).unwrap();
-        let login = json!({"auth_mode": "apikey", "OPENAI_API_KEY": OWN_KEY});
-        fs::write(home.join("auth.json"), login.to_string()).unwrap();
-        launch.env.insert("CODEX_HOME".into(), home.into());
-    },
-    subscribe: |rig, _| {
-        // Unsigned: the plan `plus` of the account `nobody`, until the year 2100.
-        const TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5h\
-            aS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMiLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJub2\
-            JvZHkifX0.c2ln";
-        let home = rig.stage.path("home/.codex");
-        let login = json!({"auth_mode": "chatgpt", "last_refresh": "2026-12-23T00:00:00Z",
-            "tokens": {"id_token": TOKEN, "access_token": TOKEN, "refresh_token": "none",
-                "account_id": "nobody"}});
-        fs::write(home.join("auth.json"), login.to_string()).unwrap();
-        // Codex does not ask a proxy for this service, so it must not get its real address.
-        let config = format!("chatgpt_base_url = {:?}\n", rig.model.url("backend-api/"));
-        fs::write(home.join("config.toml"), config).unwrap();
-    },
-};
-
-const CLAUDE: Agent = Agent {
-    id: "claude",
-    variable: "BYOK_TEST_CLAUDE",
-    argument: "--replay-user-messages",
-    configure: |rig, launch| {
-        // With a directory of its own it also uses its own entry in the keychain of the system.
-        let home = rig.stage.path("home/.claude");
-        fs::create_dir_all(&home).unwrap();
-        let allow = ["Bash", "PowerShell", "mcp__host__ask"];
-        let settings = json!({"permissions": {"allow": allow}});
-        fs::write(home.join("settings.json"), settings.to_string()).unwrap();
-        launch.env.insert("CLAUDE_CONFIG_DIR".into(), home.into());
-        for (name, value) in [
-            ("ANTHROPIC_BASE_URL", rig.model.url("")),
-            ("ANTHROPIC_API_KEY", OWN_KEY.into()),
-            ("ANTHROPIC_MODEL", "test-model".into()),
-            ("CLAUDE_CODE_MAX_RETRIES", "0".into()),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
-            ("DISABLE_AUTOUPDATER", "1".into()),
-            ("BASH_DEFAULT_TIMEOUT_MS", LONG.as_millis().to_string()),
-        ] {
-            launch.env.insert(name.into(), value.into());
-        }
-    },
-    subscribe: |rig, launch| {
-        launch.env.remove(&OsString::from("ANTHROPIC_API_KEY"));
-        let login = json!({"claudeAiOauth": {"accessToken": "none", "refreshToken": "none",
-            "expiresAt": 4_102_444_800_000_u64, "subscriptionType": "max",
-            "scopes": ["user:inference", "user:profile"]}});
-        let file = rig.stage.path("home/.claude/.credentials.json");
-        fs::write(file, login.to_string()).unwrap();
-    },
-};
-
-/// The surroundings of one test. Nothing in it comes from the user of this machine but `PATH`.
-struct Rig {
-    agent: &'static Agent,
-    stage: Stage,
-    model: Model,
-    _directory: TempDir,
-}
 
 impl Rig {
-    fn new(agent: &'static Agent) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        // macOS has a link in the path of its temporary directory. Windows would add a prefix that
-        // its own programs do not take.
-        let stage = Stage(if cfg!(unix) {
-            directory.path().canonicalize().unwrap()
-        } else {
-            directory.path().to_owned()
-        });
-        let rig = Self {
-            agent,
-            stage,
-            model: Model::start(),
-            _directory: directory,
-        };
-        fs::create_dir_all(rig.stage.path("home")).unwrap();
-        rig
-    }
-
-    fn launch(&self) -> Launch {
-        let mut launch = self.stage.launch();
-        let home = self.stage.path("home");
-        for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
-            launch.env.insert(name.into(), home.clone().into());
-        }
-        // Where the programs of the system are.
-        for name in [
-            "PATH",
-            "PATHEXT",
-            "ComSpec",
-            "SystemRoot",
-            "SystemDrive",
-            "ProgramFiles",
-        ] {
-            launch
-                .env
-                .extend(std::env::var_os(name).map(|value| (name.into(), value)));
-        }
-        // Nobody listens there, so nothing leaves this machine.
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            let nobody = OsString::from("http://127.0.0.1:1");
-            launch.env.insert(name.into(), nobody.clone());
-            launch.env.insert(name.to_lowercase().into(), nobody);
-        }
-        for name in ["NO_PROXY", "no_proxy"] {
-            launch.env.insert(name.into(), "127.0.0.1,localhost".into());
-        }
-        let variable = self.agent.variable;
-        let program = std::env::var_os(variable).unwrap_or_else(|| panic!("{variable} is not set"));
-        launch.executable = Some(program.into());
-        (self.agent.configure)(self, &mut launch);
-        launch
-    }
-
-    /// On Unix the worker has an argument list that only this test knows, and its stderr is kept.
-    fn program(&self) -> PathBuf {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let script = self.stage.path("start");
-            if !script.exists() {
-                symlink(PROGRAM, self.stage.path("byok-worker")).unwrap();
-                symlink(START, &script).unwrap();
-            }
-            script
-        }
-        #[cfg(windows)]
-        PROGRAM.into()
-    }
-
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
         let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
