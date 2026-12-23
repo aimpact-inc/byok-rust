@@ -12,7 +12,7 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
@@ -72,6 +72,7 @@ struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
     cwd: PathBuf,
+    remembers: Mutex<bool>,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -92,6 +93,7 @@ impl Runtime for Agent {
             agent: self.clone(),
             gate: launch.tool_gate,
             cwd: launch.cwd,
+            remembers: Mutex::default(),
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -111,9 +113,7 @@ impl Control for Playing {
         if text == WAIT {
             return Ok(());
         }
-        if text == REMEMBER {
-            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
-        }
+        *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
             let call = ToolCall {
@@ -162,6 +162,10 @@ impl Control for Playing {
 
     async fn close(&self) -> Result<(), StillRunning> {
         self.events.lock().unwrap().take();
+        // The last thing that a process of the agent does.
+        if std::mem::take(&mut *self.remembers.lock().unwrap()) {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
         Ok(())
     }
 }
@@ -170,8 +174,12 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
-    fn is_reader(&self, content: &str) -> bool {
-        Assignment::read(content).is_ok_and(|assignment| assignment.is_reader)
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        })
     }
 
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
