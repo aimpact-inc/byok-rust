@@ -18,7 +18,7 @@ use byok_kernel::device::{
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
@@ -121,6 +121,14 @@ pub enum Unsealable {
     #[error("the report is too long")]
     TooLong,
 }
+
+/// An execution whose events have more bytes than this fails. Somebody pays for an agent that never
+/// stops talking, and the device holds all of its text until the end. The same as in the TypeScript
+/// SDK (`task-runner/constants.ts:10`).
+pub const MOST_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// No more than this of a tool value counts, because the Host sees no more of it.
+const MOST_COUNTED_BYTES: usize = 64 * 1024;
 
 /// The reason of the failure that takes the place of an [`Unsealable::Report`].
 pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
@@ -970,10 +978,17 @@ async fn run_worker(
     }
     at.spawn(steer_in_order(at.clone(), control, steers));
 
+    let mut output = 0;
     let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
         };
+        output += weight(&event);
+        if output > MOST_OUTPUT_BYTES {
+            let reason =
+                format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
+            return at.give(fail(reason, false));
+        }
         match &event {
             Event::Text { delta } => {
                 let mut turn = lock(&turn);
@@ -1057,6 +1072,27 @@ async fn run_worker(
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
     });
+}
+
+/// About as many bytes as the Host gets for the event.
+fn weight(event: &Event) -> usize {
+    /// For the names of its fields.
+    const AROUND: usize = 64;
+    let tool = |text: &Option<ToolText>| {
+        let bytes = match text {
+            Some(ToolText::Whole(text)) => text.len(),
+            Some(ToolText::Cut { head, tail, .. }) => head.len() + tail.len(),
+            None => 0,
+        };
+        bytes.min(MOST_COUNTED_BYTES)
+    };
+    AROUND
+        + match event {
+            Event::Text { delta } => delta.len(),
+            Event::ToolStarted { input, .. } => tool(input),
+            Event::ToolEnded { output, .. } => tool(output),
+            Event::Usage { .. } | Event::TurnEnded(_) => 0,
+        }
 }
 
 /// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
