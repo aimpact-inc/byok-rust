@@ -4,13 +4,14 @@ use super::common::{
     AgentRef, BlobRef, ContentHash, ContentReadPolicy, HomeAgentRef, MessageContentType,
     MessageContract, MimeType, PolicyRevision, RuntimeId, SessionRef, Uuid,
 };
-use super::format::{bytes, has_control, length, matches};
+use super::format::{bytes, length, matches};
 use super::json::{Json, Object};
 use super::schema::{
     Check, Count, Fields, FreeJson, Int, PayloadError, Positive, Result, Rule, True, Wire, closed,
     member, open, put_member, record, text,
 };
 use super::sealed::{ContentMac, SealedAgentMessage, error};
+use crate::scalar::has_control;
 
 const MAX_MESSAGE_BYTES: i64 = 256 * 1024;
 

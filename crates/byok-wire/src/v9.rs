@@ -33,8 +33,8 @@ pub use schema::{
 };
 
 use crate::object;
-use format::{Fraction, Zone, is_date_time, is_uuid};
-use schema::MAX_SAFE_INTEGER;
+use crate::scalar::{Fraction, MAX_SAFE_INTEGER, Zone, is_date_time, present};
+use format::is_uuid;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -165,15 +165,6 @@ pub enum DecodeError {
     SeqRange(i64),
 }
 
-/// Distinguishes an absent field from `null`, which v9 rejects.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
 /// A string only. The derived form also reads `{"task.cancel":null}`.
 fn message_type<'de, D>(deserializer: D) -> Result<MessageType, D::Error>
 where
@@ -288,7 +279,7 @@ impl Frame {
         }
         if let Some(seq) = frame
             .seq
-            .filter(|seq| seq.unsigned_abs() > MAX_SAFE_INTEGER.unsigned_abs())
+            .filter(|seq| seq.unsigned_abs() > MAX_SAFE_INTEGER)
         {
             return Err(DecodeError::SeqRange(seq));
         }

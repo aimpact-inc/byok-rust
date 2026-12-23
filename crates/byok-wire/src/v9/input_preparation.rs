@@ -2,13 +2,14 @@
 //! can observe. Every object is strict, because it is control data.
 
 use super::common::{AgentRef, BlobRef, ContentHash, OpaqueId, Timestamp, ToolsetId, Uuid};
-use super::format::{bytes, has_control, length, matches};
+use super::format::{bytes, length, matches};
 use super::json::{Json, Number};
 use super::schema::{
     Check, Checked, List, Nullable, PayloadError, Positive, Result, UniqueList, Wire, closed,
     object, record, text,
 };
 use super::sealed::error;
+use crate::scalar::has_control;
 
 text! {
     /// One line of opaque text, such as a base URL.
