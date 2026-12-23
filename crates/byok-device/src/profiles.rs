@@ -198,7 +198,8 @@ impl Profiles {
 
 impl Brief<'_> {
     /// Makes `runtime` keep what its session begins with. A session that began with something else,
-    /// or that nobody knows, is refused: not every agent would notice, and TypeScript refuses it too.
+    /// or that nobody knows, is refused as lost: not every agent would notice, and the Host can begin
+    /// another one at once.
     pub async fn bind(
         self,
         attempt: &AttemptId,
@@ -223,7 +224,7 @@ impl Brief<'_> {
             if began.is_none_or(|began| began != record) {
                 let why = "the session did not begin on this device with this runtime and this \
                            profile of the agent";
-                return Err(declined(why.to_owned(), false));
+                return Err(Declined::Unable(Refusal::lost_session(why)));
             }
         }
         if let Some(stored) = stored {

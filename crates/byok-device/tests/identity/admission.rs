@@ -174,6 +174,11 @@ fn refusal(admitted: Result<Work, Declined>) -> (Option<String>, bool) {
     (code, refusal.retryable)
 }
 
+/// The Host begins another session after this one.
+fn lost_session() -> (Option<String>, bool) {
+    (Some("reader_session_unavailable".into()), false)
+}
+
 fn resume(session: &str) -> Value {
     json!({ "mode": "resume", "sessionRef": session })
 }
@@ -217,7 +222,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert_eq!(work.launch.resume.unwrap().0, "scripted");
     let unknown = json!({ "session": resume("earlier") });
     let declined = desk.admit_with(&unknown).await;
-    assert_eq!(refusal(declined), (None, false));
+    assert_eq!(refusal(declined), lost_session());
 
     let named = json!({
         "lane": "harness", "harnessId": "other", "selection": { "mode": "device-default" },
@@ -340,7 +345,7 @@ async fn the_host_projects_what_an_agent_begins_with() {
     assert!(taken.is_ok(), "{taken:?}");
     assert_eq!(said, "applied");
     let declined = desk.admit_with(&offer("2", resume("scripted"))).await;
-    assert_eq!(refusal(declined), (None, false));
+    assert_eq!(refusal(declined), lost_session());
     let work = desk.admit_with(&offer("2", fresh())).await.unwrap();
     assert_eq!(work.launch.instructions.as_deref(), Some("Be very brief."));
 }
