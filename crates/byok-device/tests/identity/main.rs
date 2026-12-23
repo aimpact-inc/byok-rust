@@ -16,8 +16,8 @@ use byok_wire::v9::http::{DeviceName, SecretText};
 use device::{Device, Fault, until_stopped};
 use host::{Host, Stop, TENANT};
 use std::fs;
-use std::sync::Mutex;
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 
@@ -188,6 +188,76 @@ async fn a_new_code_waits_for_the_unfinished_pairing() {
 }
 
 #[tokio::test]
+async fn a_mistyped_new_code_keeps_the_device_that_the_host_registered() {
+    let (host, device) = (Host::start(), Device::new());
+    let (identity, _) = unfinished(&host, &device).await;
+    let mistyped = identity.pair("mistyped").await;
+    assert!(matches!(mistyped, Err(IdentityError::CodeRejected)));
+    assert!(!identity.has_unfinished_pairing());
+    assert_eq!(host.device_ids(), [device_id(&identity)]);
+    assert_eq!(host.state().registrations, 1);
+    renew(&identity).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_code_of_a_finished_pairing_gives_the_installation_again() {
+    let (host, device) = (Host::start(), Device::new());
+    let identity = device.open(&host.url);
+    let code = host.code();
+    // A double click.
+    let (first, second) = tokio::join!(identity.pair(&code), identity.pair(&code));
+    let installation = first.unwrap();
+    assert_eq!(second.unwrap(), installation);
+    assert_eq!(identity.pair(&code).await.unwrap(), installation);
+    assert_eq!(host.state().requests, 1);
+
+    host.state().devices.clear();
+    let revoked = renew(&identity).await;
+    assert!(matches!(revoked, Err(IdentityError::Revoked)));
+    let again = identity.pair(&code).await;
+    assert!(matches!(again, Err(IdentityError::CodeRejected)));
+}
+
+#[tokio::test]
+async fn callers_at_the_same_time_share_one_renewal() {
+    let (host, device) = (Host::start(), Device::new());
+    let identity = Arc::new(device.open(&host.url));
+    identity.pair(&host.code()).await.unwrap();
+    identity.reject_token(&identity.access_token().await.unwrap());
+    let requests = host.state().requests;
+    let callers: Vec<_> = (0..20)
+        .map(|_| {
+            let identity = identity.clone();
+            tokio::spawn(async move { identity.access_token().await.unwrap() })
+        })
+        .collect();
+    for caller in callers {
+        assert_eq!(caller.await.unwrap().expose(), "secret-token-1");
+    }
+    // One challenge and one token.
+    assert_eq!(host.state().requests, requests + 2);
+}
+
+#[test]
+fn a_runtime_that_shuts_down_gives_a_waiting_caller_an_error() {
+    let (host, device) = (Host::start(), Device::new());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let identity = device.open(&host.url);
+    let (sender, reached) = channel();
+    host.state().stop = Some((Stop::BeforeAnswer, sender));
+    let (handle, code) = (runtime.handle().clone(), host.code());
+    let caller = std::thread::spawn(move || handle.block_on(identity.pair(&code)));
+    reached.recv_timeout(Duration::from_secs(60)).unwrap();
+    drop(runtime);
+    let result = caller.join().unwrap();
+    assert!(matches!(result, Err(IdentityError::ShutDown)), "{result:?}");
+}
+
+#[tokio::test]
 async fn a_dropped_pairing_is_finished_and_known() {
     let (host, device) = (Host::start(), Device::new());
     let identity = device.open(&host.url);
@@ -225,7 +295,32 @@ async fn an_unfinished_pairing_goes_to_no_other_host() {
     drop(identity);
 
     let identity = device.open(&host.url);
+    let kept = identity.abandon_pairing_elsewhere().await;
+    assert!(matches!(kept, Err(IdentityError::PairingUnfinished)));
     identity.resume().await.unwrap().unwrap();
+    assert_eq!(host.device_ids(), [device_id(&identity)]);
+}
+
+#[tokio::test]
+async fn after_a_mistyped_address_the_code_works_at_the_right_one() {
+    let (host, wrong, device) = (Host::start(), Host::start(), Device::new());
+    let identity = device.open(&host.url);
+    identity.pair(&host.code()).await.unwrap();
+    let paired = device_id(&identity);
+    drop(identity);
+
+    let code = host.code();
+    let identity = device.open(&wrong.url);
+    wrong.state().forced = vec![(404, "not a Host".to_owned())];
+    identity.pair(&code).await.unwrap_err();
+    drop(identity);
+
+    let identity = device.open(&host.url);
+    identity.abandon_pairing_elsewhere().await.unwrap();
+    assert!(!identity.has_unfinished_pairing());
+    assert_eq!(device_id(&identity), paired);
+    renew(&identity).await.unwrap();
+    identity.pair(&code).await.unwrap();
     assert_eq!(host.device_ids(), [device_id(&identity)]);
 }
 

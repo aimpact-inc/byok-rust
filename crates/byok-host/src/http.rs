@@ -23,6 +23,7 @@ mod work;
 
 pub use answer::Answer;
 pub use host::IssuedCode;
+pub use work::Work;
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::runs::Runs;

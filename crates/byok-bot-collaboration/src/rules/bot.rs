@@ -8,7 +8,8 @@ pub struct Bot {
     pub(super) standing: Standing,
 }
 
-/// Whether a Bot takes new work. Work that already runs is not touched.
+/// Whether a Bot takes new work. What a device already works on goes on. Everything else ends: see
+/// [`super::Command::Withdraw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Standing {

@@ -6,7 +6,7 @@ mod register;
 
 use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
-use byok_kernel::run::{self, Conclusion, Phase, Retry, Submission};
+use byok_kernel::run::{self, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, RunId, TenantId};
 use byok_store::runs::RunError;
 use byok_store::{AttemptStore, SqliteStore};
@@ -48,6 +48,7 @@ impl Host {
             id: run_id(run),
             installation: installation(),
             agent: AgentId::new(agent).unwrap(),
+            home: Home::Writer,
             wait,
             retry: Retry {
                 delays: vec![10],
@@ -253,4 +254,12 @@ async fn a_revoked_installation_leaves_no_open_run() {
     let offers = ["offer r.1", "offer u.1", "offer v.1", "cancel v.1 user"];
     assert_eq!(host.mail("a").await, offers);
     assert_eq!(host.phase("b", "r").await, Phase::Offered);
+
+    // A damaged store lists a run that ended. That is an error and not an endless loop.
+    let control = rusqlite::Connection::open(host.dir.path().join("byok.sqlite")).unwrap();
+    let damage = "UPDATE runs SET queued_at = 9 WHERE tenant = 'a' AND id = 'r'";
+    assert_eq!(control.execute(damage, []).unwrap(), 1);
+    let (tenant, installation) = (tenant("a"), installation());
+    let endless = host.runs.retire(&tenant, &installation, "revoked", 4).await;
+    assert!(matches!(endless, Err(RunError::Store(_))), "{endless:?}");
 }
