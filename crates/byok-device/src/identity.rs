@@ -28,7 +28,7 @@ use crate::http::{Client, HttpError};
 use byok_platform::directory::Directory;
 use byok_platform::key_store::{KeyStore, KeyStoreError};
 use byok_platform::machine::machine_id;
-use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
+use byok_wire::proof::{CanonicalError, ClaimError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
 pub use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::http::{DeviceId, PairRequest, PairResponse, SecretText, TenantId};
@@ -129,6 +129,8 @@ pub enum IdentityError {
     #[error("the tokio runtime shut down before the call had a result")]
     ShutDown,
     #[error(transparent)]
+    Claim(#[from] ClaimError),
+    #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
 
@@ -175,11 +177,7 @@ pub fn stored(root: &Path, secrets: &dyn Secrets) -> Result<Stored> {
         None => Entry::default(),
     };
     Ok(Stored {
-        paired: entry.enrollment.map(|enrollment| StoredPairing {
-            origin: enrollment.origin,
-            product_id: enrollment.product_id,
-            installation: enrollment.installation,
-        }),
+        paired: entry.enrollment.map(|enrollment| enrollment.pairing()),
         unfinished: entry.attempt.map(|attempt| attempt.origin),
     })
 }
@@ -360,10 +358,18 @@ impl Identity {
         }
     }
 
-    /// Signs with the key of the installation, which never leaves this value.
-    pub fn sign<C: Claims>(&self, claims: Valid<C>) -> Result<Envelope<C>> {
-        let key = self.0.state().enrollment()?.key.signing_key();
-        Ok(Envelope::sign(claims, &key)?)
+    /// Signs what the installation says of itself, with its key, which never leaves this value. No
+    /// revocation, `unpair` or new pairing comes between the ids that `claims` gets and the
+    /// signature. `claims` can refuse to speak for the pairing that it gets.
+    pub fn sign<C: Claims, E: From<IdentityError>>(
+        &self,
+        claims: impl FnOnce(&StoredPairing) -> Result<Valid<C>, E>,
+    ) -> Result<Envelope<C>, E> {
+        let state = self.0.state();
+        let enrollment = state.enrollment()?;
+        let claims = claims(&enrollment.pairing())?;
+        let signed = Envelope::sign(claims, &enrollment.key.signing_key());
+        Ok(signed.map_err(IdentityError::from)?)
     }
 
     /// Gives up an unfinished pairing that goes to another Host than the one of this identity, as
