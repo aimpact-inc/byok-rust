@@ -1147,7 +1147,7 @@ mod with_a_fake {
         let rig = Rig::new();
         let gateway = Gateway::open(Limits::default()).await.unwrap();
         let grants = Arc::new(OneGrant::new());
-        let first = gateway.serve(Arc::new(Ask), grants.clone(), false, None);
+        let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
         launch.mcp_servers = vec![first.address().clone()];
@@ -1161,7 +1161,7 @@ mod with_a_fake {
 
         // The driver compares the definitions too.
         let grants = Arc::new(OneGrant::new());
-        let second = gateway.serve(Arc::new(Ask), grants, false, Some(first.digest()));
+        let second = gateway.serve(Arc::new(Ask), grants, false);
         let second = second.unwrap();
         first.close().await;
         launch.mcp_servers = vec![second.address().clone()];
@@ -1298,6 +1298,11 @@ mod with_a_fake {
         launch.resume = Some(began.control.session_ref());
         let mut launches = [(); 6].map(|()| launch.clone());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
+        // Known before anybody claims the task.
+        let runtime = rig.runtime(&launch).await;
+        assert!(runtime.probe(launch.clone()).await.is_ok());
+        let gone = runtime.probe(launches[0].clone()).await.unwrap_err();
+        assert!(matches!(gone, OpenError::NotResumable(_)), "{gone}");
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
         launches[2].instructions = Some("be brief".into());

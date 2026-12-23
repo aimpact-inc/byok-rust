@@ -5,6 +5,9 @@
 #[path = "../../byok-host/tests/support/mod.rs"]
 mod support;
 
+use byok_device::connection::files;
+use byok_device::identity::{Installation, StoredPairing};
+use byok_wire::v9::http::{DeviceId, TenantId};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -44,12 +47,12 @@ impl Machine {
         run(self.command().args(arguments), input).await
     }
 
-    async fn with_another_store(&self, arguments: &[&str]) -> Said {
+    async fn with_another_store(&self, arguments: &[&str], input: &str) -> Said {
         let elsewhere = self.path("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
         let mut command = self.command();
         command.args(arguments).env("BYOK_TEST_KEYS", elsewhere);
-        run(&mut command, "").await
+        run(&mut command, input).await
     }
 
     async fn pair(&self, host: &str, code: &str) -> Said {
@@ -123,10 +126,36 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert_eq!(machine.byok(&["status"], "").await.text, status.text);
 
     // Another key store does not have it, and must not say that it is gone.
-    assert_eq!(machine.with_another_store(&["unpair"]).await.exit, 3);
+    assert_eq!(machine.with_another_store(&["unpair"], "").await.exit, 3);
     assert_eq!(machine.byok(&["status"], "").await.exit, 0);
 
-    assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
+    // A pairing of another key store ends without the files of this one: its agents would do their
+    // tasks again.
+    let id = |name: &str| enrollment[name].as_str().unwrap().to_owned();
+    let pairing = StoredPairing {
+        origin: id("origin"),
+        product_id: PRODUCT.to_owned(),
+        installation: Installation {
+            tenant_id: TenantId::new(id("tenantId")).unwrap(),
+            device_id: DeviceId::new(id("deviceId")).unwrap(),
+        },
+    };
+    let files = files(&pairing).map(|name| machine.path("root").join(name));
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let elsewhere = ["pair", &nobody().await, "--product", PRODUCT];
+    let begun = machine.with_another_store(&elsewhere, "CODE").await;
+    assert_eq!(begun.exit, 5, "{}", begun.text);
+    let given_up = machine.with_another_store(&["unpair"], "").await;
+    assert_eq!(given_up.exit, 0, "{}", given_up.text);
+    assert!(given_up.text.contains("journal-*"), "{}", given_up.text);
+    assert!(files.iter().all(|file| file.exists()));
+
+    let unpaired = machine.byok(&["unpair"], "").await;
+    assert_eq!(unpaired.exit, 0, "{}", unpaired.text);
+    assert!(!unpaired.text.contains("journal-*"), "{}", unpaired.text);
+    assert!(!files.iter().any(|file| file.exists()));
     assert_eq!(machine.stored(), Vec::<String>::new());
     assert_eq!(machine.byok(&["status"], "").await.exit, 3);
 }
@@ -165,24 +194,60 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_config_file_answers_what_the_command_leaves_out() {
+    let (coordinator, machine) = (Coordinator::start().await, Machine::new());
+    let file = machine.path("config.toml");
+    let config = async |text: &str, arguments: &[&str], input: &str| {
+        fs::write(&file, text).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byok-with-files"));
+        command.env("BYOK_TEST_KEYS", machine.path("keys"));
+        command.arg("--config").arg(&file).args(arguments);
+        run(&mut command, input).await
+    };
+    let root = machine.path("root");
+    let place = |host: &str| format!("root = {root:?}\nhost = {host:?}\nproduct = {PRODUCT:?}\n");
+    let own = place(&coordinator.server);
+    let code = coordinator.host.code("a").await;
+    let paired = config(&own, &["pair"], &code).await;
+    assert_eq!(paired.exit, 0, "{}", paired.text);
+    assert_eq!(config(&own, &["status"], "").await.exit, 0);
+    let other_root = machine.path("other");
+    let other_root = ["status", "--root", other_root.to_str().unwrap()];
+    assert_eq!(config(&own, &other_root, "").await.exit, 3);
+
+    let other = config(&place("https://other.example"), &["run"], "").await;
+    assert_eq!(other.exit, 3, "{}", other.text);
+    assert!(other.text.contains("https://other.example"));
+    for (wrong, why) in [
+        ("rot = 'x'", "unknown field `rot`"),
+        ("product = ['sk-test-1111']\n", "line 1: "),
+        ("agents = 'sk-test-1111'", "a value has the wrong type"),
+        ("root = 'root'", "not an absolute path"),
+        ("agents = []", "names none"),
+    ] {
+        let refused = config(wrong, &["status"], "").await;
+        assert_eq!(refused.exit, 2, "{}", refused.text);
+        assert!(refused.text.contains(why), "{}", refused.text);
+        assert!(!refused.text.contains("sk-test"), "{}", refused.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     const KEY: &str = "sk-test-1111";
     let machine = Machine::new();
+    let arguments = [
+        ["provider", "set"],
+        ["mine", "--protocol"],
+        ["anthropic-messages", "--model"],
+        ["test-model", "--context-tokens"],
+        ["100000", "--output-tokens"],
+        ["1000", "--url"],
+    ];
+    let arguments = arguments.concat();
     let set = async |url: &str, more: &[&str], input: &str| {
-        let service = [
-            "provider",
-            "set",
-            "mine",
-            "--url",
-            url,
-            "--model",
-            "test-model",
-        ];
-        let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
-        let protocol = ["--protocol", "anthropic-messages"];
-        machine
-            .byok(&[&service[..], &limits, &protocol, more].concat(), input)
-            .await
+        let arguments = [&arguments[..], &[url], more].concat();
+        machine.byok(&arguments, input).await
     };
     let service = "https://api.example";
     let missing = set(service, &[], "").await;
@@ -200,11 +265,28 @@ async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     assert_eq!(moved.exit, 2, "{}", moved.text);
     let kept = set(service, &["--keep-key"], "").await;
     assert_eq!(kept.exit, 0, "{}", kept.text);
+    assert!(!kept.text.contains("key store"), "{}", kept.text);
     assert!(machine.stored()[0].contains(KEY));
 
     let remove = ["provider", "remove", "mine"];
-    let absent = machine.with_another_store(&remove).await;
+    let absent = machine.with_another_store(&remove, "").await;
     assert_eq!(absent.exit, 1, "{}", absent.text);
+    // What another key store gets and loses again changes nothing here, and `set` says so.
+    let here = machine.byok(&["provider", "list"], "").await;
+    let other = [&arguments[..], &[service]].concat();
+    let other = machine.with_another_store(&other, "sk-test-2222").await;
+    assert_eq!(other.exit, 0, "{}", other.text);
+    let keys = format!("{:?}", machine.path("keys"));
+    assert!(other.text.contains(&keys), "{}", other.text);
+    let removed = machine.with_another_store(&remove, "").await;
+    assert_eq!(removed.exit, 0, "{}", removed.text);
+    assert!(removed.text.contains(&keys), "{}", removed.text);
+    let again = machine.with_another_store(&remove, "").await;
+    assert_eq!(again.exit, 1, "{}", again.text);
+    assert!(again.text.contains(&keys), "{}", again.text);
+    let left = machine.byok(&["provider", "list"], "").await;
+    assert_eq!(left.text, here.text);
+    assert!(machine.stored()[0].contains(KEY));
     let removed = machine.byok(&remove, "").await;
     assert_eq!(removed.exit, 0, "{}", removed.text);
     assert_eq!(machine.stored(), Vec::<String>::new());

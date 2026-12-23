@@ -113,6 +113,10 @@ impl Runtime for Scripted {
         }
         drop(pipes);
         stage.until("the agent is up", || stage.is_up("agent"));
+        stage::note(&stage, "started", "");
+        if std::env::var_os(stage::HOLD).is_some() {
+            std::future::pending::<()>().await;
+        }
 
         let asking = Arc::new(tokio::sync::Mutex::new(()));
         if let Some(gate) = launch.tool_gate.take() {
