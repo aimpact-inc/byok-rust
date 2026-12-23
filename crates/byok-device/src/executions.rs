@@ -240,7 +240,7 @@ impl Executions {
         self.0.give(attempt, Input::ReportAnswered.into());
     }
 
-    /// The coordinator refused the report with `NotClaimed` or `NotStarted`.
+    /// See [`Input::ReportTooEarly`].
     pub fn report_too_early(&self, attempt: &AttemptId) {
         self.0.give(attempt, Input::ReportTooEarly.into());
     }

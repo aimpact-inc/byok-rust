@@ -102,13 +102,13 @@ pub enum Input {
     },
     /// The coordinator accepted the report, or refused it with `AlreadySettled`. Every other
     /// refusal leaves the attempt open, so it is not this input:
-    /// - `NotClaimed` and `NotStarted` are [`Input::ReportTooEarly`].
+    /// - One for a message that has not arrived yet is [`Input::ReportTooEarly`].
     /// - `WrongInstallation`, `ExecutorMismatch` and `AlreadyClaimed` do not happen between these
     ///   rules and [`crate::attempt`]. The device surfaces them as a defect and keeps the report.
     ReportAnswered,
-    /// The coordinator refused the report with `NotClaimed` or `NotStarted`: it overtook a message
-    /// that it needs. Those messages go out again before the report. The worker is left alone,
-    /// because its stop is already on the way.
+    /// The coordinator refused the report, because it overtook a message that it needs. Those
+    /// messages go out again before the report. The worker is left alone, because its stop is
+    /// already on the way.
     ReportTooEarly,
 
     // Facts of the device.
