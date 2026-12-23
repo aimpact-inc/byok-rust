@@ -13,9 +13,8 @@
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
 use crate::blobs::Blobs;
-use crate::home::DeviceRoot;
 use crate::http::{Answer, Client, HttpError, Request};
-use crate::identity::{Identity, IdentityError, Installation, hex};
+use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex};
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::runtimes::Scan;
 use crate::tasks::CAPABILITIES;
@@ -31,7 +30,7 @@ use byok_wire::v9::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -79,25 +78,53 @@ impl Introduction {
     }
 }
 
-/// Removes the mailboxes and journals of all installations, because the device has no pairing any
-/// more. Call it after [`forget`](crate::identity::forget) and never before: a pairing without its
-/// journal would do again what the Host delivers again.
-pub fn remove_all_files(root: &DeviceRoot) -> io::Result<()> {
-    remove_files(root.path(), &[])
-}
-
-fn remove_files(directory: &Path, ours: &[String]) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(database) = name.to_str().and_then(database) else {
-            continue;
-        };
-        if !ours.iter().any(|ours| ours == database) {
-            fs::remove_file(entry.path())?;
+/// Removes the mailbox and the journal of a pairing that has ended, because they may hold results of
+/// the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
+/// after another pairing took its place, and never before: a pairing without its journal would do
+/// again what the Host delivers again.
+///
+/// It touches no other file, because another key store may have a pairing of the same root. Call it
+/// while this process has the lock of the root.
+pub fn remove_files(root: &Path, ended: &StoredPairing) -> io::Result<()> {
+    let ours = files(ended);
+    for (path, database) in databases(root)? {
+        if ours.contains(&database) {
+            fs::remove_file(path)?;
         }
     }
     Ok(())
+}
+
+/// The names of the mailbox and of the journal of a pairing.
+pub fn files(pairing: &StoredPairing) -> [String; 2] {
+    [MAILBOX, JOURNAL].map(|kind| file(kind, &pairing.origin, &pairing.installation))
+}
+
+/// Whether the root has a mailbox or a journal of any pairing.
+pub fn has_files(root: &Path) -> io::Result<bool> {
+    Ok(!databases(root)?.is_empty())
+}
+
+/// The files of the root that belong to a mailbox or a journal, with its name.
+fn databases(root: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(database) = entry.file_name().to_str().and_then(database) {
+            found.push((entry.path(), database.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+fn file(kind: &str, origin: &str, installation: &Installation) -> String {
+    let Installation {
+        tenant_id,
+        device_id,
+    } = installation;
+    let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
+    let digest = Sha256::digest(name.to_string());
+    format!("{kind}{}{DATABASE}", hex(&digest[..16]))
 }
 
 /// Asks in the name of one installation, and of no later one of the same identity.
@@ -212,27 +239,12 @@ impl HttpTransport {
         self.file(JOURNAL)
     }
 
-    /// Removes the mailboxes and journals of all other installations from `directory`. A new pairing
-    /// ends the old one, so nobody takes what waits in them, and they may hold results of the user.
-    ///
-    /// Call it before a file of this installation is open, and while no other process uses the
-    /// directory. It does nothing when another pairing has taken the place of this installation.
-    pub fn remove_old_files(&self, directory: &Path) -> io::Result<()> {
-        if self.session.identity.installation().as_ref() != Some(&self.session.installation) {
-            return Ok(());
-        }
-        remove_files(directory, &[self.mailbox_file(), self.journal_file()])
-    }
-
     fn file(&self, kind: &str) -> String {
-        let Installation {
-            tenant_id,
-            device_id,
-        } = &self.session.installation;
-        let origin = self.session.client().origin();
-        let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
-        let digest = Sha256::digest(name.to_string());
-        format!("{kind}{}{DATABASE}", hex(&digest[..16]))
+        file(
+            kind,
+            &self.session.client().origin(),
+            &self.session.installation,
+        )
     }
 
     fn hello(&self, cursor: Count) -> Hello {
