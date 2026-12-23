@@ -5,7 +5,7 @@ use super::tools::HostTools;
 use crate::redact::Redactor;
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, Protocol, ProviderKey, ToolCall, ToolGate,
-    TurnEnd, Verdict,
+    ToolText, TurnEnd, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -572,11 +572,17 @@ impl Link {
             }
             "tool_execution_start" => {
                 let (call, name) = (text("toolCallId"), text("toolName"));
-                self.event(state, Event::ToolStarted { call, name });
+                let input = Some(ToolText::Whole(frame["args"].to_string()));
+                self.event(state, Event::ToolStarted { call, name, input });
             }
             "tool_execution_end" => {
                 let (call, failed) = (text("toolCallId"), frame["isError"] == true);
-                self.event(state, Event::ToolEnded { call, failed });
+                let ended = Event::ToolEnded {
+                    call,
+                    failed,
+                    output: output(&frame["result"]),
+                };
+                self.event(state, ended);
             }
             "agent_settled" => {
                 let end = match frame["outcome"].as_str() {
@@ -680,6 +686,15 @@ impl Link {
     }
 }
 
+fn output(result: &Value) -> Option<ToolText> {
+    let parts = result["content"].as_array()?.iter().map(|part| {
+        let kind = part["mimeType"].as_str().or(part["type"].as_str());
+        let text = part["text"].as_str().map(ToOwned::to_owned);
+        text.unwrap_or_else(|| format!("[{}]", kind.unwrap_or("unknown")))
+    });
+    Some(ToolText::Whole(parts.collect::<Vec<_>>().join("\n")))
+}
+
 /// pi says that a run failed in a field of its own, never in what the model wrote.
 fn failed(message: String, class: FailureClass) -> TurnEnd {
     TurnEnd::Failed {
@@ -775,6 +790,7 @@ mod tests {
                 executable: None,
                 model: None,
                 effort: None,
+                instructions: None,
                 provider: None,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),

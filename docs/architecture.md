@@ -184,7 +184,7 @@ sequenceDiagram
 
 ## Run 和队列
 
-一个 Installation 上的一个 Agent 有一个队列。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
+一个 Installation 上的一个 Agent 有一个写者队列；只读 home 的 Run 每个 lane 一个队列，互不等待。规则见 [ADR-0009](adr/0009-runs-and-queue.md)。
 
 ```mermaid
 stateDiagram-v2
@@ -234,3 +234,13 @@ stateDiagram-v2
 ## 扩展
 
 第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。用户和第三方用进程外的 MCP server 加一份声明。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
+
+产品启动时填好一个 `byok_host::extensions::Registry`，之后不再改。登记了不等于能用：一个会话只有 `Registry::tools` 点名的工具集。
+
+**工具**（`Tool`）什么都不改，agent 不用问人就能调用，也可以并行调用或重跑。会改变东西的不能登记成工具。
+
+- 一个工具集对 agent 来说是一个 MCP server，定义就是 `tools/list` 答复里的那段 JSON。登记时生成一次，之后原样发送。工具按名字排序，和登记的先后无关。
+- `Tools::digest` 是这个会话全部定义的摘要。会话要存下它。产品升级后摘要变了，就得开新会话，因为厂商只对没变过的开头按缓存价计费（I12）。
+- 租户来自会话，不来自模型写的参数。
+- 工具出错时，模型只看到“the tool failed”，原因留给日志。
+- 名字不合厂商要求、schema 不是 object 或者重名，登记时就报错，不等到第一次请求被厂商整个拒绝。
