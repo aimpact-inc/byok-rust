@@ -13,6 +13,8 @@ use super::schema::{
 };
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+use std::fmt;
+use zeroize::Zeroizing;
 
 /// A body of one HTTP surface.
 pub trait Body: Sized {
@@ -40,6 +42,7 @@ bodies!(
     PairResponse,
     PairSupersededResponse,
     PairingCodeInvalidResponse,
+    DeviceNotRegisteredResponse,
     ChallengeRequest,
     ChallengeResponse,
     TokenRequest,
@@ -51,6 +54,37 @@ bodies!(
 
 fn parse(text: &str) -> Result<Json, PayloadError> {
     Json::parse(text).map_err(|error| Rule::Json(error.to_string()).into())
+}
+
+/// A pairing code, an access token or the signature that buys one. `Debug` does not print it, and
+/// the text is wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(Zeroizing<String>);
+
+impl SecretText {
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(Zeroizing::new(secret.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+
+impl Wire for SecretText {
+    fn read(json: Json) -> Result<Self> {
+        String::read(json).map(Self::new)
+    }
+
+    fn write(&self) -> Json {
+        Json::String(self.expose().to_owned())
+    }
 }
 
 /// The rule of every text that a pairing stores. It counts UTF-16 code units.
@@ -84,7 +118,7 @@ text! {
 record! {
     /// `POST /byok/pair`.
     strip PairRequest {
-        pairing_code: String = "pairingCode",
+        pairing_code: SecretText = "pairingCode",
         device_name: DeviceName = "deviceName",
         device_public_key: String = "devicePublicKey",
         machine_id: Option<MachineId> = "machineId",
@@ -96,7 +130,7 @@ record! {
 record! {
     strip PairResponse {
         device_id: DeviceId = "deviceId",
-        access_token: String = "accessToken",
+        access_token: SecretText = "accessToken",
         refresh_hint: Option<String> = "refreshHint",
         /// Seconds from the receipt of this response.
         expires_in: Positive = "expiresIn",
@@ -126,6 +160,18 @@ record! {
     }
 }
 
+closed! { DeviceNotRegisteredCode { NotRegistered = "device_not_registered", } }
+
+record! {
+    /// The one typed `401` of a challenge and a token request: the id names no registration,
+    /// because it never did or because the device was revoked. Any other `401` is not a
+    /// revocation.
+    strip DeviceNotRegisteredResponse {
+        error: String = "error",
+        code: DeviceNotRegisteredCode = "code",
+    }
+}
+
 record! {
     strip ChallengeRequest {
         device_id: String = "deviceId",
@@ -142,13 +188,13 @@ record! {
     strip TokenRequest {
         device_id: String = "deviceId",
         nonce: String = "nonce",
-        signature: String = "signature",
+        signature: SecretText = "signature",
     }
 }
 
 record! {
     strip TokenResponse {
-        access_token: String = "accessToken",
+        access_token: SecretText = "accessToken",
         expires_in: Positive = "expiresIn",
     }
 }
