@@ -142,7 +142,7 @@ fn a_result_and_the_list_of_its_mismatches_are_bounded() {
     let name = "é".repeat(7_000);
     let items = r#"{"oneOf":[{"type":"string"},{"type":"null"}]}"#;
     let list = schema(&format!(
-        r#"{{"type":"object","properties":{{"{name}":{{"items":{items}}}}},"required":["{name}!"]}}"#
+        r#"{{"type":"object","required":["{name}!"],"properties":{{"{name}":{{"items":{items}}}}}}}"#
     ));
     for item in ["null", "1"] {
         let result = format!(r#"{{"{name}":[{}]}}"#, vec![item; 20_000].join(","));
