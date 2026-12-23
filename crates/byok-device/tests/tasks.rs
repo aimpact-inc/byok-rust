@@ -175,6 +175,7 @@ impl Admission for Admit {
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
+            tools: None,
         })
     }
 }

@@ -3,7 +3,7 @@
 use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, Uuid};
+use byok_wire::v9::common::{AgentRef, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
@@ -27,6 +27,7 @@ pub struct Assignment {
     pub time_limit: Option<Duration>,
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
+    pub toolsets: Vec<ToolsetId>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -38,6 +39,7 @@ impl fmt::Debug for Assignment {
             .field("target", &self.target)
             .field("time_limit", &self.time_limit)
             .field("has_result", &self.result.is_some())
+            .field("toolsets", &self.toolsets)
             .finish_non_exhaustive()
     }
 }
@@ -134,7 +136,6 @@ impl Assignment {
         for (is_asked, what) in [
             (images.is_some(), "input images"),
             (home_access.is_some(), "readers of an agent home"),
-            (required_toolsets.is_some(), "toolsets"),
             (required_skills.is_some(), "skills"),
             (message_egress.is_some(), "messages of an agent"),
         ] {
@@ -158,6 +159,7 @@ impl Assignment {
             target,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             result,
+            toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
         })
     }
 }

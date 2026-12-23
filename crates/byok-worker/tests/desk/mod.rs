@@ -105,6 +105,7 @@ impl Admission for Admit {
             host_approves: false,
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 }

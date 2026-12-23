@@ -16,5 +16,6 @@ pub mod restart;
 pub mod runtimes;
 pub mod sealed;
 pub mod tasks;
+pub mod toolsets;
 pub mod worker;
 pub mod workspaces;

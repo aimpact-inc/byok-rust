@@ -17,6 +17,7 @@ use crate::http::{Answer, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::tasks::CAPABILITIES;
+use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
@@ -24,7 +25,9 @@ use byok_wire::v9::http::{
     ActivityIngress, Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse, RefusalReason, SendOutcome,
 };
-use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
+use byok_wire::v9::{
+    Count, Envelope, Header, List, Payload, PayloadError, SafeInteger, VERSION, date_time,
+};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -76,6 +79,19 @@ impl Introduction {
             runtime_unavailable: None,
             configured_toolsets: None,
         }
+    }
+}
+
+impl Introduction {
+    /// The Host sends a task that needs a toolset only to a device that names it.
+    pub fn with_toolsets(self, toolsets: &Toolsets) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
+            configured_toolsets: Some(toolsets.ids().clone()),
+            ..self
+        })
     }
 }
 

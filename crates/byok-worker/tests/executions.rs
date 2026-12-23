@@ -206,6 +206,7 @@ impl Workspaces for Seams {
             host_approves: false,
             time_limit: self.0.plan.time_limit,
             result: None,
+            tools: None,
         })
     }
 

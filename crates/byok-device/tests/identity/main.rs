@@ -8,6 +8,7 @@ mod connection;
 mod device;
 mod host;
 mod http;
+mod toolsets;
 mod ts;
 
 use byok_device::home::{DeviceRoot, HomeError};

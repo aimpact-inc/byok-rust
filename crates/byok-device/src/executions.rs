@@ -11,6 +11,7 @@ use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
+use crate::toolsets::{HostTools, TaskRight, TaskTools};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
@@ -77,6 +78,8 @@ pub struct Work {
     /// The execution completes only with a result that follows it. The agent gets a tool to submit
     /// one, beside [`Launch::mcp_servers`].
     pub result: Option<ResultContract>,
+    /// Of the product. The agent gets them like that tool, until the report is fixed.
+    pub tools: Option<TaskTools>,
 }
 
 impl fmt::Debug for Work {
@@ -489,22 +492,36 @@ impl Shared {
     async fn serve(
         &self,
         contract: Option<ResultContract>,
-    ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
-        let Some(contract) = contract else {
-            return Ok(None);
-        };
+        tools: Vec<Arc<HostTools>>,
+    ) -> Result<Served, OpenError> {
+        if contract.is_none() && tools.is_empty() {
+            return Ok(Served::default());
+        }
         let open = || Gateway::open(Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), None)?;
-        Ok(Some((submit, serving)))
+        let submit = contract.map(|contract| Arc::new(SubmitResult::new(contract)));
+        let mut servings = Vec::new();
+        for tools in tools {
+            servings.push(gateway.serve(tools.clone(), tools, None)?);
+        }
+        if let Some(submit) = &submit {
+            servings.push(gateway.serve(submit.clone(), submit.clone(), None)?);
+        }
+        Ok(Served { submit, servings })
     }
 
     async fn again(&self, error: impl fmt::Display) {
         self.trouble.send_replace(error.to_string());
         sleep(AGAIN).await;
     }
+}
+
+/// What the agent of one execution gets from the gateway.
+#[derive(Default)]
+struct Served {
+    submit: Option<Arc<SubmitResult>>,
+    servings: Vec<Serving>,
 }
 
 /// One execution of the installation.
@@ -605,6 +622,8 @@ struct Task {
 
 struct Worker {
     tools: Arc<Tools>,
+    /// To the tools of the product.
+    right: Option<TaskRight>,
     /// The report is fixed, so nothing more has to start.
     ended: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
@@ -689,8 +708,12 @@ impl Task {
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
-                    let Some(work) = self.work.take() else {
+                    let Some(mut work) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
+                    };
+                    let (of_product, right) = match work.tools.take() {
+                        Some(TaskTools { tools, right }) => (tools, Some(right)),
+                        None => (Vec::new(), None),
                     };
                     let tools = Arc::new(Tools {
                         at: at.clone(),
@@ -704,9 +727,11 @@ impl Task {
                     if let Some(limit) = work.time_limit {
                         at.spawn(end_after(at.clone(), limit, end.clone()));
                     }
-                    at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
+                    let given = (tools_of, of_product);
+                    at.spawn(run_worker(at.clone(), work, given, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
+                        right,
                         ended,
                         started,
                         steers,
@@ -714,7 +739,8 @@ impl Task {
                 }
                 Effect::RevokeTools => {
                     shared.workspaces.expect_release(&at.attempt, true);
-                    if let Some(worker) = &self.worker {
+                    if let Some(worker) = &mut self.worker {
+                        worker.right = None;
                         worker.ended.send_replace(true);
                         worker.tools.revoke();
                     }
@@ -876,7 +902,7 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 async fn run_worker(
     at: At,
     work: Work,
-    tools: Arc<Tools>,
+    (tools, of_product): (Arc<Tools>, Vec<Arc<HostTools>>),
     ended: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
@@ -888,13 +914,15 @@ async fn run_worker(
         host_approves,
         time_limit: _,
         result,
+        tools: _,
     } = work;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result).await {
+    let opened = match at.shared.serve(result, of_product).await {
         Ok(served) => {
-            let servers = served.iter().map(|(_, serving)| serving.address().clone());
+            let servers = served.servings.iter();
+            let servers = servers.map(|serving| serving.address().clone());
             launch.mcp_servers.extend(servers);
             let session = open_unless(&*runtime, launch, ended.clone()).await;
             session.map(|session| (session, served))
@@ -989,8 +1017,10 @@ async fn run_worker(
             break end;
         }
     };
-    if let (Some(TurnEnd::Completed), Some((submit, serving))) = (&end, served) {
+    for serving in served.servings {
         serving.close().await;
+    }
+    if let (Some(TurnEnd::Completed), Some(submit)) = (&end, served.submit) {
         let document = submit.result();
         if document.is_none() {
             end = Some(TurnEnd::Failed {
