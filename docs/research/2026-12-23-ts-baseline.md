@@ -61,6 +61,8 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 
 ## pi-rust 的 RPC 实测
 
+内置 Pi 后来改用 [pi-runtime](https://github.com/aimpact-inc/pi-runtime)，协议不同，见 [ADR-0004](../adr/0004-runtime-contract-and-worker.md)。下表只说明 pi-rust 当时的行为。
+
 2026-12-23 在 macOS 上，用 `ca87e46` 的 debug 构建和本机模拟厂商跑的。
 
 | 行为 | 结果 |
