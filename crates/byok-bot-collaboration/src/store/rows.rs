@@ -350,6 +350,10 @@ impl Record for Root {
     fn key(&self) -> String {
         self.id().to_string()
     }
+
+    fn wake(&self) -> Option<u64> {
+        self.reports().map(|reports| reports.due_at)
+    }
 }
 
 impl Record for Slots {

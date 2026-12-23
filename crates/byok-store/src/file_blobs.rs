@@ -15,9 +15,9 @@ const PART: &str = "part";
 /// Blobs as files: `tenants/<SHA-256 of the tenant id>/<hexadecimal digest>`.
 ///
 /// An upload is a file in `staged` that gets its name after its bytes are durable, so a file with
-/// a name is complete whenever the process dies. The files are the only record. This process reads
-/// the sizes of a tenant once and then keeps them in memory. Therefore a directory belongs to one
-/// process at a time.
+/// a name is complete whenever the process dies. Who may name a blob, and when it goes, is in the
+/// database, see [`crate::blob_rows`]. This process reads the sizes of a tenant once and then keeps
+/// them in memory. Therefore a directory belongs to one process at a time.
 #[derive(Clone, Debug)]
 pub struct FileBlobs(Arc<Files>);
 

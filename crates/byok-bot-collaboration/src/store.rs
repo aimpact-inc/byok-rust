@@ -163,6 +163,13 @@ pub enum Intent {
         what: PassOn,
         note: Option<String>,
     },
+    /// See [`Command::Report`]. Without a waiting turn that takes the news, `new` is the turn that
+    /// tells the main thread.
+    Report {
+        root: TurnId,
+        new: TurnId,
+        limits: Limits,
+    },
     Withdraw {
         thread: ThreadId,
     },
@@ -184,6 +191,10 @@ pub enum Intent {
         live: Live,
     },
     ReopenThread {
+        thread: ThreadId,
+    },
+    /// See [`Command::ClearContext`].
+    ClearContext {
         thread: ThreadId,
     },
     RenameThread {
@@ -591,17 +602,53 @@ impl Bots {
         now: u64,
         until: u64,
     ) -> Result<(), Error> {
-        let row = self
-            .store()
-            .load_row(tenant, Thread::AREA, id.as_str())
-            .await?;
+        self.wake_later(tenant, id.as_str(), |thread: &Thread| {
+            let later = times(thread).map(|at| if at <= now { until } else { at });
+            later.min()
+        })
+        .await
+    }
+
+    /// Roots of all tenants with news for a main thread whose time has come, by that time, for
+    /// [`Intent::Report`]. The key of a row is the id of the root. It stays here until the main
+    /// thread is told or [`Self::postpone_reports`] is called.
+    pub async fn reports_due(
+        &self,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        self.store()
+            .waking_rows(Root::AREA, until, after, limit)
+            .await
+    }
+
+    /// Looks at a root again at `until`, because its budget is used up or the queue of the main
+    /// thread is full. The next change of the root, for example new limits, makes
+    /// it due again.
+    pub async fn postpone_reports(
+        &self,
+        tenant: &TenantId,
+        root: &TurnId,
+        until: u64,
+    ) -> Result<(), Error> {
+        let later = |root: &Root| root.reports().map(|_| until);
+        self.wake_later(tenant, root.as_str(), later).await
+    }
+
+    async fn wake_later<T: Record>(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        wake: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<(), Error> {
+        let row = self.store().load_row(tenant, T::AREA, key).await?;
         let row = row.ok_or(Error::NotFound)?;
-        let thread: Thread = decode(&row.value)?;
-        let mut later = change(&thread, Some(row.revision))?;
-        let times = times(&thread).map(|at| if at <= now { until } else { at });
-        later.wake = times.min();
+        let value: T = decode(&row.value)?;
+        let mut later = change(&value, Some(row.revision))?;
+        later.wake = wake(&value);
         match write_rows(self.store(), tenant, Vec::new(), vec![later]).await {
-            // The thread changed, which decides anew when it is due.
+            // The row changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -1038,6 +1085,8 @@ struct Loaded {
     said_end: Option<TurnEnd>,
     said_in: Option<Thread>,
     root: Option<Root>,
+    /// Of [`Thread::untold_roots`].
+    roots: Vec<Root>,
     card: Option<Card>,
     card_end: Option<CardEnd>,
     question: Option<Question>,
@@ -1105,12 +1154,32 @@ impl Loaded {
                     }
                 }
             }
+            Intent::Report { root, new, .. } => {
+                let root: Root = rows.need(root.as_str()).await?;
+                let reports = root.reports().ok_or(Refusal::NotDue)?;
+                let bot: Bot = rows.need(reports.bot.as_str()).await?;
+                let main: Thread = rows.need(bot.main().as_str()).await?;
+                match root.takes_news(&bot, &main) {
+                    Some(id) => loaded.joinable = rows.read(id.as_str()).await?,
+                    None => rows.new_row::<Turn>(new.as_str()).await?,
+                }
+                loaded.bot = Some(bot);
+                loaded.thread = Some(main);
+                loaded.root = Some(root);
+            }
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
             | Intent::CancelTurn { thread, .. }
-            | Intent::CloseThread { thread, .. }
-            | Intent::CloseIdleThread { thread, .. }
+            | Intent::CloseThread { thread, .. } => {
+                let thread: Thread = rows.need(thread.as_str()).await?;
+                for root in thread.untold_roots() {
+                    loaded.roots.push(rows.need(root.as_str()).await?);
+                }
+                loaded.thread = Some(thread);
+            }
+            Intent::CloseIdleThread { thread, .. }
             | Intent::ReopenThread { thread }
+            | Intent::ClearContext { thread }
             | Intent::RenameThread { thread, .. }
             | Intent::ViewThread { thread, .. }
             | Intent::ReviewThread { thread, .. } => {
@@ -1239,6 +1308,7 @@ impl Loaded {
             Ask::Card {
                 card: it,
                 step: rules::Step::Approved { approval },
+                ..
             } if *it == card.id => match &approval.by {
                 Approver::Rule(scope) => Some(scope),
                 Approver::Owner => None,
@@ -1265,6 +1335,7 @@ impl Loaded {
         let the_thread = || self.thread.as_ref().ok_or(Error::NotFound);
         let on_card = |new: &TurnId, step| {
             Ok(Command::Card {
+                bot: the_bot()?,
                 thread: the_thread()?,
                 card: self.card.as_ref().ok_or(Error::NotFound)?,
                 new: new.clone(),
@@ -1284,7 +1355,6 @@ impl Loaded {
             What::Intent(intent) => intent,
             What::Act(act) => {
                 let start = OnCard::Start {
-                    bot: the_bot()?,
                     claim: act.claim.clone(),
                     offer: act.offer.as_ref(),
                     rule: self.rule.as_ref(),
@@ -1368,20 +1438,31 @@ impl Loaded {
                     note: note.clone(),
                 }
             }
+            Intent::Report { new, limits, .. } => Command::Report {
+                bot: the_bot()?,
+                main: the_thread()?,
+                root: self.root.as_ref().ok_or(Error::NotFound)?,
+                waiting: self.joinable.as_ref(),
+                new: new.clone(),
+                limits,
+            },
             Intent::Withdraw { .. } => Command::Withdraw {
                 bot: the_bot()?,
                 thread: the_thread()?,
             },
             Intent::Block { turn, reason, .. } => Command::Block {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
                 reason: reason.clone(),
             },
             Intent::CancelTurn { turn, .. } => Command::CancelTurn {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
             },
             Intent::CloseThread { routine_active, .. } => Command::CloseThread {
+                roots: &self.roots,
                 thread: the_thread()?,
                 routine_active: *routine_active,
             },
@@ -1390,6 +1471,9 @@ impl Loaded {
                 live,
             },
             Intent::ReopenThread { .. } => Command::ReopenThread {
+                thread: the_thread()?,
+            },
+            Intent::ClearContext { .. } => Command::ClearContext {
                 thread: the_thread()?,
             },
             Intent::RenameThread { title, .. } => Command::RenameThread {
@@ -1423,7 +1507,6 @@ impl Loaded {
                 ..
             } => {
                 let decide = OnCard::Decide {
-                    bot: the_bot()?,
                     by: by.clone(),
                     shown: shown.clone(),
                     verdict: *verdict,

@@ -143,6 +143,7 @@ impl Outbox for Post {
         _: &str,
         turn: Option<&Turn>,
         _: Option<&Refusal>,
+        _: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
@@ -425,7 +426,7 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
             while host.state().calls.is_empty() {
                 sleep(Duration::from_millis(5)).await;
             }
-            executions.cancel(&attempt).await.unwrap();
+            executions.cancel(&attempt, None).await.unwrap();
         }
         let (message, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
         let Message::Settle { report, .. } = message else {

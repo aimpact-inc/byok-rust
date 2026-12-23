@@ -31,6 +31,7 @@ fn descriptor() -> Descriptor {
         id: Executor::new("pi").unwrap(),
         steer: true,
         mcp_servers: true,
+        usage_per_request: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }
