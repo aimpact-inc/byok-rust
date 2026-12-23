@@ -77,26 +77,30 @@ fn row(area: &str, key: String, expected: Option<u64>, body: String) -> RowChang
 }
 
 impl Runs {
-    /// The device sent the whole content of this blob, so it may name it. The bytes are durable, and
-    /// [`blob_rows::expect`] came before them.
+    /// The device sent the whole content of this blob, so it may name it. The bytes are durable.
+    /// `false` when they have to come again, see [`blob_rows::arrived`].
     pub(crate) async fn uploaded(
         &self,
         tenant: &TenantId,
         device: &InstallationId,
         id: BlobId,
         size: u64,
-        until: u64,
-    ) -> Result<(), StoreError> {
+        upload: &blob_rows::Expected,
+    ) -> Result<bool, StoreError> {
         let key = owner_key(device, id);
         for _ in 0..MAX_CONFLICTS {
-            let mut rows = vec![blob_rows::arrived(&*self.store, tenant, id, size, until).await?];
+            let arrived = blob_rows::arrived(&*self.store, tenant, upload, size).await?;
+            let Some(arrived) = arrived else {
+                return Ok(false);
+            };
+            let mut rows = vec![arrived];
             if self.store.load_row(tenant, OWNERS, &key).await?.is_none() {
                 rows.push(row(OWNERS, key.clone(), None, String::new()));
             }
             match write_rows(&*self.store, tenant, Vec::new(), rows).await {
                 // The same upload, twice at once.
                 Err(StoreError::Conflict) => {}
-                written => return written,
+                written => return written.map(|()| true),
             }
         }
         Err(StoreError::Conflict)

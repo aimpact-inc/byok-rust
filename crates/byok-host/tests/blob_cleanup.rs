@@ -11,15 +11,16 @@ use byok_host::runs::{Added, Join, Refused, Runs, Step, Work};
 use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Home, Retry};
-use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version, read};
+use byok_store::blobs::{BlobError, BlobId, BlobStore, Checked, Stage, Unchecked, Version, read};
 use byok_store::runs::{JoinError, RowChange, RunError, RunStore as _, write_rows};
 use byok_store::{FileBlobs, SqliteStore, blob_rows, testing};
+use http::{Method, Request, StatusCode};
 use serde_json::json;
 use std::convert::Infallible;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use support::{offer_payload, run_id};
+use support::{START, offer_payload, run_id};
 use tempfile::TempDir;
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -53,23 +54,40 @@ enum At {
     Removed,
     /// An upload has its row, and its bytes are not there yet.
     Staging,
+    /// The bytes are there, and nobody can name them yet.
+    Stored,
 }
 
 /// Lets something else happen at one of these moments.
 struct Interrupted {
     files: FileBlobs,
-    then: Mutex<Option<(At, Later)>>,
+    then: Then,
 }
 
-impl Interrupted {
-    async fn at(&self, now: At) {
-        let mut then = self.then.lock().unwrap().take();
-        if then.as_ref().is_some_and(|(at, _)| *at != now) {
-            *self.then.lock().unwrap() = then.take();
-        }
-        if let Some((_, work)) = then {
-            work.await;
-        }
+type Then = Arc<Mutex<Option<(At, Later)>>>;
+
+async fn at(place: &Then, now: At) {
+    let mut then = place.lock().unwrap().take();
+    if then.as_ref().is_some_and(|(at, _)| *at != now) {
+        *place.lock().unwrap() = then.take();
+    }
+    if let Some((_, work)) = then {
+        work.await;
+    }
+}
+
+struct Staged(Box<dyn Stage>, Then);
+
+#[async_trait]
+impl Stage for Staged {
+    async fn append(&mut self, bytes: Vec<u8>) -> Result<(), BlobError> {
+        self.0.append(bytes).await
+    }
+
+    async fn commit(self: Box<Self>, checked: Checked) -> Result<(), BlobError> {
+        self.0.commit(checked).await?;
+        at(&self.1, At::Stored).await;
+        Ok(())
     }
 }
 
@@ -81,13 +99,14 @@ impl BlobStore for Interrupted {
         id: BlobId,
         size: u64,
     ) -> Result<Box<dyn Stage>, BlobError> {
-        self.at(At::Staging).await;
-        self.files.stage(tenant, id, size).await
+        at(&self.then, At::Staging).await;
+        let staged = self.files.stage(tenant, id, size).await?;
+        Ok(Box::new(Staged(staged, self.then.clone())))
     }
 
     async fn version(&self, tenant: &TenantId, id: BlobId) -> Result<Option<Version>, BlobError> {
         let version = self.files.version(tenant, id).await;
-        self.at(At::Marking).await;
+        at(&self.then, At::Marking).await;
         version
     }
 
@@ -97,9 +116,9 @@ impl BlobStore for Interrupted {
         id: BlobId,
         version: Version,
     ) -> Result<(), BlobError> {
-        self.at(At::Removing).await;
+        at(&self.then, At::Removing).await;
         self.files.remove(tenant, id, version).await?;
-        self.at(At::Removed).await;
+        at(&self.then, At::Removed).await;
         Ok(())
     }
 
@@ -129,7 +148,7 @@ impl Host {
     fn open(dir: &Path) -> Self {
         let store = SqliteStore::open(&dir.join(FILE)).unwrap();
         let files = FileBlobs::open(&dir.join("blobs"), support::BLOBS).unwrap();
-        let then = Mutex::default();
+        let then = Then::default();
         let blobs = Arc::new(Interrupted { files, then });
         let runs = Runs::alone(Arc::new(store.clone()), blobs.clone());
         Self { store, blobs, runs }
@@ -327,7 +346,7 @@ async fn a_mark_that_a_dead_process_left_on_a_named_blob_stops_nobody() {
         area: "blobs".into(),
         key,
         expected: Some(row.unwrap().unwrap().revision),
-        body: format!("leaving 7 {DAY}"),
+        body: format!("leaving 7 {DAY} 1"),
         wake: Some(DAY),
         ..RowChange::default()
     };
@@ -364,6 +383,41 @@ fn copy(from: &Path, to: &Path) {
         } else {
             std::fs::copy(entry.path(), to).unwrap();
         }
+    }
+}
+
+/// The clock jumps past the time of an upload between its bytes and its row, and a clean-up comes.
+#[tokio::test]
+async fn bytes_that_went_before_anybody_could_name_them_are_stored_again() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir).await;
+    let clean_later = || {
+        let elsewhere = host.clone();
+        let clean = Box::pin(async move { elsewhere.clean(2 * START).await });
+        *host.blobs.then.lock().unwrap() = Some((At::Stored, clean));
+    };
+    clean_later();
+    host.put(b"content", 0).await;
+    assert!(host.is_whole(b"content").await);
+    assert!(host.submit("run", b"content", 0).await);
+
+    // The Host has no copy of what a device sends, so the device sends it again.
+    let mut http = support::Host::new();
+    http.app.runs = host.runs.clone();
+    let device = http.pair("a", 1).await;
+    let id = BlobId::of(b"upload").to_string();
+    let body = json!({ "size": 6, "contentType": "text/plain", "contentHash": id });
+    let create = device.request(Method::POST, "/byok/blobs");
+    let (_, body) = http.send(create.body(body.to_string()).unwrap()).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    clean_later();
+    for (expected, is_whole) in [
+        (StatusCode::SERVICE_UNAVAILABLE, false),
+        (StatusCode::NO_CONTENT, true),
+    ] {
+        let put = Request::put(to).body("upload".to_owned()).unwrap();
+        assert_eq!(http.app.handle(put).await.status(), expected);
+        assert_eq!(host.is_whole(b"upload").await, is_whole);
     }
 }
 

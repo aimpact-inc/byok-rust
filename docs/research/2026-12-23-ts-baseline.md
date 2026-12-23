@@ -61,7 +61,7 @@
 | 36 | 启动时收不了尾，只写 `console.error` | `client/src/daemon/startup-ownership.ts:84`、`:104` | 有一个可读的状态，界面能告诉用户 | 把状态放进 daemon 的 status |
 | 37 | 临时目录有认领、第二个短根目录和 `released` 标记 | `client/src/daemon/retention/scratch.ts:82`、`:221`、`:318` | 设备锁下的 `tmp/<n>`，启动时清空 | 同样处理 |
 | 38 | 谁能等 home 空出来，由三种计数拼出来 | `client/src/daemon/task-runner/offer-admission.ts:70-130` | 只有 `expect_release` 一处 | 合成一条规则（TS #476） |
-| 39 | 内容存储用清单、预留和 `uploaded` 标记说同一件事 | `core/src/blob.ts:122`；`cloud/src/handlers/blobs.ts:85`、`:139` | 有名字的文件就是事实 | 删清单和预留 |
+| 39 | 内容存储用清单、预留和 `uploaded` 标记说同一件事 | `core/src/blob.ts:122`；`cloud/src/handlers/blobs.ts:85`、`:139` | 有名字的文件说明内容完整；数据库里每个 blob 一行，说明能不能引用、留到什么时候 | 每个 blob 留一行清单，清理和引用靠它不错过对方；把预留和 `uploaded` 标记并进这一行 |
 | 40 | 上传整份读进内存，同时只能有一个 PUT | `cloud/src/handlers/blobs.ts:240`、`:264` | 按 256 KiB 流式写，边收边算摘要 | 改成流式 |
 | 41 | 读元数据时把内容也读出来 | `sqlite/blobs.ts:83`、`:125` | `size()` 只读元数据 | 选列 |
 | 42 | 同样的内容换一个类型就拒绝 | `in-memory/blobs.ts:112`；`sqlite/blobs.ts:154` | 类型属于引用，不属于内容 | 把类型移到引用上 |
