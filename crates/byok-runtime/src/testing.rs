@@ -98,6 +98,7 @@ impl ScriptedRuntime {
             mcp_servers: false,
             tool_gate: false,
             provider_key: false,
+            effort: false,
             provider: false,
         })
     }

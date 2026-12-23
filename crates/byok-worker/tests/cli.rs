@@ -303,6 +303,7 @@ tests! {
     keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
+    asks_the_model_for_the_effort
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
 }
@@ -484,6 +485,22 @@ async fn stops_at_once_after_a_prompt(rig: Rig) {
     let (events, end) = ask(&mut session, "[[say hi]]").await;
     assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
     session.control.close().await.unwrap();
+}
+
+async fn asks_the_model_for_the_effort(rig: Rig) {
+    let mut launch = rig.launch();
+    launch.effort = Some("low".into());
+    let mut session = rig.open(launch).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say hi]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+    let asked = rig.model.asked();
+    let efforts = asked.iter().map(|(_, body)| {
+        let (codex, claude) = (&body["reasoning"], &body["output_config"]);
+        codex["effort"].as_str().or(claude["effort"].as_str())
+    });
+    let efforts: Vec<_> = efforts.collect();
+    assert!(efforts.contains(&Some("low")), "{efforts:?}");
 }
 
 async fn fails_only_when_the_provider_does(rig: Rig) {
