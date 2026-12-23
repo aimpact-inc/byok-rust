@@ -550,6 +550,7 @@ fn end(
         ending,
     }));
     if silent {
+        next.forget_stopped(bot);
         rows.push(Row::Thread(next));
     } else {
         let source = Source::Action { card: id };

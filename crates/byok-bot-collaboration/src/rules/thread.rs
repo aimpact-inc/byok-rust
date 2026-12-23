@@ -786,6 +786,21 @@ impl Thread {
         }
     }
 
+    /// The question stays open until the owner answers.
+    pub(super) fn drop_default(&mut self, id: &QuestionId) {
+        for ask in self.asks_mut().into_iter().flatten() {
+            if let Ask::Question {
+                question,
+                expires_at,
+                ..
+            } = ask
+                && question == id
+            {
+                *expires_at = None;
+            }
+        }
+    }
+
     /// Drops the occurrence of a routine that still waits. A newer one takes its place. Work that
     /// another turn handed over stays: it is charged to the root of that turn, and an occurrence
     /// is its own root.
@@ -891,7 +906,7 @@ impl Thread {
     /// way as when the owner stops only that.
     pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
         let old = |queued: &Queued| bot.has_stopped_since(queued.since);
-        self.untold.retain(|it| !bot.has_stopped_since(it.at));
+        self.forget_stopped(bot);
         let ended = self.drain_if(old, now).unwrap_or_default();
         let running = self
             .running

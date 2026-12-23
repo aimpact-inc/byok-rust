@@ -124,6 +124,9 @@ pub enum WhyNot {
     OnlyObserves,
     /// The Bot has no such thread.
     NoThread,
+    /// The Bot has no such routine, or it has ended.
+    NoRoutine,
+    TooManyRoutines,
     /// It is not a message of the owner that this turn can use.
     NoMessage,
     /// The Bot cannot use this model now.

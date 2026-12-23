@@ -11,11 +11,13 @@ mod ask;
 mod bot;
 mod budget;
 mod card;
+pub mod channel;
 mod deed;
 mod question;
 mod quote;
 mod report;
 mod retention;
+mod routine;
 mod rule;
 mod slots;
 mod thread;
@@ -41,6 +43,10 @@ pub use question::{
 pub use quote::{Forwarded, Quote, Said};
 pub use report::{REPORT_MS, Reports, Untold};
 pub use retention::{Answer, Receipt};
+pub use routine::{
+    Became, Come, Edit, Lifecycle, OPEN_ROUTINES_MAX, OpenRoutines, Passed, Prompt, PromptError,
+    Routine, Start,
+};
 pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
@@ -313,6 +319,8 @@ pub enum Row {
     Turn(Turn),
     TurnEnd(TurnEnd),
     Reactions(Reactions),
+    Routine(Routine),
+    OpenRoutines(OpenRoutines),
     Root(Root),
     Slots(Slots),
     Question(Question),
@@ -397,6 +405,8 @@ pub enum Refusal {
     OnlyMain,
     #[error("the routine of the thread has not ended")]
     RoutineActive,
+    #[error("the routine has ended")]
+    RoutineEnded,
     #[error("too many turns wait in the thread")]
     QueueFull,
     #[error("a turn of the thread already runs")]
@@ -619,12 +629,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 }
             }
             let window = coalesce.filter(|_| thread.is_busy());
+            let authority = message.authority();
             let messages = vec![message];
             let new = New {
                 root: new.clone(),
                 id: new,
                 lane: Lane::Foreground,
-                authority: Authority::Owner,
+                authority,
                 source: Source::Owner { sender, messages },
                 joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
             };

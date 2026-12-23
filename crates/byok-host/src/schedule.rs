@@ -5,6 +5,7 @@ use jiff::tz::{TimeZone, TimeZoneDatabase};
 use jiff::{Timestamp, ToSpan as _};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::hash::{Hash, Hasher};
 
 /// Two yearly dates can be 366 days and a change of the clocks apart.
 const DAYS_AHEAD: i64 = 368;
@@ -18,7 +19,7 @@ pub struct Schedule {
 }
 
 /// A schedule as a person or a model writes it. Without a day it is every day.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fields {
     #[serde(deserialize_with = "whole")]
@@ -50,7 +51,7 @@ pub struct Fields {
     pub tz: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Weekday {
     Mon,
@@ -141,6 +142,13 @@ impl TryFrom<Fields> for Schedule {
     }
 }
 
+impl Hash for Schedule {
+    /// The zone follows from the fields.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fields.hash(state);
+    }
+}
+
 impl From<Schedule> for Fields {
     fn from(schedule: Schedule) -> Self {
         schedule.fields
@@ -181,6 +189,16 @@ impl Schedule {
             }
         }
         first
+    }
+
+    /// A time as a person in the zone of the schedule reads it.
+    pub fn local(&self, at: u64) -> String {
+        let at = i64::try_from(at).map(Timestamp::from_millisecond);
+        let Ok(Ok(at)) = at else {
+            return "an unknown time".into();
+        };
+        let local = self.zone.to_datetime(at).strftime("%Y-%m-%d %H:%M");
+        format!("{local} {}", self.fields.tz)
     }
 
     fn has(&self, date: Date) -> bool {

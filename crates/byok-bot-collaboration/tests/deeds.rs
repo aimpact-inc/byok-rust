@@ -4,6 +4,7 @@
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use byok_kernel::{InstallationId, RunId};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -58,6 +59,18 @@ fn main_id() -> ThreadId {
 
 fn title(text: &str) -> Title {
     Title::new(text).unwrap()
+}
+
+/// A routine that the owner made.
+fn planned() -> Routine {
+    let schedule = json!({"minute": 0, "hour": 9, "tz": "UTC"});
+    let schedule: Schedule = serde_json::from_value(schedule).unwrap();
+    let (id, bot) = (
+        ThreadId::new("planned").unwrap(),
+        BotId::new("bot").unwrap(),
+    );
+    let prompt = Prompt::new("Report").unwrap();
+    Routine::new(id, bot, schedule, prompt, Authority::Owner, NOW)
 }
 
 fn slots(holders: &[&ThreadId]) -> [Slots; 2] {
@@ -218,6 +231,8 @@ impl World {
         let reach = Reach {
             threads: &threads,
             reacted: &reacted,
+            routines: &[planned()],
+            open_routines: None,
             active: more + threads.iter().filter(|it| it.is_active()).count(),
             providers: &["fast".into(), "deep".into()],
             limits,
@@ -273,6 +288,7 @@ impl World {
                 message: Message {
                     id: "m".into(),
                     text: "Do it".into(),
+                    quoted: Vec::new(),
                     images: Vec::new(),
                     received_at: NOW,
                 },
@@ -591,6 +607,62 @@ impl World {
 }
 
 #[test]
+fn only_the_main_thread_plans_routines_and_never_for_words_from_outside() {
+    let id = ThreadId::new("r").unwrap();
+    let schedule = json!({"minute": 0, "hour": 12, "tz": "UTC"});
+    let schedule: Schedule = serde_json::from_value(schedule).unwrap();
+    let plan = Deed::Plan {
+        thread: id.clone(),
+        schedule: schedule.clone(),
+        prompt: Prompt::new("Report").unwrap(),
+    };
+    let change = |edit| Deed::EditRoutine {
+        thread: planned().id,
+        edit,
+    };
+    let all = [plan, change(Edit::Pause), change(Edit::End)];
+    // Each of them alone, and all have the same answer.
+    let tried = |world: &World, thread: &ThreadId| {
+        let mut answers = all.iter().map(|deed| {
+            let end = world.end(thread, vec![deed.clone()], &Limits::DEFAULT);
+            let rows = commit(end.unwrap());
+            let made = rows.iter().any(|row| matches!(row, Row::Routine(_)));
+            (made, World::refused(&rows))
+        });
+        let first = answers.next().unwrap();
+        assert!(answers.all(|answer| answer == first));
+        first
+    };
+    let world = World::asked();
+    assert_eq!(tried(&world, &main_id()), (true, vec![]));
+    let work = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let worker = work.threads.keys().find(|id| **id != main_id()).unwrap();
+    let work = work.step(Step::Run(worker.clone()));
+    assert_eq!(tried(&work, worker), (false, vec![WhyNot::OnlyMain]));
+
+    let event = |mode, authority| {
+        let world = World::new().step(Step::Mode(mode));
+        world
+            .step(Step::Event(authority))
+            .step(Step::Run(main_id()))
+    };
+    let outside = event(Mode::Auto, Authority::Outside);
+    let from_outside = (false, vec![WhyNot::FromOutside]);
+    assert_eq!(tried(&outside, &main_id()), from_outside);
+    let observing = event(Mode::Observe, Authority::Owner);
+    let only_observes = (false, vec![WhyNot::OnlyObserves]);
+    assert_eq!(tried(&observing, &main_id()), only_observes);
+
+    // The words of a Bot do not get the authority of the owner.
+    let edit = Edit::Change {
+        schedule: None,
+        prompt: Some(Prompt::new("Else").unwrap()),
+    };
+    let edited = planned().edited(&edit, Authority::Bot, NOW).unwrap();
+    assert_eq!(edited.authority, Authority::Bot);
+}
+
+#[test]
 fn a_deed_sees_what_those_before_it_changed() {
     let world = World::asked();
     let world = world.step(Step::End(main_id(), vec![world.open(0)]));
@@ -848,6 +920,7 @@ fn another_model_unblocks_every_turn_that_waits() {
         message: Message {
             id: "mine".into(),
             text: "And this".into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: NOW,
         },
@@ -996,6 +1069,8 @@ fn kind(deed: &Deed) -> usize {
         Deed::Continue { .. } => 4,
         Deed::Rename { .. } => 5,
         Deed::Retarget { .. } => 6,
+        Deed::Plan { .. } => 7,
+        Deed::EditRoutine { .. } => 8,
     }
 }
 
@@ -1022,8 +1097,17 @@ fn content_from_outside_starts_and_changes_nothing() {
             provider: "deep".into(),
             reason: "It is hard".into(),
         },
+        Deed::Plan {
+            thread: ThreadId::new("r").unwrap(),
+            schedule: planned().schedule,
+            prompt: planned().prompt,
+        },
+        Deed::EditRoutine {
+            thread: planned().id,
+            edit: Edit::Pause,
+        },
     ];
-    assert!(deeds.iter().map(kind).eq(0..7));
+    assert!(deeds.iter().map(kind).eq(0..9));
     let world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     for own in [main_id(), id] {
         let mut outside = world.clone();
@@ -1031,10 +1115,10 @@ fn content_from_outside_starts_and_changes_nothing() {
         outside.turns.get_mut(running).unwrap().authority = Authority::Outside;
         let end = outside.end(&own, deeds.clone(), &Limits::DEFAULT);
         let rows = commit(end.unwrap());
-        assert_eq!(World::refused(&rows), [WhyNot::FromOutside; 7]);
+        assert_eq!(World::refused(&rows), [WhyNot::FromOutside; 9]);
         let written = |row: &Row| match row {
             Row::Thread(thread) => *thread.id() != own,
-            row => matches!(row, Row::Turn(_) | Row::Reactions(_)),
+            row => matches!(row, Row::Turn(_) | Row::Reactions(_) | Row::Routine(_)),
         };
         assert!(!rows.iter().any(written), "{rows:?}");
     }

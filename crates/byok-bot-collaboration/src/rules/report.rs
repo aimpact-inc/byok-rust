@@ -50,6 +50,11 @@ impl Thread {
         });
     }
 
+    /// The main thread does not hear of results from before a stop of the Bot.
+    pub(super) fn forget_stopped(&mut self, bot: &Bot) {
+        self.untold.retain(|it| !bot.has_stopped_since(it.at));
+    }
+
     /// Moves the results of this root to its row, unless the thread still works for it. Work that
     /// waits for the owner is news too. `None` when there are none.
     pub(super) fn tell(&mut self, root: &Root, bot: Option<&Bot>, now: u64) -> Option<Root> {

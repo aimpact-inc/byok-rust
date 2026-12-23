@@ -587,6 +587,8 @@ impl<'a> Rows<'a> {
                 Row::CardEnd(it) => self.put(it)?,
                 Row::Rule(it) => self.put(it)?,
                 Row::Reactions(it) => self.put(it)?,
+                Row::Routine(it) => self.put(it)?,
+                Row::OpenRoutines(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.

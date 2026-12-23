@@ -16,10 +16,10 @@ pub use rows::{Find, NEWEST_FIRST};
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
     Decision, Deed, Effect, Failure, Forwarded, Full, Gone, Kind, Limits, Live, Message, Mode,
-    NewAsk, Offer, OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach,
-    Reacted, Reactions, Receipt, Refusal, Reply, Report, Room, Root, Row, Rule, Running, Scope,
-    Setup, SlotsOf, Standing, Target, Thread, Title, Turn, TurnEnd, Usage, Verdict, decide,
-    decide_once,
+    NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
+    QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Reply, Report, Room, Root, Routine,
+    Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn, TurnEnd,
+    Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -445,7 +445,7 @@ impl Bots {
         Self { runs }
     }
 
-    fn store(&self) -> &dyn RunStore {
+    pub(crate) fn store(&self) -> &dyn RunStore {
         self.runs.store()
     }
 
@@ -1706,6 +1706,8 @@ impl Follow<'_> {
         let reach = Reach {
             threads: &touched.threads,
             reacted: &touched.reacted,
+            routines: &touched.routines,
+            open_routines: touched.open_routines.as_ref(),
             active: touched.active,
             providers: &offered.providers,
             limits: &offered.limits,
@@ -1788,6 +1790,8 @@ struct Touched {
     nothing: bool,
     threads: Vec<Thread>,
     reacted: Vec<Reacted>,
+    routines: Vec<Routine>,
+    open_routines: Option<OpenRoutines>,
     /// No more than [`ACTIVE_THREADS_MAX`](rules::ACTIVE_THREADS_MAX) are counted.
     active: usize,
 }
@@ -1802,6 +1806,7 @@ impl Touched {
             Report::Ended { .. } | Report::SessionLost { .. } => &[],
         };
         let (mut named, mut to, mut opens) = (BTreeSet::new(), BTreeSet::new(), false);
+        let (mut edited, mut plans) = (BTreeSet::new(), false);
         for deed in deeds {
             match deed {
                 Deed::Open { thread, turn, .. } => {
@@ -1819,8 +1824,26 @@ impl Touched {
                 Deed::Rename { thread, .. } | Deed::Retarget { thread, .. } => {
                     named.insert(thread);
                 }
+                Deed::Plan { thread, .. } => {
+                    queue(thread)?;
+                    rows.new_row::<Thread>(thread.as_str()).await?;
+                    rows.new_row::<Routine>(thread.as_str()).await?;
+                    plans = true;
+                }
+                Deed::EditRoutine { thread, .. } => {
+                    edited.insert(thread);
+                }
             }
         }
+        let mut routines = Vec::new();
+        for id in &edited {
+            routines.extend(rows.read(id.as_str()).await?);
+        }
+        let open_routines = if plans || !edited.is_empty() {
+            rows.read(own.bot().as_str()).await?
+        } else {
+            None
+        };
         let mut threads = Vec::new();
         for id in named {
             if id == own.id() {
@@ -1845,6 +1868,8 @@ impl Touched {
             nothing: deeds.is_empty(),
             threads,
             reacted,
+            routines,
+            open_routines,
             active,
         })
     }

@@ -206,6 +206,7 @@ fn send(to: &str, new: &str) -> Intent {
         message: Message {
             id: new.into(),
             text: "text".into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: 0,
         },

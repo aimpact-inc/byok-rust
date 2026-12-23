@@ -20,7 +20,12 @@ test = false
 
 # It is the program `byok` itself too, under that name.
 [[test]]
-name = "byok"
+name = "real_task"
+harness = false
+
+# It is both programs of the device too, under their names.
+[[test]]
+name = "cloud"
 harness = false
 
 [dependencies]

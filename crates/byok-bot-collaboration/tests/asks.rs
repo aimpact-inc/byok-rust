@@ -12,6 +12,8 @@ const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
     reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -131,6 +133,8 @@ struct World {
     acted: BTreeSet<CardId>,
     /// Cards whose approval came before a stop of the Bot.
     outdated: BTreeSet<CardId>,
+    /// Questions from before a stop.
+    old_questions: BTreeSet<QuestionId>,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +192,7 @@ impl World {
             allowed: BTreeSet::new(),
             acted: BTreeSet::new(),
             outdated: BTreeSet::new(),
+            old_questions: BTreeSet::new(),
         };
         world = world.event(authority);
         world.step(&Move::Run)
@@ -271,7 +276,9 @@ impl World {
         }
         for question in self.questions.keys() {
             steps.push(Move::Answer(question.clone(), "go"));
-            for wrong in ["person", "option", "time"] {
+            let is_old = self.old_questions.contains(question);
+            let wrong = ["person", "option", "time"].into_iter();
+            for wrong in wrong.filter(|wrong| *wrong != "time" || !is_old) {
                 steps.push(Move::WrongAnswer(question.clone(), wrong));
             }
             steps.push(Move::ExpireQuestion(question.clone(), NOW));
@@ -504,6 +511,7 @@ impl World {
                 _ => None,
             });
             next.outdated.extend(approved.cloned());
+            next.old_questions.extend(self.questions.keys().cloned());
         }
         for row in rows {
             match row {
@@ -574,7 +582,7 @@ impl World {
                     let answers = matches!(step, Move::Answer(..));
                     assert!(!answers || row["of_main"] == true, "{step:?}");
                 }
-                Row::Slots(_) | Row::Reactions(_) => {}
+                Row::Slots(_) | Row::Reactions(_) | Row::Routine(_) | Row::OpenRoutines(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }
@@ -621,7 +629,12 @@ impl World {
                 assert!(!self.outdated.contains(card), "{step:?} {self:?}");
                 &self.cards[card].about
             }
-            Source::Answer { question } => &self.questions[question].about,
+            Source::Answer { question } => {
+                let by_owner = matches!(step, Move::Answer(..));
+                let is_old = self.old_questions.contains(question);
+                assert!(by_owner || !is_old, "{step:?} {self:?}");
+                &self.questions[question].about
+            }
             _ => return,
         };
         if matches!(step, Move::Answer(..)) {
@@ -805,6 +818,21 @@ fn content_from_outside_can_ask_but_not_act() {
     let world = world.after(&step, world.decide(&step).unwrap());
     let next = &world.turns[&world.thread.next().unwrap().turn];
     assert_eq!(next.authority, Authority::Outside);
+}
+
+#[test]
+fn a_question_from_before_a_stop_waits_for_the_owner() {
+    let q = QuestionId::new("q").unwrap();
+    let world = World::new(Authority::Bot).step(&Move::Ask("q"));
+    let world = world.step(&Move::Standing(Standing::Suspended));
+    let world = world.step(&Move::Standing(Standing::Active));
+    let turns = world.turns.len();
+    let world = world.step(&Move::ExpireQuestion(q.clone(), LATE));
+    assert_eq!((world.turns.len(), world.thread.asks().len()), (turns, 1));
+    assert_eq!(world.thread.question_due_at(), None);
+    let late = world.answer(&q, "owner", "go", LATE + 1).unwrap();
+    let answered = world.after(&Move::Answer(q, "go"), late);
+    assert_eq!(answered.turns.len(), turns + 1);
 }
 
 /// An approved action brings a turn of its own, and that one tells the main thread. The work of
