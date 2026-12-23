@@ -523,7 +523,7 @@ impl Listener for Ear {
                 }
             }
         }
-        rows.extend(lost_home(&ended).await?);
+        rows.extend(home_after(&ended).await?);
         let refused = is_refused.then(|| Item::Refused(ended.turn.id.clone()));
         rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
         let text = match heard {
@@ -650,9 +650,9 @@ impl Ear {
     }
 }
 
-/// Makes the Host introduce the Bot again when the device did not give the introduction to this
+/// Makes the Host introduce the Bot once more when the device did not give the introduction to this
 /// run. The next turn has it then, in a new session.
-async fn lost_home(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
+async fn home_after(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
     let Followed {
         store, tenant, now, ..
     } = ended.step;
@@ -670,8 +670,8 @@ async fn lost_home(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
     };
     let offer = offer(ended).await?;
     let had = evidence.home_projection.as_ref();
-    let lost = home.lost(tenant, &check, &offer.terms().agent_ref, had, now);
-    lost.map_err(backend)
+    let after = home.after_run(tenant, &check, &offer.terms().agent_ref, had, now);
+    after.map_err(backend)
 }
 
 /// The news in the message of this turn.

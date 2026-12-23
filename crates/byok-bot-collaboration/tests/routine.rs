@@ -249,10 +249,10 @@ async fn only_the_owner_makes_and_changes_routines_and_a_bot_has_at_most_eight()
     let routines = stage.routines();
     let other = PersonId::new("other").unwrap();
     let refused = routines.create(&tenant(), &other, &new("x"), NOW).await;
-    assert!(matches!(refused, Err(Error::NotTheOwner)));
+    assert!(matches!(refused, Err(Error::NotFound)));
     let (tenant, id) = (tenant(), id("r"));
     let refused = routines.edit(&tenant, &other, &id, &Edit::Pause, NOW).await;
-    assert!(matches!(refused, Err(Error::NotTheOwner)));
+    assert!(matches!(refused, Err(Error::NotFound)));
     for number in 1..8 {
         let new = new(&format!("r{number}"));
         routines.create(&tenant, &owner(), &new, NOW).await.unwrap();

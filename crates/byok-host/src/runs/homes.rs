@@ -34,6 +34,10 @@ pub struct Home {
     text: String,
     sent_at: u64,
     answer: Option<Answer>,
+    /// A run went without a text that the device had taken, and no run has shown since that the
+    /// device uses one. A second time is no reason to send it again: each time costs a new session,
+    /// and an old program never says what its runs had.
+    is_doubtful: bool,
 }
 
 /// What the device did with the text.
@@ -199,10 +203,10 @@ impl Home {
         })
     }
 
-    /// The change after which the next [`Runs::give_home`] sends the text again. `None` unless a run
-    /// that was offered for `offered` ran without this text, for example because the device lost
-    /// its files. `had` is what the device says that the run had.
-    pub fn lost(
+    /// What the Host learns when a run completed. `offered` is the agent that its offer named, and
+    /// `had` is the text that it had, as the device says. When it ran without this text, for example
+    /// because the device lost its files, the next [`Runs::give_home`] sends it once more.
+    pub fn after_run(
         &self,
         tenant: &TenantId,
         check: &RowCheck,
@@ -217,15 +221,19 @@ impl Home {
         });
         let is_of_run =
             offered.profile_revision.as_str() == own.agent_ref.profile_revision.as_str();
-        if had || !is_of_run || !self.is_there() {
+        // Nothing is new about a home whose doubt stands or falls as before.
+        if had != self.is_doubtful || !is_of_run || !self.is_there() {
             return Ok(None);
         }
-        let mut lost = self.clone();
-        lost.answer = Some(Answer {
-            taken: Taken::Lost,
-            at: now,
-        });
-        Ok(Some(lost.row(Some(check.revision))?))
+        let mut next = self.clone();
+        next.is_doubtful = !had;
+        if !had {
+            next.answer = Some(Answer {
+                taken: Taken::Lost,
+                at: now,
+            });
+        }
+        Ok(Some(next.row(Some(check.revision))?))
     }
 
     fn row(&self, expected: Option<u64>) -> Result<RowChange, StoreError> {
@@ -358,6 +366,7 @@ impl Runs {
             if greeting.is_some_and(|greeting| !greeting.value.takes_homes) {
                 return Err(HomeError::Unable);
             }
+            let is_doubtful = before.as_ref().is_some_and(|(home, _)| home.is_doubtful);
             let last = before.as_ref().map_or(0, |(home, _)| home.revision);
             let home = Home {
                 installation: installation.clone(),
@@ -366,6 +375,7 @@ impl Runs {
                 text: text.into(),
                 sent_at: now,
                 answer: None,
+                is_doubtful,
             };
             home.message(tenant)?;
             let row = home.row(before.map(|(_, check)| check.revision))?;

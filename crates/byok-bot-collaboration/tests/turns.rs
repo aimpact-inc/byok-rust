@@ -657,18 +657,29 @@ async fn a_device_that_lost_the_introduction_gets_it_again() {
     let mut stage = Stage::new().await;
     let turn = stage.say("one").await;
     let first = stage.offer().await;
-    let before = stage.introduction().await;
+    let mut before = stage.introduction().await;
     stage.has_lost = true;
     stage.complete(&first, "answer one", "s1", None).await;
     assert!(is_success(stage.ending(&turn).await));
-    stage.has_lost = false;
-    for session in [None, Some("s2")] {
+    // A device that never says it gets it once more and not after every turn. When it said it, a
+    // new loss counts again.
+    for (session, says_it) in [
+        (None, false),
+        (Some("s2"), false),
+        (Some("s2"), true),
+        (Some("s2"), false),
+        (None, true),
+        (Some("s2"), true),
+    ] {
         stage.say("and?").await;
         let next = stage.offer().await;
         assert_eq!(next.session(), session);
         let home = stage.introduction().await;
-        assert!(home.is_there() && home.revision() > before.revision());
+        assert!(home.is_there());
         assert_eq!(home.text(), before.text());
+        assert_eq!(home.revision() > before.revision(), session.is_none());
+        before = home;
+        stage.has_lost = !says_it;
         stage.complete(&next, "good", "s2", None).await;
     }
 }
