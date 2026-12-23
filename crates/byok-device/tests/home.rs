@@ -281,6 +281,7 @@ impl Admission for Anybody {
             prompt: String::new(),
             host_approves: false,
             result: None,
+            tools: None,
             time_limit: None,
         })
     }

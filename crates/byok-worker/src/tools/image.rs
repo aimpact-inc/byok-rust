@@ -67,17 +67,16 @@ pub(super) fn answer(bytes: &[u8], kind: ImageFormat, stop: &Stop) -> Result<Ans
     };
     let mut notes = vec![format!("Read image file [{}]", kind.to_mime_type())];
     let image = decoded(bytes, kind);
-    let fits = |image: &DynamicImage| image.width() <= MAX_SIDE && image.height() <= MAX_SIDE;
     let result = match image {
         Ok(image) if kind != shown => {
             notes.push("[Image converted from image/bmp to image/png.]".into());
             match encoded(&image, ImageFormat::Png) {
                 Ok(png) if fits(&image) && png.len() <= MAX_IMAGE => Some((png, shown)),
-                _ => smaller(&image, &mut notes, stop)?,
+                _ => smaller(&image, MAX_IMAGE, &mut notes, stop)?,
             }
         }
         Ok(image) if fits(&image) && bytes.len() <= MAX_IMAGE => Some((bytes.into(), shown)),
-        Ok(image) => smaller(&image, &mut notes, stop)?,
+        Ok(image) => smaller(&image, MAX_IMAGE, &mut notes, stop)?,
         Err(_) => None,
     };
     let Some((bytes, sent)) = result else {
@@ -96,6 +95,31 @@ pub(super) fn answer(bytes: &[u8], kind: ImageFormat, stop: &Stop) -> Result<Ans
             bytes,
         }),
         failed: false,
+    })
+}
+
+fn fits(image: &DynamicImage) -> bool {
+    image.width() <= MAX_SIDE && image.height() <= MAX_SIDE
+}
+
+/// An image that a user attaches, in `limit` bytes at most.
+pub(crate) fn attached(bytes: Vec<u8>, limit: usize) -> Result<Image, String> {
+    use ImageFormat::{Gif, Jpeg, Png, WebP};
+    let kind = image::guess_format(&bytes).map_err(|error| error.to_string())?;
+    if ![Png, Jpeg, Gif, WebP].contains(&kind) {
+        return Err(format!("no model takes {}", kind.to_mime_type()));
+    }
+    let image = decoded(&bytes, kind).map_err(|error| error.to_string())?;
+    let limit = limit.min(MAX_IMAGE);
+    let (bytes, kind) = if fits(&image) && bytes.len() <= limit {
+        (bytes, kind)
+    } else {
+        let smaller = smaller(&image, limit, &mut Vec::new(), &Stop::default())?;
+        smaller.ok_or_else(|| format!("it cannot be made smaller than {}", size(limit)))?
+    };
+    Ok(Image {
+        mime_type: kind.to_mime_type(),
+        bytes,
     })
 }
 
@@ -125,6 +149,7 @@ fn jpeg(image: &DynamicImage, quality: u8) -> ImageResult<Vec<u8>> {
 /// Makes the image smaller until it fits, and tells the model by how much.
 fn smaller(
     image: &DynamicImage,
+    limit: usize,
     notes: &mut Vec<String>,
     stop: &Stop,
 ) -> Result<Option<(Vec<u8>, ImageFormat)>, String> {
@@ -154,7 +179,7 @@ fn smaller(
         let fitting = first
             .into_iter()
             .chain(worse)
-            .find(|(bytes, _)| bytes.len() <= MAX_IMAGE);
+            .find(|(bytes, _)| bytes.len() <= limit);
         if let Some(fitting) = fitting {
             notes.push(format!(
                 "[Image: original {width}x{height}, displayed at {}x{}. Multiply coordinates by \

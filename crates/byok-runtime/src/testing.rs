@@ -2,7 +2,7 @@
 
 use crate::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open,
+    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput, Verdict, open,
 };
 use async_trait::async_trait;
 use byok_kernel::Executor;
@@ -105,6 +105,7 @@ impl ScriptedRuntime {
             read_only: false,
             provider: false,
             subscription: false,
+            images: false,
         })
     }
 }
@@ -202,7 +203,7 @@ impl Control for Scripted {
         SessionRef("scripted".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
         let (stop, stopped) = oneshot::channel();
         let events = {
             let mut turn = self.0.turn();
@@ -222,7 +223,7 @@ impl Control for Scripted {
         tokio::spawn(async move {
             let end = tokio::select! {
                 _ = stopped => TurnEnd::Interrupted,
-                _ = control.play(text, &events) => TurnEnd::Completed,
+                _ = control.play(input.text, &events) => TurnEnd::Completed,
             };
             if let Ok(place) = events.reserve().await {
                 // Whoever reads the end may prompt again at once.
@@ -236,7 +237,7 @@ impl Control for Scripted {
         Ok(())
     }
 
-    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
 

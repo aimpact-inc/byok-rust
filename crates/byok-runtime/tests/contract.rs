@@ -23,6 +23,7 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        images: false,
     }
 }
 
@@ -53,7 +54,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 10] = [
+    let cases: [(&str, Launch); 11] = [
         (
             "resume",
             Launch {
@@ -109,6 +110,13 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "subscription",
             Launch {
                 subscription: true,
+                ..launch()
+            },
+        ),
+        (
+            "images",
+            Launch {
+                images: true,
                 ..launch()
             },
         ),

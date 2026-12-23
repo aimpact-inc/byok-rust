@@ -3,7 +3,7 @@ mod devices;
 mod runs;
 
 use crate::adapter::{Listeners, backend};
-use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use crate::{AttemptStore, Change, Delivery, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
@@ -27,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 7,
+    version: 8,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -40,7 +40,7 @@ CREATE TABLE mailbox (
     tenant       TEXT    NOT NULL,
     installation TEXT    NOT NULL,
     seq          INTEGER NOT NULL,
-    attempt      TEXT    NOT NULL,
+    attempt      TEXT,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, installation, seq)
 ) STRICT, WITHOUT ROWID;
@@ -351,27 +351,38 @@ fn deliver(
     installation: &InstallationId,
     messages: &[Message],
 ) -> Result<(), StoreError> {
+    messages.iter().try_for_each(|message| {
+        let mail = Mail::Attempt(message.clone());
+        post(transaction, tenant, installation, &mail)
+    })
+}
+
+fn post(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    mail: &Mail,
+) -> Result<(), StoreError> {
     let installation = installation.as_str();
-    for message in messages {
-        let seq: u64 = transaction.query_row(
-            "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
-             ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
-             RETURNING last_seq",
-            params![tenant, installation],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "INSERT INTO mailbox (tenant, installation, seq, attempt, body)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                tenant,
-                installation,
-                seq,
-                message.attempt().as_str(),
-                serde_json::to_string(message)?
-            ],
-        )?;
-    }
+    let seq: u64 = transaction.query_row(
+        "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
+         ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
+         RETURNING last_seq",
+        params![tenant, installation],
+        |row| row.get(0),
+    )?;
+    let attempt = mail.attempt().map(AttemptId::as_str);
+    transaction.execute(
+        "INSERT INTO mailbox (tenant, installation, seq, attempt, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            tenant,
+            installation,
+            seq,
+            attempt,
+            serde_json::to_string(mail)?
+        ],
+    )?;
     Ok(())
 }
 
@@ -423,7 +434,7 @@ impl AttemptStore for SqliteStore {
                     let (seq, body) = row?;
                     Ok(Delivery {
                         seq,
-                        message: serde_json::from_str(&body)?,
+                        mail: serde_json::from_str(&body)?,
                     })
                 })
                 .collect()

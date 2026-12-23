@@ -23,8 +23,8 @@ use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Launch, Runtime};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, Letter, Mailbox, SqliteJournal, SqliteMailbox,
-    SqliteStore, StoreError, Waiting, execute, offer,
+    AttemptStore, Entry, ExecuteError, Journal, Letter, Mail, Mailbox, SqliteJournal,
+    SqliteMailbox, SqliteStore, StoreError, Waiting, execute, offer,
 };
 use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
@@ -227,10 +227,11 @@ impl Host {
         let deliveries = self.store.deliveries(&tenant, &installation, 0, 9);
         let mut mail = BTreeMap::new();
         for delivery in deliveries.await.unwrap() {
-            let (seq, name) = match delivery.message {
+            let (seq, name) = match delivery.mail {
                 // An offer that is as small as this is no v9 offer. See `Device::take`.
-                attempt::Message::Offer { .. } => (1, "task.offer"),
-                attempt::Message::Cancel { .. } => (3, "task.cancel"),
+                Mail::Attempt(attempt::Message::Offer { .. }) => (1, "task.offer"),
+                Mail::Attempt(attempt::Message::Cancel { .. }) => (3, "task.cancel"),
+                Mail::Row { .. } => unreachable!(),
             };
             mail.insert(seq, frame(name, Some(seq), r#"{"reason":"the user"}"#));
         }
@@ -381,11 +382,13 @@ impl Workspaces for World {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                images: false,
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 

@@ -155,13 +155,15 @@ fn is_loopback(url: &Url) -> bool {
         || address.is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
-/// What a session cannot change, because pi replays the answers of the model to the same service.
-pub(super) fn identity(provider: &Provider) -> Value {
+/// What a session cannot change, because pi replays the answers of the model to the same service, and
+/// writes a note in place of every image for a model that sees none.
+pub(super) fn identity(provider: &Provider, images: bool) -> Value {
     json!({
         "vendor": provider.vendor,
         "protocol": api(provider.protocol),
         "base_url": provider.base_url,
         "model": provider.model,
+        "images": images,
     })
 }
 
