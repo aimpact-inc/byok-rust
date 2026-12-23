@@ -104,9 +104,10 @@ const MOST_SUMMARY_BYTES: usize = 4096;
 pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         steer: Some(runtime.steer),
-        // This device refuses an offer with images, and one with tools of the Host.
+        // This device refuses an offer with images.
         images: Some(false),
-        mcp_toolsets: Some(false),
+        // Which ones there are is in the hello.
+        mcp_toolsets: Some(runtime.mcp_servers),
         resume: Some(runtime.resume),
         approval_interactive: Some(runtime.tool_gate && host_approves),
         skills: None,
