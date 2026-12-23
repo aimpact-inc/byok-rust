@@ -21,7 +21,6 @@ fn card(expected: Option<u64>, body: &str) -> RowChange {
         key: "card-1".into(),
         expected,
         body: body.into(),
-        wake: Some(9),
         ..RowChange::default()
     }
 }
@@ -51,8 +50,6 @@ pub async fn one_commit_with_rows<S: ActionStore + RunStore>(open: impl AsyncFn(
     let row = store.load_row(&a, "cards", "card-1").await.unwrap();
     assert_eq!((stored.revision, stored.value.as_str()), (2, "ended"));
     assert_eq!(row.unwrap().value, "ended");
-    let waking = store.waking_rows("cards", 9, None, 9).await.unwrap();
-    assert_eq!(waking.len(), 1);
     assert_eq!(store.next_action().await.unwrap(), None);
     // The key belongs to one tenant.
     assert_eq!(store.load_action(&b, "k").await.unwrap(), None);

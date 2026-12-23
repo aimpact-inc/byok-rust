@@ -150,7 +150,7 @@ impl AgentWorkspaces {
                 Ok(Err(error)) => error,
                 Err(panic) => HomeError::Io(panic.into()),
             };
-            return Err(Declined {
+            return Err(Declined::Unable {
                 reason: error.to_string(),
                 retryable: match error {
                     HomeError::Busy | HomeError::Io(_) => true,
