@@ -79,6 +79,8 @@ struct Plan {
     refusal: Option<ControlError>,
     /// The session opens only when its execution has its report.
     slow_start: bool,
+    /// Admission waits for a permit of [`Script::opens`].
+    slow_admission: bool,
     /// Admission finds that the sealed input does not open.
     unopenable: Option<OpenFault>,
     /// Admission declines with a code.
@@ -166,6 +168,10 @@ impl fmt::Debug for Seams {
 impl Workspaces for Seams {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         self.0.enter("admit");
+        if self.0.plan.slow_admission {
+            self.0.note("admitting");
+            self.0.opens.acquire().await.unwrap().forget();
+        }
         if let Some(fault) = self.0.plan.unopenable {
             return Err(Declined::Unopenable(fault));
         }
@@ -825,6 +831,32 @@ async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
     sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_waits_for_an_admission_and_takes_nothing_new() {
+    let mut device = Device::open(
+        None,
+        Plan {
+            slow_admission: true,
+            ..Plan::default()
+        },
+    )
+    .await;
+    device
+        .executions
+        .offer(offer(), "work".into())
+        .await
+        .unwrap();
+    device.script.until("admitting").await;
+    let executions = device.executions.clone();
+    let mut stop = Box::pin(executions.stop());
+    let early = timeout(Duration::from_millis(50), &mut stop).await;
+    assert!(early.is_err(), "the admission goes on");
+    device.script.opens.add_permits(1);
+    timeout(Duration::from_secs(60), stop).await.unwrap();
+    // The offer stays for the next start.
+    assert!(device.outgoing.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]

@@ -89,6 +89,16 @@ pub fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
+/// `true` when this process was started to outlive its terminal, as by `nohup`.
+#[cfg(unix)]
+pub fn ignores_hangup() -> bool {
+    // SAFETY: all zeros is a valid value of this plain C structure.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: the call only reads the action of the signal into a value that lives through it.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut action) };
+    read == 0 && action.sa_sigaction == libc::SIG_IGN
+}
+
 /// The commands that the TypeScript SDK runs.
 #[cfg(any(target_os = "macos", windows))]
 #[test]

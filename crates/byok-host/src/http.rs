@@ -22,21 +22,17 @@ mod host;
 mod live;
 mod messages;
 pub(crate) mod secret;
-mod work;
 
 pub use answer::Answer;
-pub use blobs::{AddressKey, UnknownBlob};
+pub use blobs::AddressKey;
 pub use host::IssuedCode;
 pub use live::{Live, Seen, Step, Watch};
-pub use work::Work;
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::runs::Runs;
 use ::http::{Method, Request, Response, StatusCode, header, request::Parts};
 use async_trait::async_trait;
 use byok_kernel::{AttemptId, Digest, TenantId};
-use byok_store::blobs::BlobStore;
-use byok_store::runs::RunStore;
 use http_body::Body;
 use std::error::Error;
 use std::fmt;
@@ -84,7 +80,7 @@ pub trait Environment: Send + Sync {
     fn fill_random(&self, bytes: &mut [u8]);
 
     /// Returns after `at_most` milliseconds at the latest. Every return makes a waiting poll read
-    /// again, so a shorter sleep finds earlier what [`RunStore::listen`] cannot hear: the commit of
+    /// again, so a shorter sleep finds earlier what [`RunStore::listen`](byok_store::runs::RunStore::listen) cannot hear: the commit of
     /// another process.
     async fn sleep(&self, at_most: u64);
 
@@ -111,11 +107,9 @@ impl Default for Settings {
 
 #[derive(Clone)]
 pub struct App {
-    /// Runs, attempts and devices, in one database.
-    pub store: Arc<dyn RunStore>,
+    /// With them come the database, which also has the devices, and the blobs.
+    pub runs: Runs,
     pub results: Arc<dyn Results>,
-    /// The product puts here what an offer names, before it submits the offer.
-    pub blobs: Arc<dyn BlobStore>,
     pub address_key: AddressKey,
     pub live: Live,
     pub login: Arc<dyn Login>,
@@ -135,10 +129,6 @@ impl fmt::Debug for App {
 const SMALL_BODY: usize = 16 * 1024;
 
 impl App {
-    pub fn runs(&self) -> Runs {
-        Runs::new(self.store.clone())
-    }
-
     pub async fn handle<B: Body>(&self, request: Request<B>) -> Response<Answer> {
         let (mut parts, body) = request.into_parts();
         // The login of the product reads these parts, and may print them.
