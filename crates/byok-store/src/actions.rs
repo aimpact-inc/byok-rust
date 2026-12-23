@@ -24,6 +24,7 @@ pub struct ActionChange {
 
 impl ActionChange {
     /// See [`StoreError::Nul`].
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub(crate) fn check_texts(&self) -> Result<(), StoreError> {
         without_nul([self.key.as_str(), self.body.as_str()])?;
         check_texts(&self.checks, &self.rows)
