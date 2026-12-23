@@ -1,0 +1,132 @@
+//! The three requests that work without an access token.
+
+use super::{IdentityError, Result};
+use crate::http::{Client, Request};
+use byok_wire::v9::Nullable;
+use byok_wire::v9::http::{
+    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, PairRequest, PairResponse,
+    PairSupersededResponse, PairingCodeInvalidResponse, TokenRequest, TokenResponse,
+};
+use serde::Deserialize;
+use std::time::Duration;
+
+pub(super) const PAIR: &str = "/byok/pair";
+const CHALLENGE: &str = "/byok/challenge";
+pub(super) const TOKEN: &str = "/byok/token";
+
+const DEADLINE: Duration = Duration::from_secs(15);
+const MAX_ANSWER_BYTES: u64 = 64 * 1024;
+
+pub(super) struct Host(Client);
+
+/// An answer that decides a pairing. After any other the Host may or may not have registered it.
+pub(super) enum Paired {
+    Registered(PairResponse),
+    Superseded(Nullable<DeviceDigest>),
+    CodeRejected,
+}
+
+pub(super) enum Renewed {
+    Token(TokenResponse),
+    /// The Host does not know the device, because it was revoked or replaced.
+    NotRegistered,
+    /// A 401 that does not say why.
+    Refused,
+}
+
+struct Answer {
+    path: &'static str,
+    status: u16,
+    text: String,
+}
+
+impl Answer {
+    /// The body of a success. An error never quotes it.
+    fn body<T: Body>(&self) -> Result<T> {
+        if !(200..300).contains(&self.status) {
+            return Err(IdentityError::Status {
+                path: self.path,
+                status: self.status,
+            });
+        }
+        T::decode(&self.text).map_err(|_| IdentityError::Answer(self.path))
+    }
+
+    fn refusal(&self) -> Option<Renewed> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            #[serde(rename = "error")]
+            _error: String,
+            code: String,
+        }
+        if self.status != 401 {
+            return None;
+        }
+        // Only this body means a revocation. Its text is for people.
+        let known = serde_json::from_str(&self.text)
+            .is_ok_and(|refusal: Refusal| refusal.code == "device_not_registered");
+        Some(if known {
+            Renewed::NotRegistered
+        } else {
+            Renewed::Refused
+        })
+    }
+}
+
+impl Host {
+    pub fn new(client: Client) -> Self {
+        Self(client)
+    }
+
+    pub fn pair(&self, request: &PairRequest) -> Result<Paired> {
+        let answer = self.post(PAIR, request)?;
+        // Any other 401 or 409 may come from something between here and the Host.
+        if answer.status == 401 && PairingCodeInvalidResponse::decode(&answer.text).is_ok() {
+            return Ok(Paired::CodeRejected);
+        }
+        if answer.status == 409
+            && let Ok(superseded) = PairSupersededResponse::decode(&answer.text)
+        {
+            return Ok(Paired::Superseded(superseded.current_device_digest));
+        }
+        answer.body().map(Paired::Registered)
+    }
+
+    /// Proves the possession of the key, which `sign` does over the nonce of the Host.
+    pub fn renew(&self, device: &DeviceId, sign: impl Fn(&str) -> String) -> Result<Renewed> {
+        let device_id = device.as_str().to_owned();
+        let challenge = ChallengeRequest {
+            device_id: device_id.clone(),
+        };
+        let answer = self.post(CHALLENGE, &challenge)?;
+        if let Some(refusal) = answer.refusal() {
+            return Ok(refusal);
+        }
+        let ChallengeResponse { nonce } = answer.body()?;
+        let proof = TokenRequest {
+            device_id,
+            signature: sign(&nonce),
+            nonce,
+        };
+        let answer = self.post(TOKEN, &proof)?;
+        if let Some(refusal) = answer.refusal() {
+            return Ok(refusal);
+        }
+        answer.body().map(Renewed::Token)
+    }
+
+    fn post(&self, path: &'static str, body: &impl Body) -> Result<Answer> {
+        let answer = self.0.send(&Request {
+            path,
+            token: None,
+            body: Some(&body.encode()),
+            deadline: DEADLINE,
+            max_answer_bytes: MAX_ANSWER_BYTES,
+        })?;
+        Ok(Answer {
+            path,
+            status: answer.status,
+            text: answer.text,
+        })
+    }
+}

@@ -1,0 +1,459 @@
+//! Who this installation is to a Host: its signing key, its pairing and its access token.
+//!
+//! One entry of the key store holds everything that lasts, so one write moves the installation from
+//! one state to the next. A small file in the device root names the entry, and [`DeviceRoot`] keeps a
+//! second process away from both.
+//!
+//! What a pairing writes, and what a process that dies leaves behind:
+//!
+//! 1. The new key and the exact request, beside the enrollment that is still valid. Dead before the
+//!    write: nothing happened. Dead after it: [`Identity::resume`] sends the same request. The Host
+//!    registers it once, or answers it again if it did so before.
+//! 2. The new enrollment, in place of both. Dead before the write: as above. Dead after it: paired.
+//!
+//! A new pairing never reuses a key. The access token is never written: the key gets another one.
+
+mod entry;
+mod host;
+
+use crate::home::{DeviceRoot, HomeError};
+use crate::http::{Client, HttpError};
+use byok_platform::directory::Directory;
+use byok_platform::key_store::{KeyStore, KeyStoreError};
+use byok_platform::machine::machine_id;
+use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
+use byok_wire::v9::Nullable;
+use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, TenantId};
+use entry::{Attempt, Enrollment, Entry, Seed};
+use host::{Host, Paired, Renewed};
+use std::fmt;
+use std::io::{self, Read, Seek, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+use zeroize::Zeroizing;
+
+/// Names the entry of this root. A root that somebody deletes takes its journal with it, so the next
+/// one must not find the old identity: the Host would deliver again what had already started.
+const SLOT_FILE: &str = "identity-slot";
+const SLOT_CHARS: usize = 32;
+
+/// Longer than the server holds a poll, so that a token does not expire during a request.
+const RENEWAL_MARGIN: Duration = Duration::from_secs(60);
+const UNEXPLAINED_REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+/// Where the entry lives. A product uses the [`KeyStore`] of the system.
+pub trait Secrets: Send + Sync {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError>;
+    /// Replaces the secret in one step.
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError>;
+}
+
+impl Secrets for KeyStore {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        self.read(name)
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.write(name, secret)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.delete(name)
+    }
+}
+
+/// No variant holds a secret or a text of the server.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    #[error(transparent)]
+    Root(#[from] HomeError),
+    #[error("the file `{SLOT_FILE}` of the device root: {0}")]
+    Slot(#[source] io::Error),
+    #[error(transparent)]
+    KeyStore(#[from] KeyStoreError),
+    #[error("the entry of the key store is not one that this version wrote")]
+    Entry,
+    #[error("the system gives no random numbers")]
+    Random,
+    #[error("the installation is not paired")]
+    Unpaired,
+    /// The Host may have registered the new pairing already. [`Identity::resume`] finds out.
+    #[error("a pairing has begun and is not finished")]
+    PairingUnfinished,
+    #[error("the pairing code is unknown, expired or used")]
+    CodeRejected,
+    /// Try again.
+    #[error("another pairing of this machine finished at the same time")]
+    PairingBusy,
+    /// Only a new pairing helps.
+    #[error("the Host revoked this installation")]
+    Revoked,
+    #[error("the server answered {path} with status {status}")]
+    Status { path: &'static str, status: u16 },
+    #[error("the answer of the server to {0} breaks the protocol")]
+    Answer(&'static str),
+    #[error(transparent)]
+    Canonical(#[from] CanonicalError),
+}
+
+pub type Result<T, E = IdentityError> = std::result::Result<T, E>;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Only its origin counts. It needs TLS unless the host is this machine.
+    pub server_url: String,
+    pub product_id: String,
+    /// What the user of the Host sees.
+    pub device_name: DeviceName,
+}
+
+/// What the Host answered to the pairing. No other source has these ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installation {
+    pub tenant_id: TenantId,
+    pub device_id: DeviceId,
+}
+
+/// A bearer token. It is wiped on drop and prints nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken(Arc<Zeroizing<String>>);
+
+impl AccessToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessToken(..)")
+    }
+}
+
+/// The identity of the installation in one device root.
+///
+/// `pair`, `resume`, `access_token` and `unpair` block on the network or the key store. Async code
+/// calls them on a blocking thread. That thread may be abandoned at any time, like the process.
+pub struct Identity {
+    root: DeviceRoot,
+    secrets: Box<dyn Secrets>,
+    slot: String,
+    settings: Settings,
+    host: Host,
+    /// Held during a whole conversation with the Host. Always taken before `state`.
+    conversation: Mutex<()>,
+    state: Mutex<State>,
+}
+
+struct State {
+    entry: Entry,
+    token: Option<Held>,
+    revoked: bool,
+}
+
+struct Held {
+    token: AccessToken,
+    renew_at: SystemTime,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Identity {
+    /// Takes the lock of the device root, so call this in place of [`DeviceRoot::open`].
+    pub fn open(root: &Path, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
+        let host = Host::new(Client::new(&settings.server_url)?);
+        let lock = DeviceRoot::open(root)?;
+        let slot = slot(root).map_err(IdentityError::Slot)?;
+        let entry = match secrets.read(&slot)?.map(Zeroizing::new) {
+            Some(bytes) => Entry::decode(&bytes).ok_or(IdentityError::Entry)?,
+            None => Entry::default(),
+        };
+        Ok(Self {
+            root: lock,
+            secrets,
+            slot,
+            settings,
+            host,
+            conversation: Mutex::default(),
+            state: Mutex::new(State {
+                entry,
+                token: None,
+                revoked: false,
+            }),
+        })
+    }
+
+    pub fn root(&self) -> &DeviceRoot {
+        &self.root
+    }
+
+    pub fn installation(&self) -> Option<Installation> {
+        let state = self.state();
+        let enrollment = state.entry.enrollment.as_ref()?;
+        Some(enrollment.installation.clone())
+    }
+
+    /// Whether [`Self::resume`] has something to do. Ask before using the installation.
+    pub fn has_unfinished_pairing(&self) -> bool {
+        self.state().entry.attempt.is_some()
+    }
+
+    /// The Host said so to this process. After a restart the next renewal says it again.
+    pub fn is_revoked(&self) -> bool {
+        self.state().revoked
+    }
+
+    /// Exchanges a code that the user got from the Host. It replaces any earlier installation of this
+    /// root, and the Host drops the one that it knows of this machine.
+    ///
+    /// After an error other than [`IdentityError::CodeRejected`] the pairing is unfinished: call
+    /// this again with the same code, or [`Self::resume`].
+    pub fn pair(&self, code: &str) -> Result<Installation> {
+        let _conversation = lock(&self.conversation);
+        let staged = self.state().entry.attempt.clone();
+        let attempt = match staged.filter(|staged| staged.request.pairing_code == code) {
+            Some(same) => same,
+            None => self.stage(code)?,
+        };
+        self.finish(&attempt)
+    }
+
+    /// Finishes the pairing that an earlier process began. `None` when there is none.
+    pub fn resume(&self) -> Result<Option<Installation>> {
+        let _conversation = lock(&self.conversation);
+        let attempt = self.state().entry.attempt.clone();
+        attempt.map(|attempt| self.finish(&attempt)).transpose()
+    }
+
+    /// Written before the request leaves: if the answer is lost, only this key can claim the device.
+    fn stage(&self, code: &str) -> Result<Attempt> {
+        let mut state = self.state();
+        let key = Seed::generate().ok_or(IdentityError::Random)?;
+        let product = &self.settings.product_id;
+        let enrollment = state.entry.enrollment.clone();
+        let request = PairRequest {
+            pairing_code: code.to_owned(),
+            device_name: self.settings.device_name.clone(),
+            device_public_key: key.signing_key().public_key(),
+            machine_id: machine_id().map(|id| entry::machine_digest(product, &id)),
+            expected_device_digest: Nullable(
+                enrollment
+                    .as_ref()
+                    .map(|current| entry::device_digest(product, &current.installation)),
+            ),
+        };
+        let attempt = Attempt { key, request };
+        self.save(
+            &mut state,
+            Entry {
+                enrollment,
+                attempt: Some(attempt.clone()),
+            },
+        )?;
+        Ok(attempt)
+    }
+
+    fn finish(&self, attempt: &Attempt) -> Result<Installation> {
+        let mut request = attempt.request.clone();
+        // A Host that knows another device of this machine names it, and the user has just approved
+        // that this one takes its place. A second conflict means that somebody else is pairing now.
+        for _ in 0..2 {
+            match self.host.pair(&request)? {
+                Paired::Registered(answer) => return self.enroll(attempt, answer),
+                Paired::Superseded(current) => request.expected_device_digest = current,
+                Paired::CodeRejected => {
+                    let mut state = self.state();
+                    let enrollment = state.entry.enrollment.clone();
+                    let entry = Entry {
+                        enrollment,
+                        attempt: None,
+                    };
+                    self.save(&mut state, entry)?;
+                    return Err(IdentityError::CodeRejected);
+                }
+            }
+        }
+        Err(IdentityError::PairingBusy)
+    }
+
+    fn enroll(&self, attempt: &Attempt, answer: PairResponse) -> Result<Installation> {
+        let installation = Installation {
+            tenant_id: answer.tenant_id,
+            device_id: answer.device_id,
+        };
+        let token = Held::new(answer.access_token, answer.expires_in.get())
+            .ok_or(IdentityError::Answer(host::PAIR))?;
+        let mut state = self.state();
+        self.save(
+            &mut state,
+            Entry {
+                enrollment: Some(Enrollment {
+                    installation: installation.clone(),
+                    key: attempt.key.clone(),
+                }),
+                attempt: None,
+            },
+        )?;
+        state.token = Some(token);
+        state.revoked = false;
+        Ok(installation)
+    }
+
+    /// A token that is valid for the next request. It is renewed here, before it expires.
+    pub fn access_token(&self) -> Result<AccessToken> {
+        if let Some(token) = self.state().usable_token()? {
+            return Ok(token);
+        }
+        let _conversation = lock(&self.conversation);
+        // Another caller may have renewed it while this one waited.
+        if let Some(token) = self.state().usable_token()? {
+            return Ok(token);
+        }
+        self.renew()
+    }
+
+    /// Tells that the server answered 401 to `token`. The next [`Self::access_token`] renews it,
+    /// unless another caller already did.
+    pub fn reject_token(&self, token: &AccessToken) {
+        let mut state = self.state();
+        if state
+            .token
+            .as_ref()
+            .is_some_and(|held| held.token == *token)
+        {
+            state.token = None;
+        }
+    }
+
+    fn renew(&self) -> Result<AccessToken> {
+        let enrollment = self.state().entry.enrollment.clone();
+        let enrollment = enrollment.ok_or(IdentityError::Unpaired)?;
+        let device = &enrollment.installation.device_id;
+        let sign = |nonce: &str| enrollment.key.sign_nonce(nonce);
+        let mut renewed = self.host.renew(device, sign)?;
+        if matches!(renewed, Renewed::Refused) {
+            // A lost nonce or a proxy looks the same as a key that the Host does not accept.
+            std::thread::sleep(UNEXPLAINED_REFUSAL_PAUSE);
+            renewed = self.host.renew(device, sign)?;
+        }
+        let mut state = self.state();
+        match renewed {
+            Renewed::Token(answer) => {
+                let held = Held::new(answer.access_token, answer.expires_in.get())
+                    .ok_or(IdentityError::Answer(host::TOKEN))?;
+                let token = held.token.clone();
+                state.token = Some(held);
+                Ok(token)
+            }
+            Renewed::NotRegistered | Renewed::Refused if state.entry.attempt.is_some() => {
+                Err(IdentityError::PairingUnfinished)
+            }
+            Renewed::NotRegistered | Renewed::Refused => {
+                state.revoked = true;
+                state.token = None;
+                Err(IdentityError::Revoked)
+            }
+        }
+    }
+
+    /// Signs with the key of the installation, which never leaves this value.
+    pub fn sign<C: Claims>(&self, claims: Valid<C>) -> Result<Envelope<C>> {
+        let state = self.state();
+        let enrollment = state.enrollment()?;
+        Ok(Envelope::sign(claims, &enrollment.key.signing_key())?)
+    }
+
+    /// Forgets the key and the pairing. The Host is not told: only it can revoke.
+    pub fn unpair(&self) -> Result<()> {
+        let _conversation = lock(&self.conversation);
+        let mut state = self.state();
+        self.save(&mut state, Entry::default())?;
+        state.token = None;
+        state.revoked = false;
+        Ok(())
+    }
+
+    /// Writes first. What this process believes changes only after that.
+    fn save(&self, state: &mut State, entry: Entry) -> Result<()> {
+        if entry.enrollment.is_none() && entry.attempt.is_none() {
+            self.secrets.delete(&self.slot)?;
+        } else {
+            self.secrets.write(&self.slot, &entry.encode())?;
+        }
+        state.entry = entry;
+        Ok(())
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+}
+
+impl State {
+    fn enrollment(&self) -> Result<&Enrollment> {
+        if self.revoked {
+            return Err(IdentityError::Revoked);
+        }
+        self.entry
+            .enrollment
+            .as_ref()
+            .ok_or(IdentityError::Unpaired)
+    }
+
+    fn usable_token(&self) -> Result<Option<AccessToken>> {
+        self.enrollment()?;
+        let held = self.token.as_ref();
+        Ok(held
+            .filter(|held| SystemTime::now() < held.renew_at)
+            .map(|held| held.token.clone()))
+    }
+}
+
+impl Held {
+    /// The lifetime counts from the receipt on the clock of this device, so that a clock that is
+    /// wrong does not matter. The wall clock also runs while the machine sleeps.
+    fn new(token: String, seconds: i64) -> Option<Self> {
+        let token = AccessToken(Arc::new(Zeroizing::new(token)));
+        let lifetime = Duration::from_secs(seconds.unsigned_abs());
+        // A token that lives shorter than the margin is still used for half of its life.
+        let margin = RENEWAL_MARGIN.min(lifetime / 2);
+        let renew_at = SystemTime::now().checked_add(lifetime - margin)?;
+        Some(Self { token, renew_at })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("identity state poisoned")
+}
+
+/// Reads the name of the entry, or makes one. No entry exists before its name is durable, so a file
+/// that is cut short names none.
+fn slot(root: &Path) -> io::Result<String> {
+    let mut file = Directory::open(root)?.open_or_create_file(Path::new(SLOT_FILE))?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    if let Ok(name) = String::from_utf8(text)
+        && name.len() == SLOT_CHARS
+        && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(format!("byok-device-{name}"));
+    }
+    let mut random = [0; SLOT_CHARS / 2];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let name = entry::hex(&random);
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(name.as_bytes())?;
+    file.sync_all()?;
+    Ok(format!("byok-device-{name}"))
+}
