@@ -35,8 +35,8 @@ pub struct Definition {
     pub program: PathBuf,
     /// Every user of the machine can read them.
     pub arguments: Vec<String>,
-    /// An existing directory. The program runs in it, and on macOS what it writes to its standard
-    /// error goes to the file `stderr.log` there. On Linux that goes to the journal of the user.
+    /// An existing directory, in which the program runs. What it writes to its standard error goes to
+    /// the journal of the user on Linux and nowhere on macOS, so it needs a log of its own.
     pub directory: PathBuf,
 }
 
@@ -147,10 +147,10 @@ impl Service {
         sys::state(&self.name)
     }
 
-    /// Only on Linux: `false` when the service ends as soon as the user has no login left. That is
-    /// what a server has until somebody runs `loginctl enable-linger`.
-    pub fn outlives_the_login(&self) -> Result<bool> {
-        sys::outlives_the_login()
+    /// `true` when the service would outlive the last login of the user if somebody ran
+    /// `loginctl enable-linger`. A user agent of launchd never does.
+    pub fn needs_linger(&self) -> Result<bool> {
+        sys::needs_linger()
     }
 
     fn installed(&self) -> Result<PathBuf> {
@@ -193,7 +193,7 @@ impl Service {
         Err(ServiceError::Unsupported)
     }
 
-    pub fn outlives_the_login(&self) -> Result<bool> {
+    pub fn needs_linger(&self) -> Result<bool> {
         Err(ServiceError::Unsupported)
     }
 }

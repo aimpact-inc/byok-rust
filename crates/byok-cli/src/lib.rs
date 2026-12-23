@@ -10,6 +10,7 @@ mod pairing;
 mod provider;
 mod run;
 mod secret;
+mod service;
 
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
@@ -38,7 +39,8 @@ struct Command {
 #[derive(Debug, Args)]
 struct Place {
     /// A TOML file with `root`, `key-file`, `host`, `product` and `[[agents]]` (`id` and, if you
-    /// want another one than you installed, `program`). An option of the command wins over it. Never
+    /// want another one than you installed, `program`), and with `environment`: the names of variables
+    /// of your shell that a service passes on to the agents. An option of the command wins over it. Never
     /// put a key or a pairing code into it
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -65,6 +67,8 @@ enum Action {
     /// Stop `byok run` before you change one
     #[command(subcommand)]
     Provider(provider::Action),
+    /// `byok run` in the background, by launchd on macOS or systemd on Linux
+    Service(service::Options),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -98,8 +102,9 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         root,
         key_file,
     } = command.place;
-    let config = match config {
-        Some(path) => Config::read(&path)?,
+    let config_file = config;
+    let config = match &config_file {
+        Some(path) => Config::read(path)?,
         None => Config::default(),
     };
     let key_file = key_file.or_else(|| config.key_file.clone());
@@ -127,15 +132,32 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) => run::run(&options, &config, &root, open_keys),
+        Action::Service(options) => {
+            let place = service::Place {
+                config: config_file.as_deref(),
+                root: &root,
+                key_file: key_file.as_deref(),
+            };
+            service::act(options, &place, &config, open_keys)
+        }
         Action::Provider(action) => provider::act(action, &root, open_keys()?),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
 }
 
 /// A line for the person or the log of the service manager. It never holds a secret.
-fn say(line: impl Display) {
+fn say(text: impl Display) {
+    line(&mut std::io::stderr(), &text);
+}
+
+fn line(to: &mut impl std::io::Write, text: &dyn Display) {
     // Nobody may be reading any more.
-    let _ = writeln!(std::io::stderr(), "byok: {line}.");
+    let _ = if service::is_prepared() {
+        let now = jiff::Timestamp::now();
+        writeln!(to, "{now:.0} {text}.")
+    } else {
+        writeln!(to, "byok: {text}.")
+    };
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, Failure> {

@@ -29,7 +29,6 @@ pub(super) fn render(name: &str, definition: &Definition) -> Result<String> {
     }
     let arguments = arguments.join("\n        ");
     let label = string(name);
-    let stderr = string(&format!("{directory}/stderr.log"));
     let directory = string(directory);
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -58,8 +57,6 @@ pub(super) fn render(name: &str, definition: &Definition) -> Result<String> {
     <integer>{STOP_WITHIN_SECONDS}</integer>
     <key>ProcessType</key>
     <string>Interactive</string>
-    <key>StandardErrorPath</key>
-    {stderr}
 </dict>
 </plist>
 "#
@@ -163,8 +160,7 @@ fn parse(said: &str) -> State {
     }
 }
 
-/// A user agent of a Mac lives as long as the login.
-pub(super) fn outlives_the_login() -> Result<bool> {
+pub(super) fn needs_linger() -> Result<bool> {
     Ok(false)
 }
 
@@ -207,7 +203,7 @@ mod tests {
         for (index, argument) in arguments.iter().enumerate() {
             assert_eq!(read(&format!("ProgramArguments.{}", index + 1)), *argument);
         }
-        assert_eq!(read("StandardErrorPath"), "/tmp/a&b/stderr.log");
+        assert_eq!(read("WorkingDirectory"), "/tmp/a&b");
         assert_eq!(read("KeepAlive.SuccessfulExit"), "false");
         assert_eq!(read("ExitTimeOut"), STOP_WITHIN_SECONDS.to_string());
 

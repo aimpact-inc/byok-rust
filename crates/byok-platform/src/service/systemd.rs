@@ -107,7 +107,7 @@ pub(super) fn state(name: &str) -> Result<State> {
     })
 }
 
-pub(super) fn outlives_the_login() -> Result<bool> {
+pub(super) fn needs_linger() -> Result<bool> {
     // SAFETY: the call has no conditions and cannot fail.
     let user = unsafe { libc::getuid() }.to_string();
     let arguments = ["show-user", &user, "--property=Linger", "--value"];
@@ -115,7 +115,7 @@ pub(super) fn outlives_the_login() -> Result<bool> {
     if !output.status.success() {
         return Err(refused("loginctl", &arguments, &output));
     }
-    Ok(output.stdout.trim_ascii() == b"yes")
+    Ok(output.stdout.trim_ascii() != b"yes")
 }
 
 #[cfg(test)]

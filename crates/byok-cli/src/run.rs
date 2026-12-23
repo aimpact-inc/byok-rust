@@ -2,7 +2,7 @@
 
 use crate::config::{Agent, Config};
 use crate::failure::{Exit, Failure};
-use crate::{pairing, runtime, say};
+use crate::{pairing, runtime, say, service};
 use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
@@ -52,9 +52,29 @@ pub(crate) struct Run {
     /// knows
     #[arg(long = "agent", value_name = "ID[=PROGRAM]")]
     agents: Vec<Agent>,
+    /// For a service manager, as `byok service install` sets it up: writes to service.log in the
+    /// device root, takes the PATH of your login shell, waits longer after each early end, and ends
+    /// with 0 when another start would not help
+    #[arg(long)]
+    as_service: bool,
 }
 
 pub(crate) fn run(
+    options: &Run,
+    config: &Config,
+    path: &Path,
+    open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
+) -> Result<String, Failure> {
+    if !options.as_service {
+        return start(options, config, path, open_keys);
+    }
+    if !service::is_prepared() {
+        service::prepare(path, config)?;
+    }
+    service::finish(path, start(options, config, path, open_keys))
+}
+
+fn start(
     options: &Run,
     config: &Config,
     path: &Path,
@@ -90,6 +110,9 @@ pub(crate) fn run(
         worker: worker()?,
     };
     let runtime = runtime()?;
+    if options.as_service {
+        runtime.spawn(service::keep(path.to_owned()));
+    }
     let result = runtime.block_on(work(agents, parts));
     // A call that blocks may be left when the device could not stop in time.
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -126,7 +149,7 @@ fn failed(error: impl Display) -> Failure {
     Failure::new(Exit::Failed, error)
 }
 
-fn worker() -> Result<PathBuf, Failure> {
+pub(crate) fn worker() -> Result<PathBuf, Failure> {
     // Somebody may have put a link to this program into a directory of the `PATH`.
     let own = std::env::current_exe().and_then(|own| own.canonicalize());
     let program = own
