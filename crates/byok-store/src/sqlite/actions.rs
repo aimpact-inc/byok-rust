@@ -1,6 +1,7 @@
 use super::runs::{check_row, one, put_row};
 use super::{SqliteStore, backend};
 use crate::actions::{ActionChange, ActionStore, DueAction};
+use crate::adapter::check_action;
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
@@ -98,6 +99,7 @@ impl ActionStore for SqliteStore {
         tenant: &TenantId,
         change: ActionChange,
     ) -> Result<(), StoreError> {
+        check_action(&change)?;
         let tenant = tenant.clone();
         self.database
             .run(move |connection| write(connection, tenant.as_str(), &change))
