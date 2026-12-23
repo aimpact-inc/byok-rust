@@ -382,11 +382,13 @@ impl Workspaces for World {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                images: false,
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 

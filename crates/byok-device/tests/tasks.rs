@@ -17,7 +17,8 @@ use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+    Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -106,7 +107,7 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
         let mut events = self.agent.events.clone();
         if text == WAIT {
@@ -151,7 +152,7 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
         Ok(())
     }
 
@@ -205,6 +206,7 @@ impl Admission for Admit {
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
+            tools: None,
         })
     }
 }
@@ -514,7 +516,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
             "steer": true, "resume": true, "approvalInteractive": false,
-            "images": false, "mcpToolsets": false,
+            "images": false, "mcpToolsets": true,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
@@ -755,7 +757,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
         ),
-        (json!({ "requiredToolsets": ["mail"] }), missing),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "egressPolicy": policy, "messageEgress": message }),

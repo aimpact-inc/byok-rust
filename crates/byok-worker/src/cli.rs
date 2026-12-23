@@ -20,12 +20,12 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
     Control, ControlError, Descriptor, FailureClass, Found, Launch, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, Unavailable, UnavailableCause,
+    Runtime, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
 use oar::{
-    ConfigurationCategory, ControlOutcome, EventBody, Input, Installation, InstallationCode,
-    McpServer, McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody, SessionOptions,
-    Subscription, UserConfiguration,
+    ConfigurationCategory, ControlOutcome, EventBody, Installation, InstallationCode, McpServer,
+    McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
+    UserConfiguration,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -188,6 +188,7 @@ impl Agent {
             read_only: true,
             provider: false,
             subscription: true,
+            images: true,
         }
     }
 
@@ -457,6 +458,12 @@ fn accepted(outcome: oar::Result<ControlOutcome>) -> Result<(), Refusal> {
     })
 }
 
+/// `oar` reads the type of an image from its extension.
+fn native(input: &UserInput) -> oar::Input {
+    let native = oar::Input::new(&input.text);
+    input.images.iter().fold(native, oar::Input::image)
+}
+
 /// The session is over, whatever the state of its turn.
 fn is_closed(code: RejectionCode) -> bool {
     use RejectionCode::{Disposed, RuntimeExited, SessionReleased};
@@ -491,10 +498,10 @@ impl Control for CliControl {
         SessionRef(self.session.id().into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, prompt: UserInput) -> Result<(), ControlError> {
         let input = oar::new_id();
         self.turns.begin(&input)?;
-        let prompt = Input::new(text).id(&input);
+        let prompt = native(&prompt).id(&input);
         let Err(refusal) = accepted(self.session.prompt(prompt).await) else {
             return Ok(());
         };
@@ -514,7 +521,7 @@ impl Control for CliControl {
         }
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
+    async fn steer(&self, steer: UserInput) -> Result<(), ControlError> {
         let input = oar::new_id();
         let until = Instant::now() + BEGIN_WITHIN;
         let mut prompt = None;
@@ -522,7 +529,7 @@ impl Control for CliControl {
             let running = self.turns.active(prompt, until, Some(&input)).await?;
             let running = running.ok_or(ControlError::NotRunning)?;
             prompt = Some(running.prompt);
-            let steer = Input::new(text.clone()).id(&input);
+            let steer = native(&steer).id(&input);
             let Err(refusal) = accepted(self.session.steer(steer).await) else {
                 return Ok(());
             };
