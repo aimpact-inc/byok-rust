@@ -1,72 +1,114 @@
 //! Generic passwords of a keychain file. The newer data protection keychain refuses a program
 //! without a provisioning profile, which an executable outside an app bundle cannot have.
+//!
+//! The first use loads the framework. A program that is linked to it gets one more environment
+//! variable at its start, and a worker would hand that to its agent.
 
-#![allow(unsafe_code, non_upper_case_globals)]
+#![allow(unsafe_code, non_snake_case, non_upper_case_globals)]
 
 use super::KeyStoreError;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 type Ref = *const c_void;
 type Index = isize;
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    static kCFBooleanTrue: Ref;
-    static kCFTypeArrayCallBacks: c_void;
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
+const SECURITY: &CStr = c"/System/Library/Frameworks/Security.framework/Security";
 
-    fn CFRelease(object: Ref);
-    fn CFStringCreateWithBytes(
-        allocator: Ref,
-        bytes: *const u8,
-        length: Index,
-        encoding: u32,
-        external: u8,
-    ) -> Ref;
-    fn CFDataCreate(allocator: Ref, bytes: *const u8, length: Index) -> Ref;
-    fn CFDataGetBytePtr(data: Ref) -> *const u8;
-    fn CFDataGetLength(data: Ref) -> Index;
-    fn CFArrayCreate(
-        allocator: Ref,
-        values: *const Ref,
-        count: Index,
-        callbacks: *const c_void,
-    ) -> Ref;
-    fn CFDictionaryCreate(
-        allocator: Ref,
-        keys: *const Ref,
-        values: *const Ref,
-        count: Index,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> Ref;
+/// Declares what this module takes from the framework: tables by their address, constant objects by
+/// their value, and functions.
+macro_rules! framework {
+    (
+        tables { $($table:ident)* }
+        objects { $($object:ident)* }
+        $(fn $function:ident($($argument:ty),*) $(-> $result:ty)?;)*
+    ) => {
+        struct Framework {
+            $($table: Ref,)*
+            $($object: Ref,)*
+            $($function: unsafe extern "C" fn($($argument),*) $(-> $result)?,)*
+        }
+
+        impl Framework {
+            fn load() -> Option<Self> {
+                // SAFETY: the path ends with NUL. The library is never unloaded.
+                let library = unsafe { libc::dlopen(SECURITY.as_ptr(), libc::RTLD_LAZY) };
+                if library.is_null() {
+                    return None;
+                }
+                // It also searches the libraries that this one needs, such as Core Foundation.
+                let find = |name: &'static str| {
+                    // SAFETY: a live library, and `name` ends with NUL.
+                    let symbol = unsafe { libc::dlsym(library, name.as_ptr().cast()) };
+                    (!symbol.is_null()).then_some(symbol)
+                };
+                Some(Self {
+                    $($table: find(concat!(stringify!($table), "\0"))?,)*
+                    // SAFETY: the symbol is a variable of this type, and never changes.
+                    $($object: unsafe {
+                        *find(concat!(stringify!($object), "\0"))?.cast::<Ref>()
+                    },)*
+                    // SAFETY: the symbol is a function of this type in the headers of the system.
+                    $($function: unsafe {
+                        std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn($($argument),*) $(-> $result)?,
+                        >(find(concat!(stringify!($function), "\0"))?)
+                    },)*
+                })
+            }
+        }
+    };
 }
 
-#[link(name = "Security", kind = "framework")]
-unsafe extern "C" {
-    static kSecClass: Ref;
-    static kSecClassGenericPassword: Ref;
-    static kSecAttrService: Ref;
-    static kSecAttrAccount: Ref;
-    static kSecValueData: Ref;
-    static kSecReturnData: Ref;
-    static kSecUseKeychain: Ref;
-    static kSecMatchSearchList: Ref;
+framework! {
+    tables {
+        kCFTypeArrayCallBacks
+        kCFTypeDictionaryKeyCallBacks
+        kCFTypeDictionaryValueCallBacks
+    }
+    objects {
+        kCFBooleanTrue
+        kSecClass
+        kSecClassGenericPassword
+        kSecAttrService
+        kSecAttrAccount
+        kSecValueData
+        kSecReturnData
+        kSecUseKeychain
+        kSecMatchSearchList
+    }
+    fn CFRelease(Ref);
+    fn CFStringCreateWithBytes(Ref, *const u8, Index, u32, u8) -> Ref;
+    fn CFDataCreate(Ref, *const u8, Index) -> Ref;
+    fn CFDataGetBytePtr(Ref) -> *const u8;
+    fn CFDataGetLength(Ref) -> Index;
+    fn CFArrayCreate(Ref, *const Ref, Index, Ref) -> Ref;
+    fn CFDictionaryCreate(Ref, *const Ref, *const Ref, Index, Ref, Ref) -> Ref;
+    fn SecItemCopyMatching(Ref, *mut Ref) -> i32;
+    fn SecItemAdd(Ref, *mut Ref) -> i32;
+    fn SecItemUpdate(Ref, Ref) -> i32;
+    fn SecItemDelete(Ref) -> i32;
+    fn SecKeychainCopyDefault(*mut Ref) -> i32;
+    fn SecKeychainOpen(*const c_char, *mut Ref) -> i32;
+    fn SecKeychainGetStatus(Ref, *mut u32) -> i32;
+    fn SecKeychainGetUserInteractionAllowed(*mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(u8) -> i32;
+}
 
-    fn SecItemCopyMatching(query: Ref, result: *mut Ref) -> i32;
-    fn SecItemAdd(attributes: Ref, result: *mut Ref) -> i32;
-    fn SecItemUpdate(query: Ref, attributes: Ref) -> i32;
-    fn SecItemDelete(query: Ref) -> i32;
-    fn SecKeychainCopyDefault(keychain: *mut Ref) -> i32;
-    fn SecKeychainOpen(path: *const c_char, keychain: *mut Ref) -> i32;
-    fn SecKeychainGetStatus(keychain: Ref, status: *mut u32) -> i32;
-    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
-    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+// SAFETY: constants of the system and functions that any thread may call.
+unsafe impl Send for Framework {}
+// SAFETY: as above.
+unsafe impl Sync for Framework {}
+
+fn framework() -> Result<&'static Framework, KeyStoreError> {
+    static FRAMEWORK: OnceLock<Option<Framework>> = OnceLock::new();
+    let framework = FRAMEWORK.get_or_init(Framework::load).as_ref();
+    framework.ok_or(KeyStoreError::Unavailable("no Security framework"))
 }
 
 const UTF8: u32 = 0x0800_0100;
@@ -89,103 +131,117 @@ fn check(status: i32) -> Result<(), KeyStoreError> {
     }
 }
 
-/// A Core Foundation object with one reference that this value owns.
-struct Owned(Ref);
-
-impl Owned {
-    fn new(object: Ref) -> Self {
+impl Framework {
+    fn own(&'static self, object: Ref) -> Owned {
         assert!(!object.is_null(), "Core Foundation is out of memory");
-        Self(object)
+        Owned(object, self)
     }
 
-    fn string(text: &str) -> Self {
+    fn string(&'static self, text: &str) -> Owned {
+        let (bytes, length) = (text.as_ptr(), text.len() as Index);
         // SAFETY: the bytes live through the call, which copies them. A `str` is valid UTF-8.
-        Self::new(unsafe {
-            CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as Index, UTF8, 0)
-        })
+        self.own(unsafe { (self.CFStringCreateWithBytes)(ptr::null(), bytes, length, UTF8, 0) })
     }
 
-    fn data(bytes: &[u8]) -> Self {
+    fn data(&'static self, bytes: &[u8]) -> Owned {
         // SAFETY: the bytes live through the call, which copies them.
-        Self::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as Index) })
+        self.own(unsafe { (self.CFDataCreate)(ptr::null(), bytes.as_ptr(), bytes.len() as Index) })
     }
 
-    fn array(value: &Self) -> Self {
+    fn array(&'static self, value: &Owned) -> Owned {
         // SAFETY: one live object, and the callbacks that make the array retain it.
-        Self::new(unsafe {
-            CFArrayCreate(ptr::null(), &value.0, 1, &raw const kCFTypeArrayCallBacks)
+        self.own(unsafe {
+            (self.CFArrayCreate)(ptr::null(), &value.0, 1, self.kCFTypeArrayCallBacks)
         })
     }
 
-    fn dictionary(entries: &[(Ref, Ref)]) -> Self {
+    fn dictionary(&'static self, entries: &[(Ref, Ref)]) -> Owned {
         let (keys, values): (Vec<Ref>, Vec<Ref>) = entries.iter().copied().unzip();
         // SAFETY: as many live keys as values, and the callbacks that make the dictionary retain
         // them.
-        Self::new(unsafe {
-            CFDictionaryCreate(
+        self.own(unsafe {
+            (self.CFDictionaryCreate)(
                 ptr::null(),
                 keys.as_ptr(),
                 values.as_ptr(),
                 entries.len() as Index,
-                &raw const kCFTypeDictionaryKeyCallBacks,
-                &raw const kCFTypeDictionaryValueCallBacks,
+                self.kCFTypeDictionaryKeyCallBacks,
+                self.kCFTypeDictionaryValueCallBacks,
             )
         })
     }
 }
 
+/// A Core Foundation object with one reference that this value owns.
+struct Owned(Ref, &'static Framework);
+
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: this value owns one reference and releases it once.
-        unsafe { CFRelease(self.0) }
+        unsafe { (self.1.CFRelease)(self.0) }
     }
 }
 
 /// While it lives, this process opens no keychain dialog. The switch belongs to the process, so
 /// two of these must not overlap.
 struct Quiet {
+    framework: &'static Framework,
     before: u8,
     _turn: MutexGuard<'static, ()>,
 }
 
 impl Quiet {
-    fn new() -> Result<Self, KeyStoreError> {
+    fn new(framework: &'static Framework) -> Result<Self, KeyStoreError> {
         static TURN: Mutex<()> = Mutex::new(());
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let mut before = 1;
         // SAFETY: the pointer lives through the call.
-        check(unsafe { SecKeychainGetUserInteractionAllowed(&mut before) })?;
+        check(unsafe { (framework.SecKeychainGetUserInteractionAllowed)(&mut before) })?;
         // SAFETY: the call takes no pointer.
-        check(unsafe { SecKeychainSetUserInteractionAllowed(0) })?;
-        Ok(Self { before, _turn })
+        check(unsafe { (framework.SecKeychainSetUserInteractionAllowed)(0) })?;
+        Ok(Self {
+            framework,
+            before,
+            _turn,
+        })
     }
 }
 
 impl Drop for Quiet {
     fn drop(&mut self) {
         // SAFETY: the call takes no pointer.
-        unsafe { SecKeychainSetUserInteractionAllowed(self.before) };
+        unsafe { (self.framework.SecKeychainSetUserInteractionAllowed)(self.before) };
     }
 }
 
 /// The path of a keychain file, or `None` for the default keychain. Each call opens it again, so
 /// that the store holds no object of the system.
-#[derive(Debug)]
-pub(super) struct Store(Option<CString>);
+pub(super) struct Store {
+    framework: &'static Framework,
+    file: Option<CString>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Store").field(&self.file).finish()
+    }
+}
 
 impl Store {
     pub fn open() -> Result<Self, KeyStoreError> {
-        Self(None).checked()
+        Self::checked(None)
     }
 
     pub fn open_file(path: &Path) -> Result<Self, KeyStoreError> {
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| KeyStoreError::Name)?;
-        Self(Some(path)).checked()
+        Self::checked(Some(path))
     }
 
-    fn checked(self) -> Result<Self, KeyStoreError> {
-        self.keychain()?;
-        Ok(self)
+    fn checked(file: Option<CString>) -> Result<Self, KeyStoreError> {
+        let framework = framework()?;
+        let store = Self { framework, file };
+        store.keychain()?;
+        Ok(store)
     }
 
     /// Searching all keychains would answer "absent" when the user has none. So every call names
@@ -194,15 +250,15 @@ impl Store {
         let mut keychain = ptr::null();
         // SAFETY: the path ends with NUL, and the pointers live through the call.
         check(unsafe {
-            match self.0.as_deref().map(CStr::as_ptr) {
-                Some(path) => SecKeychainOpen(path, &mut keychain),
-                None => SecKeychainCopyDefault(&mut keychain),
+            match self.file.as_deref().map(CStr::as_ptr) {
+                Some(path) => (self.framework.SecKeychainOpen)(path, &mut keychain),
+                None => (self.framework.SecKeychainCopyDefault)(&mut keychain),
             }
         })?;
-        let keychain = Owned::new(keychain);
+        let keychain = self.framework.own(keychain);
         let mut status = 0;
         // SAFETY: a live keychain, and the pointer lives through the call.
-        check(unsafe { SecKeychainGetStatus(keychain.0, &mut status) })?;
+        check(unsafe { (self.framework.SecKeychainGetStatus)(keychain.0, &mut status) })?;
         Ok(keychain)
     }
 
@@ -214,34 +270,32 @@ impl Store {
         more: &[(Ref, Ref)],
         call: impl FnOnce(Ref) -> T,
     ) -> Result<T, KeyStoreError> {
-        let _quiet = Quiet::new()?;
+        let api = self.framework;
+        let _quiet = Quiet::new(api)?;
         let keychain = self.keychain()?;
-        let service = Owned::string(name);
-        let account = Owned::string("byok");
-        let list = Owned::array(&keychain);
-        // SAFETY: constants of the system, which it never changes.
-        let mut entries = unsafe {
-            vec![
-                (kSecClass, kSecClassGenericPassword),
-                (kSecAttrService, service.0),
-                (kSecAttrAccount, account.0),
-                match scope {
-                    Scope::Search => (kSecMatchSearchList, list.0),
-                    Scope::Add => (kSecUseKeychain, keychain.0),
-                },
-            ]
-        };
+        let service = api.string(name);
+        let account = api.string("byok");
+        let list = api.array(&keychain);
+        let mut entries = vec![
+            (api.kSecClass, api.kSecClassGenericPassword),
+            (api.kSecAttrService, service.0),
+            (api.kSecAttrAccount, account.0),
+            match scope {
+                Scope::Search => (api.kSecMatchSearchList, list.0),
+                Scope::Add => (api.kSecUseKeychain, keychain.0),
+            },
+        ];
         entries.extend_from_slice(more);
-        Ok(call(Owned::dictionary(&entries).0))
+        Ok(call(api.dictionary(&entries).0))
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
         let mut found = ptr::null();
-        // SAFETY: constants of the system, which it never changes.
-        let want = unsafe { (kSecReturnData, kCFBooleanTrue) };
+        let api = self.framework;
+        let want = (api.kSecReturnData, api.kCFBooleanTrue);
         let status = self.with_item(name, Scope::Search, &[want], |query| {
             // SAFETY: a live dictionary, and the pointer lives through the call.
-            unsafe { SecItemCopyMatching(query, &mut found) }
+            unsafe { (api.SecItemCopyMatching)(query, &mut found) }
         })?;
         if status == errSecItemNotFound {
             return Ok(None);
@@ -251,39 +305,41 @@ impl Store {
         if found.is_null() {
             return Ok(Some(Vec::new()));
         }
-        let data = Owned(found);
+        let data = api.own(found);
         // SAFETY: the query asked for data, so this is a `CFData` that lives through the copy. Its
         // pointer may be null only when the length is 0.
         Ok(Some(unsafe {
-            match CFDataGetLength(data.0) as usize {
+            match (api.CFDataGetLength)(data.0) as usize {
                 0 => Vec::new(),
-                length => std::slice::from_raw_parts(CFDataGetBytePtr(data.0), length).to_vec(),
+                length => {
+                    std::slice::from_raw_parts((api.CFDataGetBytePtr)(data.0), length).to_vec()
+                }
             }
         }))
     }
 
     pub fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
-        let data = Owned::data(secret);
-        // SAFETY: a constant of the system, which it never changes.
-        let value = unsafe { (kSecValueData, data.0) };
-        let change = Owned::dictionary(&[value]);
+        let api = self.framework;
+        let data = api.data(secret);
+        let value = (api.kSecValueData, data.0);
+        let change = api.dictionary(&[value]);
         let status = self.with_item(name, Scope::Search, &[], |query| {
             // SAFETY: two live dictionaries.
-            unsafe { SecItemUpdate(query, change.0) }
+            unsafe { (api.SecItemUpdate)(query, change.0) }
         })?;
         if status != errSecItemNotFound {
             return check(status);
         }
         check(self.with_item(name, Scope::Add, &[value], |item| {
             // SAFETY: a live dictionary, and the call may be told that no result is wanted.
-            unsafe { SecItemAdd(item, ptr::null_mut()) }
+            unsafe { (api.SecItemAdd)(item, ptr::null_mut()) }
         })?)
     }
 
     pub fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         let status = self.with_item(name, Scope::Search, &[], |query| {
             // SAFETY: a live dictionary.
-            unsafe { SecItemDelete(query) }
+            unsafe { (self.framework.SecItemDelete)(query) }
         })?;
         if status == errSecItemNotFound {
             return Ok(());

@@ -38,7 +38,9 @@ pub enum KeyStoreError {
 pub struct KeyStore(sys::Store);
 
 impl KeyStore {
-    /// The store of the current user. On macOS that is the default keychain.
+    /// The store of the current user. On macOS that is the default keychain, and the first call sets
+    /// an environment variable of the process (`__CF_USER_TEXT_ENCODING`). So call it before other
+    /// threads read the environment.
     pub fn open() -> Result<Self, KeyStoreError> {
         sys::Store::open().map(Self)
     }
