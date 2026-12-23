@@ -44,7 +44,7 @@ pub struct Descriptor {
     pub provider: bool,
     /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
     pub subscription: bool,
-    /// The runtime takes the images of an [`UserInput`], see [`Launch::images`].
+    /// The runtime takes the images of a [`UserInput`], see [`Launch::images`].
     pub images: bool,
 }
 
@@ -89,9 +89,9 @@ pub struct Launch {
     /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
     /// not look. A launch that resumes a session names the same value.
     pub read_only: bool,
-    /// The model sees images, so an [`UserInput`] may have some. A runtime cannot always tell, and a model
-    /// that sees none may answer all the same. A launch that resumes a session names the same value,
-    /// whether or not it brings an image, because it can change how earlier images are sent.
+    /// The model sees images, so a [`UserInput`] may have some. A launch that resumes a session names
+    /// the same value, whether or not it brings an image, because it can change how earlier images are
+    /// sent.
     pub images: bool,
 }
 
