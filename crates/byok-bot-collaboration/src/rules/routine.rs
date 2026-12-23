@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Routines of one Bot that have not ended.
 pub const OPEN_ROUTINES_MAX: usize = 8;
+/// A start that comes later than this after its time says so.
+const LATE_MS: u64 = 60_000;
 /// Nobody wants a missed start that is older.
 const MISSED_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -103,6 +105,21 @@ pub enum Became {
     },
 }
 
+/// A routine whose time has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Come {
+    /// It starts for this time.
+    Start(Start),
+    /// All that it missed is too old.
+    TooOld,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub planned: u64,
+    pub is_late: bool,
+}
+
 /// The routines of a Bot that have not ended. Everybody who opens or ends one writes this row, so
 /// two at the same time cannot go over [`OPEN_ROUTINES_MAX`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,8 +186,41 @@ impl Routine {
         }
     }
 
+    /// What to do now, if anything.
+    pub fn come(&self, now: u64) -> Option<Come> {
+        self.next.filter(|at| *at <= now)?;
+        Some(self.missed(now).map_or(Come::TooOld, |planned| {
+            let is_late = now - planned > LATE_MS;
+            Come::Start(Start { planned, is_late })
+        }))
+    }
+
+    /// After its time has come. What passed is over, and `became` says what it did.
+    pub fn passed(&self, became: Option<(Start, Became)>, now: u64) -> Self {
+        let mut next = self.clone();
+        next.next = self.schedule.next(now);
+        if let Some((Start { planned, .. }, became)) = became {
+            next.last = Some(Passed { planned, became });
+        }
+        next
+    }
+
+    /// The same when its thread took no turn.
+    pub fn refused(&self, start: Start, why: Refusal, now: u64) -> Self {
+        let became = Became::Nothing {
+            why: why.to_string(),
+        };
+        let mut next = self.passed(Some((start, became)), now);
+        // Such a Bot never comes back.
+        if why == Refusal::BotArchived {
+            next.lifecycle = Lifecycle::Ended;
+            next.next = None;
+        }
+        next
+    }
+
     /// The latest time that has come, when it is not too old.
-    pub fn missed(&self, now: u64) -> Option<u64> {
+    fn missed(&self, now: u64) -> Option<u64> {
         let oldest = now.saturating_sub(MISSED_MS);
         let mut time = self.next.filter(|at| *at >= oldest);
         if time.is_none() {

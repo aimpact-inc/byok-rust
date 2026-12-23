@@ -6,7 +6,7 @@
 
 use crate::content::{digest_of, name};
 use crate::rules::{
-    Authority, Became, Edit, Lifecycle, OpenRoutines, Passed, Prompt, Refusal, Reply, Routine,
+    Authority, Became, Come, Edit, Lifecycle, OpenRoutines, Prompt, Refusal, Reply, Routine, Start,
 };
 use crate::store::rows::{Record, change};
 use crate::store::{Bots, Call, Error as BotError, Intent, NEWEST_FIRST, Request};
@@ -17,8 +17,6 @@ use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{Place, RowChange, RunStore, WakingRow};
 
-/// A start that comes later than this after its time says so.
-const LATE_MS: u64 = 60_000;
 const MAX_CONFLICTS: usize = 32;
 
 impl Record for Routine {
@@ -85,7 +83,7 @@ pub(crate) async fn is_active(
 }
 
 /// What the turn is asked. The owner and the Bot both read when it should have started.
-fn request(routine: &Routine, planned: u64, is_late: bool) -> String {
+fn request(routine: &Routine, Start { planned, is_late }: Start) -> String {
     let prompt = routine.prompt.as_str();
     if !is_late {
         return prompt.into();
@@ -263,64 +261,58 @@ impl Routines {
     async fn start(&self, tenant: &TenantId, id: &str, now: u64) -> Result<(), Error> {
         for _ in 0..MAX_CONFLICTS {
             let found = load::<Routine>(self.store(), tenant, id).await?;
-            let due = found.filter(|(routine, _)| routine.next.is_some_and(|at| at <= now));
-            let Some((routine, revision)) = due else {
+            let Some((routine, revision)) = found else {
                 return Ok(());
             };
-            let mut next = Routine {
-                next: routine.schedule.next(now),
-                ..routine.clone()
-            };
-            let Some(planned) = routine.missed(now) else {
-                let rows = vec![change(&next, Some(revision))?];
-                if table::write(self.store(), tenant, Vec::new(), rows).await? {
-                    return Ok(());
+            let next = match routine.come(now) {
+                None => return Ok(()),
+                Some(Come::TooOld) => routine.passed(None, now),
+                Some(Come::Start(start)) => {
+                    match self.trigger(tenant, &routine, revision, start, now).await {
+                        Ok(()) => return Ok(()),
+                        Err(BotError::Outdated | BotError::Store(StoreError::Conflict)) => continue,
+                        Err(BotError::Refused(why)) => routine.refused(start, why, now),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-                continue;
             };
-            let is_late = now - planned > LATE_MS;
-            let turn = name(id, &format!("start/{planned}"), 0);
-            let turn = TurnId::new(turn).map_err(backend)?;
-            next.last = Some(Passed {
-                planned,
-                became: Became::Turn {
-                    turn: turn.clone(),
-                    is_late,
-                },
-            });
-            let call = Call {
-                basis: vec![check(&routine, revision)],
-                beside: vec![change(&next, Some(revision))?],
-                ..Call::of_host(Intent::Trigger {
-                    thread: routine.id.clone(),
-                    new: turn,
-                    request: request(&routine, planned, is_late),
-                    authority: routine.authority,
-                })
-            };
-            let refused = match self.bots.execute(tenant, &call, now).await {
-                Ok(Reply::Turn(_)) => return Ok(()),
-                Ok(_) => return Err(BotError::IdTaken.into()),
-                Err(BotError::Outdated | BotError::Store(StoreError::Conflict)) => continue,
-                Err(BotError::Refused(refused)) => refused,
-                Err(error) => return Err(error.into()),
-            };
-            next.last = Some(Passed {
-                planned,
-                became: Became::Nothing {
-                    why: refused.to_string(),
-                },
-            });
-            // Such a Bot never comes back.
-            if refused == Refusal::BotArchived {
-                let ended = next.edited(&Edit::End, routine.authority, now);
-                next = ended.map_err(BotError::Refused)?;
-            }
             let rows = self.rows(tenant, &next, revision).await?;
             if table::write(self.store(), tenant, Vec::new(), rows).await? {
                 return Ok(());
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// Starts the turn, and moves the routine on in the same commit.
+    async fn trigger(
+        &self,
+        tenant: &TenantId,
+        routine: &Routine,
+        revision: u64,
+        start: Start,
+        now: u64,
+    ) -> Result<(), BotError> {
+        let turn = name(routine.id.as_str(), &format!("start/{}", start.planned), 0);
+        let turn = TurnId::new(turn).map_err(backend)?;
+        let became = Became::Turn {
+            turn: turn.clone(),
+            is_late: start.is_late,
+        };
+        let next = routine.passed(Some((start, became)), now);
+        let call = Call {
+            basis: vec![check(routine, revision)],
+            beside: vec![change(&next, Some(revision))?],
+            ..Call::of_host(Intent::Trigger {
+                thread: routine.id.clone(),
+                new: turn,
+                request: request(routine, start),
+                authority: routine.authority,
+            })
+        };
+        let Reply::Turn(_) = self.bots.execute(tenant, &call, now).await? else {
+            return Err(BotError::IdTaken);
+        };
+        Ok(())
     }
 }
