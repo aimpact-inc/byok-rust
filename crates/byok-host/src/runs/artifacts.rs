@@ -1,0 +1,199 @@
+//! What the agent of a run made: one row for each `task.artifact`, in the order of their arrival.
+//!
+//! The rows of one run hang on a row that counts them. Every new one changes it, so two that arrive
+//! together do not get the same number, and the count has a limit.
+
+use super::Runs;
+use super::readers::{Reference, UnknownBlob};
+use byok_kernel::attempt::{Attempt, Refusal};
+use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_store::blobs::BlobId;
+use byok_store::runs::{JoinError, Place, RowChange, write_rows};
+use byok_store::{Applied, StoreError};
+use byok_wire::v9::lifecycle::Artifact;
+use byok_wire::v9::sealed::Ciphertext;
+use byok_wire::v9::{MessageType, Payload};
+
+const AREA: &str = "artifacts";
+const COUNTS: &str = "artifact-counts";
+const OWNERS: &str = "blob-owners";
+const BY_RUN: &str = "run";
+/// An artifact can have 64 KiB inline, so a run holds at most 64 MiB of them in the database.
+const MAX_ARTIFACTS: u64 = 1_000;
+/// Only artifacts of the same run compete, and one device sends them.
+const MAX_CONFLICTS: usize = 32;
+
+/// An artifact of a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Made {
+    /// Counts from 1 in every run.
+    pub number: u64,
+    pub attempt: AttemptId,
+    /// This application cannot open a sealed one. The bytes of a blob are in [`Runs::blobs`]. Its
+    /// `url` is only what the device says.
+    pub artifact: Artifact,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NotKept {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("the message id is already used for a different artifact")]
+    IdReused,
+    #[error("the run has too many artifacts")]
+    TooMany,
+    #[error(transparent)]
+    Blob(#[from] UnknownBlob),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+fn owner_key(device: &InstallationId, id: BlobId) -> String {
+    format!("{device}/{}", id.hex())
+}
+
+fn blob(artifact: &Artifact) -> Option<Reference<'_>> {
+    match artifact {
+        Artifact::Plain(plain) => plain.blob_ref.as_ref().map(Reference::from),
+        Artifact::Sealed(sealed) => match &sealed.sealed.ciphertext {
+            Ciphertext::Blob(blob) => Some(blob.into()),
+            Ciphertext::Inline(_) => None,
+        },
+    }
+}
+
+fn row(area: &str, key: String, expected: Option<u64>, body: String) -> RowChange {
+    RowChange {
+        area: area.into(),
+        key,
+        expected,
+        body,
+        places: Vec::new(),
+        wake: None,
+    }
+}
+
+impl Runs {
+    /// The device sent the whole content of this blob, so it may name it.
+    pub(crate) async fn uploaded(
+        &self,
+        tenant: &TenantId,
+        device: &InstallationId,
+        id: BlobId,
+    ) -> Result<(), StoreError> {
+        let key = owner_key(device, id);
+        if self.store.load_row(tenant, OWNERS, &key).await?.is_some() {
+            return Ok(());
+        }
+        let row = row(OWNERS, key, None, String::new());
+        match write_rows(&*self.store, tenant, Vec::new(), vec![row]).await {
+            // The same upload, twice at once.
+            Err(StoreError::Conflict) => Ok(()),
+            written => written,
+        }
+    }
+
+    /// Keeps what an attempt made, once per message. One that comes after the settlement is
+    /// refused, unless it repeats a message that was kept before.
+    pub(crate) async fn keep(
+        &self,
+        tenant: &TenantId,
+        attempt: &Attempt,
+        device: &InstallationId,
+        message: &str,
+        artifact: &Artifact,
+    ) -> Result<Applied, NotKept> {
+        let run = attempt.run().ok_or(Refusal::NotClaimed)?;
+        let key = format!("{}/{message}", attempt.id());
+        let body = Payload::from(artifact.clone()).encode();
+        for _ in 0..MAX_CONFLICTS {
+            if let Some(kept) = self.store.load_row(tenant, AREA, &key).await? {
+                return if kept.value == body {
+                    Ok(Applied::Replayed)
+                } else {
+                    Err(NotKept::IdReused)
+                };
+            }
+            // Nothing settles an attempt while its device waits for this answer, except a
+            // revocation. One artifact more does no harm then.
+            attempt.admits_output(device)?;
+            self.own(tenant, device, artifact).await?;
+            let count = self.store.load_row(tenant, COUNTS, run.as_str()).await?;
+            let count = count.map(|count| count.revision);
+            let number = count.map_or(1, |count| count + 1);
+            if number > MAX_ARTIFACTS {
+                return Err(NotKept::TooMany);
+            }
+            let made = RowChange {
+                places: vec![Place {
+                    index: BY_RUN.into(),
+                    group: run.as_str().into(),
+                    at: number,
+                }],
+                ..row(AREA, key.clone(), None, body.clone())
+            };
+            let count = row(COUNTS, run.as_str().into(), count, String::new());
+            match write_rows(&*self.store, tenant, Vec::new(), vec![count, made]).await {
+                Err(StoreError::Conflict) => {}
+                written => return Ok(written.map(|()| Applied::Committed)?),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// A digest alone gives no right to content: the device uploaded the blob, or it may read it.
+    async fn own(
+        &self,
+        tenant: &TenantId,
+        device: &InstallationId,
+        artifact: &Artifact,
+    ) -> Result<(), NotKept> {
+        let Some(blob) = blob(artifact) else {
+            return Ok(());
+        };
+        let known = self.known(tenant, &blob).await;
+        let id = known.map_err(|error| match error {
+            JoinError::Refused(unknown) => NotKept::Blob(unknown),
+            JoinError::Store(error) => NotKept::Store(error),
+        })?;
+        let key = owner_key(device, id);
+        let owned = self.store.load_row(tenant, OWNERS, &key).await?.is_some();
+        if owned || self.readable(tenant, device, id).await?.is_some() {
+            Ok(())
+        } else {
+            Err(UnknownBlob(blob.blob.to_owned()).into())
+        }
+    }
+
+    /// What the agent of a run made, in the order of arrival, from the one after this number on.
+    pub async fn artifacts(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<Made>, StoreError> {
+        // No key is empty, so this is right before the next number.
+        let after = (after + 1, String::new());
+        let places = self
+            .store
+            .places(tenant, AREA, BY_RUN, run.as_str(), Some(&after), limit);
+        let mut all = Vec::new();
+        for (number, key) in places.await? {
+            let damaged = || StoreError::Backend(format!("damaged artifact {key}").into());
+            let row = self.store.load_row(tenant, AREA, &key).await?;
+            let row = row.ok_or_else(damaged)?;
+            let (attempt, _) = key.rsplit_once('/').ok_or_else(damaged)?;
+            let payload = Payload::decode(MessageType::TaskArtifact, &row.value);
+            let Ok(Payload::TaskArtifact(artifact)) = payload else {
+                return Err(damaged());
+            };
+            all.push(Made {
+                number,
+                attempt: AttemptId::new(attempt).map_err(|_| damaged())?,
+                artifact: *artifact,
+            });
+        }
+        Ok(all)
+    }
+}

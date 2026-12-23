@@ -8,6 +8,7 @@ use byok_kernel::InstallationId;
 use byok_store::Applied;
 use byok_store::blobs::{BlobId, Upload, put, read};
 use byok_store::runs::RunError;
+use byok_wire::v9::lifecycle::Artifact;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
@@ -22,7 +23,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use support::server::Coordinator;
-use support::{BLOBS, Device, Host, TestClock, offer_payload, submit_offer, tenant};
+use support::{BLOBS, Device, Host, TestClock, message, offer_payload, submit_offer, tenant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -468,4 +469,77 @@ async fn bytes_arrive_over_a_socket_as_they_come() {
     )
     .await;
     assert!(stored.unwrap().unwrap() == content);
+}
+
+fn made(number: u8, task: &str, bytes: &[u8]) -> Value {
+    let mut made = message(number, "task.artifact", task, json!({}));
+    let blob = reference(bytes);
+    made["payload"] = json!({ "name": "a.txt", "contentType": "text/plain", "blobRef": blob });
+    made
+}
+
+#[tokio::test]
+async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    let other = host.pair("a", 2).await;
+    for (run, device) in [("task", &device), ("foreign", &other)] {
+        host.offer("a", run, &device.id).await;
+        let claim = json!({ "deviceId": device.id });
+        let claim = message(1, "task.claim", &format!("{run}.1"), claim);
+        assert_eq!(host.outcome_of(device, claim).await, "accepted -");
+    }
+    for (device, bytes) in [(&device, b"mine"), (&other, b"else")] {
+        let (_, body) = declare(&host, device, &declaration(bytes)).await;
+        let to = body["uploadUrl"].as_str().unwrap();
+        assert_eq!(upload(&host, to, bytes).await, StatusCode::NO_CONTENT);
+    }
+    let mut small = message(3, "task.artifact", "task.1", json!({}));
+    small["payload"] = json!({ "name": "b", "contentType": "text/plain", "inline": "Yg==" });
+    let mut changed = small.clone();
+    changed["payload"]["name"] = json!("c");
+    for (sent, expected) in [
+        (made(2, "task.1", b"mine"), "accepted -"),
+        (made(2, "task.1", b"mine"), "duplicate -"),
+        (small.clone(), "accepted -"),
+        (changed, "rejected state_conflict"),
+        (
+            made(4, "task.1", b"nobody has it"),
+            "rejected not_permitted",
+        ),
+        // It knows the digest, and did not make the content.
+        (made(5, "task.1", b"else"), "rejected not_permitted"),
+        (made(6, "foreign.1", b"mine"), "rejected not_permitted"),
+    ] {
+        assert_eq!(
+            host.outcome_of(&device, sent.clone()).await,
+            expected,
+            "{sent}"
+        );
+    }
+    let done = json!({ "summary": "done", "sessionRef": "session-1" });
+    let done = message(7, "task.complete", "task.1", done);
+    assert_eq!(host.outcome_of(&device, done).await, "accepted -");
+    // After the end nothing new comes, and a repeated message still gets its answer.
+    let mut late = small.clone();
+    late["id"] = made(8, "", b"")["id"].clone();
+    let late = host.outcome_of(&device, late).await;
+    assert_eq!(late, "rejected state_conflict");
+    assert_eq!(host.outcome_of(&device, small).await, "duplicate -");
+
+    let runs = &host.app.runs;
+    let (owner, task) = (tenant("a"), support::run_id("task"));
+    let all = runs.artifacts(&owner, &task, 0, 10).await.unwrap();
+    let names = all.iter().map(|made| match &made.artifact {
+        Artifact::Plain(plain) => (made.number, made.attempt.as_str(), &*plain.name),
+        Artifact::Sealed(_) => unreachable!(),
+    });
+    let expected = [(1, "task.1", "a.txt"), (2, "task.1", "b")];
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+    assert_eq!(
+        runs.artifacts(&owner, &task, 1, 10).await.unwrap(),
+        all[1..]
+    );
+    let elsewhere = runs.artifacts(&tenant("b"), &task, 0, 10).await;
+    assert_eq!(elsewhere.unwrap(), []);
 }

@@ -247,10 +247,13 @@ impl App {
         }
         // The device may have been revoked in the meantime.
         let still = self.runs.store.device(&device.installation).await;
-        if still.map_err(internal)?.map(|still| still.tenant) != Some(device.tenant) {
+        if still.map_err(internal)?.map(|still| still.tenant) != Some(device.tenant.clone()) {
             return Err(unauthorized().into());
         }
         upload.finish().await?;
+        let (tenant, device) = (&device.tenant, &device.installation);
+        let uploaded = self.runs.uploaded(tenant, device, id).await;
+        uploaded.map_err(internal)?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 

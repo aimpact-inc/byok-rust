@@ -2,6 +2,7 @@
 // is below one folder, its credential is a file there, and it may start no process: so it reaches
 // neither a keychain nor the CLI of a real agent.
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
@@ -26,7 +27,7 @@ const agent = fakeRuntimeAdapter('pi', {
   prepare: async () => ({
     kind: 'prepared',
     operation: {
-      start: async ({ instruction }) => ({
+      start: async ({ instruction, manifest }) => ({
         sessionRef: 'session-1',
         events: (async function* () {
           yield { type: 'progress', text: 'Hello from the fake agent.' };
@@ -40,6 +41,11 @@ const agent = fakeRuntimeAdapter('pi', {
           await pause(400);
           yield { type: 'usage', inputTokens: 7, outputTokens: 5 };
           await pause(400);
+          // The client sends a small file in the message, and a larger one as a blob.
+          for (const [name, size] of [['small.txt', 10], ['large.txt', 100_000]]) {
+            await writeFile(join(manifest.cwd ?? manifest.workspace.workspaceDir, name), 'a'.repeat(size));
+            yield { type: 'artifact', name, contentType: 'text/plain' };
+          }
           yield { type: 'turn_end' };
         })(),
         steer: async () => {},

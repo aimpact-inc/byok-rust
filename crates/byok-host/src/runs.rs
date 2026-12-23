@@ -10,9 +10,12 @@
 //! Every change goes through here, whoever causes it. So the [`Follower`] sees each of them, and
 //! each new run passes the check of its blobs.
 
+mod artifacts;
 mod readers;
 mod work;
 
+pub use artifacts::Made;
+pub(crate) use artifacts::NotKept;
 pub use readers::UnknownBlob;
 pub use work::Work;
 
