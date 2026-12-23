@@ -2,6 +2,7 @@
 // standard input and ends with it.
 import { serve } from '@hono/node-server';
 import { createByokServer } from '@byok-sdk/server';
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
 const productId = 'product';
@@ -11,6 +12,9 @@ const url = await new Promise((resolve) => {
     resolve(`http://127.0.0.1:${port}`),
   );
 });
+
+const agentRef = { agentId: 'agent', profileRevision: '1' };
+const projectionId = '00000000-0000-4000-8000-000000000001';
 
 const commands = {
   url: () => url,
@@ -22,6 +26,17 @@ const commands = {
     await server.devices.revoke(deviceId);
     return true;
   },
+  // The instructions of the agent, and their hash.
+  project: async (deviceId) => {
+    const projection = { persona: 'Be brief.', schemaVersion: 'bot-profile.v1' };
+    const digest = createHash('sha256').update(JSON.stringify(projection)).digest('hex');
+    const projectionHash = `sha256:${digest}`;
+    const payload = { requestId: projectionId, agentRef, projectionHash, projection };
+    await server.enqueueAgentHomeProjection({ deviceId, payload });
+    return projectionHash;
+  },
+  projected: async (deviceId) =>
+    (await server.readAgentHomeProjection(deviceId, agentRef, projectionId)).status,
   // A task for the device, with the id `task-1`.
   submit: async (deviceId) => {
     await server.executions.submit({
@@ -29,7 +44,7 @@ const commands = {
       deviceId,
       payload: {
         instruction: 'hello',
-        agentRef: { agentId: 'agent', profileRevision: '1' },
+        agentRef,
         session: { mode: 'fresh' },
         target: { lane: 'harness', harnessId: 'pi', selection: { mode: 'device-default' } },
         egressPolicy: {

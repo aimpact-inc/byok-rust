@@ -95,6 +95,8 @@ id! {
     /// One question of a runtime to the Host, unique within its attempt. Wire v9 does not limit
     /// it.
     ApprovalId;
+    /// What an agent said to the Host. No two messages share one.
+    MessageId;
 }
 
 impl AttemptId {

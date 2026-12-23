@@ -9,13 +9,14 @@ use std::path::Path;
 const JOURNAL: Format = Format {
     // "byoj" in ASCII.
     owner: 0x6279_6f6a,
-    version: 2,
+    version: 3,
     schema: "
 CREATE TABLE executions (
     attempt TEXT NOT NULL PRIMARY KEY,
     state   TEXT NOT NULL,
     offer   TEXT NOT NULL,
-    report  TEXT
+    report  TEXT,
+    message TEXT
 ) STRICT;
 CREATE TABLE sessions (
     session TEXT NOT NULL PRIMARY KEY,
@@ -57,18 +58,19 @@ impl Journal for SqliteJournal {
     async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError> {
         let attempt = attempt.clone();
         let read = self.database.run(move |connection| {
-            let row: Option<(String, String, Option<String>)> = connection
+            let row: Option<(String, String, Option<String>, Option<String>)> = connection
                 .query_row(
-                    "SELECT state, offer, report FROM executions WHERE attempt = ?1",
+                    "SELECT state, offer, report, message FROM executions WHERE attempt = ?1",
                     params![attempt.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            row.map(|(state, offer, report)| {
+            row.map(|(state, offer, report, message)| {
                 Ok(Entry {
                     execution: serde_json::from_str(&state)?,
                     offer,
                     report,
+                    message,
                 })
             })
             .transpose()
@@ -83,9 +85,11 @@ impl Journal for SqliteJournal {
             let state = serde_json::to_string(&entry.execution)?;
             // One statement is one transaction.
             connection.execute(
-                "INSERT INTO executions (attempt, state, offer, report) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (attempt) DO UPDATE SET state = excluded.state, report = excluded.report",
-                params![attempt, state, entry.offer, entry.report],
+                "INSERT INTO executions (attempt, state, offer, report, message)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (attempt) DO UPDATE SET
+                     state = excluded.state, report = excluded.report, message = excluded.message",
+                params![attempt, state, entry.offer, entry.report, entry.message],
             )?;
             Ok(())
         });

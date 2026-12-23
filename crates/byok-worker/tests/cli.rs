@@ -129,6 +129,7 @@ tests! {
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
+    counts_its_input_as_the_wire_does
     tells_a_subscription_from_a_key
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
@@ -602,6 +603,27 @@ async fn stops_at_once_after_a_prompt(rig: Rig) {
     }
     let (events, end) = ask(&mut session, "[[say hi]]").await;
     assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
+    session.control.close().await.unwrap();
+}
+
+/// A product adds the cache to the input of Claude Code, and not to that of Codex.
+async fn counts_its_input_as_the_wire_does(rig: Rig) {
+    let mut session = rig.session().await;
+    let input = if rig.agent.id == CLAUDE.id { 7 } else { 14 };
+    for _ in 0..2 {
+        let (events, end) = ask(&mut session, "[[cached]]").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let used = events
+            .iter()
+            .filter(|event| matches!(event, Event::Usage { .. }));
+        let expected = Event::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(3),
+            cache_read_tokens: Some(5),
+            cache_write_tokens: Some(2),
+        };
+        assert_eq!(used.collect::<Vec<_>>(), [&expected]);
+    }
     session.control.close().await.unwrap();
 }
 
