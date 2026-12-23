@@ -56,10 +56,9 @@ impl From<ExecuteError> for Unapplied {
                 Refusal::WrongInstallation | Refusal::ExecutorMismatch | Refusal::NotClaimed => {
                     RefusalReason::NotPermitted
                 }
-                Refusal::NotStarted
-                | Refusal::AlreadyClaimed
-                | Refusal::Cancelled
-                | Refusal::AlreadySettled => RefusalReason::StateConflict,
+                Refusal::AlreadyClaimed | Refusal::Cancelled | Refusal::AlreadySettled => {
+                    RefusalReason::StateConflict
+                }
             },
             ExecuteError::IdReused | ExecuteError::OfRun | ExecuteError::Store(_) => {
                 return Self::Stopped(internal(error));
