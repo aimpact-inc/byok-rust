@@ -122,8 +122,8 @@ impl Device {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("root");
-        let lock = DeviceRoot::open(&root).unwrap();
-        let providers = Providers::open(&root, lock, Box::<Memory>::default()).unwrap();
+        let root = DeviceRoot::open(&root).unwrap();
+        let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
         let put = |name: &str, key| {
             let name = ProviderProfileRef::new(name).unwrap();
             let capabilities = Capabilities::new(Vec::new()).unwrap();
