@@ -27,6 +27,13 @@ pub enum Source {
     /// Something outside the conversation happened: a schedule came due, or a product reports an
     /// event.
     Event { request: String },
+    /// Another turn of the Bot asked for it. It opened this thread, gave it more work, or goes on
+    /// with its own work when `thread` is this one.
+    Bot {
+        thread: ThreadId,
+        turn: TurnId,
+        request: String,
+    },
     /// A question of the Bot has its answer: see the [`QuestionEnd`](super::QuestionEnd).
     Answer { question: QuestionId },
     /// The owner refused an action, or the action ended: see the [`CardEnd`](super::CardEnd).
