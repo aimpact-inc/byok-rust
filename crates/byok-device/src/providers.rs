@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read as _};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
@@ -423,15 +424,29 @@ fn check_address(base_url: &str) -> Result<()> {
     if has_user || url.query().is_some() || url.fragment().is_some() {
         return refused("must not contain a user name, a password, a query or a fragment");
     }
-    let is_local = match url.host() {
-        Some(Host::Domain(name)) => name == "localhost",
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
+    let address = match url.host() {
+        Some(Host::Ipv4(address)) => Some(IpAddr::V4(address)),
+        // An IPv4 address in the form of IPv6 reaches the same machine.
+        Some(Host::Ipv6(address)) => Some(address.to_canonical()),
+        Some(Host::Domain(_)) | None => None,
     };
+    // A profile can come from elsewhere, and must not point into the network of the user.
+    if address.is_some_and(is_private) {
+        return refused("must not be an IP address of a private network");
+    }
+    let is_local =
+        url.host_str() == Some("localhost") || address.is_some_and(|address| address.is_loopback());
     // The key must not cross a network in the clear.
     if url.scheme() != "https" && !(url.scheme() == "http" && is_local) {
         return refused("must use https, or http on this machine");
     }
     Ok(())
+}
+
+fn is_private(address: IpAddr) -> bool {
+    address.is_unspecified()
+        || match address {
+            IpAddr::V4(address) => address.is_private() || address.is_link_local(),
+            IpAddr::V6(address) => address.is_unique_local() || address.is_unicast_link_local(),
+        }
 }

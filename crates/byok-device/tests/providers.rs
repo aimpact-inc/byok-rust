@@ -150,10 +150,11 @@ fn an_offer_gets_exactly_the_profile_that_its_binding_names() {
     let (provider, key) = providers.resolve(&profile.binding, Some(&model)).unwrap();
     assert_eq!(provider, service(HERE));
     assert_eq!(key.unwrap().expose(), "key");
-    let local = service("http://127.0.0.1:8080/v1");
+    let local = service("http://[::ffff:127.0.0.1]:8080/v1");
     let local = put(&providers, "local", local, KeyChange::NotNeeded).unwrap();
     assert_eq!(key_of(&providers, &local), None);
-    let keyless = put(&providers, "keyless", service(HERE), KeyChange::Missing).unwrap();
+    let public = service("https://[2606:4700::1111]/v1");
+    let keyless = put(&providers, "keyless", public, KeyChange::Missing).unwrap();
 
     let changed = |change: fn(&mut Profile)| {
         let mut profile = profile.clone();
@@ -308,21 +309,28 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
     let providers = device.open();
     let mut tokens = service(HERE);
     tokens.context_tokens = 1 << 53;
-    for (provider, key) in [
+    let addresses = [
+        "http://model.example/v1",
+        "https://user:sk-marker-5f1d@model.example/v1",
+        "https://model.example/v1?key=sk-marker-5f1d",
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://192.168.0.1/v1",
+        "https://169.254.169.254/v1",
+        "https://0.0.0.0/v1",
+        "https://[::]/v1",
+        "https://[fd00::1]/v1",
+        "https://[fe80::1]/v1",
+        "https://[::ffff:10.0.0.1]/v1",
+    ];
+    let refused = [
         (service(HERE), "k".repeat(MAX_SECRET_BYTES)),
         (service(HERE), String::new()),
         (service(HERE), format!("{MARKER}\n")),
         (tokens, MARKER.into()),
-        (service("http://model.example/v1"), MARKER.into()),
-        (
-            service("https://user:sk-marker-5f1d@model.example/v1"),
-            MARKER.into(),
-        ),
-        (
-            service("https://model.example/v1?key=sk-marker-5f1d"),
-            MARKER.into(),
-        ),
-    ] {
+    ];
+    let addresses = addresses.map(|address| (service(address), MARKER.into()));
+    for (provider, key) in refused.into_iter().chain(addresses) {
         let error = put(&providers, "main", provider, set(&key)).unwrap_err();
         assert!(!format!("{error} {error:?}").contains(MARKER));
     }
