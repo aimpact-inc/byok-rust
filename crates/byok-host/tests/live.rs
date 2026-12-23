@@ -4,7 +4,7 @@
 mod support;
 
 use byok_host::http::{Seen, Watch};
-use byok_kernel::run::{Conclusion, Phase};
+use byok_kernel::run::Conclusion;
 use byok_wire::v9::Payload;
 use http::{Request, Response, StatusCode, header};
 use http_body::Body as _;
@@ -47,13 +47,10 @@ async fn watch(host: &Host) -> Watch {
 /// The name of a state, the text of a step, or how many are missing.
 async fn next(watch: &mut Watch) -> Option<String> {
     Some(match watch.next().await.unwrap()? {
-        Seen::Run(run) => match run.phase() {
-            Phase::Ended { conclusion } => match conclusion {
-                Conclusion::Completed { .. } => "completed".into(),
-                other => format!("{other:?}"),
-            },
-            phase => format!("{phase:?}"),
-        },
+        Seen::Run(run) if matches!(run.conclusion(), Some(Conclusion::Completed { .. })) => {
+            "completed".into()
+        }
+        Seen::Run(run) => format!("{:?}", run.phase()),
         Seen::Step(step) => {
             assert_eq!(step.attempt.as_str(), "task.1");
             let payload = Payload::from(step.progress.clone()).encode();
