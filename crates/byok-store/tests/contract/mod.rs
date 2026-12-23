@@ -105,6 +105,14 @@ impl AttemptStore for Contender<'_> {
             .deliveries(tenant, installation, after, limit)
             .await
     }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        self.store.last_seq(tenant, installation).await
+    }
 }
 
 pub async fn concurrent_claims<S: AttemptStore + 'static>(open: impl AsyncFn() -> S) {
