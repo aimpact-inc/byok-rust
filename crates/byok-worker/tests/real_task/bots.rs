@@ -7,7 +7,7 @@ use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Standing, Thread, Title,
 };
-use byok_bot_collaboration::store::{Call, Intent, Request};
+use byok_bot_collaboration::store::{Call, Find, Intent, Request};
 use byok_bot_collaboration::turns::{
     Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
@@ -17,6 +17,7 @@ use byok_host::http::{Environment as _, Settings};
 use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
 use byok_store::{FileBlobs, SqliteStore, StoreError};
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use support::server::Machine;
 use support::{BLOBS, Host};
@@ -120,7 +121,7 @@ impl Bots {
         Self { scene, turns }
     }
 
-    async fn say(&self, text: &str) -> TurnId {
+    async fn say(&self, thread: &ThreadId, text: &str) -> TurnId {
         let now = Machine.now();
         let coalesce = Coalesce::new(
             Coalesce::WINDOW_MS,
@@ -131,7 +132,7 @@ impl Bots {
         let coalesce = coalesce.unwrap();
         let id = TurnId::new(format!("message-{now}")).unwrap();
         let said = Said {
-            thread: main_thread(),
+            thread: thread.clone(),
             new: id.clone(),
             message: Message {
                 id: id.to_string(),
@@ -183,8 +184,8 @@ impl Bots {
         end.unwrap().ending
     }
 
-    async fn works(&self, text: &str) {
-        let turn = self.say(text).await;
+    async fn works(&self, thread: &ThreadId, text: &str) {
+        let turn = self.say(thread, text).await;
         let ending = self.end(&turn).await;
         let log = self.scene.device.log();
         assert!(
@@ -232,10 +233,9 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     created.await.unwrap();
     let running = bots.scene.start();
 
-    // The second turn goes on with the session.
-    let nothing = bots.submit(&json!({}));
+    let (main, nothing) = (main_thread(), bots.submit(&json!({})));
     for _ in 0..2 {
-        bots.works(&nothing).await;
+        bots.works(&main, &nothing).await;
     }
     let before = bots.told();
     assert!(before.len() > 1);
@@ -244,17 +244,44 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     }
 
     turns.describe(&tenant, &owner, &new).await.unwrap();
-    let endless = bots.submit(&json!({"open_thread": [{
-        "localId": "a", "title": "Work", "request": "[[endless]]", "provider": "model",
-        "reason": "x",
+    // The main thread reads the title in the news of this thread, and then has something to do.
+    let open = bots.submit(&json!({"open_thread": [{
+        "localId": "a", "title": nothing, "request": nothing, "provider": "model", "reason": "x",
     }]}));
-    bots.works(&endless).await;
-    let turn = bots.say("[[endless]]").await;
+    bots.works(&main, &open).await;
+    let bot = bot();
+    let found = turns.bots().find(&tenant, Find::WithWork(&bot), None, 9);
+    let found = found.await.unwrap();
+    let [(_, reader)] = &found[..] else {
+        panic!("{found:?}")
+    };
+    bots.works(reader, &nothing).await;
+    // Each turn went on with the session of its thread, but for the one with new instructions.
+    let sessions = bots.scene.completes().into_iter();
+    let sessions: Vec<_> = sessions.map(|it| it.session_ref).collect();
+    assert!(sessions.len() >= 5);
+    assert_eq!(sessions[0], sessions[1]);
+    assert_eq!(sessions.iter().collect::<BTreeSet<_>>().len(), 3);
+
+    let endless = "[[endless]]";
+    let turns_at_work = [
+        bots.say(reader, endless).await,
+        bots.say(&main, endless).await,
+    ];
     let mut processes = Vec::new();
     bots.until("two agents at work", async || {
         processes = bots.processes();
-        let is_started = bots.scene.arrived("task.started") >= 5;
-        is_started && processes.len() >= 4
+        let mut running_turns = Vec::new();
+        for thread in [reader, &main] {
+            let thread = turns.bots().thread(&tenant, thread).await.unwrap();
+            running_turns.extend(
+                thread
+                    .unwrap()
+                    .running()
+                    .map(|running| running.turn.clone()),
+            );
+        }
+        running_turns == turns_at_work && processes.len() >= 4
     })
     .await;
     let told = bots.told().split_off(before.len());
@@ -264,7 +291,7 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     }
 
     let stop = Intent::SetStanding {
-        bot: bot(),
+        bot,
         standing: Standing::Suspended,
     };
     let stop = Call::of_host(stop);
@@ -280,7 +307,9 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
         let left = real::processes::args_and_env(&process);
         assert_eq!(left, "", "{process} still runs");
     }
-    assert_eq!(bots.end(&turn).await, Ending::Cancelled);
+    for turn in &turns_at_work {
+        assert_eq!(bots.end(turn).await, Ending::Cancelled);
+    }
     device.stop(running).await;
     let log = bots.scene.coordinator.log.lock().unwrap().clone();
     let is_declined = |line: &String| line.starts_with("task.decline");
