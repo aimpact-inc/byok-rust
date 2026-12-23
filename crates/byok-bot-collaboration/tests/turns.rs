@@ -53,6 +53,8 @@ fn main_thread() -> ThreadId {
 #[derive(Clone, Debug)]
 struct Settings {
     nowhere: bool,
+    /// The product cannot read its settings.
+    is_down: bool,
     device_limit: usize,
     model: &'static str,
     /// The account that the actions can use.
@@ -65,6 +67,9 @@ struct Fixed(Arc<Mutex<Settings>>);
 impl Product for Fixed {
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
         let settings = self.0.lock().unwrap().clone();
+        if settings.is_down {
+            return Err(StoreError::Backend("no settings".into()));
+        }
         if settings.nowhere {
             return Ok(Placed::Nowhere {
                 reason: "no model".into(),
@@ -255,6 +260,7 @@ impl Stage {
     async fn new() -> Self {
         let settings = Settings {
             nowhere: false,
+            is_down: false,
             device_limit: 16,
             model: "model",
             account: Some("a"),
@@ -635,6 +641,11 @@ async fn a_turn_without_a_place_waits_for_the_owner_and_one_without_a_slot_for_t
     let offers = stage.offers().await;
     assert_eq!(offers.len(), 2);
     stage.complete(&offers[0], "done", "s1", None).await;
+    // The free slot is not forgotten when the product fails.
+    stage.settings.lock().unwrap().is_down = true;
+    let round = stage.host().advance(stage.now).await.unwrap();
+    assert_eq!(round.failed.len(), 1);
+    stage.settings.lock().unwrap().is_down = false;
     let last = stage.offer().await;
     stage.complete(&last, "done", "s2", None).await;
     stage.complete(&offers[1], "done", "s3", None).await;
