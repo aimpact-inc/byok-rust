@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../byok-kernel/tests/coordinator/mod.rs"]
+mod coordinator;
 mod stage;
 
 use async_trait::async_trait;
@@ -14,13 +16,13 @@ use byok_device::executions::{
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
-use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
+use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
+use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
 use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
 use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
-    offer,
+    AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
+    execute, offer,
 };
 use stage::{LONG, STAGE, Stage, note, notes};
 use std::fs;
@@ -94,6 +96,7 @@ impl Admission for World {
             host_approves: prompt == "tool",
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 }
@@ -257,7 +260,10 @@ impl Device {
             .deliveries(&tenant(), &installation(), after, 9)
             .await;
         for delivery in mail.unwrap() {
-            match delivery.message {
+            let Mail::Attempt(message) = delivery.mail else {
+                unreachable!()
+            };
+            match message {
                 attempt::Message::Offer { attempt, agent } => {
                     let offer = Offer {
                         attempt,
@@ -295,7 +301,7 @@ impl Device {
                         note(&self.world.stage, "reports", &report.unwrap());
                     }
                 }
-                let command = message.clone().command(installation());
+                let command = coordinator::command(message.clone(), installation());
                 let answer = execute(&self.store, &tenant(), &attempt(), command).await;
                 assert!(matches!(
                     answer,
@@ -518,7 +524,7 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
             assert_eq!(killed.execution.report(), Some(report));
         }
     }
-    if let Report::Completed { .. } = report {
+    if let Report::Completed = report {
         let bytes = ended.report.as_ref().unwrap();
         assert!(bytes.ends_with(r#" "not today""#), "{bytes}");
     }
@@ -541,10 +547,11 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
     let attempt::Phase::Settled { settlement } = attempt.value.phase() else {
         panic!("{attempt:?}")
     };
+    let expected = coordinator::report(report.clone());
     match settlement {
-        Settlement::Installation { report: got, .. } => assert_eq!(got, report),
+        Settlement::Installation { report: got, .. } => assert_eq!(*got, expected),
         Settlement::Host { closed_by, .. } => {
-            assert_eq!(closed_by, &Closing::Report(report.clone()))
+            assert_eq!(closed_by, &Closing::Report(expected))
         }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }

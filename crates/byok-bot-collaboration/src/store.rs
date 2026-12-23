@@ -789,7 +789,7 @@ impl Bots {
             };
             rows.decided(changed, effects, now)?;
             rows.add(beside.clone());
-            if self.write(tenant, rows.finish(basis)).await? {
+            if self.write(tenant, rows.finish(basis).await?).await? {
                 return Ok(reply);
             }
         }
@@ -820,7 +820,7 @@ impl Bots {
                 Decision::Unchanged(_) => return Ok(None),
             };
             rows.decided(changed, effects, now)?;
-            let Added { checks, rows, .. } = rows.finish(&[]);
+            let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
                 return Ok(Some(Claim { rows, checks }));
             }
@@ -921,7 +921,7 @@ impl Bots {
                         Full::Home => room_of_home(&submission),
                     };
                     rows.wait(&thread, room, next.since)?;
-                    if self.write(tenant, rows.finish(&[])).await? {
+                    if self.write(tenant, rows.finish(&[]).await?).await? {
                         return Ok(Started::Waits(full));
                     }
                     continue;
@@ -929,7 +929,7 @@ impl Bots {
                 Err(refusal) => return Err(refusal.into()),
             };
             let Some(begin) = rows.decided(changed, effects, now)? else {
-                if self.write(tenant, rows.finish(&start.basis)).await? {
+                if self.write(tenant, rows.finish(&start.basis).await?).await? {
                     return Ok(Started::Nothing);
                 }
                 continue;
@@ -937,7 +937,7 @@ impl Bots {
             let offer = offer(&begin.session)?;
             rows.put(&begin.work(&thread, &start.owner))?;
             rows.add(start.beside.clone());
-            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
+            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis).await?)));
             let step = Step::Submit(Box::new(new_run(submission, offer)));
             match self.runs.apply(tenant, step, now, &join).await {
                 Ok(Applied::Committed) => return Ok(Started::Run),
@@ -992,7 +992,7 @@ pub(crate) async fn end_of_action(
     };
     rows.decided(changed, effects, now)?;
     let thread = loaded.thread.ok_or(Error::NotFound)?.id().clone();
-    let rows = rows.finish(&[]).rows;
+    let rows = rows.finish(&[]).await?.rows;
     Ok(Some(EndOfAction {
         rows,
         thread,
@@ -1643,7 +1643,7 @@ impl Follow<'_> {
         }
         Ok(Added {
             work,
-            ..rows.finish(&[])
+            ..rows.finish(&[]).await?
         })
     }
 

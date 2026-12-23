@@ -9,6 +9,7 @@ use byok_device::providers::{
     ProviderKey, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
 };
 use clap::ValueEnum;
+use std::io::Write as _;
 use std::path::Path;
 
 #[derive(Debug, clap::Subcommand)]
@@ -84,9 +85,21 @@ pub(crate) fn act(
         // Without a root there is nothing, and none is made.
         Action::List if !has_root(root)? => Ok(String::new()),
         Action::List => {
-            let profiles = open(root, secrets)?.list()?;
-            let texts: Vec<_> = profiles.iter().map(describe).collect();
-            Ok(texts.join("\n"))
+            let mut texts = Vec::new();
+            let mut wrong = None;
+            for profile in open(root, secrets)?.list()? {
+                match profile {
+                    Ok(profile) => texts.push(describe(&profile)),
+                    Err(error) => wrong = Some(error),
+                }
+            }
+            let text = texts.join("\n");
+            if let Some(error) = wrong {
+                // The other profiles work.
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                return Err(error.into());
+            }
+            Ok(text)
         }
         Action::Remove { name } => {
             let name = profile_ref(name)?;

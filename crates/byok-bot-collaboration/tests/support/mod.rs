@@ -6,7 +6,7 @@ use byok_bot_collaboration::store::Bots;
 use byok_host::runs::Runs;
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
-use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked};
+use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version};
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::json;
@@ -54,6 +54,14 @@ pub struct NoBlobs;
 #[async_trait]
 impl BlobStore for NoBlobs {
     async fn stage(&self, _: &TenantId, _: BlobId, _: u64) -> Result<Box<dyn Stage>, BlobError> {
+        unreachable!()
+    }
+
+    async fn version(&self, _: &TenantId, _: BlobId) -> Result<Option<Version>, BlobError> {
+        unreachable!()
+    }
+
+    async fn remove(&self, _: &TenantId, _: BlobId, _: Version) -> Result<(), BlobError> {
         unreachable!()
     }
 

@@ -8,12 +8,14 @@ use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
 use byok_store::actions::{ActionChange, ActionStore};
+use byok_store::blob_rows::{Namer, arrived, names};
+use byok_store::blobs::BlobId;
 use byok_store::devices::Revocation;
 use byok_store::runs::{
-    Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, WakingRow,
-    apply, execute, forget, report, submit, write_rows,
+    self, Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step,
+    WakingRow, apply, execute, forget, report, submit, write_rows,
 };
-use byok_store::{Applied, ExecuteError, StoreError, Versioned};
+use byok_store::{Applied, ExecuteError, Mail, StoreError, Versioned};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -56,9 +58,9 @@ async fn offers(store: &dyn RunStore, tenant_id: &str) -> Vec<String> {
         .deliveries(&tenant(tenant_id), &installation(), 0, 100)
         .await;
     let mail = mail.unwrap().into_iter();
-    mail.filter_map(|delivery| match delivery.message {
-        Message::Offer { attempt, .. } => Some(attempt.to_string()),
-        Message::Cancel { .. } => None,
+    mail.filter_map(|delivery| match delivery.mail {
+        Mail::Attempt(Message::Offer { attempt, .. }) => Some(attempt.to_string()),
+        Mail::Attempt(Message::Cancel { .. }) | Mail::Row { .. } => None,
     })
     .collect()
 }
@@ -377,6 +379,18 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
                 .unwrap();
         }
     }
+    // The offer of the run names a blob, and so does something that the run made.
+    let (blob, r) = (BlobId::of(b"content"), run_id("r"));
+    for tenant in [&a, &b] {
+        let mut rows = vec![arrived(store, tenant, blob, 7, 0).await.unwrap()];
+        rows.extend([Namer::Offer(&r), Namer::Artifact(&r)].map(|namer| names(blob, namer)));
+        write_rows(store, tenant, Vec::new(), rows).await.unwrap();
+    }
+    let namers = async |tenant| {
+        let hex = blob.hex();
+        let names = store.places(tenant, "blob-uses", "blob", &hex, None, 9);
+        names.await.unwrap().len()
+    };
     let content = async |tenant, id| store.request(tenant, &run_id(id)).await.unwrap();
     let (early, late) = (keep.after(5) - 1, keep.after(5));
     assert_eq!(store.ended(4, None, 9).await.unwrap(), []);
@@ -389,7 +403,6 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
     assert!(content(&a, "r").await.is_some() && content(&a, "s").await.is_some());
 
     // Two clean-ups at once.
-    let r = run_id("r");
     let both = stores
         .each_ref()
         .map(|store| forget(store, &a, &r, keep, late));
@@ -401,7 +414,7 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(store.last_seq(&a, &installation()).await.unwrap(), 2);
     assert_eq!(store.ended(late, None, 9).await.unwrap(), next);
     let written = store.load_run(&a, &r).await.unwrap().unwrap();
-    let again = store.forget_run(&a, &written).await;
+    let again = store.forget_run(&a, &written, &[]).await;
     assert!(matches!(again, Err(StoreError::Conflict)), "{again:?}");
 
     let again =
@@ -417,6 +430,7 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
 
     // The same names in another tenant.
     assert!(content(&b, "r").await.is_some());
+    assert_eq!((namers(&a).await, namers(&b).await), (1, 2));
     assert_eq!(offers(store, "b").await, ["r.1", "s.1"]);
 }
 
@@ -762,6 +776,49 @@ pub async fn one_moment<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     }
     done.store(true, Ordering::Relaxed);
     assert!(reads.await.unwrap() > RUNS);
+}
+
+/// An installation hears of a row in the commit that writes the row, or of nothing.
+pub async fn a_row_with_its_message<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let tenant = tenant("a");
+    let row = |expected| RowChange {
+        area: "area".into(),
+        key: "key".into(),
+        expected,
+        body: "body".into(),
+        ..RowChange::default()
+    };
+    let tell = |expected, version: &str| {
+        let (store, tenant, row) = (&store, &tenant, row(expected));
+        let version = version.to_owned();
+        async move { runs::tell(store, tenant, &installation(), row, version).await }
+    };
+    assert!(matches!(
+        tell(None, "1").await,
+        Err(StoreError::NotRegistered)
+    ));
+    let found = store.load_row(&tenant, "area", "key").await.unwrap();
+    assert_eq!(found, None);
+
+    register(&store, &tenant, &installation()).await;
+    let news = store.listen(&tenant, &installation()).await.unwrap();
+    tell(None, "1").await.unwrap();
+    news.await;
+    assert!(matches!(tell(None, "2").await, Err(StoreError::Conflict)));
+    tell(Some(1), "3").await.unwrap();
+    let mail = store.deliveries(&tenant, &installation(), 0, 10).await;
+    let mail: Vec<_> = mail
+        .unwrap()
+        .into_iter()
+        .map(|it| (it.seq, it.mail))
+        .collect();
+    let told = |version: &str| Mail::Row {
+        area: "area".into(),
+        key: "key".into(),
+        version: version.into(),
+    };
+    assert_eq!(mail, [(1, told("1")), (2, told("3"))]);
 }
 
 /// Many processes work for one installation at once, each on a queue of its own. A reader that goes

@@ -3,7 +3,7 @@ use crate::StoreError;
 use deadpool_postgres::ClientWrapper;
 
 /// The format of [`SCHEMA`]. A change of it raises the version.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// All tables of the coordinator, the same as in the SQLite file. Ids compare by their bytes, like
 /// in Rust, whatever the language of the database is.
@@ -20,7 +20,7 @@ CREATE TABLE byok.mailbox (
     tenant       TEXT COLLATE "C" NOT NULL,
     installation TEXT COLLATE "C" NOT NULL,
     seq          BIGINT NOT NULL,
-    attempt      TEXT COLLATE "C" NOT NULL,
+    attempt      TEXT COLLATE "C",
     body         TEXT NOT NULL,
     PRIMARY KEY (tenant, installation, seq)
 );

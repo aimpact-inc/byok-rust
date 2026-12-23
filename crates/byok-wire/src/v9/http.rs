@@ -62,7 +62,11 @@ bodies!(
 );
 
 mod blob;
+mod projection;
 pub use blob::{BlobDownloadUrlResponse, CreateBlobRequest, CreateBlobResponse};
+pub use projection::{
+    HomeProjectionCompletion, HomeProjectionOutcome, HomeProjectionReadback, HomeProjectionStatus,
+};
 
 fn parse(text: &str) -> Result<Json, PayloadError> {
     Json::parse(text).map_err(|error| Rule::Json(error.to_string()).into())

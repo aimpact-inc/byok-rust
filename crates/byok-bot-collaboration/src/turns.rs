@@ -18,7 +18,7 @@ use crate::content::{Account, Model, name};
 use crate::routine;
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
+    Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
 use crate::store::rows::{Record as _, change};
 use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
@@ -780,7 +780,11 @@ impl Turns {
             self.bots.execute(tenant, &call, now).await?;
             Ok(None)
         };
-        let Some(request) = context.request.clone().filter(|_| !has_images(&turn)) else {
+        let Some(request) = context
+            .request
+            .clone()
+            .filter(|_| turn.images().next().is_none())
+        else {
             let reason = "this version of the Host cannot give this request to an agent";
             return block(reason.into(), Vec::new()).await;
         };
@@ -875,21 +879,6 @@ fn run_error(error: RunError) -> Error {
 
 fn new_turn(ends: &str) -> Result<TurnId, StoreError> {
     TurnId::new(name(ends, "end", 0)).map_err(backend)
-}
-
-fn has_images(turn: &Turn) -> bool {
-    match &turn.source {
-        Source::Owner { messages, .. } => messages.iter().any(|it| !it.images.is_empty()),
-        Source::Forward { quote, .. } => match &quote.said {
-            Quoted::Message { message } => !message.images.is_empty(),
-            Quoted::Reply { .. } => false,
-        },
-        Source::Event { .. }
-        | Source::Bot { .. }
-        | Source::Reports { .. }
-        | Source::Answer { .. }
-        | Source::Action { .. } => false,
-    }
 }
 
 /// Whose word counts for a command.

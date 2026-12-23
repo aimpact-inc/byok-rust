@@ -10,9 +10,9 @@ use byok_host::runs::{Added, Followed, Follower, Runs, Work};
 use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Conclusion, Home, Phase, Retry};
 use byok_kernel::{AttemptId, Executor, InstallationId, RunId, TenantId};
-use byok_store::blobs::{BlobId, put};
+use byok_store::blobs::BlobId;
 use byok_store::runs::{RowChange, RunError, RunStore as _, Step};
-use byok_store::{AttemptStore, FileBlobs, SqliteStore, StoreError};
+use byok_store::{AttemptStore, FileBlobs, Mail, SqliteStore, StoreError};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -99,9 +99,12 @@ impl Host {
             .deliveries(&tenant(tenant_id), &installation(), 0, 100)
             .await;
         let mail = mail.unwrap().into_iter();
-        mail.map(|delivery| match delivery.message {
-            Message::Offer { attempt, .. } => format!("offer {attempt}"),
-            Message::Cancel { attempt, reason } => format!("cancel {attempt} {reason}"),
+        mail.map(|delivery| match delivery.mail {
+            Mail::Attempt(Message::Offer { attempt, .. }) => format!("offer {attempt}"),
+            Mail::Attempt(Message::Cancel { attempt, reason }) => {
+                format!("cancel {attempt} {reason}")
+            }
+            Mail::Row { .. } => unreachable!(),
         })
         .collect()
     }
@@ -377,7 +380,7 @@ async fn work_that_a_follower_adds_passes_the_check_of_its_blobs() {
     assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
     assert!(runs.get(&owner, &run_id("r")).await.unwrap().is_none());
 
-    put(&*host.blobs, &owner, b"long").await.unwrap();
+    runs.put(&owner, b"long", 0).await.unwrap();
     *counter.more.lock().unwrap() = Some(next);
     runs.submit(&owner, work("r", "r", 100), 0).await.unwrap();
     assert!(runs.get(&owner, &run_id("next")).await.unwrap().is_some());

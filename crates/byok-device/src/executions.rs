@@ -7,10 +7,13 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
-use crate::gateway::{Gateway, Limits, Serving, SubmitResult, Tools as _};
+mod servers;
+
+use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
+use crate::toolsets::{TaskRight, TaskTools};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
@@ -24,8 +27,8 @@ use byok_runtime::{
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::terminal::ResultDocument;
-use sha2::{Digest as _, Sha256};
+use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
+use servers::Servers;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::pin;
@@ -53,6 +56,20 @@ pub trait Workspaces: Send + Sync {
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
+    /// Whether the report says what the execution did to the memory of its agent, because it may
+    /// only read it.
+    fn watches_memory(&self, _attempt: &AttemptId) -> bool {
+        false
+    }
+
+    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
+    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
+        None
+    }
+
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
     /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
     /// at once, and again after an `Ok`.
@@ -78,6 +95,8 @@ pub struct Work {
     /// The execution completes only with a result that follows it. The agent gets a tool to submit
     /// one, beside [`Launch::mcp_servers`].
     pub result: Option<ResultContract>,
+    /// Of the product. The agent gets them like that tool, until the report is fixed.
+    pub tools: Option<TaskTools>,
 }
 
 impl fmt::Debug for Work {
@@ -152,6 +171,9 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// the turn, because that report does not wait for the end of the agent.
+    pub memory_change: Option<MemoryChange>,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
 }
@@ -522,32 +544,35 @@ impl Shared {
                 Err(error) => self.again(error).await,
             }
         };
-        let submit = work.result.clone().map(SubmitResult::new);
-        let digests = submit.map(|submit| submit.listed().digest);
-        if began_with == of_session(digests.iter()) {
-            return Ok(());
-        }
-        let refusal = Refusal::lost_session("the session began with other tools");
+        let refusal = match Servers::new(work).digest() {
+            Ok(tools) if tools == began_with => return Ok(()),
+            Ok(_) => Refusal::lost_session("the session began with other tools"),
+            Err(error) => Refusal {
+                reason: error.to_string(),
+                code: None,
+                cause: None,
+                retryable: false,
+            },
+        };
         Err(Declined::Unable(refusal))
     }
 
     async fn serve(
         &self,
-        contract: Option<ResultContract>,
+        servers: &Servers,
         key: Option<&ProviderKey>,
-        read_only: bool,
-    ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
-        let Some(contract) = contract else {
-            return Ok(None);
-        };
+    ) -> Result<Vec<Serving>, OpenError> {
+        if servers.is_empty() {
+            return Ok(Vec::new());
+        }
         let open = || Gateway::open(Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), read_only)?;
+        let servings = servers.open(gateway)?;
         let key = key.map(ProviderKey::expose);
-        submit.keep_back(key.into_iter().chain([serving.secret()]));
-        Ok(Some((submit, serving)))
+        let addresses = servings.iter().map(Serving::secret);
+        servers.keep_back(key.into_iter().chain(addresses));
+        Ok(servings)
     }
 
     async fn again(&self, error: impl fmt::Display) {
@@ -655,6 +680,8 @@ struct Task {
 
 struct Worker {
     tools: Arc<Tools>,
+    /// To the tools of the product.
+    right: Option<TaskRight>,
     /// The report is fixed, so nothing more has to start.
     ended: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
@@ -749,9 +776,11 @@ impl Task {
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
-                    let Some((work, _)) = self.work.take() else {
+                    let Some((mut work, _)) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
+                    let servers = Servers::new(&work);
+                    let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
                         submits: work.result.is_some(),
@@ -764,9 +793,11 @@ impl Task {
                     if let Some(limit) = work.time_limit {
                         at.spawn(end_after(at.clone(), limit, end.clone()));
                     }
-                    at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
+                    let given = (tools_of, servers);
+                    at.spawn(run_worker(at.clone(), work, given, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
+                        right,
                         ended,
                         started,
                         steers,
@@ -774,7 +805,8 @@ impl Task {
                 }
                 Effect::RevokeTools => {
                     shared.workspaces.expect_release(&at.attempt, true);
-                    if let Some(worker) = &self.worker {
+                    if let Some(worker) = &mut self.worker {
+                        worker.right = None;
                         worker.ended.send_replace(true);
                         worker.tools.revoke();
                     }
@@ -949,7 +981,7 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 async fn run_worker(
     at: At,
     work: Work,
-    tools: Arc<Tools>,
+    (tools, servers): (Arc<Tools>, Servers),
     ended: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
@@ -960,18 +992,20 @@ async fn run_worker(
         prompt,
         host_approves,
         time_limit: _,
-        result,
+        result: _,
+        tools: _,
     } = work;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let served = at
+    let opened = match at
         .shared
-        .serve(result, launch.provider_key.as_ref(), launch.read_only);
-    let opened = match served.await {
+        .serve(&servers, launch.provider_key.as_ref())
+        .await
+    {
         Ok(served) => {
-            let servers = served.iter().map(|(_, serving)| serving.address().clone());
-            launch.mcp_servers.extend(servers);
+            let addresses = served.iter().map(|serving| serving.address().clone());
+            launch.mcp_servers.extend(addresses);
             let session = open_unless(&*runtime, launch, ended.clone()).await;
             session.map(|session| (session, served))
         }
@@ -1001,12 +1035,18 @@ async fn run_worker(
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
         usage: None,
         failure: None,
+        memory_change: None,
         document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
@@ -1015,8 +1055,7 @@ async fn run_worker(
         return;
     }
     // Before the agent reads the tools: later nobody knows what the session began with.
-    let tools = of_session(served.iter().map(|(_, serving)| serving.digest()));
-    if let Some(tools) = tools {
+    if let Some(tools) = of_session(served.iter().map(Serving::digest)) {
         let session = control.session_ref();
         let journal = &at.shared.journal;
         while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
@@ -1030,9 +1069,9 @@ async fn run_worker(
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return at.give(fail(error.to_string(), false));
+        return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
-    at.spawn(steer_in_order(at.clone(), control, steers));
+    at.spawn(steer_in_order(at.clone(), control.clone(), steers));
 
     let mut output = 0;
     let mut end = loop {
@@ -1043,7 +1082,7 @@ async fn run_worker(
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
-            return at.give(fail(reason, false));
+            return end_turn(&at, &*control, &turn, fail(reason, false)).await;
         }
         match &event {
             Event::Text { delta } => {
@@ -1084,8 +1123,10 @@ async fn run_worker(
             break end;
         }
     };
-    if let (Some(TurnEnd::Completed), Some((submit, serving))) = (&end, served) {
+    for serving in served {
         serving.close().await;
+    }
+    if let (Some(TurnEnd::Completed), Some(submit)) = (&end, &servers.submit) {
         let document = submit.result();
         if document.is_none() {
             end = Some(TurnEnd::Failed {
@@ -1104,30 +1145,24 @@ async fn run_worker(
         None => Some(FailureClass::RuntimeExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
-    at.give(match end {
-        Some(TurnEnd::Completed) => {
-            let mut digest = Sha256::new();
-            {
-                let turn = lock(&turn);
-                digest.update(&turn.text);
-                if let Some(document) = &turn.document {
-                    digest.update(document.json().to_text());
-                }
-            }
-            let digest: String = digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
-                unreachable!("the digest is not empty")
-            };
-            Input::Completed { result: digest }.into()
-        }
+    let end = match end {
+        Some(TurnEnd::Completed) => Input::Completed.into(),
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
-    });
+    };
+    end_turn(&at, &*control, &turn, end).await;
+}
+
+/// The report says what the agent did to the memory, so for such an execution it waits until no
+/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
+    let workspaces = &at.shared.workspaces;
+    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
+        let change = workspaces.memory_change(&at.attempt).await;
+        lock(turn).memory_change = change;
+    }
+    at.give(end);
 }
 
 /// About as many bytes as the Host gets for the event.
