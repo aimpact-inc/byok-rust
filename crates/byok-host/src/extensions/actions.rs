@@ -504,3 +504,71 @@ fn call<'a>(tenant: &'a TenantId, id: &'a str, request: &'a Request) -> Call<'a>
     let input = &request.input;
     Call { tenant, id, input }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every state with every outcome, on both sides of the time at which nobody looks any more.
+    #[test]
+    fn an_end_is_written_once_and_an_open_action_always_wakes_again() {
+        const BEGUN: u64 = 1_000;
+        let text = |text: &str| text.to_owned();
+        let endings = [
+            Ending::Done { receipt: text("r") },
+            Ending::NotDone { why: text("n") },
+            Ending::Unknown,
+        ];
+        let outcomes = [
+            Outcome::Done { receipt: text("r") },
+            Outcome::NotDone { why: text("n") },
+            Outcome::Unknown { why: text("u") },
+        ];
+        let looks = [0, 1, 9, 10, 11, u32::MAX];
+        let open = looks.map(|looks| State::Open { looks, wake: 0 });
+        let ended = endings.clone().map(|ending| State::Ended { ending });
+        for state in open.into_iter().chain(ended) {
+            let record = Record {
+                request: Request {
+                    key: text("k"),
+                    action: text("a"),
+                    contract: Digest::new("c").unwrap(),
+                    input: text("{}"),
+                },
+                begun: BEGUN,
+                state,
+            };
+            for (outcome, ending) in outcomes.iter().zip(&endings) {
+                for (now, is_over) in [
+                    (BEGUN, false),
+                    (BEGUN + GIVE_UP_MS - 1, false),
+                    (BEGUN + GIVE_UP_MS, true),
+                    (u64::MAX, true),
+                ] {
+                    let next = record.learn(outcome, now);
+                    let looks = match &record.state {
+                        State::Ended { ending } => {
+                            assert_eq!(next.err().as_ref(), Some(ending));
+                            continue;
+                        }
+                        State::Open { looks, .. } => *looks,
+                    };
+                    let is_known = !matches!(outcome, Outcome::Unknown { .. });
+                    match next.unwrap_or_else(|_| panic!("it had not ended")) {
+                        State::Ended { ending: found } => {
+                            assert!(is_known || is_over);
+                            assert_eq!(found, *ending);
+                        }
+                        State::Open { looks: next, wake } => {
+                            assert!(!is_known && !is_over);
+                            assert_eq!(next, looks.saturating_add(1));
+                            let pause = wake - now;
+                            assert!((PAUSE_MS..=PAUSE_MAX_MS).contains(&pause));
+                            assert_eq!(pause == PAUSE_MAX_MS, looks > 9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
