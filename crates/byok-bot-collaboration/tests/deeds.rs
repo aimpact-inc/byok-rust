@@ -39,7 +39,14 @@ enum Step {
     /// The device stopped the turn that the owner cancelled.
     Stopped(ThreadId),
     Block(ThreadId),
+    /// The next turn starts, but its root has no budget.
+    Exhausted(ThreadId),
 }
+
+const NOTHING_LEFT: Limits = Limits {
+    tokens: Some(0),
+    ..Limits::DEFAULT
+};
 
 fn turn(id: &str) -> TurnId {
     TurnId::new(id).unwrap()
@@ -147,7 +154,7 @@ impl World {
                 let queue = thread.queue().iter().map(|queued| &queued.turn);
                 let turns = queue.chain(thread.running().map(|running| &running.turn));
                 steps.extend(turns.map(|turn| Step::Cancel(id.clone(), turn.clone())));
-                steps.push(Step::Block(id.clone()));
+                steps.extend([Step::Block, Step::Exhausted].map(|step| step(id.clone())));
             }
             let Some(running) = thread.running() else {
                 continue;
@@ -288,7 +295,7 @@ impl World {
                 thread: &self.threads[id],
                 routine_active: false,
             },
-            Step::Run(id) => {
+            Step::Run(id) | Step::Exhausted(id) => {
                 let thread = &self.threads[id];
                 let next = thread.next().ok_or(Refusal::NothingToStart)?;
                 let [workers, device] = slots(&[]);
@@ -311,7 +318,11 @@ impl World {
                         device_limit: 16,
                         home_taken: false,
                     },
-                    limits: &Limits::DEFAULT,
+                    limits: if matches!(step, Step::Exhausted(_)) {
+                        &NOTHING_LEFT
+                    } else {
+                        &Limits::DEFAULT
+                    },
                 };
                 return decide(command, NOW);
             }
@@ -526,8 +537,12 @@ fn walk(start: World) {
     while let Some(world) = open.pop() {
         world.check();
         for step in world.steps() {
-            let Ok(decision) = world.decide(&step) else {
-                continue;
+            let decision = match world.decide(&step) {
+                Ok(decision) => decision,
+                Err(refusal) => {
+                    assert_ne!(refusal, Refusal::WrongRow, "{step:?} {world:?}");
+                    continue;
+                }
             };
             let next = world.after(&step, commit(decision));
             if next.turns.len() <= 4 && seen.insert(next.clone()) {
@@ -886,17 +901,42 @@ fn the_main_thread_hears_what_failed_and_not_what_the_owner_stopped() {
 }
 
 #[test]
+fn a_root_without_budget_waits_while_the_thread_holds_news_of_another() {
+    // What a schedule started lets the owner's message pass.
+    let world = World::new().step(Step::Event(Authority::Owner));
+    let world = world.step(Step::Run(main_id()));
+    let world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world.threads.keys().find(|id| **id != main_id()).unwrap();
+    let id = id.clone();
+    let world = world.step(Step::Run(id.clone()));
+    let first = world.threads[&id].running().unwrap().clone();
+    let world = world.step(Step::End(id.clone(), vec![world.goes_on()]));
+    assert!(world.threads[&id].untold_roots().contains(&first.root));
+    let world = world.step(Step::Say(id.clone()));
+    let next = world.threads[&id].next().unwrap();
+    assert_ne!(next.root, first.root);
+    let owners = next.turn.clone();
+    let world = world.step(Step::Exhausted(id.clone()));
+    let queue = world.threads[&id].queue();
+    let blocked: Vec<_> = queue.iter().filter(|it| it.block.is_some()).collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].turn, owners);
+    // The work behind it goes on, and then the main thread hears of both.
+    let world = world.step(Step::Run(id.clone()));
+    let last = world.threads[&id].running().unwrap().turn.clone();
+    let world = world.step(Step::End(id, vec![]));
+    let reports = world.roots[&first.root].reports().unwrap();
+    assert_eq!(reports.turns, [first.turn, last]);
+}
+
+#[test]
 fn news_waits_for_its_time_and_the_budget_and_goes_with_a_stop() {
     let (world, id) = worker();
     let world = world.step(Step::End(id, vec![]));
     let (root, due) = (turn("t0"), NOW + REPORT_MS);
-    let nothing = Limits {
-        tokens: Some(0),
-        ..Limits::DEFAULT
-    };
     let early = world.report(&root, &Limits::DEFAULT, due - 1);
     assert_eq!(early, Err(Refusal::NotDue));
-    let poor = world.report(&root, &nothing, due);
+    let poor = world.report(&root, &NOTHING_LEFT, due);
     assert_eq!(poor, Err(Refusal::BudgetExhausted));
     for standing in [Standing::Active, Standing::Suspended, Standing::Archived] {
         let mut stopped = world.clone();

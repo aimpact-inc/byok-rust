@@ -75,11 +75,12 @@ impl Thread {
     }
 }
 
-/// The rows of the roots for which the thread has nothing more to do now. `roots` holds every root
-/// of [`Thread::untold_roots`].
+/// The rows of the roots for which the thread has nothing more to do now. `roots` holds at least
+/// those of [`Thread::untold_roots`] whose work the command can end.
 pub(super) fn tell(thread: &mut Thread, roots: &[Root], now: u64) -> Result<Vec<Row>, Refusal> {
     let mut rows = Vec::new();
-    let ids: Vec<TurnId> = thread.untold_roots().into_iter().cloned().collect();
+    let ids = thread.untold_roots().into_iter().cloned();
+    let ids: Vec<TurnId> = ids.filter(|id| !thread.works_for(id)).collect();
     for id in ids {
         let root = roots.iter().find(|root| *root.id() == id);
         let told = thread.tell(root.ok_or(Refusal::WrongRow)?, None, now);
