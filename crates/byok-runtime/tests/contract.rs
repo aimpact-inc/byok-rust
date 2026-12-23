@@ -1,7 +1,7 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
     Descriptor, FileRoot, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    SessionRef, ToolCall, ToolGate, Verdict, open,
+    SessionRef, ToolCall, ToolGate, Verdict, open, probe,
 };
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ fn launch() -> Launch {
         effort: None,
         instructions: None,
         provider: None,
+        subscription: false,
         resume: None,
         provider_key: None,
         mcp_servers: Vec::new(),
@@ -51,7 +52,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 8] = [
+    let cases: [(&str, Launch); 9] = [
         (
             "resume",
             Launch {
@@ -96,12 +97,23 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         ),
         ("file_scope", with_file_scope(None)),
         ("provider", with_provider(None)),
+        (
+            "subscription",
+            Launch {
+                subscription: true,
+                ..launch()
+            },
+        ),
     ];
     for (option, launch) in cases {
         let printed = format!("{launch:?}");
         assert!(!printed.contains("secret"), "{printed}");
-        let refused = open(&ScriptedRuntime::plain(), launch).await.map(drop);
-        assert_eq!(refused, Err(OpenError::Unsupported(option.into())));
+        let unsupported = OpenError::Unsupported(option.into());
+        // Before a claim the answer is the same.
+        let refused = probe(&ScriptedRuntime::plain(), launch.clone()).await;
+        assert_eq!(refused.map(drop), Err(unsupported.clone()));
+        let refused = open(&ScriptedRuntime::plain(), launch).await;
+        assert_eq!(refused.map(drop), Err(unsupported));
     }
 }
 
