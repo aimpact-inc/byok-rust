@@ -12,7 +12,7 @@ use byok_device::gateway::{Definition, Listed, Tools as _};
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::identity::Identity;
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::attempt::Report;
@@ -455,9 +455,8 @@ async fn a_program_with_a_wrong_toolset_does_not_start() {
     };
     let good = || toolset("one", "one-tool");
     let known = toolsets(vec![good(), toolset("two", "two")]).unwrap();
-    let hello = Introduction::of_tasks("1.0.0")
-        .with_toolsets(&known)
-        .unwrap();
+    let hello = Introduction::of_tasks("1.0.0", Scan::default()).unwrap();
+    let hello = hello.with_toolsets(&known).unwrap();
     let last = hello.capabilities.last().unwrap();
     assert_eq!(last, "host-mcp-task-context");
     let ids = hello.configured_toolsets.unwrap();
