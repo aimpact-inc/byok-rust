@@ -22,6 +22,7 @@ mod payload;
 mod result_schema;
 mod schema;
 pub mod sealed;
+pub mod split;
 pub mod terminal;
 
 pub use failure_reason::FailureReason;
