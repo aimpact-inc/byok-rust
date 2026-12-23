@@ -119,6 +119,48 @@ fn a_batch_keeps_the_received_bytes_of_an_envelope() {
     assert_eq!(request.encode(), body);
 }
 
+#[test]
+fn a_pairing_or_token_body_does_not_print_its_secrets() {
+    let pair = http::PairRequest::decode(
+        r#"{"pairingCode":"sesame","deviceName":"d","devicePublicKey":"k","expectedDeviceDigest":null}"#,
+    )
+    .unwrap();
+    let paired = http::PairResponse::decode(
+        r#"{"deviceId":"d","accessToken":"sesame","expiresIn":1,"tenantId":"t"}"#,
+    )
+    .unwrap();
+    let request =
+        http::TokenRequest::decode(r#"{"deviceId":"d","nonce":"n","signature":"sesame"}"#).unwrap();
+    let token = http::TokenResponse::decode(r#"{"accessToken":"sesame","expiresIn":1}"#).unwrap();
+    for (printed, encoded) in [
+        (format!("{pair:?}"), pair.encode()),
+        (format!("{paired:?}"), paired.encode()),
+        (format!("{request:?}"), request.encode()),
+        (format!("{token:?}"), token.encode()),
+    ] {
+        assert!(!printed.contains("sesame"), "{printed}");
+        assert!(encoded.contains("sesame"), "{encoded}");
+    }
+}
+
+/// The golden lines have no such body. The schema is `DeviceNotRegisteredResponseSchema`.
+#[test]
+fn a_revoked_device_has_a_typed_401() {
+    let decode = http::DeviceNotRegisteredResponse::decode;
+    let body = decode(r#"{"code":"device_not_registered","error":"gone","more":1}"#).unwrap();
+    assert_eq!(
+        body.encode(),
+        r#"{"error":"gone","code":"device_not_registered"}"#
+    );
+    for refused in [
+        r#"{"error":"gone","code":"pairing_code_invalid"}"#,
+        r#"{"error":"gone"}"#,
+        r#"{"code":"device_not_registered"}"#,
+    ] {
+        assert!(decode(refused).is_err(), "{refused}");
+    }
+}
+
 const SURFACES: usize = 13;
 
 fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {

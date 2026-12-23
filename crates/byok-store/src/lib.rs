@@ -3,12 +3,20 @@
 //! A store loads a state, and later commits the next state together with the messages of the same
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
 //! [`execute`] are the only ways to change an attempt, so every backend gets the same rules.
+//!
+//! An installation keeps its executions in a [`Journal`].
 
+mod journal;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+#[cfg(feature = "sqlite")]
+mod sqlite_journal;
 
+pub use journal::{Entry, Journal};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
+#[cfg(feature = "sqlite")]
+pub use sqlite_journal::SqliteJournal;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
