@@ -58,6 +58,15 @@ fn a_link_in_the_last_component_is_not_a_regular_file() {
     assert_eq!(fs::read(outside).unwrap(), b"outside");
 }
 
+fn names(directory: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
 /// Returns the pinned directory `root`, and a file next to it that `root/link` leads to.
 fn with_link(base: &Path) -> (Directory, std::path::PathBuf) {
     let dir = Directory::create(&base.join("root")).unwrap();
@@ -72,31 +81,29 @@ fn with_link(base: &Path) -> (Directory, std::path::PathBuf) {
 }
 
 #[test]
-fn entries_tell_what_each_name_is_and_can_be_read_twice() {
+fn a_directory_that_is_reached_through_a_link_can_be_followed_once() {
     let temp = tempfile::tempdir().unwrap();
-    let (dir, _) = with_link(&temp.path().canonicalize().unwrap());
+    let base = temp.path().canonicalize().unwrap();
+    let (dir, _) = with_link(&base);
     dir.create_shared_dir_all(Path::new("sub")).unwrap();
-    // More than fits into one read of the system.
-    let mut expected: Vec<(std::ffi::OsString, Kind)> =
-        vec![("link".into(), Kind::Link), ("sub".into(), Kind::Directory)];
-    for number in 0..1000 {
-        let name = format!("file-{number:04}-with-a-longer-name");
-        dir.create_new_file(Path::new(&name)).unwrap();
-        expected.push((name.into(), Kind::File));
+    for (name, kind) in [("link", Kind::Link), ("sub", Kind::Directory)] {
+        assert_eq!(dir.kind(Path::new(name)).unwrap(), kind);
     }
-    expected.sort_by(|a, b| a.0.cmp(&b.0));
-    for _ in 0..2 {
-        let mut found: Vec<(std::ffi::OsString, Kind)> = dir
-            .entries()
-            .unwrap()
-            .map(|entry| entry.map(|entry| (entry.name, entry.kind)).unwrap())
-            .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        assert!(found == expected);
-    }
-    for (name, kind) in [&expected[0], &expected[1000], &expected[1001]] {
-        assert_eq!(dir.kind(Path::new(name)).unwrap(), *kind);
-    }
+    assert!(dir.kind(Path::new("../outside")).is_err());
+    let other = base.join("other");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(base.join("root"), &other).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(base.join("root"), &other).unwrap();
+    assert!(Directory::open(&other).is_err());
+    assert!(Directory::follow(&base.join("outside")).is_err());
+    let followed = Directory::follow(&other).unwrap();
+    assert_eq!(followed.id().unwrap(), dir.id().unwrap());
+    followed
+        .replace_file(Path::new("new"), b"new", None)
+        .unwrap();
+    assert_eq!(fs::read(base.join("root/new")).unwrap(), b"new");
+    assert!(followed.open_file(Path::new("link")).is_err());
 }
 
 #[test]
@@ -125,7 +132,7 @@ fn replacing_a_file_leaves_its_other_names_and_every_link_alone() {
     }
     assert_eq!(fs::read(base.join("root/hard")).unwrap(), b"new");
     // No temporary file is left.
-    assert_eq!(dir.entries().unwrap().count(), 2);
+    assert_eq!(names(&base.join("root")), ["hard", "link"]);
 }
 
 #[test]
@@ -140,25 +147,6 @@ fn a_file_can_be_replaced_while_somebody_reads_it() {
     let mut bytes = Vec::new();
     open.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"old");
-}
-
-#[test]
-fn names_can_be_moved_and_removed_only_below_the_directory() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let dir = Directory::create(&base.join("root")).unwrap();
-    dir.create_shared_dir_all(Path::new("sub")).unwrap();
-    dir.replace_file(Path::new("a"), b"a", None).unwrap();
-    dir.replace_file(Path::new("sub/b"), b"b", None).unwrap();
-    dir.rename(Path::new("a"), Path::new("sub/b")).unwrap();
-    assert_eq!(fs::read(base.join("root/sub/b")).unwrap(), b"a");
-    for outside in [Path::new("../out"), &base.join("out")] {
-        assert!(dir.rename(Path::new("sub/b"), outside).is_err());
-        assert!(dir.remove_file(outside).is_err());
-    }
-    assert!(dir.remove_file(Path::new("sub")).is_err());
-    dir.remove_file(Path::new("sub/b")).unwrap();
-    assert_eq!(fs::read_dir(base.join("root/sub")).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
@@ -192,9 +180,8 @@ fn windows_names_with_another_meaning_are_refused() {
     ] {
         assert!(dir.create_new_file(Path::new(bad)).is_err(), "{bad}");
         assert!(dir.create_dir_all(Path::new(bad)).is_err(), "{bad}");
-        assert!(dir.rename(Path::new(bad), Path::new("x")).is_err(), "{bad}");
     }
-    assert_eq!(dir.entries().unwrap().count(), 0);
+    assert!(names(temp.path()).is_empty());
     for good in ["console", "com10", "nul-1", "auxiliary.c"] {
         dir.create_new_file(Path::new(good)).unwrap();
     }
@@ -213,7 +200,6 @@ fn another_spelling_of_a_name_changes_the_same_file() {
             let seen = FileVersion::of(&file).unwrap();
             dir.replace_file(other, b"new", Some(seen)).unwrap();
         }
-        let names: Vec<_> = dir.entries().unwrap().map(|e| e.unwrap().name).collect();
-        assert_eq!(names, [name.as_os_str()]);
+        assert_eq!(names(temp.path()), [name.as_os_str()]);
     }
 }

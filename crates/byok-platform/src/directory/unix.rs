@@ -1,21 +1,27 @@
 #![allow(unsafe_code)]
 
-use super::{DirectoryId, Entry, Kind, Open, invalid};
-use std::ffi::{CStr, CString, OsStr, OsString};
-use std::fs::{File, Permissions};
+use super::{DirectoryId, Kind, Open, invalid};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Component, Components};
-use std::ptr::NonNull;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Components, Path};
 
 pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
     if parts.next() != Some(Component::RootDir) {
         return Err(invalid());
     }
     File::open("/")
+}
+
+pub(super) fn follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
 }
 
 pub(super) fn is_plain(name: &OsStr) -> bool {
@@ -88,15 +94,12 @@ fn succeeded(result: libc::c_int) -> io::Result<()> {
 }
 
 pub(super) fn kind(parent: &File, name: &OsStr) -> io::Result<Kind> {
-    kind_at(parent.as_raw_fd(), &CString::new(name.as_bytes())?)
-}
-
-fn kind_at(parent: RawFd, name: &CStr) -> io::Result<Kind> {
+    let name = CString::new(name.as_bytes())?;
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the name ends in a NUL and `stat` is writable storage of the type that is filled.
     succeeded(unsafe {
         libc::fstatat(
-            parent,
+            parent.as_raw_fd(),
             name.as_ptr(),
             stat.as_mut_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,
@@ -137,77 +140,6 @@ pub(super) fn copy_mode(from: &File, to: &File) -> io::Result<()> {
 pub(super) fn stored_name(_file: &File, given: &OsStr) -> io::Result<OsString> {
     Ok(given.to_owned())
 }
-
-#[derive(Debug)]
-pub(super) struct Entries(NonNull<libc::DIR>);
-
-impl Entries {
-    pub(super) fn new(directory: &File) -> io::Result<Self> {
-        // A clone would share its position with every other reader of the directory.
-        let own = open(directory, OsStr::new("."), Open::Directory)?.into_raw_fd();
-        // SAFETY: the descriptor is open and nobody else uses it. On success the stream owns it.
-        let stream = unsafe { libc::fdopendir(own) };
-        NonNull::new(stream).map(Self).ok_or_else(|| {
-            let error = io::Error::last_os_error();
-            // SAFETY: the call failed, so the descriptor still belongs to this function.
-            drop(unsafe { File::from_raw_fd(own) });
-            error
-        })
-    }
-
-    pub(super) fn next(&mut self) -> Option<io::Result<Entry>> {
-        loop {
-            // Only `errno` tells an error from the end.
-            // SAFETY: the pointer leads to the `errno` of this thread.
-            unsafe { *errno() = 0 };
-            // SAFETY: the stream is open, and `&mut self` keeps every other reader away.
-            let entry = unsafe { libc::readdir(self.0.as_ptr()) };
-            if entry.is_null() {
-                let error = io::Error::last_os_error();
-                return (error.raw_os_error() != Some(0)).then_some(Err(error));
-            }
-            // SAFETY: the entry stays valid until the next read. Its name ends in a NUL, and may
-            // be shorter than the declared array, so no reference to the whole entry is made.
-            let (name, kind) = unsafe {
-                let name = (&raw const (*entry).d_name).cast::<libc::c_char>();
-                (CStr::from_ptr(name), (&raw const (*entry).d_type).read())
-            };
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let kind = match kind {
-                libc::DT_REG => Kind::File,
-                libc::DT_DIR => Kind::Directory,
-                libc::DT_LNK => Kind::Link,
-                // Not every file system tells.
-                libc::DT_UNKNOWN => {
-                    // SAFETY: the stream is open, and it keeps its descriptor.
-                    let directory = unsafe { libc::dirfd(self.0.as_ptr()) };
-                    match kind_at(directory, name) {
-                        Ok(kind) => kind,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                        Err(error) => return Some(Err(error)),
-                    }
-                }
-                _ => Kind::Other,
-            };
-            let name = OsStr::from_bytes(name.to_bytes()).to_owned();
-            return Some(Ok(Entry { name, kind }));
-        }
-    }
-}
-
-impl Drop for Entries {
-    fn drop(&mut self) {
-        // SAFETY: the stream is open and nobody uses it any more. This also closes its descriptor.
-        unsafe { libc::closedir(self.0.as_ptr()) };
-    }
-}
-
-#[cfg(target_os = "linux")]
-use libc::__errno_location as errno;
-#[cfg(target_os = "macos")]
-use libc::__error as errno;
 
 pub(super) fn id(file: &File) -> io::Result<DirectoryId> {
     let info = file.metadata()?;

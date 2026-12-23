@@ -1,176 +1,167 @@
-use super::text::{is_binary, lossy, shown, whole_end, with_notes};
-use super::{Call, MAX_OUTPUT, Stop, Workspace, file_path};
-use byok_platform::directory::Kind;
+use super::files::Failure;
+use super::text::{Decoder, Limit, MAX_BYTES, MAX_LINES, head, size};
+use super::{Answer, Call, MAX_FILE, Session, Stop, image};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::io::{self, BufRead, BufReader};
-
-const MAX_LINES: usize = 2000;
-
-pub(super) fn about() -> (String, Value, &'static [&'static str]) {
-    (
-        format!(
-            "Read a text file in the workspace. Returns at most {MAX_LINES} lines or {} KB, \
-             whichever comes first, and says where to go on. A binary file is refused. Links are \
-             not followed.",
-            MAX_OUTPUT / 1024
-        ),
-        json!({
-            "path": { "type": "string", "description": "Relative to the workspace." },
-            "offset": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "The first line to return, counted from 1.",
-            },
-            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LINES },
-        }),
-        &["path"],
-    )
-}
+use std::fs::File;
+use std::io::{self, ErrorKind, Read as _};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Read {
     path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<f64>,
+    #[serde(default)]
+    limit: Option<f64>,
 }
 
-/// What was taken of a file, and where that stopped.
-struct Taken {
-    bytes: Vec<u8>,
-    /// The number of the line after the last whole one.
-    next: usize,
-    /// The first line alone is longer than the output may be.
-    cut: bool,
-    more: bool,
-}
-
-/// `None` if the part that was looked at shows that the file is binary.
-fn take(
-    mut file: impl BufRead,
-    first: usize,
-    limit: usize,
-    stop: &Stop,
-) -> io::Result<Option<Taken>> {
-    let mut taken = Taken {
-        bytes: Vec::new(),
-        next: 1,
-        cut: false,
-        more: false,
-    };
-    // Where the line starts that is not complete yet.
-    let mut line = 0;
-    while stop.why().is_none() {
-        let part = file.fill_buf()?;
-        let ends = part.iter().position(|&byte| byte == b'\n');
-        let part = &part[..ends.map_or(part.len(), |at| at + 1)];
-        if part.is_empty() {
-            break;
-        }
-        if is_binary(part) {
-            return Ok(None);
-        }
-        if taken.next >= first {
-            if taken.next == first + limit {
-                taken.more = true;
-                break;
-            }
-            let room = MAX_OUTPUT - taken.bytes.len();
-            if part.len() > room {
-                taken.more = true;
-                if taken.next == first {
-                    taken.cut = true;
-                    taken.bytes.extend_from_slice(&part[..room]);
-                    taken.bytes.truncate(whole_end(&taken.bytes).len());
-                } else {
-                    taken.bytes.truncate(line);
-                }
-                break;
-            }
-            taken.bytes.extend_from_slice(part);
-        }
-        let length = part.len();
-        file.consume(length);
-        if ends.is_some() {
-            taken.next += 1;
-            line = taken.bytes.len();
-        }
-    }
-    // The last line may have no end.
-    if !taken.more && taken.bytes.len() > line {
-        taken.next += 1;
-    }
-    Ok(Some(taken))
-}
+/// As much of a file as decides its type.
+const SNIFF: u64 = 4100;
 
 impl Call for Read {
-    fn run(self: Box<Self>, workspace: &Workspace, stop: &Stop) -> Result<String, String> {
-        let path = file_path(&self.path)?;
-        let (first, limit) = (self.offset.unwrap_or(1), self.limit.unwrap_or(MAX_LINES));
-        if first == 0 || !(1..=MAX_LINES).contains(&limit) {
-            return Err(format!(
-                "`offset` counts from 1, and `limit` is 1 to {MAX_LINES}."
-            ));
-        }
-        let explain = |error| workspace.explain(&path, Kind::File, &error);
-        let file = workspace.root.open_file(&path).map_err(explain)?;
-        let Some(taken) = take(BufReader::new(file), first, limit, stop).map_err(explain)? else {
-            return Err(format!(
-                "`{}` is a binary file. Use run_command to look into it.",
-                shown(&path)
-            ));
+    fn run(self: Box<Self>, session: &Session, stop: &Stop) -> Result<Answer, String> {
+        let path = session.files.resolve(&self.path)?;
+        let failed = |error: Failure| {
+            let is_directory = error.is(ErrorKind::IsADirectory);
+            let (operation, path) = if is_directory {
+                ("read", None)
+            } else {
+                ("access", Some(&*path))
+            };
+            error.text("read", &self.path, operation, path)
         };
-        stop.check()?;
-
-        let mut notes = Vec::new();
-        if taken.bytes.is_empty() {
-            if first > 1 {
-                return Err(format!("The file ends before line {first}."));
-            }
-            notes.push("The file is empty.".into());
+        let broken = |error: io::Error| Failure::from(error).text("read", &self.path, "read", None);
+        let mut file = session.files.open(&path).map_err(failed)?;
+        // What is added while it is read does not count, or a file that grows would not end. Some
+        // files, as those in /proc, do not tell their length.
+        let length = file.metadata().map_err(broken)?.len();
+        let length = if length == 0 { u64::MAX } else { length };
+        let mut start = Vec::new();
+        file.by_ref()
+            .take(SNIFF.min(length))
+            .read_to_end(&mut start)
+            .map_err(broken)?;
+        let rest = file.take(length - start.len() as u64);
+        if let Some(kind) = image::kind(&start) {
+            let mut bytes = start;
+            rest.take(MAX_FILE as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(broken)?;
+            return image::answer(&bytes, kind, stop);
         }
-        if taken.cut {
-            notes.push(format!(
-                "Line {first} is longer than {} KB, and this is its start. Use run_command to see \
-                 the rest. The next line is offset={}.",
-                MAX_OUTPUT / 1024,
-                first + 1
-            ));
-        } else if taken.more {
-            notes.push(format!(
-                "Lines {first} to {}. The file goes on. Continue with offset={}.",
-                taken.next - 1,
-                taken.next
-            ));
-        }
-        if std::str::from_utf8(&taken.bytes).is_err() {
-            notes.push(
-                "Some bytes are not UTF-8 and are shown as U+FFFD. edit_file refuses this file."
-                    .into(),
-            );
-        }
-        Ok(with_notes(lossy(&taken.bytes), &notes))
+        let first = whole(self.offset.unwrap_or_default() - 1.0);
+        let limit = self.limit.filter(|limit| *limit >= 0.0).map(whole);
+        let lines = Lines::read(&start, rest, first, limit, stop, &broken)?;
+        self.answer(&lines, first, limit).map(Answer::from)
     }
 }
 
-#[test]
-fn a_part_of_a_file_says_where_to_go_on() {
-    let take = |text: &str, first, limit| {
-        let taken = take(text.as_bytes(), first, limit, &Stop::default());
-        let taken = taken.unwrap().unwrap();
-        let text = String::from_utf8(taken.bytes).unwrap();
-        (text, taken.next, taken.more, taken.cut)
-    };
-    let part = |text: &str, next, more| (text.to_owned(), next, more, false);
-    assert_eq!(take("a\nb\nc", 1, 9), part("a\nb\nc", 4, false));
-    assert_eq!(take("a\nb\nc", 2, 1), part("b\n", 3, true));
-    assert_eq!(take("a\nb\n", 2, 1), part("b\n", 3, false));
-    assert_eq!(take("a\nb\n", 3, 1), part("", 3, false));
+/// A negative number is 0, and a fraction is cut off.
+fn whole(number: f64) -> usize {
+    number as usize
+}
 
-    let long = "é".repeat(MAX_OUTPUT);
-    let (text, next, more, cut) = take(&format!("{long}\nb"), 1, 9);
-    assert!(text.len() == MAX_OUTPUT && more && cut);
-    assert_eq!(next, 1);
-    assert_eq!(take(&format!("a\n{long}\nb"), 1, 9), part("a\n", 2, true));
+impl Read {
+    fn answer(&self, lines: &Lines, first: usize, limit: Option<usize>) -> Result<String, String> {
+        let total = lines.total;
+        if first >= total {
+            let offset = self.offset.unwrap_or_default();
+            return Err(format!(
+                "Offset {offset} is beyond end of file ({total} lines total)"
+            ));
+        }
+        let cut = head(&lines.text);
+        let (shown, last) = (first + 1, first + cut.lines);
+        let most = size(MAX_BYTES);
+        if cut.broken {
+            return Ok(format!(
+                "[Line {shown} is {}, exceeds {most} limit. Use bash: sed -n '{shown}p' {} | \
+                 head -c {MAX_BYTES}]",
+                size(lines.first_bytes),
+                self.path
+            ));
+        }
+        let note = match cut.by {
+            Some(by) => {
+                let by = match by {
+                    Limit::Lines => String::new(),
+                    Limit::Bytes => format!(" ({most} limit)"),
+                };
+                format!(
+                    "Showing lines {shown}-{last} of {total}{by}. Use offset={} to continue.",
+                    last + 1
+                )
+            }
+            None => match limit.map(|limit| first.saturating_add(limit)) {
+                Some(end) if end < total => format!(
+                    "{} more lines in file. Use offset={} to continue.",
+                    total - end,
+                    end + 1
+                ),
+                _ => return Ok(cut.text.into()),
+            },
+        };
+        Ok(format!("{}\n\n[{note}]", cut.text))
+    }
+}
+
+/// The wanted lines of a file. No more of them is held than can be shown.
+#[derive(Default)]
+struct Lines {
+    /// One line more than what can be shown, so that [`head`] sees that there is more.
+    text: String,
+    /// How many of the wanted lines `text` has.
+    held: usize,
+    first_bytes: usize,
+    /// How many lines the file has, with the empty one after the last end of a line.
+    total: usize,
+}
+
+impl Lines {
+    fn read(
+        start: &[u8],
+        mut rest: io::Take<File>,
+        first: usize,
+        limit: Option<usize>,
+        stop: &Stop,
+        broken: &dyn Fn(io::Error) -> String,
+    ) -> Result<Self, String> {
+        let end = limit.map_or(usize::MAX, |limit| first.saturating_add(limit));
+        let mut lines = Self::default();
+        let mut decoder = Decoder::default();
+        lines.add(&decoder.push(start), first, end);
+        let mut piece = vec![0; 64 * 1024];
+        loop {
+            stop.check()?;
+            match rest.read(&mut piece) {
+                Ok(0) => break,
+                Ok(length) => lines.add(&decoder.push(&piece[..length]), first, end),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(broken(error)),
+            }
+        }
+        lines.add(decoder.finish(), first, end);
+        lines.total += 1;
+        Ok(lines)
+    }
+
+    /// `total` is the number of the line that `text` goes on with.
+    fn add(&mut self, text: &str, first: usize, end: usize) {
+        for part in text.split_inclusive('\n') {
+            let line = part.strip_suffix('\n').unwrap_or(part);
+            if (first..end).contains(&self.total) {
+                if self.total == first {
+                    self.first_bytes += line.len();
+                }
+                if self.held <= MAX_LINES && self.text.len() <= MAX_BYTES {
+                    // The end of the last wanted line does not belong to it.
+                    let last = self.total + 1 == end;
+                    self.text.push_str(if last { line } else { part });
+                }
+            }
+            if line.len() < part.len() {
+                self.held += usize::from((first..end).contains(&self.total));
+                self.total += 1;
+            }
+        }
+    }
 }

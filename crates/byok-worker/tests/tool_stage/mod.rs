@@ -16,7 +16,7 @@ const ROLE: &str = "TOOL_ROLE";
 
 pub fn launch(stage: &Stage) -> Launch {
     let mut launch = stage.launch();
-    for name in ["PATH", "SystemRoot", "PATHEXT", "PSModulePath"] {
+    for name in ["PATH", "SystemRoot", "ProgramFiles"] {
         if let Some(value) = std::env::var_os(name) {
             launch.env.insert(name.into(), value);
         }
@@ -28,11 +28,7 @@ pub fn launch(stage: &Stage) -> Launch {
 pub fn run_actor(role: &str) -> String {
     let program = std::env::current_exe().unwrap();
     let program = program.to_str().unwrap();
-    if cfg!(windows) {
-        format!("$env:{ROLE} = '{role}'\n& '{program}' actor --exact --nocapture")
-    } else {
-        format!("{ROLE}={role} '{program}' actor --exact --nocapture")
-    }
+    format!("{ROLE}={role} '{program}' actor --exact --nocapture")
 }
 
 pub fn start(role: &str) -> Command {
@@ -59,11 +55,11 @@ pub fn enter() {
         // Calls the tool in a process that the test can kill.
         "caller" => {
             let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-            let tools = Tools::open(&launch(&stage), trees).unwrap();
+            let tools = Tools::open(&launch(&stage), trees, None).unwrap();
             stage.appear(&role);
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let arguments = json!({ "command": run_actor("parent"), "timeout_seconds": 600 });
-            runtime.block_on(tools.call("run_command", arguments, std::future::pending()));
+            let arguments = json!({ "command": run_actor("parent") });
+            runtime.block_on(tools.call("bash", arguments, std::future::pending()));
         }
         "parent" | "starter" => {
             stage.appear(&role);

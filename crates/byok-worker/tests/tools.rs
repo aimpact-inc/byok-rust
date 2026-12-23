@@ -3,27 +3,20 @@
 mod stage;
 mod tool_stage;
 
+use async_trait::async_trait;
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{McpServer, ProviderKey};
-use byok_worker::tools::{Answer, Tools, definitions};
+use byok_runtime::{McpServer, ProviderKey, ToolCall, ToolGate, Verdict};
+use byok_worker::tools::{Answer, ScopeRoot, Tools, definitions};
 use serde_json::{Value, json};
 use stage::Stage;
 use std::fs;
 use std::future::{Future, pending};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tool_stage::{launch, run_actor};
-
-const FILE_TOOLS: [&str; 5] = [
-    "read_file",
-    "write_file",
-    "edit_file",
-    "list_files",
-    "search_files",
-];
 
 struct Scene {
     stage: Stage,
@@ -31,11 +24,38 @@ struct Scene {
     _directory: tempfile::TempDir,
 }
 
+#[derive(Debug)]
+struct Asked;
+
+#[async_trait]
+impl ToolGate for Asked {
+    async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        Verdict::Allow
+    }
+}
+
 fn scene() -> Scene {
+    scene_with(None)
+}
+
+/// The paths of the scope are on the stage, with whether they can be written.
+fn scene_with(scope: Option<&[(&str, bool)]>) -> Scene {
     let directory = tempfile::tempdir().unwrap();
     let stage = Stage(directory.path().to_owned());
+    let mut launch = launch(&stage);
+    launch.env.insert("HOME".into(), stage.0.clone().into());
+    fs::create_dir(stage.path("out")).unwrap();
+    let root = |(path, writable): &(&str, bool)| ScopeRoot {
+        path: stage.path(path),
+        writable: *writable,
+    };
+    let scope: Option<Vec<_>> = scope.map(|roots| roots.iter().map(root).collect());
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-    let tools = Tools::open(&launch(&stage), trees).unwrap();
+    if scope.is_some() {
+        assert!(Tools::open(&launch, trees.clone(), scope.clone()).is_err());
+        launch.tool_gate = Some(Arc::new(Asked));
+    }
+    let tools = Tools::open(&launch, trees, scope).unwrap();
     Scene {
         stage,
         tools: Arc::new(tools),
@@ -44,7 +64,7 @@ fn scene() -> Scene {
 }
 
 impl Scene {
-    fn path(&self, name: &str) -> std::path::PathBuf {
+    fn path(&self, name: &str) -> PathBuf {
         self.stage.path("workspace").join(name)
     }
 
@@ -68,16 +88,11 @@ impl Scene {
     fn start(
         &self,
         cancelled: impl Future<Output = ()> + Send + 'static,
-        more: Value,
+        timeout: Option<u64>,
     ) -> tokio::task::JoinHandle<Answer> {
         let tools = self.tools.clone();
-        let mut arguments = json!({ "command": run_actor("parent") });
-        arguments
-            .as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        let call =
-            tokio::spawn(async move { tools.call("run_command", arguments, cancelled).await });
+        let arguments = json!({ "command": run_actor("parent"), "timeout": timeout });
+        let call = tokio::spawn(async move { tools.call("bash", arguments, cancelled).await });
         self.stage
             .until("the child is up", || self.stage.is_up("child"));
         assert!(!self.stage.is_dead("parent") && !self.stage.is_dead("child"));
@@ -97,11 +112,10 @@ impl Scene {
 /// Arguments that use `path` with a file tool.
 fn with_path(tool: &str, path: &str) -> Value {
     match tool {
-        "write_file" => json!({ "path": path, "content": "changed" }),
-        "edit_file" => {
-            json!({ "path": path, "edits": [{ "old_text": "secret", "new_text": "changed" }] })
+        "write" => json!({ "path": path, "content": "changed" }),
+        "edit" => {
+            json!({ "path": path, "edits": [{ "oldText": "secret", "newText": "changed" }] })
         }
-        "search_files" => json!({ "path": path, "pattern": "." }),
         _ => json!({ "path": path }),
     }
 }
@@ -117,83 +131,153 @@ fn link(to: &Path, at: &Path) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn every_schema_says_what_its_tool_takes() {
-    let scene = scene();
-    for tool in definitions() {
-        // What pi-runtime accepts.
-        assert!(tool.description.len() <= 8 * 1024);
-        let mut arguments = json!({});
-        for (name, property) in tool.input_schema["properties"].as_object().unwrap() {
-            arguments[name] = match property["type"].as_str().unwrap() {
-                "string" => json!("x"),
-                "boolean" => json!(true),
-                "integer" => property["maximum"].as_u64().unwrap_or(1).into(),
-                "array" => json!([{ "old_text": "x", "new_text": "y" }]),
-                other => panic!("{other}"),
-            };
-        }
-        let answer = scene.call(tool.name, arguments.clone()).await;
-        assert!(!answer.text.contains("arguments"), "{}", answer.text);
-        arguments["other"] = json!(1);
-        let text = scene.failed(tool.name, arguments).await;
-        assert!(text.contains("unknown field `other`"), "{text}");
+/// The bytes of a file in `cases.json`.
+fn contents(file: &Value) -> Vec<u8> {
+    if let Some(text) = file.as_str() {
+        return text.into();
     }
+    if let Some(piece) = file["repeat"].as_str() {
+        return piece
+            .repeat(file["times"].as_u64().unwrap() as usize)
+            .into();
+    }
+    let hex = file["hex"].as_str().unwrap();
+    let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+    let mut bytes: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+    bytes.resize(
+        bytes.len() + file["zeros"].as_u64().unwrap_or(0) as usize,
+        0,
+    );
+    bytes
+}
+
+/// As the generator writes a text.
+fn short(text: &str) -> Value {
+    let count = text.chars().count();
+    if count <= 1000 {
+        return text.into();
+    }
+    json!({
+        "bytes": text.len(),
+        "start": text.chars().take(200).collect::<String>(),
+        "end": text.chars().skip(count - 300).collect::<String>(),
+    })
+}
+
+/// The arguments are shown in the order of the model there, and in that of the alphabet here.
+fn sorted(text: &Value) -> Value {
+    let parts = text.as_str().and_then(|text| {
+        let (before, arguments) = text.split_once("Received arguments:\n")?;
+        Some(json!([
+            before,
+            serde_json::from_str::<Value>(arguments).ok()?
+        ]))
+    });
+    parts.unwrap_or_else(|| text.clone())
+}
+
+/// See `pi_golden/README.md`.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_answer_is_the_one_of_pi() {
+    let golden: Value = serde_json::from_str(include_str!("pi_golden/cases.json")).unwrap();
+    let mut different = Vec::new();
+    for case in golden["cases"].as_array().unwrap() {
+        if cfg!(windows) && case["only"] == "unix" {
+            continue;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let stage = Stage(directory.path().canonicalize().unwrap());
+        // Not every program takes the `\\?\` that Windows puts in front.
+        let place = stage.0.to_str().unwrap().replace(r"\\?\", "");
+        let stage = Stage(place.clone().into());
+        for directory in ["work", "out"] {
+            fs::create_dir(stage.path(directory)).unwrap();
+        }
+        for (path, file) in case["files"].as_object().unwrap() {
+            let path = stage.path(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents(file)).unwrap();
+        }
+        let mut launch = launch(&stage);
+        launch.cwd = stage.path("work");
+        launch.env.insert("HOME".into(), place.clone().into());
+        launch.env.insert("LC_ALL".into(), "C".into());
+        let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
+        let tools = Tools::open(&launch, trees, None).unwrap();
+        let mut arguments = case["arguments"].clone();
+        if let Some(Value::String(path)) = arguments.get_mut("path") {
+            *path = path.replace("{stage}", &place);
+        }
+        let name = case["tool"].as_str().unwrap();
+        let answer = tools.call(name, arguments, pending()).await;
+
+        let text = answer.text.replace(&place, "{stage}");
+        let text = if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        };
+        let text = text.replace("{stage}/scratch/pi-bash-0.log", "{saved}");
+        let mut found = json!({ "failed": answer.failed, "text": sorted(&short(&text)) });
+        let mut expected = json!({ "failed": case["failed"], "text": sorted(&case["text"]) });
+        if let Some(image) = &answer.image {
+            found["image"] = image.mime_type.into();
+        }
+        if let Some(image) = case.get("image") {
+            expected["image"] = image.clone();
+        }
+        for (path, content) in case["after"].as_object().into_iter().flatten() {
+            expected["after"] = content.clone();
+            found["after"] = fs::read_to_string(stage.path(path)).ok().into();
+        }
+        if found != expected {
+            let arguments = &case["arguments"];
+            different.push(format!(
+                "{name} {arguments}\n  found    {found}\n  expected {expected}"
+            ));
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_definitions_do_not_depend_on_the_session() {
+    let describe = || format!("{:?}", definitions());
     let first = scene();
-    let before = serde_json::to_vec(&describe()).unwrap();
-    first
-        .ok("write_file", json!({ "path": "a", "content": "a" }))
-        .await;
-    let second = scene();
-    let after = serde_json::to_string(&describe()).unwrap();
-    assert_eq!(before, after.as_bytes());
+    let before = describe();
+    let write = json!({ "path": "a", "content": "a" });
+    first.ok("write", write).await;
+    let second = scene_with(Some(&[("workspace", true)]));
+    assert_eq!(before, describe());
     for scene in [&first, &second] {
-        assert!(!after.contains(scene.stage.0.file_name().unwrap().to_str().unwrap()));
+        assert!(!before.contains(scene.stage.0.file_name().unwrap().to_str().unwrap()));
     }
-}
-
-fn describe() -> Vec<Value> {
-    definitions()
-        .into_iter()
-        .map(|tool| json!([tool.name, tool.description, tool.input_schema]))
-        .collect()
 }
 
 /// A reader sees the old file or the new one, and never a part of either.
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_run_side_by_side_and_next_to_a_change() {
     let readers: Vec<_> = definitions()
-        .into_iter()
+        .iter()
         .filter(|tool| tool.reads_only)
-        .map(|tool| tool.name)
         .collect();
-    assert_eq!(readers, ["read_file", "list_files", "search_files"]);
+    assert!(readers.len() == 1 && readers[0].name == "read");
     let scene = Arc::new(scene());
     let contents = ["a", "b"].map(|letter| format!("{}\n", letter.repeat(400)).repeat(100));
     let write = |content: &str| json!({ "path": "d/note", "content": content });
-    scene.ok("write_file", write(&contents[0])).await;
+    scene.ok("write", write(&contents[0])).await;
     let mut reads = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let (scene, contents) = (scene.clone(), contents.clone());
         reads.spawn(async move {
             for _ in 0..20 {
-                let text = scene.ok("read_file", json!({ "path": "d/note" })).await;
+                let text = scene.ok("read", json!({ "path": "d/note" })).await;
                 assert!(contents.contains(&text));
-                let text = scene.ok("list_files", json!({ "pattern": "note" })).await;
-                assert_eq!(text, "d/note\n");
-                let search = json!({ "pattern": "^(a+|b+)$", "files": "note", "limit": 100 });
-                let text = scene.ok("search_files", search).await;
-                let letters = ["a", "b"].map(|letter| text.contains(&letter.repeat(400)));
-                assert!(letters[0] != letters[1] && text.lines().count() == 100);
             }
         });
     }
     for number in 0..20 {
-        scene.ok("write_file", write(&contents[number % 2])).await;
+        scene.ok("write", write(&contents[number % 2])).await;
     }
     while let Some(read) = reads.join_next().await {
         read.unwrap();
@@ -201,54 +285,102 @@ async fn reads_run_side_by_side_and_next_to_a_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_path_leads_out_of_the_workspace() {
+async fn without_a_scope_every_path_can_be_used_also_through_a_link() {
     let scene = scene();
-    let outside = scene.stage.path("outside");
-    fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("note"), "secret").unwrap();
-    fs::create_dir(scene.path("sub")).unwrap();
-    link(&outside, &scene.path("directory-link"));
-    link(&outside.join("note"), &scene.path("file-link"));
-    let absolute = outside.join("note").to_str().unwrap().to_owned();
-    let mut paths = vec![
-        "../outside/note",
-        "sub/../../outside/note",
-        "sub/..",
-        "~/note",
-        &absolute,
+    let note = scene.stage.path("out/note");
+    link(&scene.stage.path("out"), &scene.path("directory-link"));
+    link(&note, &scene.path("file-link"));
+    let absolute = note.to_str().unwrap().to_owned();
+    for path in [
+        &*absolute,
+        "../out/note",
         "directory-link/note",
-        "directory-link/new/note",
-        "directory-link",
         "file-link",
-    ];
-    if cfg!(windows) {
-        paths.extend(["C:note", r"\note", r"..\outside\note", r"\\host\share\note"]);
-    }
-    for path in paths {
-        for tool in FILE_TOOLS {
-            let text = scene.failed(tool, with_path(tool, path)).await;
-            assert!(!text.contains("secret"), "{tool} {path}: {text}");
+        "~/out/note",
+    ] {
+        fs::write(&note, "secret").unwrap();
+        assert_eq!(scene.ok("read", with_path("read", path)).await, "secret");
+        for tool in ["edit", "write"] {
+            scene.ok(tool, with_path(tool, path)).await;
+            assert_eq!(fs::read(&note).unwrap(), b"changed", "{tool} {path}");
+            fs::write(&note, "secret").unwrap();
         }
     }
-    // A walk shows a link and does not enter it.
-    let found = scene
-        .ok("search_files", json!({ "pattern": "secret" }))
-        .await;
-    assert_eq!(found, "[No line matches.]");
-    let found = scene.ok("list_files", json!({ "pattern": "**" })).await;
-    assert_eq!(found, "directory-link (link)\nfile-link (link)\n");
+    assert!(scene.path("file-link").is_symlink());
+    fs::remove_file(&note).unwrap();
+    let text = scene.failed("write", with_path("write", "file-link")).await;
+    assert!(text.contains("ENOENT") && !note.exists(), "{text}");
+}
 
-    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
-    assert_eq!(fs::read(outside.join("note")).unwrap(), b"secret");
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_keeps_the_file_tools_inside() {
+    let scene = scene_with(Some(&[("workspace", true), ("out", false)]));
+    let secret = scene.stage.path("private");
+    fs::create_dir(&secret).unwrap();
+    // Its name begins like that of a root.
+    fs::create_dir(scene.stage.path("workspace-2")).unwrap();
+    for path in [
+        "private/note",
+        "workspace-2/note",
+        "out/note",
+        "workspace/note",
+    ] {
+        fs::write(scene.stage.path(path), "secret").unwrap();
+    }
+    link(&secret, &scene.path("directory-link"));
+    link(&secret.join("note"), &scene.path("file-link"));
+    // It leads to a place inside, but what it leads to can change.
+    link(&scene.path("note"), &scene.path("inner-link"));
+    let absolute = secret.join("note").to_str().unwrap().to_owned();
+    let outside = [
+        (&*absolute, "outside_scope"),
+        ("../private/note", "outside_scope"),
+        ("../private/new/note", "outside_scope"),
+        ("../workspace-2/note", "outside_scope"),
+        ("~/private/note", "outside_scope"),
+        ("directory-link/note", "symlink"),
+        ("directory-link/new/note", "symlink"),
+        ("file-link", "symlink"),
+        ("inner-link", "symlink"),
+    ];
+    for (path, reason) in outside {
+        for tool in ["read", "edit", "write"] {
+            let text = scene.failed(tool, with_path(tool, path)).await;
+            let denied = text.starts_with("file_scope_denied: ") && text.contains(reason);
+            assert!(denied, "{tool} {path}: {text}");
+        }
+    }
+    let inside = scene.path("note").to_str().unwrap().to_owned();
+    for path in ["../out/note", "note", &inside] {
+        assert_eq!(scene.ok("read", with_path("read", path)).await, "secret");
+    }
+    for tool in ["edit", "write"] {
+        let text = scene.failed(tool, with_path(tool, "../out/note")).await;
+        assert!(text.contains("read_only"), "{text}");
+    }
+    scene.ok("edit", with_path("edit", "note")).await;
+    scene.ok("write", with_path("write", "new/deep/note")).await;
+    assert_eq!(fs::read(scene.path("note")).unwrap(), b"changed");
+    assert_eq!(fs::read(scene.path("new/deep/note")).unwrap(), b"changed");
+    for path in ["private", "out", "workspace-2"] {
+        let directory = scene.stage.path(path);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(fs::read(directory.join("note")).unwrap(), b"secret");
+    }
+    // What was too long for an answer can be read where the answer says.
+    let command = json!({ "command": "printf 'x\\n%.0s' {1..2001}" });
+    let text = scene.ok("bash", command).await;
+    let (_, saved) = text.split_once("Full output: ").unwrap();
+    let saved = json!({ "path": saved.trim_end_matches(']'), "offset": 2001 });
+    assert_eq!(scene.ok("read", saved).await, "x\n");
 }
 
 /// The link takes the place of the directory again and again while the tools use it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_is_swapped_in_during_a_call_leads_nowhere() {
-    let scene = scene();
-    let outside = scene.stage.path("outside");
-    fs::create_dir(&outside).unwrap();
+    let scene = scene_with(Some(&[("workspace", true)]));
+    let outside = scene.stage.path("out");
     fs::write(outside.join("note"), "secret").unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let swapping = std::thread::spawn({
@@ -270,23 +402,13 @@ async fn a_link_that_is_swapped_in_during_a_call_leads_nowhere() {
 
     let deadline = Instant::now() + stage::LONG;
     // How often each tool found the directory, and how often it did not.
-    let mut counts = [[0; 2]; 3];
+    let mut counts = [[0; 2]; 2];
     while counts.iter().flatten().any(|count| *count < 20) {
         assert!(Instant::now() < deadline, "{counts:?}");
-        // The walk starts above the link.
-        for (tool, path, counts) in [
-            ("write_file", "d/note"),
-            ("read_file", "d/note"),
-            ("search_files", "."),
-        ]
-        .into_iter()
-        .zip(&mut counts)
-        .map(|((tool, path), counts)| (tool, path, counts))
-        {
-            let answer = scene.call(tool, with_path(tool, path)).await;
+        for (tool, counts) in ["write", "read"].into_iter().zip(&mut counts) {
+            let answer = scene.call(tool, with_path(tool, "d/note")).await;
             assert!(!answer.text.contains("secret"), "{tool}: {}", answer.text);
-            let missed = answer.failed || answer.text.contains("No line matches");
-            counts[usize::from(missed)] += 1;
+            counts[usize::from(answer.failed)] += 1;
         }
     }
     done.store(true, Ordering::Relaxed);
@@ -295,94 +417,15 @@ async fn a_link_that_is_swapped_in_during_a_call_leads_nowhere() {
     assert_eq!(fs::read(outside.join("note")).unwrap(), b"secret");
 }
 
+/// Pi would write U+FFFD in the place of every byte that it cannot read.
 #[tokio::test(flavor = "multi_thread")]
-async fn files_can_be_written_changed_and_found() {
+async fn a_file_that_is_not_utf8_is_not_edited() {
     let scene = scene();
-    let path = "./src/deep/a.txt";
-    let text = scene
-        .ok(
-            "write_file",
-            json!({ "path": path, "content": "one\ntwo\nthree\n" }),
-        )
-        .await;
-    assert_eq!(text, "Created `src/deep/a.txt` with 14 bytes.");
-    let edits = json!({ "path": path, "edits": [{ "old_text": "two", "new_text": "zwei" }] });
-    let text = scene.ok("edit_file", edits.clone()).await;
-    assert_eq!(text, "Changed `src/deep/a.txt` at line 2.");
-    let text = scene.failed("edit_file", edits).await;
-    assert!(text.contains("not in the file") && text.ends_with("Nothing was changed."));
-    let text = scene
-        .ok(
-            "read_file",
-            json!({ "path": path, "offset": 2, "limit": 1 }),
-        )
-        .await;
-    assert_eq!(
-        text,
-        "zwei\n\n[Lines 2 to 2. The file goes on. Continue with offset=3.]"
-    );
-
-    fs::write(scene.path("b.txt"), "Zwei\n").unwrap();
-    fs::create_dir(scene.path(".git")).unwrap();
-    fs::write(scene.path(".git/c.txt"), "zwei\n").unwrap();
-    let text = scene.ok("list_files", json!({})).await;
-    assert_eq!(text, ".git/\nb.txt\nsrc/\n");
-    let text = scene.ok("list_files", json!({ "pattern": "*.txt" })).await;
-    assert_eq!(text, "b.txt\nsrc/deep/a.txt\n");
-    let text = scene
-        .ok("search_files", json!({ "pattern": "^zw.i$" }))
-        .await;
-    assert_eq!(text, "src/deep/a.txt:2:zwei\n");
-    let all = json!({ "pattern": "zwei", "ignore_case": true, "limit": 1 });
-    let text = scene.ok("search_files", all).await;
-    assert!(
-        text.starts_with("b.txt:1:Zwei\n\n[There is more."),
-        "{text}"
-    );
-
-    for (tool, path, why) in [
-        ("read_file", "src/gone/a.txt", "`src/gone` does not exist."),
-        ("read_file", "src", "`src` is a directory, not a file."),
-        ("read_file", "", "names no file"),
-        (
-            "write_file",
-            "b.txt/c",
-            "`b.txt` is a file, not a directory.",
-        ),
-        ("write_file", "src", "`src` is a directory, not a file."),
-        ("list_files", "b.txt", "`b.txt` is a file, not a directory."),
-        ("search_files", "gone", "`gone` does not exist."),
-    ] {
-        let text = scene.failed(tool, with_path(tool, path)).await;
-        assert!(text.contains(why), "{tool} {path}: {text}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_is_no_text_is_told_and_never_changed() {
-    let scene = scene();
-    let files: [(&str, &[u8]); 2] = [("binary", b"secret\0"), ("latin", b"secret \xe9\n")];
-    for (name, bytes) in files {
-        fs::write(scene.path(name), bytes).unwrap();
-        scene
-            .failed("edit_file", with_path("edit_file", name))
-            .await;
-        assert_eq!(fs::read(scene.path(name)).unwrap(), bytes);
-    }
-    let text = scene.failed("read_file", json!({ "path": "binary" })).await;
-    assert!(text.contains("binary file"), "{text}");
-    let text = scene.ok("read_file", json!({ "path": "latin" })).await;
-    assert!(
-        text.starts_with("secret \u{fffd}\n\n[Some bytes are not UTF-8"),
-        "{text}"
-    );
-    let text = scene
-        .ok("search_files", json!({ "pattern": "secret" }))
-        .await;
-    assert_eq!(
-        text,
-        "latin:1:secret \u{fffd}\n\n[Files left out: 1 binary.]"
-    );
+    let bytes = b"secret \xe9\n";
+    fs::write(scene.path("latin"), bytes).unwrap();
+    let text = scene.failed("edit", with_path("edit", "latin")).await;
+    assert!(text.contains("not UTF-8"), "{text}");
+    assert_eq!(fs::read(scene.path("latin")).unwrap(), bytes);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -405,9 +448,9 @@ async fn a_command_gets_the_environment_of_the_launch_without_a_key() {
         launch.env.insert(name.into(), value.into());
     }
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-    let tools = Tools::open(&launch, trees).unwrap();
+    let tools = Tools::open(&launch, trees, None).unwrap();
     let arguments = json!({ "command": run_actor("starter") });
-    let answer = tools.call("run_command", arguments, pending()).await;
+    let answer = tools.call("bash", arguments, pending()).await;
     assert!(!answer.failed, "{}", answer.text);
     let env = fs::read_to_string(stage.path("starter.env")).unwrap();
     assert!(env.contains("\"KEEP\"=\"kept\""), "{env}");
@@ -423,7 +466,7 @@ async fn a_command_tells_its_output_and_status_and_leaves_nothing_behind() {
     let scene = scene();
     // Its child runs on and holds the output open.
     let text = scene
-        .ok("run_command", json!({ "command": run_actor("starter") }))
+        .ok("bash", json!({ "command": run_actor("starter") }))
         .await;
     assert!(text.contains("the starter is done"), "{text}");
     if cfg!(windows) {
@@ -433,46 +476,29 @@ async fn a_command_tells_its_output_and_status_and_leaves_nothing_behind() {
     }
     assert!(scene.stage.is_dead("child"));
 
-    // It has an input, and that is empty.
-    let command = if cfg!(windows) {
-        "$null = [Console]::In.ReadToEnd(); [Console]::Error.WriteLine('é'); cmd /c 'exit 3'"
-    } else {
-        "cat; echo é >&2; exit 3"
-    };
-    let text = scene.ok("run_command", json!({ "command": command })).await;
-    let status = if cfg!(windows) {
-        "exit code: 3"
-    } else {
-        "exit status: 3"
-    };
-    assert_eq!(
-        text.replace('\r', "").trim_start(),
-        format!("é\n\n[{status}]")
-    );
+    // Windows cuts such a line without a word when it is an argument.
+    let command = format!("printf %s '{}' | wc -c", "x".repeat(20_000));
+    let text = scene.ok("bash", json!({ "command": command })).await;
+    assert_eq!(text.trim(), "20000");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn endless_output_does_not_fill_the_memory_or_hold_up_the_end() {
+async fn endless_output_does_not_hold_up_the_end() {
     let scene = scene();
-    let command = if cfg!(windows) {
-        "while ($true) { 'y' * 1000 }"
-    } else {
-        "yes"
-    };
-    let arguments = json!({ "command": command, "timeout_seconds": 3 });
-    let text = scene.failed("run_command", arguments).await;
-    assert!(text.len() < 60 * 1024 && text.contains("bytes are left out"));
-    assert!(text.contains("[Stopped after 3 seconds"));
+    let text = scene
+        .failed("bash", json!({ "command": "yes", "timeout": 3 }))
+        .await;
+    assert!(text.contains("[Showing lines "), "{text}");
+    assert!(text.ends_with("Command timed out after 3 seconds"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_runs_out_of_time_ends_with_its_tree() {
     let scene = scene();
     // Long enough for the actors to start on a busy machine, or `start` fails.
-    let call = scene.start(pending(), json!({ "timeout_seconds": 30 }));
-    let answer = call.await.unwrap();
+    let answer = scene.start(pending(), Some(30)).await.unwrap();
     scene.assert_gone();
-    assert!(answer.failed && answer.text.contains("Stopped after 30 seconds"));
+    assert!(answer.failed && answer.text.contains("timed out after 30 seconds"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -482,22 +508,22 @@ async fn a_cancelled_command_ends_with_its_tree() {
     let cancelled = async {
         let _ = cancelled.await;
     };
-    let call = scene.start(cancelled, json!({}));
+    let call = scene.start(cancelled, None);
     cancel.send(()).unwrap();
     let answer = call.await.unwrap();
     scene.assert_gone();
-    assert!(answer.failed && answer.text.contains("Cancelled"));
+    assert!(answer.failed && answer.text.ends_with("Command aborted"));
 
     // A call that is cancelled before it starts does nothing.
     let arguments = json!({ "path": "note", "content": "late" });
-    let answer = scene.tools.call("write_file", arguments, async {}).await;
+    let answer = scene.tools.call("write", arguments, async {}).await;
     assert!(answer.failed && !scene.path("note").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     let scene = scene();
-    let call = scene.start(pending(), json!({}));
+    let call = scene.start(pending(), None);
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
@@ -508,16 +534,16 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_ends_every_command_and_refuses_the_next_call() {
     let scene = scene();
-    let call = scene.start(pending(), json!({}));
+    let call = scene.start(pending(), None);
     let start = Instant::now();
     scene.tools.close().await.unwrap();
     scene.assert_gone();
     assert!(start.elapsed() < Duration::from_secs(60));
     assert!(call.await.unwrap().failed);
     let text = scene
-        .failed("write_file", json!({ "path": "note", "content": "late" }))
+        .failed("write", json!({ "path": "note", "content": "late" }))
         .await;
-    assert!(text.contains("closing") && !scene.path("note").exists());
+    assert!(text == "Operation aborted" && !scene.path("note").exists());
     scene.tools.close().await.unwrap();
 }
 

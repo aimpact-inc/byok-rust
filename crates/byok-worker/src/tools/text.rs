@@ -1,107 +1,159 @@
-//! Bytes of files and programs as text for a model.
+//! Text for a model, cut as Pi cuts it.
 
-use std::path::{MAIN_SEPARATOR_STR, Path};
+pub(super) const MAX_LINES: usize = 2000;
+pub(super) const MAX_BYTES: usize = 50 * 1024;
 
-/// A file with a NUL byte is binary, as Git and grep decide it. That includes UTF-16.
-pub(super) fn is_binary(bytes: &[u8]) -> bool {
-    bytes.contains(&0)
-}
+/// Turns bytes into text piece by piece. Every byte that is not UTF-8 becomes U+FFFD.
+#[derive(Default)]
+pub(super) struct Decoder(Vec<u8>);
 
-/// Every byte that is not UTF-8, and every NUL, becomes U+FFFD.
-pub(super) fn lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}")
-}
-
-/// Without a character that is cut off at the end.
-pub(super) fn whole_end(bytes: &[u8]) -> &[u8] {
-    for cut in 1..=bytes.len().min(3) {
-        let at = bytes.len() - cut;
-        let length = match bytes[at] {
-            0x80..=0xbf => continue,
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => 1,
-        };
-        return if length > cut { &bytes[..at] } else { bytes };
+impl Decoder {
+    /// Keeps a character that is not complete for the next piece.
+    pub(super) fn push(&mut self, bytes: &[u8]) -> String {
+        self.0.extend_from_slice(bytes);
+        let mut text = String::with_capacity(self.0.len());
+        let mut rest = self.0.as_slice();
+        while !rest.is_empty() {
+            let Err(error) = std::str::from_utf8(rest).map(|valid| text.push_str(valid)) else {
+                rest = &[];
+                break;
+            };
+            let (valid, broken) = rest.split_at(error.valid_up_to());
+            text.push_str(&String::from_utf8_lossy(valid));
+            rest = broken;
+            let Some(length) = error.error_len() else {
+                break;
+            };
+            text.push(char::REPLACEMENT_CHARACTER);
+            rest = &rest[length..];
+        }
+        self.0 = rest.to_vec();
+        text
     }
-    bytes
-}
 
-/// Without a character whose start is cut off.
-pub(super) fn whole_start(bytes: &[u8]) -> &[u8] {
-    let cut = bytes
-        .iter()
-        .take(3)
-        .take_while(|byte| matches!(byte, 0x80..=0xbf))
-        .count();
-    &bytes[cut..]
-}
-
-/// A path as the tools take it, on one line. A name that is not Unicode cannot be given back.
-pub(super) fn shown(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    let path = path.replace(MAIN_SEPARATOR_STR, "/");
-    path.replace(char::is_control, "\u{fffd}")
-}
-
-/// Lines of results until there are enough.
-pub(super) struct Lines {
-    pub(super) text: String,
-    count: usize,
-    limit: usize,
-    pub(super) full: bool,
-}
-
-impl Lines {
-    pub(super) fn new(limit: usize) -> Self {
-        Self {
-            text: String::new(),
-            count: 0,
-            limit,
-            full: false,
+    pub(super) fn finish(&mut self) -> &'static str {
+        if std::mem::take(&mut self.0).is_empty() {
+            ""
+        } else {
+            "\u{fffd}"
         }
     }
+}
 
-    /// Returns whether it was taken.
-    pub(super) fn push(&mut self, line: &str) -> bool {
-        if self.count == self.limit || self.text.len() + line.len() >= super::MAX_OUTPUT {
-            self.full = true;
-            return false;
-        }
-        self.text.push_str(line);
-        self.text.push('\n');
-        self.count += 1;
-        true
-    }
+/// What JavaScript takes for white space.
+pub(super) fn is_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.count == 0
+pub(super) fn size(bytes: usize) -> String {
+    let kilobytes = bytes as f64 / 1024.0;
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{kilobytes:.1}KB")
+    } else {
+        format!("{:.1}MB", kilobytes / 1024.0)
     }
 }
 
-/// Adds what the model has to know about `text`, apart from it.
-pub(super) fn with_notes(mut text: String, notes: &[String]) -> String {
-    for note in notes {
-        if !text.is_empty() {
-            let line_ends = if text.ends_with('\n') { "\n" } else { "\n\n" };
-            text.push_str(line_ends);
-        }
-        text.push('[');
-        text.push_str(note);
-        text.push(']');
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Limit {
+    Lines,
+    Bytes,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Cut<'a> {
+    pub(super) text: &'a str,
+    pub(super) lines: usize,
+    /// What was reached, or `None` if the text is whole.
+    pub(super) by: Option<Limit>,
+    /// The only line is longer than the limit. It is empty at the start of a text, and its end is
+    /// kept at the end of one.
+    pub(super) broken: bool,
+}
+
+fn whole(text: &str) -> Option<Cut<'_>> {
+    let lines = text.lines().count();
+    (lines <= MAX_LINES && text.len() <= MAX_BYTES).then_some(Cut {
+        text,
+        lines,
+        by: None,
+        broken: false,
+    })
+}
+
+/// The start of a text, in whole lines.
+pub(super) fn head(text: &str) -> Cut<'_> {
+    if let Some(whole) = whole(text) {
+        return whole;
     }
-    text
+    let (mut lines, mut end) = (0, 0);
+    let mut next = 0;
+    let mut by = Limit::Lines;
+    for line in text.split_terminator('\n').take(MAX_LINES) {
+        if next + line.len() > MAX_BYTES {
+            by = Limit::Bytes;
+            break;
+        }
+        lines += 1;
+        end = next + line.len();
+        next = end + 1;
+    }
+    Cut {
+        text: &text[..end],
+        lines,
+        by: Some(by),
+        broken: lines == 0,
+    }
+}
+
+/// The end of a text, in whole lines. If the last line that is not blank does not fit, it is the
+/// end of that line.
+pub(super) fn tail(text: &str) -> Cut<'_> {
+    if let Some(whole) = whole(text) {
+        return whole;
+    }
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (mut lines, mut start) = (0, text.len());
+    let mut only_blank = true;
+    let mut broken = false;
+    let mut by = Limit::Lines;
+    while lines < MAX_LINES && (lines == 0 || start > 0) {
+        let end = if lines == 0 { start } else { start - 1 };
+        let at = text[..end].rfind('\n').map_or(0, |newline| newline + 1);
+        if text.len() - at > MAX_BYTES {
+            by = Limit::Bytes;
+            let blank = text[at..end].chars().all(is_space);
+            if lines == 0 || (only_blank && !blank && text.len() - end < MAX_BYTES) {
+                start = text.ceil_char_boundary(text.len() - MAX_BYTES);
+                lines += 1;
+                broken = true;
+            }
+            break;
+        }
+        only_blank &= text[at..end].chars().all(is_space);
+        lines += 1;
+        start = at;
+    }
+    Cut {
+        text: &text[start..],
+        lines,
+        by: Some(by),
+        broken,
+    }
 }
 
 #[test]
-fn a_cut_keeps_whole_characters() {
-    let text = "aé中😀".as_bytes();
-    for at in 0..=text.len() {
-        let (start, end) = (whole_end(&text[..at]), whole_start(&text[at..]));
-        assert!(std::str::from_utf8(start).is_ok() && std::str::from_utf8(end).is_ok());
-        assert!(text.len() - start.len() - end.len() <= 4);
+fn a_character_can_arrive_in_pieces() {
+    let bytes = b"a\xc3\xa9\xe4\xb8\xad\xff\xf0\x9f\x98\x80\xe4\xb8";
+    for size in 1..=bytes.len() {
+        let mut decoder = Decoder::default();
+        let mut text: String = bytes
+            .chunks(size)
+            .map(|piece| decoder.push(piece))
+            .collect();
+        text.push_str(decoder.finish());
+        assert_eq!(text, String::from_utf8_lossy(bytes));
     }
-    // What is no character stays, so that it can be told.
-    assert_eq!(whole_end(b"a\xff"), b"a\xff");
 }

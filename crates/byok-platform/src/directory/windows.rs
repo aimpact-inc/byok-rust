@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::{DirectoryId, Entry, Kind, Open, invalid};
+use super::{DirectoryId, Kind, Open, invalid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -8,7 +8,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Component, Components, Prefix};
+use std::path::{Component, Components, Path, Prefix};
 use std::ptr;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -18,17 +18,15 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx, FileIdBothDirectoryInfo, FileIdInfo,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx,
+    FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
     SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -62,6 +60,17 @@ pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(drive)?,
     )
+}
+
+pub(super) fn follow(path: &Path) -> io::Result<File> {
+    let directory = OpenOptions::new()
+        .access_mode(TRAVERSE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !directory.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(directory)
 }
 
 /// Win32 programs take such a name for a device, in every directory and with every extension. A file
@@ -103,11 +112,7 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> 
         Open::CreateDirectory | Open::CreateSharedDirectory => {
             (TRAVERSE, FILE_OPEN_IF, FILE_DIRECTORY_FILE)
         }
-        Open::List => (
-            TRAVERSE | FILE_LIST_DIRECTORY,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE,
-        ),
+        Open::List => (TRAVERSE | FILE_OPEN, FILE_DIRECTORY_FILE),
         Open::Read => (FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::ReadWrite => (read_write, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::CreateReadWrite | Open::Lock => (read_write, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE),
@@ -134,8 +139,7 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> 
     )?)
 }
 
-/// Opens a link itself. Whether that is allowed is left to the caller. An empty name stands for the
-/// directory.
+/// Opens a link itself. Whether that is allowed is left to the caller.
 fn create(
     parent: &File,
     name: &OsStr,
@@ -286,76 +290,6 @@ pub(super) fn stored_name(file: &File, _given: &OsStr) -> io::Result<OsString> {
 /// because it cannot be opened for writing.
 pub(super) fn copy_mode(_from: &File, _to: &File) -> io::Result<()> {
     Ok(())
-}
-
-#[derive(Debug)]
-pub(super) struct Entries {
-    directory: File,
-    /// Words, because the entries need their alignment.
-    buffer: Vec<u64>,
-    /// The offset of the next entry in the buffer.
-    next: Option<usize>,
-}
-
-impl Entries {
-    pub(super) fn new(directory: &File) -> io::Result<Self> {
-        Ok(Self {
-            // The given handle may not list, and a clone would share its position.
-            directory: open(directory, OsStr::new(""), Open::List)?,
-            buffer: vec![0; 2048],
-            next: None,
-        })
-    }
-
-    fn fill(&mut self) -> io::Result<()> {
-        // SAFETY: the directory stays open, and the pointer and the length describe the buffer.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                self.directory.as_raw_handle(),
-                FileIdBothDirectoryInfo,
-                self.buffer.as_mut_ptr().cast(),
-                size_of_val(self.buffer.as_slice()) as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub(super) fn next(&mut self) -> Option<io::Result<Entry>> {
-        loop {
-            let at = match self.next {
-                Some(at) => at,
-                None => match self.fill() {
-                    Ok(()) => 0,
-                    Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) => {
-                        return None;
-                    }
-                    Err(error) => return Some(Err(error)),
-                },
-            };
-            // SAFETY: the kernel has filled the buffer with aligned entries, each at the offset
-            // that the one before it names. The name follows its entry, with the length that is
-            // told there. Only the parts that are used are read.
-            let (more, attributes, name) = unsafe {
-                let entry = self.buffer.as_ptr().byte_add(at);
-                let entry = entry.cast::<FILE_ID_BOTH_DIR_INFO>();
-                let length = (*entry).FileNameLength as usize / size_of::<u16>();
-                let name = (&raw const (*entry).FileName).cast::<u16>();
-                (
-                    (*entry).NextEntryOffset as usize,
-                    (*entry).FileAttributes,
-                    OsString::from_wide(std::slice::from_raw_parts(name, length)),
-                )
-            };
-            self.next = (more != 0).then_some(at + more);
-            if name != "." && name != ".." {
-                let kind = kind_of(attributes);
-                return Some(Ok(Entry { name, kind }));
-            }
-        }
-    }
 }
 
 pub(super) fn id(file: &File) -> io::Result<DirectoryId> {

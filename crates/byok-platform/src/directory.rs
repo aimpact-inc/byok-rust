@@ -1,4 +1,4 @@
-//! Directory handles for the device and its file tools.
+//! Directory handles for the device and the tools of the worker.
 //!
 //! Start at the filesystem root and open one name at a time. A renamed directory stays
 //! attached to its handle. No lookup below it consults the old pathname. This does not
@@ -54,29 +54,6 @@ pub enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub name: OsString,
-    pub kind: Kind,
-}
-
-/// The names in a directory, in the order of the system and read a few at a time. After an error
-/// it ends.
-#[derive(Debug)]
-pub struct Entries(Option<sys::Entries>);
-
-impl Iterator for Entries {
-    type Item = io::Result<Entry>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let entry = self.0.as_mut()?.next();
-        if !matches!(entry, Some(Ok(_))) {
-            self.0 = None;
-        }
-        entry
-    }
-}
-
 /// Tells whether a file is still the one that was read, with the same contents. Two changes of the
 /// same length within one tick of the clock of the file system look the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,8 +99,6 @@ enum Open {
     #[cfg(windows)]
     Lock,
     #[cfg(windows)]
-    List,
-    #[cfg(windows)]
     Rename,
     #[cfg(windows)]
     Remove,
@@ -156,6 +131,12 @@ impl Directory {
     /// Like [`Self::open`], creating missing directories.
     pub fn create(root: &Path) -> io::Result<Self> {
         Self::absolute(root, Open::CreateDirectory)
+    }
+
+    /// Opens a directory as every program does: through links, and also on a network share. For a
+    /// caller that may use every path. Nothing below the handle is followed any more.
+    pub fn follow(path: &Path) -> io::Result<Self> {
+        sys::follow(path).map(Self)
     }
 
     fn absolute(root: &Path, mode: Open) -> io::Result<Self> {
@@ -205,7 +186,7 @@ impl Directory {
 
     /// Creates a file for reading and writing, and fails if the name is taken, also by a link.
     pub fn create_new_file(&self, path: &Path) -> io::Result<File> {
-        self.file(path, Open::NewShared)
+        self.file(path, Open::New)
     }
 
     fn file(&self, path: &Path, mode: Open) -> io::Result<File> {
@@ -230,24 +211,6 @@ impl Directory {
     pub fn kind(&self, path: &Path) -> io::Result<Kind> {
         let (parent, leaf) = self.parent(path)?;
         sys::kind(&parent.0, leaf)
-    }
-
-    pub fn entries(&self) -> io::Result<Entries> {
-        Ok(Entries(Some(sys::Entries::new(&self.0)?)))
-    }
-
-    /// Removes the name of a file. On Unix this also removes a link, but not what it leads to.
-    /// Windows refuses a link.
-    pub fn remove_file(&self, path: &Path) -> io::Result<()> {
-        let (parent, leaf) = self.parent(path)?;
-        sys::remove(&parent.0, leaf)
-    }
-
-    /// Moves a name, and replaces a file that has the new one. Both stay below this directory.
-    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let (from, old) = self.parent(from)?;
-        let (to, new) = self.parent(to)?;
-        sys::rename(&from.0, old, &to.0, new)
     }
 
     /// Gives `path` a new file with these bytes. Everybody sees either the old contents or the
