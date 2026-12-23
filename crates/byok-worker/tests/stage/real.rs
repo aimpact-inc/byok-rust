@@ -1,5 +1,5 @@
-//! The real programs of Codex and Claude Code, each with a home of its own, a key that is worth
-//! nothing, and a model on the loopback interface.
+//! The real programs of Codex, Claude Code and pi-runtime, each with a home of its own, a key that is
+//! worth nothing, and a model on the loopback interface.
 
 // Every executable that includes this uses another part.
 #![allow(dead_code)]
@@ -30,6 +30,8 @@ pub struct Agent {
     /// An argument that tells its process from the others.
     #[cfg_attr(windows, allow(dead_code))]
     pub argument: &'static str,
+    /// It has no configuration of its own, so the device gives it a profile of the model service.
+    pub needs_profile: bool,
     /// Writes the configuration of the user, and adds to the environment what is part of it.
     configure: fn(&Rig, &mut Launch),
     /// Replaces the key of that configuration with a subscription, which is worth nothing either.
@@ -40,6 +42,7 @@ pub const CODEX: Agent = Agent {
     id: "codex",
     variable: "BYOK_TEST_CODEX",
     argument: "app-server",
+    needs_profile: false,
     configure: |rig, launch| {
         let home = rig.stage.path("home/.codex");
         fs::create_dir_all(&home).unwrap();
@@ -87,11 +90,12 @@ pub const CLAUDE: Agent = Agent {
     id: "claude",
     variable: "BYOK_TEST_CLAUDE",
     argument: "--replay-user-messages",
+    needs_profile: false,
     configure: |rig, launch| {
         // With a directory of its own it also uses its own entry in the keychain of the system.
         let home = rig.stage.path("home/.claude");
         fs::create_dir_all(&home).unwrap();
-        let allow = ["Bash", "PowerShell", "mcp__host__ask"];
+        let allow = ["Bash", "PowerShell"];
         let settings = json!({"permissions": {"allow": allow}});
         fs::write(home.join("settings.json"), settings.to_string()).unwrap();
         launch.env.insert("CLAUDE_CONFIG_DIR".into(), home.into());
@@ -115,6 +119,15 @@ pub const CLAUDE: Agent = Agent {
         let file = rig.stage.path("home/.claude/.credentials.json");
         fs::write(file, login.to_string()).unwrap();
     },
+};
+
+pub const PI: Agent = Agent {
+    id: "pi",
+    variable: "BYOK_TEST_PI",
+    argument: "--mode rpc",
+    needs_profile: true,
+    configure: |_, _| {},
+    subscribe: |_, _| unreachable!("it has only profiles"),
 };
 
 /// The surroundings of one test. Nothing in it comes from the user of this machine but `PATH`.
@@ -188,5 +201,40 @@ impl Rig {
         }
         #[cfg(windows)]
         PROGRAM.into()
+    }
+}
+
+#[cfg(unix)]
+pub mod processes {
+    use std::process::Command;
+
+    fn lines(command: &mut Command) -> Vec<String> {
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.lines().map(|line| line.trim().to_owned()).collect()
+    }
+
+    impl super::Rig {
+        pub fn worker(&self) -> String {
+            let path = self.stage.path("byok-worker");
+            let found = lines(Command::new("pgrep").arg("-f").arg(path));
+            assert_eq!(found.len(), 1, "{found:?}");
+            found[0].clone()
+        }
+
+        pub fn agent_process(&self) -> String {
+            let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
+            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
+            children.into_iter().find(is_agent).unwrap()
+        }
+    }
+
+    pub fn args_and_env(pid: &str) -> String {
+        lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
+    }
+
+    pub fn kill(pid: &str) {
+        let status = Command::new("kill").args(["-9", pid]).status().unwrap();
+        assert!(status.success());
     }
 }

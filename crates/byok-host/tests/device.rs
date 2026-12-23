@@ -22,7 +22,7 @@ use byok_store::blobs::put;
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::{DeviceName, RefusalReason};
+use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::{Envelope, List, MessageType};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -167,15 +167,12 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
             tokio::time::sleep(Duration::from_millis(2_500)).await;
         }
         let mut answers = worker.answers.lock().unwrap().clone();
-        // This Host does not take progress yet, and it is told of it once.
-        let progress = (
-            MessageType::TaskProgress,
-            Answer::Rejected(RefusalReason::TypeUnsupported),
-        );
-        answers.retain(|answer| *answer != progress);
+        // How many messages the progress takes depends on the time.
+        answers.dedup();
         let task = [
             MessageType::TaskClaim,
             MessageType::TaskStarted,
+            MessageType::TaskProgress,
             MessageType::TaskComplete,
         ];
         let accepted = task.map(|kind| (kind, Answer::Accepted));

@@ -1,4 +1,4 @@
-//! The id that the operating system gives to this machine.
+//! The id and the name of this machine.
 #![allow(unsafe_code)]
 
 /// `None` when the system has none that this process can read.
@@ -65,6 +65,28 @@ fn read() -> Option<String> {
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .map(|text| text.trim().to_owned())
         .find(|id| !id.is_empty())
+}
+
+/// The name of this machine in its network, for a person who has to know it again. `None` when it has
+/// none that is text.
+#[cfg(unix)]
+pub fn host_name() -> Option<String> {
+    // POSIX allows 255 bytes.
+    let mut name = [0_u8; 256];
+    // SAFETY: the call writes at most as many bytes as the buffer has, which lives through it.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let length = name.iter().position(|byte| *byte == 0)?;
+    let name = std::str::from_utf8(&name[..length]).ok()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The name of this machine in its network, for a person who has to know it again. `None` when it has
+/// none that is text.
+#[cfg(windows)]
+pub fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
 }
 
 /// The commands that the TypeScript SDK runs.
