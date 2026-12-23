@@ -74,17 +74,17 @@ impl Bus {
         let mut bus = Connection { stream, deadline };
         bus.authenticate()?;
         bus.call([BUS, "/org/freedesktop/DBus", BUS, "Hello"], &[])?;
-        let service = "org.freedesktop.Secret.Service";
-        let target = [SERVICE, "/org/freedesktop/secrets", service, "ReadAlias"];
-        let path = bus.call(target, &["default"])?;
-        // A length, the path and a NUL.
-        let path = path.get(4..path.len().saturating_sub(1));
-        let path = path.and_then(|path| std::str::from_utf8(path).ok());
-        let path = path.ok_or(UNKNOWN_ANSWER)?;
+        // gnome-keyring may answer the first call of a connection before it has registered the
+        // connection, and then knows no keyring. That call registers it, so a second one gets the
+        // truth: https://gitlab.gnome.org/GNOME/gnome-keyring/-/merge_requests/112
+        let mut path = bus.default_keyring()?;
+        if path == "/" {
+            path = bus.default_keyring()?;
+        }
         if path == "/" {
             return Err(NO_KEYRING);
         }
-        let target = [SERVICE, path, "org.freedesktop.DBus.Properties", "Get"];
+        let target = [SERVICE, &path, "org.freedesktop.DBus.Properties", "Get"];
         let locked = bus.call(target, &["org.freedesktop.Secret.Collection", "Locked"])?;
         // A variant with the signature `b`, and a boolean of four bytes.
         match locked.as_slice() {
@@ -157,6 +157,17 @@ impl Connection {
         self.send(b"BEGIN\r\n")
     }
 
+    /// The path of the default keyring, or `/`.
+    fn default_keyring(&mut self) -> Result<String> {
+        let service = "org.freedesktop.Secret.Service";
+        let target = [SERVICE, "/org/freedesktop/secrets", service, "ReadAlias"];
+        let mut path = self.call(target, &["default"])?;
+        // A length, the path and a NUL.
+        path.pop();
+        let path = path.get(4..).ok_or(UNKNOWN_ANSWER)?;
+        String::from_utf8(path.to_vec()).map_err(|_| UNKNOWN_ANSWER)
+    }
+
     /// The body of the answer. There is one call at a time, so the next answer belongs to it.
     fn call(&mut self, target: [&str; 4], arguments: &[&str]) -> Result<Vec<u8>> {
         self.send(&method_call(target, arguments))?;
@@ -224,4 +235,54 @@ fn string(into: &mut Vec<u8>, text: &str) {
     into.extend((text.len() as u32).to_ne_bytes());
     into.extend(text.as_bytes());
     into.push(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+    use std::time::Duration;
+
+    /// What a bus with these answers to `ReadAlias` leads to, and how often it was asked.
+    fn ask(keyrings: &[&str]) -> (Result<bool>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let place = directory.path().join("bus");
+        let listener = UnixListener::bind(&place).unwrap();
+        let mut answers = b"OK 0\r\n".to_vec();
+        let mut answer = |body: &[u8]| {
+            answers.extend([ENDIAN, METHOD_RETURN, 0, 1]);
+            for number in [body.len() as u32, 1, 0] {
+                answers.extend(number.to_ne_bytes());
+            }
+            answers.extend(body);
+        };
+        answer(&[]);
+        for keyring in keyrings {
+            let mut body = Vec::new();
+            string(&mut body, keyring);
+            answer(&body);
+        }
+        if keyrings.last() != Some(&"/") {
+            answer(&[1, b'b', 0, 0, 0, 0, 0, 0]);
+        }
+        let service = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&answers).unwrap();
+            let mut calls = Vec::new();
+            stream.read_to_end(&mut calls).unwrap();
+            calls.windows(9).filter(|part| part == b"ReadAlias").count()
+        });
+        let bus = Bus::at(&format!("unix:path={}", place.display())).unwrap();
+        let locked = bus.default_keyring_is_locked(Instant::now() + Duration::from_secs(10));
+        (locked, service.join().unwrap())
+    }
+
+    #[test]
+    fn a_missing_default_keyring_is_asked_for_twice() {
+        assert_eq!(ask(&["/collection"]), (Ok(false), 1));
+        assert_eq!(ask(&["/", "/collection"]), (Ok(false), 2));
+        assert_eq!(ask(&["/", "/"]), (Err(NO_KEYRING), 2));
+    }
 }
