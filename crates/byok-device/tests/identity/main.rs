@@ -8,10 +8,10 @@ mod http;
 mod ts;
 
 use byok_device::http::{Client, HttpError, Request};
-use byok_device::identity::{AccessToken, Identity, IdentityError, Settings};
+use byok_device::identity::{Identity, IdentityError, Settings};
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
-use byok_wire::v9::http::DeviceName;
+use byok_wire::v9::http::{DeviceName, SecretText};
 use device::{Device, Fault, until_stopped};
 use host::{Host, Stop, TENANT};
 use std::fs;
@@ -26,7 +26,7 @@ fn device_id(identity: &Identity) -> String {
     installation.device_id.as_str().to_owned()
 }
 
-async fn renew(identity: &Identity) -> Result<AccessToken, IdentityError> {
+async fn renew(identity: &Identity) -> Result<SecretText, IdentityError> {
     identity.reject_token(&identity.access_token().await?);
     identity.access_token().await
 }
@@ -44,7 +44,7 @@ async fn the_host_names_the_installation_and_the_token_is_never_stored() {
     assert_eq!(host.device_ids(), [device_id(&identity)]);
     // The answer to the pairing already has a token.
     let token = identity.access_token().await.unwrap();
-    assert_eq!(token.as_str(), "secret-token-0");
+    assert_eq!(token.expose(), "secret-token-0");
     let [stored] = device.stored().try_into().unwrap();
     assert!(!stored.contains("secret-"), "neither the code nor a token");
 
@@ -52,7 +52,7 @@ async fn the_host_names_the_installation_and_the_token_is_never_stored() {
     let identity = device.open(&host.url);
     assert_eq!(host.device_ids(), [device_id(&identity)]);
     let token = identity.access_token().await.unwrap();
-    assert_eq!(token.as_str(), "secret-token-1");
+    assert_eq!(token.expose(), "secret-token-1");
 
     identity.unpair().await.unwrap();
     assert_eq!(identity.installation(), None);
@@ -199,7 +199,7 @@ async fn a_dropped_pairing_is_finished_and_known() {
     }
     assert!(!identity.has_unfinished_pairing());
     let token = identity.access_token().await.unwrap();
-    assert_eq!(token.as_str(), "secret-token-0");
+    assert_eq!(token.expose(), "secret-token-0");
     let paired = device_id(&identity);
     drop(identity);
     assert_eq!(device_id(&device.open(&host.url)), paired);
@@ -467,7 +467,7 @@ async fn no_secret_is_logged_or_shown() {
         shown += &format!("{request:?} {answer:?}\n");
         let (line, bearer) = host.state().last.clone();
         assert!(line.contains(" /byok/events?cursor=1 "));
-        assert_eq!(bearer, format!("Bearer {}", token.as_str()));
+        assert_eq!(bearer, format!("Bearer {}", token.expose()));
     }
     shown += &LOG.0.lock().unwrap();
 

@@ -1,6 +1,6 @@
 //! Requests to the Host. Every one goes to the same origin.
 
-use crate::identity::AccessToken;
+use byok_wire::v9::http::SecretText;
 use reqwest::redirect::Policy;
 use reqwest::{Method, Response};
 use std::error::Error as _;
@@ -25,7 +25,7 @@ pub enum HttpError {
 pub struct Request<'a> {
     /// From the root of the origin, with the query string when there is one.
     pub path: &'a str,
-    pub token: Option<&'a AccessToken>,
+    pub token: Option<&'a SecretText>,
     pub body: Option<&'a str>,
     /// From the name lookup to the last byte of the answer.
     pub deadline: Duration,
@@ -127,7 +127,7 @@ impl Client {
             self.client.request(Method::GET, url)
         };
         if let Some(token) = request.token {
-            builder = builder.bearer_auth(token.as_str());
+            builder = builder.bearer_auth(token.expose());
         }
         builder.send().await
     }

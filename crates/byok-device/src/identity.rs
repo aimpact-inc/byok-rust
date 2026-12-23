@@ -27,7 +27,7 @@ use byok_platform::key_store::{KeyStore, KeyStoreError};
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
-use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, TenantId};
+use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, SecretText, TenantId};
 use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
@@ -138,22 +138,6 @@ pub struct Installation {
     pub device_id: DeviceId,
 }
 
-/// A bearer token. It is wiped on drop and prints nothing.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AccessToken(Arc<Zeroizing<String>>);
-
-impl AccessToken {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for AccessToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AccessToken(..)")
-    }
-}
-
 /// The identity of the installation in one device root.
 ///
 /// `pair`, `resume`, `access_token` and `unpair` run in a task of their own, one at a time. To drop
@@ -188,7 +172,7 @@ struct Pause {
 }
 
 struct Held {
-    token: AccessToken,
+    token: SecretText,
     renew_at: SystemTime,
 }
 
@@ -258,7 +242,7 @@ impl Identity {
     /// registered it. After an error other than [`IdentityError::CodeRejected`] a pairing may be
     /// unfinished: call this again with the same code, or [`Self::resume`].
     pub async fn pair(&self, code: &str) -> Result<Installation> {
-        let code = code.to_owned();
+        let code = SecretText::new(code);
         self.converse(|inner| async move { inner.pair(code).await })
             .await
     }
@@ -276,7 +260,7 @@ impl Identity {
     }
 
     /// A token that is valid for the next request. It is renewed here, before it expires.
-    pub async fn access_token(&self) -> Result<AccessToken> {
+    pub async fn access_token(&self) -> Result<SecretText> {
         if let Some(token) = self.0.state().usable_token()? {
             return Ok(token);
         }
@@ -292,7 +276,7 @@ impl Identity {
 
     /// Tells that the server answered 401 to `token`. The next [`Self::access_token`] renews it,
     /// unless another caller already did.
-    pub fn reject_token(&self, token: &AccessToken) {
+    pub fn reject_token(&self, token: &SecretText) {
         let mut state = self.0.state();
         if state
             .token
@@ -344,7 +328,7 @@ impl Inner {
         self.state.lock().expect("identity state poisoned")
     }
 
-    async fn pair(self: Arc<Self>, code: String) -> Result<Installation> {
+    async fn pair(self: Arc<Self>, code: SecretText) -> Result<Installation> {
         // An entry that cannot be read has nothing to finish.
         let staged = self.state().entry.clone().and_then(|entry| entry.attempt);
         if let Some(staged) = staged {
@@ -359,7 +343,7 @@ impl Inner {
     }
 
     /// Written before the request leaves: if the answer is lost, only this key can claim the device.
-    async fn stage(self: &Arc<Self>, code: String) -> Result<Attempt> {
+    async fn stage(self: &Arc<Self>, code: SecretText) -> Result<Attempt> {
         let inner = self.clone();
         // The key store and the id of the machine may take their time.
         finished(spawn_blocking(move || {
@@ -445,7 +429,7 @@ impl Inner {
         Ok(installation)
     }
 
-    async fn renew(self: &Arc<Self>) -> Result<AccessToken> {
+    async fn renew(self: &Arc<Self>) -> Result<SecretText> {
         let mut entry = self.state().entry()?.clone();
         let enrollment = entry.enrollment.as_mut().ok_or(IdentityError::Unpaired)?;
         let here = self.host.origin();
@@ -542,7 +526,7 @@ impl State {
         enrollment.ok_or(IdentityError::Unpaired)
     }
 
-    fn usable_token(&self) -> Result<Option<AccessToken>> {
+    fn usable_token(&self) -> Result<Option<SecretText>> {
         self.enrollment()?;
         if let Some(held) = &self.token
             && SystemTime::now() < held.renew_at
@@ -562,8 +546,7 @@ impl State {
 impl Held {
     /// The lifetime counts from the receipt on the clock of this device, so that a clock that is
     /// wrong does not matter. The wall clock also runs while the machine sleeps.
-    fn new(token: String, seconds: i64) -> Option<Self> {
-        let token = AccessToken(Arc::new(Zeroizing::new(token)));
+    fn new(token: SecretText, seconds: i64) -> Option<Self> {
         let lifetime = Duration::from_secs(seconds.unsigned_abs());
         // A token that lives shorter than the margin is still used for half of its life.
         let margin = RENEWAL_MARGIN.min(lifetime / 2);

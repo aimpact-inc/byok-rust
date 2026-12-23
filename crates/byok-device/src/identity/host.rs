@@ -5,10 +5,10 @@ use super::{IdentityError, Result};
 use crate::http::{Client, Request};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{
-    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, PairRequest, PairResponse,
-    PairSupersededResponse, PairingCodeInvalidResponse, TokenRequest, TokenResponse,
+    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredResponse,
+    PairRequest, PairResponse, PairSupersededResponse, PairingCodeInvalidResponse, SecretText,
+    TokenRequest, TokenResponse,
 };
-use serde::Deserialize;
 use std::time::Duration;
 
 pub(super) const PAIR: &str = "/byok/pair";
@@ -54,18 +54,10 @@ impl Answer {
     }
 
     fn refusal(&self) -> Option<Renewed> {
-        #[derive(Deserialize)]
-        struct Refusal {
-            #[serde(rename = "error")]
-            _error: String,
-            code: String,
-        }
         if self.status != 401 {
             return None;
         }
-        // Only this body means a revocation. Its text is for people.
-        let known = serde_json::from_str(&self.text)
-            .is_ok_and(|refusal: Refusal| refusal.code == "device_not_registered");
+        let known = DeviceNotRegisteredResponse::decode(&self.text).is_ok();
         Some(if known {
             Renewed::NotRegistered
         } else {
@@ -110,7 +102,7 @@ impl Host {
         let ChallengeResponse { nonce } = answer.body()?;
         let proof = TokenRequest {
             device_id,
-            signature: key.sign_nonce(&nonce),
+            signature: SecretText::new(key.sign_nonce(&nonce)),
             nonce,
         };
         let answer = self.post(TOKEN, &proof.encode()).await?;
