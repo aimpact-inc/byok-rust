@@ -227,3 +227,16 @@ async fn a_stream_ends_when_its_login_does() {
     host.advance(30_000);
     assert_eq!(piece(&mut answer).await, None);
 }
+
+#[tokio::test]
+async fn a_tenant_has_a_number_of_streams_at_once() {
+    let (mut host, _) = working().await;
+    host.app.settings.watches_per_tenant = 1;
+    let first = open(&host, "a", "run=task").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = open(&host, "a", "run=task").await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(first);
+    let third = open(&host, "a", "run=task").await;
+    assert_eq!(third.status(), StatusCode::OK);
+}
