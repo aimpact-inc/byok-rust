@@ -3,9 +3,14 @@
 
 mod support;
 
+use async_trait::async_trait;
+use byok_host::extensions::Caller;
+use byok_host::http::{Accounts, Failure, ToolCalls};
+use byok_host::runs::Runs;
 use byok_wire::proof::{AgentRef, DeviceSigningKey, Envelope, TaskAssertionClaims, Valid};
 use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use support::{
     AUDIENCE, Device, Host, PRODUCT, START, TOOLSET, message, offer_payload, run_id, submit_offer,
     tenant, text, tool_calls,
@@ -49,8 +54,24 @@ fn call(device: &Device, claims: TaskAssertionClaims) -> Value {
 }
 
 async fn send(host: &Host, call: &Value) -> (StatusCode, String) {
+    send_to(&tool_calls(&host.app, ISSUER), call).await
+}
+
+async fn send_to(tools: &ToolCalls, call: &Value) -> (StatusCode, String) {
     let request = Request::post("/").body(call.to_string()).unwrap();
-    text(tool_calls(&host.app, ISSUER).handle(request).await)
+    text(tools.handle(request).await)
+}
+
+/// The user cancels while the call looks for its account.
+struct Cancelling(Runs);
+
+#[async_trait]
+impl Accounts for Cancelling {
+    async fn connection(&self, _: Caller<'_>, _: &str) -> Result<Option<String>, Failure> {
+        let (owner, run) = (tenant("a"), run_id("run"));
+        self.0.cancel(&owner, &run, "enough".into(), START).await?;
+        Ok(None)
+    }
 }
 
 /// A device that works on `run.1`.
@@ -82,12 +103,25 @@ async fn an_agent_at_work_calls_the_tools_of_its_offer() {
     let failures = std::mem::take(&mut *host.clock.failures.lock().unwrap());
     assert!(failures[0].contains("db://"), "{failures:?}");
 
+    // A mistake of the product, which a second try does not mend. The assertion is still good.
+    let empty = ToolCalls {
+        registry: Arc::default(),
+        ..tool_calls(&host.app, ISSUER)
+    };
+    let third = call(&device, claims(&device, 3));
+    assert_eq!(send_to(&empty, &third).await.0, StatusCode::NOT_FOUND);
+    let failures = std::mem::take(&mut *host.clock.failures.lock().unwrap());
+    assert!(failures[0].contains(TOOLSET), "{failures:?}");
+    assert_eq!(send(&host, &third).await.0, StatusCode::OK);
+
     // From the cancellation on, before the device has stopped, and after the end.
-    let (owner, run) = (tenant("a"), run_id("run"));
-    let (runs, now) = (&host.app.runs, host.app.environment.now());
-    let cancelled = runs.cancel(&owner, &run, "enough".into(), now);
-    cancelled.await.unwrap();
-    let late = call(&device, claims(&device, 3));
+    let cancelling = ToolCalls {
+        accounts: Arc::new(Cancelling(host.app.runs.clone())),
+        ..tool_calls(&host.app, ISSUER)
+    };
+    let fourth = call(&device, claims(&device, 4));
+    assert_eq!(send_to(&cancelling, &fourth).await.0, StatusCode::FORBIDDEN);
+    let late = call(&device, claims(&device, 5));
     assert_eq!(send(&host, &late).await.0, StatusCode::FORBIDDEN);
     let end = message(2, "task.cancelled", "run.1", json!({}));
     assert_eq!(host.outcome_of(&device, end).await, "accepted -");
