@@ -5,7 +5,7 @@
 
 use super::{Full, Refusal};
 use crate::{BotId, ThreadId};
-use byok_kernel::InstallationId;
+use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -14,11 +14,31 @@ pub const WORKERS_PER_BOT: usize = 8;
 /// The slots of a device that only main threads use, so that a Bot always answers.
 pub const SLOTS_FOR_MAIN: usize = 1;
 
-/// The threads that run for one Bot or on one device. Its size is the limit at most.
+/// What runs for one Bot or on one device. Its size is the limit at most.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Slots {
     of: SlotsOf,
-    threads: BTreeSet<ThreadId>,
+    holders: BTreeSet<Holder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "by", content = "id", rename_all = "snake_case")]
+pub enum Holder {
+    Thread(ThreadId),
+    /// A run that a product starts beside the Bots. It takes room of its device like any other.
+    Run(RunId),
+}
+
+/// What a run of a thread needs before it can start.
+#[derive(Clone, Copy, Debug)]
+pub struct Room<'a> {
+    /// The slots of the Bot and of the device that takes the run.
+    pub workers: &'a Slots,
+    pub device: &'a Slots,
+    pub device_limit: usize,
+    /// Another run writes in the home of the Bot. Only the main thread writes there too, so only
+    /// that one waits for it.
+    pub home_taken: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,7 +54,7 @@ impl Slots {
     pub fn new(of: SlotsOf) -> Self {
         Self {
             of,
-            threads: BTreeSet::new(),
+            holders: BTreeSet::new(),
         }
     }
 
@@ -42,8 +62,29 @@ impl Slots {
         &self.of
     }
 
-    pub fn threads(&self) -> &BTreeSet<ThreadId> {
-        &self.threads
+    pub fn holders(&self) -> &BTreeSet<Holder> {
+        &self.holders
+    }
+
+    /// The row after a run of a product started on the device, or `None` when that has no room.
+    pub fn take(&self, run: RunId, limit: usize) -> Option<Self> {
+        self.has_room(false, limit).then(|| {
+            let mut next = self.clone();
+            next.holders.insert(Holder::Run(run));
+            next
+        })
+    }
+
+    /// The row after a run of a product ended.
+    pub fn free(&self, run: RunId) -> Self {
+        let mut next = self.clone();
+        next.holders.remove(&Holder::Run(run));
+        next
+    }
+
+    fn has_room(&self, main: bool, limit: usize) -> bool {
+        let reserved = if main { 0 } else { SLOTS_FOR_MAIN };
+        self.holders.len() < limit.saturating_sub(reserved)
     }
 
     pub(super) fn is(&self, of: &SlotsOf) -> Result<(), Refusal> {
@@ -56,23 +97,26 @@ impl Slots {
 
     pub(super) fn with(&self, thread: &ThreadId) -> Self {
         let mut next = self.clone();
-        next.threads.insert(thread.clone());
+        next.holders.insert(Holder::Thread(thread.clone()));
         next
     }
 
     pub(super) fn without(&self, thread: &ThreadId) -> Self {
         let mut next = self.clone();
-        next.threads.remove(thread);
+        next.holders.remove(&Holder::Thread(thread.clone()));
         next
     }
 }
 
-/// Which limit keeps a thread from starting.
-pub fn full(main: bool, workers: &Slots, device: &Slots, device_limit: usize) -> Option<Full> {
-    if !main && workers.threads.len() >= WORKERS_PER_BOT {
-        return Some(Full::Bot);
+impl Room<'_> {
+    /// What a thread waits for before it can start.
+    pub fn full(&self, main: bool) -> Option<Full> {
+        if main && self.home_taken {
+            Some(Full::Home)
+        } else if !main && self.workers.holders.len() >= WORKERS_PER_BOT {
+            Some(Full::Bot)
+        } else {
+            (!self.device.has_room(main, self.device_limit)).then_some(Full::Device)
+        }
     }
-    let reserved = if main { 0 } else { SLOTS_FOR_MAIN };
-    let limit = device_limit.saturating_sub(reserved);
-    (device.threads.len() >= limit).then_some(Full::Device)
 }

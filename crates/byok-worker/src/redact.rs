@@ -4,7 +4,7 @@
 //! from a file that the agent wrote. No driver can know every such way, so this is the one place
 //! that all of them pass.
 
-use byok_runtime::{Event, ProviderKey, TurnEnd};
+use byok_runtime::{Event, FailureClass, ProviderKey, TurnEnd};
 
 const REDACTED: &str = "[redacted]";
 
@@ -41,10 +41,21 @@ impl Redactor {
                 call: self.text(call),
                 failed,
             },
-            Event::TurnEnded(TurnEnd::Failed { message, evidence }) => {
+            Event::TurnEnded(TurnEnd::Failed {
+                message,
+                evidence,
+                mut class,
+            }) => {
+                if let FailureClass::Quota {
+                    resets_at: Some(at),
+                } = &mut class
+                {
+                    *at = self.text(std::mem::take(at));
+                }
                 Event::TurnEnded(TurnEnd::Failed {
                     message: self.text(message),
                     evidence,
+                    class,
                 })
             }
             Event::Usage { .. } | Event::TurnEnded(TurnEnd::Completed | TurnEnd::Interrupted) => {
@@ -87,6 +98,9 @@ mod tests {
         Event::TurnEnded(TurnEnd::Failed {
             message: message.into(),
             evidence: Evidence::Structured,
+            class: FailureClass::Quota {
+                resets_at: Some(message.into()),
+            },
         })
     }
 

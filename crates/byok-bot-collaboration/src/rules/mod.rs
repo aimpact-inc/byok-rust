@@ -15,17 +15,18 @@ mod turn;
 
 pub use bot::{Bot, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
-pub use slots::{SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT, full};
+pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
-    AUTO_CLOSE_MS, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX, Queued,
-    QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State, Status, Thread, Title,
-    TitleError,
+    AUTO_CLOSE_MS, Account, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX,
+    Queued, QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State, Status, Thread,
+    Title, TitleError,
 };
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
 };
 
-use crate::{BotId, RunId, ThreadId, TurnId};
+use crate::{BotId, ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 
 /// How long "later" puts a result off.
@@ -72,18 +73,30 @@ pub enum Command<'a> {
         /// The authority of whoever set the trigger up, never of the content of the event.
         authority: Authority,
     },
-    /// Starts [`Thread::next`].
+    /// Ends what no device works on, after the Bot stopped: the turns that wait, and a run that
+    /// its device has not taken. The Host asks once for each thread of [`Effect::WithdrawWork`].
+    Withdraw {
+        bot: &'a Bot,
+        thread: &'a Thread,
+    },
+    /// Starts [`Thread::next`], which is `turn`. A queue never holds a run that waits for another:
+    /// the turn waits here until there is room.
     Start {
         bot: &'a Bot,
         thread: &'a Thread,
         root: &'a Root,
+        turn: TurnId,
         run: RunId,
         setup: Setup,
-        /// The slots of the Bot and of the device that takes the run.
-        workers: &'a Slots,
-        device: &'a Slots,
-        device_limit: usize,
+        room: Room<'a>,
         limits: &'a Limits,
+    },
+    /// A device took the run. Its time counts from now on.
+    Claimed {
+        thread: &'a Thread,
+        /// Of [`Running::root`].
+        root: &'a Root,
+        run: RunId,
     },
     /// The Host cannot make an offer for [`Thread::next`].
     Block {
@@ -135,7 +148,7 @@ pub enum Command<'a> {
         result: TurnId,
         choice: Choice,
     },
-    /// Sets the owner's limits for one root. The Host then tries its blocked turns again.
+    /// Sets the owner's limits for one root.
     SetLimits {
         root: &'a Root,
         limits: Limits,
@@ -158,6 +171,8 @@ pub enum Report {
     SessionLost { retry: RunId },
     Ended {
         outcome: Outcome,
+        /// The session in which the run worked, also when it failed.
+        session: Option<String>,
         /// Absent when the run never worked.
         used: Option<Usage>,
         memory_changed: Vec<String>,
@@ -166,20 +181,18 @@ pub enum Report {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Succeeded {
-        note: Option<String>,
-        /// The session that the next turn can continue.
-        session: Option<String>,
-    },
+    Succeeded { note: Option<String> },
     Failed(Failure),
     Cancelled,
 }
 
-/// Which limit a turn waits for.
+/// What a turn waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Full {
     Bot,
     Device,
+    /// Another run writes in the home of the Bot.
+    Home,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,7 +222,17 @@ pub enum Effect {
     },
     /// No turn will use this session again. The device can remove it with its working directory.
     Release {
+        device: InstallationId,
         session: String,
+    },
+    /// The Bot stopped. The Host sends [`Command::Withdraw`] for each of its threads that has work.
+    WithdrawWork {
+        bot: BotId,
+    },
+    /// The root may have room again. The Host starts the turns that [`Block::BudgetExhausted`]
+    /// keeps back.
+    RetryBlocked {
+        root: TurnId,
     },
 }
 
@@ -341,7 +364,17 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 return Err(Refusal::BotArchived);
             }
             let id = bot.id.clone();
-            Ok(commit(vec![Row::Bot(Bot { id, standing })], Reply::Done))
+            let next = Bot { id, standing };
+            let bot = next.id.clone();
+            let stops = next.takes_work().is_err();
+            Ok(Decision::Commit {
+                rows: vec![Row::Bot(next)],
+                effects: stops
+                    .then_some(Effect::WithdrawWork { bot })
+                    .into_iter()
+                    .collect(),
+                reply: Reply::Done,
+            })
         }
         Command::OpenThread {
             bot,
@@ -415,18 +448,27 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let source = Source::Event { request };
             new_root(next, queued, authority, source, superseded)
         }
+        Command::Withdraw { bot, thread } => {
+            thread.belongs_to(&bot.id)?;
+            if bot.takes_work().is_ok() {
+                return Ok(Decision::Unchanged(Reply::Done));
+            }
+            Ok(withdraw(thread.clone(), now))
+        }
         Command::Start {
             bot,
             thread,
             root,
+            turn,
             run,
             setup,
-            workers,
-            device,
-            device_limit,
+            room,
             limits,
         } => {
             thread.belongs_to(&bot.id)?;
+            let Room {
+                workers, device, ..
+            } = room;
             workers.is(&SlotsOf::Bot(bot.id.clone()))?;
             let SlotsOf::Device(installation) = device.of() else {
                 return Err(Refusal::WrongRow);
@@ -434,27 +476,29 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             if thread.running().is_some() {
                 return Err(Refusal::ThreadBusy);
             }
-            root.is(&thread.next().ok_or(Refusal::NothingToStart)?.root)?;
+            let head = thread.next().filter(|next| next.turn == turn);
+            let head = head.ok_or(Refusal::NothingToStart)?;
+            root.is(&head.root)?;
             let mut next = thread.clone();
             if bot.takes_work().is_err() {
-                let mut rows = next.drain(now)?;
-                rows.push(Row::Thread(next));
-                return Ok(commit(rows, Reply::Done));
+                return Ok(withdraw(next, now));
             }
             let main = thread.is_main();
-            if let Some(full) = full(main, workers, device, device_limit) {
+            let full = room.full(main);
+            if let (Some(full), None) = (full, &head.block) {
                 return Err(Refusal::NoSlot(full));
             }
             if root.exhausted(limits, now) {
                 return block(next, Block::BudgetExhausted);
             }
-            let root = root.start(run.clone(), now);
+            if full.is_some() {
+                next.unblock();
+                // What blocked the turn is over. Now it waits for a slot like any other, and so
+                // whoever frees one finds it.
+                return Ok(commit(vec![Row::Thread(next)], Reply::Done));
+            }
             let effects = next.start(run, setup, installation.clone(), now)?;
-            let mut rows = vec![
-                Row::Thread(next),
-                Row::Root(root),
-                Row::Slots(device.with(&thread.id)),
-            ];
+            let mut rows = vec![Row::Thread(next), Row::Slots(device.with(&thread.id))];
             if !main {
                 rows.push(Row::Slots(workers.with(&thread.id)));
             }
@@ -463,6 +507,15 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 effects,
                 reply: Reply::Done,
             })
+        }
+        Command::Claimed { thread, root, run } => {
+            let mut next = thread.clone();
+            let Some(charged) = next.claim(&run, now) else {
+                return Ok(Decision::Unchanged(Reply::Done));
+            };
+            root.is(&charged)?;
+            let rows = vec![Row::Thread(next), Row::Root(root.claimed(run, now))];
+            Ok(commit(rows, Reply::Done))
         }
         Command::Block {
             thread,
@@ -578,10 +631,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             next.shelve(shelf, now)?;
             Ok(commit(vec![Row::Thread(next)], Reply::Done))
         }
-        Command::SetLimits { root, limits } => Ok(commit(
-            vec![Row::Root(root.with_limits(limits))],
-            Reply::Done,
-        )),
+        Command::SetLimits { root, limits } => Ok(Decision::Commit {
+            rows: vec![Row::Root(root.with_limits(limits))],
+            effects: vec![Effect::RetryBlocked {
+                root: root.id().clone(),
+            }],
+            reply: Reply::Done,
+        }),
     }
 }
 
@@ -610,6 +666,19 @@ fn new_root(
     Ok(commit(rows, Reply::Turn(id)))
 }
 
+fn withdraw(mut thread: Thread, now: u64) -> Decision {
+    let (mut rows, effects) = thread.withdraw(now);
+    if rows.is_empty() && effects.is_empty() {
+        return Decision::Unchanged(Reply::Done);
+    }
+    rows.push(Row::Thread(thread));
+    Decision::Commit {
+        rows,
+        effects,
+        reply: Reply::Done,
+    }
+}
+
 fn block(mut thread: Thread, block: Block) -> Result<Decision, Refusal> {
     Ok(if thread.block(block)? {
         commit(vec![Row::Thread(thread)], Reply::Done)
@@ -627,7 +696,8 @@ fn end(
     report: Report,
     now: u64,
 ) -> Result<Decision, Refusal> {
-    let (outcome, used, memory_changed) = match report {
+    let mut effects = Vec::new();
+    let (outcome, session, used, memory_changed) = match report {
         Report::SessionLost { retry } => {
             let running = thread.running().ok_or(Refusal::NoSession)?;
             if !matches!(running.session, Plan::Resume { .. }) {
@@ -636,34 +706,47 @@ fn end(
             let outcome = if running.cancelling {
                 Outcome::Cancelled
             } else {
-                Outcome::Failed(Failure::NotRun)
+                Outcome::Failed(Failure::Declined)
             };
             if bot.takes_work().is_ok()
-                && let Some(effects) = thread.restart(retry.clone(), now)
+                && let Some(restarted) = thread.restart(retry, now)
             {
-                let root = root.settle(run, None, now).start(retry, now);
+                effects.extend(restarted);
+                let settled = root.settle(run, None, now);
+                effects.extend(retry_blocked(root, &settled, now));
                 return Ok(Decision::Commit {
-                    rows: vec![Row::Thread(thread), Row::Root(root)],
+                    rows: vec![Row::Thread(thread), Row::Root(settled)],
                     effects,
                     reply: Reply::Done,
                 });
             }
-            (outcome, None, Vec::new())
+            effects.extend(thread.forget_session());
+            (outcome, None, None, Vec::new())
         }
         Report::Ended {
             outcome,
+            session,
             used,
             memory_changed,
-        } => (outcome, used, memory_changed),
+        } => (outcome, session, used, memory_changed),
     };
-    let (mut rows, effects) = thread.end(outcome, memory_changed, now);
-    rows.extend([Row::Thread(thread), Row::Root(root.settle(run, used, now))]);
+    let (mut rows, more) = thread.end(outcome, session, memory_changed, now);
+    effects.extend(more);
+    let settled = root.settle(run, used, now);
+    effects.extend(retry_blocked(root, &settled, now));
+    rows.extend([Row::Thread(thread), Row::Root(settled)]);
     rows.extend(free);
     Ok(Decision::Commit {
         rows,
         effects,
         reply: Reply::Done,
     })
+}
+
+/// A run that ended can count for less than the time that passed since its device took it.
+fn retry_blocked(before: &Root, after: &Root, now: u64) -> Option<Effect> {
+    let root = after.id().clone();
+    (after.spent(now).ms < before.spent(now).ms).then_some(Effect::RetryBlocked { root })
 }
 
 fn close(thread: &Thread, now: u64) -> Result<Decision, Refusal> {
