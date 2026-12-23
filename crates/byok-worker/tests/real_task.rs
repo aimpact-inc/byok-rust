@@ -425,13 +425,14 @@ impl Scene {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
-        self.submit_with(run, prompt, json!({ "mode": "none" }))
-            .await;
+        self.submit_with(run, prompt, json!({})).await;
     }
 
-    async fn submit_with(&self, run: &str, prompt: &str, projection: Value) {
+    async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
         let mut offer = offer_payload("agent-1");
-        offer["terminalProjection"] = projection;
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+        }
         offer["target"] = self.target.clone();
         offer["instruction"] = prompt.into();
         let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
@@ -524,12 +525,18 @@ async fn a_result_document_comes_back(rig: Rig) {
     let projection = json!({
         "mode": "result-document", "contract": "c", "schema": { "type": "object" },
     });
-    scene.submit_with("run-1", "[[ask]]", projection).await;
-    let running = scene.start();
-    scene.assert_completed("run-1").await;
-    scene.device.stop(running).await;
-    let [complete] = scene.completes().try_into().unwrap();
-    assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+    // The second one goes on with the session, after the device has started again.
+    let mut session = json!({ "mode": "fresh" });
+    for run in ["run-1", "run-2"] {
+        let changes = json!({ "terminalProjection": projection, "session": session });
+        scene.submit_with(run, "[[ask]]", changes).await;
+        let running = scene.start();
+        scene.assert_completed(run).await;
+        scene.device.stop(running).await;
+        let complete = scene.completes().pop().unwrap();
+        assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+        session = json!({ "mode": "resume", "sessionRef": complete.session_ref });
+    }
     let Agent::Real(rig) = &scene.agent else {
         unreachable!()
     };

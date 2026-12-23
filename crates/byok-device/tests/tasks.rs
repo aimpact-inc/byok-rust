@@ -176,6 +176,7 @@ impl Admission for Admit {
         }
         let mut launch = place.launch(BTreeMap::new());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch.resume = assignment.resume;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch,
@@ -218,6 +219,10 @@ struct Host {
 
 impl Host {
     fn send(&self, name: &str, payload: &Value) {
+        self.send_for("task-1", name, payload);
+    }
+
+    fn send_for(&self, task: &str, name: &str, payload: &Value) {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
@@ -229,7 +234,7 @@ impl Host {
             "payload": payload,
         });
         if name.starts_with("task.") {
-            message["task_id"] = json!("task-1");
+            message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
         self.changed.notify_one();
@@ -374,6 +379,7 @@ impl Device {
                 tool_gate: true,
                 mcp_servers: true,
                 provider_key: true,
+                resume: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -414,6 +420,19 @@ fn offer(instruction: &str) -> Value {
         "agentRef": agent_ref(),
         "session": { "mode": "resume", "sessionRef": "earlier" },
         "target": { "lane": "auto" },
+    })
+}
+
+fn policy() -> Value {
+    json!({
+        "policyRevision": "r",
+        "activity": { "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1 },
+        "reliable": {
+            "maxPendingEventsPerAgent": 1,
+            "maxPendingBytesPerAgent": 1,
+            "maxPendingBytesPerTenant": 1,
+        },
+        "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
     })
 }
 
@@ -464,7 +483,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
-            "steer": true, "resume": false, "approvalInteractive": false,
+            "steer": true, "resume": true, "approvalInteractive": false,
             "images": false, "mcpToolsets": false,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
@@ -665,16 +684,7 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         })
     };
     let fresh = json!({ "mode": "fresh" });
-    let policy = json!({
-        "policyRevision": "r",
-        "activity": { "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1 },
-        "reliable": {
-            "maxPendingEventsPerAgent": 1,
-            "maxPendingBytesPerAgent": 1,
-            "maxPendingBytesPerTenant": 1,
-        },
-        "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
-    });
+    let policy = policy();
     let message = json!({
         "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1,
     });
@@ -763,6 +773,8 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
     ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
+        offer["session"] = json!({ "mode": "fresh" });
+        offer["egressPolicy"] = policy();
         offer["terminalProjection"] = json!({
             "mode": "result-document", "contract": "c",
             "schema": {
@@ -790,6 +802,53 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
             "{names:?}"
         );
     }
+}
+
+/// The home of the agent is free after each refusal, or the next offer would hear that it is busy.
+#[tokio::test(start_paused = true)]
+async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
+    let document =
+        |schema: Value| json!({ "mode": "result-document", "contract": "c", "schema": schema });
+    let (any, other) = (
+        document(json!({ "type": "object" })),
+        document(json!({ "type": "object", "properties": { "a": { "type": "string" } } })),
+    );
+    let none = json!({ "mode": "none" });
+    let (fresh, resume) = (
+        json!({ "mode": "fresh" }),
+        json!({ "mode": "resume", "sessionRef": "session-1" }),
+    );
+    let device = Device::start(vec![end()]).await;
+    let (mut completed, mut declined) = (0, 0);
+    for (number, (session, projection, goes_on)) in [
+        (&fresh, &any, true),
+        (&resume, &any, true),
+        (&resume, &other, false),
+        (&resume, &none, false),
+        (&fresh, &other, true),
+        (&resume, &other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut offer = offer("go");
+        offer["session"] = session.clone();
+        offer["egressPolicy"] = policy();
+        offer["terminalProjection"] = projection.clone();
+        let task = format!("task-{number}");
+        device.host.send_for(&task, "task.offer", &offer);
+        if goes_on {
+            completed += 1;
+            device.host.until("task.complete", completed).await;
+        } else {
+            declined += 1;
+            let decline = device.host.until("task.decline", declined).await;
+            let decline = decline.last().unwrap();
+            assert_eq!(decline["code"], "reader_session_unavailable", "{number}");
+            assert_eq!(decline["retryable"], false);
+        }
+    }
+    assert_eq!(device.host.received("task.claim").len(), completed);
 }
 
 #[tokio::test(start_paused = true)]
