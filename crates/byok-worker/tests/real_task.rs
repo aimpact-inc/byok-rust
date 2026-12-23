@@ -304,6 +304,7 @@ enum Agent {
     /// A process that never ends by itself.
     Scripted { stage: Stage, _directory: TempDir },
     /// The driver of pi with a program that plays pi.
+    #[cfg_attr(windows, allow(dead_code))]
     Pi { stage: Stage, _directory: TempDir },
     /// With a model on the loopback interface.
     #[cfg_attr(windows, allow(dead_code))]
@@ -316,6 +317,7 @@ impl Agent {
         Self::Scripted { stage, _directory }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn pi() -> Self {
         let (stage, _directory) = Self::place();
         Self::Pi { stage, _directory }
