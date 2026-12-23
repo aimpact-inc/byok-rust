@@ -12,7 +12,7 @@ use byok_device::sealed::{
 };
 use byok_kernel::device::OpenFault;
 use byok_platform::key_store::KeyStoreError;
-use byok_store::{MemberStore, StoreError};
+use byok_store::{MemberStore, SqliteMemberStore, StoreError};
 use byok_wire::member::{Change, MemberChain, MemberId, MemberKeys, PairingVerification};
 use byok_wire::proof::AgentRef;
 use byok_wire::sealed::{
@@ -35,8 +35,13 @@ use getrandom::rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use std::{env, fs, thread};
+use tempfile::TempDir;
 
 static CASES: LazyLock<Value> = LazyLock::new(|| {
     let cases = include_str!("../../byok-wire/tests/golden/sealed-cases-v1.json");
@@ -168,19 +173,19 @@ struct Stage {
     keyring: Arc<Keyring>,
 }
 
-fn custody(vault: &Arc<Vault>, disk: &Arc<Disk>) -> Custody {
+fn custody(secrets: Arc<dyn Secrets>, store: Arc<dyn MemberStore>) -> Custody {
     let installation = Installation {
         tenant_id: TenantId::new("tenant-1").unwrap(),
         device_id: DeviceId::new("device-1").unwrap(),
     };
-    Custody::new(&installation, vault.clone(), "member".into(), disk.clone())
+    Custody::new(&installation, secrets, "member".into(), store)
 }
 
 async fn stage(policy: &[SealedCategory]) -> Stage {
     let record = CASES["records"]["device"].as_str().unwrap();
     let vault = Arc::new(Vault(Mutex::new(Some(record.into()))));
     let disk = Arc::new(Disk::default());
-    let custody = custody(&vault, &disk);
+    let custody = custody(vault.clone(), disk.clone());
     let client = vector_keys("client");
     let keys = custody.enroll().await.unwrap();
     let device = keys.id().clone();
@@ -847,7 +852,7 @@ async fn a_member_comes_back_only_to_a_chain_that_it_knows() {
 #[tokio::test]
 async fn keys_without_an_approval_are_no_member() {
     let (vault, disk) = (Arc::new(Vault::default()), Arc::new(Disk::default()));
-    let custody = custody(&vault, &disk);
+    let custody = custody(vault.clone(), disk.clone());
     let keys = custody.enroll().await.unwrap();
     // A device that died before the approval gives the Host the same bundle again.
     assert_eq!(custody.enroll().await.unwrap().bundle(), keys.bundle());
@@ -880,4 +885,164 @@ async fn keys_without_an_approval_are_no_member() {
     let unreadable = custody.enroll().await;
     assert!(matches!(unreadable, Err(MemberError::Keys)));
     assert_eq!(vault.0.lock().unwrap().as_deref(), Some(&b"{}"[..]));
+}
+
+// A device that is killed --------------------------------------------------------------------------
+
+const DIRECTORY: &str = "BYOK_TEST_MEMBER_DIRECTORY";
+const POINT: &str = "BYOK_TEST_MEMBER_POINT";
+
+/// The writes of a device, on a disk. The process stops at one point, before a write or after it.
+struct Killed {
+    directory: PathBuf,
+    store: SqliteMemberStore,
+    point: Option<usize>,
+    passed: AtomicUsize,
+}
+
+impl Killed {
+    fn open(directory: &Path, point: Option<usize>) -> Custody {
+        let killed = Arc::new(Self {
+            directory: directory.to_owned(),
+            store: SqliteMemberStore::open(&directory.join("member")).unwrap(),
+            point,
+            passed: AtomicUsize::new(0),
+        });
+        custody(killed.clone(), killed)
+    }
+
+    fn pass(&self) {
+        if self.point == Some(self.passed.fetch_add(1, Ordering::Relaxed)) {
+            fs::write(self.directory.join("stopped"), "").unwrap();
+            thread::sleep(Duration::from_secs(600));
+        }
+    }
+}
+
+impl Secrets for Killed {
+    fn read(&self, entry: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(fs::read(self.directory.join(entry).with_extension("key")).ok())
+    }
+
+    fn write(&self, entry: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.pass();
+        fs::write(self.directory.join(entry).with_extension("key"), secret).unwrap();
+        self.pass();
+        Ok(())
+    }
+
+    fn delete(&self, _: &str) -> Result<(), KeyStoreError> {
+        unreachable!("this device keeps its keys")
+    }
+}
+
+#[async_trait]
+impl MemberStore for Killed {
+    async fn load(&self) -> Result<Option<String>, StoreError> {
+        self.store.load().await
+    }
+
+    async fn save(&self, record: String) -> Result<(), StoreError> {
+        self.pass();
+        self.store.save(record).await?;
+        self.pass();
+        Ok(())
+    }
+}
+
+/// The life of a member until its removal, in four writes. It runs in the process that
+/// [`a_member_that_is_killed_at_any_write_comes_back_or_stays_out`] starts, and is empty elsewhere.
+#[tokio::test]
+async fn a_member_that_gets_killed() {
+    let (Some(directory), Ok(point)) = (env::var_os(DIRECTORY), env::var(POINT)) else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let custody = Killed::open(&directory, Some(point.parse().unwrap()));
+    let client = vector_keys("client");
+    let mut entries = Vec::new();
+    let mut host = |chain: &MemberChain, change: Change<'_>| {
+        let (entry, chain) = chain.append(change, &client).unwrap();
+        entries.push(entry);
+        fs::write(directory.join("chain"), entries.join("\n")).unwrap();
+        (chain, entries.clone())
+    };
+
+    let keys = custody.enroll().await.unwrap();
+    let own = keys.bundle();
+    let (chain, _) = host(
+        &MemberChain::empty(name("tenant-1")),
+        Change::Add(&client.bundle()),
+    );
+    let (chain, all) = host(&chain, Change::Add(&own));
+    let pairing = PairingVerification::generate(&mut UnwrapErr(SysRng));
+    let (bundle, head) = (client.bundle(), chain.head().unwrap());
+    let relay = Relay {
+        client: &bundle,
+        head,
+        mac: &pairing.client_mac(&bundle, head).unwrap(),
+    };
+    custody.approve(keys, &pairing, relay, &all).await.unwrap();
+    let other = MemberKeys::generate(name("tenant-1"), None, &mut UnwrapErr(SysRng));
+    let (chain, all) = host(&chain, Change::Add(&other.bundle()));
+    custody.resume(&all).await.unwrap();
+    let (_, all) = host(&chain, Change::Remove(own.id()));
+    custody.resume(&all).await.unwrap_err();
+}
+
+/// Starts a member in a process of its own, and kills it at a point.
+fn kill_at(point: usize) -> TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let mut member = Command::new(env::current_exe().unwrap())
+        .args(["a_member_that_gets_killed", "--exact"])
+        .env(DIRECTORY, directory.path())
+        .env(POINT, point.to_string())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !directory.path().join("stopped").exists() {
+        let ended = member.try_wait().unwrap();
+        assert!(ended.is_none(), "point {point}: {ended:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    member.kill().unwrap();
+    member.wait().unwrap();
+    directory
+}
+
+#[tokio::test]
+async fn a_member_that_is_killed_at_any_write_comes_back_or_stays_out() {
+    // What the Host gets for the chain without its last entry, and then for the whole one.
+    let outcomes = [
+        ("before the keys", "not approved", "not approved"),
+        ("after the keys", "not approved", "not approved"),
+        ("before the approval", "not approved", "not approved"),
+        ("after the approval", "no anchor", "member"),
+        ("before a new head", "member", "member"),
+        ("after a new head", "rewound", "member"),
+        ("before the removal", "member", "removed"),
+        ("after the removal", "rewound", "removed"),
+    ];
+    for (point, (when, without_last, whole)) in outcomes.into_iter().enumerate() {
+        let directory = kill_at(point);
+        let custody = Killed::open(directory.path(), None);
+        let chain = fs::read_to_string(directory.path().join("chain")).unwrap_or_default();
+        let entries: Vec<_> = chain.lines().map(str::to_owned).collect();
+        let resume = async |entries: &[String]| match custody.resume(entries).await {
+            Ok(_) => "member",
+            Err(MemberError::NotApproved) => "not approved",
+            Err(MemberError::Anchor(_)) => "no anchor",
+            Err(MemberError::Rewound) => "rewound",
+            Err(MemberError::Removed) => "removed",
+            Err(error) => panic!("{when}: {error}"),
+        };
+        let shorter = &entries[..entries.len().saturating_sub(1)];
+        assert_eq!(resume(shorter).await, without_last, "{when}");
+        assert_eq!(resume(&entries).await, whole, "{when}");
+        // The Host knows this device by the bundle on the chain, so it must be the one it still has.
+        let own = custody.enroll().await.unwrap().bundle();
+        if let Some(added) = entries.get(1) {
+            assert!(added.contains(own.id().as_str()), "{when}");
+        }
+    }
 }
