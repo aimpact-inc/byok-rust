@@ -8,7 +8,9 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work, Workspaces};
+use byok_device::executions::{
+    Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
@@ -130,10 +132,15 @@ impl Workspaces for World {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        format!("{now} {:?} {text:?}", execution.report().unwrap())
+        Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {

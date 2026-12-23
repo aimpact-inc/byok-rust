@@ -9,7 +9,8 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
+    Workspaces,
 };
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
@@ -375,7 +376,12 @@ impl Workspaces for World {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, _turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        _turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
             Phase::Received
@@ -385,7 +391,7 @@ impl Outbox for World {
             | Phase::Ended { .. } => None,
         };
         let payload = serde_json::to_string(&(executor, execution.report().unwrap())).unwrap();
-        frame("task.complete", None, &payload)
+        Ok(frame("task.complete", None, &payload))
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
