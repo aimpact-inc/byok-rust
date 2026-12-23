@@ -97,6 +97,7 @@ dependencies = [
 name = "byok-bot-collaboration"
 version = "0.0.0"
 dependencies = [
+ "byok-kernel",
  "serde",
  "serde_json",
  "thiserror",

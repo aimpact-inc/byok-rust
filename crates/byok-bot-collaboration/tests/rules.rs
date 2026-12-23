@@ -4,6 +4,7 @@
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, RunId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const NOW: u64 = 1_000;
@@ -19,6 +20,8 @@ struct World {
     turns: BTreeMap<TurnId, Turn>,
     ends: BTreeMap<TurnId, Ending>,
     roots: BTreeMap<TurnId, Root>,
+    /// Of the Bot and of its device.
+    slots: [Slots; 2],
     runs: usize,
     messages: usize,
     /// The run that works, with the session that it continues.
@@ -53,11 +56,26 @@ fn coalesce() -> Coalesce {
     Coalesce::new(10_000, 2, 1024, 32_768).unwrap()
 }
 
-const FREE: Slots = Slots {
-    bot_workers: 0,
-    device: 0,
-    device_limit: 16,
-};
+const DEVICE_LIMIT: usize = 16;
+
+/// The slots of the Bot and of its device, with these threads in them.
+fn slots(workers: &[&str], device: &[&str]) -> [Slots; 2] {
+    let threads = |ids: &[&str]| -> Vec<ThreadId> {
+        ids.iter().map(|id| ThreadId::new(*id).unwrap()).collect()
+    };
+    let row = |of: SlotsOf, ids: &[&str]| {
+        let mut row = serde_json::to_value(Slots::new(of)).unwrap();
+        row["threads"] = serde_json::to_value(threads(ids)).unwrap();
+        serde_json::from_value(row).unwrap()
+    };
+    [
+        row(SlotsOf::Bot(BotId::new("bot").unwrap()), workers),
+        row(
+            SlotsOf::Device(InstallationId::new("device").unwrap()),
+            device,
+        ),
+    ]
+}
 
 fn rows(decision: Decision) -> (Vec<Row>, Vec<Effect>, Reply) {
     match decision {
@@ -73,7 +91,12 @@ fn rows(decision: Decision) -> (Vec<Row>, Vec<Effect>, Reply) {
 fn thread_in(rows: &[Row]) -> Option<&Thread> {
     rows.iter().find_map(|row| match row {
         Row::Thread(thread) => Some(thread),
-        Row::Bot(_) | Row::Turn(_) | Row::TurnEnd(_) | Row::Root(_) | Row::Receipt(_) => None,
+        Row::Bot(_)
+        | Row::Turn(_)
+        | Row::TurnEnd(_)
+        | Row::Root(_)
+        | Row::Slots(_)
+        | Row::Receipt(_) => None,
     })
 }
 
@@ -111,6 +134,7 @@ impl World {
             turns: BTreeMap::new(),
             ends: BTreeMap::new(),
             roots: BTreeMap::new(),
+            slots: slots(&[], &[]),
             runs: 0,
             messages: 0,
             working: None,
@@ -177,6 +201,8 @@ impl World {
                 bot,
                 thread,
                 root: &self.roots[&running.root],
+                workers: &self.slots[0],
+                device: &self.slots[1],
                 run: running.run.clone(),
                 report,
             }
@@ -217,7 +243,9 @@ impl World {
                     root: &self.roots[&next.root],
                     run: retry,
                     setup: setup(opening),
-                    slots: FREE,
+                    workers: &self.slots[0],
+                    device: &self.slots[1],
+                    device_limit: DEVICE_LIMIT,
                     limits: &Limits::DEFAULT,
                 }
             }
@@ -268,7 +296,7 @@ impl World {
             // The version of this row orders all commands of the thread.
             assert!(thread_in(&rows).is_some(), "{step:?}");
         }
-        assert!(rows.len() <= self.thread.queue().len() + 3, "{step:?}");
+        assert!(rows.len() <= self.thread.queue().len() + 5, "{step:?}");
         if let Step::Succeed(true) = step {
             next.sessions.insert(format!("s{}", self.runs));
         }
@@ -295,6 +323,10 @@ impl World {
                 }
                 Row::Root(root) => {
                     next.roots.insert(root.id().clone(), root);
+                }
+                Row::Slots(slots) => {
+                    let place = usize::from(matches!(slots.of(), SlotsOf::Device(_)));
+                    next.slots[place] = slots;
                 }
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
@@ -337,6 +369,11 @@ impl World {
             self.working.as_ref().map(|(run, _)| run),
             "{self:?}"
         );
+        // A thread holds its slots exactly as long as it runs.
+        let holds = |slots: &Slots| slots.threads().contains(self.thread.id());
+        let [workers, device] = &self.slots;
+        assert_eq!(holds(device), running.is_some(), "{self:?}");
+        assert_eq!(holds(workers), running.is_some() && !self.thread.is_main());
         // A run counts for its root as long as it works.
         for (id, root) in &self.roots {
             let works = running.is_some_and(|running| running.root == *id);
@@ -473,7 +510,12 @@ fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
     let (rows, _, _) = rows(decide(command, now).unwrap());
     let turn = rows.iter().find_map(|row| match row {
         Row::Turn(turn) => Some(turn.clone()),
-        Row::Bot(_) | Row::Thread(_) | Row::TurnEnd(_) | Row::Root(_) | Row::Receipt(_) => None,
+        Row::Bot(_)
+        | Row::Thread(_)
+        | Row::TurnEnd(_)
+        | Row::Root(_)
+        | Row::Slots(_)
+        | Row::Receipt(_) => None,
     });
     (thread_in(&rows).unwrap().clone(), turn.unwrap())
 }
@@ -516,7 +558,9 @@ fn a_session_continues_only_with_the_same_setup() {
             root: &world.roots[&world.thread.next().unwrap().root],
             run: RunId::new("second").unwrap(),
             setup,
-            slots: FREE,
+            workers: &world.slots[0],
+            device: &world.slots[1],
+            device_limit: DEVICE_LIMIT,
             limits: &Limits::DEFAULT,
         };
         let (rows, effects, _) = rows(decide(command, NOW).unwrap());
@@ -532,44 +576,90 @@ fn a_session_continues_only_with_the_same_setup() {
     }
 }
 
-#[test]
-fn a_thread_waits_for_a_slot_and_for_its_budget() {
+/// Starts the only turn of the thread `id`.
+fn start(id: &str, slots: &[Slots; 2], limit: usize, limits: &Limits) -> Result<Decision, Refusal> {
     let mut world = world();
+    let mut row = serde_json::to_value(&world.thread).unwrap();
+    row["id"] = id.into();
+    world.thread = serde_json::from_value(row).unwrap();
     let decision = world.decide(&Step::Send(false), NOW).unwrap();
     world = world.after(&Step::Send(false), decision);
-    let start = |slots, limits| {
-        let command = Command::Start {
-            bot: &world.bot,
-            thread: &world.thread,
-            root: &world.roots[&turn("t0")],
-            run: RunId::new("run").unwrap(),
-            setup: setup("1"),
-            slots,
-            limits,
-        };
-        decide(command, NOW)
+    let command = Command::Start {
+        bot: &world.bot,
+        thread: &world.thread,
+        root: &world.roots[&turn("t0")],
+        run: RunId::new("run").unwrap(),
+        setup: setup("1"),
+        workers: &slots[0],
+        device: &slots[1],
+        device_limit: limit,
+        limits,
     };
-    let full = |slots| start(slots, &Limits::DEFAULT).unwrap_err();
-    let slots = Slots {
-        bot_workers: WORKERS_PER_BOT,
-        ..FREE
-    };
-    assert_eq!(full(slots), Refusal::NoSlot(Full::Bot));
+    decide(command, NOW)
+}
+
+#[test]
+fn a_thread_waits_for_a_slot_and_for_its_budget() {
+    let others: Vec<String> = (0..WORKERS_PER_BOT).map(|n| format!("w{n}")).collect();
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
+    let full_bot = slots(&others, &others);
+    let refused = start("a", &full_bot, DEVICE_LIMIT, &Limits::DEFAULT);
+    assert_eq!(refused, Err(Refusal::NoSlot(Full::Bot)));
     // The last slot of a device belongs to main threads.
-    let slots = Slots { device: 15, ..FREE };
-    assert_eq!(full(slots), Refusal::NoSlot(Full::Device));
-    assert_eq!(slots.admit(true), Ok(()));
+    let [workers, device] = slots(&[], &others);
+    assert_eq!(
+        full(false, &workers, &device, others.len() + 1),
+        Some(Full::Device)
+    );
+    assert_eq!(full(true, &workers, &device, others.len() + 1), None);
     let none = Limits {
         ms: None,
         tokens: Some(0),
     };
-    let (rows, effects, _) = rows(start(FREE, &none).unwrap());
+    let decision = start("a", &slots(&[], &[]), DEVICE_LIMIT, &none).unwrap();
+    let (rows, effects, _) = rows(decision);
     let blocked = Status::NeedsYou(Need::Blocked {
         turn: turn("t0"),
         block: Block::BudgetExhausted,
     });
     assert_eq!(thread_in(&rows).unwrap().status(&Live::default()), blocked);
     assert!(effects.is_empty());
+}
+
+#[test]
+fn two_threads_cannot_both_take_the_last_slot() {
+    let device = ["w0", "w1"];
+    // One slot for workers is left on the device in the first case, and of the Bot in the second.
+    let bot: Vec<String> = (1..WORKERS_PER_BOT).map(|n| format!("w{n}")).collect();
+    let bot: Vec<&str> = bot.iter().map(String::as_str).collect();
+    for (before, limit, last) in [
+        (slots(&[], &device), 4, Full::Device),
+        (slots(&bot, &bot), DEVICE_LIMIT, Full::Bot),
+    ] {
+        let written = |thread: &str| -> Vec<Slots> {
+            let decision = start(thread, &before, limit, &Limits::DEFAULT).unwrap();
+            let slots = rows(decision).0.into_iter().filter_map(|row| match row {
+                Row::Slots(slots) => Some(slots),
+                Row::Bot(_)
+                | Row::Thread(_)
+                | Row::Turn(_)
+                | Row::TurnEnd(_)
+                | Row::Root(_)
+                | Row::Receipt(_) => None,
+            });
+            slots.collect()
+        };
+        // Both decide on the same rows and both write them, so a store that checks the revision
+        // of what it writes takes one of the two commits.
+        let (first, second) = (written("a"), written("b"));
+        let of = |rows: &[Slots]| rows.iter().map(|row| row.of().clone()).collect::<Vec<_>>();
+        assert_eq!(of(&first), of(&second));
+        assert_eq!(first.len(), before.len());
+        // The other one decides again with the rows of the first.
+        let after = [first[1].clone(), first[0].clone()];
+        let again = start("b", &after, limit, &Limits::DEFAULT);
+        assert_eq!(again, Err(Refusal::NoSlot(last)));
+    }
 }
 
 #[test]

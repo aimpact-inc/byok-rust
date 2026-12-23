@@ -9,11 +9,13 @@
 
 mod bot;
 mod budget;
+mod slots;
 mod thread;
 mod turn;
 
 pub use bot::{Bot, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
+pub use slots::{SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT, full};
 pub use thread::{
     AUTO_CLOSE_MS, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX, Queued,
     QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State, Status, Thread, Title,
@@ -26,10 +28,6 @@ pub use turn::{
 use crate::{BotId, RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
-/// Workers of one Bot that run at the same time. A device takes as many readers of one home.
-pub const WORKERS_PER_BOT: u32 = 8;
-/// The slots of a device that only main threads use, so that a Bot always answers.
-pub const SLOTS_FOR_MAIN: u32 = 1;
 /// How long "later" puts a result off.
 pub const LATER_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -81,7 +79,10 @@ pub enum Command<'a> {
         root: &'a Root,
         run: RunId,
         setup: Setup,
-        slots: Slots,
+        /// The slots of the Bot and of the device that takes the run.
+        workers: &'a Slots,
+        device: &'a Slots,
+        device_limit: usize,
         limits: &'a Limits,
     },
     /// The Host cannot make an offer for [`Thread::next`].
@@ -95,6 +96,9 @@ pub enum Command<'a> {
         bot: &'a Bot,
         thread: &'a Thread,
         root: &'a Root,
+        workers: &'a Slots,
+        /// Of [`Running::device`].
+        device: &'a Slots,
         run: RunId,
         report: Report,
     },
@@ -171,14 +175,6 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// How many runs hold a slot, counted in the transaction of the command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slots {
-    pub bot_workers: u32,
-    pub device: u32,
-    pub device_limit: u32,
-}
-
 /// Which limit a turn waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Full {
@@ -195,6 +191,7 @@ pub enum Row {
     Turn(Turn),
     TurnEnd(TurnEnd),
     Root(Root),
+    Slots(Slots),
     Receipt(Receipt),
 }
 
@@ -424,10 +421,16 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             root,
             run,
             setup,
-            slots,
+            workers,
+            device,
+            device_limit,
             limits,
         } => {
             thread.belongs_to(&bot.id)?;
+            workers.is(&SlotsOf::Bot(bot.id.clone()))?;
+            let SlotsOf::Device(installation) = device.of() else {
+                return Err(Refusal::WrongRow);
+            };
             if thread.running().is_some() {
                 return Err(Refusal::ThreadBusy);
             }
@@ -438,14 +441,25 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 rows.push(Row::Thread(next));
                 return Ok(commit(rows, Reply::Done));
             }
-            slots.admit(thread.is_main())?;
+            let main = thread.is_main();
+            if let Some(full) = full(main, workers, device, device_limit) {
+                return Err(Refusal::NoSlot(full));
+            }
             if root.exhausted(limits, now) {
                 return block(next, Block::BudgetExhausted);
             }
             let root = root.start(run.clone(), now);
-            let effects = next.start(run, setup, now)?;
+            let effects = next.start(run, setup, installation.clone(), now)?;
+            let mut rows = vec![
+                Row::Thread(next),
+                Row::Root(root),
+                Row::Slots(device.with(&thread.id)),
+            ];
+            if !main {
+                rows.push(Row::Slots(workers.with(&thread.id)));
+            }
             Ok(Decision::Commit {
-                rows: vec![Row::Thread(next), Row::Root(root)],
+                rows,
                 effects,
                 reply: Reply::Done,
             })
@@ -464,6 +478,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             bot,
             thread,
             root,
+            workers,
+            device,
             run,
             report,
         } => {
@@ -472,7 +488,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 return Ok(Decision::Unchanged(Reply::Done));
             };
             root.is(&running.root)?;
-            end(bot, thread.clone(), root, &run, report, now)
+            workers.is(&SlotsOf::Bot(bot.id.clone()))?;
+            device.is(&SlotsOf::Device(running.device.clone()))?;
+            let mut free = vec![Row::Slots(device.without(&thread.id))];
+            if !thread.is_main() {
+                free.push(Row::Slots(workers.without(&thread.id)));
+            }
+            end(bot, thread.clone(), root, free, &run, report, now)
         }
         Command::CancelTurn { thread, turn } => {
             let mut next = thread.clone();
@@ -563,19 +585,6 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
     }
 }
 
-impl Slots {
-    pub fn admit(&self, main: bool) -> Result<(), Refusal> {
-        if !main && self.bot_workers >= WORKERS_PER_BOT {
-            return Err(Refusal::NoSlot(Full::Bot));
-        }
-        let reserved = if main { 0 } else { SLOTS_FOR_MAIN };
-        if self.device >= self.device_limit.saturating_sub(reserved) {
-            return Err(Refusal::NoSlot(Full::Device));
-        }
-        Ok(())
-    }
-}
-
 /// Queues a turn that starts a root of its own.
 fn new_root(
     mut thread: Thread,
@@ -613,6 +622,7 @@ fn end(
     bot: &Bot,
     mut thread: Thread,
     root: &Root,
+    free: Vec<Row>,
     run: &RunId,
     report: Report,
     now: u64,
@@ -648,6 +658,7 @@ fn end(
     };
     let (mut rows, effects) = thread.end(outcome, memory_changed, now);
     rows.extend([Row::Thread(thread), Row::Root(root.settle(run, used, now))]);
+    rows.extend(free);
     Ok(Decision::Commit {
         rows,
         effects,

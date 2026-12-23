@@ -7,6 +7,7 @@
 use super::turn::{Ending, Failure, Quota, TurnEnd};
 use super::{Effect, Full, Outcome, Refusal, Row};
 use crate::{BotId, RunId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
 use serde::{Deserialize, Serialize};
 
 /// Turns that can wait in one thread. It bounds the rows of every command.
@@ -102,6 +103,7 @@ pub struct Running {
     pub root: TurnId,
     pub run: RunId,
     pub since: u64,
+    pub device: InstallationId,
     pub setup: Setup,
     pub session: Plan,
     /// The owner asked to stop it. The Host has the request.
@@ -618,6 +620,7 @@ impl Thread {
         &mut self,
         run: RunId,
         setup: Setup,
+        device: InstallationId,
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
         let keeps_session = self.keeps_session();
@@ -657,6 +660,7 @@ impl Thread {
             root: next.root,
             run,
             since: now,
+            device,
             setup,
             session,
             cancelling: false,

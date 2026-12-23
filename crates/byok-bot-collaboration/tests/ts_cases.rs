@@ -5,14 +5,42 @@
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{RunId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 const CASES: &str = include_str!("ts/rule-cases.ndjson");
 
-/// Cases without a rule here.
-const NOT_PORTED: &[(&str, usize, &str)] = &[];
+/// Cases without a rule here: why, how many, and where the behavior belongs.
+const NOT_PORTED: &[(&str, usize, &str)] = &[
+    (
+        "turns that a Bot starts, and reports",
+        77,
+        "third slice of B-1",
+    ),
+    (
+        "turns that a card or a question starts",
+        7,
+        "second slice of B-1",
+    ),
+    ("status of cards and questions", 4, "second slice of B-1"),
+    ("a turn charged to another root", 3, "third slice of B-1"),
+    ("an offer that cannot be written", 1, "B-3"),
+    ("a sealed routine, whose offer the Host makes", 2, "B-3"),
+    ("too many images in one message", 1, "B-3, at the border"),
+    ("a turn that ended before", 2, "`Command::End` finds no run"),
+    ("a turn id that exists", 4, "`decide_once`"),
+    ("a turn that does not wait", 3, "`Command::Start` took it"),
+    ("a run that holds its slot", 1, "`Refusal::ThreadBusy`"),
+    ("a run that starts twice", 1, "`Refusal::ThreadBusy`"),
+    ("cost limits", 4, "dropped: nothing reports a cost"),
+    (
+        "a message with the authority of a Bot",
+        2,
+        "dropped: no command makes one",
+    ),
+];
 
 struct Difference {
     rule: &'static str,
@@ -21,7 +49,38 @@ struct Difference {
     why: &'static str,
 }
 
-const DIFFERENCES: &[Difference] = &[];
+const DIFFERENCES: &[Difference] = &[
+    Difference {
+        rule: "sealDueBatches",
+        results: &[
+            (1, r#"["key_changed"]"#, r#"["open"]"#),
+            (1, r#"["open", "key_changed"]"#, r#"["open", "open"]"#),
+        ],
+        why: "A changed model or profile of the Bot does not end the time in which messages join. \
+              The turn starts later with the setup of that moment, so its messages share it.",
+    },
+    Difference {
+        rule: "admitUserInput",
+        results: &[
+            (1, "own 1 true", "earlier 2 true"),
+            (1, "own 1 true", "earlier 3 true"),
+            (1, "earlier 0 true", "earlier 0 false"),
+        ],
+        why: "The first is the changed setup again. In the second, TS counts the text that frames \
+              the messages for the agent; here only the messages count. In the third, TS leaves a \
+              batch open that waits for nothing until its next sync; here the end of the run closed \
+              it.",
+    },
+    Difference {
+        rule: "admitDeviceSlot",
+        results: &[(
+            1,
+            "A device concurrency limit is a positive safe integer",
+            "false",
+        )],
+        why: "A device without slots takes no run. The Host checks its configuration when it reads it.",
+    },
+];
 
 #[test]
 fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
@@ -30,12 +89,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
     let mut differences: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for line in CASES.lines() {
         let case: Value = serde_json::from_str(line).unwrap();
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&case)));
-        let Ok(compared) = caught else {
-            println!("PANIC {}", text(&case["rule"]));
-            continue;
-        };
-        match compared {
+        match compare(&case) {
             Err(why) => *not_ported.entry(why).or_default() += 1,
             Ok((ts, here)) if ts == here => matches += 1,
             Ok((ts, here)) => {
@@ -43,13 +97,6 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
                 *differences.entry(key).or_default() += 1;
             }
         }
-    }
-    println!("RESULT {matches}");
-    for (key, count) in &not_ported {
-        println!("NOT {count} {key}");
-    }
-    for ((rule, ts, here), count) in &differences {
-        println!("DIFF {count} {rule}\n   ts   {ts}\n   here {here}");
     }
     let listed = NOT_PORTED.iter().map(|(what, count, _)| (*what, *count));
     assert_eq!(not_ported, listed.collect());
@@ -61,7 +108,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 0);
+    assert_eq!(matches, 413);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -167,7 +214,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
             session => json!({ "plan": "resume", "session": session }),
         };
         json!({ "turn": turn["id"], "root": turn["root"], "run": turn["id"], "since": 0,
-            "setup": setup, "session": plan, "cancelling": false })
+            "device": "device", "setup": setup, "session": plan, "cancelling": false })
     });
     let slot = match (&running, session) {
         (Some(_), _) if row["reopened"] != true => json!({ "held": "lent" }),
@@ -310,7 +357,7 @@ fn apply(decision: Decision) -> Applied {
             Row::Turn(turn) => outcome.turn = Some(turn),
             Row::TurnEnd(end) => outcome.ends.push(end),
             Row::Root(root) => outcome.root = Some(root),
-            Row::Bot(_) | Row::Receipt(_) => {}
+            Row::Bot(_) | Row::Slots(_) | Row::Receipt(_) => {}
         }
     }
     outcome
@@ -647,6 +694,8 @@ fn late_session(case: &Value) -> (String, String) {
         bot: &bot(Standing::Active),
         thread: &row,
         root: &root(&Value::Null, run.root.as_str()),
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
         run: run.run.clone(),
         report: Report::Ended {
             outcome: Outcome::Succeeded {
@@ -678,6 +727,8 @@ fn lost_session(case: &Value) -> (String, String) {
         bot: &bot(Standing::Active),
         thread: &row,
         root: &root(&Value::Null, run.root.as_str()),
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
         run: run.run.clone(),
         report: Report::SessionLost {
             retry: RunId::new("retry").unwrap(),
@@ -694,16 +745,16 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     let (turn, state) = (&case["args"], &case["before"]);
     let (id, thread_id) = (text(&turn["id"]), text(&turn["threadId"]));
     if !state["turns"][id].is_null() {
-        return Err("a turn id that exists: each request is applied once");
+        return Err("a turn id that exists");
     }
     if case["error"]
         .as_str()
         .is_some_and(|error| error.starts_with('['))
     {
-        return Err("the image limit of the wire: the Host checks a message at its border");
+        return Err("too many images in one message");
     }
     if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
-        return Err("a turn charged to another root: only turns that a Bot starts are");
+        return Err("a turn charged to another root");
     }
     let row = thread(state, thread_id, &Value::Null);
     let bot = bot(Standing::Active);
@@ -755,13 +806,13 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
     let (facts, now) = (&args["facts"], number(&args["now"]));
     let turn = &before["turns"][id];
     if !turn["conclusion"].is_null() {
-        return Err("a turn that ended: the Host has no run for it");
+        return Err("a turn that ended before");
     }
     if !turn["sealedRoutine"].is_null() && args["active"] == true {
-        return Err("sealed routines: the Host makes the offer");
+        return Err("a sealed routine, whose offer the Host makes");
     }
     if case["after"]["turns"][id]["conclusion"].is_null() {
-        return Err("an offer that cannot be written: B-3");
+        return Err("an offer that cannot be written");
     }
     let conclusion = &facts["intent"][id]["conclusion"];
     let row = running(case);
@@ -780,6 +831,8 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
             bot: &bot(Standing::Active),
             thread: &row,
             root: &root,
+            workers: &slots(&[])[0],
+            device: &slots(&["t"])[1],
             run: row.running().unwrap().run.clone(),
             report: Report::Ended {
                 outcome,
@@ -791,7 +844,13 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
     } else {
         assert_eq!(args["active"], false);
         let row = thread(before, text(&turn["threadId"]), &Value::Null);
-        apply(decide(start(&bot(Standing::Suspended), &row, &root), now).unwrap())
+        apply(
+            decide(
+                start(&bot(Standing::Suspended), &row, &root, &slots(&[])),
+                now,
+            )
+            .unwrap(),
+        )
     };
     let end = outcome
         .ends
@@ -802,7 +861,21 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
     Ok((ts, format!("{:?}", end.ending)))
 }
 
-fn start<'a>(bot: &'a Bot, thread: &'a Thread, root: &'a Root) -> Command<'a> {
+/// The slots of the Bot and of its device, with these threads on the device.
+fn slots(device: &[&str]) -> [Slots; 2] {
+    let installation = InstallationId::new("device").unwrap();
+    let mut row = serde_json::to_value(Slots::new(SlotsOf::Device(installation))).unwrap();
+    row["threads"] = json!(device);
+    let workers = Slots::new(SlotsOf::Bot(bot(Standing::Active).id().clone()));
+    [workers, serde_json::from_value(row).unwrap()]
+}
+
+fn start<'a>(
+    bot: &'a Bot,
+    thread: &'a Thread,
+    root: &'a Root,
+    slots: &'a [Slots; 2],
+) -> Command<'a> {
     Command::Start {
         bot,
         thread,
@@ -814,11 +887,9 @@ fn start<'a>(bot: &'a Bot, thread: &'a Thread, root: &'a Root) -> Command<'a> {
             account: None,
             opening: "1".into(),
         },
-        slots: Slots {
-            bot_workers: 0,
-            device: 0,
-            device_limit: 16,
-        },
+        workers: &slots[0],
+        device: &slots[1],
+        device_limit: 16,
         limits: &Limits::DEFAULT,
     }
 }
@@ -893,21 +964,20 @@ fn slot(case: &Value) -> Result<(String, String), &'static str> {
     let args = case["args"].as_array().unwrap();
     let (intent, limit) = (&args[0], number(&args[2]));
     if intent["occupies"] == true {
-        return Err("a run that holds its slot: it does not start again");
+        return Err("a run that holds its slot");
     }
     let others = args[1].as_array().unwrap().iter();
     let same =
         others.filter(|row| row["occupies"] == true && row["deviceId"] == intent["deviceId"]);
-    let slots = Slots {
-        bot_workers: 0,
-        device: same.count() as u32,
-        device_limit: limit as u32,
-    };
+    let others: Vec<&str> = same.map(|row| text(&row["id"])).collect();
+    let [workers, device] = slots(&others);
     let ts = match case["error"].as_str() {
         Some(error) => error.to_owned(),
         None => case["result"].to_string(),
     };
-    Ok((ts, slots.admit(intent["main"] == true).is_ok().to_string()))
+    let main = intent["main"] == true;
+    let full = full(main, &workers, &device, limit as usize);
+    Ok((ts, full.is_none().to_string()))
 }
 
 // Coalescing.
@@ -990,7 +1060,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     let queue = row["state"]["queue"].as_array_mut().unwrap();
     queue.retain(|queued| !queued["joins_until"].is_null());
     row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0,
-        "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1" },
+        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1" },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false });
     let row: Thread = serde_json::from_value(row).unwrap();
     if busy {
@@ -1000,6 +1070,8 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
         bot: &bot(Standing::Active),
         thread: &row,
         root: &root(&Value::Null, "busy"),
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
         run: RunId::new("busy").unwrap(),
         report: Report::Ended {
             outcome: Outcome::Cancelled,
@@ -1022,17 +1094,11 @@ fn send(case: &Value) -> Result<(String, String), &'static str> {
         before["inputBatches"][batch]["state"] == "open"
     };
     if from_bot(input) || rows(&before["inputs"]).filter(collecting).any(from_bot) {
-        return Err("a message with the authority of a Bot: no command makes one");
+        return Err("a message with the authority of a Bot");
     }
     // A repeated request comes without the facts of the Bot.
     let busy = args["given"]["bot"]["busy"] != false;
-    let name = |turn: &str| {
-        if turn == id {
-            "own".to_owned()
-        } else {
-            turn.to_owned()
-        }
-    };
+    let name = |turn: &str| if turn == id { "own" } else { "earlier" };
     let ts = match case["error"].as_str() {
         Some(error) => error.to_owned(),
         None => {
@@ -1048,6 +1114,12 @@ fn send(case: &Value) -> Result<(String, String), &'static str> {
     let row = thread_with(before, text(&input["threadId"]), busy);
     let policy = coalesce(&args["policy"]);
     let sent = send_one(before, &row, input, policy.as_ref(), now, earlier);
+    if let (Ok(sent), Some(target)) = (&sent, case["result"]["id"].as_str()) {
+        assert!(
+            target == id || [id, target].contains(&sent.1.as_str()),
+            "{case}"
+        );
+    }
     let here = match sent {
         Err(refusal) => refused(refusal),
         Ok((_, turn, messages, more)) => format!("{} {messages} {more}", name(&turn)),
@@ -1199,7 +1271,7 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
         "rootBudgetExhausted" => {
             let policy = &rest[0];
             if !policy["maxCost"].is_null() {
-                return Err("cost limits: nothing reports a cost");
+                return Err("cost limits");
             }
             let limits = match policy {
                 Value::Null => Limits::default(),
@@ -1222,15 +1294,15 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
         "reserveRootBudget" => {
             let budget = &before["budgets"][id];
             if !budget["active"][text(&rest[0])].is_null() {
-                return Err("a run that starts twice: a thread runs one turn");
+                return Err("a run that starts twice");
             }
             let state = json!({ "threads": { "t": { "title": "T", "origin": "owner",
                 "createdAt": 0, "lastTurnOrdinal": 1 } },
                 "turns": { "u": { "id": "u", "threadId": "t", "root": id, "ordinal": 1,
                 "source": "user" } } });
             let thread = thread(&state, "t", &Value::Null);
-            let active = bot(Standing::Active);
-            let mut command = start(&active, &thread, &row);
+            let (active, free) = (bot(Standing::Active), slots(&[]));
+            let mut command = start(&active, &thread, &row, &free);
             if let Command::Start { run, .. } = &mut command {
                 *run = RunId::new(text(&rest[0])).unwrap();
             }
@@ -1262,6 +1334,8 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
                 bot: &bot(Standing::Active),
                 thread: &thread,
                 root: &row,
+                workers: &slots(&[])[0],
+                device: &slots(&["t"])[1],
                 run: RunId::new(run).unwrap(),
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
@@ -1278,7 +1352,7 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
 
 fn budget_policy(given: &Value, case: &Value) -> Result<(String, String), &'static str> {
     if !given["maxCost"].is_null() {
-        return Err("cost limits: nothing reports a cost");
+        return Err("cost limits");
     }
     let ms = |policy: &Value| policy["maxDurationMs"].as_u64();
     let here = match ms(given) {

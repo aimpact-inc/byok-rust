@@ -56,5 +56,6 @@ id! {
     /// One piece of work in a thread, answered by one reply.
     TurnId;
     /// The run that the Host carries out for a turn. The Host retries it without asking here.
+    // TODO(#58): use `byok_kernel::RunId` as soon as it is on main.
     RunId;
 }
