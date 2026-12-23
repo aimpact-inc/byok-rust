@@ -17,6 +17,7 @@ async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }
+byok-store = { path = "crates/byok-store" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
