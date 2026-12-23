@@ -61,6 +61,7 @@ fn tenant() -> TenantId {
 fn note(stage: &Stage, file: &str, line: &str) {
     let path = stage.path(file);
     let mut file = OpenOptions::new().create(true).append(true).open(path);
+    // In one write: a kill between the line and its end would join it to the next one.
     let line = format!("{line}\n");
     file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
 }
