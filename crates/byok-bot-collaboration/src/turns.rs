@@ -19,7 +19,7 @@ use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
 };
-use crate::store::rows::change;
+use crate::store::rows::{Record as _, change};
 use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
@@ -752,8 +752,10 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Ok(None);
         };
-        let turn = self.bots.turn(tenant, &next.turn).await?;
-        let turn = turn.ok_or(Error::NotFound)?;
+        let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
+        let (Some(turn), Some(turn_revision)) = (turn, revision) else {
+            return Err(Error::NotFound);
+        };
         let context = Context::load(store, tenant, &thread, &turn).await?;
         let block = async |reason: String, basis| {
             let intent = Intent::Block {
@@ -776,10 +778,17 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
+        // Another message can join the turn until it starts, and the agent has to read it.
+        let mut basis = place.basis;
+        basis.push(RowCheck {
+            area: Turn::AREA.into(),
+            key: turn.id.to_string(),
+            revision: turn_revision,
+        });
         let registry = &self.actions.registry;
         let actions = match ear::proposable(registry, &place.actions) {
             Ok(actions) => actions,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &actions);
@@ -796,7 +805,7 @@ impl Turns {
         let envelope = context.envelope(place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
         let start = Start {
             thread: id.clone(),
@@ -808,13 +817,13 @@ impl Turns {
                 runtime: place.runtime,
                 account: place.account,
                 opening: digest,
-                can_resume: place.can_resume,
+                can_resume: place.can_resume && !ear::may_have_broken(&thread),
             },
             device: place.device,
             device_limit: place.device_limit,
             limits: place.limits,
             wait: place.wait,
-            basis: place.basis,
+            basis,
             beside: vec![change(&told, revision)?],
         };
         // Trying again would not help, so the owner has to know.
