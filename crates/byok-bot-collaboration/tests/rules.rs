@@ -1,0 +1,630 @@
+//! Walks every state that a thread can reach with a few turns, runs and messages, and checks what
+//! must hold in each of them. A second group of tests covers limits that the walk leaves out.
+#![allow(clippy::unwrap_used)]
+
+use byok_bot_collaboration::rules::*;
+use byok_bot_collaboration::{BotId, RunId, ThreadId, TurnId};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+const NOW: u64 = 1_000;
+const MAX_TURNS: usize = 3;
+const MAX_RUNS: usize = 3;
+const MAX_MESSAGES: usize = 3;
+
+/// The rows of one thread, and what the outside world did for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct World {
+    bot: Bot,
+    thread: Thread,
+    turns: BTreeMap<TurnId, Turn>,
+    ends: BTreeMap<TurnId, Ending>,
+    roots: BTreeMap<TurnId, Root>,
+    runs: usize,
+    messages: usize,
+    /// The run that works, with the session that it continues.
+    working: Option<(RunId, Option<String>)>,
+    /// Sessions that a device keeps.
+    sessions: BTreeSet<String>,
+}
+
+fn turn(id: &str) -> TurnId {
+    TurnId::new(id).unwrap()
+}
+
+fn setup(opening: &str) -> Setup {
+    Setup {
+        provider: "provider".into(),
+        runtime: "runtime".into(),
+        account: None,
+        opening: opening.into(),
+    }
+}
+
+fn message(id: &str) -> Message {
+    Message {
+        id: id.into(),
+        text: "text".into(),
+        images: Vec::new(),
+        received_at: NOW,
+    }
+}
+
+fn coalesce() -> Coalesce {
+    Coalesce::new(10_000, 2, 1024, 32_768).unwrap()
+}
+
+const FREE: Slots = Slots {
+    bot_workers: 0,
+    device: 0,
+    device_limit: 16,
+};
+
+fn rows(decision: Decision) -> (Vec<Row>, Vec<Effect>, Reply) {
+    match decision {
+        Decision::Commit {
+            rows,
+            effects,
+            reply,
+        } => (rows, effects, reply),
+        Decision::Unchanged(reply) => (Vec::new(), Vec::new(), reply),
+    }
+}
+
+fn thread_in(rows: &[Row]) -> Option<&Thread> {
+    rows.iter().find_map(|row| match row {
+        Row::Thread(thread) => Some(thread),
+        Row::Bot(_) | Row::Turn(_) | Row::TurnEnd(_) | Row::Root(_) | Row::Receipt(_) => None,
+    })
+}
+
+fn new_bot() -> (Bot, Thread) {
+    let command = Command::CreateBot {
+        bot: BotId::new("bot").unwrap(),
+        main: ThreadId::new("main").unwrap(),
+        title: Title::new("Main").unwrap(),
+    };
+    let (rows, _, _) = rows(decide(command, NOW).unwrap());
+    let [Row::Bot(bot), Row::Thread(main)] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    (bot.clone(), main.clone())
+}
+
+fn new_thread(bot: &Bot, routine: bool) -> Thread {
+    let command = Command::OpenThread {
+        bot,
+        id: ThreadId::new("thread").unwrap(),
+        routine,
+        title: Title::new("Work").unwrap(),
+        provider: None,
+    };
+    thread_in(&rows(decide(command, NOW).unwrap()).0)
+        .unwrap()
+        .clone()
+}
+
+impl World {
+    fn new(bot: Bot, thread: Thread) -> Self {
+        Self {
+            bot,
+            thread,
+            turns: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            runs: 0,
+            messages: 0,
+            working: None,
+            sessions: BTreeSet::new(),
+        }
+    }
+
+    /// Everything that can happen now, with the time at which it happens.
+    fn steps(&self) -> Vec<(u64, Step)> {
+        let mut steps = vec![
+            (NOW, Step::Close),
+            (NOW + AUTO_CLOSE_MS, Step::CloseIdle),
+            (NOW, Step::Reopen),
+            (NOW, Step::Block),
+        ];
+        let standings = [Standing::Active, Standing::Suspended, Standing::Archived];
+        steps.extend(standings.map(|standing| (NOW, Step::Standing(standing))));
+        if self.turns.len() < MAX_TURNS {
+            steps.push((NOW, Step::Trigger));
+        }
+        if self.turns.len() < MAX_TURNS && self.messages < MAX_MESSAGES {
+            steps.push((NOW, Step::Send(false)));
+            steps.push((NOW, Step::Send(true)));
+        }
+        if self.runs < MAX_RUNS {
+            steps.push((NOW, Step::Start("1")));
+            steps.push((NOW, Step::Start("2")));
+        }
+        steps.extend(
+            self.turns
+                .keys()
+                .map(|turn| (NOW, Step::Cancel(turn.clone()))),
+        );
+        steps.extend(
+            self.turns
+                .keys()
+                .map(|turn| (NOW, Step::View(turn.clone()))),
+        );
+        if let Some(last) = self.thread.last() {
+            for choice in [Choice::Close, Choice::Park, Choice::Later, Choice::Resume] {
+                let review = Step::Review(last.turn.clone(), choice);
+                steps.push((NOW + REVIEW_AFTER_MS, review));
+            }
+        }
+        if self.working.is_some() {
+            steps.push((NOW, Step::Lost));
+            steps.push((NOW, Step::Succeed(true)));
+            steps.push((NOW, Step::Succeed(false)));
+            steps.push((NOW, Step::Fail));
+            steps.push((NOW, Step::Stopped));
+        }
+        steps
+    }
+
+    fn decide(&self, step: &Step, now: u64) -> Result<Decision, Refusal> {
+        let (bot, thread) = (&self.bot, &self.thread);
+        let new = turn(&format!("t{}", self.turns.len()));
+        let retry = RunId::new(format!("r{}", self.runs)).unwrap();
+        let live = Live::default();
+        let coalesce = coalesce();
+        let report = |report: Report| {
+            let running = thread.running().unwrap();
+            Command::End {
+                bot,
+                thread,
+                root: &self.roots[&running.root],
+                run: running.run.clone(),
+                report,
+            }
+        };
+        let ended = |outcome: Outcome| {
+            report(Report::Ended {
+                outcome,
+                used: None,
+                memory_changed: Vec::new(),
+            })
+        };
+        let command = match step {
+            Step::Standing(standing) => Command::SetStanding {
+                bot,
+                standing: *standing,
+            },
+            Step::Send(joins) => Command::Send {
+                bot,
+                thread,
+                joinable: thread.joinable(now).map(|turn| &self.turns[turn]),
+                new,
+                sender: "owner".into(),
+                message: message(&format!("m{}", self.messages)),
+                coalesce: joins.then_some(&coalesce),
+            },
+            Step::Trigger => Command::Trigger {
+                bot,
+                thread,
+                new,
+                request: "event".into(),
+                authority: Authority::Bot,
+            },
+            Step::Start(opening) => {
+                let next = thread.next().ok_or(Refusal::NothingToStart)?;
+                Command::Start {
+                    bot,
+                    thread,
+                    root: &self.roots[&next.root],
+                    run: retry,
+                    setup: setup(opening),
+                    slots: FREE,
+                    limits: &Limits::DEFAULT,
+                }
+            }
+            Step::Block => Command::Block {
+                thread,
+                turn: thread.next().ok_or(Refusal::NothingToStart)?.turn.clone(),
+                reason: "no model".into(),
+            },
+            Step::Lost => report(Report::SessionLost { retry }),
+            Step::Succeed(keeps) => ended(Outcome::Succeeded {
+                note: None,
+                session: keeps.then(|| format!("s{}", self.runs)),
+            }),
+            Step::Fail => ended(Outcome::Failed(Failure::NotRun)),
+            Step::Stopped => ended(Outcome::Cancelled),
+            Step::Cancel(turn) => Command::CancelTurn {
+                thread,
+                turn: turn.clone(),
+            },
+            Step::Close => Command::CloseThread {
+                thread,
+                routine_active: false,
+            },
+            Step::CloseIdle => Command::CloseIdleThread {
+                thread,
+                live: &live,
+            },
+            Step::Reopen => Command::ReopenThread { thread },
+            Step::View(result) => Command::ViewThread {
+                thread,
+                result: result.clone(),
+            },
+            Step::Review(result, choice) => Command::ReviewThread {
+                thread,
+                live: &live,
+                result: result.clone(),
+                choice: *choice,
+            },
+        };
+        decide(command, now)
+    }
+
+    /// The world after the commit. It fails when a row or an effect contradicts an earlier one.
+    fn after(&self, step: &Step, decision: Decision) -> Self {
+        let mut next = self.clone();
+        let (rows, effects, _) = rows(decision);
+        if !matches!(step, Step::Standing(_)) && !rows.is_empty() {
+            // The version of this row orders all commands of the thread.
+            assert!(thread_in(&rows).is_some(), "{step:?}");
+        }
+        assert!(rows.len() <= self.thread.queue().len() + 3, "{step:?}");
+        if let Step::Succeed(true) = step {
+            next.sessions.insert(format!("s{}", self.runs));
+        }
+        if matches!(step, Step::Send(_)) && !rows.is_empty() {
+            next.messages += 1;
+        }
+        let ends = matches!(
+            step,
+            Step::Succeed(_) | Step::Fail | Step::Stopped | Step::Lost
+        );
+        if ends {
+            next.working = None;
+        }
+        for row in rows {
+            match row {
+                Row::Bot(bot) => next.bot = bot,
+                Row::Thread(thread) => next.thread = thread,
+                Row::Turn(turn) => {
+                    assert!(!self.ends.contains_key(&turn.id), "{step:?}");
+                    next.turns.insert(turn.id.clone(), turn);
+                }
+                Row::TurnEnd(end) => {
+                    assert_eq!(next.ends.insert(end.turn, end.ending), None, "{step:?}");
+                }
+                Row::Root(root) => {
+                    next.roots.insert(root.id().clone(), root);
+                }
+                Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
+            }
+        }
+        for effect in effects {
+            match effect {
+                Effect::StartRun { run, session, .. } => {
+                    let session = match session {
+                        Plan::Fresh { .. } => None,
+                        Plan::Resume { session } => Some(session),
+                    };
+                    next.runs += 1;
+                    assert_eq!(next.working.replace((run, session)), None, "{step:?}");
+                }
+                Effect::CancelRun { run } => {
+                    assert_eq!(self.working.as_ref().map(|(run, _)| run), Some(&run));
+                    assert!(!self.thread.running().unwrap().cancelling);
+                }
+                Effect::Release { session } => {
+                    assert!(next.sessions.remove(&session), "{step:?} {session}");
+                }
+            }
+        }
+        next
+    }
+
+    fn check(&self) {
+        let queue = self.thread.queue();
+        assert!(queue.is_sorted_by_key(|queued| queued.lane), "{self:?}");
+        assert!(self.thread.is_open() || queue.is_empty(), "{self:?}");
+        // Each turn waits, runs or has ended.
+        let running = self.thread.running();
+        let mut turns: Vec<&TurnId> = queue.iter().map(|queued| &queued.turn).collect();
+        turns.extend(running.map(|running| &running.turn));
+        turns.extend(self.ends.keys());
+        turns.sort();
+        assert_eq!(turns, self.turns.keys().collect::<Vec<_>>(), "{self:?}");
+        assert_eq!(
+            running.map(|running| &running.run),
+            self.working.as_ref().map(|(run, _)| run),
+            "{self:?}"
+        );
+        // A run counts for its root as long as it works.
+        for (id, root) in &self.roots {
+            let works = running.is_some_and(|running| running.root == *id);
+            assert_eq!(root.spent(NOW + 1).ms, u64::from(works), "{self:?}");
+        }
+        // Each session that a device keeps has one holder, so it is released once.
+        let row = serde_json::to_value(&self.thread).unwrap();
+        let idle = row["state"]["session"]["session"]
+            .as_str()
+            .map(str::to_owned);
+        let resumed = self
+            .working
+            .as_ref()
+            .and_then(|(_, session)| session.clone());
+        assert!(idle.is_none() || running.is_none(), "{self:?}");
+        let held: BTreeSet<String> = idle.into_iter().chain(resumed).collect();
+        assert_eq!(held, self.sessions, "{self:?}");
+        // Messages join only while something else keeps the thread busy.
+        if self.thread.joinable(NOW).is_some() {
+            assert!(running.is_some() || queue.len() > 1, "{self:?}");
+        }
+        assert_eq!(serde_json::from_value::<Thread>(row).unwrap(), self.thread);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Standing(Standing),
+    Send(bool),
+    Trigger,
+    Start(&'static str),
+    Block,
+    Lost,
+    Succeed(bool),
+    Fail,
+    Stopped,
+    Cancel(TurnId),
+    Close,
+    CloseIdle,
+    Reopen,
+    View(TurnId),
+    Review(TurnId, Choice),
+}
+
+/// Whether a repeated step finds nothing to do. The others create something each time.
+fn settles(step: &Step) -> bool {
+    match step {
+        Step::Standing(_)
+        | Step::Block
+        | Step::Cancel(_)
+        | Step::Close
+        | Step::Reopen
+        | Step::View(_) => true,
+        Step::Send(_)
+        | Step::Trigger
+        | Step::Start(_)
+        | Step::Lost
+        | Step::Succeed(_)
+        | Step::Fail
+        | Step::Stopped
+        | Step::CloseIdle
+        | Step::Review(..) => false,
+    }
+}
+
+fn walk(start: World) -> (usize, BTreeSet<&'static str>) {
+    let mut seen = HashSet::from([start.clone()]);
+    let mut open = vec![start];
+    let mut statuses = BTreeSet::new();
+    while let Some(world) = open.pop() {
+        world.check();
+        statuses.insert(match world.thread.status(&Live::default()) {
+            Status::Resolved { .. } => "resolved",
+            Status::NeedsYou(_) => "needs you",
+            Status::Working { .. } => "working",
+            Status::Waiting { .. } => "waiting",
+            Status::ReadyForReview { .. } => "ready for review",
+            Status::Idle(_) => "idle",
+        });
+        for (now, step) in world.steps() {
+            let Ok(decision) = world.decide(&step, now) else {
+                continue;
+            };
+            let next = world.after(&step, decision);
+            if settles(&step) {
+                let again = next.decide(&step, now);
+                let quiet = matches!(again, Ok(Decision::Unchanged(_)) | Err(_));
+                assert!(quiet || matches!(step, Step::Block), "{step:?} {world:?}");
+            }
+            if seen.insert(next.clone()) {
+                open.push(next);
+            }
+        }
+    }
+    (seen.len(), statuses)
+}
+
+#[test]
+fn every_reachable_state_of_a_thread_keeps_the_rules() {
+    let (bot, main) = new_bot();
+    let owner = new_thread(&bot, false);
+    let routine = new_thread(&bot, true);
+    let all = [
+        "idle",
+        "needs you",
+        "ready for review",
+        "resolved",
+        "waiting",
+        "working",
+    ];
+    let (states, statuses) = walk(World::new(bot.clone(), owner));
+    println!("{states} states");
+    assert_eq!(statuses, BTreeSet::from(all));
+    let (_, statuses) = walk(World::new(bot.clone(), routine));
+    assert_eq!(statuses, BTreeSet::from(all));
+    let (_, statuses) = walk(World::new(bot, main));
+    let main = ["idle", "needs you", "waiting", "working"];
+    assert_eq!(statuses, BTreeSet::from(main));
+}
+
+fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
+    let mut message = message(new);
+    message.text = text.into();
+    let command = Command::Send {
+        bot: &world.bot,
+        thread: &world.thread,
+        joinable: world.thread.joinable(now).map(|turn| &world.turns[turn]),
+        new: turn(new),
+        sender: "owner".into(),
+        message,
+        coalesce: None,
+    };
+    let (rows, _, _) = rows(decide(command, now).unwrap());
+    let turn = rows.iter().find_map(|row| match row {
+        Row::Turn(turn) => Some(turn.clone()),
+        Row::Bot(_) | Row::Thread(_) | Row::TurnEnd(_) | Row::Root(_) | Row::Receipt(_) => None,
+    });
+    (thread_in(&rows).unwrap().clone(), turn.unwrap())
+}
+
+fn world() -> World {
+    let (bot, _) = new_bot();
+    let thread = new_thread(&bot, false);
+    World::new(bot, thread)
+}
+
+#[test]
+fn a_session_continues_only_with_the_same_setup() {
+    let first = setup("1");
+    let mut changed = [(); 5].map(|()| first.clone());
+    changed[1].provider = "other".into();
+    changed[2].runtime = "other".into();
+    changed[3].account = Some("other".into());
+    changed[4].opening = "other".into();
+    let reasons = [
+        None,
+        Some(Reset::Retarget),
+        Some(Reset::RuntimeChanged),
+        Some(Reset::AccountChanged),
+        Some(Reset::OpeningChanged),
+    ];
+    for (setup, reset) in changed.into_iter().zip(reasons) {
+        let mut world = world();
+        for step in [
+            Step::Send(false),
+            Step::Start("1"),
+            Step::Succeed(true),
+            Step::Send(false),
+        ] {
+            let decision = world.decide(&step, NOW).unwrap();
+            world = world.after(&step, decision);
+        }
+        let command = Command::Start {
+            bot: &world.bot,
+            thread: &world.thread,
+            root: &world.roots[&world.thread.next().unwrap().root],
+            run: RunId::new("second").unwrap(),
+            setup,
+            slots: FREE,
+            limits: &Limits::DEFAULT,
+        };
+        let (rows, effects, _) = rows(decide(command, NOW).unwrap());
+        let plan = thread_in(&rows).unwrap().running().unwrap().session.clone();
+        let session = "s1".to_owned();
+        match reset {
+            None => assert_eq!(plan, Plan::Resume { session }),
+            Some(_) => {
+                assert_eq!(plan, Plan::Fresh { reset });
+                assert_eq!(effects[0], Effect::Release { session });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thread_waits_for_a_slot_and_for_its_budget() {
+    let mut world = world();
+    let decision = world.decide(&Step::Send(false), NOW).unwrap();
+    world = world.after(&Step::Send(false), decision);
+    let start = |slots, limits| {
+        let command = Command::Start {
+            bot: &world.bot,
+            thread: &world.thread,
+            root: &world.roots[&turn("t0")],
+            run: RunId::new("run").unwrap(),
+            setup: setup("1"),
+            slots,
+            limits,
+        };
+        decide(command, NOW)
+    };
+    let full = |slots| start(slots, &Limits::DEFAULT).unwrap_err();
+    let slots = Slots {
+        bot_workers: WORKERS_PER_BOT,
+        ..FREE
+    };
+    assert_eq!(full(slots), Refusal::NoSlot(Full::Bot));
+    // The last slot of a device belongs to main threads.
+    let slots = Slots { device: 15, ..FREE };
+    assert_eq!(full(slots), Refusal::NoSlot(Full::Device));
+    assert_eq!(slots.admit(true), Ok(()));
+    let none = Limits {
+        ms: None,
+        tokens: Some(0),
+    };
+    let (rows, effects, _) = rows(start(FREE, &none).unwrap());
+    let blocked = Status::NeedsYou(Need::Blocked {
+        turn: turn("t0"),
+        block: Block::BudgetExhausted,
+    });
+    assert_eq!(thread_in(&rows).unwrap().status(&Live::default()), blocked);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn a_full_queue_refuses_more_work() {
+    let mut world = world();
+    for place in 0..QUEUE_MAX {
+        world.thread = send(&world, &format!("t{place}"), "text", NOW).0;
+    }
+    let command = Command::Trigger {
+        bot: &world.bot,
+        thread: &world.thread,
+        new: turn("one more"),
+        request: "event".into(),
+        authority: Authority::Bot,
+    };
+    assert_eq!(decide(command, NOW), Err(Refusal::QueueFull));
+}
+
+#[test]
+fn a_repeated_request_gets_the_first_reply() {
+    let world = world();
+    let ask = |digest, receipt| {
+        let request = Request {
+            key: "key",
+            digest,
+            receipt,
+        };
+        let command = Command::Trigger {
+            bot: &world.bot,
+            thread: &world.thread,
+            new: turn("new"),
+            request: "event".into(),
+            authority: Authority::Bot,
+        };
+        decide_once(request, command, NOW)
+    };
+    let (rows, _, reply) = rows(ask("digest", None).unwrap());
+    assert_eq!(reply, Reply::Turn(turn("new")));
+    let Some(Row::Receipt(receipt)) = rows.last() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(ask("digest", Some(receipt)), Ok(Decision::Unchanged(reply)));
+    assert_eq!(ask("other", Some(receipt)), Err(Refusal::RequestReused));
+}
+
+#[test]
+fn rows_that_do_not_belong_together_are_refused() {
+    let world = world();
+    let bot: Bot =
+        serde_json::from_value(serde_json::json!({ "id": "other", "standing": "active" })).unwrap();
+    let command = Command::Trigger {
+        bot: &bot,
+        thread: &world.thread,
+        new: turn("new"),
+        request: "event".into(),
+        authority: Authority::Bot,
+    };
+    assert_eq!(decide(command, NOW), Err(Refusal::WrongRow));
+}

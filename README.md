@@ -22,6 +22,7 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 | `byok-runtime` | 与 coding agent 的合约，每个 driver 都要过的检查，以及设备与 worker 之间的帧 |
 | `byok-worker` | 每个 session 一个的 worker 进程；还没有真实 agent 的 driver |
 | `byok-device` | 目前只有启动 worker 的部分 |
+| `byok-bot-collaboration` | Bot 协作的规则：线程、回合、收件合并、优先级、预算和幂等命令，纯函数；还没有存储和 Host 接线 |
 
 ## 开发
 

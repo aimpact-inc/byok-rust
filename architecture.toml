@@ -59,8 +59,7 @@ internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true
 
 [crates.byok-bot-collaboration]
-status = "planned"
-milestone = "Bot"
+status = "active"
 owns = "Bots, their threads and turns: the rules, the context of an agent, and the cards a person confirms"
 internal = ["byok-host", "byok-kernel", "byok-store", "byok-wire"]
 wasm = true
