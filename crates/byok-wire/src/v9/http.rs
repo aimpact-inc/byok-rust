@@ -5,12 +5,14 @@
 
 use super::common::{ClientVersion, ConfiguredToolsets, Uuid};
 use super::conn::{HarnessInfo, Inventory, ProtocolVersions, UnavailableHarness};
-use super::format::{base64url_length, is_js_space, length, matches};
+use super::format::{length, matches};
 use super::json::{Json, Object};
 use super::schema::{
     Count, Int, List, Nullable, PayloadError, Positive, Result, Rule, SafeInteger, Wire, closed,
     object, record, text,
 };
+use crate::base64url::decoded_length;
+use crate::scalar::{MAX_SAFE_INTEGER, is_digest, is_trimmed};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -100,17 +102,15 @@ text! {
     DeviceId = |text| pairing_text(text, 64);
     TenantId = |text| {
         pairing_text(text, 200)?;
-        let trimmed = !text.starts_with(is_js_space) && !text.ends_with(is_js_space);
-        matches(trimmed, "text without space at its ends")
+        matches(is_trimmed(text), "text without space at its ends")
     };
     /// A lowercase hex SHA-256 of the product and the machine identity.
     MachineId = |text| {
-        let valid = text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        matches(valid, "64 lowercase hexadecimal digits")
+        matches(is_digest(text, ""), "64 lowercase hexadecimal digits")
     };
     /// Names the current device of one machine.
     DeviceDigest = |text| {
-        matches(base64url_length(text) == Some(32), "canonical unpadded base64url of 32 bytes")
+        matches(decoded_length(text) == Some(32), "canonical unpadded base64url of 32 bytes")
     };
     PresenceDetail = |text| length(text, 0, 512);
 }
@@ -235,7 +235,7 @@ record! {
     /// The limits of the deployment on activity.
     strip ActivityIngress {
         activity_max_events: Positive = "activityMaxEvents",
-        activity_max_bytes: Int<2, 9_007_199_254_740_991> = "activityMaxBytes",
+        activity_max_bytes: Int<2, { MAX_SAFE_INTEGER as i64 }> = "activityMaxBytes",
     }
 }
 

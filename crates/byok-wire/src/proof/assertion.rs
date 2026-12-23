@@ -8,13 +8,12 @@ use super::device_proof::{ensure, is_tenant_id};
 use super::envelope::{DeviceKeyRow, Envelope, VerifyError};
 use crate::object::object;
 use crate::scalar::{is_base64url, is_trimmed, unix_ms, unsigned};
+use crate::v9::common::{AgentId, AgentProfileRevision, ToolsetId};
 
 /// The hard ceiling on `issuedAt` to `expiresAt`, whoever minted the envelope.
 pub const DEVICE_ASSERTION_MAX_TTL_MS: u64 = 300_000;
 
 const AUDIENCE_MAX_BYTES: usize = 256;
-const AGENT_REF_MAX_BYTES: usize = 160;
-const TOOLSET_ID_MAX_LENGTH: usize = 128;
 const JTI_CHARS: usize = 22;
 const SIGNATURE_CHARS: usize = 86;
 
@@ -113,42 +112,6 @@ impl Claims for DeviceAssertionClaims {
     }
 }
 
-/// The byte bound also covers the schema's length bound, which is never tighter.
-fn is_agent_ref_value(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= AGENT_REF_MAX_BYTES
-        && !text.chars().any(|c| c.is_ascii_control())
-}
-
-/// `agentId` becomes a directory name, also on Windows.
-fn is_agent_id(text: &str) -> bool {
-    let (stem, rest) = text.split_once('.').unwrap_or((text, ""));
-    let stem = stem.to_ascii_lowercase();
-    let numbered = |prefix| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|digit| matches!(digit.as_bytes(), [b'1'..=b'9']))
-    };
-    let reserved = (matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
-        || numbered("com")
-        || numbered("lpt"))
-        // The `.` of the TypeScript pattern does not match these two.
-        && !rest.contains(['\u{2028}', '\u{2029}']);
-    is_agent_ref_value(text)
-        && !text.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*'])
-        && !text.ends_with(['.', ' '])
-        && !reserved
-}
-
-fn is_toolset_id(text: &str) -> bool {
-    text.len() <= TOOLSET_ID_MAX_LENGTH
-        && text.split(['.', '_', '-']).all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
-}
-
 impl Claims for TaskAssertionClaims {
     const SCHEMA: &'static str = "byok-task-assertion-v1";
     const DOMAIN_PREFIX: &'static str = "byok-task-assertion-v1\n";
@@ -157,12 +120,15 @@ impl Claims for TaskAssertionClaims {
     fn check(&self) -> Result<(), ClaimError> {
         common!(self).check()?;
         require(!self.task_id.is_empty(), "taskId")?;
-        require(is_agent_id(&self.agent_ref.agent_id), "agentRef.agentId")?;
         require(
-            is_agent_ref_value(&self.agent_ref.profile_revision),
+            AgentId::new(&*self.agent_ref.agent_id).is_ok(),
+            "agentRef.agentId",
+        )?;
+        require(
+            AgentProfileRevision::new(&*self.agent_ref.profile_revision).is_ok(),
             "agentRef.profileRevision",
         )?;
-        require(is_toolset_id(&self.toolset_id), "toolsetId")
+        require(ToolsetId::new(&*self.toolset_id).is_ok(), "toolsetId")
     }
 }
 

@@ -16,14 +16,12 @@ use crate::scalar::{content_hash, digest_text};
 use crate::v9::common::{ContentHash, NonEmpty};
 use crate::v9::json::{Json, Object};
 use crate::v9::sealed::{
-    Ciphertext, CiphertextRef, ContentMac, PaddedLength, SealedCategory, SealedChainHead,
-    SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+    Ciphertext, CiphertextRef, ContentMac, INLINE_MAX_PADDED_BYTES, PaddedLength, SealedCategory,
+    SealedChainHead, SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
 };
 use crate::v9::{Count, Int, Positive};
 
 const MAC_DOMAIN: &str = "byok-content-mac-v1\n";
-/// The wire takes a longer frame as a blob only.
-const INLINE_MAX_PADDED_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {

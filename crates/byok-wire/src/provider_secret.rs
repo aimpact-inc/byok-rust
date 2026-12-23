@@ -17,7 +17,7 @@ use crate::canonical::{canonical_bytes, canonical_json};
 use crate::crypto::{TAG_BYTES, sha256};
 use crate::hpke::{self, P256PrivateKey, P256PublicKey};
 use crate::object;
-use crate::scalar::{content_hash, is_base64url, is_trimmed};
+use crate::scalar::{content_hash, has_control, is_base64url, is_slug, is_trimmed};
 use crate::typed::{Version, positive, public_jwk, text};
 use crate::v9::Positive;
 use crate::v9::common::{ContentHash, UtcMilliseconds};
@@ -205,13 +205,16 @@ impl ProvisioningConfig {
             Self::Configure(model) | Self::UpdateModel(model) => {
                 let unique =
                     |(index, capability)| !model.capabilities[..index].contains(capability);
-                is_slug(&model.provider_kind, &['-', '_'])
+                is_short_slug(&model.provider_kind, &['-', '_'])
                     && is_name(&model.model_id, 160)
                     && model.capabilities.len() <= 8
-                    && model.capabilities.iter().all(|item| is_slug(item, &['-']))
+                    && model
+                        .capabilities
+                        .iter()
+                        .all(|item| is_short_slug(item, &['-']))
                     && model.capabilities.iter().enumerate().all(unique)
             }
-            Self::ReplaceSecret(provider) => is_slug(&provider.provider_kind, &['-', '_']),
+            Self::ReplaceSecret(provider) => is_short_slug(&provider.provider_kind, &['-', '_']),
             Self::Delete => true,
         }
     }
@@ -353,7 +356,7 @@ impl ProvisioningRequest {
         ids.into_iter().all(|id| is_name(id, 200))
             && revisions.into_iter().all(|text| is_revision(text))
             && header.expected_profile.as_ref().is_none_or(|profile| {
-                is_slug(&profile.profile_ref, &['-', '_'])
+                is_short_slug(&profile.profile_ref, &['-', '_'])
                     && is_profile_revision(&profile.profile_revision)
             })
             && self.config.is_valid()
@@ -488,20 +491,12 @@ fn unpad(padded: &[u8]) -> Option<&str> {
 
 /// Text without control characters and outer spaces, at most `max` code points.
 fn is_name(text: &str, max: usize) -> bool {
-    (1..=max).contains(&text.chars().count())
-        && is_trimmed(text)
-        && !text.bytes().any(|byte| byte.is_ascii_control())
+    (1..=max).contains(&text.chars().count()) && is_trimmed(text) && !has_control(text)
 }
 
-/// Up to 64 lowercase letters and digits in runs joined by single separators.
-fn is_slug(text: &str, separators: &[char]) -> bool {
-    text.len() <= 64
-        && text.split(separators).all(|run| {
-            !run.is_empty()
-                && run
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
+/// A slug of at most 64 characters.
+fn is_short_slug(text: &str, separators: &[char]) -> bool {
+    text.len() <= 64 && is_slug(text, separators)
 }
 
 fn is_revision(text: &str) -> bool {
