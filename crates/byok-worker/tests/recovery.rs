@@ -7,7 +7,7 @@ mod desk;
 mod stage;
 
 use byok_device::home::{DeviceRoot, HomeError};
-use byok_kernel::attempt::Report;
+use byok_kernel::device::Report;
 use desk::Desk;
 use stage::{PROMPTS, STAGE, Stage};
 use std::fs;
@@ -114,7 +114,7 @@ fn check(stage: &Stage) {
         serde_json::from_str(&report.unwrap()).unwrap()
     };
     assert_eq!(report("killed"), Report::Interrupted);
-    assert!(matches!(report("next"), Report::Completed { .. }));
+    assert!(matches!(report("next"), Report::Completed));
     desk::of(stage, "killed").assert_gone();
 }
 
