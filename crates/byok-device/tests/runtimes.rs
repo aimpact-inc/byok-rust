@@ -426,6 +426,48 @@ async fn the_device_chooses_the_first_runtime_that_can() {
 }
 
 #[tokio::test]
+async fn a_scan_names_what_an_offer_can_ask_for() {
+    let device = Device::new();
+    let homes = tempfile::tempdir().unwrap();
+    let root = homes.path().canonicalize().unwrap().join("root");
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let scan = async |candidates| {
+        let runtimes = device.runtimes(candidates);
+        let scan = runtimes.scan(&homes, BTreeMap::new(), false).await;
+        scan.unwrap()
+    };
+    let old = cli("old", unavailable(UnavailableCause::TooOld));
+    let found = scan(vec![cli("cli", None), old, built_in()]).await;
+    let usable = found.usable.iter().map(|agent| {
+        let modes = &agent.capabilities.selection.selection_modes;
+        let modes = modes.iter().map(|mode| mode.as_str());
+        (agent.id.as_str(), modes.collect::<Vec<_>>())
+    });
+    let expected = [
+        ("cli", vec!["device-default", "subscription"]),
+        ("built-in", vec!["byok-profile"]),
+    ];
+    assert_eq!(usable.collect::<Vec<_>>(), expected);
+    let [blocked] = &found.unavailable[..] else {
+        panic!("{found:?}")
+    };
+    let blocked = (
+        blocked.id.as_str(),
+        blocked.cause.as_str(),
+        blocked.retryable,
+    );
+    assert_eq!(blocked, ("old", "version_blocked", false));
+
+    // The profile that is left has no key.
+    let main = ProviderProfileRef::new("main").unwrap();
+    device.providers.remove(&main).unwrap();
+    let found = scan(vec![built_in()]).await;
+    assert!(found.usable.is_empty());
+    let cause = found.unavailable[0].cause.as_str();
+    assert_eq!(cause, "runtime_not_configured");
+}
+
+#[tokio::test]
 async fn an_admitted_task_has_everything_that_its_offer_says() {
     let device = Device::new();
     let agent = |id: &str| {

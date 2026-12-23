@@ -41,6 +41,9 @@ impl Environment for Machine {
 /// The path and the status of every answer, and what became of each report after a claim.
 pub type Log = Arc<Mutex<Vec<String>>>;
 
+/// The last request with a hello.
+pub type Hello = Arc<Mutex<Option<String>>>;
+
 /// What the network does with the reports that follow a claim.
 pub type Lost = Arc<AtomicBool>;
 
@@ -54,16 +57,21 @@ async fn text(mut body: Incoming) -> String {
     String::from_utf8(text).unwrap()
 }
 
-async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost) {
+async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, hello: Hello) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let (app, log, lost) = (app.clone(), log.clone(), lost.clone());
+        let hello = hello.clone();
         let service = service_fn(move |request: http::Request<Incoming>| {
             let (app, log, lost) = (app.clone(), log.clone(), lost.clone());
+            let hello = hello.clone();
             async move {
                 let line = format!("{} {}", request.method(), request.uri().path());
                 let (parts, body) = request.into_parts();
                 let body = text(body).await;
+                if body.contains("conn.hello") {
+                    *hello.lock().unwrap() = Some(body.clone());
+                }
                 let mut follows = vec!["task.started", "task.progress", "task.complete"];
                 follows.retain(|kind| body.contains(kind));
                 let lost = lost.load(SeqCst) && !follows.is_empty();
@@ -94,6 +102,7 @@ pub struct Coordinator {
     pub server: String,
     pub log: Log,
     pub lost: Lost,
+    pub hello: Hello,
 }
 
 impl Coordinator {
@@ -106,13 +115,21 @@ impl Coordinator {
         let host = Host::with(Arc::new(Machine), clock, settings);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
-        let (log, lost) = (Log::default(), Lost::default());
-        tokio::spawn(serve(listener, host.app.clone(), log.clone(), lost.clone()));
+        let (log, lost, hello) = (Log::default(), Lost::default(), Hello::default());
+        let app = host.app.clone();
+        tokio::spawn(serve(
+            listener,
+            app,
+            log.clone(),
+            lost.clone(),
+            hello.clone(),
+        ));
         Self {
             host,
             server,
             log,
             lost,
+            hello,
         }
     }
 

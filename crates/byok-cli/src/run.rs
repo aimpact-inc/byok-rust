@@ -12,6 +12,7 @@ use byok_device::identity::{
 };
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
+use byok_device::restart::RestartNeeded;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
@@ -30,6 +31,8 @@ use tokio::time::{sleep, timeout};
 
 /// The program that runs an agent. It is installed beside this one, see ADR-0004.
 const WORKER: &str = "byok-worker";
+/// The agents of a machine that somebody set up for a Host run by their own rules.
+const HOST_APPROVES: bool = false;
 /// Longer than a worker may take to end its agent and the device to prove it.
 const STOP_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last reports may take to the Host. What is left goes out after the next start.
@@ -94,6 +97,14 @@ struct Running {
     exchange: JoinHandle<Halt>,
     executions: Executions,
     mailbox: SqliteMailbox,
+    restart: watch::Receiver<Vec<RestartNeeded>>,
+}
+
+/// Why a device that runs has to stop.
+enum Cause {
+    Asked,
+    Host(Halt),
+    Lost(Vec<RestartNeeded>),
 }
 
 fn failed(error: impl Display) -> Failure {
@@ -119,34 +130,44 @@ async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
         running = begin(options, parts) => running?,
         () = stop.next() => return Ok(()),
     };
-    let halt = tokio::select! {
-        halt = &mut running.exchange => Some(halt.map_err(failed)?),
-        () = stop.next() => None,
+    let cause = tokio::select! {
+        halt = &mut running.exchange => Cause::Host(halt.map_err(failed)?),
+        () = stop.next() => Cause::Asked,
+        lost = running.restart.wait_for(|causes| !causes.is_empty()) => {
+            Cause::Lost(lost.map_err(failed)?.clone())
+        }
     };
     say("stopping");
-    tokio::select! {
-        ended = end(&running, halt.is_none()) => ended?,
+    let delivers = !matches!(cause, Cause::Host(_));
+    let ended = tokio::select! {
+        ended = end(&running, delivers) => ended,
         () = stop.next() => {
             let why = "stopped before every agent had ended";
-            return Err(Failure::new(Exit::Undecided, why).hint("The next start ends the rest"));
+            Err(Failure::new(Exit::Undecided, why).hint("The next start ends the rest"))
         }
-    }
-    match halt {
-        None => Ok(()),
-        Some(Halt::Revoked) => Err(Failure::new(
-            Exit::Refused,
-            "the Host revoked this installation",
-        )),
-        Some(Halt::HelloRefused(why)) => {
+    };
+    let halt = match cause {
+        // It says more than the agent that has not ended.
+        Cause::Lost(causes) => {
+            let why = format!("lost track of an agent: {causes:?}");
+            return Err(Failure::new(Exit::Restart, why).hint("Start `byok run` again"));
+        }
+        Cause::Asked => return ended,
+        Cause::Host(halt) => halt,
+    };
+    ended?;
+    Err(match halt {
+        Halt::Revoked => Failure::new(Exit::Refused, "the Host revoked this installation"),
+        Halt::HelloRefused(why) => {
             let why = format!("the Host does not accept this device: {why}");
-            Err(Failure::new(Exit::Refused, why))
+            Failure::new(Exit::Refused, why)
         }
-        Some(Halt::Identity(why)) => Err(failed(why)),
-        Some(Halt::CursorTooOld) => {
+        Halt::Identity(why) => failed(why),
+        Halt::CursorTooOld => {
             let why = "the Host has deleted messages that this device never got";
-            Err(failed(why).hint("Pair it again"))
+            failed(why).hint("Pair it again")
         }
-    }
+    })
 }
 
 async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
@@ -162,17 +183,29 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
         Some(format!("waiting for the agents of the last run: {orphans}"))
     });
     let homes = root.recover().await;
-    tell(homes.restart_needed(), |causes| {
-        let last = causes.last()?;
-        Some(format!("only a restart of byok clears this up: {last:?}"))
-    });
+    let restart = homes.restart_needed();
 
     match identity.resume().await {
         // Without the unfinished pairing the one before it counts.
         Ok(_) | Err(IdentityError::CodeRejected | IdentityError::PairingElsewhere(_)) => {}
         Err(error) => return Err(error.into()),
     }
-    let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"));
+    let env = environment::of_agents(std::env::vars_os());
+    let workers = homes.workers(worker);
+    let known = workers.runtimes(env.clone()).await.map_err(failed)?;
+    let candidates = candidates(known, &options.agents)?;
+    let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
+    let runtimes = Runtimes::new(candidates, providers);
+    let scan = runtimes
+        .scan(&homes, env.clone(), HOST_APPROVES)
+        .await
+        .map_err(failed)?;
+    for agent in &scan.unavailable {
+        let (id, cause) = (agent.id.as_str(), agent.cause.as_str());
+        say(format!("{id} is not available: {cause}"));
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
     let transport = HttpTransport::new(identity, introduction)?;
     if let Err(error) = transport.remove_old_files(&path) {
         say(format!(
@@ -187,13 +220,8 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
     let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
-    let env = environment::of_agents(std::env::vars_os());
-    let workers = homes.workers(worker);
-    let known = workers.runtimes(env.clone()).await.map_err(failed)?;
-    let candidates = candidates(known, &options.agents)?;
-    let names: Vec<_> = candidates.iter().map(id).collect();
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(Runtimes::new(candidates, providers), env, false);
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES);
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
@@ -205,6 +233,7 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
         exchange,
         executions,
         mailbox,
+        restart,
     })
 }
 
@@ -264,7 +293,16 @@ fn candidates(known: Vec<WorkerRuntime>, named: &[String]) -> Result<Vec<Candida
             ..candidate.clone()
         })
     };
-    named.iter().map(of_name).collect()
+    let chosen = named
+        .iter()
+        .map(of_name)
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let mut seen = BTreeSet::new();
+    if let Some(twice) = chosen.iter().find(|candidate| !seen.insert(id(candidate))) {
+        let why = format!("--agent names `{}` twice", id(twice));
+        return Err(Failure::new(Exit::Usage, why));
+    }
+    Ok(chosen)
 }
 
 /// Shows every change that is worth a line.

@@ -12,9 +12,11 @@
 //! The Host takes a hello alone. A 400 then means that it does not read this wire version, and that
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
+use crate::home::DeviceRoot;
 use crate::http::{Answer, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::runtimes::Scan;
 use crate::tasks::CAPABILITIES;
 use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
@@ -23,7 +25,9 @@ use byok_wire::v9::http::{
     ActivityIngress, Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse, RefusalReason, SendOutcome,
 };
-use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
+use byok_wire::v9::{
+    Count, Envelope, Header, List, Payload, PayloadError, SafeInteger, VERSION, date_time,
+};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -61,21 +65,38 @@ pub struct Introduction {
 }
 
 impl Introduction {
-    /// A device that takes [`Tasks`](crate::tasks::Tasks). It does not say which agents it has, so a
-    /// Host that asks for that first gives it no work.
-    pub fn of_tasks(client_version: &str) -> Self {
-        let capabilities = List::new(CAPABILITIES.map(str::to_owned).to_vec());
-        let (Ok(capabilities), Ok(harnesses)) = (capabilities, Inventory::new(Vec::new())) else {
-            unreachable!("both lists are short")
-        };
-        Self {
-            capabilities,
+    /// A device that takes [`Tasks`](crate::tasks::Tasks) for the agents of `scan`. The error means
+    /// that it has more than 64 of them, or one twice.
+    pub fn of_tasks(client_version: &str, scan: Scan) -> Result<Self, PayloadError> {
+        Ok(Self {
+            capabilities: List::new(CAPABILITIES.map(str::to_owned).to_vec())?,
             client_version: ClientVersion::new(client_version).ok(),
-            harnesses,
-            runtime_unavailable: None,
+            harnesses: Inventory::new(scan.usable)?,
+            runtime_unavailable: Some(Inventory::new(scan.unavailable)?),
             configured_toolsets: None,
+        })
+    }
+}
+
+/// Removes the mailboxes and journals of all installations, because the device has no pairing any
+/// more. Call it after [`forget`](crate::identity::forget) and never before: a pairing without its
+/// journal would do again what the Host delivers again.
+pub fn remove_all_files(root: &DeviceRoot) -> io::Result<()> {
+    remove_files(root.path(), &[])
+}
+
+fn remove_files(directory: &Path, ours: &[String]) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(database) = name.to_str().and_then(database) else {
+            continue;
+        };
+        if !ours.iter().any(|ours| ours == database) {
+            fs::remove_file(entry.path())?;
         }
     }
+    Ok(())
 }
 
 /// Speaks for one installation. A later pairing of the same identity needs a new value, because
@@ -153,18 +174,7 @@ impl HttpTransport {
         if self.identity.installation().as_ref() != Some(&self.installation) {
             return Ok(());
         }
-        let ours = [self.mailbox_file(), self.journal_file()];
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(database) = name.to_str().and_then(database) else {
-                continue;
-            };
-            if !ours.iter().any(|ours| ours == database) {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        remove_files(directory, &[self.mailbox_file(), self.journal_file()])
     }
 
     fn file(&self, kind: &str) -> String {

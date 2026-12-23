@@ -260,8 +260,8 @@ impl Executions {
     }
 
     /// Ends the work of every execution, because the device stops. When it returns, no worker is left
-    /// and the outbox has the reports. It waits for a worker that cannot be proven ended, so limit
-    /// the time.
+    /// but those of [`Homes::restart_needed`], and the outbox has the reports. It waits for a worker
+    /// that is not proven ended yet, so limit the time.
     ///
     /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
     /// in the journal for the next start.
@@ -271,7 +271,8 @@ impl Executions {
         loop {
             let mut ended = pin!(shared.task_ended.notified());
             ended.as_mut().enable();
-            if lock(&shared.tasks).is_empty() {
+            let is_stuck = |attempt| shared.homes.restart().is_stuck(attempt);
+            if lock(&shared.tasks).keys().all(is_stuck) {
                 return;
             }
             ended.await;
@@ -472,6 +473,7 @@ impl At {
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
+        self.shared.task_ended.notify_waiters();
     }
 
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.

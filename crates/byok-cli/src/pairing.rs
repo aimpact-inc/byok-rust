@@ -2,6 +2,7 @@
 
 use crate::failure::{Exit, Failure};
 use crate::{has_root, runtime, secret};
+use byok_device::connection::remove_all_files;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
@@ -109,9 +110,18 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
-    if !has_root(root)? || !forget(&DeviceRoot::open(root)?, secrets)? {
+    if !has_root(root)? {
         return Err(not_paired(None));
     }
+    let root = DeviceRoot::open(root)?;
+    if !forget(&root, secrets)? {
+        return Err(not_paired(None));
+    }
+    remove_all_files(&root).map_err(|error| {
+        let why =
+            format!("the pairing is gone, but its messages are still in the device root: {error}");
+        Failure::new(Exit::Failed, why).hint("Delete the files mailbox-* and journal-* there")
+    })?;
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";
     Ok(text.to_owned())

@@ -45,10 +45,10 @@ use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
-use byok_runtime::{FailureClass, ToolCall};
+use byok_runtime::{Descriptor, FailureClass, ToolCall};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
-    UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeCapabilities, RuntimeId,
+    RuntimeUnavailable, Timestamp, UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
@@ -80,6 +80,24 @@ pub const CAPABILITIES: [&str; 4] = [
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
 ];
+
+/// What a task can expect of an agent on this device, which can be less than the agent does.
+pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        steer: Some(runtime.steer),
+        // This device refuses an offer with images, and one with tools of the Host.
+        images: Some(false),
+        mcp_toolsets: Some(false),
+        resume: Some(runtime.resume),
+        approval_interactive: Some(runtime.tool_gate && host_approves),
+        skills: None,
+        message_draft: None,
+        tool_authorization_auto: None,
+        durable_lane: None,
+        prepared_lane: None,
+        isolation: None,
+    }
+}
 
 /// The reason of the report that takes the place of one that the Host refused for ever.
 pub const REPORT_REFUSED: &str = "terminal_refused_by_host";
