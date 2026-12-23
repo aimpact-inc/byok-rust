@@ -1,0 +1,303 @@
+//! The requests of a [`mailbox`](crate::mailbox) over HTTP, in the name of an [`Identity`].
+//!
+//! What an answer means, for every request:
+//!
+//! | Answer | Meaning |
+//! | --- | --- |
+//! | 401 | One try with a new token. The renewal finds out about a revocation. |
+//! | 409 `cursor_too_old` | [`Halt::CursorTooOld`] |
+//! | 409 `storage_entitlement_missing`, 3xx, 408, 425, 429, every 5xx but 500, none in time | [`Lost::Unavailable`], with the `Retry-After` of the Host |
+//! | Any other, or a success that cannot be read | [`Lost::Refused`] |
+//!
+//! The Host takes a hello alone. A 4xx that has no other cause then means that it does not read this
+//! wire version, and that ends the connection.
+
+use crate::http::{Answer, HttpError, Request};
+use crate::identity::{Identity, IdentityError, Installation, hex};
+use crate::mailbox::{Halt, Lost, Transport};
+use async_trait::async_trait;
+use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
+use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
+use byok_wire::v9::http::{
+    Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
+    RefusalReason, SendOutcome,
+};
+use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const EVENTS: &str = "/byok/events";
+const MESSAGES: &str = "/byok/messages";
+
+const HELLO_DEADLINE: Duration = Duration::from_secs(30);
+/// The Host holds a poll for 50 seconds. The rest is for a full batch or page on a slow line: one
+/// that needs longer would be repeated for ever.
+const DEADLINE: Duration = Duration::from_secs(120);
+/// No rule limits an instruction, and a page that is too long would never come through. So this is
+/// far above any real page, and only stops a server that does not end.
+const MOST_PAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The outcomes of a full batch need less than 64 KiB.
+const MOST_OUTCOME_BYTES: usize = 256 * 1024;
+
+/// What this device can do, as every hello says it.
+#[derive(Clone, Debug)]
+pub struct Introduction {
+    pub capabilities: List<String, 0, 64>,
+    pub client_version: Option<ClientVersion>,
+    pub harnesses: Inventory<HarnessInfo>,
+    pub runtime_unavailable: Option<Inventory<UnavailableHarness>>,
+    pub configured_toolsets: Option<ConfiguredToolsets>,
+}
+
+/// Speaks for one installation. A later pairing of the same identity needs a new value, because
+/// the cursor and the messages of the mailbox belong to the old one.
+#[derive(Debug)]
+pub struct HttpTransport {
+    identity: Arc<Identity>,
+    installation: Installation,
+    introduction: Introduction,
+}
+
+impl HttpTransport {
+    pub fn new(identity: Arc<Identity>, introduction: Introduction) -> Result<Self, IdentityError> {
+        let installation = identity.installation().ok_or(IdentityError::Unpaired)?;
+        Ok(Self {
+            identity,
+            installation,
+            introduction,
+        })
+    }
+
+    /// The name of the file for the mailbox. Every installation has its own: after a new pairing the
+    /// Host counts its messages from the start, and refuses the cursor of the old installation for
+    /// ever.
+    pub fn mailbox_file(&self) -> String {
+        let Installation {
+            tenant_id,
+            device_id,
+        } = &self.installation;
+        let origin = self.identity.client().origin();
+        let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
+        let digest = Sha256::digest(name.to_string());
+        format!("mailbox-{}.sqlite", hex(&digest[..16]))
+    }
+
+    /// Any answer but a 401.
+    async fn ask(&self, request: Request<'_>) -> Result<Answer, Lost> {
+        for _ in 0..2 {
+            let token = self.identity.access_token().await.map_err(no_token)?;
+            // Asked after the token, so the token is one of this installation.
+            if self.identity.installation().as_ref() != Some(&self.installation) {
+                let why = "another pairing took the place of this installation";
+                return Err(Lost::Halt(Halt::Identity(why.to_owned())));
+            }
+            let request = Request {
+                token: Some(&token),
+                ..request
+            };
+            let answer = self.identity.client().send(&request).await;
+            let answer = answer.map_err(|error| match error {
+                HttpError::Answer(_) => Lost::Refused(error.to_string()),
+                HttpError::Network(_) | HttpError::ServerUrl(_) => unavailable(error, None),
+            })?;
+            if answer.status != 401 {
+                return Ok(answer);
+            }
+            self.identity.reject_token(&token);
+        }
+        // The Host has just issued it, so something between here and the Host may have answered.
+        Err(unavailable("the Host does not take its own token", None))
+    }
+
+    fn hello(&self, cursor: Count) -> Hello {
+        let Introduction {
+            capabilities,
+            client_version,
+            harnesses,
+            runtime_unavailable,
+            configured_toolsets,
+        } = self.introduction.clone();
+        let version = ProtocolVersion::new(VERSION as i64).and_then(|version| {
+            let versions = List::new(vec![version])?;
+            Ok((versions, SafeInteger::new(cursor.get())?))
+        });
+        let Ok((protocol_versions, cursor)) = version else {
+            unreachable!("both numbers are small enough")
+        };
+        Hello {
+            protocol_versions,
+            capabilities,
+            device_id: self.installation.device_id.as_str().to_owned(),
+            product_id: self.identity.product_id().to_owned(),
+            client_version,
+            harnesses,
+            runtime_unavailable,
+            configured_toolsets,
+            cursor: Some(cursor),
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for HttpTransport {
+    async fn connect(&self, cursor: Count) -> Result<(), Lost> {
+        let hello = frame(None, &Payload::from(self.hello(cursor)));
+        let answer = self
+            .ask(Request {
+                path: MESSAGES,
+                token: None,
+                body: Some(&batch(&hello).encode()),
+                deadline: HELLO_DEADLINE,
+                max_answer_bytes: MOST_OUTCOME_BYTES,
+            })
+            .await?;
+        let status = answer.status;
+        let text = match success(MESSAGES, answer) {
+            Err(Lost::Refused(why))
+                if (400..500).contains(&status) && !matches!(status, 403 | 409 | 413) =>
+            {
+                return Err(Lost::Halt(Halt::HelloRefused(why)));
+            }
+            answer => answer?,
+        };
+        let response: MessagesSendResponse = read(MESSAGES, &text)?;
+        let [outcome] = &*response.outcomes else {
+            let why = "the answer of the Host does not fit the hello";
+            return Err(Lost::Refused(why.to_owned()));
+        };
+        match outcome.outcome {
+            SendOutcome::Accepted | SendOutcome::Duplicate => Ok(()),
+            SendOutcome::Rejected => {
+                let reason = outcome.reason.unwrap_or(RefusalReason::Unknown);
+                let why = reason.as_str().to_owned();
+                Err(Lost::Halt(Halt::HelloRefused(why)))
+            }
+        }
+    }
+
+    async fn events(&self, query: EventsPollQuery) -> Result<EventsPollResponse, Lost> {
+        let EventsPollQuery { after_seq, cursor } = query;
+        let mut path = format!(
+            "{EVENTS}?cursor={}",
+            cursor.map_or(0, |cursor| cursor.get())
+        );
+        if let Some(after) = after_seq {
+            path += &format!("&afterSeq={}", after.get());
+        }
+        let request = Request {
+            path: &path,
+            token: None,
+            body: None,
+            deadline: DEADLINE,
+            max_answer_bytes: MOST_PAGE_BYTES,
+        };
+        read(EVENTS, &success(EVENTS, self.ask(request).await?)?)
+    }
+
+    async fn messages(&self, request: &MessagesSendRequest) -> Result<MessagesSendResponse, Lost> {
+        let request = Request {
+            path: MESSAGES,
+            token: None,
+            body: Some(&request.encode()),
+            deadline: DEADLINE,
+            max_answer_bytes: MOST_OUTCOME_BYTES,
+        };
+        read(MESSAGES, &success(MESSAGES, self.ask(request).await?)?)
+    }
+}
+
+/// A new message of this device, encoded.
+fn frame(task_id: Option<String>, payload: &Payload) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let header = Header {
+        id: Uuid::new_v4().to_string(),
+        ts: date_time(now.unwrap_or_default().as_millis() as u64),
+        task_id,
+        session_ref: None,
+        seq: None,
+    };
+    let text = Envelope::new(header, payload).map(|envelope| envelope.encode());
+    let Ok(Ok(text)) = text else {
+        unreachable!("the header follows the rules, and a payload is JSON")
+    };
+    text
+}
+
+fn batch(message: &str) -> MessagesSendRequest {
+    let batch = Entry::new(message).and_then(|entry| MessagesSendRequest::new(vec![entry]));
+    let Ok(batch) = batch else {
+        unreachable!("an envelope has a version and an id")
+    };
+    batch
+}
+
+fn unavailable(reason: impl ToString, retry_after: Option<Duration>) -> Lost {
+    Lost::Unavailable {
+        reason: reason.to_string(),
+        retry_after,
+    }
+}
+
+fn no_token(error: IdentityError) -> Lost {
+    match error {
+        IdentityError::Revoked => Lost::Halt(Halt::Revoked),
+        IdentityError::Unpaired
+        | IdentityError::Entry
+        | IdentityError::PairingUnfinished
+        | IdentityError::PairingElsewhere(_)
+        | IdentityError::InstalledElsewhere(_) => Lost::Halt(Halt::Identity(error.to_string())),
+        IdentityError::Refused { retry_after } => unavailable(error, Some(retry_after)),
+        IdentityError::Status { retry_after, .. } => unavailable(error, retry_after),
+        IdentityError::Http(_)
+        | IdentityError::Answer(_)
+        | IdentityError::Slot(_)
+        | IdentityError::KeyStore(_)
+        | IdentityError::Random
+        | IdentityError::ShutDown
+        | IdentityError::Canonical(_)
+        | IdentityError::CodeRejected
+        | IdentityError::PairingBusy => unavailable(error, None),
+    }
+}
+
+/// The body of a success, or what the refusal means.
+fn success(path: &str, answer: Answer) -> Result<String, Lost> {
+    /// The code of a refusal, when the Host wrote it.
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+
+    let Answer {
+        status,
+        retry_after,
+        text,
+    } = answer;
+    if (200..300).contains(&status) {
+        return Ok(text);
+    }
+    let refusal = serde_json::from_str(&text).ok();
+    let error = refusal.map_or_else(String::new, |refusal: Refusal| refusal.error);
+    // Only a text that can be a code goes into a log.
+    let is_code = error.len() <= 64 && error.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    let shown = if is_code { &*error } else { "" };
+    let why = format!("the Host answered {path} with status {status} {shown}");
+    let why = why.trim_end();
+    match (status, &*error) {
+        (409, "cursor_too_old") => Err(Lost::Halt(Halt::CursorTooOld)),
+        (409, "storage_entitlement_missing") | (300..400 | 408 | 425 | 429 | 501.., _) => {
+            Err(unavailable(why, retry_after))
+        }
+        _ => Err(Lost::Refused(why.to_owned())),
+    }
+}
+
+fn read<T: Body>(path: &str, text: &str) -> Result<T, Lost> {
+    T::decode(text).map_err(|error| {
+        let why = format!("the answer of the Host to {path} cannot be read: {error}");
+        Lost::Refused(why)
+    })
+}

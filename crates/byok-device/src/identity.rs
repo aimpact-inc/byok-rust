@@ -31,6 +31,7 @@ use byok_platform::machine::machine_id;
 use byok_wire::proof::{CanonicalError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{DeviceId, DeviceName, PairRequest, PairResponse, SecretText, TenantId};
+pub(crate) use entry::hex;
 use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
@@ -114,7 +115,12 @@ pub enum IdentityError {
     #[error("the server answered 401 and gave no reason")]
     Refused { retry_after: Duration },
     #[error("the server answered {path} with status {status}")]
-    Status { path: &'static str, status: u16 },
+    Status {
+        path: &'static str,
+        status: u16,
+        /// The pause that the server asks for.
+        retry_after: Option<Duration>,
+    },
     #[error("the answer of the server to {0} breaks the protocol")]
     Answer(&'static str),
     /// The call may or may not have taken effect: a pairing may be unfinished.
@@ -220,6 +226,15 @@ impl Identity {
         let state = self.0.state();
         let enrollment = state.entry.as_ref()?.enrollment.as_ref()?;
         Some(enrollment.installation.clone())
+    }
+
+    /// To the only Host that this identity speaks to.
+    pub(crate) fn client(&self) -> &Client {
+        self.0.host.client()
+    }
+
+    pub(crate) fn product_id(&self) -> &str {
+        &self.0.settings.product_id
     }
 
     /// Whether [`Self::resume`] has something to do. Ask before using the installation.

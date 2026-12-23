@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod connection;
 mod device;
 mod host;
 mod http;
@@ -403,7 +404,7 @@ async fn an_answer_that_decides_nothing_keeps_the_pairing() {
         vec![(200, "{}".to_owned())],
         vec![conflict(&host::digest("a")), conflict(&host::digest("b"))],
     ];
-    host.state().location = Some(format!("{}/byok/pair", other.url));
+    host.state().headers = format!("location: {}/byok/pair\r\n", other.url);
     for answer in answers {
         host.state().forced = answer;
         identity.pair(&code).await.unwrap_err();

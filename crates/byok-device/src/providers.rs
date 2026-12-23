@@ -1,0 +1,453 @@
+//! The model services that the user set up on this device, each with its key.
+//!
+//! One entry of the key store holds a whole profile, key included, so one write moves it from one
+//! state to the next. The key store cannot list, so a small file in the device root names the
+//! entries. It holds nothing else about a profile, and a ref without an entry is not configured.
+//!
+//! What a process that dies in between leaves behind:
+//!
+//! - [`Providers::put`] writes the file and then the entry. Dead between the two: the profile is
+//!   what it was, and one revision is never used.
+//! - [`Providers::remove`] deletes the entry and then its name. Dead between the two: the profile
+//!   is gone, and its name waits for the next [`Providers::put`].
+//!
+//! The other order would leave a key that nobody finds again.
+
+use crate::home::DeviceRoot;
+use crate::identity::Secrets;
+use byok_platform::directory::{Directory, FileVersion, ReplaceError};
+use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
+use byok_runtime::{Provider, ProviderKey};
+use byok_wire::proof::canonical_json;
+use byok_wire::v9::UniqueList;
+use byok_wire::v9::common::{
+    ContentHash, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
+    ProviderProfileRevision,
+};
+use byok_wire::v9::offer::ModelId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, Read as _};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+const INDEX_FILE: &str = "provider-profiles";
+
+pub type Capabilities = UniqueList<ProviderModelCapability, 0, 8>;
+
+/// Why a profile does not serve an offer. The code may leave the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("this device has no such provider profile")]
+    UnknownProfile,
+    #[error("the provider profile has another revision")]
+    OtherRevision,
+    #[error("the provider profile has another content")]
+    OtherHash,
+    #[error("the provider profile lacks a capability that the task requires")]
+    MissingCapability,
+    #[error("the provider profile is for another model")]
+    OtherModel,
+    #[error("the user has not given the key of the provider profile")]
+    MissingKey,
+}
+
+impl Refusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UnknownProfile => "provider_profile_unknown",
+            Self::OtherRevision => "provider_profile_revision_mismatch",
+            Self::OtherHash => "provider_profile_hash_mismatch",
+            Self::MissingCapability => "provider_profile_capability_missing",
+            Self::OtherModel => "provider_profile_model_mismatch",
+            Self::MissingKey => "provider_profile_key_missing",
+        }
+    }
+}
+
+/// No variant holds a key or an address.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("the address of the service {0}")]
+    BaseUrl(&'static str),
+    #[error("a token limit is over 2^53 - 1")]
+    Tokens,
+    #[error("the key is empty or contains a line break or NUL")]
+    Key,
+    /// The user has to give the key again.
+    #[error("the profile is new or has another address or protocol, so it has no key to keep")]
+    NothingToKeep,
+    /// Wire v9 allows a longer key than the key store of Windows does.
+    #[error("the profile and its key take more than {MAX_SECRET_BYTES} bytes")]
+    TooLong,
+    /// Only a [`Providers::put`] that does not keep the key, or [`Providers::remove`], helps.
+    #[error("the entry of the profile `{0}` is not one that this version wrote")]
+    Entry(String),
+    #[error("the file `{INDEX_FILE}` of the device root: {0}")]
+    Index(#[source] io::Error),
+    #[error("the system gives no random numbers")]
+    Random,
+    #[error(transparent)]
+    KeyStore(#[from] KeyStoreError),
+}
+
+pub type Result<T, E = ProviderError> = std::result::Result<T, E>;
+
+/// What [`Providers::put`] does with the key.
+#[derive(Clone, Debug)]
+pub enum KeyChange {
+    Set(ProviderKey),
+    /// The key, or the lack of one, stays. Only for the same address and protocol: a key must not
+    /// follow a profile to a service that it was not given for.
+    Keep,
+    /// The user has yet to give it. Until then the profile is refused.
+    Missing,
+    /// The service asks for none.
+    NotNeeded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Stored,
+    Missing,
+    NotNeeded,
+}
+
+/// A profile without its key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    /// What a Host names to use the profile. It requires every capability that the profile has. A
+    /// Host may require fewer.
+    pub binding: ProviderProfileBinding,
+    pub provider: Provider,
+    pub key: KeyState,
+}
+
+/// Every call blocks while the key store answers.
+pub struct Providers {
+    directory: Mutex<Directory>,
+    secrets: Box<dyn Secrets>,
+    /// Only its holder writes the file and the entries.
+    _lock: DeviceRoot,
+}
+
+impl fmt::Debug for Providers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Providers").finish_non_exhaustive()
+    }
+}
+
+impl Providers {
+    /// Keeps the lock of the root.
+    pub fn open(root: &DeviceRoot, secrets: Box<dyn Secrets>) -> Result<Self> {
+        let path = root.path();
+        let directory = Directory::open(path).map_err(ProviderError::Index)?;
+        Ok(Self {
+            directory: Mutex::new(directory),
+            secrets,
+            _lock: root.share(),
+        })
+    }
+
+    /// Creates or replaces a profile. It gets a new revision unless only the key is another one, so
+    /// a new key leaves the bindings valid that Hosts already have.
+    pub fn put(
+        &self,
+        profile_ref: &ProviderProfileRef,
+        provider: Provider,
+        capabilities: &Capabilities,
+        key: KeyChange,
+    ) -> Result<Profile> {
+        check_address(&provider.base_url)?;
+        let directory = self.directory();
+        let (mut index, seen) = Index::read(&directory)?;
+        let previous = match self.read(&index, profile_ref.as_str()) {
+            Err(ProviderError::Entry(_)) if !matches!(key, KeyChange::Keep) => None,
+            previous => previous?,
+        };
+        let (needs_key, key) = match key {
+            KeyChange::Set(key) => (true, Some(checked(&key)?)),
+            KeyChange::Keep => match &previous {
+                Some(Entry { record, key })
+                    if record.provider.base_url == provider.base_url
+                        && record.provider.protocol == provider.protocol =>
+                {
+                    (record.needs_key, key.clone())
+                }
+                _ => return Err(ProviderError::NothingToKeep),
+            },
+            KeyChange::Missing => (true, None),
+            KeyChange::NotNeeded => (false, None),
+        };
+        let mut record = Record {
+            profile_ref: profile_ref.as_str().to_owned(),
+            revision: previous.as_ref().map_or(0, |old| old.record.revision),
+            provider,
+            capabilities: capabilities
+                .iter()
+                .map(|item| item.as_str().to_owned())
+                .collect(),
+            needs_key,
+        };
+        let is_changed = previous.is_none_or(|old| old.record != record);
+        if is_changed {
+            index.last_revision += 1;
+            record.revision = index.last_revision;
+        }
+        let entry = Entry { record, key };
+        let profile = entry.profile().ok_or(ProviderError::Tokens)?;
+        let bytes = entry.encode();
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(ProviderError::TooLong);
+        }
+        let name = index.name_or_new(profile_ref.as_str())?;
+        if is_changed {
+            index.write(&directory, seen)?;
+        }
+        self.secrets.write(&name, &bytes)?;
+        Ok(profile)
+    }
+
+    /// An absent profile is already removed. After an error it may be gone or not.
+    pub fn remove(&self, profile_ref: &ProviderProfileRef) -> Result<()> {
+        let directory = self.directory();
+        let (mut index, seen) = Index::read(&directory)?;
+        let Some(name) = index.name(profile_ref.as_str()) else {
+            return Ok(());
+        };
+        self.secrets.delete(&name)?;
+        index.entries.remove(profile_ref.as_str());
+        index.write(&directory, seen)
+    }
+
+    /// In the order of their refs.
+    pub fn list(&self) -> Result<Vec<Profile>> {
+        let directory = self.directory();
+        let (index, _) = Index::read(&directory)?;
+        let mut profiles = Vec::new();
+        for profile_ref in index.entries.keys() {
+            if let Some(entry) = self.read(&index, profile_ref)? {
+                profiles.push(entry.checked_profile()?);
+            }
+        }
+        Ok(profiles)
+    }
+
+    /// What a launch needs for an offer with this binding. An offer without a model means the one
+    /// of the profile.
+    pub fn resolve(
+        &self,
+        binding: &ProviderProfileBinding,
+        model_id: Option<&ModelId>,
+    ) -> Result<(Provider, Option<ProviderKey>)> {
+        let entry = {
+            let directory = self.directory();
+            let (index, _) = Index::read(&directory)?;
+            self.read(&index, binding.profile_ref.as_str())?
+        };
+        let entry = entry.ok_or(Refusal::UnknownProfile)?;
+        let own = entry.checked_profile()?;
+        if own.binding.profile_revision != binding.profile_revision {
+            return Err(Refusal::OtherRevision.into());
+        }
+        if own.binding.profile_hash != binding.profile_hash {
+            return Err(Refusal::OtherHash.into());
+        }
+        let mut required = binding.required_capabilities.iter();
+        if required.any(|item| !own.binding.required_capabilities.contains(item)) {
+            return Err(Refusal::MissingCapability.into());
+        }
+        if model_id.is_some_and(|model| model.as_str() != own.provider.model) {
+            return Err(Refusal::OtherModel.into());
+        }
+        if own.key == KeyState::Missing {
+            return Err(Refusal::MissingKey.into());
+        }
+        let key = entry.key.map(|key| ProviderKey::new(key.to_string()));
+        Ok((own.provider, key))
+    }
+
+    fn directory(&self) -> MutexGuard<'_, Directory> {
+        self.directory.lock().expect("provider profiles poisoned")
+    }
+
+    fn read(&self, index: &Index, profile_ref: &str) -> Result<Option<Entry>> {
+        let Some(name) = index.name(profile_ref) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.secrets.read(&name)?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        // The error of the parser could quote the entry.
+        let entry = serde_json::from_slice(&bytes).ok();
+        let entry = entry.filter(|entry: &Entry| entry.record.profile_ref == profile_ref);
+        entry
+            .map(Some)
+            .ok_or_else(|| ProviderError::Entry(profile_ref.to_owned()))
+    }
+}
+
+/// Everything about a profile that is not secret. The hash of a binding covers the canonical JSON of
+/// all of it.
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Record {
+    profile_ref: String,
+    revision: u64,
+    provider: Provider,
+    capabilities: Vec<String>,
+    needs_key: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    record: Record,
+    key: Option<Zeroizing<String>>,
+}
+
+impl Entry {
+    fn encode(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(serde_json::to_vec(self).expect("an entry always has a JSON form"))
+    }
+
+    fn checked_profile(&self) -> Result<Profile> {
+        self.profile()
+            .ok_or_else(|| ProviderError::Entry(self.record.profile_ref.clone()))
+    }
+
+    /// `None` for a record that no binding can name.
+    fn profile(&self) -> Option<Profile> {
+        let record = &self.record;
+        let canonical = canonical_json(&serde_json::to_value(record).ok()?).ok()?;
+        let digest = Sha256::digest(canonical);
+        let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let capabilities = record
+            .capabilities
+            .iter()
+            .map(|item| ProviderModelCapability::new(item).ok())
+            .collect::<Option<_>>()?;
+        Some(Profile {
+            binding: ProviderProfileBinding {
+                profile_ref: ProviderProfileRef::new(&record.profile_ref).ok()?,
+                profile_revision: ProviderProfileRevision::new(record.revision.to_string()).ok()?,
+                profile_hash: ContentHash::new(format!("sha256:{digest}")).ok()?,
+                required_capabilities: Capabilities::new(capabilities).ok()?,
+            },
+            provider: record.provider.clone(),
+            key: match (record.needs_key, &self.key) {
+                (true, Some(_)) => KeyState::Stored,
+                (true, None) => KeyState::Missing,
+                (false, None) => KeyState::NotNeeded,
+                (false, Some(_)) => return None,
+            },
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Index {
+    /// The highest one that a profile of this root ever got. It outlives the profile: one that
+    /// comes back under the same ref must not repeat a revision that a Host has seen.
+    last_revision: u64,
+    /// The random part of the name of an entry, by ref. Random, because the roots of one machine
+    /// share a key store.
+    entries: BTreeMap<String, String>,
+}
+
+impl Index {
+    fn read(directory: &Directory) -> Result<(Self, Option<FileVersion>)> {
+        let read = || -> io::Result<_> {
+            let mut file = match directory.open_file(Path::new(INDEX_FILE)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok((Self::default(), None));
+                }
+                file => file?,
+            };
+            let seen = FileVersion::of(&file)?;
+            let mut text = Vec::new();
+            file.read_to_end(&mut text)?;
+            Ok((serde_json::from_slice(&text)?, Some(seen)))
+        };
+        read().map_err(ProviderError::Index)
+    }
+
+    fn write(&self, directory: &Directory, seen: Option<FileVersion>) -> Result<()> {
+        let text = serde_json::to_vec(self).expect("an index always has a JSON form");
+        directory
+            .replace_file(Path::new(INDEX_FILE), &text, seen)
+            .map_err(|error| match error {
+                ReplaceError::Io(error) => ProviderError::Index(error),
+                ReplaceError::Changed => ProviderError::Index(io::Error::other(error)),
+            })
+    }
+
+    fn name(&self, profile_ref: &str) -> Option<String> {
+        let random = self.entries.get(profile_ref)?;
+        Some(format!("byok-provider-{random}"))
+    }
+
+    fn name_or_new(&mut self, profile_ref: &str) -> Result<String> {
+        if !self.entries.contains_key(profile_ref) {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|_| ProviderError::Random)?;
+            let random = format!("{:032x}", u128::from_be_bytes(random));
+            self.entries.insert(profile_ref.to_owned(), random);
+        }
+        Ok(self.name(profile_ref).expect("the ref has a name now"))
+    }
+}
+
+/// No HTTP header can hold another key, so every request of the task would fail.
+fn checked(key: &ProviderKey) -> Result<Zeroizing<String>> {
+    let key = key.expose();
+    if key.is_empty() || key.contains(['\0', '\r', '\n']) {
+        return Err(ProviderError::Key);
+    }
+    Ok(Zeroizing::new(key.to_owned()))
+}
+
+fn check_address(base_url: &str) -> Result<()> {
+    let refused = |why| Err(ProviderError::BaseUrl(why));
+    let Ok(url) = Url::parse(base_url) else {
+        return refused("is not a URL");
+    };
+    // The address is shown and logged, and these parts can hold a key.
+    let has_user = !url.username().is_empty() || url.password().is_some();
+    if has_user || url.query().is_some() || url.fragment().is_some() {
+        return refused("must not contain a user name, a password, a query or a fragment");
+    }
+    let address = match url.host() {
+        Some(Host::Ipv4(address)) => Some(IpAddr::V4(address)),
+        // An IPv4 address in the form of IPv6 reaches the same machine.
+        Some(Host::Ipv6(address)) => Some(address.to_canonical()),
+        Some(Host::Domain(_)) | None => None,
+    };
+    // A profile can come from elsewhere, and must not point into the network of the user.
+    if address.is_some_and(is_private) {
+        return refused("must not be an IP address of a private network");
+    }
+    let is_local =
+        url.host_str() == Some("localhost") || address.is_some_and(|address| address.is_loopback());
+    // The key must not cross a network in the clear.
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_local) {
+        return refused("must use https, or http on this machine");
+    }
+    Ok(())
+}
+
+fn is_private(address: IpAddr) -> bool {
+    address.is_unspecified()
+        || match address {
+            IpAddr::V4(address) => address.is_private() || address.is_link_local(),
+            IpAddr::V6(address) => address.is_unique_local() || address.is_unicast_link_local(),
+        }
+}
