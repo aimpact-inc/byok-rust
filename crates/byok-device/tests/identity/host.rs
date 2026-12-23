@@ -25,6 +25,8 @@ pub struct State {
     pub requests: usize,
     /// Answers that go out in place of the next ones.
     pub forced: Vec<(u16, String)>,
+    /// Every answer names this as its `location`.
+    pub location: Option<String>,
     pub token_seconds: u64,
     /// Every token that was issued.
     pub tokens: Vec<String>,
@@ -35,7 +37,7 @@ pub struct State {
     pub stop: Option<(Stop, Sender<()>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     BeforeRegistration,
     BeforeAnswer,
@@ -49,13 +51,22 @@ pub struct Host {
 
 impl Host {
     pub fn start() -> Self {
+        Self::serving(Arc::new(Mutex::new(State {
+            token_seconds: 3600,
+            ..State::default()
+        })))
+    }
+
+    /// The same Host under another URL.
+    pub fn moved(&self) -> Self {
+        Self::serving(self.state.clone())
+    }
+
+    fn serving(state: Arc<Mutex<State>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
-            state: Arc::new(Mutex::new(State {
-                token_seconds: 3600,
-                ..State::default()
-            })),
+            state,
         };
         let serving = host.clone();
         std::thread::spawn(move || {
@@ -119,9 +130,11 @@ impl Host {
             }
         };
         let length = text.len();
+        let location = self.state().location.clone();
+        let location = location.map_or_else(String::new, |url| format!("location: {url}\r\n"));
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{text}"
+            "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\n{location}connection: close\r\n\r\n{text}"
         );
     }
 

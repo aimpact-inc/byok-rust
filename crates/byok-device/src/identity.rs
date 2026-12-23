@@ -1,8 +1,9 @@
 //! Who this installation is to a Host: its signing key, its pairing and its access token.
 //!
 //! One entry of the key store holds everything that lasts, so one write moves the installation from
-//! one state to the next. A small file in the device root names the entry, and [`DeviceRoot`] keeps a
-//! second process away from both.
+//! one state to the next. A small file in the device root names the entry. The lock of
+//! [`DeviceRoot`] keeps a second process away from the root, but not from a copy of it: both name
+//! the same entry, and a machine that uses both has one identity open twice.
 //!
 //! What a pairing writes, and what a process that dies leaves behind:
 //!
@@ -12,6 +13,9 @@
 //! 2. The new enrollment, in place of both. Dead before the write: as above. Dead after it: paired.
 //!
 //! A new pairing never reuses a key. The access token is never written: the key gets another one.
+//!
+//! The entry names the origin of the Host. An unfinished pairing goes to no other one, and only the
+//! Host that answered last for an enrollment can revoke it.
 
 mod entry;
 mod host;
@@ -28,9 +32,12 @@ use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
 use std::io::{self, Read, Seek, Write};
+use std::panic::resume_unwind;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
+use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 /// Names the entry of this root. A root that somebody deletes takes its journal with it, so the next
@@ -40,7 +47,9 @@ const SLOT_CHARS: usize = 32;
 
 /// Longer than the server holds a poll, so that a token does not expire during a request.
 const RENEWAL_MARGIN: Duration = Duration::from_secs(60);
-const UNEXPLAINED_REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+/// The first pause after a 401 without a reason. It doubles up to the longest one.
+const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_REFUSAL_PAUSE: Duration = Duration::from_secs(64);
 
 /// Where the entry lives. A product uses the [`KeyStore`] of the system.
 pub trait Secrets: Send + Sync {
@@ -75,6 +84,7 @@ pub enum IdentityError {
     Slot(#[source] io::Error),
     #[error(transparent)]
     KeyStore(#[from] KeyStoreError),
+    /// Only [`Identity::pair`] and [`Identity::unpair`] help. Both replace the entry.
     #[error("the entry of the key store is not one that this version wrote")]
     Entry,
     #[error("the system gives no random numbers")]
@@ -84,6 +94,10 @@ pub enum IdentityError {
     /// The Host may have registered the new pairing already. [`Identity::resume`] finds out.
     #[error("a pairing has begun and is not finished")]
     PairingUnfinished,
+    /// Only that Host can finish it. Open the identity with its URL, or give the pairing up with
+    /// [`Identity::unpair`].
+    #[error("a pairing with {0} has begun and is not finished")]
+    PairingElsewhere(String),
     #[error("the pairing code is unknown, expired or used")]
     CodeRejected,
     /// Try again.
@@ -92,6 +106,12 @@ pub enum IdentityError {
     /// Only a new pairing helps.
     #[error("the Host revoked this installation")]
     Revoked,
+    /// The URL may be wrong, so this revokes nothing.
+    #[error("the Host does not know this installation, which belongs to {0}")]
+    UnknownHere(String),
+    /// Not a revocation: a gateway may have said it. The next try is possible after the pause.
+    #[error("the server answered 401 and gave no reason")]
+    Refused { retry_after: Duration },
     #[error("the server answered {path} with status {status}")]
     Status { path: &'static str, status: u16 },
     #[error("the answer of the server to {0} breaks the protocol")]
@@ -136,23 +156,35 @@ impl fmt::Debug for AccessToken {
 
 /// The identity of the installation in one device root.
 ///
-/// `pair`, `resume`, `access_token` and `unpair` block on the network or the key store. Async code
-/// calls them on a blocking thread. That thread may be abandoned at any time, like the process.
-pub struct Identity {
+/// `pair`, `resume`, `access_token` and `unpair` run in a task of their own, one at a time. To drop
+/// their future does not stop them: what the Host has said is still written. Until then the device
+/// root stays locked.
+pub struct Identity(Arc<Inner>);
+
+struct Inner {
     root: DeviceRoot,
     secrets: Box<dyn Secrets>,
     slot: String,
     settings: Settings,
     host: Host,
-    /// Held during a whole conversation with the Host. Always taken before `state`.
-    conversation: Mutex<()>,
+    /// Held during a whole conversation with the Host. Only its holder writes the entry.
+    conversation: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
 struct State {
-    entry: Entry,
+    /// `None` when the entry cannot be read.
+    entry: Option<Entry>,
     token: Option<Held>,
     revoked: bool,
+    refused: Option<Pause>,
+}
+
+/// After a 401 without a reason.
+#[derive(Clone, Copy)]
+struct Pause {
+    length: Duration,
+    until: Instant,
 }
 
 struct Held {
@@ -163,169 +195,105 @@ struct Held {
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
-            .field("settings", &self.settings)
+            .field("settings", &self.0.settings)
             .finish_non_exhaustive()
     }
 }
 
 impl Identity {
-    /// Takes the lock of the device root, so call this in place of [`DeviceRoot::open`].
+    /// Takes the lock of the device root, so call this in place of [`DeviceRoot::open`]. It blocks
+    /// while the key store answers.
     pub fn open(root: &Path, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
         let host = Host::new(Client::new(&settings.server_url)?);
         let lock = DeviceRoot::open(root)?;
         let slot = slot(root).map_err(IdentityError::Slot)?;
         let entry = match secrets.read(&slot)?.map(Zeroizing::new) {
-            Some(bytes) => Entry::decode(&bytes).ok_or(IdentityError::Entry)?,
-            None => Entry::default(),
+            Some(bytes) => Entry::decode(&bytes),
+            None => Some(Entry::default()),
         };
-        Ok(Self {
+        Ok(Self(Arc::new(Inner {
             root: lock,
             secrets,
             slot,
             settings,
             host,
-            conversation: Mutex::default(),
+            conversation: tokio::sync::Mutex::default(),
             state: Mutex::new(State {
                 entry,
                 token: None,
                 revoked: false,
+                refused: None,
             }),
-        })
+        })))
     }
 
     pub fn root(&self) -> &DeviceRoot {
-        &self.root
+        &self.0.root
     }
 
     pub fn installation(&self) -> Option<Installation> {
-        let state = self.state();
-        let enrollment = state.entry.enrollment.as_ref()?;
+        let state = self.0.state();
+        let enrollment = state.entry.as_ref()?.enrollment.as_ref()?;
         Some(enrollment.installation.clone())
     }
 
     /// Whether [`Self::resume`] has something to do. Ask before using the installation.
     pub fn has_unfinished_pairing(&self) -> bool {
-        self.state().entry.attempt.is_some()
+        let state = self.0.state();
+        state
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.attempt.is_some())
     }
 
     /// The Host said so to this process. After a restart the next renewal says it again.
     pub fn is_revoked(&self) -> bool {
-        self.state().revoked
+        self.0.state().revoked
     }
 
     /// Exchanges a code that the user got from the Host. It replaces any earlier installation of this
     /// root, and the Host drops the one that it knows of this machine.
     ///
-    /// After an error other than [`IdentityError::CodeRejected`] the pairing is unfinished: call
-    /// this again with the same code, or [`Self::resume`].
-    pub fn pair(&self, code: &str) -> Result<Installation> {
-        let _conversation = lock(&self.conversation);
-        let staged = self.state().entry.attempt.clone();
-        let attempt = match staged.filter(|staged| staged.request.pairing_code == code) {
-            Some(same) => same,
-            None => self.stage(code)?,
-        };
-        self.finish(&attempt)
+    /// An unfinished pairing with another code is finished first, because the Host may have
+    /// registered it. After an error other than [`IdentityError::CodeRejected`] a pairing may be
+    /// unfinished: call this again with the same code, or [`Self::resume`].
+    pub async fn pair(&self, code: &str) -> Result<Installation> {
+        let code = code.to_owned();
+        self.converse(|inner| async move { inner.pair(code).await })
+            .await
     }
 
     /// Finishes the pairing that an earlier process began. `None` when there is none.
-    pub fn resume(&self) -> Result<Option<Installation>> {
-        let _conversation = lock(&self.conversation);
-        let attempt = self.state().entry.attempt.clone();
-        attempt.map(|attempt| self.finish(&attempt)).transpose()
-    }
-
-    /// Written before the request leaves: if the answer is lost, only this key can claim the device.
-    fn stage(&self, code: &str) -> Result<Attempt> {
-        let mut state = self.state();
-        let key = Seed::generate().ok_or(IdentityError::Random)?;
-        let product = &self.settings.product_id;
-        let enrollment = state.entry.enrollment.clone();
-        let request = PairRequest {
-            pairing_code: code.to_owned(),
-            device_name: self.settings.device_name.clone(),
-            device_public_key: key.signing_key().public_key(),
-            machine_id: machine_id().map(|id| entry::machine_digest(product, &id)),
-            expected_device_digest: Nullable(
-                enrollment
-                    .as_ref()
-                    .map(|current| entry::device_digest(product, &current.installation)),
-            ),
-        };
-        let attempt = Attempt { key, request };
-        self.save(
-            &mut state,
-            Entry {
-                enrollment,
-                attempt: Some(attempt.clone()),
-            },
-        )?;
-        Ok(attempt)
-    }
-
-    fn finish(&self, attempt: &Attempt) -> Result<Installation> {
-        let mut request = attempt.request.clone();
-        // A Host that knows another device of this machine names it, and the user has just approved
-        // that this one takes its place. A second conflict means that somebody else is pairing now.
-        for _ in 0..2 {
-            match self.host.pair(&request)? {
-                Paired::Registered(answer) => return self.enroll(attempt, answer),
-                Paired::Superseded(current) => request.expected_device_digest = current,
-                Paired::CodeRejected => {
-                    let mut state = self.state();
-                    let enrollment = state.entry.enrollment.clone();
-                    let entry = Entry {
-                        enrollment,
-                        attempt: None,
-                    };
-                    self.save(&mut state, entry)?;
-                    return Err(IdentityError::CodeRejected);
-                }
+    pub async fn resume(&self) -> Result<Option<Installation>> {
+        self.converse(|inner| async move {
+            let attempt = inner.state().entry()?.attempt.clone();
+            match attempt {
+                Some(attempt) => inner.finish(attempt).await.map(Some),
+                None => Ok(None),
             }
-        }
-        Err(IdentityError::PairingBusy)
-    }
-
-    fn enroll(&self, attempt: &Attempt, answer: PairResponse) -> Result<Installation> {
-        let installation = Installation {
-            tenant_id: answer.tenant_id,
-            device_id: answer.device_id,
-        };
-        let token = Held::new(answer.access_token, answer.expires_in.get())
-            .ok_or(IdentityError::Answer(host::PAIR))?;
-        let mut state = self.state();
-        self.save(
-            &mut state,
-            Entry {
-                enrollment: Some(Enrollment {
-                    installation: installation.clone(),
-                    key: attempt.key.clone(),
-                }),
-                attempt: None,
-            },
-        )?;
-        state.token = Some(token);
-        state.revoked = false;
-        Ok(installation)
+        })
+        .await
     }
 
     /// A token that is valid for the next request. It is renewed here, before it expires.
-    pub fn access_token(&self) -> Result<AccessToken> {
-        if let Some(token) = self.state().usable_token()? {
+    pub async fn access_token(&self) -> Result<AccessToken> {
+        if let Some(token) = self.0.state().usable_token()? {
             return Ok(token);
         }
-        let _conversation = lock(&self.conversation);
-        // Another caller may have renewed it while this one waited.
-        if let Some(token) = self.state().usable_token()? {
-            return Ok(token);
-        }
-        self.renew()
+        self.converse(|inner| async move {
+            // Another caller may have renewed it while this one waited.
+            if let Some(token) = inner.state().usable_token()? {
+                return Ok(token);
+            }
+            inner.renew().await
+        })
+        .await
     }
 
     /// Tells that the server answered 401 to `token`. The next [`Self::access_token`] renews it,
     /// unless another caller already did.
     pub fn reject_token(&self, token: &AccessToken) {
-        let mut state = self.state();
+        let mut state = self.0.state();
         if state
             .token
             .as_ref()
@@ -335,87 +303,259 @@ impl Identity {
         }
     }
 
-    fn renew(&self) -> Result<AccessToken> {
-        let enrollment = self.state().entry.enrollment.clone();
-        let enrollment = enrollment.ok_or(IdentityError::Unpaired)?;
-        let device = &enrollment.installation.device_id;
-        let sign = |nonce: &str| enrollment.key.sign_nonce(nonce);
-        let mut renewed = self.host.renew(device, sign)?;
-        if matches!(renewed, Renewed::Refused) {
-            // A lost nonce or a proxy looks the same as a key that the Host does not accept.
-            std::thread::sleep(UNEXPLAINED_REFUSAL_PAUSE);
-            renewed = self.host.renew(device, sign)?;
+    /// Signs with the key of the installation, which never leaves this value.
+    pub fn sign<C: Claims>(&self, claims: Valid<C>) -> Result<Envelope<C>> {
+        let key = self.0.state().enrollment()?.key.signing_key();
+        Ok(Envelope::sign(claims, &key)?)
+    }
+
+    /// Forgets the key, the pairing and an unfinished one. The Host is not told: only it can revoke.
+    pub async fn unpair(&self) -> Result<()> {
+        self.converse(|inner| async move { inner.save(Entry::default(), State::forget).await })
+            .await
+    }
+
+    async fn converse<T, F>(&self, conversation: impl FnOnce(Arc<Inner>) -> F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let inner = self.0.clone();
+        let conversation = conversation(inner.clone());
+        finished(tokio::spawn(async move {
+            let _turn = inner.conversation.lock().await;
+            conversation.await
+        }))
+        .await
+    }
+}
+
+/// These tasks are never aborted, so one that has no result panicked.
+async fn finished<T>(task: JoinHandle<T>) -> T {
+    match task.await {
+        Ok(result) => result,
+        Err(error) => resume_unwind(error.into_panic()),
+    }
+}
+
+/// What the holder of `conversation` does.
+impl Inner {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("identity state poisoned")
+    }
+
+    async fn pair(self: Arc<Self>, code: String) -> Result<Installation> {
+        // An entry that cannot be read has nothing to finish.
+        let staged = self.state().entry.clone().and_then(|entry| entry.attempt);
+        if let Some(staged) = staged {
+            let is_same = staged.request.pairing_code == code;
+            match self.finish(staged).await {
+                Ok(_) | Err(IdentityError::CodeRejected) if !is_same => {}
+                decided => return decided,
+            }
         }
-        let mut state = self.state();
-        match renewed {
+        let attempt = self.stage(code).await?;
+        self.finish(attempt).await
+    }
+
+    /// Written before the request leaves: if the answer is lost, only this key can claim the device.
+    async fn stage(self: &Arc<Self>, code: String) -> Result<Attempt> {
+        let inner = self.clone();
+        // The key store and the id of the machine may take their time.
+        finished(spawn_blocking(move || {
+            let key = Seed::generate().ok_or(IdentityError::Random)?;
+            let product = &inner.settings.product_id;
+            let origin = inner.host.origin();
+            let entry = inner.state().entry.clone();
+            let enrollment = entry.and_then(|entry| entry.enrollment);
+            // Another Host knows no device under this digest, and need not learn it.
+            let current = enrollment.as_ref().filter(|known| known.origin == origin);
+            let request = PairRequest {
+                pairing_code: code,
+                device_name: inner.settings.device_name.clone(),
+                device_public_key: key.signing_key().public_key(),
+                machine_id: machine_id().map(|id| entry::machine_digest(product, &id)),
+                expected_device_digest: Nullable(
+                    current.map(|known| entry::device_digest(product, &known.installation)),
+                ),
+            };
+            let attempt = Attempt {
+                origin,
+                key,
+                request,
+            };
+            let entry = Entry {
+                enrollment,
+                attempt: Some(attempt.clone()),
+            };
+            inner.write(entry, |_| {})?;
+            Ok(attempt)
+        }))
+        .await
+    }
+
+    async fn finish(self: &Arc<Self>, attempt: Attempt) -> Result<Installation> {
+        if attempt.origin != self.host.origin() {
+            return Err(IdentityError::PairingElsewhere(attempt.origin));
+        }
+        let mut request = attempt.request.clone();
+        // A Host that knows another device of this machine names it, and the user has just approved
+        // that this one takes its place. A second conflict means that somebody else is pairing now.
+        for _ in 0..2 {
+            match self.host.pair(&request).await? {
+                Paired::Registered(answer) => return self.enroll(attempt, answer).await,
+                Paired::Superseded(current) => request.expected_device_digest = current,
+                Paired::CodeRejected => {
+                    let entry = Entry {
+                        enrollment: self.state().entry()?.enrollment.clone(),
+                        attempt: None,
+                    };
+                    self.save(entry, |_| {}).await?;
+                    return Err(IdentityError::CodeRejected);
+                }
+            }
+        }
+        Err(IdentityError::PairingBusy)
+    }
+
+    async fn enroll(
+        self: &Arc<Self>,
+        attempt: Attempt,
+        answer: PairResponse,
+    ) -> Result<Installation> {
+        let installation = Installation {
+            tenant_id: answer.tenant_id,
+            device_id: answer.device_id,
+        };
+        let token = Held::new(answer.access_token, answer.expires_in.get())
+            .ok_or(IdentityError::Answer(host::PAIR))?;
+        let entry = Entry {
+            enrollment: Some(Enrollment {
+                origin: attempt.origin,
+                installation: installation.clone(),
+                key: attempt.key,
+            }),
+            attempt: None,
+        };
+        let then = |state: &mut State| {
+            state.forget();
+            state.token = Some(token);
+        };
+        self.save(entry, then).await?;
+        Ok(installation)
+    }
+
+    async fn renew(self: &Arc<Self>) -> Result<AccessToken> {
+        let mut entry = self.state().entry()?.clone();
+        let enrollment = entry.enrollment.as_mut().ok_or(IdentityError::Unpaired)?;
+        let here = self.host.origin();
+        let device = &enrollment.installation.device_id;
+        match self.host.renew(device, &enrollment.key).await? {
             Renewed::Token(answer) => {
                 let held = Held::new(answer.access_token, answer.expires_in.get())
                     .ok_or(IdentityError::Answer(host::TOKEN))?;
                 let token = held.token.clone();
-                state.token = Some(held);
+                let then = |state: &mut State| {
+                    state.refused = None;
+                    state.token = Some(held);
+                };
+                if enrollment.origin == here {
+                    then(&mut self.state());
+                } else {
+                    // The Host has moved. From now on it can revoke the installation here.
+                    enrollment.origin = here;
+                    self.save(entry, then).await?;
+                }
                 Ok(token)
             }
-            Renewed::NotRegistered | Renewed::Refused if state.entry.attempt.is_some() => {
-                Err(IdentityError::PairingUnfinished)
-            }
-            Renewed::NotRegistered | Renewed::Refused => {
+            Renewed::NotRegistered => {
+                // The Host drops the old installation when it registers the new one.
+                if entry.attempt.is_some_and(|attempt| attempt.origin == here) {
+                    return Err(IdentityError::PairingUnfinished);
+                }
+                if enrollment.origin != here {
+                    return Err(IdentityError::UnknownHere(enrollment.origin.clone()));
+                }
+                let mut state = self.state();
+                state.forget();
                 state.revoked = true;
-                state.token = None;
                 Err(IdentityError::Revoked)
+            }
+            Renewed::Refused => {
+                let mut state = self.state();
+                let length = state
+                    .refused
+                    .map_or(REFUSAL_PAUSE, |pause| pause.length * 2);
+                let length = length.min(LONGEST_REFUSAL_PAUSE);
+                state.refused = Some(Pause {
+                    length,
+                    until: Instant::now() + length,
+                });
+                Err(IdentityError::Refused {
+                    retry_after: length,
+                })
             }
         }
     }
 
-    /// Signs with the key of the installation, which never leaves this value.
-    pub fn sign<C: Claims>(&self, claims: Valid<C>) -> Result<Envelope<C>> {
-        let state = self.state();
-        let enrollment = state.enrollment()?;
-        Ok(Envelope::sign(claims, &enrollment.key.signing_key())?)
+    async fn save(
+        self: &Arc<Self>,
+        entry: Entry,
+        then: impl FnOnce(&mut State) + Send + 'static,
+    ) -> Result<()> {
+        let inner = self.clone();
+        finished(spawn_blocking(move || inner.write(entry, then))).await
     }
 
-    /// Forgets the key and the pairing. The Host is not told: only it can revoke.
-    pub fn unpair(&self) -> Result<()> {
-        let _conversation = lock(&self.conversation);
-        let mut state = self.state();
-        self.save(&mut state, Entry::default())?;
-        state.token = None;
-        state.revoked = false;
-        Ok(())
-    }
-
-    /// Writes first. What this process believes changes only after that.
-    fn save(&self, state: &mut State, entry: Entry) -> Result<()> {
+    /// Writes first. What this process believes changes only after that, in the same call, so that
+    /// nothing can come between the two.
+    fn write(&self, entry: Entry, then: impl FnOnce(&mut State)) -> Result<()> {
         if entry.enrollment.is_none() && entry.attempt.is_none() {
             self.secrets.delete(&self.slot)?;
         } else {
             self.secrets.write(&self.slot, &entry.encode())?;
         }
-        state.entry = entry;
+        let mut state = self.state();
+        state.entry = Some(entry);
+        then(&mut state);
         Ok(())
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
     }
 }
 
 impl State {
+    /// Everything that a Host said about an enrollment.
+    fn forget(&mut self) {
+        self.token = None;
+        self.revoked = false;
+        self.refused = None;
+    }
+
+    fn entry(&self) -> Result<&Entry> {
+        self.entry.as_ref().ok_or(IdentityError::Entry)
+    }
+
     fn enrollment(&self) -> Result<&Enrollment> {
+        let enrollment = self.entry()?.enrollment.as_ref();
         if self.revoked {
             return Err(IdentityError::Revoked);
         }
-        self.entry
-            .enrollment
-            .as_ref()
-            .ok_or(IdentityError::Unpaired)
+        enrollment.ok_or(IdentityError::Unpaired)
     }
 
     fn usable_token(&self) -> Result<Option<AccessToken>> {
         self.enrollment()?;
-        let held = self.token.as_ref();
-        Ok(held
-            .filter(|held| SystemTime::now() < held.renew_at)
-            .map(|held| held.token.clone()))
+        if let Some(held) = &self.token
+            && SystemTime::now() < held.renew_at
+        {
+            return Ok(Some(held.token.clone()));
+        }
+        let now = Instant::now();
+        match self.refused {
+            Some(pause) if now < pause.until => Err(IdentityError::Refused {
+                retry_after: pause.until - now,
+            }),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -430,10 +570,6 @@ impl Held {
         let renew_at = SystemTime::now().checked_add(lifetime - margin)?;
         Some(Self { token, renew_at })
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().expect("identity state poisoned")
 }
 
 /// Reads the name of the entry, or makes one. No entry exists before its name is durable, so a file
