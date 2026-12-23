@@ -135,11 +135,11 @@ async fn a_slow_reader_loses_the_oldest_and_hears_of_it() {
         let step = says(10 + seq as u8, "task.1", seq, &text(seq));
         assert_eq!(host.outcome_of(&device, step).await, "accepted -");
     }
+    assert_eq!(next(&mut watch).await.unwrap(), "Working");
     assert_eq!(next(&mut watch).await.unwrap(), "missed 2");
     for seq in 3..=5 {
         assert_eq!(next(&mut watch).await.unwrap(), text(seq));
     }
-    assert_eq!(next(&mut watch).await.unwrap(), "Working");
 }
 
 #[tokio::test]
@@ -203,13 +203,14 @@ async fn a_product_reads_the_run_of_its_own_tenant_as_events() {
 
 #[tokio::test]
 async fn a_stream_ends_when_its_login_does() {
-    let (mut host, device) = working().await;
+    let (mut host, _) = working().await;
     let login = std::sync::Arc::new(support::Leaving::default());
     host.app.login = login.clone();
     let mut answer = open(&host, "a", "run=task").await;
     assert!(piece(&mut answer).await.is_some());
+    // Nothing happens, and the connection stays in use.
+    assert_eq!(piece(&mut answer).await.unwrap(), ":\n\n");
     login.left.store(true, std::sync::atomic::Ordering::SeqCst);
     host.advance(30_000);
-    host.outcome_of(&device, says(2, "task.1", 1, "one")).await;
     assert_eq!(piece(&mut answer).await, None);
 }
