@@ -21,7 +21,7 @@ use byok_host::http::{Environment, Failure as Internal};
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
+use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
 use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -362,7 +362,7 @@ impl Stage {
         let mut offers = Vec::new();
         for mail in mail.unwrap() {
             self.seen = mail.seq;
-            if let attempt::Message::Offer { attempt, .. } = mail.message {
+            if let Mail::Attempt(attempt::Message::Offer { attempt, .. }) = mail.mail {
                 let offer = host.runs().offer(&tenant(), &attempt).await;
                 let offer = offer.unwrap().unwrap();
                 offers.push(Offered { attempt, offer });

@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Message, Outcome, Phase, Refusal, Report};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{
-    Applied, AttemptStore, Change, Delivery, ExecuteError, StoreError, Versioned, execute, offer,
+    Applied, AttemptStore, Change, Delivery, ExecuteError, Mail, StoreError, Versioned, execute,
+    offer,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +64,7 @@ pub async fn offer_and_replay<S: AttemptStore>(open: impl AsyncFn() -> S) {
         .unwrap();
     assert_eq!(mail.len(), 1);
     assert_eq!(mail[0].seq, 1);
-    assert!(matches!(mail[0].message, Message::Offer { .. }));
+    assert!(matches!(mail[0].mail, Mail::Attempt(Message::Offer { .. })));
 }
 
 // Hold the initial reads until every contender has the same revision. Conflict
@@ -254,5 +255,8 @@ pub async fn interrupted_delivery<S: AttemptStore>(
         .unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].seq, 2);
-    assert!(matches!(next[0].message, Message::Cancel { .. }));
+    assert!(matches!(
+        next[0].mail,
+        Mail::Attempt(Message::Cancel { .. })
+    ));
 }

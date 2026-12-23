@@ -55,6 +55,7 @@ pub use sqlite_members::SqliteMemberStore;
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
 use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Versioned<T> {
@@ -85,12 +86,37 @@ impl Change {
     }
 }
 
+/// What the Host says to an installation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mail {
+    /// The content of an offer is the request of its run.
+    Attempt(Message),
+    /// About no attempt. The content is a row of another aggregate, which [`runs::tell`] wrote with
+    /// this message and which may have changed since. The owner of the row knows by `version`.
+    Row {
+        area: String,
+        key: String,
+        version: String,
+    },
+}
+
+impl Mail {
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn attempt(&self) -> Option<&AttemptId> {
+        match self {
+            Self::Attempt(message) => Some(message.attempt()),
+            Self::Row { .. } => None,
+        }
+    }
+}
+
 /// A stored message. Sequence numbers of one installation start at 1 and grow by 1. The messages about
 /// a run go with its content, see [`runs::forget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub seq: u64,
-    pub message: Message,
+    pub mail: Mail,
 }
 
 #[derive(Debug, thiserror::Error)]
