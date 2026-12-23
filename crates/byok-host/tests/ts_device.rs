@@ -97,7 +97,8 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     let log = Log::default();
     tokio::spawn(serve(listener, host.app.clone(), log.clone()));
 
-    let state = tempfile::tempdir().unwrap();
+    // The client has a socket below its scratch folder, and the path of a socket is short.
+    let state = tempfile::tempdir_in("/tmp").unwrap();
     let mut device = Command::new("node")
         .arg(std::env::var_os("BYOK_TS_DEVICE").unwrap())
         .env_clear()

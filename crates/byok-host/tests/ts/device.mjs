@@ -28,7 +28,7 @@ const agent = fakeRuntimeAdapter('pi', {
       start: async () => ({
         sessionRef: 'session-1',
         events: (async function* () {
-          yield { type: 'text', text: 'Hello from the fake agent.' };
+          yield { type: 'progress', text: 'Hello from the fake agent.' };
           yield { type: 'turn_end' };
         })(),
         steer: async () => {},
