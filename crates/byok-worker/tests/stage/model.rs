@@ -3,6 +3,7 @@
 //! A prompt tells the model what to do: `[[say hi]]`. The last such order in the conversation
 //! counts, or the result of a tool when it is newer.
 
+use byok_runtime::Provider;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +26,19 @@ struct Shared {
     received: Mutex<Vec<String>>,
     released: Mutex<bool>,
     release: Condvar,
+}
+
+/// The profile of a model service, for an agent that has no configuration of its own.
+pub fn provider(base_url: String) -> Provider {
+    Provider {
+        protocol: byok_runtime::Protocol::AnthropicMessages,
+        vendor: None,
+        base_url,
+        model: "test-model".into(),
+        context_tokens: 100_000,
+        output_tokens: 1_000,
+        cache_retention: None,
+    }
 }
 
 /// The threads end with the test process.
