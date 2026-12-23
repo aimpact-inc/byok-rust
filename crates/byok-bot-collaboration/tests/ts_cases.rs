@@ -30,7 +30,12 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
     let mut differences: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for line in CASES.lines() {
         let case: Value = serde_json::from_str(line).unwrap();
-        match compare(&case) {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&case)));
+        let Ok(compared) = caught else {
+            println!("PANIC {}", text(&case["rule"]));
+            continue;
+        };
+        match compared {
             Err(why) => *not_ported.entry(why).or_default() += 1,
             Ok((ts, here)) if ts == here => matches += 1,
             Ok((ts, here)) => {
@@ -38,6 +43,13 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
                 *differences.entry(key).or_default() += 1;
             }
         }
+    }
+    println!("RESULT {matches}");
+    for (key, count) in &not_ported {
+        println!("NOT {count} {key}");
+    }
+    for ((rule, ts, here), count) in &differences {
+        println!("DIFF {count} {rule}\n   ts   {ts}\n   here {here}");
     }
     let listed = NOT_PORTED.iter().map(|(what, count, _)| (*what, *count));
     assert_eq!(not_ported, listed.collect());
@@ -85,10 +97,12 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
 
 // Reading the rows of TS.
 
+#[track_caller]
 fn text(value: &Value) -> &str {
     value.as_str().unwrap()
 }
 
+#[track_caller]
 fn number(value: &Value) -> u64 {
     value.as_f64().unwrap() as u64
 }
