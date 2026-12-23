@@ -386,7 +386,7 @@ impl Scene {
             }
         };
         let device = Device::new(&agent.stage().0, program);
-        let mut config = format!("[[agents]]\nid = {id:?}\n");
+        let mut config = format!("environment = [\"NAMED\"]\n[[agents]]\nid = {id:?}\n");
         if let Some(program) = executable {
             config.push_str(&format!("program = {program:?}\n"));
         }
@@ -419,9 +419,17 @@ impl Scene {
     }
 
     fn start(&self) -> Started {
+        self.start_with(&[])
+    }
+
+    fn start_as_service(&self) -> Started {
+        self.start_with(&["--as-service"])
+    }
+
+    fn start_with(&self, more: &[&str]) -> Started {
         let config = self.device.place.join("config.toml");
         let run = ["run", "--config", config.to_str().unwrap()];
-        self.device.start(&self.env, &run)
+        self.device.start(&self.env, &[&run, more].concat())
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
@@ -629,12 +637,31 @@ async fn a_device_stops_and_goes_on() {
 
     // Offered while no device runs.
     scene.submit("later", PROMPTS.short).await;
-    let running = scene.start();
+    let service = device.place.join("root").join("service.log");
+    let running = if cfg!(unix) {
+        for file in [".zshenv", ".bash_profile", ".profile"] {
+            fs::write(device.place.join(file), "export NAMED=1 UNNAMED=1\n").unwrap();
+        }
+        scene.start_as_service()
+    } else {
+        scene.start()
+    };
     scene.assert_completed("later").await;
+    if cfg!(unix) {
+        let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+        assert!(env.contains(r#""NAMED"="1""#), "{env}");
+        assert!(!env.contains("UNNAMED"), "{env}");
+    }
     let app = &scene.coordinator.host.app;
     let revoked = app.revoke(&tenant(OWNER), &scene.installation).await;
     assert!(revoked.unwrap());
-    assert_eq!(device.exit(running).await, 4, "{}", device.log());
+    // A service manager would start it again after any other code.
+    let code = if cfg!(unix) { 0 } else { 4 };
+    assert_eq!(device.exit(running).await, code, "{}", device.log());
+    if cfg!(unix) {
+        let log = fs::read_to_string(service).unwrap();
+        assert!(log.contains("revoked"), "{log}");
+    }
 
     // Both can hold what the user asked and what the agent said.
     assert!(!device.files("mailbox-").is_empty());
