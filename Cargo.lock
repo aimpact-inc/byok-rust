@@ -103,6 +103,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-platform"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "byok-runtime"
 version = "0.0.0"
 dependencies = [
