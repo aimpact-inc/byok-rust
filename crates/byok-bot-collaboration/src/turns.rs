@@ -1,0 +1,903 @@
+//! Runs the turns of Bots: from a message of the owner to the answer in its thread.
+//!
+//! [`Turns::runs`] is what the rest of a Host has to use for every run, also for those that belong
+//! to no Bot. A run that ends there ends its turn in the same commit, whoever ended it.
+//!
+//! The product owns the clock, as with [`Runs`]: it calls [`Turns::advance`] at
+//! [`Turns::next_wake`], and after a pause when something failed. Everything that waits to be done
+//! is a row with a time, so a new process goes on where another one died. [`Turns::actions`] have a
+//! clock of their own, because a look at another system can take half a minute.
+
+mod acts;
+mod ear;
+
+pub use acts::Approved;
+pub use ear::{Answer, Profile};
+
+use crate::content::{Account, Model, name};
+use crate::rules::{
+    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
+    Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
+};
+use crate::store::rows::{Record as _, change};
+use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started};
+use crate::{BotId, PersonId, ThreadId, TurnId};
+use acts::{Cards, Stops};
+use async_trait::async_trait;
+use byok_host::extensions::{Actions, Registry};
+use byok_host::http::Environment;
+use byok_host::runs::Runs;
+use byok_kernel::retention::Keep;
+use byok_kernel::{InstallationId, RunId, TenantId};
+use byok_store::StoreError;
+use byok_store::actions::ActionStore;
+use byok_store::blobs::BlobStore;
+use byok_store::runs::{RowCheck, RunError, RunStore, WakingRow, write_rows};
+use byok_wire::v9::UniqueList;
+use byok_wire::v9::common::ToolsetId;
+use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
+use ear::{Context, Ear, Told};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+
+const PAGE: u32 = 64;
+const MAX_OUTDATED: usize = 4;
+/// How long whoever takes an approved card has for the claim of its action.
+const TAKE_MS: u64 = 60 * 1000;
+/// [`Actions`] look for the end of an action themselves when its time is over. That end is worth more
+/// than a card that says that nobody knows.
+const GRACE_MS: u64 = 60 * 1000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long something waits that cannot happen now for a reason that no row tells.
+const LATER_MS: u64 = 60 * 60 * 1000;
+
+/// What a product decides about its Bots.
+#[async_trait]
+pub trait Product: Send + Sync {
+    /// Where the next turn of a thread runs. [`Thread::provider`] is the model that the thread
+    /// keeps, and [`Thread::account`] the sign-in that can go on with its session.
+    async fn place(&self, tenant: &TenantId, thread: &Thread) -> Result<Placed, StoreError>;
+
+    /// What a Bot can choose from when it gives work to a thread.
+    async fn choice(&self, tenant: &TenantId, bot: &BotId) -> Result<Choice, StoreError>;
+}
+
+#[derive(Clone, Debug)]
+pub enum Placed {
+    At(Box<Place>),
+    /// The owner has to change something first, and `reason` tells him what. After the change the
+    /// product calls [`Turns::retry`].
+    Nowhere {
+        reason: String,
+        /// See [`Call::basis`].
+        basis: Vec<RowCheck>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub device: InstallationId,
+    /// How many runs of Bots the device takes at once. One place is kept for main threads, so with
+    /// less than two no other thread ever starts.
+    pub device_limit: usize,
+    pub provider: String,
+    pub runtime: String,
+    pub account: SignIn,
+    /// See [`Setup::can_resume`].
+    pub can_resume: bool,
+    pub target: ExecutionTarget,
+    pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
+    /// See [`Opening::tools_version`](crate::content::Opening::tools_version).
+    pub tools_version: String,
+    /// The registered actions that the Bot can propose. A change of them starts a new session.
+    pub actions: Vec<String>,
+    pub egress: EgressPolicy,
+    pub limits: Limits,
+    /// How long the device has to take the run.
+    pub wait: u64,
+    /// See [`Call::basis`].
+    pub basis: Vec<RowCheck>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Choice {
+    pub models: Vec<Model>,
+    /// Where the actions of the Bot can happen.
+    pub accounts: Vec<Account>,
+    /// They hold where the owner set nothing for the root.
+    pub limits: Option<Limits>,
+    /// See [`Call::basis`].
+    pub basis: Vec<RowCheck>,
+}
+
+/// One thing that failed. It stays due.
+#[derive(Debug, thiserror::Error)]
+#[error("{what} of tenant {tenant}: {error}")]
+pub struct Trouble {
+    pub tenant: TenantId,
+    pub what: String,
+    pub error: Error,
+}
+
+/// What is left after [`Turns::advance`].
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Round {
+    pub failed: Vec<Trouble>,
+    /// Give each one to [`Turns::act`] in a task of its own. One that nobody takes comes again
+    /// after a minute.
+    pub approved: Vec<Approved>,
+}
+
+/// What a Host puts together.
+#[derive(Clone)]
+pub struct Parts {
+    pub store: Arc<dyn RunStore>,
+    /// The same store.
+    pub actions: Arc<dyn ActionStore>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub registry: Arc<Registry>,
+    pub environment: Arc<dyn Environment>,
+    pub product: Arc<dyn Product>,
+    /// How long a repeated request gets its first answer.
+    pub keep: Keep,
+}
+
+impl fmt::Debug for Parts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Parts").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct Turns {
+    bots: Bots,
+    runs: Runs,
+    actions: Actions,
+    product: Arc<dyn Product>,
+    stops: Stops,
+    keep: Keep,
+    /// When this process cleans up again.
+    clean_at: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for Turns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Turns").finish_non_exhaustive()
+    }
+}
+
+impl Turns {
+    pub fn new(parts: Parts) -> Self {
+        let Parts {
+            store,
+            actions,
+            blobs,
+            registry,
+            environment,
+            product,
+            keep,
+        } = parts;
+        let ear = Ear {
+            product: product.clone(),
+            registry: registry.clone(),
+        };
+        let cards = Cards {
+            store: store.clone(),
+            environment: environment.clone(),
+        };
+        let runs = Runs::new(store, blobs, Arc::new(ear));
+        Self {
+            bots: Bots::new(runs.clone()),
+            runs,
+            actions: Actions {
+                registry,
+                store: actions,
+                environment,
+                asker: Arc::new(cards),
+            },
+            product,
+            stops: Stops::default(),
+            keep,
+            clean_at: Arc::default(),
+        }
+    }
+
+    pub fn runs(&self) -> &Runs {
+        &self.runs
+    }
+
+    pub fn bots(&self) -> &Bots {
+        &self.bots
+    }
+
+    /// [`Actions::advance`] has to be called at [`Actions::next_wake`].
+    pub fn actions(&self) -> &Actions {
+        &self.actions
+    }
+
+    /// Makes a Bot with its main thread. Repeating the call is safe.
+    pub async fn create(
+        &self,
+        tenant: &TenantId,
+        profile: &Profile,
+        main: ThreadId,
+        title: Title,
+        now: u64,
+    ) -> Result<(), Error> {
+        // A crash after this leaves a profile that nothing uses, and a repetition goes on.
+        match self.profile(tenant, &profile.bot).await? {
+            Some(found) if found == *profile => {}
+            Some(_) => return Err(Error::IdTaken),
+            None => {
+                let row = change(profile, None)?;
+                let written = write_rows(self.runs.store(), tenant, Vec::new(), vec![row]);
+                written.await?;
+            }
+        }
+        let bot = profile.bot.clone();
+        let key = format!("create/{bot}");
+        let request = Request {
+            digest: key.clone(),
+            key,
+        };
+        let call = Call {
+            request: Some(request),
+            ..Call::of_host(Intent::CreateBot { bot, main, title })
+        };
+        self.bots.execute(tenant, &call, now).await?;
+        Ok(())
+    }
+
+    pub async fn profile(
+        &self,
+        tenant: &TenantId,
+        bot: &BotId,
+    ) -> Result<Option<Profile>, StoreError> {
+        self.bots.get(tenant, bot.as_str()).await
+    }
+
+    /// Takes a message of `by`, whom the Host has verified.
+    pub async fn say(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        said: Said,
+        now: u64,
+    ) -> Result<Reply, Error> {
+        let call = Call {
+            request: Some(said.request),
+            basis: Vec::new(),
+            beside: Vec::new(),
+            intent: Intent::Send {
+                thread: said.thread,
+                new: said.new,
+                sender: by.to_string(),
+                message: said.message,
+                coalesce: Some(said.coalesce),
+            },
+        };
+        self.command(tenant, by, &call, now).await
+    }
+
+    /// Carries out a command of `by`, whom the Host has verified. Only the owner of a Bot has a say
+    /// in it, and what belongs to the Host is refused for everybody.
+    pub async fn command(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        call: &Call,
+        now: u64,
+    ) -> Result<Reply, Error> {
+        // The owner of a Bot never changes, and neither does the Bot of a thread, so nothing has
+        // to be checked at the commit.
+        let owner = match self.about(tenant, &call.intent, by).await? {
+            Of::Nobody => None,
+            Of::Person => Some(by.clone()),
+            Of::Thread(thread) => {
+                let thread = self.bots.thread(tenant, &thread).await?;
+                let thread = thread.ok_or(Error::NotFound)?;
+                self.owner(tenant, thread.bot()).await?
+            }
+            Of::Bot(bot) => self.owner(tenant, &bot).await?,
+        };
+        if owner.as_ref() != Some(by) {
+            return Err(Refusal::NotTheOwner.into());
+        }
+        let Intent::Forward { what, .. } = &call.intent else {
+            return self.bots.execute(tenant, call, now).await;
+        };
+        let passed_on = self.passed_on(tenant, by, what).await?;
+        let mut call = call.clone();
+        if let Intent::Forward { what, .. } = &mut call.intent {
+            *what = passed_on;
+        }
+        self.bots.execute(tenant, &call, now).await
+    }
+
+    /// What `by` passes on, from a Bot that is his too, in the words that the Host has stored.
+    async fn passed_on(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        what: &PassOn,
+    ) -> Result<PassOn, Error> {
+        let (PassOn::Message { turn, .. } | PassOn::Quote { turn } | PassOn::Reply { turn, .. }) =
+            what;
+        let said = self.bots.turn(tenant, turn).await?.ok_or(Error::NotFound)?;
+        let thread = self.bots.thread(tenant, &said.thread).await?;
+        let bot = thread.ok_or(Error::NotFound)?.bot().clone();
+        if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
+            return Err(Refusal::NotTheOwner.into());
+        }
+        if !matches!(what, PassOn::Reply { .. }) {
+            return Ok(what.clone());
+        }
+        let answer = self.bots.get::<Answer>(tenant, turn.as_str()).await?;
+        Ok(PassOn::Reply {
+            turn: turn.clone(),
+            text: answer.ok_or(Error::NotFound)?.text,
+        })
+    }
+
+    async fn owner(&self, tenant: &TenantId, bot: &BotId) -> Result<Option<PersonId>, Error> {
+        let profile = self.profile(tenant, bot).await?;
+        Ok(Some(profile.ok_or(Error::NotFound)?.owner))
+    }
+
+    /// Whose word counts for this. A command that names somebody else counts for nobody.
+    async fn about(
+        &self,
+        tenant: &TenantId,
+        intent: &Intent,
+        person: &PersonId,
+    ) -> Result<Of, Error> {
+        Ok(match intent {
+            Intent::Send { thread, sender, .. } if sender == person.as_str() => {
+                Of::Thread(thread.clone())
+            }
+            Intent::Forward { thread, .. }
+            | Intent::CancelTurn { thread, .. }
+            | Intent::CloseThread { thread, .. }
+            | Intent::ReopenThread { thread }
+            | Intent::RenameThread { thread, .. }
+            | Intent::ViewThread { thread, .. }
+            | Intent::ReviewThread { thread, .. } => Of::Thread(thread.clone()),
+            Intent::SetStanding { bot, .. }
+            | Intent::SetMode { bot, .. }
+            | Intent::OpenThread { bot, .. } => Of::Bot(bot.clone()),
+            Intent::SetLimits { root, .. } => {
+                let turn = self.bots.turn(tenant, root).await?;
+                Of::Thread(turn.ok_or(Error::NotFound)?.thread)
+            }
+            Intent::DecideCard { card, by, .. } | Intent::CancelAction { card, by, .. }
+                if by == person =>
+            {
+                let card = self.bots.card(tenant, card).await?;
+                Of::Thread(card.ok_or(Error::NotFound)?.about.thread)
+            }
+            Intent::Answer { question, by, .. } if by == person => {
+                let question = self.bots.question(tenant, question).await?;
+                Of::Thread(question.ok_or(Error::NotFound)?.about.thread)
+            }
+            Intent::Allow { by, scope, .. } | Intent::Revoke { by, scope, .. } if by == person => {
+                match scope {
+                    Scope::Bot(bot) => Of::Bot(bot.clone()),
+                    Scope::All => Of::Person,
+                }
+            }
+            // Of somebody else.
+            Intent::Send { .. }
+            | Intent::DecideCard { .. }
+            | Intent::CancelAction { .. }
+            | Intent::Answer { .. }
+            | Intent::Allow { .. }
+            | Intent::Revoke { .. }
+            // Of the Host.
+            | Intent::CreateBot { .. }
+            | Intent::Trigger { .. }
+            | Intent::Withdraw { .. }
+            | Intent::Block { .. }
+            | Intent::CloseIdleThread { .. }
+            | Intent::EndAction { .. }
+            | Intent::LoseAction { .. }
+            | Intent::ExpireCard { .. }
+            | Intent::ExpireQuestion { .. } => Of::Nobody,
+        })
+    }
+
+    /// What was answered in a thread, the newest first.
+    pub async fn answers(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        limit: u32,
+    ) -> Result<Vec<Answer>, StoreError> {
+        ear::answers(self.runs.store(), tenant, thread, limit).await
+    }
+
+    /// The first time at which [`Self::advance`] has something to do. It can lie in the past.
+    pub async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
+        let first = |rows: Vec<WakingRow>| rows.first().map(|row| row.at);
+        let effects = self.bots.effects(None, 1).await?;
+        let rooms = self.bots.rooms(None, 1).await?;
+        let times = [
+            self.runs.next_wake().await?,
+            first(self.bots.due(u64::MAX, None, 1).await?),
+            effects.first().map(|effect| effect.row.at),
+            rooms.first().map(|room| room.row.at),
+            Some(self.clean_at.load(Relaxed)),
+        ];
+        Ok(times.into_iter().flatten().min())
+    }
+
+    /// Does what waits to be done, in all tenants. One thing that fails stops no other one.
+    pub async fn advance(&self, now: u64) -> Result<Round, StoreError> {
+        let Round {
+            mut failed,
+            mut approved,
+        } = Round::default();
+        for (due, error) in self.runs.advance(now).await? {
+            failed.push(Trouble {
+                tenant: due.tenant,
+                what: format!("run {}", due.run),
+                error: run_error(error),
+            });
+        }
+        self.deliver(now, &mut failed).await?;
+        self.fill_rooms(now, &mut failed).await?;
+        self.wake_threads(now, &mut failed, &mut approved).await?;
+        self.clean(now, &mut failed).await?;
+        Ok(Round { failed, approved })
+    }
+
+    async fn clean(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+        if now < self.clean_at.load(Relaxed) {
+            return Ok(());
+        }
+        let mut last = None;
+        loop {
+            let cleaned = self.bots.clean(self.keep, now, last.as_ref(), PAGE).await?;
+            failed.extend(cleaned.failed.into_iter().map(|(row, error)| Trouble {
+                tenant: row.tenant,
+                what: format!("answer to the request {}", row.key),
+                error: error.into(),
+            }));
+            last = cleaned.next;
+            if last.is_none() {
+                break;
+            }
+        }
+        self.clean_at.store(now.saturating_add(DAY_MS), Relaxed);
+        Ok(())
+    }
+
+    async fn deliver(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+        let mut last = None;
+        loop {
+            let page = self.bots.effects(last.as_ref(), PAGE).await?;
+            let Some(end) = page.last() else {
+                return Ok(());
+            };
+            last = Some(end.row.clone());
+            for pending in page {
+                let tenant = pending.row.tenant.clone();
+                let mut done = Ok(());
+                if let Ok(effect) = &pending.effect {
+                    done = self.carry_out(&tenant, effect, now).await;
+                    if done.is_ok() {
+                        done = self.bots.done(&pending).await.map_err(Error::from);
+                    }
+                }
+                if let Err(error) = done.and(pending.effect.map_err(Error::from)) {
+                    failed.push(Trouble {
+                        tenant,
+                        what: format!("effect {}", pending.row.key),
+                        error,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Repeating it changes nothing.
+    async fn carry_out(&self, tenant: &TenantId, effect: &Effect, now: u64) -> Result<(), Error> {
+        match effect {
+            Effect::CancelRun { run } => {
+                let reason = "cancelled by the owner".into();
+                match self.runs.cancel(tenant, run, reason, now).await {
+                    // It has ended already, or it never was.
+                    Ok(_) | Err(RunError::NotFound | RunError::Refused(_)) => Ok(()),
+                    Err(error) => Err(run_error(error)),
+                }
+            }
+            Effect::WithdrawWork { bot } => {
+                let threads = self.threads(tenant, Find::WithWork(bot)).await?;
+                for thread in threads {
+                    match self.tell(tenant, Intent::Withdraw { thread }, now).await {
+                        // It has no work any more.
+                        Ok(_) | Err(Error::Refused(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+            Effect::RetryBlocked { root } => {
+                let threads = self.threads(tenant, Find::BlockedBy(root)).await?;
+                for thread in threads {
+                    self.start(tenant, &thread, now).await?;
+                }
+                Ok(())
+            }
+            Effect::StopAction { card } => {
+                self.stops.stop(tenant, card);
+                Ok(())
+            }
+            // Wire v9 has no message for it, and a device removes old sessions by itself.
+            Effect::Release { .. }
+            // It is a part of the commit and never comes here.
+            | Effect::StartRun { .. } => Ok(()),
+        }
+    }
+
+    async fn threads(
+        &self,
+        tenant: &TenantId,
+        what: Find<'_>,
+    ) -> Result<Vec<ThreadId>, StoreError> {
+        let mut all = Vec::new();
+        let mut last = None;
+        loop {
+            let page = self.bots.find(tenant, what, last.as_ref(), PAGE).await?;
+            last = page.last().cloned();
+            if last.is_none() {
+                return Ok(all);
+            }
+            all.extend(page.into_iter().map(|(_, thread)| thread));
+        }
+    }
+
+    async fn tell(&self, tenant: &TenantId, intent: Intent, now: u64) -> Result<Reply, Error> {
+        self.bots.execute(tenant, &Call::of_host(intent), now).await
+    }
+
+    /// Gives free slots to the threads that wait for them, in the order in which they wait.
+    async fn fill_rooms(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+        let mut last_room = None;
+        loop {
+            let rooms = self.bots.rooms(last_room.as_ref(), PAGE).await?;
+            let Some(end) = rooms.last() else {
+                return Ok(());
+            };
+            last_room = Some(end.row.clone());
+            for room in rooms {
+                let tenant = &room.row.tenant;
+                let mut last = None;
+                let mut is_used = true;
+                'room: loop {
+                    let page = self.bots.waiting(&room, last.as_ref(), PAGE).await?;
+                    last = page.last().cloned();
+                    if last.is_none() {
+                        break;
+                    }
+                    for (_, thread) in page {
+                        match self.start(tenant, &thread, now).await {
+                            // The device or the Bot is full again. A thread that waits for the
+                            // home is the only one of its Bot that does.
+                            Ok(Some(Full::Device | Full::Bot)) => break 'room,
+                            Ok(Some(Full::Home) | None) => {}
+                            Err(error) => {
+                                is_used = false;
+                                failed.push(Trouble {
+                                    tenant: tenant.clone(),
+                                    what: format!("thread {thread}"),
+                                    error,
+                                });
+                            }
+                        }
+                    }
+                }
+                // A thread that waits has nothing else that wakes it.
+                if is_used {
+                    self.bots.used(&room).await?;
+                }
+            }
+        }
+    }
+
+    async fn wake_threads(
+        &self,
+        now: u64,
+        failed: &mut Vec<Trouble>,
+        approved: &mut Vec<Approved>,
+    ) -> Result<(), StoreError> {
+        let mut last = None;
+        loop {
+            let page = self.bots.due(now, last.as_ref(), PAGE).await?;
+            last = page.last().cloned();
+            if last.is_none() {
+                return Ok(());
+            }
+            for row in page {
+                if let Err(error) = self.wake(&row.tenant, &row.key, now, approved).await {
+                    failed.push(Trouble {
+                        tenant: row.tenant,
+                        what: format!("thread {}", row.key),
+                        error,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn wake(
+        &self,
+        tenant: &TenantId,
+        thread: &str,
+        now: u64,
+        approved: &mut Vec<Approved>,
+    ) -> Result<(), Error> {
+        let id = ThreadId::new(thread).map_err(|error| StoreError::Backend(error.into()))?;
+        let Some(thread) = self.bots.thread(tenant, &id).await? else {
+            return Ok(());
+        };
+        let mut again = None::<u64>;
+        let mut look_again = |at: u64| again = Some(again.map_or(at, |first| first.min(at)));
+        let later = now.saturating_add(LATER_MS);
+        for ask in thread.asks() {
+            let intent = match ask {
+                Ask::Card {
+                    card,
+                    step: Step::Acting { until, .. },
+                } if *until <= now && now < until.saturating_add(GRACE_MS) => {
+                    look_again(until.saturating_add(GRACE_MS));
+                    continue;
+                }
+                Ask::Card {
+                    card,
+                    step: step @ Step::Approved { .. },
+                } if now < step.ends_at() => {
+                    approved.push(Approved {
+                        tenant: tenant.clone(),
+                        card: card.clone(),
+                    });
+                    look_again(now.saturating_add(TAKE_MS));
+                    continue;
+                }
+                Ask::Card { card, step } if step.ends_at() <= now => Intent::ExpireCard {
+                    card: card.clone(),
+                    new: new_turn(card.as_str())?,
+                },
+                Ask::Question {
+                    question,
+                    expires_at: Some(at),
+                } if *at <= now => Intent::ExpireQuestion {
+                    question: question.clone(),
+                    new: new_turn(question.as_str())?,
+                },
+                Ask::Card { .. } | Ask::Question { .. } => continue,
+            };
+            if self.expire(tenant, intent, now).await? {
+                look_again(later);
+            }
+        }
+        let live = Live {
+            quota: QuotaNow::Available,
+            ..Live::default()
+        };
+        if thread.closes_at(&live).is_some_and(|at| at <= now) {
+            let thread = id.clone();
+            let close = Intent::CloseIdleThread { thread, live };
+            if self.expire(tenant, close, now).await? {
+                look_again(later);
+            }
+        }
+        if thread.next().is_some_and(|next| next.block.is_none()) {
+            self.start(tenant, &id, now).await?;
+        }
+        if let Some(at) = again {
+            self.bots.postpone(tenant, &id, now, at).await?;
+        }
+        Ok(())
+    }
+
+    /// `true` when it cannot happen now, for example because the Bot is stopped.
+    async fn expire(&self, tenant: &TenantId, intent: Intent, now: u64) -> Result<bool, Error> {
+        match self.tell(tenant, intent, now).await {
+            Ok(_) => Ok(false),
+            Err(Error::Refused(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Tries the blocked turns of a Bot again, after its owner changed something for them.
+    pub async fn retry(&self, tenant: &TenantId, bot: &BotId, now: u64) -> Result<(), Error> {
+        for thread in self.threads(tenant, Find::Blocked(bot)).await? {
+            self.start(tenant, &thread, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the next turn of a thread, or lets it wait or blocks it. Says for what it waits.
+    async fn start(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+        now: u64,
+    ) -> Result<Option<Full>, Error> {
+        for _ in 0..MAX_OUTDATED {
+            match self.try_start(tenant, id, now).await {
+                // The settings of the product changed, so it has to say again where the turn runs.
+                Err(Error::Outdated) => {}
+                // Somebody else changed the thread. What is left to do is still due.
+                Err(Error::Refused(Refusal::ThreadBusy | Refusal::NothingToStart)) => {
+                    return Ok(None);
+                }
+                done => return done,
+            }
+        }
+        Err(Error::Outdated)
+    }
+
+    async fn try_start(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+        now: u64,
+    ) -> Result<Option<Full>, Error> {
+        let store = self.runs.store();
+        let thread = self.bots.thread(tenant, id).await?;
+        let thread = thread.ok_or(Error::NotFound)?;
+        let Some(next) = thread.next() else {
+            return Ok(None);
+        };
+        let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
+        let (Some(turn), Some(turn_revision)) = (turn, revision) else {
+            return Err(Error::NotFound);
+        };
+        let context = Context::load(store, tenant, &thread, &turn).await?;
+        let block = async |reason: String, basis| {
+            let intent = Intent::Block {
+                thread: id.clone(),
+                turn: turn.id.clone(),
+                reason,
+            };
+            let call = Call {
+                basis,
+                ..Call::of_host(intent)
+            };
+            self.bots.execute(tenant, &call, now).await?;
+            Ok(None)
+        };
+        let Some(request) = context.request.clone().filter(|_| !has_images(&turn)) else {
+            let reason = "this version of the Host cannot give this request to an agent";
+            return block(reason.into(), Vec::new()).await;
+        };
+        let place = match self.product.place(tenant, &thread).await? {
+            Placed::At(place) => *place,
+            Placed::Nowhere { reason, basis } => return block(reason, basis).await,
+        };
+        // Another message can join the turn until it starts, and the agent has to read it.
+        let mut basis = place.basis;
+        basis.push(RowCheck {
+            area: Turn::AREA.into(),
+            key: turn.id.to_string(),
+            revision: turn_revision,
+        });
+        let registry = &self.actions.registry;
+        let actions = match ear::proposable(registry, &place.actions) {
+            Ok(actions) => actions,
+            Err(error) => return block(error.to_string(), basis).await,
+        };
+        let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
+        let told = context.told(id, &turn.id, state.as_ref(), &actions);
+        let (before, revision) = ear::load::<Told>(store, tenant, id.as_str()).await?;
+        // Only a turn that ended well has certainly read its message.
+        let knows = before.is_some_and(|before| {
+            let read = thread.last().is_some_and(|last| {
+                last.turn == before.turn && matches!(last.ending, Ending::Succeeded { .. })
+            });
+            read && before.state == told.state
+        });
+        let tools_version = place.tools_version;
+        let opening = context.opening(&place.target, &place.toolsets, tools_version, actions);
+        let envelope = context.envelope(place.egress)?;
+        let digest = match opening.digest(&envelope) {
+            Ok(digest) => digest,
+            Err(error) => return block(error.to_string(), basis).await,
+        };
+        let start = Start {
+            thread: id.clone(),
+            turn: turn.id.clone(),
+            run: RunId::new(name(turn.id.as_str(), "run", 0)).map_err(backend)?,
+            owner: context.profile.owner.clone(),
+            setup: Setup {
+                provider: place.provider,
+                runtime: place.runtime,
+                account: place.account,
+                opening: digest,
+                can_resume: place.can_resume && !ear::may_have_broken(&thread),
+            },
+            device: place.device,
+            device_limit: place.device_limit,
+            limits: place.limits,
+            wait: place.wait,
+            basis,
+            beside: vec![change(&told, revision)?],
+        };
+        // Trying again would not help, so the owner has to know.
+        let unfit = Mutex::new(None);
+        let offer = |plan: &Plan| {
+            let fresh = matches!(plan, Plan::Fresh { .. });
+            let state = state.as_ref().filter(|_| fresh || !knows);
+            let text = context.message(&request, state);
+            let offer = opening.offer(plan, &context.earlier, &text, &envelope);
+            offer.map_err(|error| {
+                *unfit.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+                backend(error)
+            })
+        };
+        let started = self.bots.start(tenant, &start, &offer, now).await;
+        if let Some(reason) = unfit.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return block(reason, start.basis).await;
+        }
+        match started? {
+            Started::Waits(full) => Ok(Some(full)),
+            Started::Run | Started::Nothing => Ok(None),
+        }
+    }
+}
+
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
+    StoreError::Backend(error.into())
+}
+
+fn run_error(error: RunError) -> Error {
+    match error {
+        RunError::NotFound => Error::NotFound,
+        RunError::IdReused => Error::IdTaken,
+        RunError::Refused(refusal) => refusal.into(),
+        RunError::JoinRefused(never) => match never {},
+        RunError::Store(error) => error.into(),
+    }
+}
+
+fn new_turn(ends: &str) -> Result<TurnId, StoreError> {
+    TurnId::new(name(ends, "end", 0)).map_err(backend)
+}
+
+fn has_images(turn: &Turn) -> bool {
+    match &turn.source {
+        Source::Owner { messages, .. } => messages.iter().any(|it| !it.images.is_empty()),
+        Source::Forward { quote, .. } => match &quote.said {
+            Quoted::Message { message } => !message.images.is_empty(),
+            Quoted::Reply { .. } => false,
+        },
+        Source::Event { .. }
+        | Source::Bot { .. }
+        | Source::Answer { .. }
+        | Source::Action { .. } => false,
+    }
+}
+
+/// Whose word counts for a command.
+enum Of {
+    /// Only the Host does this.
+    Nobody,
+    /// Whoever asks, because it is about himself.
+    Person,
+    Bot(BotId),
+    Thread(ThreadId),
+}
+
+/// A message of a person.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub thread: ThreadId,
+    /// The turn that answers it, unless it joins another one.
+    pub new: TurnId,
+    pub message: Message,
+    pub request: Request,
+    pub coalesce: Coalesce,
+}

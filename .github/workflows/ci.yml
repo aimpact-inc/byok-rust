@@ -176,7 +176,8 @@ jobs:
           echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
-      - run: cargo test --package byok-worker --test byok --locked -- --ignored
+      - if: runner.os == 'Linux'
+        run: cargo test --package byok-worker --test real_task --locked -- --ignored
 
   # The same for pi-runtime, which has no release yet, so this builds one commit of it.
   # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
@@ -210,4 +211,24 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
-      - run: cargo test --package byok-worker --test byok --locked -- --ignored
+      - if: runner.os == 'Linux'
+        run: cargo test --package byok-worker --test real_task --locked -- --ignored
+      # M2-6 of docs/plan.md: `byok run` needs no Node. npm only fetches the program of Codex here, whose
+      # digest is in the lock file, and it stays outside. The container has the C library of the runner
+      # and no network but its own loopback.
+      - name: Run a task of Codex and one of pi-runtime on a machine without Node
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --prefix .github/agents
+          package="$PWD/.github/agents/node_modules/@openai/codex-linux-x64"
+          codex=$(find "$package" -type f -name codex -perm -u+x)
+          check=$(cargo test --package byok-worker --test real_task --locked --no-run --message-format json |
+            jq --raw-output 'select(.executable and .target.name == "real_task") | .executable')
+          docker run --rm --init --network none \
+            --volume "$PWD/target:$PWD/target:ro" --volume "$package:$package:ro" --volume "$BYOK_TEST_PI:$BYOK_TEST_PI:ro" \
+            --env "BYOK_TEST_CODEX=$codex" --env BYOK_TEST_PI \
+            ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 sh -euc '
+              if command -v node || command -v npm; then exit 1; fi
+              "$0" --ignored codex::a_task_comes_back
+              "$0" --ignored pi::a_task_comes_back
+            ' "$check"

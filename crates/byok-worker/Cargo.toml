@@ -20,7 +20,7 @@ test = false
 
 # It is the program `byok` itself too, under that name.
 [[test]]
-name = "byok"
+name = "real_task"
 harness = false
 
 [dependencies]
