@@ -28,6 +28,8 @@ jobs:
       - run: cargo xtask arch
       - name: Check the exported rules without Rust
         run: node crates/byok-kernel/rules/check.mjs
+      - name: Temporary, mutate every branch of the attempt rules
+        run: python3 -I crates/byok-kernel/rules/mutate.py
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # The check job covers Linux. Other systems compile other code, so they lint it too.
