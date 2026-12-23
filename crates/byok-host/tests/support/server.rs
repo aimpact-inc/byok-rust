@@ -3,7 +3,6 @@
 use super::Host;
 use async_trait::async_trait;
 use byok_host::http::{Answer, App, Environment, Failure, Settings};
-use bytes::Bytes;
 use http_body::Body;
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
@@ -84,13 +83,13 @@ enum Reply {
 }
 
 impl Body for Reply {
-    type Data = Bytes;
+    type Data = <Answer as Body>::Data;
     type Error = Failure;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Failure>>> {
+    ) -> Poll<Option<Result<Frame<Self::Data>, Failure>>> {
         match self.get_mut() {
             Self::App(answer) => Pin::new(answer).poll_frame(context),
             Self::Text(text) => {
