@@ -20,6 +20,7 @@ mod blobs;
 mod events;
 mod host;
 mod live;
+mod members;
 mod messages;
 pub(crate) mod secret;
 
@@ -160,6 +161,7 @@ impl App {
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
             (&Method::GET, "/byok/host/live") => self.live(parts).await,
             (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
+            (_, path) if members::serves(path) => self.members(parts, body).await,
             _ => self.blob(parts, body).await,
         }
     }
