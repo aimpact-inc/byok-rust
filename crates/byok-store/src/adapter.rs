@@ -25,7 +25,7 @@ pub fn lane(home: &Home) -> &str {
 
 /// Who waits in this process for news, see [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
-pub struct Listeners(broadcast::Sender<(TenantId, InstallationId)>);
+pub struct Listeners(broadcast::Sender<Option<(TenantId, InstallationId)>>);
 
 impl Listeners {
     pub fn new() -> Self {
@@ -35,7 +35,13 @@ impl Listeners {
 
     /// Nobody may listen, which is no error.
     pub fn tell(&self, tenant: &TenantId, installation: &InstallationId) {
-        _ = self.0.send((tenant.clone(), installation.clone()));
+        _ = self.0.send(Some((tenant.clone(), installation.clone())));
+    }
+
+    /// Everybody reads again.
+    #[cfg(feature = "postgres")]
+    pub fn tell_all(&self) {
+        _ = self.0.send(None);
     }
 
     pub fn listen(&self, tenant: &TenantId, installation: &InstallationId) -> crate::runs::News {
@@ -43,7 +49,7 @@ impl Listeners {
         let key = (tenant.clone(), installation.clone());
         Box::pin(async move {
             // An error means that some were missed, and this key may be one of them.
-            while news.recv().await.is_ok_and(|told| told != key) {}
+            while matches!(news.recv().await, Ok(Some(told)) if told != key) {}
         })
     }
 }

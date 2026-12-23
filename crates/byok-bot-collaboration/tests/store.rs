@@ -6,7 +6,7 @@ mod register;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    Act, Bots, Call, Error, Find, Heard, Intent, Offered, Request, Start, Started,
+    Act, Bots, Call, Error, Find, Heard, Intent, Offered, PassOn, Request, Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
@@ -270,6 +270,37 @@ fn hands_out(to: &str, new: &str) -> Deed {
 fn tells(to: &str, new: &str) -> Deed {
     let (thread, turn, text) = (thread(to), turn(new), "text".into());
     Deed::Message { thread, turn, text }
+}
+
+fn forwards(to: &str, new: &str, message: &str) -> Deed {
+    Deed::Forward {
+        thread: thread(to),
+        turn: turn(new),
+        message: message.into(),
+        note: None,
+    }
+}
+
+/// A message has the id of its turn here.
+fn reacts(to: &str, emoji: &str) -> Deed {
+    Deed::React {
+        turn: turn(to),
+        message: to.into(),
+        emoji: emoji.into(),
+    }
+}
+
+/// The owner sends the reply of this turn to the main thread.
+fn passes_on(said: &str, new: &str) -> Intent {
+    Intent::Forward {
+        thread: thread("main"),
+        new: turn(new),
+        what: PassOn::Reply {
+            turn: turn(said),
+            text: "Done".into(),
+        },
+        note: Some("Look".into()),
+    }
 }
 
 fn standing(key: &'static str, standing: Standing) -> Do {
@@ -633,7 +664,12 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (claim("r0.1"), 10),
         (
             result("r0.1", "s0", Vec::new(), {
-                vec![hands_out("side", "b1"), tells("idle-001", "b2")]
+                vec![
+                    hands_out("side", "b1"),
+                    tells("idle-001", "b2"),
+                    forwards("ready-000", "b3", "t0"),
+                    reacts("t0", "1"),
+                ]
             }),
             10,
         ),
@@ -653,6 +689,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             Do::Execute("r3", run::Command::Cancel { reason: "x".into() }),
             10,
         ),
+        (Do::Call(None, passes_on("t0", "f1")), 10),
         (
             Do::Call(
                 None,
@@ -1225,6 +1262,99 @@ async fn the_main_thread_hands_out_work_while_few_threads_are_active() {
     assert_eq!(late.unwrap().queue().len(), 2);
     let idle = bots.thread(&tenant(), &thread("idle")).await.unwrap();
     assert_eq!(idle.unwrap().title().as_str(), "Later");
+}
+
+/// The stop and the result read the same rows. Whichever comes second sees the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_beside_a_result_leaves_no_work_that_starts_later() {
+    let mut came_first = 0;
+    for turn_only in [true, false].repeat(12) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        let bots = working(&path).await;
+        act(&bots, Do::Start(start("work", "t1", "r1")), 1)
+            .await
+            .unwrap();
+        act(&bots, claim("r1.1"), 1).await.unwrap();
+        let goes_on = Deed::Continue {
+            turn: turn("t2"),
+            request: "next".into(),
+        };
+        let stop = if turn_only {
+            Do::Call(
+                None,
+                Intent::CancelTurn {
+                    thread: thread("work"),
+                    turn: turn("t1"),
+                },
+            )
+        } else {
+            standing("stop", Standing::Suspended)
+        };
+        let mut both = JoinSet::new();
+        for what in [result("r1.1", "s1", Vec::new(), vec![goes_on]), stop] {
+            let (_, bots) = open(&path).await;
+            both.spawn(async move { act(&bots, what, 2).await.unwrap() });
+        }
+        both.join_all().await;
+        if !turn_only {
+            // The Bot works again before anybody ended its work.
+            act(&bots, standing("go", Standing::Active), 3)
+                .await
+                .unwrap();
+            let withdraw = Intent::Withdraw {
+                thread: thread("work"),
+            };
+            call(&bots, None, withdraw, 3).await.unwrap();
+        }
+        let end = async |id| bots.turn_end(&tenant(), &turn(id)).await.unwrap();
+        let first = end("t1").await.unwrap();
+        assert_eq!(first.ending, Ending::Succeeded { note: None });
+        let why = if turn_only {
+            WhyNot::TurnStopped
+        } else {
+            WhyNot::BotStopped
+        };
+        match (first.refused.as_slice(), end("t2").await) {
+            ([refused], None) => {
+                assert_eq!(refused.why, why);
+                came_first += 1;
+            }
+            ([], Some(next)) => assert_eq!(next.ending, Ending::Cancelled),
+            other => panic!("{other:?}"),
+        }
+        let row = bots.thread(&tenant(), &thread("work")).await.unwrap();
+        assert!(row.unwrap().queue().is_empty());
+    }
+    eprintln!("the stop came first {came_first} times of 24");
+}
+
+#[tokio::test]
+async fn what_was_said_goes_on_in_its_words_and_gets_reactions() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    call(&bots, None, opens("work"), 0).await.unwrap();
+    let deeds = vec![
+        forwards("work", "b1", "m1"),
+        forwards("work", "b2", "other"),
+        reacts("m1", "1"),
+        reacts("nobody", "1"),
+    ];
+    let refused = directs(&bots, "m1", "m1.1", deeds).await;
+    assert_eq!(refused, [WhyNot::NoMessage; 2]);
+    let deeds = vec![reacts("m1", "2"), reacts("m2", "1")];
+    assert_eq!(directs(&bots, "m2", "m2.1", deeds).await, []);
+    let given = bots.reactions(&tenant(), &turn("m1")).await.unwrap();
+    assert_eq!(given.unwrap().to["m1"], ["1", "2"]);
+
+    call(&bots, None, passes_on("m1", "f1"), 1).await.unwrap();
+    let turn_of = async |id| bots.turn(&tenant(), &turn(id)).await.unwrap().unwrap();
+    let (by_bot, by_owner) = (turn_of("b1").await, turn_of("f1").await);
+    assert_eq!((&by_bot.root, &by_owner.root), (&turn("m1"), &turn("f1")));
+    assert_eq!(by_owner.authority, Authority::Bot);
+    let missing = call(&bots, None, passes_on("f1", "f2"), 1).await;
+    assert!(matches!(missing, Err(Error::NotFound)), "{missing:?}");
 }
 
 #[tokio::test]

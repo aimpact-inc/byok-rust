@@ -169,7 +169,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         executable: None,
     };
     let runtimes = Runtimes::new(vec![pi], providers);
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, transport.blobs());
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&place.join("journal")).unwrap());
