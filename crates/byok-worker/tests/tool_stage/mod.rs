@@ -16,7 +16,10 @@ const ROLE: &str = "TOOL_ROLE";
 
 pub fn launch(stage: &Stage) -> Launch {
     let mut launch = stage.launch();
-    for name in ["PATH", "SystemRoot", "ProgramFiles"] {
+    let names = ["PATH", "SystemRoot", "ProgramFiles"];
+    // See `byok_platform::shell`: a stage that is gone would be the `/tmp` of the other tests.
+    let shared: &[&str] = if cfg!(windows) { &["TEMP", "TMP"] } else { &[] };
+    for name in names.iter().chain(shared) {
         if let Some(value) = std::env::var_os(name) {
             launch.env.insert(name.into(), value);
         }

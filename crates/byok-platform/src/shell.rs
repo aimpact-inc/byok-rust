@@ -44,6 +44,9 @@ pub fn bash(line: &str, env: Env, cwd: PathBuf) -> io::Result<Root> {
 /// The root of a tree that runs `line` in the bash of Git for Windows, or in another one on the
 /// PATH. The launchers of WSL are left out: what they start runs in a virtual machine, where no
 /// process tree of this system reaches it.
+///
+/// All bash processes of a user share one `/tmp`: the `TMP` of the first of them that still runs.
+/// When that directory is removed, every bash begins its output with a warning.
 #[cfg(windows)]
 pub fn bash(line: &str, mut env: Env, cwd: PathBuf) -> io::Result<Root> {
     const LINE: &str = "PI_BASH_COMMAND";
