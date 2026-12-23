@@ -188,7 +188,7 @@ impl App {
         let home = home.ok_or_else(|| internal("a stored message has no text"))?;
         let home = home.value;
         // A newer text has a message of its own, and what has an answer asks nothing.
-        if home.request(tenant) != version || home.answer().is_some() {
+        if home.request(tenant) != version || home.waits_since().is_none() {
             return Ok(None);
         }
         let message = home.message(tenant).map_err(internal)?;

@@ -3,7 +3,7 @@
 
 use super::App;
 use super::answer::{Answer, Stop, internal, json, read, refuse};
-use crate::runs::homes::NotTaken;
+use crate::runs::NotTaken;
 use byok_wire::v9::common::Timestamp;
 use byok_wire::v9::date_time;
 use byok_wire::v9::http::{Body, HomeProjectionCompletion, HomeProjectionReadback};
@@ -28,8 +28,8 @@ impl App {
         let now = self.environment.now();
         let (tenant, installation) = (&device.tenant, &device.installation);
         let taken = self.runs.take_home(tenant, installation, &said, now);
-        let answer = match taken.await.map_err(internal)? {
-            Ok(answer) => answer,
+        let at = match taken.await.map_err(internal)? {
+            Ok(at) => at,
             Err(NotTaken::Unknown) => {
                 let why = "agent_home_projection_request_not_found";
                 return Ok(refuse(StatusCode::NOT_FOUND, why));
@@ -40,7 +40,7 @@ impl App {
                 return Ok(refuse(StatusCode::CONFLICT, why));
             }
         };
-        let completed_at = Timestamp::new(date_time(answer.at)).map_err(internal)?;
+        let completed_at = Timestamp::new(date_time(at)).map_err(internal)?;
         let stored = HomeProjectionReadback {
             tenant_id: tenant.to_string(),
             device_id: installation.to_string(),
