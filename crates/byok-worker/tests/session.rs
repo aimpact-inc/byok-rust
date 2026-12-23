@@ -727,7 +727,9 @@ async fn a_bad_frame_of_the_device_ends_the_session() {
         (u32::MAX.to_le_bytes().to_vec(), "longer than"),
         (key, "malformed"),
         (
-            pipe::encode(&ToWorker::Key(ProviderKey::new(MARKER.into()))).unwrap(),
+            pipe::encode(&ToWorker::Key(ProviderKey::new(MARKER.into())))
+                .unwrap()
+                .to_vec(),
             "unexpected frame",
         ),
     ] {
