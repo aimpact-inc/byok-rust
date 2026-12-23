@@ -402,11 +402,14 @@ fn story() -> Vec<Do> {
             vec![hands_out("side", "b1"), tells("aside", "b2")],
         ),
         Do::Start(start("main", "t2", "r2")),
+        Do::Start(start("aside", "b2", "rb")),
+        claim("rb.1"),
+        complete("rb.1", "sb"),
+        Do::Call(None, news("t1", "n1")),
         Do::Call(Some("m4"), send("work", "t3")),
         Do::Start(start("work", "t3", "r3")),
         claim("r3.1"),
         complete("r3.1", "s1"),
-        Do::Call(None, news("t3", "n1")),
         Do::Call(Some("m5"), send("work", "t4")),
         Do::Start(start("work", "t4", "r4")),
         settle("r4.1", declined, lost),
@@ -572,7 +575,9 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
             Mail::Offer { attempt, .. } => Some(attempt.to_string()),
             Mail::Cancel { .. } => None,
         });
-    let runs = ["r1.1", "r2.1", "r3.1", "r4.1", "r5.1", "r6.1", "r7.1"];
+    let runs = [
+        "r1.1", "r2.1", "rb.1", "r3.1", "r4.1", "r5.1", "r6.1", "r7.1",
+    ];
     assert_eq!(offers.collect::<Vec<_>>(), runs);
     let resumed = store.request(&tenant(), &run_id("r4")).await.unwrap();
     assert!(resumed.unwrap().contains("s1"));
@@ -702,7 +707,10 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             10,
         ),
         (Do::Call(None, passes_on("t0", "f1")), 10),
-        (Do::Call(None, news("t2", "n1")), 10 + REPORT_MS),
+        (Do::Start(start("idle-001", "b2", "rb")), 10),
+        (claim("rb.1"), 10),
+        (complete("rb.1", "sb"), 10),
+        (Do::Call(None, news("t0", "n1")), 10 + REPORT_MS),
         (
             Do::Call(
                 None,
@@ -758,7 +766,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (Find::BlockedBy(&blocker), 1),
         (Find::WithWork(&bot), 2),
         (Find::Active(&bot), 2),
-        (Find::Review, 0),
+        (Find::Review, 1),
         (Find::Approved, 0),
         (Find::Acting, 0),
     ] {
