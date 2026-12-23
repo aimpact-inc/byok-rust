@@ -380,6 +380,7 @@ dependencies = [
  "byok-store",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
