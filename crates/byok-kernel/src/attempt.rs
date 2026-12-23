@@ -262,6 +262,19 @@ impl Attempt {
         }
     }
 
+    /// Whether the claimed work may ask the coordinator for something, such as a tool. A cancellation
+    /// ends this at once.
+    pub fn admits_calls(&self, by: &InstallationId) -> Result<(), Refusal> {
+        self.admits_output(by)?;
+        match &self.phase {
+            Phase::Cancelling { .. } => Err(Refusal::Cancelled),
+            Phase::Offered
+            | Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Settled { .. } => Ok(()),
+        }
+    }
+
     /// Decides one command. This is the only transition function for attempts.
     pub fn decide(&self, command: Command) -> Result<Decision, Refusal> {
         match command {

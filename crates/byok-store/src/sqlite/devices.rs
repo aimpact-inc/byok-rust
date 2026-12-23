@@ -298,6 +298,31 @@ impl DeviceStore for SqliteStore {
         write.await
     }
 
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let (id, word) = (id.clone(), word.to_owned());
+        let write = self.database.run(move |connection| {
+            let transaction = write(connection)?;
+            if device_by_id(&transaction, id.as_str())?.is_none() {
+                return Ok(false);
+            }
+            transaction.execute("DELETE FROM nonces WHERE expires_at <= ?1", params![now])?;
+            let added = transaction.execute(
+                "INSERT INTO nonces (installation, nonce, expires_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+                params![id.as_str(), word, expires_at],
+            )?;
+            transaction.commit()?;
+            Ok(added == 1)
+        });
+        write.await
+    }
+
     async fn token_holder(
         &self,
         token: &SecretHash,

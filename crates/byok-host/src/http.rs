@@ -23,12 +23,14 @@ mod limits;
 mod live;
 mod messages;
 pub(crate) mod secret;
+mod tool_calls;
 
 pub use answer::Answer;
 pub use blobs::AddressKey;
 pub use host::IssuedCode;
 pub use limits::{Source, Usage};
 pub use live::{Live, Seen, Step, Watch};
+pub use tool_calls::{Accounts, ToolCalls};
 
 use crate::http::answer::{Stop, read, refuse};
 use crate::http::limits::Attempt;
