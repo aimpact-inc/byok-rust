@@ -33,8 +33,10 @@ byok SDK 的 Rust 版，重写 TypeScript 版 `aimpact-inc/byok-sdk`。完成后
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --package <改到的 crate> --locked
 cargo xtask arch
 ```
+
+PR 和 main 都不自动跑 CI。全量测试在里程碑手动触发 `CI` 工作流。
 
 提交信息和 PR 不写 AI 署名。

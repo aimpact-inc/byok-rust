@@ -351,9 +351,11 @@ impl Workspaces for World {
             launch: Launch {
                 cwd: self.stage.0.clone(),
                 scratch: self.stage.path("scratch"),
+                state: self.stage.path("state"),
                 env: BTreeMap::new(),
                 executable: None,
                 model: None,
+                provider: None,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
