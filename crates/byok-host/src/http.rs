@@ -18,7 +18,7 @@ mod auth;
 mod events;
 mod host;
 mod messages;
-mod secret;
+pub(crate) mod secret;
 mod work;
 
 pub use answer::Answer;
