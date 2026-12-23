@@ -488,39 +488,33 @@ async fn a_failure_that_may_be_repeated_brings_the_next_attempt() {
 }
 
 #[tokio::test]
-async fn a_decline_is_repeated_only_when_the_home_is_busy() {
+async fn a_decline_is_repeated_when_the_device_says_so() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
-    for (number, (code, retryable, repeats)) in [
-        (Some("agent_home_writer_busy"), Some(true), true),
-        (Some("agent_home_reader_busy"), Some(true), true),
-        (Some("agent_home_writer_busy"), None, false),
-        (Some("agent_home_writer_busy"), Some(false), false),
-        (Some("runtime_unavailable"), Some(true), false),
-        (None, Some(true), false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let run = format!("task-{number}");
-        host.offer("a", &run, &device.id).await;
-        let mut payload = json!({ "reason": "busy", "executor": null });
-        if let Some(code) = code {
-            payload["code"] = json!(code);
-        }
-        if let Some(retryable) = retryable {
-            payload["retryable"] = json!(retryable);
+    for (run, retryable, repeats) in [
+        ("yes", json!(true), true),
+        ("no", json!(false), false),
+        ("absent", Value::Null, false),
+    ] {
+        host.offer("a", run, &device.id).await;
+        let mut payload = json!({ "reason": "no runtime", "code": "runtime_unavailable" });
+        payload["executor"] = Value::Null;
+        if !retryable.is_null() {
+            payload["retryable"] = retryable;
         }
         let decline = message(1, "task.decline", &format!("{run}.1"), payload);
         assert_eq!(host.outcome_of(&device, decline).await, "accepted -");
-        let phase = host.phase("a", &run).await;
+        let phase = host.phase("a", run).await;
         let waits = matches!(phase, Phase::Waiting { .. });
-        assert_eq!(waits, repeats, "{code:?} {retryable:?}: {phase:?}");
-        let reason = "next case".to_owned();
-        let runs = host.app.runs();
-        _ = runs
-            .cancel(&tenant("a"), &run_id(&run), reason, START)
-            .await;
+        assert_eq!(waits, repeats, "{run}: {phase:?}");
+        if waits {
+            // It holds the queue, and the next case needs it.
+            let runs = host.app.runs();
+            let reason = "next case".to_owned();
+            runs.cancel(&tenant("a"), &run_id(run), reason, START)
+                .await
+                .unwrap();
+        }
     }
 }
 

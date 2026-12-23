@@ -18,7 +18,7 @@ use byok_wire::v9::http::{
     Body, Entry, MessageOutcome, MessagesSendRequest, MessagesSendResponse, RefusalReason,
     SendOutcome,
 };
-use byok_wire::v9::lifecycle::{Decline, DeclineCode};
+use byok_wire::v9::lifecycle::Decline;
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
 use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
@@ -328,10 +328,6 @@ fn declined<'a>(device: &Device, decline: &'a Decline) -> Reported<'a> {
         Decline::Plain(plain) => (plain.reason.as_str(), &plain.details),
         Decline::Sealed(sealed) => (SEALED, &sealed.details),
     };
-    let busy = matches!(
-        details.code,
-        Some(DeclineCode::AgentHomeWriterBusy | DeclineCode::AgentHomeReaderBusy)
-    );
     Reported {
         agent: details.agent_ref.as_ref(),
         executor: None,
@@ -341,8 +337,7 @@ fn declined<'a>(device: &Device, decline: &'a Decline) -> Reported<'a> {
             executor: None,
             report: Report::Declined {
                 reason: reason.to_owned(),
-                // Of the causes to decline, only a busy home goes away without a new offer.
-                retryable: details.retryable == Some(true) && busy,
+                retryable: details.retryable.unwrap_or(false),
             },
         },
         content: None,
