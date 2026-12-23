@@ -16,8 +16,7 @@ mod stage;
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, McpServer, OpenError, ProviderKey, Runtime, Session,
-    TurnEnd, open,
+    ControlError, Event, Evidence, Launch, McpServer, OpenError, Runtime, Session, TurnEnd, open,
 };
 use serde_json::json;
 use stage::Stage;
@@ -511,7 +510,7 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     const MARKER: &str = "sk-marker-7f3a-0000000000";
     let rig = Rig::new(&CODEX);
     let mut launch = rig.launch();
-    launch.provider_key = Some(ProviderKey::new(MARKER.into()));
+    launch.provider_key = Some(byok_runtime::ProviderKey::new(MARKER.into()));
     let mut session = rig.open(launch).await.unwrap();
     let env = rig.stage.path("tool.env");
     let order = format!("[[run env > '{}']]", env.display());
