@@ -246,11 +246,13 @@ impl Runtime for WorkerRuntime {
             executable,
             model,
             effort,
+            instructions,
             provider,
             resume,
             provider_key,
             mcp_servers,
             tool_gate,
+            file_scope,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -266,10 +268,12 @@ impl Runtime for WorkerRuntime {
             executable: executable.map(Into::into),
             model,
             effort,
+            instructions,
             provider,
             resume,
             mcp_servers,
             tool_gate: tool_gate.is_some(),
+            file_scope,
             provider_key: provider_key.is_some(),
         };
         match worker.open(launch, provider_key, &self.descriptor).await {

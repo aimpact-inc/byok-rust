@@ -25,13 +25,19 @@ pub struct State {
     pub requests: usize,
     /// Answers that go out in place of the next ones.
     pub forced: Vec<(u16, String)>,
-    /// Every answer names this as its `location`.
-    pub location: Option<String>,
+    /// Every answer has these headers, each with its line end.
+    pub headers: String,
     pub token_seconds: u64,
     /// Every token that was issued.
     pub tokens: Vec<String>,
     /// The first line of the last request, and its `authorization`.
     pub last: (String, String),
+    /// The body of the last request.
+    pub body: Value,
+    /// How many of the next polls and reports get a 401.
+    pub unauthorized: usize,
+    /// The answer to a poll.
+    pub page: Option<String>,
     nonces: HashSet<String>,
     /// Where the next pairing stops for ever: before or after the registration.
     pub stop: Option<(Stop, Sender<()>)>,
@@ -116,7 +122,11 @@ impl Host {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        self.state().last = (first.clone(), bearer);
+        {
+            let mut state = self.state();
+            state.last = (first.clone(), bearer);
+            state.body = Value::clone(&body);
+        }
         let path = first.split(' ').nth(1).unwrap();
         let Some((status, text)) = self.answer(path, &body) else {
             // Keeps the connection open and says nothing.
@@ -125,11 +135,10 @@ impl Host {
             }
         };
         let length = text.len();
-        let location = self.state().location.clone();
-        let location = location.map_or_else(String::new, |url| format!("location: {url}\r\n"));
+        let headers = self.state().headers.clone();
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\n{location}connection: close\r\n\r\n{text}"
+            "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\n{headers}connection: close\r\n\r\n{text}"
         );
     }
 
@@ -138,6 +147,13 @@ impl Host {
         state.requests += 1;
         if !state.forced.is_empty() {
             return Some(state.forced.remove(0));
+        }
+        if path.starts_with("/byok/events") || path == "/byok/messages" {
+            if state.unauthorized > 0 {
+                state.unauthorized -= 1;
+                return Some((401, json!({"error": "unauthorized"}).to_string()));
+            }
+            return Some((200, state.page.clone().unwrap_or_default()));
         }
         if path == "/byok/pair" {
             let stop = state.stop.take();

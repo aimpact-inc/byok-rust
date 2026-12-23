@@ -31,6 +31,11 @@ pub struct Descriptor {
     pub provider_key: bool,
     /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
     pub effort: bool,
+    /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
+    /// the user from `cwd` by itself.
+    pub instructions: bool,
+    /// The runtime keeps its file tools inside [`Launch::file_scope`].
+    pub file_scope: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -56,12 +61,28 @@ pub struct Launch {
     /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
     /// the agent decides.
     pub effort: Option<String>,
+    /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
+    /// names the same text. Whatever changes, such as the date, belongs into a prompt.
+    pub instructions: Option<String>,
     pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
+    /// The only directories that the file tools may use. `None` means every path of the user. It does
+    /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
+    /// is named.
+    pub file_scope: Option<Vec<FileRoot>>,
+}
+
+/// A directory that a task may use, with everything below it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRoot {
+    #[serde(with = "pipe::path")]
+    pub path: PathBuf,
+    /// Without it the files can only be read.
+    pub writable: bool,
 }
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
@@ -165,18 +186,52 @@ pub trait ToolGate: fmt::Debug + Send + Sync {
     async fn authorize(&self, call: &ToolCall) -> Verdict;
 }
 
+/// The longest [`ToolText::Whole`] that a worker sends.
+pub const MAX_TOOL_TEXT: usize = 1024 * 1024;
+
+/// What went into a tool or came out of it, in the words of the agent. Only some of it is JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolText {
+    Whole(String),
+    /// The start and the end of a text of `total` bytes.
+    Cut {
+        head: String,
+        tail: String,
+        total: usize,
+    },
+}
+
+impl ToolText {
+    /// A driver gives the whole text. The worker calls this after it has taken out the provider key,
+    /// because nobody finds a key that is cut in two.
+    pub fn bounded(text: String) -> Self {
+        if text.len() <= MAX_TOOL_TEXT {
+            return Self::Whole(text);
+        }
+        let half = MAX_TOOL_TEXT / 2;
+        Self::Cut {
+            head: text[..text.floor_char_boundary(half)].into(),
+            tail: text[text.ceil_char_boundary(text.len() - half)..].into(),
+            total: text.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
     },
+    /// Sent when the whole input is known, and at the latest before the end of the call.
     ToolStarted {
         call: String,
         name: String,
+        input: Option<ToolText>,
     },
     ToolEnded {
         call: String,
         failed: bool,
+        output: Option<ToolText>,
     },
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
@@ -324,6 +379,12 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             "provider_key",
         ),
         (launch.effort.is_some(), can.effort, "effort"),
+        (
+            launch.instructions.is_some(),
+            can.instructions,
+            "instructions",
+        ),
+        (launch.file_scope.is_some(), can.file_scope, "file_scope"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
@@ -337,6 +398,9 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
     }
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
+    }
+    if launch.file_scope.is_some() && launch.tool_gate.is_none() {
+        return Err(OpenError::Missing("tool_gate".into()));
     }
     runtime.start(launch).await
 }

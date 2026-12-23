@@ -4,7 +4,7 @@
 //! from a file that the agent wrote. No driver can know every such way, so this is the one place
 //! that all of them pass.
 
-use byok_runtime::{Event, FailureClass, ProviderKey, TurnEnd};
+use byok_runtime::{Event, FailureClass, ProviderKey, ToolText, TurnEnd};
 
 const REDACTED: &str = "[redacted]";
 
@@ -29,17 +29,34 @@ impl Redactor {
         }
     }
 
+    fn tool_text(&self, text: ToolText) -> ToolText {
+        match text {
+            ToolText::Whole(text) => ToolText::bounded(self.text(text)),
+            ToolText::Cut { head, tail, total } => ToolText::Cut {
+                head: self.text(head),
+                tail: self.text(tail),
+                total,
+            },
+        }
+    }
+
     /// What the device may hear now.
     pub(crate) fn event(&mut self, event: Event) -> Vec<Event> {
         let event = match event {
             Event::Text { delta } => return self.piece(&delta).into_iter().collect(),
-            Event::ToolStarted { call, name } => Event::ToolStarted {
+            Event::ToolStarted { call, name, input } => Event::ToolStarted {
                 call: self.text(call),
                 name: self.text(name),
+                input: input.map(|input| self.tool_text(input)),
             },
-            Event::ToolEnded { call, failed } => Event::ToolEnded {
+            Event::ToolEnded {
+                call,
+                failed,
+                output,
+            } => Event::ToolEnded {
                 call: self.text(call),
                 failed,
+                output: output.map(|output| self.tool_text(output)),
             },
             Event::TurnEnded(TurnEnd::Failed {
                 message,
@@ -87,7 +104,7 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byok_runtime::Evidence;
+    use byok_runtime::{Evidence, MAX_TOOL_TEXT};
 
     fn told(delta: &str) -> Event {
         let delta = delta.into();
@@ -119,5 +136,19 @@ mod tests {
             heard(vec![told("a row"), told("s"), failed("bad key: sk-1.")]),
             [told("a row"), told("s"), failed("bad key: [redacted].")]
         );
+    }
+
+    #[test]
+    fn no_part_of_the_key_is_left_where_a_long_output_is_cut() {
+        let redactor = Redactor::new(Some(ProviderKey::new("sk-1".into())));
+        let half = MAX_TOOL_TEXT / 2;
+        let text = "é".repeat(half / 2 - 1) + "sk-1" + &"é".repeat(half);
+        let cut = redactor.tool_text(ToolText::Whole(text));
+        let ToolText::Cut { head, tail, total } = cut else {
+            panic!("it is not cut");
+        };
+        assert!(head.ends_with("é[r") && !tail.contains('s'));
+        assert_eq!((head.len(), tail.len()), (half, half));
+        assert_eq!(total, half - 2 + REDACTED.len() + 2 * half);
     }
 }

@@ -204,11 +204,13 @@ async fn session(
             executable: launch.executable.map(Into::into),
             model: launch.model,
             effort: launch.effort,
+            instructions: launch.instructions,
             provider: launch.provider,
             resume: launch.resume,
             provider_key,
             mcp_servers: launch.mcp_servers,
             tool_gate: gate,
+            file_scope: launch.file_scope,
         };
         byok_runtime::open(&*runtime, launch).await
     };

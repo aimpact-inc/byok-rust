@@ -1,9 +1,9 @@
 //! Walks every state that a thread can reach with a few turns, runs and messages, and checks what
 //! must hold in each of them. A second group of tests covers limits that the walk leaves out.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
@@ -46,6 +46,18 @@ fn setup(opening: &str) -> Setup {
         runtime: "runtime".into(),
         account: Account::Default,
         opening: opening.into(),
+        can_resume: opening != "no session",
+    }
+}
+
+fn owner() -> PersonId {
+    PersonId::new("owner").unwrap()
+}
+
+fn succeeded() -> Outcome {
+    Outcome::Succeeded {
+        note: None,
+        asks: Vec::new(),
     }
 }
 
@@ -109,12 +121,7 @@ fn rows(decision: Decision) -> (Vec<Row>, Vec<Effect>, Reply) {
 fn thread_in(rows: &[Row]) -> Option<&Thread> {
     rows.iter().find_map(|row| match row {
         Row::Thread(thread) => Some(thread),
-        Row::Bot(_)
-        | Row::Turn(_)
-        | Row::TurnEnd(_)
-        | Row::Root(_)
-        | Row::Slots(_)
-        | Row::Receipt(_) => None,
+        _ => None,
     })
 }
 
@@ -181,6 +188,9 @@ impl World {
         if self.runs < bounds.runs {
             steps.push((NOW, Step::Start("1", 1)));
             steps.push((NOW, Step::Start("1", 2)));
+            if self.thread.is_main() {
+                steps.push((NOW, Step::Start("no session", 1)));
+            }
         }
         steps.extend(
             self.turns
@@ -214,6 +224,7 @@ impl World {
         let new = turn(&format!("t{}", self.turns.len()));
         let retry = RunId::new(format!("r{}", self.runs)).unwrap();
         let live = Live::default();
+        let owner = owner();
         let coalesce = coalesce();
         let report = |report: Report| {
             let running = thread.running().unwrap();
@@ -225,6 +236,9 @@ impl World {
                 workers: &self.slots[0],
                 device: self.slots.iter().find(|slots| *slots.of() == on).unwrap(),
                 run: running.run.clone(),
+                turn: &self.turns[&running.turn],
+                owner: &owner,
+                rules: &[],
                 report,
             }
         };
@@ -283,7 +297,7 @@ impl World {
             },
             Step::Lost => report(Report::SessionLost { retry }),
             Step::Withdraw => Command::Withdraw { bot, thread },
-            Step::Succeed(keeps) => ended(Outcome::Succeeded { note: None }, *keeps),
+            Step::Succeed(keeps) => ended(succeeded(), *keeps),
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
             Step::Stopped => ended(Outcome::Cancelled, false),
             Step::Cancel(turn) => Command::CancelTurn {
@@ -361,6 +375,11 @@ impl World {
                 assert!(matches!(step, Step::Lost) && !stopped && !running.cancelling);
             }
         }
+        let result = |world: &Self| {
+            let last = world.thread.last();
+            last.map(|last| (last.turn.clone(), last.ending.clone()))
+        };
+        let before = result(self);
         for row in rows {
             match row {
                 Row::Bot(bot) => next.bot = bot,
@@ -379,7 +398,7 @@ impl World {
                     let row = next.slots.iter_mut().find(|row| row.of() == slots.of());
                     *row.unwrap() = slots;
                 }
-                Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
+                row => panic!("{step:?} {row:?}"),
             }
         }
         for effect in effects {
@@ -411,8 +430,11 @@ impl World {
                     assert_eq!(running.root, root);
                     assert!(running.claimed_at.is_some(), "{step:?}");
                 }
+                Effect::StopAction { .. } => panic!("{step:?}"),
             }
         }
+        // What never ran has no result, so it hides none.
+        assert!(ends || result(&next) == before, "{step:?}");
         next
     }
 
@@ -471,6 +493,9 @@ impl World {
                 workers: &self.slots[0],
                 device: &self.slots[1],
                 run: run.clone(),
+                turn: self.turns.values().next().unwrap(),
+                owner: &owner(),
+                rules: &[],
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
                     session: Some("old".into()),
@@ -583,6 +608,7 @@ fn walk(start: World, bounds: Bounds) -> BTreeSet<&'static str> {
             Status::Resolved { .. } => "resolved",
             Status::NeedsYou(_) => "needs you",
             Status::Working { .. } => "working",
+            Status::Acting { .. } => "acting",
             Status::Waiting { .. } => "waiting",
             Status::ReadyForReview { .. } => "ready for review",
             Status::Idle(_) => "idle",
@@ -663,12 +689,7 @@ fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
     let (rows, _, _) = rows(decide(command, now).unwrap());
     let turn = rows.iter().find_map(|row| match row {
         Row::Turn(turn) => Some(turn.clone()),
-        Row::Bot(_)
-        | Row::Thread(_)
-        | Row::TurnEnd(_)
-        | Row::Root(_)
-        | Row::Slots(_)
-        | Row::Receipt(_) => None,
+        _ => None,
     });
     (thread_in(&rows).unwrap().clone(), turn.unwrap())
 }
@@ -682,17 +703,19 @@ fn world() -> World {
 #[test]
 fn a_session_continues_only_with_the_same_setup() {
     let first = setup("1");
-    let mut changed = [(); 6].map(|()| first.clone());
+    let mut changed = [(); 7].map(|()| first.clone());
     changed[1].provider = "other".into();
     changed[2].runtime = "other".into();
     changed[3].account = Account::Named("other".into());
     changed[4].opening = "other".into();
+    changed[5].can_resume = false;
     let reasons = [
         None,
         Some(Reset::Retarget),
         Some(Reset::RuntimeChanged),
         Some(Reset::AccountChanged),
         Some(Reset::OpeningChanged),
+        Some(Reset::RuntimeChanged),
         // The same setup on the other device.
         Some(Reset::DeviceChanged),
     ];
@@ -813,6 +836,9 @@ fn a_turn(world: World, used: Option<Usage>, now: u64) -> (World, Vec<Effect>) {
         workers: &world.slots[0],
         device: &world.slots[1],
         run: running.run.clone(),
+        turn: &world.turns[&running.turn],
+        owner: &owner(),
+        rules: &[],
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             session: None,
@@ -920,12 +946,7 @@ fn two_threads_cannot_both_take_the_last_slot() {
             let decision = start(thread, &before, limit, &Limits::DEFAULT).unwrap();
             let slots = rows(decision).0.into_iter().filter_map(|row| match row {
                 Row::Slots(slots) => Some(slots),
-                Row::Bot(_)
-                | Row::Thread(_)
-                | Row::Turn(_)
-                | Row::TurnEnd(_)
-                | Row::Root(_)
-                | Row::Receipt(_) => None,
+                _ => None,
             });
             slots.collect()
         };
@@ -1019,6 +1040,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         room: room(workers, device, DEVICE_LIMIT),
         limits: &Limits::DEFAULT,
     };
+    let person = owner();
     let end = |root, workers, device| Command::End {
         bot: &works.bot,
         thread: &works.thread,
@@ -1026,6 +1048,9 @@ fn rows_that_do_not_belong_together_are_refused() {
         workers,
         device,
         run: works.thread.running().unwrap().run.clone(),
+        turn: &works.turns[&turn("t0")],
+        owner: &person,
+        rules: &[],
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             session: None,
@@ -1230,6 +1255,9 @@ fn a_store_finds_a_thread_that_failed_for_its_quota() {
         workers: &world.slots[0],
         device: &world.slots[1],
         run: running.run.clone(),
+        turn: &world.turns[&running.turn],
+        owner: &owner(),
+        rules: &[],
         report: Report::Ended {
             outcome: Outcome::Failed(Failure::Quota(Quota::default())),
             session: None,
