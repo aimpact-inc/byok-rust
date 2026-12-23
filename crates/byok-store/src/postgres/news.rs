@@ -3,17 +3,20 @@
 //! the end of its wait.
 
 use crate::StoreError;
-use crate::adapter::Listeners;
+use crate::adapter::{Listeners, backend};
 use byok_kernel::{InstallationId, TenantId};
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::timeout;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{AsyncMessage, Client, Config, Socket};
 
 const RETRY: Duration = Duration::from_secs(1);
+/// How long a server may take until it listens. One can accept a connection and stay silent.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Listens on a connection of its own until the last clone is dropped.
 #[derive(Clone)]
@@ -43,11 +46,12 @@ where
 {
     // It never sends, so only these find out that a network is gone.
     config
-        .connect_timeout(Duration::from_secs(10))
         .keepalives_idle(Duration::from_secs(30))
         .keepalives_interval(Duration::from_secs(10))
         .keepalives_retries(3);
-    let mut listening = listen(&config, tls.clone(), &news).await?;
+    let mut listening = timeout(PATIENCE, listen(&config, tls.clone(), &news))
+        .await
+        .map_err(backend)??;
     let task = tokio::spawn(async move {
         loop {
             // The connection stays open as long as its client.
@@ -55,7 +59,8 @@ where
             _ = end.await;
             listening = loop {
                 tokio::time::sleep(RETRY).await;
-                if let Ok(next) = listen(&config, tls.clone(), &news).await {
+                let next = listen(&config, tls.clone(), &news);
+                if let Ok(Ok(next)) = timeout(PATIENCE, next).await {
                     break next;
                 }
             };

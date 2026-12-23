@@ -26,7 +26,7 @@ use byok_host::runs::Work;
 use byok_kernel::InstallationId;
 use byok_kernel::run::{Home, Retry};
 use byok_store::{Entry, Journal as _, SqliteJournal};
-use byok_wire::v9::terminal::Complete;
+use byok_wire::v9::terminal::{Complete, PlainComplete};
 use byok_wire::v9::{Envelope, MessageType, Payload};
 use real::{OWN_KEY, Rig};
 use serde_json::{Value, json};
@@ -118,7 +118,14 @@ fn scripted() -> Checks {
 fn real_agents() -> Checks {
     let agents = [&real::CODEX, &real::CLAUDE, &real::PI].into_iter();
     let agents = agents.filter(|agent| std::env::var_os(agent.variable).is_some());
-    let checks = agents.map(|agent| with_an_agent(agent.id, || Agent::Real(Rig::new(agent))));
+    let checks = agents.map(|agent| {
+        let mut checks = with_an_agent(agent.id, || Agent::Real(Rig::new(agent)));
+        checks.push((
+            format!("{}::a_result_document_comes_back", agent.id),
+            Box::new(|| Box::pin(a_result_document_comes_back(Rig::new(agent)))),
+        ));
+        checks
+    });
     checks.flatten().collect()
 }
 
@@ -426,7 +433,13 @@ impl Scene {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
+        self.submit_with(run, prompt, json!({ "mode": "none" }))
+            .await;
+    }
+
+    async fn submit_with(&self, run: &str, prompt: &str, projection: Value) {
         let mut offer = offer_payload("agent-1");
+        offer["terminalProjection"] = projection;
         offer["target"] = self.target.clone();
         offer["instruction"] = prompt.into();
         let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
@@ -470,6 +483,11 @@ impl Scene {
     }
 
     fn answers(&self) -> Vec<String> {
+        let completes = self.completes().into_iter();
+        completes.map(|complete| complete.summary).collect()
+    }
+
+    fn completes(&self) -> Vec<PlainComplete> {
         let answer = |payload: String| {
             let complete = Payload::decode(MessageType::TaskComplete, &payload).unwrap();
             let Payload::TaskComplete(complete) = complete else {
@@ -479,7 +497,7 @@ impl Scene {
                 panic!("nothing is sealed")
             };
             assert!(!complete.session_ref.is_empty());
-            complete.summary
+            complete
         };
         self.results().into_iter().map(answer).collect()
     }
@@ -506,6 +524,25 @@ async fn a_task_comes_back(agent: Agent) {
     let hello = scene.coordinator.hello.lock().unwrap().clone().unwrap();
     let id = scene.target["harnessId"].to_string();
     assert!(hello.contains(&format!("\"id\":{id}")), "{hello}");
+}
+
+#[cfg(unix)]
+async fn a_result_document_comes_back(rig: Rig) {
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let projection = json!({
+        "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+    });
+    scene.submit_with("run-1", "[[ask]]", projection).await;
+    let running = scene.start();
+    scene.assert_completed("run-1").await;
+    scene.device.stop(running).await;
+    let [complete] = scene.completes().try_into().unwrap();
+    assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+    let Agent::Real(rig) = &scene.agent else {
+        unreachable!()
+    };
+    let log = format!("{:?}", rig.model.asked());
+    assert!(log.contains("the outcome is accepted"), "{log}");
 }
 
 async fn a_kill_at_work_is_reported(agent: Agent) {

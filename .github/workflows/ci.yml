@@ -9,7 +9,7 @@ on:
         description: The only job to run
         type: choice
         default: all
-        options: [all, check, secret-service, service, lint-windows, platform, interop, agents, pi]
+        options: [all, check, secret-service, service, postgres, lint-windows, platform, interop, agents, pi]
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.job }}
@@ -34,7 +34,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo xtask arch
       - name: Check the exported rules without Rust
         run: node crates/byok-kernel/rules/check.mjs
@@ -84,6 +84,36 @@ jobs:
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
       - run: cargo build --package byok-worker --locked
       - run: cargo test --package byok-cli --test service --locked -- --ignored
+
+  # The coordinator on Postgres, with the oldest version that this checks and the newest.
+  postgres:
+    if: contains(fromJSON('["all", "postgres"]'), inputs.job)
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [16, 18]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BYOK_POSTGRES_URL: postgresql://postgres@127.0.0.1:5432/postgres
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --package byok-store --test postgres --locked -- --ignored
+      - run: cargo test --package byok-host --test two_hosts --locked -- --ignored
 
   # The check job covers Linux. Windows compiles other code, so it lints that too. A branch that touches
   # such code can run this job alone, see the input above.

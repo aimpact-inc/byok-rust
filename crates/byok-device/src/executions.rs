@@ -7,6 +7,7 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
+use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
@@ -16,19 +17,21 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, FailureClass, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
+use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
+use byok_wire::v9::terminal::ResultDocument;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::time::sleep;
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep};
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
 /// find its execution, or its work is done twice.
@@ -71,6 +74,9 @@ pub struct Work {
     pub host_approves: bool,
     /// The execution fails when it is not over this long after its start.
     pub time_limit: Option<Duration>,
+    /// The execution completes only with a result that follows it. The agent gets a tool to submit
+    /// one, beside [`Launch::mcp_servers`].
+    pub result: Option<ResultContract>,
 }
 
 impl fmt::Debug for Work {
@@ -80,6 +86,16 @@ impl fmt::Debug for Work {
             .field("host_approves", &self.host_approves)
             .finish_non_exhaustive()
     }
+}
+
+/// What a claim can say of its admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub runtime: Descriptor,
+    /// See [`Work::host_approves`].
+    pub host_approves: bool,
+    /// From the start of the admission to its end, with the wait for the home of the agent.
+    pub took: Duration,
 }
 
 /// Why this device does not run an offer.
@@ -106,14 +122,25 @@ pub enum Unsealable {
     TooLong,
 }
 
+/// An execution whose events have more bytes than this fails. Somebody pays for an agent that never
+/// stops talking, and the device holds all of its text until the end. The same as in the TypeScript
+/// SDK (`task-runner/constants.ts:10`).
+pub const MOST_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// No more than this of a tool value counts, because the Host sees no more of it.
+const MOST_COUNTED_BYTES: usize = 64 * 1024;
+
 /// The reason of the failure that takes the place of an [`Unsealable::Report`].
 pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
 
 /// The reason of the failure that takes the place of an [`Unsealable::TooLong`].
 pub const REPORT_TOO_LONG: &str = "terminal_result_too_large";
 
+/// How the reason begins when a turn ends without the result that [`Work::result`] asks for.
+pub const RESULT_NOT_SUBMITTED: &str = "result_not_submitted";
+
 /// What the agent did for an execution until its report was fixed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
@@ -124,6 +151,8 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// A completed execution has it when [`Work::result`] asks for one.
+    pub document: Option<ResultDocument>,
 }
 
 /// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
@@ -176,6 +205,9 @@ pub enum Outgoing {
         offer: String,
         /// The stored bytes of a [`Message::Settle`].
         report: Option<String>,
+        /// With a [`Message::Claim`], unless it goes out again after the start of the work or of
+        /// the device.
+        admitted: Option<Admitted>,
     },
     /// What the agent does. The first one can come before the [`Message::Start`], and the last one
     /// after the report. It may be lost.
@@ -247,6 +279,7 @@ impl Executions {
             journal,
             workspaces,
             outbox,
+            gateway: OnceCell::new(),
             parts: Mutex::default(),
             part_ended: Notify::new(),
             stops: watch::Sender::new(false),
@@ -371,8 +404,8 @@ struct Given {
     content: String,
     /// With [`Input::Steer`].
     steer: Option<Steer>,
-    /// With [`Input::Admitted`].
-    work: Option<Work>,
+    /// With [`Input::Admitted`], and how long that took.
+    work: Option<(Work, Duration)>,
     /// With an [`Input::Fail`] of the admission.
     refusal: Option<Refusal>,
     /// Dropped when the message has to come again.
@@ -445,6 +478,8 @@ struct Shared {
     journal: Arc<dyn Journal>,
     workspaces: Arc<dyn Workspaces>,
     outbox: Arc<dyn Outbox>,
+    /// Opened for the first execution that needs it.
+    gateway: OnceCell<Gateway>,
     parts: Mutex<Parts>,
     part_ended: Notify,
     /// Becomes `true` once, in [`Executions::stop`].
@@ -472,6 +507,21 @@ impl Shared {
         });
         // This fails only after a panic of the task, and then nothing is acknowledged.
         let _ = task.send(given);
+    }
+
+    async fn serve(
+        &self,
+        contract: Option<ResultContract>,
+    ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
+        let Some(contract) = contract else {
+            return Ok(None);
+        };
+        let open = || Gateway::open(Limits::default());
+        let gateway = self.gateway.get_or_try_init(open).await;
+        let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
+        let submit = Arc::new(SubmitResult::new(contract));
+        let serving = gateway.serve(submit.clone(), submit.clone(), None)?;
+        Ok(Some((submit, serving)))
     }
 
     async fn again(&self, error: impl fmt::Display) {
@@ -572,7 +622,7 @@ struct Task {
     /// What the journal holds.
     entry: Option<Entry>,
     /// Between the admission and the start.
-    work: Option<Work>,
+    work: Option<(Work, Duration)>,
     /// Between the start and the proof that it ended.
     worker: Option<Worker>,
 }
@@ -655,19 +705,30 @@ impl Task {
                         Message::Settle { .. } => stored.report.clone(),
                         Message::Claim { .. } | Message::Start => None,
                     };
+                    let admitted = match &message {
+                        Message::Claim { .. } => self.work.as_ref(),
+                        Message::Settle { .. } | Message::Start => None,
+                    };
+                    let admitted = admitted.map(|(work, took)| Admitted {
+                        runtime: work.runtime.descriptor().clone(),
+                        host_approves: work.host_approves,
+                        took: *took,
+                    });
                     let outgoing = Outgoing::Execution {
                         message,
                         offer: stored.offer.clone(),
                         report,
+                        admitted,
                     };
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
-                    let Some(work) = self.work.take() else {
+                    let Some((work, _)) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let tools = Arc::new(Tools {
                         at: at.clone(),
+                        submits: work.result.is_some(),
                         calls: Mutex::default(),
                     });
                     let (sender, started) = watch::channel(None);
@@ -812,6 +873,7 @@ impl Task {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
+    let start = Instant::now();
     at.give(match at.shared.workspaces.admit(&offer, &content).await {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
@@ -820,7 +882,7 @@ async fn admit(at: At, offer: Offer, content: String) {
                 steer: runtime.steer,
             };
             Given {
-                work: Some(work),
+                work: Some((work, start.elapsed())),
                 ..Input::Admitted(runner).into()
             }
         }
@@ -860,15 +922,28 @@ async fn run_worker(
         prompt,
         host_approves,
         time_limit: _,
+        result,
     } = work;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let Session {
-        control,
-        mut events,
-    } = match open_unless(&*runtime, launch, ended.clone()).await {
-        Ok(session) => session,
+    let opened = match at.shared.serve(result).await {
+        Ok(served) => {
+            let servers = served.iter().map(|(_, serving)| serving.address().clone());
+            launch.mcp_servers.extend(servers);
+            let session = open_unless(&*runtime, launch, ended.clone()).await;
+            session.map(|session| (session, served))
+        }
+        Err(error) => Err(error),
+    };
+    let (
+        Session {
+            control,
+            mut events,
+        },
+        served,
+    ) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             at.give(fail(
                 error.to_string(),
@@ -891,6 +966,7 @@ async fn run_worker(
         reply: String::new(),
         usage: None,
         failure: None,
+        document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
     // The session opened too late. The agent must not begin, because that costs money.
@@ -905,10 +981,17 @@ async fn run_worker(
     }
     at.spawn(steer_in_order(at.clone(), control, steers));
 
-    let end = loop {
+    let mut output = 0;
+    let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
         };
+        output += weight(&event);
+        if output > MOST_OUTPUT_BYTES {
+            let reason =
+                format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
+            return at.give(fail(reason, false));
+        }
         match &event {
             Event::Text { delta } => {
                 let mut turn = lock(&turn);
@@ -948,6 +1031,21 @@ async fn run_worker(
             break end;
         }
     };
+    if let (Some(TurnEnd::Completed), Some((submit, serving))) = (&end, served) {
+        serving.close().await;
+        let document = submit.result();
+        if document.is_none() {
+            end = Some(TurnEnd::Failed {
+                message: format!(
+                    "{RESULT_NOT_SUBMITTED}: the turn ended without a result that follows the \
+                     contract of the offer"
+                ),
+                evidence: Evidence::Structured,
+                class: FailureClass::OutputSchema,
+            });
+        }
+        lock(&turn).document = document;
+    }
     lock(&turn).failure = match &end {
         Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
         None => Some(FailureClass::RuntimeExited),
@@ -955,8 +1053,19 @@ async fn run_worker(
     };
     at.give(match end {
         Some(TurnEnd::Completed) => {
-            let digest = Sha256::digest(&lock(&turn).text);
-            let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut digest = Sha256::new();
+            {
+                let turn = lock(&turn);
+                digest.update(&turn.text);
+                if let Some(document) = &turn.document {
+                    digest.update(document.json().to_text());
+                }
+            }
+            let digest: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
                 unreachable!("the digest is not empty")
             };
@@ -966,6 +1075,27 @@ async fn run_worker(
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
     });
+}
+
+/// About as many bytes as the Host gets for the event.
+fn weight(event: &Event) -> usize {
+    /// For the names of its fields.
+    const AROUND: usize = 64;
+    let tool = |text: &Option<ToolText>| {
+        let bytes = match text {
+            Some(ToolText::Whole(text)) => text.len(),
+            Some(ToolText::Cut { head, tail, .. }) => head.len() + tail.len(),
+            None => 0,
+        };
+        bytes.min(MOST_COUNTED_BYTES)
+    };
+    AROUND
+        + match event {
+            Event::Text { delta } => delta.len(),
+            Event::ToolStarted { input, .. } => tool(input),
+            Event::ToolEnded { output, .. } => tool(output),
+            Event::Usage { .. } | Event::TurnEnded(_) => 0,
+        }
 }
 
 /// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
@@ -1017,6 +1147,8 @@ async fn steer_in_order(
 #[derive(Debug)]
 struct Tools {
     at: At,
+    /// The agent has the tool of [`SubmitResult`].
+    submits: bool,
     calls: Mutex<Calls>,
 }
 
@@ -1056,6 +1188,10 @@ impl ToolGate for Tools {
         let (answer, answered) = oneshot::channel();
         {
             let mut calls = lock(&self.calls);
+            // The result goes to the Host anyway.
+            if self.submits && !calls.revoked && call.name == SubmitResult::NAME {
+                return Verdict::Allow;
+            }
             calls.last += 1;
             let Ok(approval) = ApprovalId::new(calls.last.to_string()) else {
                 unreachable!("a number is not empty")
