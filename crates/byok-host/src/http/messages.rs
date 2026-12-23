@@ -19,7 +19,7 @@ use byok_wire::v9::http::{
 use byok_wire::v9::lifecycle::Decline;
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
-use byok_wire::v9::{Count, DecodeError, Direction, Envelope, List, MessageType, Payload, VERSION};
+use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
 use http::request::Parts;
 use http::{Response, StatusCode};
 use serde_json::value::RawValue;
@@ -130,17 +130,14 @@ impl App {
     ) -> Result<Received, Unapplied> {
         let envelope = Envelope::decode(entry.text()).map_err(|error| {
             let known = |name: &str| MessageType::ALL.iter().any(|kind| kind.as_str() == name);
-            match error {
-                DecodeError::Version(_) => RefusalReason::ProtocolVersionUnsupported,
-                _ if text(members, "type").is_some_and(|name| !known(&name)) => {
-                    RefusalReason::TypeUnsupported
-                }
-                _ => RefusalReason::PayloadInvalid,
+            if matches!(error, DecodeError::Version(_)) {
+                RefusalReason::ProtocolVersionUnsupported
+            } else if text(members, "type").is_some_and(|name| !known(&name)) {
+                RefusalReason::TypeUnsupported
+            } else {
+                RefusalReason::PayloadInvalid
             }
         })?;
-        if envelope.message_type().direction() == Direction::ToInstallation {
-            return Err(RefusalReason::Unsupported.into());
-        }
         let payload = envelope
             .typed()
             .map_err(|_| RefusalReason::PayloadInvalid)?;
@@ -169,7 +166,31 @@ impl App {
             Payload::TaskCancelled(cancelled) => stopped(device, cancelled)?,
             // Nothing decides yet who may send these. The client stops sending a type that got
             // this answer, and keeps its work.
-            _ => return Err(RefusalReason::TypeUnsupported.into()),
+            Payload::TaskProgress(_)
+            | Payload::TaskArtifact(_)
+            | Payload::TaskAwaitApproval(_)
+            | Payload::TaskApprovalResolved(_)
+            | Payload::TaskSteerRefused(_)
+            | Payload::AgentEgressReliable(_)
+            | Payload::AgentMessageDraft(_)
+            | Payload::AgentMessagePublish(_)
+            | Payload::AgentContentReceipt(_) => return Err(RefusalReason::TypeUnsupported.into()),
+            // Only the coordinator sends these.
+            Payload::TaskOffer(_)
+            | Payload::AgentEgressAck(_)
+            | Payload::AgentMessageDisposition(_)
+            | Payload::AgentContentRead(_)
+            | Payload::AgentHomeProjection(_)
+            | Payload::AgentInputPreparation(_)
+            | Payload::ProviderProvisioningAvailable(_)
+            | Payload::AgentMemoryIntentAvailable(_)
+            | Payload::TaskApprove(_)
+            | Payload::TaskReject(_)
+            | Payload::TaskCancel(_)
+            | Payload::TaskSteer(_)
+            | Payload::E2eeKeyPackageAvailable(_) => {
+                return Err(RefusalReason::Unsupported.into());
+            }
         };
         if let Payload::TaskClaim(claim) = &payload
             && claim.device_id != device.installation.as_str()

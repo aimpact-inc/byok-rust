@@ -16,6 +16,7 @@ mod messages;
 mod secret;
 
 pub use answer::Answer;
+pub use host::IssuedCode;
 
 use crate::http::answer::{Stop, read, refuse};
 use ::http::{Method, Request, Response, StatusCode, header, request::Parts};

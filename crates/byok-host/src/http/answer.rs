@@ -93,13 +93,16 @@ pub(super) fn unauthorized() -> Response<Answer> {
 
 /// Stops at the limit. The declared length refuses a body early, and the counting covers one that
 /// declares none or a wrong one.
-pub(super) async fn read<B: Body>(body: B, limit: usize) -> Result<String, Response<Answer>> {
-    let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+pub(super) async fn read<B: Body>(body: B, limit: usize) -> Result<String, Stop> {
+    let too_large = || {
+        Stop::from(refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+        ))
+    };
     let unreadable = || {
-        refuse(
-            StatusCode::BAD_REQUEST,
-            "the request body is not UTF-8 text",
-        )
+        let why = "the request body is not UTF-8 text";
+        Stop::from(refuse(StatusCode::BAD_REQUEST, why))
     };
     let mut body = pin!(body);
     if body.size_hint().lower() > limit as u64 {
