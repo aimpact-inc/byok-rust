@@ -389,8 +389,13 @@ fn run(stage: &Stage, prompt: &str, point: Option<&str>) -> Option<Execution> {
     }
     let mut device = command.spawn().unwrap();
     let stopped = stage.path("stopped");
-    let deadline = Instant::now() + LONG * 4;
-    while !stopped.exists() && device.try_wait().unwrap().is_none() && Instant::now() < deadline {
+    let deadline = Instant::now() + LONG;
+    while !stopped.exists() && device.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            device.kill().unwrap();
+            device.wait().unwrap();
+            panic!("{prompt}, {point:?}: the device did not finish within {LONG:?}");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     // Nothing happens to one that has exited.

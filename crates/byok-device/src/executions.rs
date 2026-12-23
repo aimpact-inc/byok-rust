@@ -31,6 +31,9 @@ const AGAIN: Duration = Duration::from_millis(500);
 pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
     /// same offer can come again.
+    ///
+    /// An earlier start can have left workers behind, and its locks died with it. So this must not
+    /// succeed before [`Workspaces::end_orphans`] has succeeded once in this start.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
     /// Proves that no process is left of the workers that an earlier start of this device had.
@@ -111,8 +114,11 @@ impl fmt::Debug for Executions {
 
 impl Executions {
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
-    /// recovered when one of them cannot be read. The caller makes sure that no other process uses
-    /// the journal.
+    /// recovered when one of them cannot be read.
+    ///
+    /// The caller makes sure that no other process uses the journal. It also opens no second
+    /// `Executions` in this process while a worker of the first one may live: the second would take
+    /// that worker for an orphan.
     pub async fn open(
         journal: Arc<dyn Journal>,
         workspaces: Arc<dyn Workspaces>,
@@ -318,6 +324,12 @@ struct Task {
 struct Worker {
     tools: Arc<Tools>,
     started: watch::Receiver<Option<Started>>,
+    steers: mpsc::UnboundedSender<Steer>,
+}
+
+struct Steer {
+    text: String,
+    acknowledge: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -382,8 +394,13 @@ impl Task {
                         calls: Mutex::default(),
                     });
                     let (sender, started) = watch::channel(None);
-                    tokio::spawn(run_worker(at.clone(), work, tools.clone(), sender));
-                    self.worker = Some(Worker { tools, started });
+                    let (steers, queue) = mpsc::unbounded_channel();
+                    tokio::spawn(run_worker(at.clone(), work, tools.clone(), sender, queue));
+                    self.worker = Some(Worker {
+                        tools,
+                        started,
+                        steers,
+                    });
                 }
                 Effect::RevokeTools => {
                     if let Some(worker) = &self.worker {
@@ -423,9 +440,12 @@ impl Task {
                 Effect::Steer => {
                     // The runtime may take long to answer, and a cancellation must not wait for it.
                     // So whoever hands the steer over also acknowledges it.
-                    let started = self.worker.as_ref().map(|worker| worker.started.clone());
-                    let (text, acknowledge) = (content.clone(), acknowledge.take());
-                    tokio::spawn(steer(started, text, acknowledge));
+                    if let Some(worker) = &self.worker {
+                        let _ = worker.steers.send(Steer {
+                            text: content.clone(),
+                            acknowledge: acknowledge.take(),
+                        });
+                    }
                 }
                 Effect::RefuseSteer => shared.outbox.send(&at.attempt, Outgoing::RefuseSteer),
             }
@@ -486,6 +506,7 @@ async fn run_worker(
     work: Work,
     tools: Arc<Tools>,
     started: watch::Sender<Option<Started>>,
+    steers: mpsc::UnboundedReceiver<Steer>,
 ) {
     let Work {
         runtime,
@@ -522,6 +543,7 @@ async fn run_worker(
     if let Err(error) = control.prompt(prompt).await {
         return at.give(fail(error.to_string(), false));
     }
+    tokio::spawn(steer_in_order(control, steers));
 
     let mut result = String::new();
     let end = loop {
@@ -555,12 +577,15 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
     let stopped = match started {
         None => at.shared.workspaces.end_orphans().await,
         // Whoever drops a start gets no proof, so this waits for it.
-        Some(mut started) => match opened(&mut started).await {
-            Some(Started::Open(control)) => control.close().await,
-            Some(Started::Nothing) => Ok(()),
-            Some(Started::Unproven(error)) => Err(error),
-            None => Err(StillRunning("the start broke off".into())),
-        },
+        Some(mut started) => {
+            let started = started.wait_for(Option::is_some).await;
+            match started.ok().and_then(|started| started.clone()) {
+                Some(Started::Open(control)) => control.close().await,
+                Some(Started::Nothing) => Ok(()),
+                Some(Started::Unproven(error)) => Err(error),
+                None => Err(StillRunning("the start broke off".into())),
+            }
+        }
     };
     match stopped {
         Ok(()) => at.give(Input::WorkerStopped.into()),
@@ -571,22 +596,15 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
     }
 }
 
-async fn steer(
-    started: Option<watch::Receiver<Option<Started>>>,
-    text: String,
-    acknowledge: Option<oneshot::Sender<()>>,
-) {
-    let Some(mut started) = started else { return };
-    if let Some(Started::Open(control)) = opened(&mut started).await
-        && control.steer(text).await.is_ok()
-        && let Some(acknowledge) = acknowledge
-    {
-        let _ = acknowledge.send(());
+/// Hands one steer after the other to the runtime, until the worker is gone.
+async fn steer_in_order(control: Arc<dyn Control>, mut steers: mpsc::UnboundedReceiver<Steer>) {
+    while let Some(Steer { text, acknowledge }) = steers.recv().await {
+        if control.steer(text).await.is_ok()
+            && let Some(acknowledge) = acknowledge
+        {
+            let _ = acknowledge.send(());
+        }
     }
-}
-
-async fn opened(started: &mut watch::Receiver<Option<Started>>) -> Option<Started> {
-    started.wait_for(Option::is_some).await.ok()?.clone()
 }
 
 /// The tool calls of a worker that wait for the Host.

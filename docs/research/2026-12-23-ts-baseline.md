@@ -19,7 +19,7 @@
 
 ## 不移植的结构
 
-“已完成”指骨架里已有代码和测试。
+“已完成”指骨架里已有代码和测试。重写时新发现的问题接着往下加行，每行写清问题在哪、Rust 版怎么做、TS 版怎样照用。
 
 | # | TS 版的问题 | 证据 | Rust 版怎么做 | 带回 TS 版 |
 | --- | --- | --- | --- | --- |
@@ -28,7 +28,7 @@
 | 3 | Attempt 用可选字段表示状态 | `cloud/src/stores/ports.ts` 的 `TaskAttempt` | 和类型，已完成 | M5-2 |
 | 4 | Host 账本整份读写 JSON | `server/src/execution-core/ledger.ts:293` | 按行存储，M3-1 | M5-4 |
 | 5 | 设备端任务状态分散，跨文件访问私有字段 | `client/src/daemon` 里 627 处 `this['…']` | 显式状态加带类型的效果，M2-2 | M5-5 |
-| 6 | 三条并行执行路径：普通、prepared、durable | `adapters/pi`、`adapters/pi-durable`、`daemon/input-preparation*.ts` | 只保留一条。prepared 输入先查下游是否在用 | M5-5，先确认下游没在用 |
+| 6 | 三条并行执行路径：普通、prepared、durable | `adapters/pi`、`adapters/pi-durable`、`daemon/input-preparation*.ts` | 只保留一条。Salesko 在用 prepared 输入 | M5-5，去留随功能清单一起定 |
 | 7 | 两份 OAR：vendored fork 和 npm 包 | `client/vendor/oar`；`adapters/npm-*.ts`；TS 仓 #3433、#3439 | `byok-worker` 里只有一份 | 已在做，不等 M5 |
 | 8 | 设备端按 runtime 名字分支 | `task-runner/offer-launch.ts`、`offer-runtime.ts` | `Descriptor` 和 `Launch`，合约已完成 | M5-5 |
 | 9 | 产品功能进了协议包和设备端 | `protocol/src/watch.ts`、`report-layout*`；`cloudflareCli` 出现在 `daemon/create-daemon.ts` 等 3 个文件 | 留在产品仓，见 ADR-0006 | M5-6 |
@@ -61,6 +61,8 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 
 ## pi-rust 的 RPC 实测
 
+内置 Pi 后来改用 [pi-runtime](https://github.com/aimpact-inc/pi-runtime)，协议不同，见 [ADR-0004](../adr/0004-runtime-contract-and-worker.md)。下表只说明 pi-rust 当时的行为。
+
 2026-12-23 在 macOS 上，用 `ca87e46` 的 debug 构建和本机模拟厂商跑的。
 
 | 行为 | 结果 |
@@ -79,7 +81,6 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 
 ## 没有查清的
 
-- prepared 输入有没有下游在用。
 - macOS 上由 `/usr/bin/security` 写入的条目，换成原生调用读取时会不会弹窗。
 - pi-rust 目前支持 Anthropic、OpenAI Completions 和 Responses 三种协议，够不够覆盖现有用户的 provider。
 - `oar-rs` 的上游归属：独立仓 `botiverse/oar-rs` 和 `botiverse/oar#1627` 并存。
