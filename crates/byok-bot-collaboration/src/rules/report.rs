@@ -1,12 +1,13 @@
 //! How the main thread hears about the work of the other threads.
 //!
-//! A thread that ends its work leaves a note in the root that paid for it. After a short time one
-//! turn of the main thread takes all notes of the root, so several threads that finish together
-//! cost one run. Notes of different roots stay apart: each root pays for its own turn.
+//! A thread that ends work which the main thread handed out leaves a note in the root that paid for
+//! it. After a short time one turn of the main thread takes all notes of the root, so several threads
+//! that finish together cost one run. Notes of different roots stay apart: each root pays for its
+//! own turn.
 
 use super::thread::New;
 use super::{
-    Authority, Bot, Decision, Lane, Limits, Refusal, Reply, Root, Row, Source, Status, Thread,
+    Ask, Authority, Bot, Decision, Ending, Lane, Limits, Refusal, Reply, Root, Row, Source, Thread,
     Turn, commit,
 };
 use crate::{BotId, TurnId};
@@ -35,20 +36,26 @@ impl Reports {
 }
 
 impl Thread {
-    /// Whether the run that just ended leaves something for the main thread. A thread that goes on
-    /// reports when it is done.
-    pub(super) fn has_news(&self) -> bool {
-        let changed = |last: &super::Last| !last.memory_changed.is_empty();
-        !self.is_main()
-            && (self.last().is_some_and(changed)
-                || match self.status(&super::Live::default()) {
-                    Status::NeedsYou(_) | Status::ReadyForReview { .. } => true,
-                    Status::Resolved { .. }
-                    | Status::Working { .. }
-                    | Status::Acting { .. }
-                    | Status::Waiting { .. }
-                    | Status::Idle(_) => false,
-                })
+    /// Whether the turn that just ended leaves something for the main thread. The thread reports for
+    /// a root when it has nothing more to do for it, or when that work waits for the owner. What it
+    /// does for other roots does not matter.
+    pub(super) fn has_news(&self, root: &TurnId) -> bool {
+        let Some(last) = self.last().filter(|_| !self.is_main()) else {
+            return false;
+        };
+        if !self.is_open() {
+            return !last.memory_changed.is_empty();
+        }
+        let asks = || self.asks().iter().filter(|ask| ask.root() == root);
+        let queue = || self.queue().iter().filter(|queued| queued.root == *root);
+        let needs_owner =
+            asks().any(Ask::is_pending) || queue().any(|queued| queued.block.is_some());
+        let goes_on = asks().next().is_some() || queue().next().is_some();
+        let result = matches!(
+            last.ending,
+            Ending::Succeeded { .. } | Ending::Failed { .. }
+        );
+        !last.memory_changed.is_empty() || needs_owner || (result && !goes_on)
     }
 }
 

@@ -30,7 +30,7 @@ impl Secrets for Files {
     }
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     byok_cli::run(|_| {
         let place = std::env::var_os("BYOK_TEST_KEYS").unwrap();
         Ok(Box::new(Files(place.into())))

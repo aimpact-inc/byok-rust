@@ -879,11 +879,8 @@ fn new_root(
 ) -> Result<Decision, Refusal> {
     let turn = thread.add(new, now)?;
     let id = turn.id.clone();
-    rows.extend([
-        Row::Thread(thread),
-        Row::Turn(turn),
-        Row::Root(Root::new(id.clone())),
-    ]);
+    let root = Root::new(id.clone(), thread.is_main());
+    rows.extend([Row::Thread(thread), Row::Turn(turn), Row::Root(root)]);
     Ok(commit(rows, Reply::Turn(id)))
 }
 
@@ -958,7 +955,7 @@ fn end(
         Outcome::Failed(_) | Outcome::Cancelled => (Vec::new(), Vec::new()),
     };
     let stopped = asking.stopped(&thread) == Some(WhyNot::BotStopped);
-    let (asked, mut refused) = asking.open(&mut thread, asks, now);
+    let (asked, mut refused) = asking.open(&mut thread, &settled, asks, now);
     let (done, not_done) = asking.carry_out(&mut thread, &mut settled, deeds, now);
     refused.extend(not_done);
     let next = done.iter().find_map(|row| {
@@ -973,7 +970,7 @@ fn end(
     let (mut rows, more) = thread.end(outcome, refused, session, memory_changed, now);
     thread.goes_on_in(next);
     effects.extend(more);
-    if thread.has_news() && !stopped {
+    if settled.of_main && thread.has_news(root.id()) && !stopped {
         settled.note(asking.bot, asking.turn, now);
     }
     rows.extend(asked);

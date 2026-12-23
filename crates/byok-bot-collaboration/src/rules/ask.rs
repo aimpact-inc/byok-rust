@@ -5,7 +5,7 @@ use super::card::Step;
 use super::thread::New;
 use super::{
     Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
-    Row, Rule, Source, Target, Thread, Turn,
+    Root, Row, Rule, Source, Target, Thread, Turn,
 };
 use crate::{CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -20,13 +20,33 @@ pub const ASKS_MAX: usize = 16;
 pub enum Ask {
     Question {
         question: QuestionId,
+        /// Of [`About`], like that of a card.
+        root: TurnId,
         /// When the default answer holds.
         expires_at: Option<u64>,
     },
     Card {
         card: CardId,
+        root: TurnId,
         step: Step,
     },
+}
+
+impl Ask {
+    /// The work that waits for this.
+    pub fn root(&self) -> &TurnId {
+        match self {
+            Self::Question { root, .. } | Self::Card { root, .. } => root,
+        }
+    }
+
+    /// The owner has to say something.
+    pub(super) fn is_pending(&self) -> bool {
+        match self {
+            Self::Question { .. } => true,
+            Self::Card { step, .. } => matches!(step, Step::Pending { .. }),
+        }
+    }
 }
 
 /// Which turn asked, and whom.
@@ -36,6 +56,8 @@ pub struct About {
     pub turn: TurnId,
     /// The budget that pays for what follows.
     pub root: TurnId,
+    /// Whether the main thread hears how the work ends. See [`Root`].
+    pub of_main: bool,
     /// Of the turn that asked.
     pub authority: Authority,
     /// Only this person can answer.
@@ -168,13 +190,14 @@ impl Asking<'_> {
     pub(super) fn open(
         &self,
         thread: &mut Thread,
+        root: &Root,
         asks: Vec<NewAsk>,
         now: u64,
     ) -> (Vec<Row>, Vec<Refused>) {
         let (mut rows, mut refused) = (Vec::new(), Vec::new());
         for new in asks {
             match self.check(thread, &new) {
-                Ok(()) => rows.push(self.open_one(thread, new, now)),
+                Ok(()) => rows.push(self.open_one(thread, root, new, now)),
                 Err(why) => refused.push(Refused {
                     wanted: new.wanted(),
                     why,
@@ -221,11 +244,12 @@ impl Asking<'_> {
         }
     }
 
-    fn open_one(&self, thread: &mut Thread, new: NewAsk, now: u64) -> Row {
+    fn open_one(&self, thread: &mut Thread, root: &Root, new: NewAsk, now: u64) -> Row {
         let about = About {
             thread: thread.id().clone(),
             turn: self.turn.id.clone(),
-            root: self.turn.root.clone(),
+            root: root.id().clone(),
+            of_main: root.of_main,
             authority: self.turn.authority,
             owner: self.owner.clone(),
         };
@@ -234,6 +258,11 @@ impl Asking<'_> {
             about: about.clone(),
             digest,
             proposal,
+        };
+        let waits = |card: CardId, step: Step| Ask::Card {
+            card,
+            root: root.id().clone(),
+            step,
         };
         let (ask, row) = match new {
             NewAsk::Question { id, text, answers } => {
@@ -247,6 +276,7 @@ impl Asking<'_> {
                 let expires_at = default.map(|default| now.saturating_add(default.after_ms));
                 let ask = Ask::Question {
                     question: id,
+                    root: root.id().clone(),
                     expires_at,
                 };
                 (ask, Row::Question(question))
@@ -260,7 +290,7 @@ impl Asking<'_> {
                 let rule = self.rules.iter().find(covers).filter(|_| !stopping);
                 let step = Step::new(rule, now);
                 let row = Row::Card(card(id.clone(), digest, Proposal::Action(action)));
-                (Ask::Card { card: id, step }, row)
+                (waits(id, step), row)
             }
             NewAsk::Rule {
                 id,
@@ -276,7 +306,7 @@ impl Asking<'_> {
                     reason,
                 };
                 let row = Row::Card(card(id.clone(), digest, proposal));
-                (Ask::Card { card: id, step }, row)
+                (waits(id, step), row)
             }
         };
         thread.ask(ask);

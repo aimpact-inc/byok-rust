@@ -483,9 +483,7 @@ impl Thread {
         }
         let card = |pending: bool| {
             open.asks.iter().find_map(|ask| match ask {
-                Ask::Card { card, step } if matches!(step, Step::Pending { .. }) == pending => {
-                    Some(card.clone())
-                }
+                Ask::Card { card, .. } if ask.is_pending() == pending => Some(card.clone()),
                 Ask::Card { .. } | Ask::Question { .. } => None,
             })
         };
@@ -726,6 +724,7 @@ impl Thread {
             Ask::Question {
                 question,
                 expires_at,
+                ..
             } if question == id => Some(*expires_at),
             Ask::Question { .. } | Ask::Card { .. } => None,
         })
@@ -733,7 +732,7 @@ impl Thread {
 
     pub(super) fn card(&self, id: &CardId) -> Option<&Step> {
         self.asks().iter().find_map(|ask| match ask {
-            Ask::Card { card, step } if card == id => Some(step),
+            Ask::Card { card, step, .. } if card == id => Some(step),
             Ask::Card { .. } | Ask::Question { .. } => None,
         })
     }
@@ -755,7 +754,7 @@ impl Thread {
 
     pub(super) fn set_card(&mut self, id: &CardId, to: Step) {
         for ask in self.asks_mut().into_iter().flatten() {
-            if let Ask::Card { card, step } = ask
+            if let Ask::Card { card, step, .. } = ask
                 && card == id
             {
                 step.clone_from(&to);
@@ -1140,7 +1139,7 @@ impl Thread {
                     at: now,
                     ending: QuestionEnding::Closed,
                 })),
-                Ask::Card { card, step } => {
+                Ask::Card { card, step, .. } => {
                     let ending = step.cut(NotRun::Cancelled, Lost::Cancelled);
                     effects.extend(stop(&card, &ending));
                     ended.push(Row::CardEnd(CardEnd {
