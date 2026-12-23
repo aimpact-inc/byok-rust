@@ -6,7 +6,7 @@ mod register;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    Act, Bots, Call, Error, Find, Heard, Intent, Request, Start, Started,
+    Act, Bots, Call, Error, Find, Heard, Intent, Offered, Request, Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
@@ -219,16 +219,50 @@ fn acted(id: &str, new: &str, claim: &str) -> Intent {
     }
 }
 
+fn offered() -> Offered {
+    Offered {
+        providers: vec!["provider".into()],
+        limits: Limits::DEFAULT,
+        basis: Vec::new(),
+    }
+}
+
 /// Completes a run whose result asks the owner for something.
 fn ask(attempt: &'static str, session: &str, asks: Vec<NewAsk>) -> Do {
+    result(attempt, session, asks, Vec::new())
+}
+
+fn result(attempt: &'static str, session: &str, asks: Vec<NewAsk>, deeds: Vec<Deed>) -> Do {
     let result = Digest::new("sha256:a").unwrap();
     let heard = Heard::Ended {
-        outcome: Outcome::Succeeded { note: None, asks },
+        outcome: Outcome::Succeeded {
+            note: None,
+            asks,
+            deeds,
+        },
         session: Some(session.into()),
         used: None,
         memory_changed: Vec::new(),
+        offered: offered(),
     };
     settle(attempt, Told::Completed { result }, heard)
+}
+
+/// The main thread opens another one.
+fn hands_out(to: &str, new: &str) -> Deed {
+    Deed::Open {
+        thread: thread(to),
+        turn: turn(new),
+        title: Title::new("Work").unwrap(),
+        provider: "provider".into(),
+        reason: "reason".into(),
+        request: "request".into(),
+    }
+}
+
+fn tells(to: &str, new: &str) -> Deed {
+    let (thread, turn, text) = (thread(to), turn(new), "text".into());
+    Deed::Message { thread, turn, text }
 }
 
 fn standing(key: &'static str, standing: Standing) -> Do {
@@ -283,7 +317,7 @@ async fn act(bots: &Bots, what: Do, now: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Covers a message that joins, a resumed session, one that got lost, a Bot that stops while one
+/// Covers a message that joins, work that the main thread hands out, a resumed session, one that got lost, a Bot that stops while one
 /// run waits for its device and another works, a cancellation, a deadline, an action that the owner
 /// approves, an answer and a close.
 fn story() -> Vec<Do> {
@@ -309,12 +343,18 @@ fn story() -> Vec<Do> {
     vec![
         create(),
         Do::Call(Some("open"), opens("work")),
+        Do::Call(Some("aside"), opens("aside")),
         Do::Call(Some("m1"), send("main", "t1")),
         Do::Start(start("main", "t1", "r1")),
         claim("r1.1"),
         Do::Call(Some("m2"), send("main", "t2")),
         Do::Call(Some("m3"), send("main", "unused")),
-        complete("r1.1", "s0"),
+        result(
+            "r1.1",
+            "s0",
+            Vec::new(),
+            vec![hands_out("side", "b1"), tells("aside", "b2")],
+        ),
         Do::Start(start("main", "t2", "r2")),
         Do::Call(Some("m4"), send("work", "t3")),
         Do::Start(start("work", "t3", "r3")),
@@ -484,7 +524,7 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
     assert_eq!(offers.collect::<Vec<_>>(), runs);
     let resumed = store.request(&tenant(), &run_id("r4")).await.unwrap();
     assert!(resumed.unwrap().contains("s1"));
-    assert_eq!(bots.effects(None, 9).await.unwrap(), []);
+    assert!(bots.effects(None, 9).await.unwrap().is_empty());
 
     let states = Arc::new(states);
     let next = Arc::new(AtomicUsize::new(0));
@@ -572,6 +612,15 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         ),
         (Do::Act(starts("c1", "a1", "claim")), 10),
         (Do::Call(None, acted("c1", "a1", "claim")), 10),
+        (Do::Call(None, send("main", "t0")), 10),
+        (Do::Start(start("main", "t0", "r0")), 10),
+        (claim("r0.1"), 10),
+        (
+            result("r0.1", "s0", Vec::new(), {
+                vec![hands_out("side", "b1"), tells("idle-001", "b2")]
+            }),
+            10,
+        ),
         (Do::Call(None, send("main", "t3")), 10),
         (Do::Start(start("main", "t3", "r3")), 10),
         (
@@ -642,6 +691,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (Find::Blocked(&bot), 2),
         (Find::BlockedBy(&blocker), 1),
         (Find::WithWork(&bot), 2),
+        (Find::Active(&bot), 2),
         (Find::Review, 0),
         (Find::Approved, 0),
         (Find::Acting, 0),
@@ -774,6 +824,26 @@ async fn a_main_thread_that_another_writer_outruns_never_waits_as_a_run() {
     assert_eq!(run.unwrap(), None);
     let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
     assert_eq!(main.unwrap().queue().len(), 1);
+}
+
+#[tokio::test]
+async fn two_hosts_that_make_the_same_start_both_find_their_run() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    let first = start("work", "t1", "r1");
+    let same = first.clone();
+    let both = outrun(&path, &first, move |bots| {
+        let same = same.clone();
+        Box::pin(async move {
+            assert_eq!(begin(&bots, &same, 1).await.unwrap(), Started::Run);
+        })
+    });
+    assert_eq!(both.await.unwrap(), Started::Run);
+    let another = start("work", "t1", "r2");
+    let busy = begin(&bots, &another, 2).await;
+    let busy = matches!(busy, Err(Error::Refused(Refusal::ThreadBusy)));
+    assert!(busy);
 }
 
 #[tokio::test]
@@ -914,6 +984,21 @@ async fn a_command_fails_when_what_its_caller_read_has_changed() {
     assert!(matches!(outdated, Err(Error::Outdated)), "{outdated:?}");
     let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
     assert_eq!(main.unwrap().queue()[0].block, None);
+
+    // The end of a run depends on such rows only when the Bot does something by itself.
+    for what in [Do::Start(start("main", "t1", "r1")), claim("r1.1")] {
+        act(&bots, what, 1).await.unwrap();
+    }
+    let end = |deeds| {
+        let mut end = result("r1.1", "s", Vec::new(), deeds);
+        if let Do::Report(_, _, Some(Heard::Ended { offered, .. })) = &mut end {
+            offered.basis.clone_from(&block.basis);
+        }
+        end
+    };
+    let outdated = act(&bots, end(vec![hands_out("side", "b1")]), 2).await;
+    assert!(matches!(outdated, Err(Error::Outdated)), "{outdated:?}");
+    act(&bots, end(Vec::new()), 2).await.unwrap();
 }
 
 /// Runs one turn of the thread `work` to its end.
@@ -1018,6 +1103,96 @@ async fn what_a_stopped_bot_cannot_do_waits_and_delays_nothing_else() {
         .unwrap();
     let reply = call(&bots, None, expire, now).await.unwrap();
     assert_eq!(reply, Reply::Turn(turn("a1")));
+}
+
+/// Runs one turn of the main thread to its end.
+async fn directs(
+    bots: &Bots,
+    id: &'static str,
+    attempt: &'static str,
+    deeds: Vec<Deed>,
+) -> Vec<WhyNot> {
+    let steps = [
+        Do::Call(None, send("main", id)),
+        Do::Start(start("main", id, id)),
+        claim(attempt),
+        result(attempt, "session", Vec::new(), deeds),
+    ];
+    for what in steps {
+        act(bots, what, 1).await.unwrap();
+    }
+    let end = bots.turn_end(&tenant(), &turn(id)).await.unwrap().unwrap();
+    end.refused.iter().map(|refused| refused.why).collect()
+}
+
+#[tokio::test]
+async fn the_main_thread_hands_out_work_while_few_threads_are_active() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    // Those without work do not count.
+    call(&bots, None, opens("idle"), 0).await.unwrap();
+    for number in 0..ACTIVE_THREADS_MAX - 1 {
+        let id = format!("w{number}");
+        call(&bots, None, opens(&id), 0).await.unwrap();
+        call(&bots, None, send(&id, &id), 0).await.unwrap();
+    }
+    let deeds = vec![hands_out("side", "b1"), hands_out("late", "b2")];
+    let refused = directs(&bots, "m1", "m1.1", deeds).await;
+    assert_eq!(refused, [WhyNot::TooManyThreads]);
+    let side = bots.thread(&tenant(), &thread("side")).await.unwrap();
+    assert_eq!(side.unwrap().queue()[0].turn, turn("b1"));
+    assert_eq!(bots.turn(&tenant(), &turn("b2")).await.unwrap(), None);
+
+    // A thread that ends its work makes room.
+    let (thread_id, turn_id) = (thread("w0"), turn("w0"));
+    let cancel = Intent::CancelTurn {
+        thread: thread_id,
+        turn: turn_id,
+    };
+    call(&bots, None, cancel, 1).await.unwrap();
+    let rename = Deed::Rename {
+        thread: thread("idle"),
+        title: Title::new("Later").unwrap(),
+    };
+    let deeds = vec![
+        hands_out("late", "b2"),
+        tells("late", "b3"),
+        tells("nobody", "b4"),
+        tells("main", "b5"),
+        rename,
+    ];
+    let refused = directs(&bots, "m2", "m2.1", deeds).await;
+    assert_eq!(refused, [WhyNot::NoThread, WhyNot::MainThread]);
+    let late = bots.thread(&tenant(), &thread("late")).await.unwrap();
+    assert_eq!(late.unwrap().queue().len(), 2);
+    let idle = bots.thread(&tenant(), &thread("idle")).await.unwrap();
+    assert_eq!(idle.unwrap().title().as_str(), "Later");
+}
+
+#[tokio::test]
+async fn one_effect_that_nobody_can_read_does_not_hide_the_others() {
+    let dir = TempDir::new().unwrap();
+    let (store, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    let broken = byok_store::runs::RowChange {
+        area: "bot.effect".into(),
+        key: "broken".into(),
+        body: "?".into(),
+        wake: Some(0),
+        ..Default::default()
+    };
+    let other = TenantId::new("other").unwrap();
+    byok_store::runs::write_rows(&*store, &other, Vec::new(), vec![broken])
+        .await
+        .unwrap();
+    act(&bots, standing("stop", Standing::Suspended), 1)
+        .await
+        .unwrap();
+    let effects = bots.effects(None, 9).await.unwrap();
+    assert!(effects[0].effect.is_err());
+    let stops = matches!(effects[1].effect, Ok(Effect::WithdrawWork { .. }));
+    assert!(stops, "{effects:?}");
 }
 
 #[tokio::test]
