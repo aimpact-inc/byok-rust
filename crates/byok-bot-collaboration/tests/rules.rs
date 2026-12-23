@@ -168,6 +168,16 @@ fn new_thread(bot: &Bot, routine: bool) -> Thread {
 }
 
 impl World {
+    /// Something stopped the Bot at this time.
+    fn stopped_at(&self) -> Option<u64> {
+        serde_json::to_value(&self.bot).unwrap()["stopped_at"].as_u64()
+    }
+
+    /// The owner takes a moment to let a stopped Bot work again.
+    fn now(&self) -> u64 {
+        self.stopped_at().map_or(NOW, |_| NOW + 1)
+    }
+
     fn new(bot: Bot, thread: Thread) -> Self {
         Self {
             bot,
@@ -185,52 +195,59 @@ impl World {
 
     /// Everything that can happen now, with the time at which it happens.
     fn steps(&self, bounds: Bounds) -> Vec<(u64, Step)> {
+        let now = self.now();
         let mut steps = vec![
-            (NOW, Step::Close),
-            (NOW + AUTO_CLOSE_MS, Step::CloseIdle),
-            (NOW, Step::Reopen),
-            (NOW, Step::Block),
-            (NOW, Step::Withdraw),
+            (now, Step::Close),
+            (now + AUTO_CLOSE_MS, Step::CloseIdle),
+            (now, Step::Reopen),
+            (now, Step::Block),
+            (now, Step::Withdraw),
         ];
         let standings = [Standing::Active, Standing::Suspended, Standing::Archived];
-        steps.extend(standings.map(|standing| (NOW, Step::Standing(standing))));
+        // One pause shows what stays behind, and the walk with the most runs is long enough.
+        let paused = |standing: &Standing| match standing {
+            Standing::Active => bounds.runs > 2,
+            Standing::Suspended | Standing::Archived => now > NOW,
+        };
+        let standings = standings.into_iter().filter(|standing| !paused(standing));
+        steps.extend(standings.map(|standing| (now, Step::Standing(standing))));
         if self.turns.len() < bounds.turns {
-            steps.push((NOW, Step::Trigger));
+            steps.push((now, Step::Trigger));
         }
         if self.turns.len() < bounds.turns && self.messages < MAX_MESSAGES {
-            steps.push((NOW, Step::Send(false)));
-            steps.push((NOW, Step::Send(true)));
+            steps.push((now, Step::Send(false)));
+            steps.push((now, Step::Send(true)));
         }
         if self.runs < bounds.runs {
-            steps.push((NOW, Step::Start("1", 1)));
-            steps.push((NOW, Step::Start("1", 2)));
+            steps.push((now, Step::Start("1", 1)));
+            steps.push((now, Step::Start("1", 2)));
             if self.thread.is_main() {
-                steps.push((NOW, Step::Start("no session", 1)));
+                steps.push((now, Step::Start("no session", 1)));
             }
         }
         steps.extend(
             self.turns
                 .keys()
-                .map(|turn| (NOW, Step::Cancel(turn.clone()))),
+                .map(|turn| (now, Step::Cancel(turn.clone()))),
         );
         steps.extend(
             self.turns
                 .keys()
-                .map(|turn| (NOW, Step::View(turn.clone()))),
+                .map(|turn| (now, Step::View(turn.clone()))),
         );
         if let Some(last) = self.thread.last() {
             for choice in [Choice::Close, Choice::Park, Choice::Later, Choice::Resume] {
                 let review = Step::Review(last.turn.clone(), choice);
-                steps.push((NOW + REVIEW_AFTER_MS, review));
+                steps.push((now + REVIEW_AFTER_MS, review));
             }
         }
         if self.working.is_some() {
-            steps.push((NOW, Step::Claimed));
-            steps.push((NOW, Step::Lost));
-            steps.push((NOW, Step::Succeed(true)));
-            steps.push((NOW, Step::Succeed(false)));
-            steps.push((NOW, Step::Fail));
-            steps.push((NOW, Step::Stopped));
+            steps.push((now, Step::Claimed));
+            steps.push((now, Step::Lost));
+            steps.push((now, Step::Succeed(true)));
+            steps.push((now, Step::Succeed(false)));
+            steps.push((now, Step::Fail));
+            steps.push((now, Step::Stopped));
         }
         steps
     }
@@ -389,7 +406,8 @@ impl World {
                 };
                 assert_eq!(last.reset, reset, "{step:?}");
             } else {
-                assert!(matches!(step, Step::Lost) && !stopped && !running.cancelling);
+                let went_on = self.stopped_at().is_none_or(|at| running.since > at);
+                assert!(matches!(step, Step::Lost) && went_on && !running.cancelling);
             }
         }
         let result = |world: &Self| {
@@ -402,6 +420,11 @@ impl World {
                 Row::Bot(bot) => next.bot = bot,
                 Row::Thread(thread) => next.thread = thread,
                 Row::Turn(turn) => {
+                    // A message joins no turn that the stop ends.
+                    let queue = self.thread.queue();
+                    let joined = queue.iter().find(|queued| queued.turn == turn.id);
+                    let ends = |since| self.stopped_at().is_some_and(|at| since <= at);
+                    assert!(!joined.is_some_and(|it| ends(it.since)), "{step:?}");
                     assert!(!self.ends.contains_key(&turn.id), "{step:?}");
                     next.turns.insert(turn.id.clone(), turn);
                 }
@@ -427,6 +450,12 @@ impl World {
                     };
                     next.runs += 1;
                     assert!(!stopped, "{step:?}");
+                    // Nothing from before a stop starts.
+                    let since = match self.thread.running() {
+                        Some(running) => running.since,
+                        None => self.thread.next().unwrap().since,
+                    };
+                    assert!(self.stopped_at().is_none_or(|at| since > at), "{step:?}");
                     assert_eq!(next.working.replace((run, session)), None, "{step:?}");
                 }
                 Effect::CancelRun { run } => {
@@ -482,9 +511,10 @@ impl World {
         assert_eq!(holds(workers), running.is_some() && !self.thread.is_main());
         // A run counts for its root from the time when a device took it.
         for (id, root) in &self.roots {
-            let works =
-                running.is_some_and(|running| running.root == *id && running.claimed_at.is_some());
-            assert_eq!(root.spent(NOW + 1).ms, u64::from(works), "{self:?}");
+            let claimed = running.filter(|running| running.root == *id);
+            let claimed = claimed.and_then(|running| running.claimed_at);
+            let works = claimed.map_or(0, |at| NOW + 2 - at);
+            assert_eq!(root.spent(NOW + 2).ms, works, "{self:?}");
         }
         // Each session that a device keeps has one holder, so it is released once.
         let row = serde_json::to_value(&self.thread).unwrap();
@@ -539,7 +569,7 @@ impl World {
         let blocked = |queued: &Queued| queued.block.is_some() && queued.joins_until.is_some();
         assert!(!queue.iter().any(blocked), "{self:?}");
         // Messages join only while something else keeps the thread busy.
-        if let Some(joinable) = self.thread.joinable(NOW) {
+        if let Some(joinable) = self.thread.joinable(self.now()) {
             let waits = |queued: &Queued| queued.block.is_none() && queued.turn != *joinable;
             assert!(running.is_some() || queue.iter().any(waits), "{self:?}");
         }

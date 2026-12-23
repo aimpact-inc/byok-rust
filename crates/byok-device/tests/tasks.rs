@@ -24,6 +24,7 @@ use byok_wire::v9::http::{
     MessagesSendResponse,
 };
 use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v9::offer::Instruction;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -135,7 +136,10 @@ struct Admit(Agent);
 impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         let assignment = Assignment::read(content)?;
-        if assignment.instruction == ABSENT {
+        let Instruction::Text(prompt) = assignment.instruction else {
+            panic!("the instructions here are short")
+        };
+        if prompt == ABSENT {
             return Err(Declined::Unable(Refusal {
                 reason: "no pi".into(),
                 code: Some(DeclineCode::RuntimeUnavailable),
@@ -146,8 +150,8 @@ impl Admission for Admit {
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch: place.launch(BTreeMap::new()),
-            host_approves: assignment.instruction == ASK,
-            prompt: assignment.instruction,
+            host_approves: prompt == ASK,
+            prompt,
             time_limit: assignment.time_limit,
         })
     }
@@ -559,10 +563,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     });
     let missing = "offer_capability_missing";
     for (changes, code) in [
-        (
-            json!({ "instruction": { "blobRef": blob } }),
-            "unsupported_input",
-        ),
         (
             json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
             missing,

@@ -18,17 +18,19 @@ use byok_kernel::{Executor, InstallationId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Runtime as _};
+use byok_store::blobs::put;
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::{Envelope, List, MessageType};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::server::Coordinator;
-use support::{PRODUCT, tenant};
+use support::{PRODUCT, offer_payload, submit_offer, tenant};
 use tokio::task::JoinHandle;
 
 /// Stands in for the key store of the system.
@@ -102,7 +104,7 @@ async fn run(
     let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, transport.blobs());
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = SqliteJournal::open(&place.join(transport.journal_file())).unwrap();
@@ -143,7 +145,24 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
         // The second task arrives after the first access token expired.
         for task in ["first", "second"] {
             let run = format!("{round}-{task}");
-            host.offer("a", &run, &id).await;
+            if task == "first" {
+                host.offer("a", &run, &id).await;
+            } else {
+                // Its instruction lies beside the messages.
+                let text = "Say hello, at length.";
+                let owner = tenant("a");
+                let blob = put(host.app.runs.blobs(), &owner, text.as_bytes());
+                let blob = blob.await.unwrap().to_string();
+                let mut offer = offer_payload("agent");
+                offer["instruction"] = json!({ "blobRef": {
+                    "blobId": blob,
+                    "contentHash": blob,
+                    "size": text.len(),
+                    "contentType": "text/plain",
+                } });
+                let submitted = submit_offer(&host.app, "a", &run, &id, &offer);
+                submitted.await.unwrap();
+            }
             coordinator.completed(&format!("{run}.1")).await;
             tokio::time::sleep(Duration::from_millis(2_500)).await;
         }

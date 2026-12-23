@@ -3,7 +3,8 @@
 use jiff::civil::{Date, Weekday as Day};
 use jiff::tz::{TimeZone, TimeZoneDatabase};
 use jiff::{Timestamp, ToSpan as _};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::hash::{Hash, Hasher};
 
 /// Two yearly dates can be 366 days and a change of the clocks apart.
@@ -21,16 +22,30 @@ pub struct Schedule {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fields {
+    #[serde(deserialize_with = "whole")]
     pub minute: i8,
+    #[serde(deserialize_with = "whole")]
     pub hour: i8,
     /// Not together with [`Self::day_of_month`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub days_of_week: Option<Vec<Weekday>>,
     /// Months without this day are left out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_whole",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub day_of_month: Option<i8>,
     /// Only with [`Self::day_of_month`]. Then it is once a year.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_whole",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub month: Option<i8>,
     /// The IANA name of a time zone, such as `Asia/Shanghai`.
     pub tz: String,
@@ -46,6 +61,26 @@ pub enum Weekday {
     Fri,
     Sat,
     Sun,
+}
+
+/// JSON has one kind of number, so 9.0 is the hour 9.
+fn whole<'de, D: Deserializer<'de>>(from: D) -> Result<i8, D::Error> {
+    let number = f64::deserialize(from)?;
+    // The range is checked with the other rules, and what does not fit is outside of every range.
+    if number.fract() == 0.0 && number.abs() <= f64::from(i8::MAX) {
+        Ok(number as i8)
+    } else {
+        Err(D::Error::custom("it must be a small integer"))
+    }
+}
+
+fn some_whole<'de, D: Deserializer<'de>>(from: D) -> Result<Option<i8>, D::Error> {
+    whole(from).map(Some)
+}
+
+/// A field can be left out, and `null` is no value.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(from).map(Some)
 }
 
 /// Why something is no schedule. Its text tells whoever wrote it what to change.
@@ -99,8 +134,9 @@ impl TryFrom<Fields> for Schedule {
             }
         }
         let zone = TimeZoneDatabase::bundled().get(&fields.tz);
-        // `Etc/Unknown` is a name that stands for no zone.
+        // `Etc/Unknown` and `Factory` are names that stand for no zone.
         let zone = zone.ok().filter(|zone| !zone.is_unknown());
+        let zone = zone.filter(|_| !fields.tz.eq_ignore_ascii_case("Factory"));
         let zone = zone.ok_or_else(|| Unfit::Zone(fields.tz.clone()))?;
         Ok(Self { fields, zone })
     }

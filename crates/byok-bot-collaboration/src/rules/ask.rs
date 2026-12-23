@@ -89,7 +89,10 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WhyNot {
+    /// The owner stopped the Bot before the turn ended.
     BotStopped,
+    /// The owner stopped the turn, which was done before the stop reached the device.
+    TurnStopped,
     ThreadClosed,
     /// The main thread directs the others. It does not act itself and nobody directs it.
     MainThread,
@@ -184,6 +187,16 @@ impl Asking<'_> {
         (rows, refused)
     }
 
+    /// Why the owner does not want more work to follow from the running turn.
+    pub(super) fn stopped(&self, thread: &Thread) -> Option<WhyNot> {
+        let running = thread.running()?;
+        if self.bot.has_stopped_since(running.since) {
+            Some(WhyNot::BotStopped)
+        } else {
+            running.cancelling.then_some(WhyNot::TurnStopped)
+        }
+    }
+
     fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), WhyNot> {
         if self.bot.takes_work().is_err() {
             return Err(WhyNot::BotStopped);
@@ -246,7 +259,7 @@ impl Asking<'_> {
                     rule.covers(self.owner, self.bot.id(), &action.kind, &action.target)
                 };
                 // An owner who stopped the turn wants to see what it still asks for.
-                let stopping = thread.running().is_some_and(|running| running.cancelling);
+                let stopping = self.stopped(thread).is_some();
                 let rule = self.rules.iter().find(covers).filter(|_| !stopping);
                 let step = Step::new(rule, now);
                 let row = Row::Card(card(id.clone(), digest, Proposal::Action(action)));

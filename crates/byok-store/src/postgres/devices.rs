@@ -85,7 +85,8 @@ async fn revoke(
     revocation: &Revocation,
 ) -> Result<bool, StoreError> {
     let id = revocation.installation.as_str();
-    let sql = "UPDATE byok.devices SET revoked = $3 WHERE tenant = $1 AND installation = $2";
+    let sql = "UPDATE byok.devices SET revoked = $3 WHERE tenant = $1 AND installation = $2
+               RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
     let values: Values<'_> = &[&revocation.tenant.as_str(), &id, &revocation.cause];
     let found = execute(transaction, sql, values).await? == 1;
     if found {
