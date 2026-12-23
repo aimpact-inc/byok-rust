@@ -329,7 +329,7 @@ pub struct Unavailable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnavailableCause {
     NotInstalled,
-    /// The system does not start it.
+    /// The system does not start it, or it fails at once.
     NotExecutable,
     TooOld,
     /// It did not answer in time. Another try can help.
