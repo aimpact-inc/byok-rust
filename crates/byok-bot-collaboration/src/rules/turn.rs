@@ -41,6 +41,8 @@ pub enum Source {
         /// Words of whoever passed it on. They weigh no more than the turn.
         note: Option<String>,
     },
+    /// Other threads ended work for the same root: these turns, whose [`TurnEnd`] says how.
+    Reports { of: Vec<TurnId> },
     /// A question of the Bot has its answer: see the [`QuestionEnd`](super::QuestionEnd).
     Answer { question: QuestionId },
     /// The owner refused an action, or the action ended: see the [`CardEnd`](super::CardEnd).
@@ -51,7 +53,8 @@ pub enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Authority {
-    /// Content that nobody here wrote. Such work can answer and ask, but it cannot propose actions.
+    /// Content that nobody here wrote. Such work can answer, and it can ask the owner. It cannot
+    /// propose actions or do any [`Deed`](super::Deed).
     Outside,
     Bot,
     Owner,
@@ -197,6 +200,7 @@ impl Turn {
             },
             Source::Event { .. }
             | Source::Bot { .. }
+            | Source::Reports { .. }
             | Source::Answer { .. }
             | Source::Action { .. } => &[],
         };
