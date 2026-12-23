@@ -86,7 +86,7 @@ impl From<NotKept> for Unapplied {
         match error {
             NotKept::Refused(refusal) => refusal.into(),
             NotKept::IdReused => Self::Rejected(RefusalReason::StateConflict),
-            NotKept::TooMany => Self::Rejected(RefusalReason::LimitExceeded),
+            NotKept::TooMuch => Self::Rejected(RefusalReason::LimitExceeded),
             // Also for a blob that another device made.
             NotKept::Blob(_) => Self::Rejected(RefusalReason::NotPermitted),
             NotKept::Store(error) => Self::Stopped(internal(error)),
