@@ -673,6 +673,55 @@ async fn a_device_that_lost_the_introduction_gets_it_again() {
     }
 }
 
+#[tokio::test]
+async fn an_offer_with_old_instructions_goes_out_again_with_the_new_ones() {
+    let mut stage = Stage::new().await;
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    let open = json!({"open_thread": [{
+        "localId": "a", "title": "Work", "request": "the work", "provider": "fast", "reason": "x",
+    }]});
+    stage.complete(&main, "ok", "s1", Some(open)).await;
+    let mut old = stage.offer().await;
+    let named = |offer: &Offered| {
+        let agent = &offer.offer.terms().agent_ref;
+        agent.profile_revision.as_str().to_owned()
+    };
+    // The device has not looked at it yet, and gets the new ones for another thread.
+    for (instructions, comes_again) in [("Be long.", true), ("Be kind.", false)] {
+        let profile = Profile {
+            bot: BotId::new("bot").unwrap(),
+            owner: owner(),
+            name: "Ada".into(),
+            instructions: instructions.into(),
+        };
+        let host = stage.host();
+        let described = host.describe(&tenant(), &owner(), &profile).await;
+        described.unwrap();
+        let turn = stage.say("and?").await;
+        let other = stage.offer().await;
+        assert_ne!(named(&other), named(&old));
+        stage.complete(&other, "good", "s2", None).await;
+        assert!(is_success(stage.ending(&turn).await));
+
+        let report = Report::Declined {
+            reason: "old".into(),
+            retryable: false,
+        };
+        let said = json!({"reason": "old", "retryable": false});
+        stage
+            .settle(&old, report, MessageType::TaskDecline, said)
+            .await;
+        let mut offers = stage.offers().await;
+        assert_eq!(offers.len(), usize::from(comes_again));
+        if let Some(again) = offers.pop() {
+            assert_eq!(named(&again), named(&other));
+            assert_eq!(again.text(), old.text());
+            old = again;
+        }
+    }
+}
+
 async fn starts_again(said: Value) {
     let mut stage = Stage::new().await;
     stage.say("one").await;
