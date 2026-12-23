@@ -163,7 +163,7 @@ async fn session(
     let launch = match frames.recv().await.transpose()? {
         // The device only wanted to know what this program can run.
         None => return Ok(()),
-        Some(ToWorker::Launch(launch)) => launch,
+        Some(ToWorker::Launch(launch)) => *launch,
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -184,6 +184,7 @@ async fn session(
             env: std::env::vars_os().collect(),
             executable: launch.executable.map(Into::into),
             model: launch.model,
+            provider: launch.provider,
             resume: launch.resume,
             provider_key,
             mcp_servers: launch.mcp_servers,

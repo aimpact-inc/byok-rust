@@ -29,6 +29,9 @@ pub struct Descriptor {
     pub tool_gate: bool,
     /// The runtime takes its provider key from byok and not from its own login.
     pub provider_key: bool,
+    /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
+    /// its own.
+    pub provider: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -41,12 +44,52 @@ pub struct Launch {
     /// inherits from the user.
     pub env: BTreeMap<OsString, OsString>,
     pub executable: Option<PathBuf>,
+    /// A model of the agent's own configuration. A [`Provider`] names its model itself.
     pub model: Option<String>,
+    pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
+}
+
+/// A model service for a runtime that has no configuration of its own. The key takes another way, so
+/// this may be written to a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provider {
+    pub protocol: Protocol,
+    /// What stands before the path of the protocol, such as `https://api.openai.com/v1` or
+    /// `https://api.anthropic.com`.
+    pub base_url: String,
+    pub model: String,
+    /// How many tokens a request and its answer may have together.
+    pub context_tokens: u64,
+    /// How many tokens an answer may have.
+    pub output_tokens: u64,
+    /// [`CacheRetention::Short`] when it is not given.
+    pub cache_retention: Option<CacheRetention>,
+}
+
+/// How long the service is asked to keep the start of a request, so that the next one costs less.
+/// Some services do it unasked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheRetention {
+    /// For work that goes on without a pause.
+    Short,
+    /// For a person who reads and answers in between. It can cost more to write.
+    Long,
+    /// Not at all.
+    Off,
+}
+
+/// How a model service is spoken to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    OpenAiChat,
+    OpenAiResponses,
+    AnthropicMessages,
+    GoogleGenerativeAi,
 }
 
 /// The native session of a runtime. It never leaves the device.
@@ -216,6 +259,12 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             launch.provider_key.is_some(),
             can.provider_key,
             "provider_key",
+        ),
+        (launch.provider.is_some(), can.provider, "provider"),
+        (
+            launch.model.is_some() && launch.provider.is_some(),
+            false,
+            "model",
         ),
     ] {
         if requested && !supported {

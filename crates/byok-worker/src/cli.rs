@@ -107,6 +107,7 @@ impl Agent {
             // An agent runs some of its tools without asking.
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
+            provider: false,
         }
     }
 

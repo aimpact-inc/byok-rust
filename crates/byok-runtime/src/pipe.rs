@@ -15,7 +15,8 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, McpServer, ProviderKey, SessionRef, ToolCall, Verdict,
+    ControlError, Descriptor, Event, McpServer, Provider, ProviderKey, SessionRef, ToolCall,
+    Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -54,7 +55,7 @@ impl Hello {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToWorker {
-    Launch(Launch),
+    Launch(Box<Launch>),
     Key(#[serde(with = "key")] ProviderKey),
     Call {
         id: u64,
@@ -102,6 +103,7 @@ pub struct Launch {
     pub scratch: OsString,
     pub executable: Option<OsString>,
     pub model: Option<String>,
+    pub provider: Option<Provider>,
     pub resume: Option<SessionRef>,
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,

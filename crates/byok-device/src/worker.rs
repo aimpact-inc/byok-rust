@@ -196,7 +196,8 @@ impl Worker {
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
-        let frames = std::iter::once(ToWorker::Launch(launch)).chain(key.map(ToWorker::Key));
+        let frames =
+            std::iter::once(ToWorker::Launch(Box::new(launch))).chain(key.map(ToWorker::Key));
         for frame in frames {
             pipe::write(&mut self.stdin, &frame).await.map_err(failed)?;
         }
@@ -234,6 +235,7 @@ impl Runtime for WorkerRuntime {
             mut env,
             executable,
             model,
+            provider,
             resume,
             provider_key,
             mcp_servers,
@@ -251,6 +253,7 @@ impl Runtime for WorkerRuntime {
             scratch: scratch.into(),
             executable: executable.map(Into::into),
             model,
+            provider,
             resume,
             mcp_servers,
             tool_gate: tool_gate.is_some(),

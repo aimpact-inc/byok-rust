@@ -48,6 +48,7 @@ impl Stage {
             env: self.env(),
             executable: None,
             model: None,
+            provider: None,
             resume: None,
             provider_key: None,
             mcp_servers: Vec::new(),

@@ -542,7 +542,7 @@ impl RawWorker {
             tool_gate,
             provider_key,
         };
-        self.write(&ToWorker::Launch(launch)).await;
+        self.write(&ToWorker::Launch(Box::new(launch))).await;
         if provider_key {
             let key = ToWorker::Key(ProviderKey::new(MARKER.into()));
             assert!(!format!("{key:?}").contains(MARKER));
