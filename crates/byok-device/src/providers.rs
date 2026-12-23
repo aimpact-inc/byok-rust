@@ -8,10 +8,14 @@
 //!
 //! - [`Providers::put`] writes the file and then the entry. Dead between the two: the profile is
 //!   what it was, and one revision is never used.
-//! - [`Providers::remove`] deletes the entry and then its name. Dead between the two: the profile
-//!   is gone, and its name waits for the next [`Providers::put`].
+//! - [`Providers::remove`] marks the name, deletes the entry and then the name. Dead in between: the
+//!   mark says that the next call finishes this, although the entry may be gone already.
 //!
 //! The other order would leave a key that nobody finds again.
+//!
+//! One root can be used with several key stores in turn, such as the one of the desktop and a file.
+//! They do not know of each other, so the file counts how many of them may have the entry, and its
+//! name stays until the last one is gone.
 
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
@@ -23,7 +27,7 @@ use byok_wire::v9::common::{ContentHash, ProviderProfileRevision};
 use byok_wire::v9::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::io::{self, Read as _};
 use std::net::IpAddr;
@@ -169,9 +173,12 @@ impl Providers {
         check_address(&provider.base_url)?;
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
-        let previous = match self.read(&index, profile_ref.as_str()) {
-            Err(ProviderError::Entry(_)) if !matches!(key, KeyChange::Keep) => None,
-            previous => previous?,
+        let (is_here, previous) = match self.read(&index, profile_ref.as_str()) {
+            Err(ProviderError::Entry(_)) if !matches!(key, KeyChange::Keep) => (true, None),
+            previous => {
+                let previous = previous?;
+                (previous.is_some(), previous)
+            }
         };
         let (needs_key, key) = match key {
             KeyChange::Set(key) => (true, Some(checked(&key)?)),
@@ -208,27 +215,54 @@ impl Providers {
         if bytes.len() > MAX_SECRET_BYTES {
             return Err(ProviderError::TooLong);
         }
-        let name = index.name_or_new(profile_ref.as_str())?;
-        if is_changed {
+        let slot = index.slot_or_new(profile_ref.as_str())?;
+        let name = slot.name();
+        let is_marked = std::mem::take(&mut slot.is_going);
+        if !is_here && !is_marked {
+            slot.stores += 1;
+        }
+        if is_changed || is_marked {
             index.write(&directory, seen)?;
         }
         self.secrets.write(&name, &bytes)?;
         Ok(profile)
     }
 
+    /// `true` when a profile of this name was also put with another key store. That one is as it was,
+    /// so whoever opens it gets another key. Also after a [`Providers::put`] that died.
+    pub fn may_be_elsewhere(&self, profile_ref: &ProviderProfileRef) -> Result<bool> {
+        let (index, _) = Index::read(&self.directory())?;
+        let slot = index.entries.get(profile_ref.as_str());
+        Ok(slot.is_some_and(|slot| slot.stores > 1))
+    }
+
     /// `false` when the key store of this value has no such profile. Its name stays then, because
-    /// another key store may have it. After an error it may be gone or not.
+    /// another key store may have it. After an error it may be gone or not, and the next call with
+    /// the same key store finishes this.
     pub fn remove(&self, profile_ref: &ProviderProfileRef) -> Result<bool> {
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
-        let Some(name) = index.name(profile_ref.as_str()) else {
+        let Some(slot) = index.entries.get_mut(profile_ref.as_str()) else {
             return Ok(false);
         };
-        if self.secrets.read(&name)?.map(Zeroizing::new).is_none() {
+        let name = slot.name();
+        let is_here = self.secrets.read(&name)?.map(Zeroizing::new).is_some();
+        if !is_here && !slot.is_going {
             return Ok(false);
         }
-        self.secrets.delete(&name)?;
-        index.entries.remove(profile_ref.as_str());
+        if !slot.is_going {
+            slot.is_going = true;
+            index.write(&directory, seen)?;
+        }
+        if is_here {
+            self.secrets.delete(&name)?;
+        }
+        let (mut index, seen) = Index::read(&directory)?;
+        if let Some(slot) = index.entries.get_mut(profile_ref.as_str()) {
+            slot.is_going = false;
+            slot.stores = slot.stores.saturating_sub(1);
+        }
+        index.entries.retain(|_, slot| slot.stores > 0);
         index.write(&directory, seen)?;
         Ok(true)
     }
@@ -285,10 +319,10 @@ impl Providers {
     }
 
     fn read(&self, index: &Index, profile_ref: &str) -> Result<Option<Entry>> {
-        let Some(name) = index.name(profile_ref) else {
+        let Some(slot) = index.entries.get(profile_ref) else {
             return Ok(None);
         };
-        let Some(bytes) = self.secrets.read(&name)?.map(Zeroizing::new) else {
+        let Some(bytes) = self.secrets.read(&slot.name())?.map(Zeroizing::new) else {
             return Ok(None);
         };
         // The error of the parser could quote the entry.
@@ -364,9 +398,25 @@ struct Index {
     /// The highest one that a profile of this root ever got. It outlives the profile: one that
     /// comes back under the same ref must not repeat a revision that a Host has seen.
     last_revision: u64,
-    /// The random part of the name of an entry, by ref. Random, because the roots of one machine
-    /// share a key store.
-    entries: BTreeMap<String, String>,
+    /// By ref.
+    entries: BTreeMap<String, Slot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Slot {
+    /// A part of the name of the entry, because the roots of one machine share a key store.
+    random: String,
+    /// How many key stores may have the entry.
+    stores: u32,
+    /// Somebody began to remove the entry from one of them.
+    is_going: bool,
+}
+
+impl Slot {
+    fn name(&self) -> String {
+        format!("byok-provider-{}", self.random)
+    }
 }
 
 impl Index {
@@ -396,19 +446,19 @@ impl Index {
             })
     }
 
-    fn name(&self, profile_ref: &str) -> Option<String> {
-        let random = self.entries.get(profile_ref)?;
-        Some(format!("byok-provider-{random}"))
-    }
-
-    fn name_or_new(&mut self, profile_ref: &str) -> Result<String> {
-        if !self.entries.contains_key(profile_ref) {
-            let mut random = [0; 16];
-            getrandom::fill(&mut random).map_err(|_| ProviderError::Random)?;
-            let random = format!("{:032x}", u128::from_be_bytes(random));
-            self.entries.insert(profile_ref.to_owned(), random);
-        }
-        Ok(self.name(profile_ref).expect("the ref has a name now"))
+    fn slot_or_new(&mut self, profile_ref: &str) -> Result<&mut Slot> {
+        Ok(match self.entries.entry(profile_ref.to_owned()) {
+            btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            btree_map::Entry::Vacant(free) => {
+                let mut random = [0; 16];
+                getrandom::fill(&mut random).map_err(|_| ProviderError::Random)?;
+                free.insert(Slot {
+                    random: format!("{:032x}", u128::from_be_bytes(random)),
+                    stores: 0,
+                    is_going: false,
+                })
+            }
+        })
     }
 }
 

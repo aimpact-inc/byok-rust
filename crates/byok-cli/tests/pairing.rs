@@ -44,12 +44,12 @@ impl Machine {
         run(self.command().args(arguments), input).await
     }
 
-    async fn with_another_store(&self, arguments: &[&str]) -> Said {
+    async fn with_another_store(&self, arguments: &[&str], input: &str) -> Said {
         let elsewhere = self.path("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
         let mut command = self.command();
         command.args(arguments).env("BYOK_TEST_KEYS", elsewhere);
-        run(&mut command, "").await
+        run(&mut command, input).await
     }
 
     async fn pair(&self, host: &str, code: &str) -> Said {
@@ -123,7 +123,7 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert_eq!(machine.byok(&["status"], "").await.text, status.text);
 
     // Another key store does not have it, and must not say that it is gone.
-    assert_eq!(machine.with_another_store(&["unpair"]).await.exit, 3);
+    assert_eq!(machine.with_another_store(&["unpair"], "").await.exit, 3);
     assert_eq!(machine.byok(&["status"], "").await.exit, 0);
 
     assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
@@ -168,21 +168,18 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
 async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     const KEY: &str = "sk-test-1111";
     let machine = Machine::new();
+    let arguments = [
+        ["provider", "set"],
+        ["mine", "--protocol"],
+        ["anthropic-messages", "--model"],
+        ["test-model", "--context-tokens"],
+        ["100000", "--output-tokens"],
+        ["1000", "--url"],
+    ];
+    let arguments = arguments.concat();
     let set = async |url: &str, more: &[&str], input: &str| {
-        let service = [
-            "provider",
-            "set",
-            "mine",
-            "--url",
-            url,
-            "--model",
-            "test-model",
-        ];
-        let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
-        let protocol = ["--protocol", "anthropic-messages"];
-        machine
-            .byok(&[&service[..], &limits, &protocol, more].concat(), input)
-            .await
+        let arguments = [&arguments[..], &[url], more].concat();
+        machine.byok(&arguments, input).await
     };
     let service = "https://api.example";
     let missing = set(service, &[], "").await;
@@ -200,11 +197,23 @@ async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     assert_eq!(moved.exit, 2, "{}", moved.text);
     let kept = set(service, &["--keep-key"], "").await;
     assert_eq!(kept.exit, 0, "{}", kept.text);
+    assert!(!kept.text.contains("another key store"), "{}", kept.text);
     assert!(machine.stored()[0].contains(KEY));
 
     let remove = ["provider", "remove", "mine"];
-    let absent = machine.with_another_store(&remove).await;
+    let absent = machine.with_another_store(&remove, "").await;
     assert_eq!(absent.exit, 1, "{}", absent.text);
+    // What another key store gets and loses again changes nothing here, and `set` says so.
+    let here = machine.byok(&["provider", "list"], "").await;
+    let other = [&arguments[..], &[service]].concat();
+    let other = machine.with_another_store(&other, "sk-test-2222").await;
+    assert_eq!(other.exit, 0, "{}", other.text);
+    assert!(other.text.contains("another key store"), "{}", other.text);
+    let removed = machine.with_another_store(&remove, "").await;
+    assert_eq!(removed.exit, 0, "{}", removed.text);
+    let left = machine.byok(&["provider", "list"], "").await;
+    assert_eq!(left.text, here.text);
+    assert!(machine.stored()[0].contains(KEY));
     let removed = machine.byok(&remove, "").await;
     assert_eq!(removed.exit, 0, "{}", removed.text);
     assert_eq!(machine.stored(), Vec::<String>::new());

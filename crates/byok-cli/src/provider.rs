@@ -1,7 +1,7 @@
 //! `byok provider`: the model services of an agent that has no configuration of its own.
 
-use crate::failure::{Exit, Failure};
-use crate::{has_root, secret};
+use crate::failure::{ANOTHER_STORE, Exit, Failure};
+use crate::{has_root, say, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
@@ -137,6 +137,17 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
         ))
     };
     let profile = providers.put(&name, provider, &capabilities, key)?;
+    if providers.may_be_elsewhere(&name)? {
+        let mut note = format!(
+            "another key store may still hold a profile `{}` with its old key, and this command \
+             did not change that one",
+            name.as_str()
+        );
+        if let Some(hint) = ANOTHER_STORE {
+            note = format!("{note}. {hint}");
+        }
+        say(note);
+    }
     Ok(describe(&profile))
 }
 
