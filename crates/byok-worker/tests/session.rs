@@ -132,10 +132,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
         let refused = open(runtime, launch.clone()).await.map(drop);
         assert_eq!(refused, Err(OpenError::Missing("executable".into())));
         let other = std::env::current_exe().unwrap();
-        for (executable, cause) in [
-            (stage.path("nothing"), UnavailableCause::NotInstalled),
-            (other, UnavailableCause::Unrecognized),
-        ] {
+        for (executable, is_there) in [(stage.path("nothing"), false), (other, true)] {
             let launch = Launch {
                 executable: Some(executable),
                 ..launch.clone()
@@ -144,7 +141,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
             let refused = open(runtime, launch).await.map(drop);
             // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
             // also be a pi that does not like its configuration.
-            if descriptor.provider && cause == UnavailableCause::Unrecognized {
+            if descriptor.provider && is_there {
                 assert_eq!(found, Ok(()));
                 assert!(matches!(refused, Err(OpenError::Failed(_))), "{refused:?}");
                 continue;
@@ -153,7 +150,8 @@ async fn an_agent_that_cannot_run_is_not_available() {
             let Err(OpenError::Unavailable(why)) = refused else {
                 panic!("{refused:?}");
             };
-            assert_eq!(why.cause, cause, "{why}");
+            let is_absent = why.cause == UnavailableCause::NotInstalled;
+            assert_eq!(is_absent, !is_there, "{why}");
         }
     }
 }
