@@ -321,7 +321,9 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "byok-device",
  "byok-kernel",
+ "byok-platform",
  "byok-store",
  "byok-wire",
  "bytes",
