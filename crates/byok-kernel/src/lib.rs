@@ -8,6 +8,7 @@
 pub mod attempt;
 pub mod device;
 mod ids;
+pub mod retention;
 pub mod run;
 
 pub use ids::{
