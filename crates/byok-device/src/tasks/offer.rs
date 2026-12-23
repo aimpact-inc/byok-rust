@@ -27,6 +27,7 @@ pub struct Assignment {
     pub time_limit: Option<Duration>,
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
+    /// Whoever admits the task must have every one, or decline.
     pub toolsets: Vec<ToolsetId>,
 }
 

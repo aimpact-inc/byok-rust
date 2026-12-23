@@ -9,6 +9,7 @@
 //! | From the Host | Answer |
 //! | --- | --- |
 //! | An offer that asks for something else than [`Assignment`] has | `task.decline` with a code, never retryable |
+//! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, because the reason would have to be sealed |
 //! | Every other sealed offer | `sealed_key_unavailable` |
 //! | An offer that breaks a rule of the wire | `invalid_request` |

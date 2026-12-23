@@ -592,7 +592,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             missing,
         ),
         (json!({ "homeAccess": "memory-reader" }), missing),
-        (json!({ "requiredToolsets": ["mail"] }), missing),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "egressPolicy": policy, "messageEgress": message }),
