@@ -1,7 +1,7 @@
 //! `POST /byok/messages`: what an installation reports.
 //!
-//! Every entry gets its own outcome. The kernel recognizes a repeated report, so the client can
-//! send a batch again whose answer it lost.
+//! Every entry gets its own outcome. The client sends a batch again when it lost the answer. The
+//! kernel recognizes a repeated report or refuses it, and neither changes anything.
 
 use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};

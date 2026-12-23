@@ -66,29 +66,30 @@ async fn a_device_gets_its_task_and_reports_the_terminal() {
     );
     assert_eq!(offer["payload"], support::offer_payload("agent"));
 
-    let batch = [
-        hello(1, &device),
+    let (_, body) = host.report(&device, &[hello(1, &device)]).await;
+    assert_eq!(
+        (&body["accepted"], &body["rejected"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(body["ingress"]["activityMaxEvents"], 50);
+    let complete = complete(4, "task-1");
+    let reports = [
         claim(2, "task-1", &device),
         started(3, "task-1"),
-        complete(4, "task-1"),
+        complete.clone(),
     ];
-    for expected in ["accepted", "duplicate"] {
-        let (status, body) = host.report(&device, &batch).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            (&body["accepted"], &body["rejected"]),
-            (&json!(4), &json!(0))
-        );
-        assert_eq!(body["ingress"]["activityMaxEvents"], 50);
-        for (sent, outcome) in batch
-            .iter()
-            .zip(body["outcomes"].as_array().unwrap())
-            .skip(1)
-        {
-            assert_eq!(*outcome, json!({ "id": sent["id"], "outcome": expected }));
+    for report in &reports {
+        // The client sends a report again when it lost the answer.
+        for expected in ["accepted", "duplicate"] {
+            let (_, body) = host.report(&device, std::slice::from_ref(report)).await;
+            let outcome = json!({ "id": report["id"], "outcome": expected });
+            assert_eq!(
+                (&body["accepted"], &body["outcomes"]),
+                (&json!(1), &json!([outcome]))
+            );
         }
     }
-    let content = batch[3]["payload"].to_string();
+    let content = complete["payload"].to_string();
     let kept = host.contents.kept.lock().unwrap().clone();
     assert_eq!(kept[0].1, content);
     let digest = kept[0].0.as_str().to_owned();

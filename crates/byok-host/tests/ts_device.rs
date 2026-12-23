@@ -153,5 +153,5 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     }
     println!("{:#?}", log.lock().unwrap());
     assert!(ended.unwrap().unwrap().success());
-    assert!(last.contains("halted"), "{last}");
+    assert!(last.contains(r#""reason":"device_revoked""#), "{last}");
 }
