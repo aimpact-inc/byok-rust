@@ -222,7 +222,7 @@ async fn play(
     let runtimes = Runtimes::new(candidates.collect(), providers);
     let admission = Arc::new(Admit {
         stage: stage.0.clone(),
-        admission: TaskAdmission::new(runtimes, env, false),
+        admission: TaskAdmission::new(runtimes, env, false, transport.blobs()),
         is_free,
     });
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));
