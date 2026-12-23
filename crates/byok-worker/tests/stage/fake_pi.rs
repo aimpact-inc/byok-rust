@@ -87,7 +87,9 @@ impl Pi {
             "get_state" => json!({"turnId": self.turn, "pendingOperations": self.pending}),
             "configure_external_tools" => {
                 let tools = frame["tools"].as_array().unwrap().iter();
-                json!({"activeTools": tools.map(|tool| tool["name"].clone()).collect::<Value>()})
+                let mut names: Vec<_> = tools.map(|tool| tool["name"].as_str().unwrap()).collect();
+                names.sort_unstable();
+                json!({"activeTools": names})
             }
             "prompt" => {
                 self.turns += 1;
@@ -152,6 +154,11 @@ impl Pi {
             "ask" => {
                 self.open = 1;
                 request("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
+            }
+            "use" => {
+                let (tool, arguments) = rest.split_once(' ').unwrap();
+                self.open = 1;
+                request("0", tool, &serde_json::from_str(arguments).unwrap());
             }
             "look" => {
                 self.open = rest.parse().unwrap();
