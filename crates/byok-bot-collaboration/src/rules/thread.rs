@@ -5,7 +5,7 @@
 //! [`Thread::status`] need this one row, however long the conversation is.
 
 use super::card::{CardEnd, Lost, NotRun, Step, stop};
-use super::turn::{Ending, Failure, Quota, TurnEnd};
+use super::turn::{Authority, Ending, Failure, Quota, Source, Turn, TurnEnd};
 use super::{
     ASKS_MAX, Ask, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
 };
@@ -34,6 +34,8 @@ pub struct Thread {
     /// The key of the model that the thread works with. The first run sets it when it is absent.
     /// The main thread has none: it uses the model that the owner chose for coordinating.
     provider: Option<String>,
+    /// Why the Bot chose that model. Absent when it did not.
+    provider_reason: Option<String>,
     /// The account of the last run. The Host stays with it while it can take work, because another
     /// one cannot continue the session or use the cache of the vendor.
     account: Option<Account>,
@@ -94,7 +96,7 @@ pub struct Queued {
 pub enum Lane {
     /// The owner waits for it.
     Foreground,
-    /// Nobody waits for it: a schedule or an event started it.
+    /// Nobody waits for it: a schedule or an event started it, or the main thread handed it out.
     Background,
 }
 
@@ -341,6 +343,7 @@ impl Thread {
             created_at: now,
             turns: 0,
             provider,
+            provider_reason: None,
             account: None,
             state: State::Open(Open {
                 queue: Vec::new(),
@@ -372,6 +375,10 @@ impl Thread {
 
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
+    }
+
+    pub fn provider_reason(&self) -> Option<&str> {
+        self.provider_reason.as_deref()
     }
 
     pub fn account(&self) -> Option<&Account> {
@@ -530,6 +537,23 @@ impl Thread {
         }
     }
 
+    /// Another thread than the main one works, waits for something, or needs the owner. A store
+    /// counts these threads for each Bot, so nothing but the row decides it. The quota of now is
+    /// not in the row: a thread without work is not active when its model has none, and one whose
+    /// last turn failed for want of it is active until its next turn, even when it is back.
+    pub fn is_active(&self) -> bool {
+        if self.is_main() {
+            return false;
+        }
+        match self.status(&Live::default()) {
+            Status::NeedsYou(_)
+            | Status::Working { .. }
+            | Status::Acting { .. }
+            | Status::Waiting { .. } => true,
+            Status::Resolved { .. } | Status::ReadyForReview { .. } | Status::Idle(_) => false,
+        }
+    }
+
     /// The main thread has a result that the owner has not seen.
     pub fn unread(&self) -> bool {
         self.is_main() && self.last.as_ref().is_some_and(Last::is_unseen_result)
@@ -630,8 +654,41 @@ impl Thread {
         Ok(())
     }
 
+    /// Queues a new turn in its place.
+    pub(super) fn add(&mut self, new: New, now: u64) -> Result<Turn, Refusal> {
+        let ordinal = self.enqueue(Queued {
+            turn: new.id.clone(),
+            root: new.root.clone(),
+            since: now,
+            lane: new.lane,
+            joins_until: new.joins_until,
+            block: None,
+        })?;
+        Ok(Turn {
+            id: new.id,
+            thread: self.id.clone(),
+            root: new.root,
+            ordinal,
+            authority: new.authority,
+            source: new.source,
+        })
+    }
+
+    /// Lets another model do the work from the next turn on. What waited for the old one can
+    /// start again.
+    pub(super) fn retarget(&mut self, provider: String, reason: String) {
+        self.provider = Some(provider);
+        self.provider_reason = Some(reason);
+        if let State::Open(open) = &mut self.state {
+            // A turn of the owner can wait in front of the blocked one.
+            for queued in &mut open.queue {
+                queued.block = None;
+            }
+        }
+    }
+
     /// Puts a turn in its place and returns its position in the thread's history.
-    pub(super) fn enqueue(&mut self, queued: Queued) -> Result<u64, Refusal> {
+    fn enqueue(&mut self, queued: Queued) -> Result<u64, Refusal> {
         let open = self.open()?;
         if !open.has_room() {
             return Err(Refusal::QueueFull);
@@ -702,13 +759,17 @@ impl Thread {
         }
     }
 
-    /// Drops the occurrence of a routine that still waits. A newer one takes its place.
+    /// Drops the occurrence of a routine that still waits. A newer one takes its place. Work that
+    /// another turn handed over stays: it is charged to the root of that turn, and an occurrence
+    /// is its own root.
     pub(super) fn supersede(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
         if !matches!(self.origin, Origin::Routine) {
             return Ok(Vec::new());
         }
         let queue = &mut self.open()?.queue;
-        let old = queue.extract_if(.., |queued| queued.lane == Lane::Background);
+        let old = queue.extract_if(.., |queued| {
+            queued.lane == Lane::Background && queued.root == queued.turn
+        });
         Ok(old
             .map(|queued| end(queued.turn, Ending::Superseded, now))
             .collect())
@@ -1072,6 +1133,16 @@ impl Thread {
         });
         self.rest(now);
     }
+}
+
+/// A turn that is not in the thread yet.
+pub(super) struct New {
+    pub id: TurnId,
+    pub root: TurnId,
+    pub lane: Lane,
+    pub authority: Authority,
+    pub source: Source,
+    pub joins_until: Option<u64>,
 }
 
 impl Open {

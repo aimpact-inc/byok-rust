@@ -3,7 +3,8 @@
 //! [`apply`] is the only way to change a run or an attempt of one; [`submit`], [`execute`] and
 //! [`report`] name its three steps. Each step commits once: the attempt that changed, its run, the
 //! queue, the attempt that starts next and the messages of both. All runs of a queue share its
-//! revision. A [`Join`] puts the rows of another aggregate into the same commit.
+//! revision. A [`Join`] puts the rows of another aggregate into the same commit, and [`write_rows`]
+//! writes them when no run changes.
 
 use crate::devices::DeviceStore;
 use crate::{Applied, AttemptStore, StoreError, Versioned};
@@ -70,7 +71,7 @@ impl RunChange {
 
 /// A row of another aggregate, such as a turn of a Bot. No store reads the body. Rows are never
 /// removed, because a row that came back would repeat its revisions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowChange {
     /// The name of the extension that owns the row.
     pub area: String,
@@ -78,18 +79,46 @@ pub struct RowChange {
     /// The revision that the body was computed from. `None` creates the row.
     pub expected: Option<u64>,
     pub body: String,
+    /// Where [`RunStore::places`] finds the row from now on. No two are equal.
+    pub places: Vec<Place>,
+    /// When [`RunStore::waking_rows`] finds the row from now on.
+    pub wake: Option<u64>,
+}
+
+/// One entry of an index that the owner of an area keeps over its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub index: String,
+    /// The entries of one group are in the order of `at`, then of the key of their row.
+    pub group: String,
+    pub at: u64,
+}
+
+/// A row that a decision read and does not write, although it depends on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowCheck {
+    pub area: String,
+    pub key: String,
+    /// The revision that the decision read.
+    pub revision: u64,
 }
 
 /// What one transaction writes: the changes of runs in this order, then the rows.
 #[derive(Clone, Debug)]
 pub struct Commit {
     runs: Vec<RunChange>,
+    checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
 }
 
 impl Commit {
     pub fn runs(&self) -> &[RunChange] {
         &self.runs
+    }
+
+    /// Rows that must be unchanged. None of them is also written.
+    pub fn checks(&self) -> &[RowCheck] {
+        &self.checks
     }
 
     pub fn rows(&self) -> &[RowChange] {
@@ -100,6 +129,8 @@ impl Commit {
 /// What another aggregate adds to the commit of a step.
 #[derive(Clone, Debug, Default)]
 pub struct Joined {
+    /// Rows that must be unchanged. None of them is in `rows`.
+    pub checks: Vec<RowCheck>,
     pub rows: Vec<RowChange>,
     /// New runs with their content. One for an installation that is not registered fails the whole
     /// step.
@@ -145,6 +176,14 @@ pub struct Due {
     pub run: RunId,
 }
 
+/// A row whose [`RowChange::wake`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakingRow {
+    pub at: u64,
+    pub tenant: TenantId,
+    pub key: String,
+}
+
 /// Ends when an installation may have news. See [`RunStore::listen`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -173,8 +212,9 @@ pub trait RunStore: AttemptStore + DeviceStore {
 
     /// Writes everything in one durable transaction, or fails and writes nothing. Returns
     /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
-    /// run, an attempt or a row that it creates exists. A later change of a queue expects the
-    /// revision that an earlier one of the same commit makes. A new run for an installation that
+    /// run, an attempt or a row that it creates exists. A row of [`Commit::checks`] keeps its
+    /// revision until the transaction ends. A later change of a queue expects the revision that an
+    /// earlier one of the same commit makes. A new run for an installation that
     /// [`DeviceStore::device`] does not find in this tenant is [`StoreError::NotRegistered`].
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError>;
 
@@ -185,6 +225,27 @@ pub trait RunStore: AttemptStore + DeviceStore {
         area: &str,
         key: &str,
     ) -> Result<Option<Versioned<String>>, StoreError>;
+
+    /// The keys of the rows in one group of an index with their [`Place::at`], in order, without
+    /// those up to `after`.
+    async fn places(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        index: &str,
+        group: &str,
+        after: Option<&(u64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, String)>, StoreError>;
+
+    /// Rows of all tenants whose time is not after `until`, in order, without those up to `after`.
+    async fn waking_rows(
+        &self,
+        area: &str,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError>;
 
     /// Runs of all tenants whose time is not after `now`, in order, without those up to `after`.
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError>;
@@ -276,6 +337,22 @@ pub async fn report(
     apply(store, tenant, step, now, &Alone).await
 }
 
+/// Writes rows of another aggregate without a run. After a [`StoreError::Conflict`] nothing is
+/// written, and the caller reads and decides again.
+pub async fn write_rows(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    checks: Vec<RowCheck>,
+    rows: Vec<RowChange>,
+) -> Result<(), StoreError> {
+    let commit = Commit {
+        runs: Vec::new(),
+        checks,
+        rows,
+    };
+    store.commit_runs(tenant, commit).await
+}
+
 /// Takes one step, together with what `join` adds. A lost race reads and decides again.
 pub async fn apply<J: Join + ?Sized>(
     store: &dyn RunStore,
@@ -304,8 +381,12 @@ pub async fn apply<J: Join + ?Sized>(
             let change = create(store, tenant, &submission, &request, now, &runs).await?;
             runs.push(change);
         }
-        let rows = joined.rows;
-        match store.commit_runs(tenant, Commit { runs, rows }).await {
+        let commit = Commit {
+            runs,
+            checks: joined.checks,
+            rows: joined.rows,
+        };
+        match store.commit_runs(tenant, commit).await {
             Ok(()) => return Ok(Applied::Committed),
             Err(StoreError::Conflict) => lost = StoreError::Conflict.into(),
             Err(error) => return Err(error.into()),
