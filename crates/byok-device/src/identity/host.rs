@@ -128,6 +128,7 @@ impl Host {
             token: None,
             body: Some(body),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MAX_ANSWER_BYTES,
         };
         let answer = self.0.send(&request).await?;

@@ -34,6 +34,7 @@ mod progress;
 
 pub use offer::Assignment;
 
+use crate::blobs::Upload;
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
     Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
@@ -111,9 +112,11 @@ impl fmt::Debug for TaskOutbox {
 }
 
 impl TaskOutbox {
-    pub fn new(post: Post, speaker: Speaker) -> Self {
+    /// Without `uploads`, the Host gets only the start and the end of a long input or output of a
+    /// tool.
+    pub fn new(post: Post, speaker: Speaker, uploads: Option<Arc<dyn Upload>>) -> Self {
         Self {
-            streams: Streams::new(post.clone(), speaker.clone()),
+            streams: Streams::new(post.clone(), speaker.clone(), uploads),
             post,
             speaker,
             trouble: watch::Sender::default(),
@@ -293,7 +296,7 @@ impl Outbox for TaskOutbox {
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
-                    self.streams.open(attempt, stored.offer.terms());
+                    self.streams.open(attempt, &stored.offer);
                     self.post(task, self.claim(&executor, &stored));
                 }
                 Message::Start => {
