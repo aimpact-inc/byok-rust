@@ -2,9 +2,10 @@
 
 use super::Host;
 use async_trait::async_trait;
-use byok_host::http::{App, Environment, Failure, Settings};
-use http_body::Body as _;
-use hyper::body::Incoming;
+use byok_host::http::{Answer, App, Environment, Failure, Settings};
+use bytes::Bytes;
+use http_body::Body;
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
@@ -75,16 +77,53 @@ async fn text(mut body: Incoming) -> String {
     String::from_utf8(text).unwrap()
 }
 
-fn answered(status: http::StatusCode, body: String) -> http::Response<String> {
-    let mut answer = http::Response::new(body);
+/// An answer as the application made it, or one whose text this server read or wrote.
+enum Reply {
+    App(Answer),
+    Text(String),
+}
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = Failure;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Failure>>> {
+        match self.get_mut() {
+            Self::App(answer) => Pin::new(answer).poll_frame(context),
+            Self::Text(text) => {
+                let frame = Pin::new(text).poll_frame(context);
+                frame.map(|frame| frame.map(|frame| frame.map_err(|never| match never {})))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::App(answer) => answer.size_hint(),
+            Self::Text(text) => text.size_hint(),
+        }
+    }
+}
+
+fn answered(status: http::StatusCode, body: String) -> http::Response<Reply> {
+    let mut answer = http::Response::new(Reply::Text(body));
     *answer.status_mut() = status;
     answer
 }
 
-async fn handle(app: &App, request: http::Request<String>) -> http::Response<String> {
-    let (parts, body) = app.handle(request).await.into_parts();
-    let body = String::from_utf8(body.into_bytes().to_vec()).unwrap();
-    http::Response::from_parts(parts, body)
+/// The answer of the application, and its text for the messages of a device. A blob passes through.
+async fn handle(app: &App, request: http::Request<String>) -> (http::Response<Reply>, String) {
+    let messages = request.uri().path() == "/byok/messages";
+    let answer = app.handle(request).await;
+    if messages {
+        let (status, body) = super::text(answer);
+        (answered(status, body.clone()), body)
+    } else {
+        (answer.map(Reply::App), String::new())
+    }
 }
 
 async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Turns) {
@@ -114,7 +153,7 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Tur
                     .unwrap()
                     .take_if(|turn| sent.iter().any(|message| message["type"] == turn.on));
                 let request = http::Request::from_parts(parts, body);
-                let answer = match turn {
+                let (answer, told) = match turn {
                     None => handle(&app, request).await,
                     Some(Turn { network, host, .. }) => match network {
                         Network::Delivers => {
@@ -124,7 +163,7 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Tur
                         Network::LosesTheAnswer => {
                             handle(&app, request).await;
                             host.await;
-                            answered(unavailable, String::new())
+                            (answered(unavailable, String::new()), String::new())
                         }
                         Network::Accepts => {
                             host.await;
@@ -137,11 +176,12 @@ async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Tur
                                 "rejected": 0,
                                 "outcomes": outcomes,
                             });
-                            answered(http::StatusCode::OK, body.to_string())
+                            let body = body.to_string();
+                            (answered(http::StatusCode::OK, body.clone()), body)
                         }
                     },
                 };
-                let answers: Value = serde_json::from_str(answer.body()).unwrap_or_default();
+                let answers: Value = serde_json::from_str(&told).unwrap_or_default();
                 for message in &sent {
                     let Some(task) = message["task_id"].as_str() else {
                         continue;

@@ -206,6 +206,24 @@ sequenceDiagram
 | 全部 | 数字可以写成 `true`（1）、`""`（0）和 `"0x10"`（16） | 报错；`"10"` 照样接受 | 看不出模型要的是哪个数字 |
 | 全部 | 类型不对时，整数叫 `integer` | 叫 `number` | 不影响含义 |
 
+## 设备启动
+
+顺序由类型保证，跳不过去：
+
+1. `DeviceRoot::open` 拿设备锁。拿不到就是另一台设备还在运行，返回 `Busy`。
+2. `DeviceRoot::recover` 结束上次留下的 agent，确认之后才返回 `Homes`。这一步按整台设备做一次。没确认就一直重试，间隔从 1 秒加倍到 60 秒。
+3. `Executions::open` 收下 `Homes`，读账本，恢复每个没结束的执行。之后才能受理任务。
+
+   已结束的执行只保留最近存入的 8192 条，更早的在启动时删除。重复的 offer 只会来自邮箱游标之后，而邮箱最多比游标多读 4096 条，所以会再来的 offer 一定还能在账本里找到。
+
+第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
+
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
+
+Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
+
 ## 给 agent 的工具
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
@@ -265,6 +283,8 @@ stateDiagram-v2
 | `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
 | `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
 | `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/blobs`、`/byok/blobs/<id>/finalize`，`GET /byok/blobs/<id>/url` | 设备 | access token |
+| `PUT`、`GET /byok/blobs/<id>/content` | 拿到地址的人 | 地址里的签名，15 分钟内有效 |
 | `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
 
 - 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
@@ -275,11 +295,19 @@ stateDiagram-v2
 - 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
 - poll 先开始监听，再读，最后等待。读和等待之间写入的消息或吊销会立刻结束等待。监听由 store 提供（`RunStore::listen`），任何入口写入的消息都算，产品不用另外通知。别的进程写入的可能听不到，要靠 `Environment::sleep` 提前返回再读一次。
 
-部署方要做三件事：
+长的指令、图片和设备的产物作为 blob 单独传。
+
+- blob 的 id 就是内容的 SHA-256，每个租户各存各的。读取方拿到的每个字节都比对过摘要：`byok_store::blobs` 的类型不让没比对过的内容出去，流式读取也一样。内容被换掉时，设备得到错误或中断的应答，同一份内容重新上传一次就修好。
+- 产品先把 blob 放进 `App::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
+- 地址只允许一种操作：读这个 blob，或写入它。签名绑定方法、租户、设备、blob、大小和到期时间。租户每次都从设备的登记行来，所以吊销后没到期的地址也失效。
+- 上传 30 秒没有新数据就中断。每个租户同时能有几个上传，由 `Limits::uploads` 决定。
+
+部署方要做四件事：
 
 - **限速。** TLS、限速和请求超时由前面的服务器负责，其中 `/byok/pair` 必须按来源地址限速。没有配对码的人也能猜中某个码的前 4 位（共 2^20 种），猜中 5 次就让它作废。每个地址每分钟最多 10 次时，它在 10 分钟内废掉某一个码的机会约为 1/52000。请求经隧道或代理进来、看不到可信的来源地址时，改为限制总数。
 - **定时器。** 启动时和之后每隔几秒调用 `finish_revocations` 和 `Runs::advance`。替换旧设备的配对请求如果中途断开，不会有人重复它，旧设备的 Run 只能靠定时器关闭。没有要做的事时，两者各查一次索引。
-- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。
+- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。`FileBlobs` 的目录同时只能给一个进程用。
+- **地址的签名密钥。** `App::address_key` 是 32 个保密的随机字节，应答同一批设备的每个进程要用同一个。换掉它，已发出的地址就失效，设备会重新要。
 
 ## 扩展
 

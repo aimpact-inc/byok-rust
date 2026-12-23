@@ -7,13 +7,14 @@ use byok_host::http::Environment as _;
 use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
 use byok_kernel::{Executor, InstallationId};
-use serde_json::Value;
+use byok_store::blobs::{BlobId, put};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use support::server::{Coordinator, Machine, Network, Turn};
-use support::{attempt, run_id, tenant};
+use support::{attempt, offer_payload, run_id, submit_offer, tenant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -82,8 +83,28 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
         coordinator.completed(&format!("{run}.1")).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+    // This instruction is a blob. The agent gives it back, which the client makes another blob of.
+    let long = "Say hello. ".repeat(60_000);
+    let blobs = &*host.app.blobs;
+    let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
+    let mut payload = offer_payload("agent");
+    payload["instruction"] = json!({ "blobRef": {
+        "blobId": blob.to_string(),
+        "contentHash": blob.to_string(),
+        "size": long.len(),
+        "contentType": "text/plain",
+    } });
+    submit_offer(&host.app, "a", "long", &id, &payload)
+        .await
+        .unwrap();
+    next(&mut device.lines, "completed").await;
+    coordinator.completed("long.1").await;
+    let echo = BlobId::of(json!(long).to_string().as_bytes());
+    let echo = blobs.size(&tenant("a"), echo).await.unwrap();
+    assert_eq!(echo, Some(long.len() as u64 + 2));
+
     let kept = host.contents.kept.lock().unwrap().clone();
-    assert_eq!(kept.len(), 2);
+    assert_eq!(kept.len(), 3);
     assert!(kept[0].1.contains("Hello from the fake agent."));
     assert!(coordinator.logged("POST /byok/token 200"));
 
