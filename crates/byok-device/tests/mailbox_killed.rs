@@ -5,7 +5,7 @@
 //! of the coordinator and stores with `SqliteStore`. The messages are v9 envelopes. Only their
 //! frames are complete: the payloads carry what the kernel says.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use async_trait::async_trait;
 use byok_device::executions::{
