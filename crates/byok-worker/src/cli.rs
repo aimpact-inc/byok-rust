@@ -110,6 +110,7 @@ impl Agent {
             // An agent runs some of its tools without asking.
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
+            effort: true,
             provider: false,
         }
     }
@@ -140,6 +141,7 @@ impl Agent {
     fn options(&self, launch: Launch) -> SessionOptions {
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
+        options.effort = launch.effort;
         options.resume = launch.resume.map(|session| session.0);
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = self.native_permissions.map(Into::into);
@@ -170,7 +172,11 @@ impl Cli {
 }
 
 fn failed(error: oar::Error) -> OpenError {
-    OpenError::Failed(error.to_string())
+    match error {
+        // Another try cannot help.
+        oar::Error::UnsupportedOption { option, .. } => OpenError::Unsupported(option),
+        error => OpenError::Failed(error.to_string()),
+    }
 }
 
 #[async_trait]
