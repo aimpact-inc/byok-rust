@@ -11,6 +11,7 @@ mod ask;
 mod bot;
 mod budget;
 mod card;
+pub mod channel;
 mod deed;
 mod question;
 mod quote;

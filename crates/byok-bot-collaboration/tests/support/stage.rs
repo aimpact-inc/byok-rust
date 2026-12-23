@@ -23,6 +23,7 @@ use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use tempfile::TempDir;
@@ -119,7 +120,9 @@ impl Environment for Clock {
 }
 
 pub struct Stage {
-    dir: TempDir,
+    dir: PathBuf,
+    /// Until the end of the test, in the process that made it.
+    _made: Option<TempDir>,
     pub clock: Clock,
     channel: Arc<dyn Channel>,
     /// The last delivery that the device read.
@@ -140,12 +143,9 @@ impl Stage {
     }
 
     pub async fn with(channel: Arc<dyn Channel>, now: u64) -> Self {
-        let stage = Self {
-            dir: TempDir::new().unwrap(),
-            clock: Clock(Arc::new(AtomicU64::new(now))),
-            channel,
-            seen: 0,
-        };
+        let made = TempDir::new().unwrap();
+        let mut stage = Self::at(made.path(), channel, now);
+        stage._made = Some(made);
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
             bot: bot(),
@@ -158,6 +158,21 @@ impl Stage {
         let made = host.create(&tenant, &profile, main_thread(), title, now);
         made.await.unwrap();
         stage
+    }
+
+    /// What another process made here.
+    pub fn at(dir: &Path, channel: Arc<dyn Channel>, now: u64) -> Self {
+        Self {
+            dir: dir.into(),
+            _made: None,
+            clock: Clock(Arc::new(AtomicU64::new(now))),
+            channel,
+            seen: 0,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn now(&self) -> u64 {
@@ -173,7 +188,7 @@ impl Stage {
     }
 
     pub fn store(&self) -> Arc<SqliteStore> {
-        let store = SqliteStore::open(&self.dir.path().join("byok.sqlite")).unwrap();
+        let store = SqliteStore::open(&self.dir.join("byok.sqlite")).unwrap();
         testing::relax(&store);
         Arc::new(store)
     }
@@ -181,7 +196,7 @@ impl Stage {
     /// All bytes that the store holds.
     pub fn stored(&self) -> Vec<u8> {
         let mut all = Vec::new();
-        for file in std::fs::read_dir(self.dir.path()).unwrap() {
+        for file in std::fs::read_dir(&self.dir).unwrap() {
             all.extend(std::fs::read(file.unwrap().path()).unwrap());
         }
         all

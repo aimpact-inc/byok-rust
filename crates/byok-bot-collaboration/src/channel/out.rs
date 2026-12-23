@@ -1,15 +1,15 @@
 //! From the end of a turn to the answer of the platform.
 
-use super::delivery::{Failed, NoRoute, State};
-use super::route::{Push, Route};
+use super::route::{Kept, Push};
 use super::{
-    Allowed, Channel, Content, Delivery, Found, Outgoing, Received, Refused, Reply, SEND, SEND_MS,
-    Sent, To, Waits,
+    Allowed, Channel, Delivery, Found, Outgoing, Received, Reply, SEND, SEND_MS, Sent, To,
 };
 use crate::BotId;
 use crate::content::name;
-use crate::rules::{Ending, Proposal, Row, Source, Thread, Turn};
-use crate::store::rows::change;
+use crate::rules::channel::{Failed, NoRoute, Route, State, contents};
+use crate::rules::{Row, Source, Thread, Turn};
+use crate::store::NEWEST_FIRST;
+use crate::store::rows::{Record, change};
 use crate::table::{backend, check, load};
 use async_trait::async_trait;
 use byok_host::extensions::{
@@ -18,7 +18,7 @@ use byok_host::extensions::{
 };
 use byok_kernel::TenantId;
 use byok_store::StoreError;
-use byok_store::runs::{RowChange, RowCheck, RunStore};
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -33,13 +33,13 @@ async fn answers(
     store: &dyn RunStore,
     tenant: &TenantId,
     root: &Turn,
-) -> Result<Option<(Received, u64)>, StoreError> {
+) -> Result<Option<(Kept, u64)>, StoreError> {
     let Source::Owner { messages, .. } = &root.source else {
         return Ok(None);
     };
     // The owner can have written here and in the app, and one answer is for all of it.
     for message in messages.iter().rev() {
-        if let Some(found) = load::<Received>(store, tenant, &message.id).await? {
+        if let Some(found) = load::<Kept>(store, tenant, &message.id).await? {
             return Ok(Some(found));
         }
     }
@@ -57,61 +57,7 @@ pub async fn queue(
     made: &[Row],
     now: u64,
 ) -> Result<Vec<RowChange>, StoreError> {
-    let has_succeeded = made.iter().any(|row| {
-        matches!(row, Row::TurnEnd(end)
-            if end.turn == turn.id && matches!(end.ending, Ending::Succeeded { .. }))
-    });
-    let mut contents = Vec::new();
-    let text = text.filter(|text| has_succeeded && thread.is_main() && !text.trim().is_empty());
-    if let Some(text) = text {
-        contents.push(("answer".to_owned(), Content::Answer { text: text.into() }));
-    }
-    for row in made {
-        let (id, why, content) = match row {
-            Row::Question(question) => {
-                let content = Content::Question {
-                    question: question.id.clone(),
-                    text: question.text.clone(),
-                };
-                (question.id.as_str(), Waits::Question, content)
-            }
-            Row::Card(card) => {
-                let summary = match &card.proposal {
-                    Proposal::Action(action) => &action.summary,
-                    Proposal::Rule { reason, .. } => reason,
-                };
-                let content = Content::Card {
-                    card: card.id.clone(),
-                    summary: summary.clone(),
-                };
-                (card.id.as_str(), Waits::Card, content)
-            }
-            Row::Bot(_)
-            | Row::Thread(_)
-            | Row::Turn(_)
-            | Row::TurnEnd(_)
-            | Row::Root(_)
-            | Row::Slots(_)
-            | Row::QuestionEnd(_)
-            | Row::CardEnd(_)
-            | Row::Rule(_)
-            | Row::Receipt(_)
-            | Row::Reactions(_)
-            | Row::Routine(_)
-            | Row::OpenRoutines(_) => continue,
-        };
-        if thread.is_main() {
-            contents.push((id.to_owned(), content));
-        } else if !contents.iter().any(|(what, _)| what == "needs_you") {
-            // The owner has to open the thread in any case, so one of these is enough.
-            let content = Content::NeedsYou {
-                thread: thread.id().clone(),
-                title: thread.title().as_str().into(),
-                why,
-            };
-            contents.push(("needs_you".into(), content));
-        }
-    }
+    let contents = contents(thread, turn, text, made);
     let root = if turn.root == turn.id {
         Some(turn.clone())
     } else {
@@ -124,31 +70,22 @@ pub async fn queue(
         None => None,
     };
     let mut rows = Vec::new();
-    let reply = received.as_ref().and_then(|(received, _)| {
-        let reply = received.reply.as_ref();
-        let reply = reply.filter(|reply| reply.expires_at > now);
-        reply.map(|_| (Route::Reply(received.key.clone()), received.channel.clone()))
+    let reply = received.as_ref().and_then(|(kept, _)| {
+        let Received { key, channel, .. } = &kept.received;
+        let reply = kept.reply(now);
+        reply.map(|_| (Route::Reply(key.clone()), channel.clone()))
     });
     let way = match reply {
         Some(way) => Some(way),
         None if contents.is_empty() => None,
-        None => allowed(store, tenant, thread.bot()).await?.map(pushed),
+        None => allowed(store, tenant, thread.bot())
+            .await?
+            .map(|(allowed, _)| pushed(allowed)),
     };
-    if let Some((route, channel)) = way {
+    if let Some(way) = way {
         for (what, content) in contents {
-            let row = Delivery {
-                id: name(turn.id.as_str(), &format!("{what}/{route}"), 0),
-                bot: thread.bot().clone(),
-                turn: turn.id.clone(),
-                created_at: now,
-                channel: channel.clone(),
-                content,
-                again: None,
-                route: route.clone(),
-                state: State::Waiting { at: now },
-                attempts: 0,
-                is_replaced: false,
-            };
+            let id = name(turn.id.as_str(), &format!("{what}/{}", way.0), 0);
+            let row = Delivery::new(id, turn, thread.bot().clone(), content, way.clone(), now);
             rows.push(change(&row, None)?);
         }
     }
@@ -159,7 +96,7 @@ pub async fn queue(
     Ok(rows)
 }
 
-pub(super) fn pushed((allowed, _): (Allowed, RowCheck)) -> (Route, String) {
+pub(super) fn pushed(allowed: Allowed) -> (Route, String) {
     (Route::Push(allowed.id), allowed.channel)
 }
 
@@ -175,29 +112,27 @@ pub(super) async fn allowed(
     }))
 }
 
-/// Lets [`Channels::advance`] see whether the token is still needed.
-fn looked_at(received: Received, revision: u64, now: u64) -> Result<Option<RowChange>, StoreError> {
-    if received.reply.is_none() || received.check_at <= now {
+/// Lets [`Channels::advance`](super::Channels::advance) see whether the token is still needed.
+fn looked_at(mut kept: Kept, revision: u64, now: u64) -> Result<Option<RowChange>, StoreError> {
+    if !kept.has_reply() || kept.check_at <= now {
         return Ok(None);
     }
-    let received = Received {
-        check_at: now,
-        ..received
-    };
-    change(&received, Some(revision)).map(Some)
+    kept.check_at = now;
+    change(&kept, Some(revision)).map(Some)
 }
 
 /// Where a delivery goes now, and the row that has to stay as it is until it has started.
 pub(super) enum Way {
-    Reply(Received, Reply, RowCheck),
+    /// To this message of the platform.
+    Reply(String, Reply, RowCheck),
     Push(Allowed, RowCheck),
 }
 
 impl Way {
     fn to(&self) -> To<'_> {
         match self {
-            Self::Reply(received, reply, _) => To::Reply {
-                message: &received.message,
+            Self::Reply(message, reply, _) => To::Reply {
+                message,
                 token: &reply.token,
             },
             Self::Push(allowed, _) => To::Push {
@@ -221,12 +156,11 @@ pub(super) async fn way(
 ) -> Result<Result<Way, NoRoute>, StoreError> {
     match &delivery.route {
         Route::Reply(key) => {
-            let received = load::<Received>(store, tenant, key).await?;
-            let way = received.and_then(|(received, revision)| {
-                let check = check(&received, revision);
-                let reply = received.reply.clone();
-                let reply = reply.filter(|reply| reply.expires_at > now)?;
-                Some(Way::Reply(received, reply, check))
+            let kept = load::<Kept>(store, tenant, key).await?;
+            let way = kept.and_then(|(kept, revision)| {
+                let reply = kept.reply(now)?;
+                let check = check(&kept, revision);
+                Some(Way::Reply(kept.received.message, reply, check))
             });
             Ok(way.ok_or(NoRoute::TooLate))
         }
@@ -276,28 +210,18 @@ pub(super) async fn after(
 ) -> Result<Vec<RowChange>, StoreError> {
     let mut rows = vec![change(next, Some(revision))?];
     if let Route::Reply(key) = &next.route
-        && !matches!(next.state, State::Waiting { .. } | State::Sending { .. })
+        && next.is_settled()
         && let Some((received, revision)) = load(store, tenant, key).await?
     {
         rows.extend(looked_at(received, revision, now)?);
     }
-    // The message is not lost with the time for an answer, when the owner allowed others.
-    if matches!(next.state, State::Refused(Refused::TooLate))
-        && let Some((allowed, _)) = allowed(store, tenant, &next.bot).await?
-    {
-        let (route, channel) = pushed((allowed, check(next, revision)));
-        let instead = Delivery {
-            id: name(&next.id, &route.to_string(), 0),
-            created_at: now,
-            channel,
-            route,
-            state: State::Waiting { at: now },
-            attempts: 0,
-            ..next.clone()
-        };
-        if load::<Delivery>(store, tenant, &instead.id)
-            .await?
-            .is_none()
+    if let Some((allowed, _)) = allowed(store, tenant, &next.bot).await? {
+        let push = pushed(allowed);
+        let id = name(&next.id, &push.0.to_string(), 0);
+        if let Some(instead) = next.instead(id, push, now)
+            && load::<Delivery>(store, tenant, &instead.id)
+                .await?
+                .is_none()
         {
             rows.push(change(&instead, None)?);
         }
@@ -413,4 +337,30 @@ impl Action for Attempts {
 /// The action [`SEND`], for the registry of the product.
 pub fn send_action(store: Arc<dyn RunStore>, channel: Arc<dyn Channel>) -> Box<dyn Action> {
     Box::new(Attempts { store, channel })
+}
+
+impl Record for Delivery {
+    const AREA: &'static str = "bot.delivery";
+
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        let place = |index: &str, group, at| Place {
+            index: index.into(),
+            group,
+            at,
+        };
+        let newest_first = NEWEST_FIRST.saturating_sub(self.created_at);
+        let mut places = vec![place("bot", self.bot.to_string(), newest_first)];
+        if self.is_open() {
+            places.push(place("open", self.route.to_string(), self.created_at));
+        }
+        places
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.waits_until()
+    }
 }

@@ -2,10 +2,13 @@
 //! must hold in each of them. A second group of tests covers limits that the walk leaves out.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
+use byok_bot_collaboration::rules::channel::{
+    Content, Delivery, Failed, NoRoute, Refused, Route, Sender, Shown, Unheard, hear,
+};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 const NOW: u64 = 1_000;
@@ -684,6 +687,154 @@ fn every_state_of_the_main_thread_keeps_the_rules() {
     let statuses = walk(World::new(bot, main), bounds);
     let of_main = ["idle", "needs you", "waiting", "working"];
     assert_eq!(statuses, BTreeSet::from(of_main));
+}
+
+#[test]
+fn only_the_verified_owner_is_heard_and_not_in_a_group() {
+    let person = |id: &str| Sender::Person(PersonId::new(id).unwrap());
+    let ours = Sender::Ourselves {
+        delivery: "d".into(),
+    };
+    for (sender, alone, in_group) in [
+        (person("owner"), Ok(()), Err(Unheard::InGroup)),
+        (
+            person("other"),
+            Err(Unheard::NotTheOwner),
+            Err(Unheard::InGroup),
+        ),
+        (
+            Sender::OtherBot,
+            Err(Unheard::FromBot),
+            Err(Unheard::InGroup),
+        ),
+        (ours, Err(Unheard::FromBot), Err(Unheard::InGroup)),
+        (
+            Sender::NotVerified,
+            Err(Unheard::NotVerified),
+            Err(Unheard::NotVerified),
+        ),
+    ] {
+        assert_eq!(hear(&sender, false, &owner()), alone, "{sender:?}");
+        assert_eq!(hear(&sender, true, &owner()), in_group, "{sender:?}");
+    }
+}
+
+/// Everything that can happen to a message on its way out, from every state that it can reach.
+#[test]
+fn every_state_of_a_delivery_keeps_the_rules() {
+    const LIMIT: u64 = 15_000;
+    let platform = |again| Failed::Platform {
+        code: "code".into(),
+        words: "words".into(),
+        again,
+    };
+    let ends = [
+        Ok(Some("m".to_owned())),
+        Ok(None),
+        Err(platform(None)),
+        Err(platform(Some(0))),
+        Err(platform(Some(60_000))),
+        Err(platform(Some(60_001))),
+        Err(Failed::NotThere),
+        Err(Failed::NoRoute(NoRoute::TooLate)),
+        Err(Failed::NoRoute(NoRoute::SwitchedOff)),
+    ];
+    let (_, turn) = send(&world(), "a", "text", NOW);
+    let content = Content::Answer {
+        text: "text".into(),
+    };
+    let reply = (Route::Reply("in".into()), "chat".to_owned());
+    let push = (Route::Push("allowed".into()), "chat".to_owned());
+    let bot = BotId::new("bot").unwrap();
+    let first = Delivery::new("d".into(), &turn, bot, content, reply, NOW);
+    let mut seen = HashSet::new();
+    let mut met = BTreeSet::new();
+    // With the number of its attempts, and whether the owner sent it again.
+    let mut open = VecDeque::from([(first, NOW, 0, false, 0)]);
+    while let Some((row, now, tries, is_replaced, depth)) = open.pop_front() {
+        if depth == 12 || !seen.insert((row.clone(), now)) {
+            continue;
+        }
+        assert!(tries <= 3);
+        let is_sending = !row.is_settled() && row.waits_until().is_none();
+        let mut after = Vec::new();
+        let mut then = |row, now, tries, is_replaced| {
+            after.push((row, now, tries, is_replaced, depth + 1));
+        };
+        if is_sending && row.shown(now) == Shown::OnItsWay {
+            then(row.clone(), now + LIMIT, tries, is_replaced);
+        }
+        if let Some(at) = row.waits_until().filter(|at| *at > now) {
+            assert!(!row.is_due(now));
+            then(row.clone(), at, tries, is_replaced);
+        }
+        if row.is_due(now) {
+            assert!(!is_replaced, "the new one is on its way");
+            let sending = row.sending(now + LIMIT);
+            assert!(!sending.is_due(u64::MAX), "nobody else sends it");
+            then(sending, now, tries + 1, is_replaced);
+            for why in [NoRoute::TooLate, NoRoute::SwitchedOff] {
+                let refused = row.refused(why);
+                assert!(refused.is_settled());
+                then(refused, now, tries, is_replaced);
+            }
+        }
+        for attempt in 0..=4 {
+            let counts = is_sending && attempt == tries;
+            let is_new = counts && row.shown(now) == Shown::OnItsWay;
+            let unclear = row.unclear(attempt, now);
+            assert_eq!(unclear.is_some(), is_new);
+            if let Some(unclear) = unclear {
+                assert_eq!(unclear.shown(now), Shown::Unknown);
+                then(unclear, now, tries, is_replaced);
+            }
+            for end in &ends {
+                let next = row.ended(attempt, end.clone(), now);
+                let Some(next) = next else {
+                    assert!(!counts || (is_replaced && end.is_err()), "{row:?} {end:?}");
+                    continue;
+                };
+                assert!(counts, "{row:?} {end:?}");
+                assert_eq!(next.shown(now) == Shown::Arrived, end.is_ok());
+                if let Some(at) = next.waits_until() {
+                    // Only what certainly did not arrive goes out again, and later each time.
+                    assert!(end.is_err() && tries < 3);
+                    let pause = at - now;
+                    assert!((1_000 << (tries - 1)..=60_000).contains(&pause));
+                    met.insert("tried again");
+                }
+                then(next, now, tries, is_replaced);
+            }
+        }
+        if let Some(echoed) = row.echoed("echo") {
+            assert!(tries > 0, "it never went out");
+            assert_eq!(echoed.message(), Some("echo"));
+            assert!(row.message().is_none() && echoed.echoed("other").is_none());
+            then(echoed, now, tries, is_replaced);
+        }
+        let is_lost = matches!(row.shown(now), Shown::Refused(_) | Shown::Unknown);
+        let again = row.again("new".into(), push.clone(), now);
+        assert_eq!(again.is_some(), is_lost && !is_replaced);
+        if let Some((old, new)) = again {
+            assert!(new.is_due(now) && new.again.as_ref() == Some(&row.id));
+            assert_eq!(old.shown(now), row.shown(now));
+            assert!(!old.is_open(), "it needs its way no more");
+            then(old, now, tries, true);
+            met.insert("sent again");
+        }
+        let instead = row.instead("push".into(), push.clone(), now);
+        let is_too_late = row.shown(now) == Shown::Refused(&Refused::TooLate);
+        assert_eq!(instead.is_some(), is_too_late);
+        if row.is_settled() {
+            assert!(!row.is_open());
+            met.insert("settled");
+        }
+        open.extend(after);
+    }
+    assert_eq!(
+        met,
+        BTreeSet::from(["sent again", "settled", "tried again"])
+    );
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {

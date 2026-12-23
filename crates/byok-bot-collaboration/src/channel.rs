@@ -9,15 +9,15 @@
 //! verify who sent it. The product owns the clock: [`Channels::due`] lists what has to be sent, and
 //! each needs a task of its own, because [`Channels::send`] waits for the platform.
 
-mod delivery;
 mod out;
 mod route;
 
-pub use delivery::{Content, Delivery, Refused, Shown, Waits};
+pub use crate::rules::channel::{Content, Delivery, Refused, Sender, Shown, Unheard, Waits};
 pub use out::{ended, queue, send_action};
-pub use route::{Allowed, Became, Received, Reply, Token, Unheard};
+pub use route::{Allowed, Became, Received, Reply, Token};
 
 use crate::content::name;
+use crate::rules::channel::{NoRoute, Route, hear};
 use crate::rules::{Coalesce, Message, Thread};
 use crate::store::rows::{Record, change};
 use crate::store::{Error as BotError, Find, Request};
@@ -29,9 +29,8 @@ use byok_host::extensions::{Actions, Progress, Request as ActionRequest, StartEr
 use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{RowChange, RowCheck, RunStore, WakingRow};
-use delivery::State;
 use out::{Attempt, after, allowed, pushed, way};
-use route::{Push, Route};
+use route::{Kept, Push};
 use std::fmt;
 use std::sync::Arc;
 
@@ -113,19 +112,6 @@ pub struct Incoming {
     pub text: String,
     /// With what it can be answered.
     pub reply: Option<Reply>,
-}
-
-/// Who sent a message, from authenticated data of the platform. A name or a text proves nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Sender {
-    /// The adapter knows which person of the product this account belongs to.
-    Person(PersonId),
-    /// The platform shows what this Host sent.
-    Ourselves {
-        delivery: String,
-    },
-    OtherBot,
-    NotVerified,
 }
 
 /// What became of a message that came in.
@@ -230,54 +216,43 @@ impl Channels {
             .await?;
         let thread = thread.map(|(thread, _)| thread);
         let thread = thread.filter(Thread::is_main).ok_or(Error::NotFound)?;
-        let mut unheard = None;
-        let mut person = None;
-        match (&incoming.sender, &incoming.group) {
-            (Sender::NotVerified, _) => unheard = Some(Unheard::NotVerified),
-            (_, Some(_)) => return Ok(Heard::Unheard(Unheard::InGroup)),
-            (Sender::OtherBot | Sender::Ourselves { .. }, None) => {
-                return Ok(Heard::Unheard(Unheard::FromBot));
-            }
-            (Sender::Person(by), None) => match self.of_owner(tenant, thread.bot(), by).await {
-                Ok(()) => person = Some(by),
-                Err(Error::NotTheOwner) => unheard = Some(Unheard::NotTheOwner),
-                Err(error) => return Err(error),
-            },
+        let owner = table::owner(&*self.store, tenant, thread.bot()).await?;
+        let owner = owner.ok_or(Error::NotFound)?;
+        let heard = hear(&incoming.sender, incoming.group.is_some(), &owner);
+        if let Err(why @ (Unheard::InGroup | Unheard::FromBot)) = heard {
+            return Ok(Heard::Unheard(why));
         }
         let conversation = incoming.group.as_deref().unwrap_or_default();
         let platform = format!("{}/{conversation}/{}", incoming.channel, incoming.message);
         let key = name(incoming.thread.as_str(), &platform, 0);
-        let mut received = Received {
+        let received = Received {
             key: key.clone(),
             thread: incoming.thread.clone(),
             channel: incoming.channel,
             message: incoming.message,
             at: now,
-            became: unheard.map_or(Became::Nothing, Became::Unheard),
-            reply: incoming.reply.filter(|_| person.is_some()),
-            check_at: u64::MAX,
+            became: heard.map_or_else(Became::Unheard, |()| Became::Nothing),
         };
-        let row = self.load::<Received>(tenant, &key).await?;
-        if let Some((before, _)) = &row
-            && let (Became::Turn(turn), Some(_)) = (&before.became, person)
-        {
+        let row = self.load::<Kept>(tenant, &key).await?;
+        let before = row.as_ref().map(|(before, _)| &before.received.became);
+        if let (Some(Became::Turn(turn)), Ok(())) = (before, heard) {
             return Ok(Heard::Turn(turn.clone()));
         }
         // It keeps the token with which it came first.
-        let is_new = match &row {
-            Some((before, _)) => matches!(before.became, Became::Unheard(_)) && person.is_some(),
+        let is_new = match before {
+            Some(before) => matches!(before, Became::Unheard(_)) && heard.is_ok(),
             None => true,
         };
         if is_new {
             let expected = row.map(|(_, revision)| revision);
+            let kept = Kept::new(received, incoming.reply.filter(|_| heard.is_ok()));
             // Another copy of the same message can be faster, and says the same.
-            self.write(tenant, Vec::new(), vec![change(&received, expected)?])
+            self.write(tenant, Vec::new(), vec![change(&kept, expected)?])
                 .await?;
         }
-        let Some(by) = person else {
-            let why = unheard.unwrap_or(Unheard::NotVerified);
+        if let Err(why) = heard {
             return Ok(Heard::Unheard(why));
-        };
+        }
         let said = Said {
             thread: incoming.thread,
             new: TurnId::new(name(&key, "turn", 0)).map_err(backend)?,
@@ -293,21 +268,21 @@ impl Channels {
             },
             coalesce,
         };
-        let rules::Reply::Turn(turn) = turns.say(tenant, by, said, now).await? else {
+        let rules::Reply::Turn(turn) = turns.say(tenant, &owner, said, now).await? else {
             return Err(StoreError::Backend("a message got no turn".into()).into());
         };
         for _ in 0..MAX_CONFLICTS {
-            let row = self.load::<Received>(tenant, &key).await?;
-            let Some((row, revision)) = row else { break };
-            received = Received {
-                became: Became::Turn(turn.clone()),
-                ..row
+            let row = self.load::<Kept>(tenant, &key).await?;
+            let Some((mut kept, revision)) = row else {
+                break;
             };
-            if row.became == received.became
-                || self
-                    .write(tenant, Vec::new(), vec![change(&received, Some(revision))?])
-                    .await?
-            {
+            let became = Became::Turn(turn.clone());
+            if kept.received.became == became {
+                break;
+            }
+            kept.received.became = became;
+            let row = change(&kept, Some(revision))?;
+            if self.write(tenant, Vec::new(), vec![row]).await? {
                 break;
             }
         }
@@ -350,7 +325,8 @@ impl Channels {
         thread: &ThreadId,
         limit: u32,
     ) -> Result<Vec<Received>, StoreError> {
-        self.newest(tenant, "thread", thread.as_str(), limit).await
+        let kept = self.newest::<Kept>(tenant, "thread", thread.as_str(), limit);
+        Ok(kept.await?.into_iter().map(|kept| kept.received).collect())
     }
 
     /// Messages of a Bot that went out or will, the newest first.
@@ -462,10 +438,9 @@ impl Channels {
             let page = page.await?;
             for (_, key) in &page {
                 let found = self.load::<Delivery>(tenant, key).await?;
-                let waits =
-                    found.filter(|(delivery, _)| matches!(delivery.state, State::Waiting { .. }));
+                let waits = found.filter(|(delivery, _)| delivery.waits_until().is_some());
                 if let Some((delivery, revision)) = waits {
-                    let row = change(&delivery.refused(Refused::SwitchedOff), Some(revision))?;
+                    let row = change(&delivery.refused(NoRoute::SwitchedOff), Some(revision))?;
                     self.write(tenant, Vec::new(), vec![row]).await?;
                 }
             }
@@ -496,29 +471,15 @@ impl Channels {
             if !old.can_be_replaced(now) {
                 return Err(Error::NotAgain);
             }
-            let (route, channel, check) = match way(&*self.store, tenant, &old, now).await? {
-                Ok(way) => (old.route.clone(), old.channel.clone(), way.check()),
+            let (to, check) = match way(&*self.store, tenant, &old, now).await? {
+                Ok(way) => ((old.route.clone(), old.channel.clone()), way.check()),
                 Err(_) => {
                     let allowed = allowed(&*self.store, tenant, &old.bot).await?;
                     let (allowed, check) = allowed.ok_or(Error::NoRoute)?;
-                    let (route, channel) = pushed((allowed, check.clone()));
-                    (route, channel, check)
+                    (pushed(allowed), check)
                 }
             };
-            let new = Delivery {
-                id: id.clone(),
-                created_at: now,
-                channel,
-                route,
-                state: State::Waiting { at: now },
-                attempts: 0,
-                again: Some(old.id.clone()),
-                ..old.clone()
-            };
-            let old = Delivery {
-                is_replaced: true,
-                ..old
-            };
+            let (old, new) = old.again(id.clone(), to, now).ok_or(Error::NotAgain)?;
             let rows = vec![change(&old, Some(revision))?, change(&new, None)?];
             if self.write(tenant, vec![check], rows).await? {
                 return Ok(id);
@@ -530,7 +491,7 @@ impl Channels {
     /// The first time at which there is something to send or to clean. It can lie in the past.
     pub async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
         let mut first = None;
-        for area in [Delivery::AREA, Received::AREA] {
+        for area in [Delivery::AREA, Kept::AREA] {
             let rows = self.store.waking_rows(area, u64::MAX, None, 1).await?;
             first = first
                 .into_iter()
@@ -563,7 +524,7 @@ impl Channels {
             let check = match way(&*self.store, tenant, &row, now).await? {
                 Ok(way) => way.check(),
                 Err(why) => {
-                    let next = row.refused(why.into());
+                    let next = row.refused(why);
                     let rows = after(&*self.store, tenant, &next, revision, now).await?;
                     if self.write(tenant, Vec::new(), rows).await? {
                         return Ok(());
@@ -615,7 +576,7 @@ impl Channels {
     /// other one, and stays due.
     pub async fn advance(&self) -> Result<Vec<(WakingRow, StoreError)>, StoreError> {
         let mut failed = Vec::new();
-        for row in table::due(&*self.store, Received::AREA, self.now()).await? {
+        for row in table::due(&*self.store, Kept::AREA, self.now()).await? {
             if let Err(error) = self.clean(&row.tenant, &row.key).await {
                 failed.push((row, error));
             }
@@ -624,19 +585,16 @@ impl Channels {
     }
 
     async fn clean(&self, tenant: &TenantId, key: &str) -> Result<(), StoreError> {
-        let found = self.load::<Received>(tenant, key).await?;
-        let Some((mut received, revision)) = found else {
+        let found = self.load::<Kept>(tenant, key).await?;
+        let Some((mut kept, revision)) = found.filter(|(kept, _)| kept.has_reply()) else {
             return Ok(());
         };
-        let Some(reply) = &received.reply else {
-            return Ok(());
-        };
-        if reply.expires_at > self.now() && self.is_needed(tenant, &received).await? {
-            received.check_at = u64::MAX;
+        if kept.reply(self.now()).is_some() && self.is_needed(tenant, &kept.received).await? {
+            kept.check_at = u64::MAX;
         } else {
-            received.reply = None;
+            kept.forget();
         }
-        let row = change(&received, Some(revision))?;
+        let row = change(&kept, Some(revision))?;
         // After a lost race it is still due, or somebody else did it.
         self.write(tenant, Vec::new(), vec![row]).await?;
         Ok(())

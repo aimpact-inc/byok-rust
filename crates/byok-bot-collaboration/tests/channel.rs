@@ -14,10 +14,16 @@ use byok_bot_collaboration::routine::New;
 use byok_bot_collaboration::rules::{Coalesce, Prompt, Source};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
+use byok_store::runs::RunStore;
 use serde_json::json;
 use stage::{Stage, Work, bot, main_thread, owner, tenant};
 use std::collections::VecDeque;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::task::{JoinHandle, yield_now};
 
 /// 1 January 2026, 0:00 in UTC.
@@ -278,10 +284,23 @@ impl Stage {
         stored.windows(text.len()).any(|at| at == text.as_bytes())
     }
 
+    /// Whether the token of a message is still in its row. What the product lists never has it.
     async fn has_reply(&self) -> bool {
         let received = self.channels().received(&tenant(), &main_thread(), 9).await;
-        let received = serde_json::to_string(&received.unwrap()).unwrap();
-        received.contains("secret-")
+        let received = received.unwrap();
+        assert!(
+            !serde_json::to_string(&received)
+                .unwrap()
+                .contains("secret-")
+        );
+        for received in received {
+            let (store, tenant) = (self.store(), tenant());
+            let row = store.load_row(&tenant, "bot.received", &received.key).await;
+            if row.unwrap().unwrap().value.contains("secret-") {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -408,20 +427,108 @@ async fn a_look_that_finds_it_ends_it_and_one_that_does_not_sends_again() {
     assert_eq!(stage.all_shown().await, ["Lost"]);
 }
 
+/// Where the Host stops, and is killed.
+const DIR: &str = "BYOK_CHANNEL_DIR";
+const POINT: &str = "BYOK_CHANNEL_POINT";
+
+/// A platform that outlives the Host: a file with one line for each message.
+struct OnDisk {
+    dir: PathBuf,
+    /// Before or after the platform took the message.
+    stops: Option<String>,
+}
+
+impl OnDisk {
+    fn taken(&self) -> String {
+        fs::read_to_string(self.dir.join("platform")).unwrap_or_default()
+    }
+
+    async fn moment(&self, point: &str) {
+        if self.stops.as_deref() == Some(point) {
+            fs::write(self.dir.join("stopped"), "").unwrap();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait]
+impl Channel for OnDisk {
+    async fn send(&self, message: Outgoing<'_>) -> Sent {
+        self.moment("before").await;
+        let mut platform = fs::OpenOptions::new();
+        let platform = platform.create(true).append(true);
+        let line = format!("{}\n", message.delivery);
+        let mut platform = platform.open(self.dir.join("platform")).unwrap();
+        platform.write_all(line.as_bytes()).unwrap();
+        self.moment("after").await;
+        let message = "p1".into();
+        Sent::Taken { message }
+    }
+
+    async fn find(&self, _: &TenantId, _: &str, delivery: &str) -> Found {
+        if self.taken().contains(delivery) {
+            Found::There
+        } else {
+            Found::NotThere
+        }
+    }
+}
+
+/// The Host that is killed while it sends.
 #[tokio::test]
-async fn a_host_that_stopped_while_it_sent_does_not_send_again() {
-    let fake = Fake::new([Then::Hold(Sent::Taken {
-        message: "late".into(),
-    })]);
-    let mut stage = stage(&fake).await;
-    stage.answered("in1", Some(HOUR)).await;
-    let sending = stage.hold(&fake).await;
-    sending.abort();
-    assert!(sending.await.is_err());
-    stage.pass_and_run(SEND_MS + 60_000).await;
-    assert_eq!(stage.all_shown().await, ["unknown"]);
-    stage.pass_and_run(120_000).await;
-    assert_eq!(fake.calls().len(), 1);
+async fn host() {
+    let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+        return;
+    };
+    let stops = std::env::var(POINT).ok();
+    let platform = OnDisk {
+        dir: dir.clone(),
+        stops,
+    };
+    let stage = Stage::at(&dir, Arc::new(platform), NOW);
+    let channels = stage.channels();
+    let due = channels.due().await.unwrap().remove(0);
+    channels.send(&due).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_is_killed_while_it_sends_does_not_send_twice() {
+    for (point, taken, shown) in [("before", 0, "arrived p1"), ("after", 1, "arrived ?")] {
+        let made = Stage::new(NOW).await;
+        let platform = |dir: &Path| {
+            let (dir, stops) = (dir.into(), None);
+            Arc::new(OnDisk { dir, stops })
+        };
+        let mut stage = Stage::at(made.dir(), platform(made.dir()), NOW);
+        stage.answered("in1", Some(HOUR)).await;
+        let mut host = Command::new(std::env::current_exe().unwrap())
+            .args(["host", "--exact", "--nocapture"])
+            .env(DIR, stage.dir())
+            .env(POINT, point)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stopped = stage.dir().join("stopped");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !stopped.exists() {
+            let is_running = host.try_wait().unwrap().is_none();
+            if !is_running || Instant::now() > deadline {
+                let _ = host.kill();
+                panic!("{point}: the Host did not come to the platform");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host.kill().unwrap();
+        host.wait().unwrap();
+        let platform = platform(stage.dir());
+        assert_eq!(platform.taken().lines().count(), taken);
+        assert_eq!(stage.all_shown().await, ["on its way"]);
+        stage.pass_and_run(SEND_MS).await;
+        stage.pass_and_run(60_000).await;
+        assert_eq!(stage.all_shown().await, [shown]);
+        stage.pass_and_run(HOUR).await;
+        assert_eq!(platform.taken().lines().count(), 1, "{point}");
+    }
 }
 
 #[tokio::test]
