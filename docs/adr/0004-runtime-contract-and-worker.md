@@ -4,21 +4,21 @@
 
 1. `byok-runtime` 定义 byok 自己的合约：`Descriptor`、`Launch`、`Event`、`Runtime`、`Control`。上游的类型不出现在合约里。
 2. 外部 CLI（Claude Code、Codex 等）由 `byok-worker` 直接依赖 `oar` crate 来驱动。不维护 fork，需要的改动提回上游。
-3. 内置 Pi 用 [pi-rust](https://github.com/Ancienttwo/pi-rust)。它是独立的可执行文件，`byok-worker` 用 RPC（标准输入输出）驱动它，不编进 byok 的程序。需求提到 pi-rust 仓，它同时服务 byok 和 Officers。
-4. 每个 session 一个 worker 进程，由设备启动。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-rust。
-5. pi-rust 只使用 byok 注册的工具，自带的读写和命令工具关闭。文件、命令和 Host 的 MCP 工具都由 worker 执行。
+3. 内置 Pi 用 [pi-runtime](https://github.com/aimpact-inc/pi-runtime)。它是独立的可执行文件，`byok-worker` 用 [RPC](https://github.com/aimpact-inc/pi-runtime/blob/main/docs/rpc.md)（标准输入输出）驱动它，不编进 byok 的程序。需求提到它的仓库，那里不收任何一个产品的专用逻辑。
+4. 每个 session 一个 worker 进程，由设备启动。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-runtime。
+5. pi-runtime 没有自带的读写和命令工具，只使用 byok 注册的工具。文件、命令和 Host 的 MCP 工具都由 worker 执行。
 6. 环境变量由设备算好后整份传入，driver 不读自己的环境。默认继承用户环境，去掉 `CLAUDECODE` 和 `BYOK_*`，临时目录指向受管目录。
 7. 工具审批默认交给 agent 和用户自己的配置。Host 可以选择接管，接管后每次调用都要过 `ToolGate`；做不到的 runtime 直接拒绝启动。
 8. `close()` 返回成功，等于证明这个 session 的进程全部结束。证明不了就返回错误，workspace 继续锁住。
 9. 失败要注明证据来自结构化信号还是文本。模型能写出来的文本不算证明。
 
-第 2、3 条是 owner 在 2026-12-23 的裁定。第 6、7 条沿用 TS 仓 ADR-0037 的裁定。
+第 2、3 条是 owner 在 2026-12-23 的裁定。第 3 条原来写的是 pi-rust，同一天改为从它分出来的 pi-runtime：没有终端界面、插件和自带工具，只给宿主用。第 6、7 条沿用 TS 仓 ADR-0037 的裁定。
 
 ## 依赖规则
 
 - `oar` 固定到上游的一个提交。它 12 月 20 日才建仓，唯一的 tag 之后还在改 API。发布到 crates.io 后改用版本号。
-- 不依赖任何 `rpi-*` crate，`deny.toml` 会拒绝。
-- pi-rust 按版本和 SHA-256 固定，摘要对不上就拒绝启动。
+- 不依赖 `pi-runtime` 和任何 `rpi-*` crate，`deny.toml` 会拒绝。
+- pi-runtime 按版本和 SHA-256 固定，摘要对不上就拒绝启动。
 - 许可证白名单是 pi-rust 的那一份，加上 ISC 和 CDLA-Permissive-2.0。`oar` 通过 rustls 引入 `ring`、`rustls-webpki`、`untrusted` 和 `webpki-roots`，要用到这两种。owner 在 2026-12-23 批准。再放宽也要 owner 批准。发布可执行文件时附上第三方许可证文本。
 
 ## 理由
@@ -26,11 +26,12 @@
 - shell 工具和 agent 跑在一起。放进 daemon，agent 就和设备密钥、账本处在同一个进程。
 - `oar` 默认读宿主环境：`Launch.clean` 默认是 `false`，也没有对外的开关。独立进程只带我们给的环境，问题一次解决。
 - `oar` 对 ACP 类 agent 没设审批策略时，默认选 `allow_always`（`src/runtimes/acp/approvals.rs`）。byok 在合约里把“谁来批”写清楚，不依赖上游默认值。
-- pi-rust 的每次工具调用都是一条发给 worker 的请求，所以 `ToolGate` 对它天然成立。
-- `oar` 自带的 Pi 适配器不支持 Host 的 MCP 工具，所以 pi-rust 的 RPC 由 byok 自己的 driver 来说。
+- pi-runtime 的每次工具调用都是一条发给 worker 的请求，所以 `ToolGate` 对它天然成立。
+- `oar` 自带的 Pi 适配器不支持 Host 的 MCP 工具，所以 pi-runtime 的 RPC 由 byok 自己的 driver 来说。
 
 ## 没有选
 
 - **模型请求都经 daemon 转发，worker 拿不到 key。** 要让它真正有保护作用，还得用系统隔离挡住同用户的进程，这与 ADR-0037 的裁定相反。
-- **把 `rpi-harness` 链接进 worker。** pi-rust 的 PRD 要求以独立可执行文件交付。
+- **把 pi-runtime 链接进 worker。** 它的 PRD 要求以独立可执行文件交付，它崩溃时也不会带走 worker。
+- **两个都支持。** pi-rust 是带界面的完整程序，协议和 pi-runtime 不同，多接一个只会多一份 driver。
 - **fork `oar`。** TS 仓的 OAR fork 带着 66 处改动，每次升级都要重放，现在正在删除（TS 仓 #3433）。
