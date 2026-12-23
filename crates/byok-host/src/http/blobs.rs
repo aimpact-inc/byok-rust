@@ -261,10 +261,13 @@ impl App {
         let (tenant, device) = (&device.tenant, &device.installation);
         let until = UPLOADED.after(self.environment.now());
         let expected = blob_rows::expect(&*self.runs.store, tenant, id, until).await;
-        expected.map_err(internal)?;
+        let expected = expected.map_err(internal)?;
         upload.finish().await?;
-        let uploaded = self.runs.uploaded(tenant, device, id, size, until).await;
-        uploaded.map_err(internal)?;
+        let uploaded = self.runs.uploaded(tenant, device, id, size, &expected);
+        if !uploaded.await.map_err(internal)? {
+            // The device still has the bytes.
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "upload again").into());
+        }
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
