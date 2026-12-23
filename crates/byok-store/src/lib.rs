@@ -2,18 +2,28 @@
 //!
 //! A store loads a state, and later commits the next state together with the messages of the same
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
-//! [`execute`] are the only ways to change an attempt, so every backend gets the same rules.
+//! [`execute`] are the only ways to change an attempt that stands alone, and the functions of
+//! [`runs`] the only ways to change a run and its attempts, so every backend gets the same rules.
+//!
+//! An installation keeps its executions in a [`Journal`].
 
 pub mod devices;
+mod journal;
+pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
 mod sqlite_devices;
+#[cfg(feature = "sqlite")]
+mod sqlite_journal;
 
+pub use journal::{Entry, Journal};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite_devices::SqliteDevices;
+#[cfg(feature = "sqlite")]
+pub use sqlite_journal::SqliteJournal;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
@@ -102,6 +112,8 @@ pub enum ExecuteError {
     NotFound,
     #[error("the attempt id is already used for different work")]
     IdReused,
+    #[error("the attempt belongs to a run, which `runs::report` changes with it")]
+    OfRun,
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -155,6 +167,9 @@ pub async fn execute(
             .load(tenant, id)
             .await?
             .ok_or(ExecuteError::NotFound)?;
+        if current.value.run().is_some() {
+            return Err(ExecuteError::OfRun);
+        }
         let Decision::Commit { next, messages } = current.value.decide(command.clone())? else {
             return Ok(Applied::Replayed);
         };

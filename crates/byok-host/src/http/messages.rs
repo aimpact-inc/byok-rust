@@ -61,7 +61,7 @@ impl From<ExecuteError> for Unapplied {
                 | Refusal::Cancelled
                 | Refusal::AlreadySettled => RefusalReason::StateConflict,
             },
-            ExecuteError::IdReused | ExecuteError::Store(_) => {
+            ExecuteError::IdReused | ExecuteError::OfRun | ExecuteError::Store(_) => {
                 return Self::Stopped(internal(error));
             }
         })

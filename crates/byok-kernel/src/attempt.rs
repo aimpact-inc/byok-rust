@@ -4,12 +4,15 @@
 //! is still running has no outcome. The compiler rejects the combinations that the TypeScript SDK
 //! had to police with optional fields.
 
-use crate::{AgentId, AttemptId, Digest, Executor, InstallationId};
+use crate::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Attempt {
     id: AttemptId,
+    /// The run that this attempt can end or repeat. No rule of this module reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<RunId>,
     installation: InstallationId,
     agent: AgentId,
     phase: Phase,
@@ -157,6 +160,7 @@ impl Attempt {
         };
         let attempt = Self {
             id,
+            run: None,
             installation,
             agent,
             phase: Phase::Offered,
@@ -164,8 +168,24 @@ impl Attempt {
         (attempt, vec![message])
     }
 
+    /// [`Self::offer`] for an attempt of a run.
+    pub(crate) fn offer_of_run(
+        run: RunId,
+        id: AttemptId,
+        installation: InstallationId,
+        agent: AgentId,
+    ) -> (Self, Vec<Message>) {
+        let (attempt, messages) = Self::offer(id, installation, agent);
+        let run = Some(run);
+        (Self { run, ..attempt }, messages)
+    }
+
     pub fn id(&self) -> &AttemptId {
         &self.id
+    }
+
+    pub fn run(&self) -> Option<&RunId> {
+        self.run.as_ref()
     }
 
     pub fn installation(&self) -> &InstallationId {
