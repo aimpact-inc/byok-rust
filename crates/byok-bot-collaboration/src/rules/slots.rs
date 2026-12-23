@@ -4,8 +4,8 @@
 //! at the same time therefore write the same row, and the store refuses the second.
 
 use super::{Full, Refusal};
-use crate::{BotId, RunId, ThreadId};
-use byok_kernel::InstallationId;
+use crate::{BotId, ThreadId};
+use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
