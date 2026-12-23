@@ -129,7 +129,7 @@ impl Turns {
         let thread = self.bots.thread(tenant, thread).await?;
         let asks = thread.iter().flat_map(|thread| thread.asks());
         let mut steps = asks.filter_map(|ask| match ask {
-            Ask::Card { card: it, step } if it == card => Some(step.clone()),
+            Ask::Card { card: it, step, .. } if it == card => Some(step.clone()),
             Ask::Card { .. } | Ask::Question { .. } => None,
         });
         Ok(steps.next())

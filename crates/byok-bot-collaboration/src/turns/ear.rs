@@ -202,11 +202,21 @@ impl Context {
             Source::Owner { .. }
             | Source::Event { .. }
             | Source::Bot { .. }
+            | Source::Reports { .. }
             | Source::Forward { .. } => None,
         };
-        let earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+        let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+        earlier.retain(|answer| thread.remembers(&answer.turn, answer.ordinal));
         let mut refused = Vec::new();
-        if let Some(last) = thread.last() {
+        let last = match thread.last() {
+            Some(last) => {
+                let (row, _) = load::<Turn>(store, tenant, last.turn.as_str()).await?;
+                row.filter(|row| thread.remembers(&row.id, row.ordinal))
+                    .map(|_| last)
+            }
+            None => None,
+        };
+        if let Some(last) = last {
             let (end, _) = load::<TurnEnd>(store, tenant, last.turn.as_str()).await?;
             let end = end.map(|end| end.refused).unwrap_or_default();
             refused.extend(end.iter().map(content::data));

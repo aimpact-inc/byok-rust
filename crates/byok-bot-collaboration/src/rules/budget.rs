@@ -3,7 +3,7 @@
 //! The first turn of a request is its root. Every turn that work of the root causes is charged
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
-use super::Refusal;
+use super::{Refusal, Reports};
 use crate::{ThreadId, TurnId};
 use byok_kernel::RunId;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ use std::num::NonZeroU64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Root {
     id: TurnId,
+    /// The work came to the main thread, which hears how other threads end their part of it. It has
+    /// no part in what the owner says to another thread, or in what a routine does.
+    pub(super) of_main: bool,
     spent: Spent,
     /// When a device took each run that has not ended. A run counts from then on, not while it
     /// waits for its device.
@@ -25,6 +28,9 @@ pub struct Root {
     pub(super) messages: usize,
     /// How often each thread went on by itself.
     pub(super) continued: BTreeMap<ThreadId, usize>,
+    pub(super) reports: Option<Reports>,
+    /// The last turn that told the main thread about this root.
+    pub(super) told_in: Option<TurnId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,20 +65,32 @@ pub struct Usage {
 }
 
 impl Root {
-    pub(super) fn new(id: TurnId) -> Self {
+    pub(super) fn new(id: TurnId, of_main: bool) -> Self {
         Self {
             id,
+            of_main,
             spent: Spent::default(),
             running: BTreeMap::new(),
             limits: Limits::default(),
             opened: 0,
             messages: 0,
             continued: BTreeMap::new(),
+            reports: None,
+            told_in: None,
         }
     }
 
     pub fn id(&self) -> &TurnId {
         &self.id
+    }
+
+    /// What the main thread has not heard yet. See [`super::Command::Report`].
+    pub fn reports(&self) -> Option<&Reports> {
+        self.reports.as_ref()
+    }
+
+    pub fn told_in(&self) -> Option<&TurnId> {
+        self.told_in.as_ref()
     }
 
     /// Everything used up to `now`, including the time of the runs that still work.
