@@ -259,18 +259,12 @@ impl Agent {
             ReadOnly::WithoutShell if launch.read_only => {}
             ReadOnly::WithoutShell | ReadOnly::Tools(_) => return Ok(Vec::new()),
         }
-        let asked = app_server::dead_servers(command(installation)?, &launch.cwd);
-        let mut dead = match timeout(ASKED_WITHIN, asked).await {
-            Ok(dead) => dead.map_err(|error| OpenError::Failed(error.to_string()))?,
-            Err(_) => return Err(OpenError::Failed("the agent names no MCP servers".into())),
-        };
-        dead.retain(|dead| {
-            !launch
-                .mcp_servers
-                .iter()
-                .any(|ours| ours.name == dead.name())
-        });
-        Ok(dead)
+        let asked =
+            app_server::dead_servers(command(installation)?, &launch.cwd, &launch.mcp_servers);
+        match timeout(ASKED_WITHIN, asked).await {
+            Ok(dead) => dead.map_err(|error| OpenError::Failed(error.to_string())),
+            Err(_) => Err(OpenError::Failed("the agent names no MCP servers".into())),
+        }
     }
 
     fn options(&self, launch: Launch, dead: Vec<McpServer>) -> Result<SessionOptions, OpenError> {

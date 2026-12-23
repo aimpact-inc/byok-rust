@@ -18,11 +18,19 @@ pub(super) fn command(program: &Path, cwd: &Path) -> Command {
     command
 }
 
-/// For every MCP server that the user has turned on, one with its name that cannot start.
+/// For every MCP server that the user has turned on, one with its name that cannot start. Those of
+/// `ours` take the place of the one with their name anyway.
+///
+/// Fails when that is not possible: Codex does not begin without a server that is `required`, and
+/// `oar` takes only some names.
 ///
 /// `oar` turns every server on that it names, and Codex then forgets what an argument says about the
 /// others. TODO(botiverse/oar-rs): turn them off when `oar` can say `enabled = false`.
-pub(super) async fn dead_servers(program: &Path, cwd: &Path) -> io::Result<Vec<McpServer>> {
+pub(super) async fn dead_servers(
+    program: &Path,
+    cwd: &Path,
+    ours: &[byok_runtime::McpServer],
+) -> io::Result<Vec<McpServer>> {
     let params = json!({"cwd": cwd, "includeLayers": false});
     let answer = ask(command(program, cwd), "config/read", params).await?;
     let config = answer["config"].as_object();
@@ -31,17 +39,25 @@ pub(super) async fn dead_servers(program: &Path, cwd: &Path) -> io::Result<Vec<M
     let on = servers
         .into_iter()
         .flatten()
-        .filter(|(_, server)| server["enabled"] != false);
+        .filter(|(_, server)| server["enabled"] != false)
+        .filter(|(name, _)| !ours.iter().any(|ours| ours.name == **name));
     let dead = on.map(|(name, server)| {
+        let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-:@/.".contains(&byte);
+        if server["required"] == true || !name.bytes().all(is_plain) {
+            return Err(io::Error::other(format!(
+                "an agent that only reads gets no MCP server of its user, and {name:?} cannot be left \
+                 out, because it is required or because of its name"
+            )));
+        }
         // The rest of its settings stays, so it must be of the same kind.
-        if server["url"].is_null() {
+        Ok(if server["url"].is_null() {
             let program = program.to_string_lossy();
             McpServer::stdio(name, program, vec!["--version".to_owned()])
         } else {
             McpServer::http(name, "http://127.0.0.1:1/")
-        }
+        })
     });
-    Ok(dead.collect())
+    dead.collect()
 }
 
 pub(super) async fn ask(mut command: Command, method: &str, params: Value) -> io::Result<Value> {

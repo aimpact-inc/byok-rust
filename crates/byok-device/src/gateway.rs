@@ -44,6 +44,9 @@ pub struct Definition {
     pub input_schema: Box<RawValue>,
     /// Agents may run such a tool side by side with others.
     pub only_reads: bool,
+    /// An agent that only reads and coordinates gets the tool too, although it does not only read. For
+    /// what changes nothing outside of its own task.
+    pub for_read_only: bool,
     /// It destroys nothing, and it reaches nothing outside this device and its product. When the user of
     /// Codex wants to be asked, Codex refuses a tool that neither says this nor only reads.
     pub is_harmless: bool,
@@ -56,6 +59,8 @@ pub struct Listed {
     pub server: String,
     /// The JSON array `tools` in the answer to `tools/list`. The agent gets it byte for byte.
     pub tools: String,
+    /// The same without the tools that an agent which only reads does not get.
+    pub for_read_only: String,
     /// Of the name and the tools.
     pub digest: Digest,
 }
@@ -179,7 +184,9 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session.
+    /// Opens a server for one session. An agent that only reads neither sees nor calls a tool that
+    /// changes something. This is the one place that decides it, because the agents do not agree about
+    /// the hints of a tool. `read_only` is that of the launch, see [`byok_runtime::Launch::read_only`].
     ///
     /// `began_with` is the [`Serving::digest`] of the first launch of the session, and `None` only
     /// for a new one. With other tools, or other words about them, the session cannot go on: its whole
@@ -188,10 +195,18 @@ impl Gateway {
         &self,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
+        read_only: bool,
         began_with: Option<&Digest>,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let listed = tools.listed();
+        let mut listed = tools.listed();
+        if read_only {
+            listed = Listed::of(
+                listed.server,
+                listed.for_read_only.clone(),
+                listed.for_read_only,
+            );
+        }
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
             server: name,

@@ -78,6 +78,7 @@ impl Tools for SubmitResult {
             description: DESCRIPTION.into(),
             input_schema,
             only_reads: false,
+            for_read_only: true,
             is_harmless: true,
         };
         Listed::new(SERVER, vec![definition])

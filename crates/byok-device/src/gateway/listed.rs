@@ -29,7 +29,33 @@ impl Listed {
     pub fn new(server: &str, mut definitions: Vec<Definition>) -> Self {
         // A product that keeps its tools in a hash map would name them in another order every time.
         definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        let tools = definitions.iter().map(|tool| Tool {
+        let (tools, for_read_only) = (list(&definitions, false), list(&definitions, true));
+        Self::of(server.into(), tools, for_read_only)
+    }
+
+    pub(super) fn of(server: String, tools: String, for_read_only: String) -> Self {
+        let mut digest = String::new();
+        // No name has a space.
+        for byte in Sha256::digest(format!("{server} {tools}")) {
+            let _ = write!(digest, "{byte:02x}");
+        }
+        let Ok(digest) = Digest::new(digest) else {
+            unreachable!("it is not empty")
+        };
+        Self {
+            server,
+            tools,
+            for_read_only,
+            digest,
+        }
+    }
+}
+
+fn list(definitions: &[Definition], read_only: bool) -> String {
+    let tools = definitions
+        .iter()
+        .filter(|tool| !read_only || tool.only_reads || tool.for_read_only)
+        .map(|tool| Tool {
             name: &tool.name,
             description: &tool.description,
             input_schema: &tool.input_schema,
@@ -40,21 +66,8 @@ impl Listed {
                 open_world_hint: tool.is_harmless.then_some(false),
             },
         });
-        let Ok(tools) = serde_json::to_string(&tools.collect::<Vec<_>>()) else {
-            unreachable!("texts and flags are always JSON")
-        };
-        let mut digest = String::new();
-        // No name has a space.
-        for byte in Sha256::digest(format!("{server} {tools}")) {
-            let _ = write!(digest, "{byte:02x}");
-        }
-        let Ok(digest) = Digest::new(digest) else {
-            unreachable!("it is not empty")
-        };
-        Self {
-            server: server.into(),
-            tools,
-            digest,
-        }
-    }
+    let Ok(tools) = serde_json::to_string(&tools.collect::<Vec<_>>()) else {
+        unreachable!("texts and flags are always JSON")
+    };
+    tools
 }

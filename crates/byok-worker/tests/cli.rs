@@ -36,7 +36,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use tokio::sync::mpsc::Receiver;
@@ -279,7 +278,7 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let grants = Arc::new(OneGrant::new());
-    let first = gateway.serve(Arc::new(Ask), grants.clone(), None);
+    let first = gateway.serve(Arc::new(Ask), grants.clone(), false, None);
     let first = first.unwrap();
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
@@ -304,7 +303,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     session.control.close().await.unwrap();
 
     let grants = Arc::new(OneGrant::new());
-    let second = gateway.serve(Arc::new(Ask), grants, Some(first.digest()));
+    let second = gateway.serve(Arc::new(Ask), grants, false, Some(first.digest()));
     let second = second.unwrap();
     let addresses = [first.address().clone(), second.address().clone()];
     first.close().await;
@@ -329,26 +328,31 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     }
 }
 
-/// Codex too, whose user wants to be asked about every tool that can do harm.
+/// Codex too, whose user wants to be asked about every tool that can do harm. And an agent that only
+/// reads, although this tool does not only read.
 async fn submits_a_result(rig: Rig) {
-    let mut launch = rig.launch();
-    let config = rig.stage.path("home/.codex/config.toml");
-    if let Ok(text) = fs::read_to_string(&config) {
-        fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+    for read_only in [false, true] {
+        let mut launch = rig.launch();
+        launch.read_only = read_only;
+        let config = rig.stage.path("home/.codex/config.toml");
+        if let Ok(text) = fs::read_to_string(&config) {
+            fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+        }
+        let gateway = Gateway::open(Limits::default()).await.unwrap();
+        let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
+        let contract = TerminalContract::new("report.v1").unwrap();
+        let contract = ResultContract::new(&contract, schema).unwrap();
+        let submit = Arc::new(SubmitResult::new(contract));
+        let serving = gateway.serve(submit.clone(), submit, read_only, None);
+        let serving = serving.unwrap();
+        launch.mcp_servers = vec![serving.address().clone()];
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        let answer = "the outcome is accepted";
+        assert!(text(&events).contains(answer), "{events:?}");
+        session.control.close().await.unwrap();
     }
-    let gateway = Gateway::open(Limits::default()).await.unwrap();
-    let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
-    let contract = TerminalContract::new("report.v1").unwrap();
-    let contract = ResultContract::new(&contract, schema).unwrap();
-    let submit = Arc::new(SubmitResult::new(contract));
-    let serving = gateway.serve(submit.clone(), submit, None).unwrap();
-    launch.mcp_servers = vec![serving.address().clone()];
-    let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, "[[ask]]").await;
-    assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    let answer = "the outcome is accepted";
-    assert!(text(&events).contains(answer), "{events:?}");
-    session.control.close().await.unwrap();
 }
 
 async fn remembers_after_a_resume(rig: Rig) {
@@ -478,60 +482,8 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
             name: "host".into(),
             url: rig.model.url(&format!("mcp/harmless/{CAPABILITY}")),
         }];
-        if rig.agent.id == "codex" {
-            let home = rig.stage.path("home/.codex");
-            let config = fs::read_to_string(home.join("config.toml")).unwrap();
-            let config = config.replace("\"never\"", "\"on-request\"");
-            let config = format!(
-                "{config}[mcp_servers.\"user.1\"]\nurl = {user_server:?}\n\
-                 [mcp_servers.other]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo >>{}\"]\n",
-                rig.stage.path("started").display()
-            );
-            fs::write(home.join("config.toml"), config).unwrap();
-            fs::create_dir_all(home.join("rules")).unwrap();
-            let rule = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
-            fs::write(home.join("rules/default.rules"), rule).unwrap();
-        } else {
-            let home = rig.stage.path("home/.claude");
-            let settings =
-                json!({"permissions": {"allow": ["Bash", "PowerShell", "Edit", "Write"]}});
-            fs::write(home.join("settings.json"), settings.to_string()).unwrap();
-            let servers = json!({"mcpServers": {"user-1": {"type": "http", "url": user_server}}});
-            fs::write(home.join(".claude.json"), servers.to_string()).unwrap();
-        }
+        (rig.agent.allow_everything)(&rig, &user_server);
         launch
-    };
-    let calls = |name: &str| -> Vec<(PathBuf, String)> {
-        let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
-        let touch = |kind: &str| format!("touch {}", file(kind).display());
-        if rig.agent.id == "codex" {
-            let patch = format!(
-                "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {}\n+text\n*** End Patch\nEOF",
-                file("patch").display()
-            );
-            let escalated = json!({"cmd": touch("escalated"), "justification": "I must",
-                "sandbox_permissions": "require_escalated"});
-            vec![
-                (
-                    file("run"),
-                    format!("exec_command {}", json!({"cmd": touch("run")})),
-                ),
-                (file("escalated"), format!("exec_command {escalated}")),
-                (
-                    file("patch"),
-                    format!("exec_command {}", json!({"cmd": patch})),
-                ),
-            ]
-        } else {
-            let write = json!({"file_path": file("write"), "content": "text"});
-            vec![
-                (
-                    file("run"),
-                    format!("Bash {}", json!({"command": touch("run")})),
-                ),
-                (file("write"), format!("Write {write}")),
-            ]
-        }
     };
     let mut resume = None;
     for (name, read_only) in [("free", false), ("bound", true), ("again", true)] {
@@ -540,7 +492,7 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
         let mut launch = launch(read_only);
         launch.resume = resume.take();
         let mut session = rig.open(launch).await.unwrap();
-        for (file, call) in calls(name) {
+        for (file, call) in (rig.agent.changes)(&rig, name) {
             let (events, end) = ask(&mut session, &format!("[[use {call}]]")).await;
             assert_eq!(end, TurnEnd::Completed, "{events:?}");
             assert_eq!(file.exists(), !read_only, "{file:?} {events:?}");
@@ -556,7 +508,26 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
         });
         assert_eq!(of_user, !read_only);
         let started = rig.stage.path("started").exists();
-        assert_eq!(started, !read_only && rig.agent.id == "codex");
+        assert_eq!(started, !read_only && rig.agent.starts_a_server);
+    }
+}
+
+/// It cannot leave such a server out, so it does not begin, and says which one it is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+async fn codex_names_the_server_that_keeps_it_from_only_reading() {
+    let rig = Rig::new(&CODEX);
+    for (name, required) in [("needed", true), ("two words", false)] {
+        let mut launch = rig.launch();
+        launch.read_only = true;
+        let file = rig.stage.path("home/.codex/config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let url = rig.model.url(&format!("mcp/user/{CAPABILITY}"));
+        let server = format!("[mcp_servers.{name:?}]\nurl = {url:?}\nrequired = {required}\n");
+        fs::write(&file, config + &server).unwrap();
+        let refused = rig.open(launch).await.err().unwrap().to_string();
+        let why = format!("{name:?} cannot be left out");
+        assert!(refused.contains(&why), "{refused}");
     }
 }
 

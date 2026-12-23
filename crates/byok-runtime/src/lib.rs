@@ -83,8 +83,9 @@ pub struct Launch {
     /// is named.
     pub file_scope: Option<Vec<FileRoot>>,
     /// The agent only reads and coordinates. It cannot change a file or run a command that does, and it
-    /// gets no MCP server of its user, because nobody here knows what those do. `mcp_servers` stay. A
-    /// launch that resumes a session names the same value.
+    /// gets no MCP server of its user, because nobody here knows what those do. It can call every tool
+    /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
+    /// not look. A launch that resumes a session names the same value.
     pub read_only: bool,
 }
 
