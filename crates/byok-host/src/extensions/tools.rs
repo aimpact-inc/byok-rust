@@ -1,6 +1,6 @@
 //! Tools that an agent calls without asking anybody, because they change nothing.
 
-use super::{Definition, Unfit, object_schema, unfit};
+use super::{Connector, Credential, Definition, Unfit, object_schema, unfit};
 use crate::http::Failure;
 use crate::http::secret::content_hash;
 use async_trait::async_trait;
@@ -35,8 +35,13 @@ pub trait Tool: Send + Sync {
     fn definition(&self) -> Definition;
 
     /// `arguments` is what the model wrote, and only the tool checks it. A tool never takes from it
-    /// for whom it works.
-    async fn call(&self, caller: Caller<'_>, arguments: &str) -> Result<String, ToolError>;
+    /// for whom it works. The credential is there when the toolset has a connector.
+    async fn call(
+        &self,
+        caller: Caller<'_>,
+        credential: Option<&Credential>,
+        arguments: &str,
+    ) -> Result<String, ToolError>;
 }
 
 /// Why a call has no result. The model may read the text of this error, but not its source.
@@ -50,6 +55,7 @@ pub enum ToolError {
 }
 
 pub(super) struct Toolset {
+    connector: Option<Arc<dyn Connector>>,
     tools: BTreeMap<String, Box<dyn Tool>>,
     /// The definitions as text, made once.
     listed: String,
@@ -88,7 +94,11 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 impl Toolset {
-    pub(super) fn new(name: &str, tools: Vec<Box<dyn Tool>>) -> Result<Self, Unfit> {
+    pub(super) fn new(
+        name: &str,
+        connector: Option<Arc<dyn Connector>>,
+        tools: Vec<Box<dyn Tool>>,
+    ) -> Result<Self, Unfit> {
         if !is_toolset_name(name) {
             return Err(unfit(name, "a toolset has lower case words with - or _"));
         }
@@ -122,6 +132,7 @@ impl Toolset {
         let listed = serde_json::to_string(&listed).map_err(|_| unfit(name, "it is no JSON"))?;
         let tools = by_name.into_iter().map(|(name, (tool, _))| (name, tool));
         Ok(Self {
+            connector,
             tools: tools.collect(),
             // No name has a space.
             digest: digest(&format!("{name} {listed}")),
@@ -153,7 +164,8 @@ pub struct ListedToolset<'a> {
 /// [`Tools::digest`], and one that finds another digest later has to start anew.
 #[derive(Clone)]
 pub struct Tools {
-    toolsets: BTreeMap<String, Arc<Toolset>>,
+    /// Each with its connection.
+    toolsets: BTreeMap<String, (Arc<Toolset>, Option<String>)>,
     digest: Digest,
 }
 
@@ -167,9 +179,12 @@ impl fmt::Debug for Tools {
 }
 
 impl Tools {
-    pub(super) fn new(toolsets: BTreeMap<String, Arc<Toolset>>) -> Self {
+    pub(super) fn new(toolsets: BTreeMap<String, (Arc<Toolset>, Option<String>)>) -> Self {
         // Every digest has the same length.
-        let all: String = toolsets.values().map(|set| set.digest.as_str()).collect();
+        let all: String = toolsets
+            .values()
+            .map(|(set, _)| set.digest.as_str())
+            .collect();
         let digest = digest(&all);
         Self { toolsets, digest }
     }
@@ -180,11 +195,13 @@ impl Tools {
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = ListedToolset<'_>> {
-        self.toolsets.iter().map(|(name, toolset)| ListedToolset {
-            name,
-            tools: &toolset.listed,
-            digest: &toolset.digest,
-        })
+        self.toolsets
+            .iter()
+            .map(|(name, (toolset, _))| ListedToolset {
+                name,
+                tools: &toolset.listed,
+                digest: &toolset.digest,
+            })
     }
 
     pub async fn call(
@@ -195,10 +212,25 @@ impl Tools {
         arguments: &str,
     ) -> Result<String, ToolError> {
         let found = self.toolsets.get(toolset);
-        let Some(tool) = found.and_then(|toolset| toolset.tools.get(tool)) else {
+        let found =
+            found.and_then(|(set, connection)| Some((set, connection, set.tools.get(tool)?)));
+        let Some((set, connection, tool)) = found else {
             let why = format!("this session has no tool {tool:?} of {toolset:?}");
             return Err(ToolError::Refused(why));
         };
-        tool.call(caller, arguments).await
+        let Some(connector) = &set.connector else {
+            return tool.call(caller, None, arguments).await;
+        };
+        let credential = match connection {
+            Some(connection) => connector.credential(caller.tenant, connection).await,
+            None => Ok(None),
+        };
+        let credential = credential.map_err(|error| ToolError::Failed(error.into()))?;
+        let Some(credential) = credential else {
+            let why = "this tool has no connection to its account now, and the user has to sign in";
+            return Err(ToolError::Refused(why.into()));
+        };
+        let answer = tool.call(caller, Some(&credential), arguments).await;
+        credential.hide_answer(answer)
     }
 }

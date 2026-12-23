@@ -5,7 +5,10 @@
 //! process. Then the action is asked what it finds. **[`Action::run`] is never called twice for one
 //! key**, whatever happens in between.
 
-use super::{Definition, NotOffered, Registry, Unfit, object_schema, unfit};
+use super::{
+    Connector, Credential, Definition, NotOffered, Registry, Unavailable, Unfit, object_schema,
+    unfit,
+};
 use crate::http::secret::{content_hash, uuid_of};
 use crate::http::{Environment, Failure};
 use async_trait::async_trait;
@@ -38,6 +41,8 @@ pub struct ActionDefinition {
     /// The description has to change when the action comes to mean something else, because an
     /// approval holds only for the same [`Offered::contract`].
     pub about: Definition,
+    /// The connector whose account it works with.
+    pub connector: Option<String>,
     /// The owner may allow it for good. False for what must be asked every time.
     pub repeatable: bool,
     /// How long it may run: 1 second to 15 minutes.
@@ -53,6 +58,8 @@ pub struct Call<'a> {
     pub id: &'a str,
     /// The input as it was confirmed.
     pub input: &'a str,
+    /// It is there when the action has a connector.
+    pub credential: Option<&'a Credential>,
 }
 
 /// What is known about a call. Whoever is not sure says `Unknown`.
@@ -88,6 +95,7 @@ pub trait Action: Send + Sync {
 /// An action as the Host offers it now.
 pub struct Offered {
     action: Box<dyn Action>,
+    connector: Option<Arc<dyn Connector>>,
     definition: ActionDefinition,
     contract: Digest,
 }
@@ -102,8 +110,11 @@ impl fmt::Debug for Offered {
 }
 
 impl Offered {
-    pub(super) fn new(action: Box<dyn Action>) -> Result<Self, Unfit> {
-        let definition = action.definition();
+    pub(super) fn new(
+        action: Box<dyn Action>,
+        definition: ActionDefinition,
+        connector: Option<Arc<dyn Connector>>,
+    ) -> Result<Self, Unfit> {
         let about = &definition.about;
         if about.name.is_empty() {
             return Err(unfit("", "an action needs a name"));
@@ -122,6 +133,7 @@ impl Offered {
         let contract = Digest::new(content_hash(&parts)).expect("a digest is not empty");
         Ok(Self {
             action,
+            connector,
             definition,
             contract,
         })
@@ -140,6 +152,20 @@ impl Offered {
     pub fn check(&self, input: &str) -> Result<(), String> {
         self.action.check(input)
     }
+
+    /// What a call works with: nothing, a credential, or an error when it needs one and has none.
+    async fn credential(
+        &self,
+        tenant: &TenantId,
+        connection: Option<&str>,
+    ) -> Result<Option<Credential>, StartError> {
+        let Some(connector) = &self.connector else {
+            return Ok(None);
+        };
+        let connection = connection.ok_or(StartError::NotConnected)?;
+        let credential = connector.credential(tenant, connection).await?;
+        credential.map(Some).ok_or(StartError::NotConnected)
+    }
 }
 
 /// An action that a person or a rule confirmed.
@@ -153,6 +179,8 @@ pub struct Request {
     pub contract: Digest,
     /// Byte for byte as it was confirmed.
     pub input: String,
+    /// The connection to the account that was confirmed, when the action has a connector.
+    pub connection: Option<String>,
 }
 
 /// How an action ended. It is written once.
@@ -182,6 +210,10 @@ pub enum StartError {
     NotOffered(#[from] NotOffered),
     #[error("the action means something else than what was confirmed")]
     ContractChanged,
+    #[error("the tenant has no such connection now")]
+    NotConnected,
+    #[error(transparent)]
+    Unavailable(#[from] Unavailable),
     #[error("the key is already used for a different action")]
     KeyReused,
     #[error(transparent)]
@@ -325,6 +357,8 @@ impl Actions {
         if offered.contract != request.contract {
             return Err(StartError::ContractChanged);
         }
+        let connection = request.connection.as_deref();
+        let credential = offered.credential(tenant, connection).await?;
         let begun = self.environment.now();
         let until = begun.saturating_add(offered.definition.limit_ms);
         let state = State::Open {
@@ -347,8 +381,13 @@ impl Actions {
         }
         // From here on only this call may run it, until the time is over.
         let id = id(tenant, &record.request);
-        let run = offered.action.run(call(tenant, &id, &record.request));
-        let mut outcome = self.within(until, run).await;
+        let run = offered.action.run(Call {
+            tenant,
+            id: &id,
+            input: &record.request.input,
+            credential: credential.as_ref(),
+        });
+        let mut outcome = self.within(until, credential.as_ref(), run).await;
         if let Outcome::Unknown { .. } = outcome {
             self.log(&record.request, &outcome);
             outcome = self.look(tenant, &record.request).await;
@@ -392,19 +431,27 @@ impl Actions {
     }
 
     async fn look(&self, tenant: &TenantId, request: &Request) -> Outcome {
-        let outcome = match self.registry.action(&request.action) {
-            Ok(offered) => {
-                let id = id(tenant, request);
-                let find = offered.action.find(call(tenant, &id, request));
-                let until = self.environment.now().saturating_add(LOOK_MS);
-                self.within(until, find).await
-            }
-            Err(error) => Outcome::Unknown {
-                why: error.to_string(),
-            },
-        };
+        let outcome = self.find(tenant, request).await;
+        let outcome = outcome.unwrap_or_else(|error| Outcome::Unknown {
+            why: error.to_string(),
+        });
         self.log(request, &outcome);
         outcome
+    }
+
+    async fn find(&self, tenant: &TenantId, request: &Request) -> Result<Outcome, StartError> {
+        let offered = self.registry.action(&request.action)?;
+        let connection = request.connection.as_deref();
+        let credential = offered.credential(tenant, connection).await?;
+        let id = id(tenant, request);
+        let find = offered.action.find(Call {
+            tenant,
+            id: &id,
+            input: &request.input,
+            credential: credential.as_ref(),
+        });
+        let until = self.environment.now().saturating_add(LOOK_MS);
+        Ok(self.within(until, credential.as_ref(), find).await)
     }
 
     async fn learn(
@@ -462,12 +509,17 @@ impl Actions {
         Ok(Some(Versioned { revision, value }))
     }
 
-    /// Drops the work when its time is over.
-    async fn within(&self, until: u64, work: impl Future<Output = Outcome>) -> Outcome {
+    /// Drops the work when its time is over. What it says goes on without the credential.
+    async fn within(
+        &self,
+        until: u64,
+        credential: Option<&Credential>,
+        work: impl Future<Output = Outcome>,
+    ) -> Outcome {
         let left = || until.saturating_sub(self.environment.now());
         let mut work = pin!(work);
         let mut sleep = self.environment.sleep(left());
-        poll_fn(|context| {
+        let outcome = poll_fn(|context| {
             loop {
                 // The clock comes first. A computer that slept can wake up after the time is over,
                 // and then the work must not go on: somebody may have looked for it already.
@@ -484,7 +536,11 @@ impl Actions {
                 sleep = self.environment.sleep(left());
             }
         })
-        .await
+        .await;
+        match credential {
+            Some(credential) => credential.hide_outcome(outcome),
+            None => outcome,
+        }
     }
 
     fn log(&self, request: &Request, outcome: &Outcome) {
@@ -498,9 +554,4 @@ impl Actions {
 
 fn id(tenant: &TenantId, request: &Request) -> String {
     uuid_of(&["byok-action-v1", tenant.as_str(), &request.key])
-}
-
-fn call<'a>(tenant: &'a TenantId, id: &'a str, request: &'a Request) -> Call<'a> {
-    let input = &request.input;
-    Call { tenant, id, input }
 }
