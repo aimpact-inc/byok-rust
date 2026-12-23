@@ -92,6 +92,10 @@ impl Service {
         let name = name.to_owned();
         Ok(Self { name })
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
