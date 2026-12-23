@@ -192,6 +192,7 @@ impl Server {
             "ping" => result(id, "{}"),
             "tools/list" => result(id, &self.list),
             "tools/call" => {
+                self.tools.attempted();
                 let Some(call) = message.params() else {
                     return refusal(id, INVALID_PARAMS, "the call names no tool");
                 };
@@ -332,19 +333,24 @@ pub(super) async fn answer(
         return empty(StatusCode::BAD_REQUEST);
     }
     let body = Limited::new(body, limits.request_bytes).collect();
-    let body = match timeout(limits.time, body).await {
-        Ok(Ok(body)) => body.to_bytes(),
-        Ok(Err(error)) if error.is::<LengthLimitError>() => {
-            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+    let message = match timeout(limits.time, body).await {
+        Ok(Ok(body)) => {
+            serde_json::from_slice(&body.to_bytes()).map_err(|_| StatusCode::BAD_REQUEST)
         }
-        Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
-        Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
+        Ok(Err(error)) if error.is::<LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
     };
-    let Ok(message) = serde_json::from_slice(&body) else {
-        return empty(StatusCode::BAD_REQUEST);
-    };
-    let client = head.headers.get(CLIENT).cloned();
-    server.hear(client, message).await
+    match message {
+        Ok(message) => {
+            let client = head.headers.get(CLIENT).cloned();
+            server.hear(client, message).await
+        }
+        Err(status) => {
+            server.tools.attempted();
+            empty(status)
+        }
+    }
 }
 
 fn speaks_our_version(headers: &HeaderMap) -> bool {

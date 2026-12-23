@@ -205,6 +205,7 @@ impl Workspaces for Seams {
             prompt: prompt.into(),
             host_approves: false,
             time_limit: self.0.plan.time_limit,
+            result: None,
         })
     }
 
@@ -582,6 +583,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             usage,
             failure,
             memory_change: None,
+            document: None,
         };
         Some(format!("{:?}", Some(turn)))
     };

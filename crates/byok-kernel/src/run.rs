@@ -11,6 +11,7 @@
 //! caller. [`Run::wake`] names the next one at which a run needs [`Command::Wake`].
 
 use crate::attempt::{self, Attempt, Message, Outcome, Report, Settlement};
+use crate::retention::Keep;
 use crate::{AgentId, AttemptId, Digest, InstallationId, Lane, RunId};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +86,10 @@ pub struct Run {
     /// How many attempts were offered.
     attempts: u32,
     phase: Phase,
+    /// When it came to [`Phase::Ended`].
+    ended: Option<u64>,
+    /// The digest of the content that is no longer stored.
+    forgotten: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -211,6 +216,8 @@ impl Run {
             position: queue.last + 1,
             attempts: 0,
             phase: Phase::Queued,
+            ended: None,
+            forgotten: None,
         };
         let mut change = Change::default();
         let mut queue = Queue {
@@ -253,6 +260,25 @@ impl Run {
             | Phase::Working
             | Phase::Stopping => None,
         }
+    }
+
+    pub fn ended(&self) -> Option<u64> {
+        self.ended
+    }
+
+    /// Set when [`Self::forget`] removed the content of the run.
+    pub fn forgotten(&self) -> Option<&Digest> {
+        self.forgotten.as_ref()
+    }
+
+    /// The run without its content, or `None` while that must stay. The run itself and its attempts
+    /// stay for ever: they tell a late report and a repeated submission from new ones.
+    pub fn forget(&self, content: Digest, keep: Keep, now: u64) -> Option<Self> {
+        let is_over = self.ended.is_some_and(|ended| keep.after(ended) <= now);
+        (is_over && self.forgotten.is_none()).then(|| Self {
+            forgotten: Some(content),
+            ..self.clone()
+        })
     }
 
     /// Every attempt that was offered, the latest one last.
@@ -453,6 +479,7 @@ impl State<'_> {
         let phase = Phase::Ended { conclusion };
         change.runs.push(Run {
             phase,
+            ended: Some(now),
             ..self.run.clone()
         });
         if self.run.phase != Phase::Queued {

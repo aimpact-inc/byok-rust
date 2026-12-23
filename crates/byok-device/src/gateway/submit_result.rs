@@ -18,8 +18,8 @@ const DESCRIPTION: &str = "Submit the structured outcome of this execution, at m
 
 const ACCEPTED: &str = "the outcome is accepted";
 
-/// Takes one result that follows the contract and the schema of the offer. It lives as long as the task and is lost
-/// with it: only the terminal of the task is a durable result.
+/// Takes one result that follows the contract and the schema of the offer. It lives as long as the
+/// task and is lost with it: only the terminal of the task is a durable result.
 #[derive(Debug)]
 pub struct SubmitResult {
     contract: Arc<ResultContract>,
@@ -30,12 +30,15 @@ pub struct SubmitResult {
 #[derive(Debug)]
 enum State {
     NotCalled,
-    /// Every result so far was wrong.
+    /// Every result so far was wrong, or did not get here.
     Refused,
     Accepted(ResultDocument),
 }
 
 impl SubmitResult {
+    /// What an agent calls the tool.
+    pub const NAME: &str = "mcp__byokagentresult__submit_result";
+
     pub fn new(contract: ResultContract) -> Self {
         Self {
             contract: Arc::new(contract),
@@ -86,6 +89,13 @@ impl Tools for SubmitResult {
     /// An agent that lost its outcome must not look like one that has an empty one.
     fn needs_arguments(&self) -> bool {
         true
+    }
+
+    fn attempted(&self) {
+        let mut state = self.state();
+        if matches!(&*state, State::NotCalled) {
+            *state = State::Refused;
+        }
     }
 
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {

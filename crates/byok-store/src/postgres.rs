@@ -286,11 +286,12 @@ async fn deliver(
                        DO UPDATE SET last_seq = stream.last_seq + 1
                        RETURNING last_seq
                    )
-                   INSERT INTO byok.mailbox (tenant, installation, seq, body)
-                   SELECT $1, $2, last_seq, $3 FROM stream
+                   INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
+                   SELECT $1, $2, last_seq, $3, $4 FROM stream
                    RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
-        let body = serde_json::to_string(message)?;
-        one(transaction, sql, &[&tenant, &installation, &body]).await?;
+        let (attempt, body) = (message.attempt().as_str(), serde_json::to_string(message)?);
+        let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
+        one(transaction, sql, values).await?;
     }
     Ok(())
 }
@@ -344,5 +345,16 @@ impl AttemptStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let sql = "SELECT last_seq FROM byok.streams WHERE tenant = $1 AND installation = $2";
+        let names: Values<'_> = &[&tenant.as_str(), &installation.as_str()];
+        let row = self.row(sql, names).await?;
+        row.map_or(Ok(0), |row| unsigned(&row, "last_seq"))
     }
 }
