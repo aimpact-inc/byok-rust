@@ -181,6 +181,9 @@ impl Runtimes {
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
     /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
+    ///
+    /// With [`Launch::images`] the offer brings images. In the chosen launch it says whether the model
+    /// sees any, also when this offer has none, because the session has to keep it.
     pub async fn choose(
         &self,
         target: &ExecutionTarget,
@@ -195,9 +198,11 @@ impl Runtimes {
         let candidate = candidates
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
-        let launch = self.fill(launch, target).await?;
+        let (launch, sees_images) = self.fill(launch, target).await?;
         let chosen = candidate.probe(launch, host_approves).await;
-        chosen.map_err(|error| Refusal::of(&error))
+        let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;
+        chosen.launch.images &= sees_images;
+        Ok(chosen)
     }
 
     async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
@@ -224,7 +229,13 @@ impl Runtimes {
         })
     }
 
-    async fn fill(&self, mut launch: Launch, target: &HarnessTarget) -> Result<Launch, Refusal> {
+    /// Also tells whether the model sees images, as far as that does not depend on the runtime.
+    async fn fill(
+        &self,
+        mut launch: Launch,
+        target: &HarnessTarget,
+    ) -> Result<(Launch, bool), Refusal> {
+        let mut sees_images = true;
         let absent = |what: &str| Refusal::of(&OpenError::Unsupported(what.into()));
         // No runtime has these yet.
         if target.service_tier.is_some() {
@@ -251,7 +262,7 @@ impl Runtimes {
                 let Ok(resolved) = resolved else {
                     return Err(Refusal::unreadable());
                 };
-                let (provider, key) = resolved.map_err(|error| {
+                let resolved = resolved.map_err(|error| {
                     let ProviderError::Refused(refusal) = error else {
                         return Refusal::unreadable();
                     };
@@ -262,14 +273,18 @@ impl Runtimes {
                         retryable: false,
                     }
                 })?;
-                launch.provider = Some(provider);
-                launch.provider_key = key;
+                launch.provider = Some(resolved.provider);
+                launch.provider_key = resolved.key;
+                sees_images = resolved.sees_images;
+                if launch.images && !sees_images {
+                    return Err(absent("images"));
+                }
             }
             // Codex and Claude Code have them in no version of byok, and pi has only profiles.
             HarnessSelection::AdapterModel { .. } => return Err(absent("adapter-model")),
             HarnessSelection::Byok { .. } => return Err(absent("byok")),
         }
-        Ok(launch)
+        Ok((launch, sees_images))
     }
 }
 
@@ -324,6 +339,7 @@ impl Candidate {
         };
         let found = self.find(probed).await?;
         launch.executable = Some(found.executable);
+        launch.images = self.runtime.descriptor().images;
         Ok(Chosen {
             runtime: self.runtime.clone(),
             launch,
@@ -402,6 +418,11 @@ impl Refusal {
             },
             OpenError::Unsupported(what) if what == "read_only" => Self {
                 code: Some(DeclineCode::CoordinatorUnsupported),
+                ..unable
+            },
+            OpenError::Unsupported(what) if what == "images" => Self {
+                reason: "the selected agent or its model takes no images".into(),
+                code: Some(DeclineCode::BadRequest),
                 ..unable
             },
             OpenError::Unsupported(_) | OpenError::Missing(_) => unable,

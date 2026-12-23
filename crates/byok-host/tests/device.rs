@@ -25,7 +25,7 @@ use byok_runtime::{
     Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
     StillRunning, UserInput,
 };
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::{ClientVersion, ToolsetId};
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::DeviceName;
@@ -208,14 +208,23 @@ async fn run(
     let file = transport.mailbox_file();
     let store = SqliteMailbox::open(&place.join(&file)).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
+    let store = SqliteProfileStore::open(&place.join(transport.profiles_file())).unwrap();
+    let profiles = Arc::new(transport.profiles(Arc::new(store)));
     let outbox = Arc::new(TaskOutbox::new(
         post,
         transport.speaker(),
         Some(Arc::new(transport.blobs())),
+        profiles.clone(),
     ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, transport.blobs());
+    let admission = TaskAdmission::new(
+        runtimes,
+        BTreeMap::new(),
+        false,
+        transport.blobs(),
+        profiles,
+    );
     let admission = admission.with_toolsets(toolsets(identity));
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));

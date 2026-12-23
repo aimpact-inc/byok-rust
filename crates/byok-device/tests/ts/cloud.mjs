@@ -170,10 +170,9 @@ const listen = () => new Promise((resolve) => {
 await listen();
 
 /** What a product does before it submits a task that names the content. */
-async function put(text) {
+async function put(text, contentType = 'text/plain; charset=utf-8') {
   const bytes = Buffer.from(text);
   const contentHash = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-  const contentType = 'text/plain; charset=utf-8';
   const reservationId = randomUUID();
   const reservation = await core.quota.reserve(tenant, {
     reservationId, kind: 'object', expectedBytes: BigInt(bytes.length), contentHash, contentType, ttlMs: 60_000,
@@ -198,7 +197,7 @@ const commands = {
   },
   revoke: (deviceId) => cloud.revokeDevice(tenant, deviceId),
   put,
-  submit: async (deviceId, taskId, agentId, instruction, terminalProjection = { mode: 'none' }) => {
+  submit: async (deviceId, taskId, agentId, instruction, terminalProjection, images) => {
     const transfers = { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' };
     await cloud.submitAgentExecution(tenant, {
       taskId,
@@ -216,12 +215,13 @@ const commands = {
           },
           transfers,
         },
-        terminalProjection,
+        terminalProjection: terminalProjection ?? { mode: 'none' },
+        ...(images && { images }),
       },
     });
   },
   cancel: (taskId) => cloud.cancelTask(tenant, taskId, 'user'),
-  steer: (taskId, text) => cloud.steerTask(tenant, taskId, { text }),
+  steer: (taskId, text, images) => cloud.steerTask(tenant, taskId, { text, ...(images && { images }) }),
   heard: () => heard,
   lose: (...types) => {
     lost = types;

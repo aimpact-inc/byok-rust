@@ -24,7 +24,9 @@ use crate::rules::{
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::StartError;
-use byok_host::runs::{Added, Followed, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun};
+use byok_host::runs::{
+    Added, Followed, Home as AgentHome, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun,
+};
 use byok_kernel::attempt;
 use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
@@ -34,11 +36,13 @@ use byok_store::runs::{
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::offer::Offer as WireOffer;
 use rows::{
-    Begin, Freeing, Outgoing, Record, Rows, Work, change, decode, room_of, room_of_home, rule_key,
-    times,
+    Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
+    room_of_home, rule_key,
 };
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Deref;
+use std::slice::from_ref;
 use std::sync::{Mutex, PoisonError};
 
 /// Races that one call can lose. After that the caller repeats it.
@@ -160,6 +164,13 @@ pub enum Intent {
         what: PassOn,
         note: Option<String>,
     },
+    /// See [`Command::Report`]. Without a waiting turn that takes the news, `new` is the turn that
+    /// tells the main thread.
+    Report {
+        root: TurnId,
+        new: TurnId,
+        limits: Limits,
+    },
     Withdraw {
         thread: ThreadId,
     },
@@ -181,6 +192,10 @@ pub enum Intent {
         live: Live,
     },
     ReopenThread {
+        thread: ThreadId,
+    },
+    /// See [`Command::ClearContext`].
+    ClearContext {
         thread: ThreadId,
     },
     RenameThread {
@@ -341,12 +356,20 @@ pub enum Started {
 pub struct Freed {
     pub row: WakingRow,
     revision: u64,
+    /// See [`Freeing::unblocks`].
+    pub(crate) unblocks: Option<BotId>,
+}
+
+impl Freed {
+    /// Whether whoever finds this full waits here.
+    pub(crate) fn is_of(&self, full: &Full) -> bool {
+        rows::is_room_of(&self.row.key, full)
+    }
 }
 
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
 /// is the business of the kernel. This adds what the kernel does not know.
 #[derive(Clone, Debug)]
-#[expect(clippy::large_enum_variant, reason = "a step has one")]
 pub enum Heard {
     Ended {
         /// It counts for a run that completed. For one that failed, only a failure counts.
@@ -367,6 +390,7 @@ pub enum Heard {
         /// It has to tell what the lost session knew.
         offer: Box<WireOffer>,
         wait: u64,
+        beside: Vec<RowChange>,
     },
 }
 
@@ -417,9 +441,31 @@ pub struct Pending {
     revision: u64,
 }
 
+/// What a tenant has stored about its Bots.
+#[derive(Clone)]
+pub struct Reader {
+    runs: Runs,
+}
+
+impl fmt::Debug for Reader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
+}
+
+/// Changes it. Nobody asks here whose command it is: that is the business of
+/// [`Turns::command`](crate::turns::Turns::command).
 #[derive(Clone)]
 pub struct Bots {
-    runs: Runs,
+    reader: Reader,
+}
+
+impl Deref for Bots {
+    type Target = Reader;
+
+    fn deref(&self) -> &Reader {
+        &self.reader
+    }
 }
 
 impl fmt::Debug for Bots {
@@ -428,12 +474,7 @@ impl fmt::Debug for Bots {
     }
 }
 
-impl Bots {
-    /// The follower of these runs has to call [`follow`].
-    pub fn new(runs: Runs) -> Self {
-        Self { runs }
-    }
-
+impl Reader {
     pub(crate) fn store(&self) -> &dyn RunStore {
         self.runs.store()
     }
@@ -557,6 +598,15 @@ impl Bots {
         });
         named.collect()
     }
+}
+
+impl Bots {
+    /// The follower of these runs has to call [`follow`].
+    pub fn new(runs: Runs) -> Self {
+        Self {
+            reader: Reader { runs },
+        }
+    }
 
     /// Threads of all tenants with something whose time has come, by that time. The key of a row is
     /// the id of the thread. It is one of four things: its next turn can start ([`Thread::next`], for
@@ -578,7 +628,8 @@ impl Bots {
 
     /// Looks at a thread again at `until`, because what is due cannot happen now: its Bot is
     /// stopped and takes no answer, or its [`Live`] facts keep it open. Times after `now` stay as
-    /// they are, and the next change of the thread makes all of them count again.
+    /// they are, and so does a turn that can start. The next change of the thread makes all of them
+    /// count again.
     pub async fn postpone(
         &self,
         tenant: &TenantId,
@@ -586,17 +637,53 @@ impl Bots {
         now: u64,
         until: u64,
     ) -> Result<(), Error> {
-        let row = self
-            .store()
-            .load_row(tenant, Thread::AREA, id.as_str())
-            .await?;
+        self.wake_later(tenant, id.as_str(), |thread: &Thread| {
+            let later = deadlines(thread).map(|at| if at <= now { until } else { at });
+            later.chain(ready(thread)).min()
+        })
+        .await
+    }
+
+    /// Roots of all tenants with news for a main thread whose time has come, by that time, for
+    /// [`Intent::Report`]. The key of a row is the id of the root. It stays here until the main
+    /// thread is told or [`Self::postpone_reports`] is called.
+    pub async fn reports_due(
+        &self,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        self.store()
+            .waking_rows(Root::AREA, until, after, limit)
+            .await
+    }
+
+    /// Looks at a root again at `until`, because its budget is used up or the queue of the main
+    /// thread is full. The next change of the root, for example new limits, makes
+    /// it due again.
+    pub async fn postpone_reports(
+        &self,
+        tenant: &TenantId,
+        root: &TurnId,
+        until: u64,
+    ) -> Result<(), Error> {
+        let later = |root: &Root| root.reports().map(|_| until);
+        self.wake_later(tenant, root.as_str(), later).await
+    }
+
+    async fn wake_later<T: Record>(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        wake: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<(), Error> {
+        let row = self.store().load_row(tenant, T::AREA, key).await?;
         let row = row.ok_or(Error::NotFound)?;
-        let thread: Thread = decode(&row.value)?;
-        let mut later = change(&thread, Some(row.revision))?;
-        let times = times(&thread).map(|at| if at <= now { until } else { at });
-        later.wake = times.min();
+        let value: T = decode(&row.value)?;
+        let mut later = change(&value, Some(row.revision))?;
+        later.wake = wake(&value);
         match write_rows(self.store(), tenant, Vec::new(), vec![later]).await {
-            // The thread changed, which decides anew when it is due.
+            // The row changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -652,7 +739,7 @@ impl Bots {
         }
     }
 
-    /// Slots of all tenants that came free while threads waited for them.
+    /// What came free in all tenants while threads could wait for it.
     pub async fn rooms(
         &self,
         after: Option<&WakingRow>,
@@ -666,15 +753,17 @@ impl Bots {
             .await?
         {
             let found = self.store().load_row(&row.tenant, area, &row.key).await?;
-            rooms.extend(found.map(|found| Freed {
+            let Some(found) = found else { continue };
+            rooms.push(Freed {
                 row,
                 revision: found.revision,
-            }));
+                unblocks: decode::<Freeing>(&found.value)?.unblocks,
+            });
         }
         Ok(rooms)
     }
 
-    /// Threads that wait for a slot. The one that waits longest is first.
+    /// Threads that wait for this. The one that waits longest is first.
     pub async fn waiting(
         &self,
         freed: &Freed,
@@ -691,12 +780,41 @@ impl Bots {
         let room = Freeing {
             key: freed.row.key.clone(),
             freed_at: None,
+            unblocks: None,
         };
         let row = change(&room, Some(freed.revision))?;
         match write_rows(self.store(), &freed.row.tenant, Vec::new(), vec![row]).await {
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Lets the next turn of a thread wait until a device has the introduction of its Bot, and at
+    /// most until `until`. [`Error::Outdated`] when the device answered in the meantime.
+    pub async fn wait_for(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        introduction: (&AgentHome, RowCheck),
+        until: u64,
+        now: u64,
+    ) -> Result<(), Error> {
+        let (home, check) = introduction;
+        let room = rows::room_of_introduction(home.installation(), home.agent());
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = Rows::new(self.store(), tenant);
+            let thread: Thread = rows.need(thread.as_str()).await?;
+            let next = thread.next().ok_or(Refusal::NothingToStart)?;
+            still(self.store(), tenant, from_ref(&check)).await?;
+            rows.wait(&thread, room.clone(), next.since, Some(until), now)?;
+            if self
+                .write(tenant, rows.finish(from_ref(&check)).await?)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Conflict.into())
     }
 
     pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
@@ -873,7 +991,7 @@ impl Bots {
                         }
                         Full::Home => room_of_home(&submission),
                     };
-                    rows.wait(&thread, room, next.since)?;
+                    rows.wait(&thread, room, next.since, None, now)?;
                     if self.write(tenant, rows.finish(&[]).await?).await? {
                         return Ok(Started::Waits(full));
                     }
@@ -914,6 +1032,27 @@ impl Bots {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The row that wakes whoever waits for the introduction, for the commit of the answer of the device.
+/// It is there also when nobody waits, because somebody can start to wait just now.
+pub(crate) async fn introduced(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    home: &AgentHome,
+    now: u64,
+) -> Result<Vec<RowChange>, StoreError> {
+    let bot =
+        BotId::new(home.agent().as_str()).map_err(|error| StoreError::Backend(error.into()))?;
+    let mut rows = Rows::new(store, tenant);
+    let key = rows::room_of_introduction(home.installation(), home.agent());
+    rows.read::<Freeing>(&key).await?;
+    rows.replace(&Freeing {
+        key,
+        freed_at: Some(now),
+        unblocks: home.is_there().then_some(bot),
+    })?;
+    Ok(rows.finish(&[]).await?.rows)
 }
 
 /// The rows that change when somebody learned how the action of a card ended. `None` when there is
@@ -982,6 +1121,8 @@ struct Loaded {
     said_end: Option<TurnEnd>,
     said_in: Option<Thread>,
     root: Option<Root>,
+    /// Of [`Thread::untold_roots`].
+    roots: Vec<Root>,
     card: Option<Card>,
     card_end: Option<CardEnd>,
     question: Option<Question>,
@@ -1049,12 +1190,32 @@ impl Loaded {
                     }
                 }
             }
+            Intent::Report { root, new, .. } => {
+                let root: Root = rows.need(root.as_str()).await?;
+                let reports = root.reports().ok_or(Refusal::NotDue)?;
+                let bot: Bot = rows.need(reports.bot.as_str()).await?;
+                let main: Thread = rows.need(bot.main().as_str()).await?;
+                match root.takes_news(&bot, &main) {
+                    Some(id) => loaded.joinable = rows.read(id.as_str()).await?,
+                    None => rows.new_row::<Turn>(new.as_str()).await?,
+                }
+                loaded.bot = Some(bot);
+                loaded.thread = Some(main);
+                loaded.root = Some(root);
+            }
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
             | Intent::CancelTurn { thread, .. }
-            | Intent::CloseThread { thread, .. }
-            | Intent::CloseIdleThread { thread, .. }
+            | Intent::CloseThread { thread, .. } => {
+                let thread: Thread = rows.need(thread.as_str()).await?;
+                for root in thread.untold_roots() {
+                    loaded.roots.push(rows.need(root.as_str()).await?);
+                }
+                loaded.thread = Some(thread);
+            }
+            Intent::CloseIdleThread { thread, .. }
             | Intent::ReopenThread { thread }
+            | Intent::ClearContext { thread }
             | Intent::RenameThread { thread, .. }
             | Intent::ViewThread { thread, .. }
             | Intent::ReviewThread { thread, .. } => {
@@ -1183,6 +1344,7 @@ impl Loaded {
             Ask::Card {
                 card: it,
                 step: rules::Step::Approved { approval },
+                ..
             } if *it == card.id => match &approval.by {
                 Approver::Rule(scope) => Some(scope),
                 Approver::Owner => None,
@@ -1209,6 +1371,7 @@ impl Loaded {
         let the_thread = || self.thread.as_ref().ok_or(Error::NotFound);
         let on_card = |new: &TurnId, step| {
             Ok(Command::Card {
+                bot: the_bot()?,
                 thread: the_thread()?,
                 card: self.card.as_ref().ok_or(Error::NotFound)?,
                 new: new.clone(),
@@ -1228,7 +1391,6 @@ impl Loaded {
             What::Intent(intent) => intent,
             What::Act(act) => {
                 let start = OnCard::Start {
-                    bot: the_bot()?,
                     claim: act.claim.clone(),
                     offer: act.offer.as_ref(),
                     rule: self.rule.as_ref(),
@@ -1312,20 +1474,31 @@ impl Loaded {
                     note: note.clone(),
                 }
             }
+            Intent::Report { new, limits, .. } => Command::Report {
+                bot: the_bot()?,
+                main: the_thread()?,
+                root: self.root.as_ref().ok_or(Error::NotFound)?,
+                waiting: self.joinable.as_ref(),
+                new: new.clone(),
+                limits,
+            },
             Intent::Withdraw { .. } => Command::Withdraw {
                 bot: the_bot()?,
                 thread: the_thread()?,
             },
             Intent::Block { turn, reason, .. } => Command::Block {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
                 reason: reason.clone(),
             },
             Intent::CancelTurn { turn, .. } => Command::CancelTurn {
+                roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
             },
             Intent::CloseThread { routine_active, .. } => Command::CloseThread {
+                roots: &self.roots,
                 thread: the_thread()?,
                 routine_active: *routine_active,
             },
@@ -1334,6 +1507,9 @@ impl Loaded {
                 live,
             },
             Intent::ReopenThread { .. } => Command::ReopenThread {
+                thread: the_thread()?,
+            },
+            Intent::ClearContext { .. } => Command::ClearContext {
                 thread: the_thread()?,
             },
             Intent::RenameThread { title, .. } => Command::RenameThread {
@@ -1367,7 +1543,6 @@ impl Loaded {
                 ..
             } => {
                 let decide = OnCard::Decide {
-                    bot: the_bot()?,
                     by: by.clone(),
                     shown: shown.clone(),
                     verdict: *verdict,
@@ -1421,7 +1596,7 @@ impl Loaded {
     }
 }
 
-fn agent(bot: &BotId) -> Result<AgentId, Error> {
+pub(crate) fn agent(bot: &BotId) -> Result<AgentId, Error> {
     AgentId::new(bot.as_str()).map_err(|_| Error::InvalidId)
 }
 
@@ -1692,9 +1867,15 @@ fn finish(
     };
     let begin = rows.decided(changed, effects, now)?;
     let mut work = Vec::new();
-    if let (Some(begin), Some(Heard::SessionLost { offer, wait, .. }), Some(running)) =
-        (begin, heard, thread.running())
+    if let Some(Heard::SessionLost {
+        offer,
+        wait,
+        beside,
+        ..
+    }) = heard
+        && let (Some(begin), Some(running)) = (begin, thread.running())
     {
+        rows.add(beside.clone());
         rows.put(&begin.work(thread, owner))?;
         let submission = submission(thread, &running.device, &begin.run, *wait)?;
         work.push(new_run(submission, (**offer).clone()));

@@ -4,7 +4,7 @@
 //! An address carries its own credential, so it gets no token, and no error names it.
 
 use crate::connection::Session;
-use crate::http::{Answer, HttpError, Request};
+use crate::http::{Answer, Ask, HttpError, Request};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_wire::v9::Count;
@@ -13,7 +13,7 @@ use byok_wire::v9::http::{
     BlobDownloadUrlResponse, Body as _, CreateBlobRequest, CreateBlobResponse,
 };
 use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -47,17 +47,46 @@ impl Blobs {
         Self(session)
     }
 
+    /// Asks the Host in the name of this device. The answer is a success.
+    async fn ask(&self, path: &str, ask: Ask<'_>, key: Option<&str>) -> Result<String, BlobError> {
+        let request = Request {
+            path,
+            token: None,
+            ask,
+            idempotency_key: key,
+            deadline: ADDRESS_DEADLINE,
+            max_answer_bytes: MOST_ADDRESS_BYTES,
+        };
+        let answer = self.0.ask(request).await.map_err(|lost| {
+            BlobError::Unavailable(match lost {
+                Lost::Refused(why) | Lost::Unavailable { reason: why, .. } => why,
+                Lost::Halt(halt) => format!("this device has no connection: {halt:?}"),
+            })
+        })?;
+        check(answer.status)?;
+        Ok(answer.body)
+    }
+}
+
+/// Where the contents are that the Host only names.
+#[async_trait]
+pub trait Download: fmt::Debug + Send + Sync {
     /// The bytes that `blob` names, checked against its size and its digest. `most` bounds the
     /// memory.
     ///
     /// The address in the reference itself is not used: it can be older than the message.
-    pub async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError> {
+    async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError>;
+}
+
+#[async_trait]
+impl Download for Blobs {
+    async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError> {
         let size = usize::try_from(blob.size.get()).unwrap_or(usize::MAX);
         if size > most {
             return Err(BlobError::TooLong(most));
         }
         let path = format!("/byok/blobs/{}/url", segment(&blob.blob_id));
-        let answer = self.ask(&path, None, None).await?;
+        let answer = self.ask(&path, Ask::Get, None).await?;
         let address = BlobDownloadUrlResponse::decode(&answer);
         let Ok(BlobDownloadUrlResponse { download_url }) = address else {
             return Err(unavailable("the Host gave no address"));
@@ -75,31 +104,6 @@ impl Blobs {
             return Err(BlobError::Mismatch);
         }
         Ok(body)
-    }
-
-    /// Asks the Host in the name of this device. The answer is a success.
-    async fn ask(
-        &self,
-        path: &str,
-        body: Option<&str>,
-        key: Option<&str>,
-    ) -> Result<String, BlobError> {
-        let request = Request {
-            path,
-            token: None,
-            body,
-            idempotency_key: key,
-            deadline: ADDRESS_DEADLINE,
-            max_answer_bytes: MOST_ADDRESS_BYTES,
-        };
-        let answer = self.0.ask(request).await.map_err(|lost| {
-            BlobError::Unavailable(match lost {
-                Lost::Refused(why) | Lost::Unavailable { reason: why, .. } => why,
-                Lost::Halt(halt) => format!("this device has no connection: {halt:?}"),
-            })
-        })?;
-        check(answer.status)?;
-        Ok(answer.body)
     }
 }
 
@@ -126,7 +130,9 @@ impl Upload for Blobs {
         // The Host finds the declaration of an upload by this, so both requests have the same one.
         let key = format!("blob_{}", Uuid::new_v4());
         let request = request.encode();
-        let created = self.ask("/byok/blobs", Some(&request), Some(&key)).await?;
+        let created = self
+            .ask("/byok/blobs", Ask::Post(&request), Some(&key))
+            .await?;
         let Ok(CreateBlobResponse {
             blob_id,
             upload_url,
@@ -139,7 +145,7 @@ impl Upload for Blobs {
         let status = status.await;
         check(status.map_err(|error| BlobError::Unavailable(error.to_string()))?)?;
         let path = format!("/byok/blobs/{}/finalize", segment(&blob_id));
-        self.ask(&path, Some(""), Some(&key)).await?;
+        self.ask(&path, Ask::Post(""), Some(&key)).await?;
         Ok(BlobRef {
             blob_id,
             content_hash,

@@ -18,8 +18,8 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
-use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
+use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, MessageId, TenantId};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
     execute, offer,
@@ -86,6 +86,7 @@ impl Admission for World {
         let launch = place.launch(self.stage.env());
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
+            images: None,
             runtime: Arc::new(Counted {
                 runtime: runtimes.remove(0),
                 stage: Stage(self.stage.0.clone()),
@@ -97,6 +98,7 @@ impl Admission for World {
             time_limit: None,
             result: None,
             tools: None,
+            message: None,
         })
     }
 }
@@ -150,6 +152,17 @@ impl Outbox for World {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
+    }
+
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -291,18 +304,17 @@ impl Device {
         let ended = stored.execution.report().is_some();
         match outgoing {
             Outgoing::Event(_) => {}
-            Outgoing::Execution {
-                message, report, ..
-            } => {
+            Outgoing::Execution { message, bytes, .. } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),
                     Message::Settle { .. } => {
-                        assert_eq!(report, stored.report);
-                        note(&self.world.stage, "reports", &report.unwrap());
+                        assert_eq!(bytes, stored.report);
+                        note(&self.world.stage, "reports", &bytes.unwrap());
                     }
+                    Message::Say(_) => panic!("no agent said anything"),
                 }
-                let command = coordinator::command(message.clone(), installation());
+                let command = coordinator::command(message.clone(), installation()).unwrap();
                 let answer = execute(&self.store, &tenant(), &attempt(), command).await;
                 assert!(matches!(
                     answer,
@@ -320,7 +332,7 @@ impl Device {
                         cancelled.unwrap();
                         self.deliver(prompt).await;
                     }
-                    Message::Start => {}
+                    Message::Start | Message::Say(_) => {}
                     Message::Settle { .. } => self.executions.report_answered(&attempt()),
                 }
             }

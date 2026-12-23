@@ -16,13 +16,13 @@ use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::device::{Execution, Message, Offer, Report};
-use byok_kernel::{AgentId, AttemptId, Executor};
+use byok_kernel::{AgentId, AttemptId, Executor, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
     SessionRef, StillRunning, TurnEnd, UserInput,
 };
-use byok_store::SqliteJournal;
+use byok_store::{SqliteJournal, SqliteProfileStore};
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
 use byok_wire::v9::common::ToolsetId;
 use serde_json::value::RawValue;
@@ -148,12 +148,20 @@ impl Outbox for Post {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
 
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
     fn send(&self, _: &AttemptId, outgoing: Outgoing) {
-        if let Outgoing::Execution {
-            message, report, ..
-        } = outgoing
-        {
-            let _ = self.0.send((message, report));
+        if let Outgoing::Execution { message, bytes, .. } = outgoing {
+            let _ = self.0.send((message, bytes));
         }
     }
 }
@@ -187,10 +195,18 @@ impl Stage {
         };
         let candidates = vec![agent("plain", false), agent("able", true)];
         let runtimes = Runtimes::new(candidates, Arc::new(providers));
-        let blobs = transport(&identity).blobs();
+        let transport = transport(&identity);
+        let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
+        let profiles = Arc::new(transport.profiles(Arc::new(store)));
         let assertions = Assertions::new(identity.clone(), [AUDIENCE.to_owned()]).unwrap();
         let toolsets = Toolsets::new(assertions, vec![toolset(TOOLSET, "orders")]).unwrap();
-        let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, blobs);
+        let admission = TaskAdmission::new(
+            runtimes,
+            BTreeMap::new(),
+            false,
+            transport.blobs(),
+            profiles,
+        );
         Self {
             host,
             identity,

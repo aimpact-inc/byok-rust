@@ -608,6 +608,39 @@ fn read(message_type: &str, payload: &str) -> Payload {
     Envelope::decode(&line).unwrap().typed().unwrap()
 }
 
+#[test]
+fn a_task_used_the_tokens_of_all_its_requests() {
+    let used = |runtime: &str, numbers: &str| {
+        let said = format!(
+            r#"{{"executor":{{"id":"x"}},"usage":{{"runtime":"{runtime}",{numbers}"clientVersion":"1","reportedAt":"2026-01-01T00:00:00.000Z"}}}}"#
+        );
+        let Payload::TaskCancelled(said) = read("task.cancelled", &said) else {
+            panic!()
+        };
+        let Cancelled::Plain(said) = *said else {
+            panic!()
+        };
+        said.usage.unwrap().tokens()
+    };
+    let last = r#""promptTokens":10,"cachedInputTokens":100,"completionTokens":1,"#;
+    let step = r#"{"scope":"root","inputTokens":10,"cachedInputTokens":100,"cacheWriteInputTokens":1000,"outputTokens":1}"#;
+    let steps = format!(r#"{last}"steps":[{step},{step}],"#);
+    let whole = r#""steps":[{"scope":"root","inputTokens":10,"totalTokens":7},{"scope":"root"}],"#;
+    let nothing = format!(r#"{last}"steps":[{{"scope":"root"}}],"#);
+    for (runtime, of_last, of_steps) in [
+        ("claude", 111, 2222),
+        ("codex", 11, 22),
+        ("pi", 11, 22),
+        ("agy", 11, 22),
+    ] {
+        assert_eq!(used(runtime, last), Some(of_last), "{runtime}");
+        assert_eq!(used(runtime, &steps), Some(of_steps), "{runtime}");
+        assert_eq!(used(runtime, whole), Some(7), "{runtime}");
+        assert_eq!(used(runtime, &nothing), Some(of_last), "{runtime}");
+        assert_eq!(used(runtime, ""), None, "{runtime}");
+    }
+}
+
 /// The rows are those of `sealed-plain-codes.test.ts` of the TypeScript SDK.
 #[test]
 fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {

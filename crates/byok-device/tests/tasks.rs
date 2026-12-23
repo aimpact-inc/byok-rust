@@ -4,27 +4,31 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::blobs::{BlobError, Upload};
+use byok_device::blobs::{BlobError, Download, Upload};
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, RESULT_NOT_SUBMITTED, Refusal, Work};
+use byok_device::executions::{
+    Declined, Executions, MESSAGE_REFUSED, RESULT_NOT_SUBMITTED, Refusal, Work,
+};
 use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
+use byok_device::images::Images;
 use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
-use byok_kernel::Executor;
-use byok_kernel::device::Offer;
+use byok_kernel::device::{Execution, Offer};
+use byok_kernel::{AttemptId, Digest, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
     Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
     Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{Entry, Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
-    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
-    MessagesSendResponse,
+    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
+    HomeProjectionOutcome, MessagesSendRequest, MessagesSendResponse,
 };
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
@@ -33,16 +37,23 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 /// A prompt of the agent that waits for the Host before it uses a tool.
 const ASK: &str = "ask";
 /// The begin of a prompt whose rest the agent submits as its result.
 const SUBMIT: &str = "submit ";
+/// The begin of a prompt whose rest the agent sends as its message.
+const SEND: &str = "send ";
+const SEND_TOOL: &str = "send_agent_message";
+/// The begin of a prompt whose rest the agent sends while the disk is full.
+const INSIST: &str = "insist ";
 /// The provider key of every task. JSON writes it in another way.
 const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
@@ -60,11 +71,49 @@ const MOST_BATCH: usize = 100_000;
 
 // --- The agent ----------------------------------------------------------------------------------
 
-/// Plays the same events for every prompt but [`ASK`], [`SUBMIT`] and [`WAIT`].
+/// Plays the same events for every prompt but [`ASK`], [`SUBMIT`], [`SEND`] and [`WAIT`].
 #[derive(Clone, Debug)]
 struct Agent {
     descriptor: Descriptor,
     events: Vec<Event>,
+    disk: Disk,
+}
+
+/// A journal that can take no message for a while.
+#[derive(Clone, Debug)]
+struct Disk {
+    journal: SqliteJournal,
+    is_full: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Journal for Disk {
+    async fn executions(&self) -> Result<Vec<Execution>, StoreError> {
+        self.journal.executions().await
+    }
+
+    async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError> {
+        self.journal.load(attempt).await
+    }
+
+    async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
+        if entry.message.is_some() && self.is_full.load(SeqCst) {
+            return Err(StoreError::Conflict);
+        }
+        self.journal.commit(entry).await
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.journal.remove(attempts).await
+    }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.journal.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.journal.keep_session_tools(session, tools).await
+    }
 }
 
 #[derive(Debug)]
@@ -101,14 +150,39 @@ impl Runtime for Agent {
     }
 }
 
+impl Playing {
+    /// Uses the tool of the only server. Nobody asks the Host about it.
+    async fn call(&self, full_name: &str, name: &str, arguments: Value) -> Value {
+        let call = ToolCall {
+            name: full_name.into(),
+            arguments: arguments.to_string(),
+        };
+        let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
+        assert_eq!(verdict, Verdict::Allow);
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.post(&self.servers[0].url).body(body.to_string());
+        let answer = request.send().await.unwrap();
+        assert!(answer.status().is_success());
+        serde_json::from_str(&answer.text().await.unwrap()).unwrap()
+    }
+}
+
 #[async_trait]
 impl Control for Playing {
     fn session_ref(&self) -> SessionRef {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
+        if !images.is_empty() {
+            sender.send(say(&seen(&images))).await.unwrap();
+            return Ok(());
+        }
         let mut events = self.agent.events.clone();
         if text == WAIT {
             return Ok(());
@@ -116,20 +190,36 @@ impl Control for Playing {
         *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
-            let call = ToolCall {
-                name: SubmitResult::NAME.into(),
-                arguments: result.into(),
-            };
-            let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
-            assert_eq!(verdict, Verdict::Allow);
             let result: Value = serde_json::from_str(result).unwrap();
-            let body = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "submit_result", "arguments": result },
-            });
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let request = client.post(&self.servers[0].url).body(body.to_string());
-            assert!(request.send().await.unwrap().status().is_success());
+            self.call(SubmitResult::NAME, "submit_result", result).await;
+        }
+        if let Some(body) = text.strip_prefix(SEND) {
+            let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
+            let wrong = format!("my key is {KEY}");
+            for (body, is_wrong) in [
+                ("", true),
+                (&*wrong, true),
+                (body, false),
+                (body, false),
+                ("other", true),
+            ] {
+                let answer = self.call(&name, SEND_TOOL, json!({ "body": body })).await;
+                assert_eq!(answer["result"]["isError"] == true, is_wrong, "{answer}");
+            }
+        }
+        if let Some(body) = text.strip_prefix(INSIST) {
+            let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
+            let send = || self.call(&name, SEND_TOOL, json!({ "body": body }));
+            let is_full = &self.agent.disk.is_full;
+            is_full.store(true, SeqCst);
+            // A client gives up and asks again, and still nothing is stored.
+            for _ in 0..2 {
+                let early = timeout(Duration::from_millis(200), send()).await;
+                assert!(early.is_err(), "{early:?}");
+            }
+            is_full.store(false, SeqCst);
+            let answer = send().await;
+            assert_ne!(answer["result"]["isError"], true, "{answer}");
         }
         let gate = self.gate.clone().filter(|_| text == ASK);
         let pause = Duration::from_secs(u64::from(text == SLOW));
@@ -152,7 +242,12 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
+    async fn steer(&self, UserInput { images, .. }: UserInput) -> Result<(), ControlError> {
+        if !images.is_empty() {
+            let sender = self.events.lock().unwrap().clone().unwrap();
+            sender.send(say(&seen(&images))).await.unwrap();
+            sender.send(end()).await.unwrap();
+        }
         Ok(())
     }
 
@@ -167,6 +262,33 @@ impl Control for Playing {
             fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
         }
         Ok(())
+    }
+}
+
+/// What an agent finds when it opens the images.
+fn seen(images: &[PathBuf]) -> String {
+    let of_one = |path: &PathBuf| {
+        let content = fs::read_to_string(path).unwrap();
+        let extension = path.extension().unwrap().display();
+        format!("{content}.{extension} ")
+    };
+    images.iter().map(of_one).collect()
+}
+
+/// The images of the Host. The name of one says what comes of it.
+#[derive(Debug, Default)]
+struct Album(AtomicU32);
+
+#[async_trait]
+impl Download for Album {
+    async fn fetch(&self, blob: &BlobRef, _most: usize) -> Result<Vec<u8>, BlobError> {
+        let tries = self.0.fetch_add(1, SeqCst);
+        match &*blob.blob_id {
+            "exchanged" => Err(BlobError::Mismatch),
+            "late" if tries > 5 => Ok(b"late".into()),
+            "late" | "never" => Err(BlobError::Unavailable("no answer".into())),
+            name => Ok(name.into()),
+        }
     }
 }
 
@@ -199,14 +321,25 @@ impl Admission for Admit {
         let mut launch = place.launch(BTreeMap::new());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.resume = assignment.resume;
+        let of_prompt = assignment.images;
+        let images = of_prompt.is_some().then(|| {
+            let album = Arc::<Album>::default();
+            Images::new(of_prompt, album, place.scratch.clone())
+        });
+        launch.read_only = assignment.coordinator;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch,
-            host_approves: prompt == ASK || prompt.starts_with(SUBMIT),
+            host_approves: prompt == ASK
+                || [SUBMIT, SEND, INSIST]
+                    .iter()
+                    .any(|begin| prompt.starts_with(begin)),
             prompt,
+            images,
             time_limit: assignment.time_limit,
             result: assignment.result,
             tools: None,
+            message: assignment.message,
         })
     }
 }
@@ -230,6 +363,8 @@ struct State {
     received: Vec<(Instant, Value)>,
     /// The next answers to a type of message. `None` accepts it, and so does everything after them.
     refusals: HashMap<&'static str, VecDeque<&'static str>>,
+    /// What the device answered to projections.
+    completions: Vec<HomeProjectionCompletion>,
     /// The time from the arrival of a message to its answer.
     delay: Duration,
 }
@@ -256,7 +391,7 @@ impl Host {
             "seq": seq,
             "payload": payload,
         });
-        if name.starts_with("task.") {
+        if name.starts_with("task.") || name == "agent.message.disposition" {
             message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
@@ -365,10 +500,36 @@ impl Transport for Host {
     }
 }
 
+/// It takes no answer about the agent `unknown`.
+#[async_trait]
+impl Receipts for Host {
+    async fn complete(&self, completion: &HomeProjectionCompletion) -> Result<(), ProjectionError> {
+        let mut state = self.state.lock().unwrap();
+        state.completions.push(completion.clone());
+        if completion.agent_ref.agent_id.as_str() == "unknown" {
+            return Err(ProjectionError::Refused("not found".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
+    exchange: AbortHandle,
     _place: TempDir,
+    _running: SemaphorePermit<'static>,
+}
+
+/// macOS allows 256 open files, and a device has more than ten. So a test drops one before it starts
+/// another.
+static RUNNING: Semaphore = Semaphore::const_new(8);
+
+/// Its files are closed too.
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.exchange.abort();
+    }
 }
 
 impl Device {
@@ -378,6 +539,7 @@ impl Device {
     }
 
     async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
+        let running = RUNNING.acquire().await.unwrap();
         let place = tempfile::tempdir().unwrap();
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -391,38 +553,43 @@ impl Device {
             client_version: Some(ClientVersion::new("1.2.3").unwrap()),
             ingress: watch::channel(Some(ingress)).1,
         };
-        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads));
+        let host = Arc::new(Host::default());
+        let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
+        let profiles = Arc::new(Profiles::new(Arc::new(store), host.clone()));
+        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads, profiles));
         let homes = DeviceRoot::open(&path.join("root"))
             .unwrap()
             .recover()
             .await;
+        let disk = Disk {
+            journal: SqliteJournal::open(&path.join("journal")).unwrap(),
+            is_full: Arc::default(),
+        };
         let agent = Agent {
+            disk: disk.clone(),
             descriptor: Descriptor {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
                 provider_key: true,
                 resume: true,
+                read_only: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
             events,
         };
         let workspaces = AgentWorkspaces::new(&homes, Arc::new(Admit(agent)));
-        let journal = SqliteJournal::open(&path.join("journal")).unwrap();
-        let executions = Executions::open(
-            homes,
-            Arc::new(journal),
-            Arc::new(workspaces),
-            outbox.clone(),
-        );
+        let executions =
+            Executions::open(homes, Arc::new(disk), Arc::new(workspaces), outbox.clone());
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
-        let host = Arc::new(Host::default());
         let transport = host.clone();
-        tokio::spawn(async move { connection.run(&*transport, tasks).await });
+        let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
             host,
+            exchange: exchange.abort_handle(),
             _place: place,
+            _running: running,
         }
     }
 
@@ -456,6 +623,12 @@ fn policy() -> Value {
             "maxPendingBytesPerTenant": 1,
         },
         "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
+    })
+}
+
+fn message_egress(most_bytes: usize) -> Value {
+    json!({
+        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": most_bytes,
     })
 }
 
@@ -746,10 +919,6 @@ async fn a_cancellation_ends_the_task_even_when_its_reason_cannot_be_read() {
 
 #[tokio::test(start_paused = true)]
 async fn what_this_device_cannot_do_is_declined_with_a_code() {
-    let blob = json!({
-        "blobId": "b", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
-        "contentType": "image/png",
-    });
     let sealing = |categories: &[&str]| {
         json!({
             "scopeId": id(1), "epoch": 1, "categories": categories,
@@ -757,9 +926,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     };
     let fresh = json!({ "mode": "fresh" });
     let policy = policy();
-    let message = json!({
-        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1,
-    });
     let preparation = json!({ "reference": "r", "requestDigest": "d" });
     let document = json!({
         "mode": "result-document", "contract": "bot-turn-outcome.v9", "schema": { "type": "object" },
@@ -767,18 +933,10 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     let missing = "offer_capability_missing";
     for (changes, code) in [
         (
-            json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
-            missing,
-        ),
-        (
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
         ),
         (json!({ "requiredSkills": ["mail"] }), missing),
-        (
-            json!({ "egressPolicy": policy, "messageEgress": message }),
-            missing,
-        ),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),
@@ -833,6 +991,63 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         }
         assert_eq!(device.host.names(), ["task.decline"]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn images_reach_the_agent_or_the_host_learns_why_not() {
+    let images = |names: &[&str]| -> Value {
+        let image = |name: &&str| {
+            let blob = json!({
+                "blobId": name, "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
+                "contentType": "image/jpeg",
+            });
+            json!({ "blob": blob, "mediaType": "image/jpeg" })
+        };
+        names.iter().map(image).collect()
+    };
+    let start = async |names: &[&str]| {
+        let device = Device::start(vec![]).await;
+        let mut offer = offer("look");
+        offer["images"] = images(names);
+        device.host.send("task.offer", &offer);
+        device
+    };
+    for (name, class, retryable) in [
+        ("exchanged", "invalid_request", false),
+        ("never", "unknown", true),
+    ] {
+        let device = start(&["one", name]).await;
+        let fail = device.host.until("task.fail", 1).await.remove(0);
+        assert_eq!(fail["failure"]["class"], class, "{fail}");
+        assert_eq!(fail["retryable"], retryable);
+        assert!(!device.host.names().contains(&"task.started".to_owned()));
+    }
+
+    let device = start(&["one", "two"]).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    assert_eq!(
+        host.received("task.claim")[0]["capabilities"]["images"],
+        true
+    );
+    let steer = |name: &str| json!({ "text": "and this", "images": images(&[name]) });
+    host.send("task.steer", &steer("exchanged"));
+    let refused = host.until("task.steer_refused", 1).await;
+    assert_eq!(refused[0]["reason"], "invalid_request");
+    host.send("task.steer", &steer("late"));
+    let complete = host.until("task.complete", 1).await.remove(0);
+    assert_eq!(complete["summary"], "one.jpg two.jpg late.jpg ");
+
+    let device = start(&["one"]).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    host.send("task.steer", &steer("never"));
+    sleep(Duration::from_secs(60)).await;
+    assert!(host.received("task.steer_refused").is_empty());
+    host.send("task.cancel", &json!({}));
+    host.until("task.cancelled", 1).await;
+    let refused = host.until("task.steer_refused", 1).await;
+    assert_eq!(refused[0]["reason"], "task_not_active");
 }
 
 /// In real time, because the agent calls its tool over a socket. The Host decides about every tool,
@@ -901,6 +1116,8 @@ async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
         (&resume, &none, false),
         (&fresh, &other, true),
         (&resume, &other, true),
+        // With a message that the session did not have.
+        (&resume, &other, false),
     ]
     .into_iter()
     .enumerate()
@@ -909,6 +1126,9 @@ async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
         offer["session"] = session.clone();
         offer["egressPolicy"] = policy();
         offer["terminalProjection"] = projection.clone();
+        if number == 6 {
+            offer["messageEgress"] = message_egress(20);
+        }
         let task = format!("task-{number}");
         device.host.send_for(&task, "task.offer", &offer);
         if goes_on {
@@ -950,6 +1170,8 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     });
     let images = json!([{ "blob": blob, "mediaType": "image/png" }]);
     host.send("task.steer", &json!({ "text": "look", "images": images }));
+    // The session refuses this one and the receiver the next, so nothing orders the two.
+    host.until("task.steer_refused", 1).await;
     host.send("task.steer", &json!({ "text": 7 }));
     let refused = host.until("task.steer_refused", 2).await;
     let expected = [(2, "steer_unsupported"), (3, "invalid_request")];
@@ -971,8 +1193,26 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     host.send("task.cancel", &json!({}));
     host.until("task.cancelled", 1).await;
     sleep(Duration::from_secs(300)).await;
-    // The projection is message 4. A later version of the device gets it.
+    // The projection is message 4, and its content is not the one of its hash.
     assert_eq!(host.state.lock().unwrap().cursor, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_is_acknowledged_after_its_answer() {
+    let device = Device::start(vec![end()]).await;
+    for agent in ["agent-1", "unknown"] {
+        device.host.send("agent.home.projection", &json!({
+            "requestId": id(9),
+            "agentRef": { "agentId": agent, "profileRevision": "2" },
+            "projectionHash": "sha256:34db3e6ff9e07f59dc69927a0534134b4c7bcd71dfe27e739b004d8314f3d609",
+            "projection": { "persona": "Be brief.", "schemaVersion": "bot-profile.v1" },
+        }));
+    }
+    sleep(Duration::from_secs(300)).await;
+    let state = device.host.state.lock().unwrap();
+    assert_eq!(state.cursor, 2);
+    let outcomes: Vec<_> = state.completions.iter().map(|it| it.outcome).collect();
+    assert_eq!(outcomes, [HomeProjectionOutcome::Applied; 2]);
 }
 
 // --- Refusals of the Host -----------------------------------------------------------------------
@@ -1103,6 +1343,7 @@ async fn a_question_reaches_the_host_and_one_that_it_does_not_take_is_answered_n
     let complete = device.host.until("task.complete", 1).await.remove(0);
     assert_eq!(complete["summary"], format!("{:?}", Verdict::Allow));
 
+    drop(device);
     let device = Device::start(vec![]).await;
     device
         .host
@@ -1121,9 +1362,106 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 4);
 
+    drop(device);
     let device = Device::start(events).await;
     device.host.refuse("task.progress", &["type_unsupported"]);
     device.host.send("task.offer", &offer(SLOW));
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 1);
+}
+
+/// In real time, for the same reason. The task ends only after the Host has decided about the
+/// message.
+#[tokio::test]
+async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
+    let done = || vec![say("Look."), say(" Done. "), end()];
+    let too_long = "the answer of the agent cannot be its message";
+    for (prompt, events, most_bytes, sent, decision, end) in [
+        ("send hi", done(), 20, "hi", "accepted", "task.complete"),
+        ("go", done(), 20, "Look. Done.", "accepted", "task.complete"),
+        ("go", done(), 20, "Look. Done.", "refused", MESSAGE_REFUSED),
+        (
+            "go",
+            done(),
+            20,
+            "Look. Done.",
+            "state_conflict",
+            MESSAGE_REFUSED,
+        ),
+        (
+            "go",
+            done(),
+            20,
+            "Look. Done.",
+            "unreadable",
+            MESSAGE_REFUSED,
+        ),
+        ("go", done(), 20, "Look. Done.", "held", "task.cancelled"),
+        ("insist hi", done(), 20, "hi", "accepted", "task.complete"),
+        // The message arrives while the agent works, and a refusal ends its work.
+        ("send hi", vec![], 20, "hi", "refused", MESSAGE_REFUSED),
+        ("send hi", vec![], 20, "hi", "accepted", "task.cancelled"),
+        ("go", vec![end()], 20, "", "", "the agent wrote no message"),
+        ("go", done(), 5, "", "", too_long),
+    ] {
+        let what = format!("{prompt} {decision} {end}");
+        let device = Device::start(events).await;
+        let host = &device.host;
+        if decision == "state_conflict" {
+            host.refuse("agent.message.publish", &[decision]);
+        }
+        let mut offer = offer(prompt);
+        offer["egressPolicy"] = policy();
+        offer["session"] = json!({ "mode": "fresh" });
+        // An agent that only reads can send it too.
+        offer["coordinator"] = json!(true);
+        offer["messageEgress"] = message_egress(most_bytes);
+        host.send("task.offer", &offer);
+        if !sent.is_empty() {
+            let message = host.until("agent.message.publish", 1).await.remove(0);
+            assert_eq!(message["body"], sent, "{what}");
+            assert_eq!(message["byteCount"], sent.len());
+            assert_eq!(message["agentRef"], agent_ref());
+            assert_eq!(message["sessionRef"], "session-1");
+            if decision != "state_conflict" {
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    host.names().pop().unwrap(),
+                    "agent.message.publish",
+                    "{what}"
+                );
+                let mut disposition = message.clone();
+                for name in ["contentType", "body", "byteCount"] {
+                    disposition.as_object_mut().unwrap().remove(name);
+                }
+                disposition["outcome"] = json!(decision);
+                disposition["receiptId"] = json!(id(9));
+                // One about another message changes nothing.
+                let mut other = disposition.clone();
+                other["messageId"] = json!(id(8));
+                other["outcome"] = json!("refused");
+                host.send("agent.message.disposition", &other);
+                host.send("agent.message.disposition", &disposition);
+            }
+        }
+        if end == "task.cancelled" {
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                host.names().pop().unwrap(),
+                "agent.message.publish",
+                "{what}"
+            );
+            host.send("task.cancel", &json!({ "reason": "enough" }));
+        }
+        if end.starts_with("task.") {
+            host.until(end, 1).await;
+        } else {
+            let fail = host.until("task.fail", 1).await.remove(0);
+            let reason = fail["reason"].as_str().unwrap();
+            assert!(reason.starts_with(end), "{what}: {reason}");
+            assert_eq!(fail["retryable"], false);
+        }
+        let messages = host.received("agent.message.publish").len();
+        assert_eq!(messages, usize::from(!sent.is_empty()), "{what}");
+    }
 }

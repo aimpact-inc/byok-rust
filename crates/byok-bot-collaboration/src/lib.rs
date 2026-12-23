@@ -7,6 +7,7 @@
 //! [`channel`] talks with the owner over a chat platform.
 //! [`routine`] starts turns at planned times.
 //! [`turns`] puts them together and runs the turns of a Host.
+//! [`views`] reads what an interface shows.
 
 pub mod channel;
 pub mod content;
@@ -16,5 +17,6 @@ pub mod rules;
 pub mod store;
 mod table;
 pub mod turns;
+pub mod views;
 
 pub use ids::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};

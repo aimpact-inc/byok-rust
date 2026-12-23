@@ -8,15 +8,15 @@ use crate::content::{
     ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan, Quota,
-    Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
+    Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
+    Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::rows::{Record, change, decode};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::{NotOffered, Registry};
-use byok_host::runs::{Added, Followed, Follower};
+use byok_host::runs::{Added, Followed, Follower, Home};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RunStore};
@@ -24,7 +24,8 @@ use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, Tools
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
-    AgentEvidence, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure, TaskFailure,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure,
+    TaskFailure,
 };
 use byok_wire::v9::{MessageType, Payload, UniqueList};
 use serde::{Deserialize, Serialize};
@@ -39,8 +40,13 @@ pub struct Profile {
     /// The one person who talks with it, and who answers what it asks. It never changes.
     pub owner: PersonId,
     pub name: String,
-    /// See [`Opening::instructions`].
+    /// What the owner and the product always want from this Bot.
     pub instructions: String,
+}
+
+impl Profile {
+    /// The index of the Bots of a person, by their ids.
+    pub(crate) const OWNER: &'static str = "owner";
 }
 
 impl Record for Profile {
@@ -48,6 +54,14 @@ impl Record for Profile {
 
     fn key(&self) -> String {
         self.bot.to_string()
+    }
+
+    fn places(&self) -> Vec<Index> {
+        vec![Index {
+            index: Self::OWNER.into(),
+            group: self.owner.to_string(),
+            at: 0,
+        }]
     }
 }
 
@@ -94,7 +108,7 @@ pub(super) struct Told {
     /// Digest of the [`State`].
     pub state: Option<String>,
     /// See [`News`].
-    pub news: Vec<CardId>,
+    pub news: Vec<Item>,
     /// See [`Opening::actions`].
     pub actions: Vec<String>,
 }
@@ -107,12 +121,21 @@ impl Record for Told {
     }
 }
 
-/// Cards whose action got its end only after the Bot had heard that it is unknown. No turn starts for
-/// them: the next message of the thread tells it.
+/// What a thread has to hear and no turn starts for. Each message of the thread tells it until a turn
+/// ended well, because only such a turn has certainly read it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct News {
     pub thread: ThreadId,
-    pub cards: Vec<CardId>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Item {
+    /// Its action got its end only after the Bot had heard that it is unknown.
+    Card(CardId),
+    /// The turn asked for something that the Host did not do.
+    Refused(TurnId),
 }
 
 impl Record for News {
@@ -124,19 +147,26 @@ impl Record for News {
 }
 
 impl News {
-    pub async fn with(
+    /// Without what was read, and with what is new. `None` when nothing changes.
+    pub async fn after(
         store: &dyn RunStore,
         tenant: &TenantId,
         thread: &ThreadId,
-        card: CardId,
-    ) -> Result<RowChange, StoreError> {
+        read: &[Item],
+        new: Option<Item>,
+    ) -> Result<Option<RowChange>, StoreError> {
         let (news, revision) = load::<Self>(store, tenant, thread.as_str()).await?;
-        let mut cards = news.map(|news| news.cards).unwrap_or_default();
-        cards.push(card);
+        let before = news.map(|news| news.items).unwrap_or_default();
+        let mut items = before.clone();
+        items.retain(|item| !read.contains(item));
+        items.extend(new);
         // Old news is worth less than a short message.
-        cards.drain(..cards.len().saturating_sub(MOST_NEWS));
+        items.drain(..items.len().saturating_sub(MOST_NEWS));
+        if items == before {
+            return Ok(None);
+        }
         let thread = thread.clone();
-        change(&Self { thread, cards }, revision)
+        change(&Self { thread, items }, revision).map(Some)
     }
 }
 
@@ -171,12 +201,13 @@ pub(super) async fn answers(
 /// What the message of a turn is made of.
 pub(super) struct Context {
     pub profile: Profile,
-    revision: u64,
     role: Role,
     /// `None` when this version cannot say it.
     pub request: Option<String>,
+    /// All that the message tells of [`News`].
+    items: Vec<Item>,
     refused: Vec<String>,
-    news: Vec<(CardId, String)>,
+    news: Vec<String>,
     /// The oldest first.
     pub earlier: Vec<Earlier>,
 }
@@ -188,10 +219,9 @@ impl Context {
         thread: &Thread,
         turn: &Turn,
     ) -> Result<Self, StoreError> {
-        let (profile, revision) = load(store, tenant, thread.bot().as_str()).await?;
-        let (Some(profile), Some(revision)) = (profile, revision) else {
-            return Err(StoreError::Backend("a Bot without a profile".into()));
-        };
+        let (profile, _) = load::<Profile>(store, tenant, thread.bot().as_str()).await?;
+        let profile =
+            profile.ok_or_else(|| StoreError::Backend("a Bot without a profile".into()))?;
         let cause = match &turn.source {
             Source::Answer { question } => {
                 let (text, _) = load(store, tenant, question.as_str()).await?;
@@ -202,22 +232,31 @@ impl Context {
             Source::Owner { .. }
             | Source::Event { .. }
             | Source::Bot { .. }
+            | Source::Reports { .. }
             | Source::Forward { .. } => None,
         };
-        let earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
-        let mut refused = Vec::new();
-        if let Some(last) = thread.last() {
-            let (end, _) = load::<TurnEnd>(store, tenant, last.turn.as_str()).await?;
-            let end = end.map(|end| end.refused).unwrap_or_default();
-            refused.extend(end.iter().map(content::data));
-            let answer = earlier.first().filter(|answer| answer.turn == last.turn);
-            refused.extend(answer.into_iter().flat_map(|answer| answer.unfit.clone()));
-        }
-        let mut news = Vec::new();
-        let (cards, _) = load::<News>(store, tenant, thread.id().as_str()).await?;
-        for id in cards.map(|news| news.cards).unwrap_or_default() {
-            if let Some(Cause::Card(card, end)) = load_card(store, tenant, &id).await? {
-                news.extend(content::ended(&card, &end).map(|line| (id, line)));
+        let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+        earlier.retain(|answer| thread.remembers(&answer.turn, answer.ordinal));
+        let (items, _) = load::<News>(store, tenant, thread.id().as_str()).await?;
+        let items = items.map(|news| news.items).unwrap_or_default();
+        let (mut refused, mut news) = (Vec::new(), Vec::new());
+        for item in &items {
+            if !remembers(store, tenant, thread, item).await? {
+                continue;
+            }
+            match item {
+                Item::Card(card) => {
+                    if let Some(Cause::Card(card, end)) = load_card(store, tenant, card).await? {
+                        news.extend(content::ended(&card, &end));
+                    }
+                }
+                Item::Refused(turn) => {
+                    let (end, _) = load::<TurnEnd>(store, tenant, turn.as_str()).await?;
+                    let end = end.map(|end| end.refused).unwrap_or_default();
+                    refused.extend(end.iter().map(content::data));
+                    let (answer, _) = load::<Answer>(store, tenant, turn.as_str()).await?;
+                    refused.extend(answer.into_iter().flat_map(|answer| answer.unfit));
+                }
             }
         }
         let earlier = earlier.into_iter().rev().map(|answer| Earlier {
@@ -226,13 +265,13 @@ impl Context {
         });
         Ok(Self {
             profile,
-            revision,
             role: if thread.is_main() {
                 Role::Main
             } else {
                 Role::Worker
             },
             request: content::request(turn, cause.as_ref()),
+            items,
             refused,
             news,
             earlier: earlier.collect(),
@@ -240,8 +279,7 @@ impl Context {
     }
 
     pub fn message(&self, request: &str, state: Option<&State>) -> String {
-        let news: Vec<_> = self.news.iter().map(|(_, line)| line.clone()).collect();
-        message(request, state, &self.refused, &news)
+        message(request, state, &self.refused, &self.news)
     }
 
     pub fn told(
@@ -255,7 +293,7 @@ impl Context {
             thread: thread.clone(),
             turn: turn.clone(),
             state: state.map(content::digest_of),
-            news: self.news.iter().map(|(card, _)| card.clone()).collect(),
+            news: self.items.clone(),
             actions: actions.iter().map(|action| action.name.clone()).collect(),
         }
     }
@@ -270,22 +308,43 @@ impl Context {
         Opening {
             bot: self.profile.bot.clone(),
             role: self.role,
-            name: self.profile.name.clone(),
-            instructions: self.profile.instructions.clone(),
             target: target.clone(),
             toolsets: toolsets.clone(),
             tools_version,
             actions,
         }
     }
+}
 
-    pub fn envelope(&self, egress: EgressPolicy) -> Result<Envelope, StoreError> {
-        let revision = AgentProfileRevision::new(self.revision.to_string());
-        Ok(Envelope {
-            profile_revision: revision.map_err(backend)?,
-            egress,
-        })
+pub(super) fn envelope(home: &Home, egress: EgressPolicy) -> Result<Envelope, StoreError> {
+    let revision = AgentProfileRevision::new(home.revision().to_string());
+    Ok(Envelope {
+        profile_revision: revision.map_err(backend)?,
+        egress,
+    })
+}
+
+/// Whether the owner has not cleared the context since then.
+async fn remembers(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    thread: &Thread,
+    item: &Item,
+) -> Result<bool, StoreError> {
+    if thread.cleared().is_none() {
+        return Ok(true);
     }
+    let card = match item {
+        Item::Card(card) => load::<Card>(store, tenant, card.as_str()).await?.0,
+        Item::Refused(_) => None,
+    };
+    let turn = match (item, &card) {
+        (Item::Refused(turn), _) => turn,
+        (Item::Card(_), Some(card)) => &card.about.turn,
+        (Item::Card(_), None) => return Ok(false),
+    };
+    let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
+    Ok(turn.is_some_and(|turn| thread.remembers(&turn.id, turn.ordinal)))
 }
 
 async fn load_card(
@@ -332,6 +391,16 @@ impl Follower for Ear {
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError> {
         Ok(store::follow(step, self).await?)
     }
+
+    async fn home(
+        &self,
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        home: &Home,
+        now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        store::introduced(store, tenant, home, now).await
+    }
 }
 
 #[async_trait]
@@ -342,9 +411,11 @@ impl Listener for Ear {
                 Complete::Plain(complete) => {
                     let offer = offer(&ended).await?;
                     let asked = read_answer(ended.turn, &offer, complete.document.as_ref());
-                    let asked = asked.map_err(|unfit| Failure::Run {
-                        class: "output_schema".into(),
-                        reason: Some(unfit.to_string()),
+                    let asked = asked.map_err(|unfit| {
+                        Outcome::Failed(Failure::Run {
+                            class: "output_schema".into(),
+                            reason: Some(unfit.to_string()),
+                        })
                     });
                     let text = complete.final_message.as_ref();
                     let text = text.unwrap_or(&complete.summary).clone();
@@ -370,7 +441,21 @@ impl Listener for Ear {
                     Fail::Sealed(fail) => (None, &fail.failure, &fail.usage, &fail.evidence),
                 };
                 let said = Said {
-                    asked: Err(failed(failure.as_ref(), reason)),
+                    asked: Err(Outcome::Failed(failed(failure.as_ref(), reason))),
+                    session: None,
+                    usage: usage.as_ref(),
+                    evidence,
+                };
+                self.told(&ended, said, None).await
+            }
+            // What it used until then counts too.
+            Some(Payload::TaskCancelled(cancelled)) => {
+                let (usage, evidence) = match &**cancelled {
+                    Cancelled::Plain(cancelled) => (&cancelled.usage, &cancelled.evidence),
+                    Cancelled::Sealed(cancelled) => (&cancelled.usage, &cancelled.evidence),
+                };
+                let said = Said {
+                    asked: Err(Outcome::Cancelled),
                     session: None,
                     usage: usage.as_ref(),
                     evidence,
@@ -412,10 +497,20 @@ impl Listener for Ear {
             };
             rows.push(change(&answer, None)?);
         }
-        let succeeded = |row: &Row| matches!(row, Row::TurnEnd(end) if matches!(end.ending, Ending::Succeeded { .. }));
-        if made.iter().any(succeeded) {
-            rows.extend(has_read(&ended).await?);
+        let mut read = Vec::new();
+        let mut is_refused = matches!(heard, Some(Heard::Ended { unfit, .. }) if !unfit.is_empty());
+        for row in made {
+            if let Row::TurnEnd(end) = row
+                && end.turn == ended.turn.id
+            {
+                is_refused |= !end.refused.is_empty();
+                if matches!(end.ending, Ending::Succeeded { .. }) {
+                    read = has_read(&ended).await?;
+                }
+            }
         }
+        let refused = is_refused.then(|| Item::Refused(ended.turn.id.clone()));
+        rows.extend(News::after(store, tenant, ended.thread.id(), &read, refused).await?);
         let text = match heard {
             Some(Heard::Ended { text, .. }) => text.as_deref(),
             Some(Heard::SessionLost { .. }) | None => None,
@@ -427,7 +522,8 @@ impl Listener for Ear {
 }
 
 struct Said<'a> {
-    asked: Result<Asked, Failure>,
+    /// Or how the turn ends without a result.
+    asked: Result<Asked, Outcome>,
     session: Option<String>,
     usage: Option<&'a InferenceUsage>,
     evidence: &'a AgentEvidence,
@@ -483,15 +579,22 @@ impl Ear {
         let Followed {
             store,
             tenant,
-            change,
+            change: step,
             ..
         } = ended.step;
         let before = offer(ended).await?;
         let terms = before.terms();
         let egress = terms.egress_policy.clone();
         let egress = egress.ok_or_else(|| StoreError::Backend("not an offer of a Bot".into()))?;
+        // The device declines also when it got another introduction since the offer.
+        let agent = store::agent(ended.bot.id())?;
+        let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
+        let Some((home, _)) = home else {
+            return Ok(None);
+        };
         let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
-        let (told, _) = load::<Told>(store, tenant, ended.thread.id().as_str()).await?;
+        let thread = ended.thread.id();
+        let (told, revision) = load::<Told>(store, tenant, thread.as_str()).await?;
         let actions = told.map(|told| told.actions).unwrap_or_default();
         let Ok(actions) = proposable(&self.registry, &actions) else {
             return Ok(None);
@@ -499,25 +602,19 @@ impl Ear {
         let state = state(store, &*self.product, tenant, ended.thread, &actions).await?;
         let request = context.request.as_deref().unwrap_or_default();
         let message = context.message(request, state.as_ref());
+        let told = context.told(thread, &ended.turn.id, state.as_ref(), &actions);
         let (target, toolsets) = (&terms.target, &terms.required_toolsets);
         let opening = context.opening(target, toolsets, String::new(), actions);
         let plan = Plan::Fresh { reset: None };
-        let offer = opening.offer(
-            &plan,
-            &context.earlier,
-            &message,
-            &context.envelope(egress)?,
-        );
+        let offer = opening.offer(&plan, &context.earlier, &message, &envelope(&home, egress)?);
         let Ok(offer) = offer else { return Ok(None) };
-        let run = change
-            .runs
-            .iter()
-            .find(|run| *run.id() == ended.running.run);
+        let run = step.runs.iter().find(|run| *run.id() == ended.running.run);
         let wait = run.map_or(0, |run| run.submission().wait);
         Ok(Some(Heard::SessionLost {
             retry: RunId::new(name(ended.turn.id.as_str(), "run", 1)).map_err(backend)?,
             offer: Box::new(offer),
             wait,
+            beside: vec![change(&told, revision)?],
         }))
     }
 
@@ -553,7 +650,7 @@ impl Ear {
                     deeds: asked.deeds,
                 }
             }
-            Err(failure) => Outcome::Failed(failure),
+            Err(outcome) => outcome,
         };
         let changed = match &said.evidence.memory_change {
             Some(MemoryChange::ReaderAttributed { paths }) => {
@@ -584,19 +681,13 @@ impl Ear {
     }
 }
 
-/// The news that this turn has certainly read is no news any more.
-async fn has_read(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
+/// The news in the message of this turn.
+async fn has_read(ended: &Ended<'_>) -> Result<Vec<Item>, StoreError> {
     let Followed { store, tenant, .. } = ended.step;
     let thread = ended.thread.id();
     let (told, _) = load::<Told>(store, tenant, thread.as_str()).await?;
-    let told = told.filter(|told| told.turn == ended.turn.id && !told.news.is_empty());
-    let Some(told) = told else { return Ok(None) };
-    let (news, revision) = load::<News>(store, tenant, thread.as_str()).await?;
-    let Some(mut news) = news else {
-        return Ok(None);
-    };
-    news.cards.retain(|card| !told.news.contains(card));
-    change(&news, revision).map(Some)
+    let told = told.filter(|told| told.turn == ended.turn.id);
+    Ok(told.map(|told| told.news).unwrap_or_default())
 }
 
 /// What the run was offered.
@@ -614,12 +705,9 @@ async fn offer(ended: &Ended<'_>) -> Result<Offer, StoreError> {
 }
 
 fn usage(usage: &InferenceUsage) -> Usage {
-    let tokens = [usage.prompt_tokens, usage.completion_tokens];
-    let tokens = tokens.into_iter().flatten().map(|count| count.get());
-    let number = |number: i64| u64::try_from(number).unwrap_or(0);
     Usage {
-        ms: usage.duration_ms.map(|ms| number(ms.get())),
-        tokens: number(tokens.sum()),
+        ms: usage.duration_ms.map(|ms| ms.get().unsigned_abs()),
+        tokens: usage.tokens().unwrap_or_default(),
     }
 }
 
@@ -659,7 +747,9 @@ fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
         Some(DeclineCode::RuntimeUnavailable) => {
             matches!(cause, Some(RuntimeUnavailableCause::ProbeFailed))
         }
-        Some(_) | None => false,
+        // It has another introduction of the Bot than the session, or no such session.
+        None => details.retryable == Some(false),
+        Some(_) => false,
     };
     is_lost && matches!(ended.running.session, Plan::Resume { .. })
 }

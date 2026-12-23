@@ -3,7 +3,7 @@
 #![allow(dead_code)] // Each test binary uses its own part.
 
 use crate::register;
-use crate::support::{NoBlobs, offer};
+use crate::support::{self, NoBlobs, offer};
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
@@ -11,15 +11,19 @@ use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
 };
-use byok_bot_collaboration::store::Request;
-use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Said, Turns};
+use byok_bot_collaboration::store::{Bots, Request};
+use byok_bot_collaboration::turns::{
+    Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
+};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::Registry;
 use byok_host::http::{Environment, Failure as Internal};
+use byok_host::runs::Home;
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
-use byok_kernel::{AttemptId, Digest, Executor, InstallationId, TenantId};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
+use byok_wire::v9::http::HomeProjectionOutcome;
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -56,7 +60,7 @@ impl Product for Fixed {
         let offer = offer("", "model", "policy");
         Ok(Placed::At(Box::new(Place {
             device: device(),
-            device_limit: 16,
+            device_limit: DeviceLimit::new(16).unwrap(),
             provider: "fast".into(),
             runtime: "codex".into(),
             account: Account::Default,
@@ -224,7 +228,7 @@ impl Stage {
     }
 
     pub fn routines(&self) -> Routines {
-        Routines::new(self.host().bots().clone())
+        Routines::new(Bots::new(self.host().runs().clone()))
     }
 
     /// The owner writes in the main thread.
@@ -262,6 +266,9 @@ impl Stage {
     /// What the device was offered since it asked last.
     pub async fn work(&mut self) -> Vec<Work> {
         self.advance().await;
+        if self.take_introduction().await {
+            self.advance().await;
+        }
         let store = self.store();
         let mail = store.deliveries(&tenant(), &device(), self.seen, 99).await;
         let mut work = Vec::new();
@@ -280,6 +287,22 @@ impl Stage {
             }
         }
         work
+    }
+
+    /// The device stores who the Bot is, when it is asked to.
+    async fn take_introduction(&self) -> bool {
+        let agent = AgentId::new(bot().as_str()).unwrap();
+        let (tenant, device) = (tenant(), device());
+        let home = Home::load(&*self.store(), &tenant, &device, &agent).await;
+        let home = home.unwrap().map(|(home, _)| home);
+        let Some(home) = home.filter(|home| home.waits_since().is_some()) else {
+            return false;
+        };
+        let said = support::answer(&home, &tenant, HomeProjectionOutcome::Applied);
+        let host = self.host();
+        let taken = host.runs().take_home(&tenant, &device, &said, self.now());
+        taken.await.unwrap().unwrap();
+        true
     }
 
     async fn report(&self, of: &Work, command: Command, said: Option<Payload>) {

@@ -15,7 +15,7 @@ use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::device::{
     Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId};
+use byok_kernel::{AgentId, AttemptId, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
@@ -61,6 +61,7 @@ fn steer(text: &str) -> Steer {
         message: format!("message {text}"),
         sealed: false,
         text: text.into(),
+        images: None,
     }
 }
 
@@ -186,6 +187,7 @@ impl Workspaces for Seams {
             }));
         }
         Ok(Work {
+            images: None,
             runtime: Arc::new(self.clone()),
             launch: Launch {
                 cwd: PathBuf::new(),
@@ -211,6 +213,7 @@ impl Workspaces for Seams {
             time_limit: self.0.plan.time_limit,
             result: None,
             tools: None,
+            message: None,
         })
     }
 
@@ -313,6 +316,17 @@ impl Outbox for Seams {
         }
     }
 
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
         if let Some(call) = &mut *self.0.unacknowledged.lock().unwrap() {
             assert!(!poll(call), "acknowledged before {outgoing:?}");
@@ -359,6 +373,7 @@ impl Device {
                 execution,
                 offer: String::new(),
                 report: None,
+                message: None,
             };
             journal.commit(&entry).await.unwrap();
         }
@@ -411,9 +426,7 @@ impl Device {
 
     async fn next_with_report(&mut self) -> (Message, Option<String>) {
         match self.sent().await {
-            Outgoing::Execution {
-                message, report, ..
-            } => (message, report),
+            Outgoing::Execution { message, bytes, .. } => (message, bytes),
             outgoing @ (Outgoing::Event(_)
             | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }

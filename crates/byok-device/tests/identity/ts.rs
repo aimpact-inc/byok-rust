@@ -3,11 +3,11 @@
 use crate::connection::transport;
 use crate::device::{Device, Nothing, until_stopped};
 use byok_device::admission::TaskAdmission;
-use byok_device::blobs::Upload as _;
+use byok_device::blobs::{Download as _, Upload as _};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;
-use byok_device::http::{Client, Request};
+use byok_device::http::{Ask, Client, Request};
 use byok_device::identity::{Identity, IdentityError};
 use byok_device::mailbox::{Connection, Transport as _};
 use byok_device::providers::Providers;
@@ -17,7 +17,7 @@ use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::Executor;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Runtime as _};
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::{Count, MessageType, Payload};
 use serde_json::{Value, json};
@@ -160,22 +160,32 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     let place = place.path().canonicalize().unwrap();
     let store = SqliteMailbox::open(&place.join("mailbox")).unwrap();
     let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
+    let store = SqliteProfileStore::open(&place.join("profiles")).unwrap();
+    let profiles = Arc::new(transport.profiles(Arc::new(store)));
     let outbox = Arc::new(TaskOutbox::new(
         post,
         transport.speaker(),
         Some(Arc::new(transport.blobs())),
+        profiles.clone(),
     ));
     let root = DeviceRoot::open(&place.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
     let pi = Candidate {
         runtime: Arc::new(ScriptedRuntime::new(Descriptor {
             id: Executor::new("pi").unwrap(),
+            instructions: true,
             ..ScriptedRuntime::plain().descriptor().clone()
         })),
         executable: None,
     };
     let runtimes = Runtimes::new(vec![pi], providers);
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, transport.blobs());
+    let admission = TaskAdmission::new(
+        runtimes,
+        BTreeMap::new(),
+        false,
+        transport.blobs(),
+        profiles,
+    );
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&place.join("journal")).unwrap());
@@ -191,8 +201,13 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     assert_eq!(read.unwrap(), b"[1]");
 
     let id = identity.installation().unwrap().device_id;
-    server.ask(&format!("submit {}", id.as_str()));
     let started = Instant::now();
+    let hash = server.text(&format!("project {}", id.as_str()));
+    while server.text(&format!("projected {}", id.as_str())) != "applied" {
+        assert!(started.elapsed() < Duration::from_secs(30), "no answer");
+        sleep(Duration::from_millis(50)).await;
+    }
+    server.ask(&format!("submit {}", id.as_str()));
     let ended = loop {
         let ended = server.ask("ended");
         if !ended[0].is_null() {
@@ -204,6 +219,8 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     running.abort();
     assert_eq!(ended[0]["type"], "task.complete", "{ended}");
     assert_eq!(ended[0]["payload"]["summary"], "hello");
+    let ran_with = json!({ "profileRevision": "1", "projectionHash": hash });
+    assert_eq!(ended[0]["payload"]["agentHomeProjection"], ran_with);
     let shown = ended[1].to_string();
     assert!(shown.contains("hello"), "{shown}");
 }
@@ -213,7 +230,7 @@ async fn assert_accepted(url: &str, identity: &Identity) {
     let request = Request {
         path: "/byok/messages",
         token: Some(&token),
-        body: Some(r#"{"messages":[]}"#),
+        ask: Ask::Post(r#"{"messages":[]}"#),
         deadline: Duration::from_secs(15),
         idempotency_key: None,
         max_answer_bytes: 1000,
