@@ -61,6 +61,7 @@ fn steer(text: &str) -> Steer {
         message: format!("message {text}"),
         sealed: false,
         text: text.into(),
+        images: None,
     }
 }
 
@@ -186,6 +187,7 @@ impl Workspaces for Seams {
             }));
         }
         Ok(Work {
+            images: None,
             runtime: Arc::new(self.clone()),
             launch: Launch {
                 cwd: PathBuf::new(),

@@ -5,7 +5,7 @@
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
-    Capabilities, KeyChange, KeyState, Profile, ProviderError, Providers, Refusal,
+    Capabilities, KeyChange, KeyState, Profile, ProviderError, Providers, Refusal, Resolved,
 };
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use byok_runtime::{Protocol, Provider, ProviderKey};
@@ -140,7 +140,7 @@ fn put(
 
 /// The key that a launch with this profile would get.
 fn key_of(providers: &Providers, profile: &Profile) -> Option<String> {
-    let (provider, key) = providers.resolve(&profile.binding, None).unwrap();
+    let Resolved { provider, key, .. } = providers.resolve(&profile.binding, None).unwrap();
     assert_eq!(provider, profile.provider);
     key.map(|key| key.expose().to_owned())
 }
@@ -154,7 +154,8 @@ fn an_offer_gets_exactly_the_profile_that_its_binding_names() {
     let providers = device.open();
     let profile = put(&providers, "main", service(HERE), set("key")).unwrap();
     let model = ModelId::new("vendor/model").unwrap();
-    let (provider, key) = providers.resolve(&profile.binding, Some(&model)).unwrap();
+    let resolved = providers.resolve(&profile.binding, Some(&model));
+    let Resolved { provider, key, .. } = resolved.unwrap();
     assert_eq!(provider, service(HERE));
     assert_eq!(key.unwrap().expose(), "key");
     let local = service("http://[::ffff:127.0.0.1]:8080/v1");

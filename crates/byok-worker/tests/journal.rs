@@ -86,6 +86,7 @@ impl Admission for World {
         let launch = place.launch(self.stage.env());
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
+            images: None,
             runtime: Arc::new(Counted {
                 runtime: runtimes.remove(0),
                 stage: Stage(self.stage.0.clone()),
