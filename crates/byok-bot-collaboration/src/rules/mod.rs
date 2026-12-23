@@ -25,7 +25,7 @@ pub use card::{
     CardEnding, ERROR_MAX_CHARS, Lost, NotRun, Offer, OfferError, OnCard, Proposal, Step, Verdict,
 };
 pub use question::{
-    Answerer, Answers, Choice, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
+    AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
     QuestionEnd, QuestionEnding,
 };
 pub use rule::{Kind, Rule, Scope};
