@@ -1,10 +1,10 @@
 //! Compares the rules with those of the TypeScript SDK, case by case. `ts/README.md` says where
 //! the cases come from. The lists below name every case without a rule here and every place where
 //! the results differ on purpose. The test fails when an entry is missing or no longer needed.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, RunId, ThreadId, TurnId};
+use byok_bot_collaboration::{RunId, ThreadId, TurnId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
