@@ -134,6 +134,13 @@ pub async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns:
             let (app, log, lost, turns) = (app.clone(), log.clone(), lost.clone(), turns.clone());
             async move {
                 let line = format!("{} {}", request.method(), request.uri().path());
+                if request.method() == http::Method::PUT {
+                    // The bytes of a blob, as they come.
+                    let answer = app.handle(request).await;
+                    let line = format!("{line} {}", answer.status().as_u16());
+                    log.lock().unwrap().push(line);
+                    return Ok::<_, Infallible>(answer.map(Reply::App));
+                }
                 let (parts, body) = request.into_parts();
                 let body = text(body).await;
                 let mut follows = vec!["task.started", "task.progress", "task.complete"];
@@ -144,7 +151,7 @@ pub async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns:
                 log.lock().unwrap().extend(reports);
                 let unavailable = http::StatusCode::SERVICE_UNAVAILABLE;
                 if lost {
-                    return Ok::<_, Infallible>(answered(unavailable, String::new()));
+                    return Ok(answered(unavailable, String::new()));
                 }
                 let batch: Value = serde_json::from_str(&body).unwrap_or_default();
                 let sent = batch["messages"].as_array().cloned().unwrap_or_default();

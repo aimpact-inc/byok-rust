@@ -5,7 +5,7 @@
 1. `byok-runtime` 定义 byok 自己的合约：`Descriptor`、`Launch`、`Event`、`Runtime`、`Control`。上游的类型不出现在合约里。
 2. 外部 CLI（Claude Code、Codex 等）由 `byok-worker` 直接依赖 `oar` crate 来驱动。不维护 fork，需要的改动提回上游。
 3. 内置 Pi 用 [pi-runtime](https://github.com/aimpact-inc/pi-runtime)。它是独立的可执行文件，`byok-worker` 用 [RPC](https://github.com/aimpact-inc/pi-runtime/blob/main/docs/rpc.md)（标准输入输出）驱动它，不编进 byok 的程序。需求提到它的仓库，那里不收任何一个产品的专用逻辑。
-4. 每个 session 一个 worker 进程，由设备启动。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-runtime。
+4. 每个 session 一个 worker 进程，由设备启动。它是单独的可执行文件 `byok-worker`，和 `byok` 放在同一个目录，一起发布。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-runtime。
 5. pi-runtime 没有自带的读写和命令工具，只使用 byok 注册的工具。文件、命令和 Host 的 MCP 工具都由 worker 执行。
 6. 环境变量由设备算好后整份传入，driver 不读自己的环境。默认继承用户环境，去掉 `CLAUDECODE` 和 `BYOK_*`，临时目录指向受管目录。
 7. 工具审批默认交给 agent 和用户自己的配置。Host 可以选择接管，接管后每次调用都要过 `ToolGate`；做不到的 runtime 直接拒绝启动。
@@ -24,6 +24,8 @@
 
 ## 理由
 
+- worker 单独成一个文件，`byok` 里就没有任何 agent 库，它持有的设备密钥和账本也不和这些代码在一起。crate 的依赖方向不变，照样由 `cargo xtask arch` 检查。两个文件版本不一致时，管道的第一帧就对不上，设备拒绝启动它。
+- `byok` 只在自己的真实路径旁边找 worker，不查 `PATH`，所以别的同名程序不会被启动。
 - shell 工具和 agent 跑在一起。放进 daemon，agent 就和设备密钥、账本处在同一个进程。
 - `oar` 默认读宿主环境：`Launch.clean` 默认是 `false`，也没有对外的开关。独立进程只带我们给的环境，问题一次解决。
 - `oar` 对 ACP 类 agent 没设审批策略时，默认选 `allow_always`（`src/runtimes/acp/approvals.rs`）。byok 在合约里把“谁来批”写清楚，不依赖上游默认值。
@@ -35,4 +37,5 @@
 - **模型请求都经 daemon 转发，worker 拿不到 key。** 要让它真正有保护作用，还得用系统隔离挡住同用户的进程，这与 ADR-0037 的裁定相反。
 - **把 pi-runtime 链接进 worker。** 它的 PRD 要求以独立可执行文件交付，它崩溃时也不会带走 worker。
 - **两个都支持。** pi-rust 是带界面的完整程序，协议和 pi-runtime 不同，多接一个只会多一份 driver。
+- **`byok` 自己换个角色当 worker。** 只发布一个文件，但 `oar`、图片和压缩库都会链接进持有密钥的程序，`byok-cli` 也要依赖 `byok-worker`。
 - **fork `oar`。** TS 仓的 OAR fork 带着 66 处改动，每次升级都要重放，现在正在删除（TS 仓 #3433）。
