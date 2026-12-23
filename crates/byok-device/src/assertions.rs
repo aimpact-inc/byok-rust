@@ -10,6 +10,7 @@
 //! has to look at the installation and the task at that moment, and take each `jti` once.
 
 use crate::connection::time;
+use crate::http::Client;
 use crate::identity::{Identity, IdentityError, Installation, StoredPairing};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -82,6 +83,15 @@ impl Assertions {
         })))
     }
 
+    pub(crate) fn knows(&self, audience: &str) -> bool {
+        self.0.audiences.contains(audience)
+    }
+
+    /// To the Host that can check them.
+    pub(crate) fn client(&self) -> &Client {
+        self.0.identity.client()
+    }
+
     /// Every request needs a new one, also when it repeats another.
     pub fn device(
         &self,
@@ -113,7 +123,7 @@ impl Assertions {
         only_as: Option<&Installation>,
         claims: impl FnOnce(DeviceAssertionClaims) -> C,
     ) -> Result<Envelope<C>, AssertionError> {
-        if !self.0.audiences.contains(audience) {
+        if !self.knows(audience) {
             return Err(AssertionError::Audience);
         }
         let mut id = [0; 16];

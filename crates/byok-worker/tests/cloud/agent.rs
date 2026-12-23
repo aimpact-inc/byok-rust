@@ -34,6 +34,7 @@ fn descriptor() -> Descriptor {
         steer: true,
         images: true,
         mcp_servers: true,
+        usage_per_request: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }

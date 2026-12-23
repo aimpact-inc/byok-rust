@@ -369,11 +369,13 @@ async fn the_model_always_reads_the_same_about_the_tools() {
 async fn an_agent_that_only_reads_has_no_tool_that_changes_something() {
     let rig = Rig::new(Limits::default()).await;
     let shelf = rig.shelf(&["wait", "echo", "fail"], SCHEMA);
-    let serve = || {
-        let grants = rig.grants.clone();
-        rig.gateway.serve(shelf.clone(), grants, true).unwrap()
+    let serve = |read_only| {
+        let serving = rig
+            .gateway
+            .serve(shelf.clone(), rig.grants.clone(), read_only);
+        serving.unwrap()
     };
-    let first = serve();
+    let first = serve(true);
     let agent = Agent::connect(&first).await;
     let (_, list) = agent.ask(1, "tools/list", json!({})).await;
     assert_eq!(list.matches("\"name\"").count(), 1, "{list}");
@@ -381,7 +383,8 @@ async fn an_agent_that_only_reads_has_no_tool_that_changes_something() {
     assert_eq!(echo, (r#"{"z":"one"}"#.into(), false));
     let (_, refused) = agent.ask(3, "tools/call", json!({"name": "fail"})).await;
     assert!(refused.contains("there is no such tool"), "{refused}");
-    assert_eq!(serve().digest(), first.digest());
+    assert_eq!(serve(true).digest(), first.digest());
+    assert_ne!(serve(false).digest(), first.digest());
 }
 
 #[tokio::test]

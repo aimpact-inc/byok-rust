@@ -3,7 +3,7 @@
 use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, InputImages, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
@@ -33,6 +33,8 @@ pub struct Assignment {
     pub images: Option<InputImages>,
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
+    /// Whoever admits the task must have every one, or decline.
+    pub toolsets: Vec<ToolsetId>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -46,6 +48,7 @@ impl fmt::Debug for Assignment {
             .field("time_limit", &self.time_limit)
             .field("coordinator", &self.coordinator)
             .field("has_result", &self.result.is_some())
+            .field("toolsets", &self.toolsets)
             .finish_non_exhaustive()
     }
 }
@@ -136,7 +139,6 @@ impl Assignment {
             }
         };
         for (is_asked, what) in [
-            (required_toolsets.is_some(), "toolsets"),
             (required_skills.is_some(), "skills"),
             (message_egress.is_some(), "messages of an agent"),
         ] {
@@ -163,6 +165,7 @@ impl Assignment {
             coordinator: coordinator.is_some(),
             images,
             result,
+            toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
         })
     }
 }

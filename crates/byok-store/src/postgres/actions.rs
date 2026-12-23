@@ -1,6 +1,6 @@
 use super::devices::to_tenant;
 use super::runs::put_rows;
-use super::{PostgresStore, Values, begin, commit, one, signed, to_body, unsigned};
+use super::{PostgresStore, Values, begin, one, signed, to_body, unsigned};
 use crate::actions::{ActionChange, ActionStore, DueAction};
 use crate::adapter::check_action;
 use crate::{StoreError, Versioned};
@@ -33,7 +33,8 @@ impl ActionStore for PostgresStore {
             rows,
             checks,
         } = &change;
-        let (tenant, wake) = (tenant.as_str(), wake.map(signed).transpose()?);
+        let (owner, wake) = (tenant, wake.map(signed).transpose()?);
+        let tenant = owner.as_str();
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
         match expected {
@@ -50,7 +51,7 @@ impl ActionStore for PostgresStore {
             }
         }
         put_rows(&transaction, tenant, checks, rows).await?;
-        commit(transaction).await
+        self.commit_change(owner, transaction).await
     }
 
     async fn due_actions(

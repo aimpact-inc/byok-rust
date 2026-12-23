@@ -19,7 +19,9 @@ use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, T
 use byok_store::blobs::{BlobId, BlobStore as _, Limits as Room};
 use byok_store::runs::{RowChange, RowCheck, RunError, RunStore, Step, write_rows};
 use byok_store::testing::{self, Meter, Work, dump};
-use byok_store::{Applied, AttemptStore, FileBlobs, SqliteStore, StoreError, blob_rows};
+use byok_store::{
+    Applied, AttemptStore, FileBlobs, Mail as Letter, SqliteStore, StoreError, blob_rows,
+};
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
@@ -673,9 +675,9 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
     let offers = mail
         .unwrap()
         .into_iter()
-        .filter_map(|mail| match mail.message {
-            Mail::Offer { attempt, .. } => Some(attempt.to_string()),
-            Mail::Cancel { .. } => None,
+        .filter_map(|mail| match mail.mail {
+            Letter::Attempt(Mail::Offer { attempt, .. }) => Some(attempt.to_string()),
+            Letter::Attempt(Mail::Cancel { .. }) | Letter::Row { .. } => None,
         });
     let runs = ["r1.1", "r2.1", "r3.1", "r4.1", "r5.1", "r6.1", "r7.1"];
     assert_eq!(offers.collect::<Vec<_>>(), runs);

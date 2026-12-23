@@ -12,7 +12,7 @@ use byok_kernel::run::{self, Conclusion, Home, Phase, Retry};
 use byok_kernel::{AttemptId, Executor, InstallationId, RunId, TenantId};
 use byok_store::blobs::BlobId;
 use byok_store::runs::{RowChange, RunError, RunStore as _, Step};
-use byok_store::{AttemptStore, FileBlobs, SqliteStore, StoreError};
+use byok_store::{AttemptStore, FileBlobs, Mail, SqliteStore, StoreError};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -99,9 +99,12 @@ impl Host {
             .deliveries(&tenant(tenant_id), &installation(), 0, 100)
             .await;
         let mail = mail.unwrap().into_iter();
-        mail.map(|delivery| match delivery.message {
-            Message::Offer { attempt, .. } => format!("offer {attempt}"),
-            Message::Cancel { attempt, reason } => format!("cancel {attempt} {reason}"),
+        mail.map(|delivery| match delivery.mail {
+            Mail::Attempt(Message::Offer { attempt, .. }) => format!("offer {attempt}"),
+            Mail::Attempt(Message::Cancel { attempt, reason }) => {
+                format!("cancel {attempt} {reason}")
+            }
+            Mail::Row { .. } => unreachable!(),
         })
         .collect()
     }

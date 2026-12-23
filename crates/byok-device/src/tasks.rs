@@ -9,6 +9,7 @@
 //! | From the Host | Answer |
 //! | --- | --- |
 //! | An offer that asks for something else than [`Assignment`] has | `task.decline` with a code, never retryable |
+//! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, because the reason would have to be sealed |
 //! | Every other sealed offer | `sealed_key_unavailable` |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
@@ -59,10 +60,10 @@ use byok_wire::v9::lifecycle::{
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
-    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
-    TokenCount,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, StepGranularity,
+    TaskFailure, TokenCount, UsageScope, UsageStep,
 };
-use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
+use byok_wire::v9::{Checked, Envelope, FailureReason, Int, List, MessageType, Payload, True};
 use offer::Stored;
 use progress::Streams;
 use std::collections::HashMap;
@@ -104,8 +105,8 @@ pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabil
     RuntimeCapabilities {
         steer: Some(runtime.steer),
         images: Some(runtime.images),
-        // This device refuses an offer with tools of the Host.
-        mcp_toolsets: Some(false),
+        // Which ones there are is in the hello.
+        mcp_toolsets: Some(runtime.mcp_servers),
         resume: Some(runtime.resume),
         approval_interactive: Some(runtime.tool_gate && host_approves),
         skills: None,
@@ -170,6 +171,7 @@ impl TaskOutbox {
         stored: &Stored,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Payload {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().map(claimed),
@@ -242,14 +244,30 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence).into(),
+            Report::Cancelled => {
+                let reason = cancel_reason.map(str::to_owned);
+                cancelled(executor, reason, usage, evidence).into()
+            }
         }
     }
 
-    /// Only for a runtime that wire v9 names.
+    /// Only for a runtime that wire v9 names. The numbers beside the steps are those of the last
+    /// step, because the wire says that nobody adds them up.
     fn usage(&self, executor: &ClaimedExecutor, turn: &Turn) -> Option<InferenceUsage> {
-        let usage = turn.usage?;
+        let usage = turn.last_usage?;
         let tokens = |tokens: Option<u64>| TokenCount::new(tokens?.try_into().ok()?).ok();
+        let step = |usage: &crate::executions::Usage| UsageStep {
+            scope: UsageScope::Root,
+            model: None,
+            input_tokens: tokens(usage.input_tokens),
+            cached_input_tokens: tokens(usage.cache_read_tokens),
+            cache_write_input_tokens: tokens(usage.cache_write_tokens),
+            output_tokens: tokens(usage.output_tokens),
+            reasoning_tokens: None,
+            // The runtime does not tell it, and the wire forbids a sum of our own.
+            total_tokens: None,
+        };
+        let took = i64::try_from(turn.began.elapsed().as_millis()).ok();
         Some(InferenceUsage {
             runtime: RuntimeId::new(executor.id.as_str()).ok()?,
             provider: None,
@@ -258,10 +276,14 @@ impl TaskOutbox {
             completion_tokens: tokens(usage.output_tokens),
             cached_input_tokens: tokens(usage.cache_read_tokens),
             reasoning_tokens: None,
-            step_granularity: None,
-            steps: None,
-            steps_truncated: None,
-            duration_ms: None,
+            step_granularity: Some(if turn.usage_per_request {
+                StepGranularity::Step
+            } else {
+                StepGranularity::TurnAggregate
+            }),
+            steps: List::new(turn.usages.iter().map(step).collect()).ok(),
+            steps_truncated: turn.more_usages.then_some(True),
+            duration_ms: took.and_then(|took| Int::new(took).ok()),
             client_version: self.speaker.client_version.clone()?,
             reported_at: UtcMilliseconds::new(now()).ok()?,
         })
@@ -311,12 +333,13 @@ impl Outbox for TaskOutbox {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let stored = Stored::read(offer);
         let Some(report) = execution.report() else {
             unreachable!("only a report is encoded")
         };
-        let payload = self.payload(execution, report, &stored, turn, refusal);
+        let payload = self.payload(execution, report, &stored, turn, refusal, cancel_reason);
         let payload = protect(execution.offer(), report, payload)?;
         let id = uuid::Uuid::new_v4().to_string();
         let task = execution.offer().attempt.as_str().to_owned();
@@ -507,12 +530,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 
 fn cancelled(
     executor: Option<ClaimedExecutor>,
+    reason: Option<String>,
     usage: Option<InferenceUsage>,
     evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
-        reason: None,
+        reason,
         usage,
         evidence,
     })
@@ -585,11 +609,11 @@ fn bare(refused: Payload) -> Option<Payload> {
         Some(decline(refusal, details.agent_ref).into())
     } else if let Payload::TaskCancelled(refused) = refused {
         let (executor, evidence) = match *refused {
-            Cancelled::Plain(it) if it.usage.is_none() => return None,
+            Cancelled::Plain(it) if it.usage.is_none() && it.reason.is_none() => return None,
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence).into())
+        Some(cancelled(executor, None, None, evidence).into())
     } else {
         None
     }
@@ -662,7 +686,7 @@ impl Tasks {
                 };
                 self.executions.offer(offer, content).await
             }
-            Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
+            Payload::TaskCancel(cancel) => self.executions.cancel(&attempt(), cancel.reason).await,
             Payload::TaskSteer(steer) => {
                 let (attempt, message) = (attempt(), envelope.id().to_owned());
                 let (text, images, sealed) = match *steer {
@@ -791,7 +815,7 @@ impl Tasks {
             self.outbox.post(task, decline);
         } else if message_type == MessageType::TaskCancel {
             // Only its reason can be wrong, and the work has to stop.
-            self.executions.cancel(&attempt).await?;
+            self.executions.cancel(&attempt, None).await?;
         } else if [MessageType::TaskApprove, MessageType::TaskReject].contains(&message_type) {
             // The agent waits for it. Nobody can say that this was a yes.
             let payload = json.as_ref().and_then(|json| member(json, "payload"));
@@ -843,13 +867,14 @@ impl Tasks {
     /// cancellation that was faster than the claim left the task without one, and the bytes of the
     /// report were fixed before the claim had its answer.
     fn never_claimed(&self, attempt: &AttemptId, refused: Cancelled) {
-        let (executor, evidence) = match refused {
-            Cancelled::Plain(it) => (it.executor, it.evidence),
-            Cancelled::Sealed(it) => (it.executor, it.evidence),
+        let (executor, reason, evidence) = match refused {
+            Cancelled::Plain(it) => (it.executor, it.reason, it.evidence),
+            Cancelled::Sealed(it) => (it.executor, None, it.evidence),
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox.post(task, cancelled(None, None, evidence));
+            self.outbox
+                .post(task, cancelled(None, reason, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"

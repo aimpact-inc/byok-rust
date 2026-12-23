@@ -21,8 +21,8 @@ use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdic
 use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
 use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
-    offer,
+    AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
+    execute, offer,
 };
 use stage::{LONG, STAGE, Stage, note, notes};
 use std::fs;
@@ -97,6 +97,7 @@ impl Admission for World {
             host_approves: prompt == "tool",
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 }
@@ -145,6 +146,7 @@ impl Outbox for World {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&executions::Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -260,7 +262,10 @@ impl Device {
             .deliveries(&tenant(), &installation(), after, 9)
             .await;
         for delivery in mail.unwrap() {
-            match delivery.message {
+            let Mail::Attempt(message) = delivery.mail else {
+                unreachable!()
+            };
+            match message {
                 attempt::Message::Offer { attempt, agent } => {
                     let offer = Offer {
                         attempt,
@@ -273,7 +278,7 @@ impl Device {
                     self.world.stored().await;
                 }
                 attempt::Message::Cancel { attempt, .. } => {
-                    self.executions.cancel(&attempt).await.unwrap();
+                    self.executions.cancel(&attempt, None).await.unwrap();
                     assert!(self.world.stored().await.report.is_some());
                 }
             }
