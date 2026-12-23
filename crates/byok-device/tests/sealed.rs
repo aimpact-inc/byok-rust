@@ -5,17 +5,20 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use async_trait::async_trait;
+use byok_device::admission::TaskAdmission;
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, REPORT_UNSEALABLE, Unsealable, Work};
+use byok_device::executions::{Executions, REPORT_UNSEALABLE, Unsealable};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Installation, Secrets};
 use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::providers::Providers;
+use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{
     Custody, Keyring, MemberError, MemberHost, Refusal, Relay, SealedTask, Unreachable, Why,
 };
 use byok_device::tasks::{TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::device::{self, OpenFault};
+use byok_device::workspaces::AgentWorkspaces;
+use byok_kernel::device::OpenFault;
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -939,7 +942,10 @@ impl Runtime for Agent {
     }
 
     async fn probe(&self, _: Launch) -> Result<Found, NotOpened> {
-        unreachable!("the admission here knows its runtime")
+        Ok(Found {
+            executable: "/installed/agent".into(),
+            version: None,
+        })
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, NotOpened> {
@@ -993,25 +999,6 @@ impl Control for Playing {
     async fn close(&self) -> Result<(), StillRunning> {
         self.events.lock().unwrap().take();
         Ok(())
-    }
-}
-
-struct Admit {
-    outbox: Arc<TaskOutbox>,
-    agent: Agent,
-}
-
-#[async_trait]
-impl Admission for Admit {
-    async fn admit(&self, _: &device::Offer, text: &str, place: &Place) -> Result<Work, Declined> {
-        let assignment = self.outbox.assignment(text).await?;
-        Ok(Work {
-            runtime: Arc::new(self.agent.clone()),
-            launch: place.launch(BTreeMap::new()),
-            host_approves: true,
-            prompt: assignment.instruction,
-            time_limit: assignment.time_limit,
-        })
     }
 }
 
@@ -1111,17 +1098,21 @@ async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
     let outbox = TaskOutbox::new(post, speaker).with_keys(stage.keyring.clone());
     let outbox = Arc::new(outbox);
     let agent = Agent(Descriptor {
+        resume: true,
         tool_gate: true,
         steer: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
-    let homes = DeviceRoot::open(&path.join("root")).unwrap();
-    let homes = homes.recover().await;
-    let admit = Admit {
-        outbox: outbox.clone(),
-        agent,
+    let agent = Candidate {
+        runtime: Arc::new(agent),
+        executable: None,
     };
-    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admit)));
+    let root = DeviceRoot::open(&path.join("root")).unwrap();
+    let providers = Providers::open(&root, Box::<Vault>::default()).unwrap();
+    let runtimes = Runtimes::new(vec![agent], Arc::new(providers));
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), true, outbox.clone());
+    let homes = root.recover().await;
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&path.join("journal")).unwrap());
     let executions = Executions::open(homes, journal, workspaces, outbox.clone()).await;
     let tasks = Arc::new(Tasks::new(executions.unwrap(), outbox));

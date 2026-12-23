@@ -111,7 +111,7 @@ sequenceDiagram
 - Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
 - `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾。
 
-加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
+加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 

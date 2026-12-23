@@ -2,29 +2,38 @@
 
 use crate::executions::{Declined, Work};
 use crate::runtimes::Runtimes;
-use crate::tasks::Assignment;
+use crate::tasks::{Assignment, TaskOutbox};
 use crate::workspaces::{Admission, Place};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::Arc;
 
 /// Takes every task that the device can do.
 pub struct TaskAdmission {
     runtimes: Runtimes,
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
+    outbox: Arc<TaskOutbox>,
 }
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
-    /// use of a tool, and a runtime that cannot wait for it takes no task.
-    pub fn new(runtimes: Runtimes, env: BTreeMap<OsString, OsString>, host_approves: bool) -> Self {
+    /// use of a tool, and a runtime that cannot wait for it takes no task. `outbox` is the one of the
+    /// executions: what opens a sealed offer also seals the report.
+    pub fn new(
+        runtimes: Runtimes,
+        env: BTreeMap<OsString, OsString>,
+        host_approves: bool,
+        outbox: Arc<TaskOutbox>,
+    ) -> Self {
         Self {
             runtimes,
             env,
             host_approves,
+            outbox,
         }
     }
 }
@@ -48,7 +57,7 @@ impl Admission for TaskAdmission {
             resume,
             target,
             time_limit,
-        } = Assignment::read(content)?;
+        } = self.outbox.assignment(content).await?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);

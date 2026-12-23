@@ -4,11 +4,14 @@
 
 use async_trait::async_trait;
 use byok_device::admission::TaskAdmission;
+use byok_device::connection::Speaker;
 use byok_device::executions::Declined;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
+use byok_device::mailbox::Connection;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Chosen, Refusal, Runtimes};
+use byok_device::tasks::TaskOutbox;
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId, Executor};
@@ -18,6 +21,7 @@ use byok_runtime::{
     Descriptor, FileRoot, Found, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
     Session, Unavailable, UnavailableCause,
 };
+use byok_store::SqliteMailbox;
 use byok_wire::v9::Checked;
 use byok_wire::v9::common::{
     HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
@@ -29,6 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::watch;
 
 const MARKER: &str = "sk-marker-91ad";
 
@@ -446,7 +451,16 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     };
     let runtimes = device.runtimes(vec![cli("cli", None), agent("agent")]);
     let env = BTreeMap::from([("NAME".into(), "value".into())]);
-    let admission = TaskAdmission::new(runtimes, env.clone(), true);
+    let mailbox = tempfile::tempdir().unwrap();
+    let mailbox = SqliteMailbox::open(&mailbox.path().join("mailbox")).unwrap();
+    let (post, _connection) = Connection::open(Arc::new(mailbox)).await.unwrap();
+    let speaker = Speaker {
+        device_id: "device-1".into(),
+        client_version: None,
+        ingress: watch::channel(None).1,
+    };
+    let outbox = Arc::new(TaskOutbox::new(post, speaker));
+    let admission = TaskAdmission::new(runtimes, env.clone(), true, outbox);
     let offer = Offer {
         attempt: AttemptId::new("task-1").unwrap(),
         agent: AgentId::new("agent-1").unwrap(),

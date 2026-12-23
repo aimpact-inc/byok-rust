@@ -102,7 +102,7 @@ async fn run(
     let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false);
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, outbox.clone());
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = SqliteJournal::open(&place.join(transport.journal_file())).unwrap();
