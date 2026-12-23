@@ -123,10 +123,20 @@ impl fmt::Debug for DeviceSigningKey {
 }
 
 /// A claim set with its signature. Decoding checks the shape only; `verify` checks the authority.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Envelope<C> {
     claims: Valid<C>,
     signature: String,
+}
+
+/// Without the signature: whoever has it can use the envelope until it expires.
+impl<C: fmt::Debug> fmt::Debug for Envelope<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Envelope")
+            .field("claims", &self.claims)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize)]

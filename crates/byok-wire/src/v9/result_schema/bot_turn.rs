@@ -240,7 +240,8 @@ fn is_weekday(day: &Json) -> bool {
 }
 
 fn is_time_zone(name: &str) -> bool {
-    jiff_tzdb::get(name).is_some()
+    // `Factory` stands for a machine whose zone nobody has set.
+    jiff_tzdb::get(name).is_some() && !name.eq_ignore_ascii_case("Factory")
 }
 
 fn items<'a>(outcome: &'a Object, kind: &str) -> impl Iterator<Item = (usize, &'a Object)> {
