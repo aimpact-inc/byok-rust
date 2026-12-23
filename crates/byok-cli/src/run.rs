@@ -6,7 +6,7 @@ use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
 use byok_device::executions::Executions;
-use byok_device::home::DeviceRoot;
+use byok_device::home::{DeviceRoot, Homes};
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Secrets, Settings, StoredPairing, stored,
 };
@@ -16,14 +16,19 @@ use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
+#[cfg(unix)]
+use byok_platform::machine::ignores_hangup;
 use byok_store::{Mailbox, SqliteJournal, SqliteMailbox};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -114,42 +119,6 @@ fn worker() -> Result<PathBuf, Failure> {
 }
 
 async fn work(options: &Run, parts: Parts) -> Result<(), Failure> {
-    let mut stop = Signals::listen().map_err(failed)?;
-    let mut running = tokio::select! {
-        running = begin(options, parts) => running?,
-        () = stop.next() => return Ok(()),
-    };
-    let halt = tokio::select! {
-        halt = &mut running.exchange => Some(halt.map_err(failed)?),
-        () = stop.next() => None,
-    };
-    say("stopping");
-    tokio::select! {
-        ended = end(&running, halt.is_none()) => ended?,
-        () = stop.next() => {
-            let why = "stopped before every agent had ended";
-            return Err(Failure::new(Exit::Undecided, why).hint("The next start ends the rest"));
-        }
-    }
-    match halt {
-        None => Ok(()),
-        Some(Halt::Revoked) => Err(Failure::new(
-            Exit::Refused,
-            "the Host revoked this installation",
-        )),
-        Some(Halt::HelloRefused(why)) => {
-            let why = format!("the Host does not accept this device: {why}");
-            Err(Failure::new(Exit::Refused, why))
-        }
-        Some(Halt::Identity(why)) => Err(failed(why)),
-        Some(Halt::CursorTooOld) => {
-            let why = "the Host has deleted messages that this device never got";
-            Err(failed(why).hint("Pair it again"))
-        }
-    }
-}
-
-async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
     let Parts {
         identity,
         providers,
@@ -157,24 +126,89 @@ async fn begin(options: &Run, parts: Parts) -> Result<Running, Failure> {
         path,
         worker,
     } = parts;
+    let mut stop = Signals::listen().map_err(failed)?;
+    let unfinished = || {
+        let why = "stopped before every agent had ended";
+        Failure::new(Exit::Undecided, why).hint("The next start ends the rest")
+    };
     tell(root.orphans(), |orphans| {
         let orphans = orphans.as_ref()?;
         Some(format!("waiting for the agents of the last run: {orphans}"))
     });
-    let homes = root.recover().await;
+    let homes = tokio::select! {
+        homes = root.recover() => homes,
+        () = stop.next() => return Err(unfinished()),
+    };
+    tokio::select! {
+        resumed = identity.resume() => match resumed {
+            // Without the unfinished pairing the one before it counts.
+            Ok(_) | Err(IdentityError::CodeRejected | IdentityError::PairingElsewhere(_)) => {}
+            Err(error) => return Err(error.into()),
+        },
+        () = stop.next() => return Ok(()),
+    }
+    // It starts workers, so it is not dropped when somebody asks to stop.
+    let mut beginning = pin!(begin(options, homes, &path, worker, identity, providers));
+    let mut is_asked = false;
+    let mut running = loop {
+        tokio::select! {
+            running = &mut beginning => break running?,
+            () = stop.next() => {
+                if is_asked {
+                    return Err(unfinished());
+                }
+                is_asked = true;
+            }
+        }
+    };
+    let halt = if is_asked {
+        None
+    } else {
+        tokio::select! {
+            // The agents have to end in order also after a panic of the exchange.
+            halt = &mut running.exchange => Some(halt.ok()),
+            () = stop.next() => None,
+        }
+    };
+    say("stopping");
+    tokio::select! {
+        ended = end(&running, halt.is_none()) => ended?,
+        () = stop.next() => return Err(unfinished()),
+    }
+    match halt {
+        None => Ok(()),
+        Some(None) => Err(failed("the exchange with the Host broke down")),
+        Some(Some(Halt::Revoked)) => Err(Failure::new(
+            Exit::Refused,
+            "the Host revoked this installation",
+        )),
+        Some(Some(Halt::HelloRefused(why))) => {
+            let why = format!("the Host does not accept this device: {why}");
+            Err(Failure::new(Exit::Refused, why))
+        }
+        Some(Some(Halt::Identity(why))) => Err(failed(why)),
+        Some(Some(Halt::CursorTooOld)) => {
+            let why = "the Host has deleted messages that this device never got";
+            Err(failed(why).hint("Pair it again"))
+        }
+    }
+}
+
+async fn begin(
+    options: &Run,
+    homes: Homes,
+    path: &Path,
+    worker: PathBuf,
+    identity: Arc<Identity>,
+    providers: Arc<Providers>,
+) -> Result<Running, Failure> {
     tell(homes.restart_needed(), |causes| {
         let last = causes.last()?;
         Some(format!("only a restart of byok clears this up: {last:?}"))
     });
-
-    match identity.resume().await {
-        // Without the unfinished pairing the one before it counts.
-        Ok(_) | Err(IdentityError::CodeRejected | IdentityError::PairingElsewhere(_)) => {}
-        Err(error) => return Err(error.into()),
-    }
     let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"));
     let transport = HttpTransport::new(identity, introduction)?;
-    if let Err(error) = transport.remove_old_files(&path) {
+    if let Err(error) = transport.remove_old_files(path) {
         say(format!(
             "the files of an old pairing stay in the device root: {error}"
         ));
@@ -282,23 +316,37 @@ fn tell<T: Send + Sync + 'static>(
     });
 }
 
-/// How a terminal and a service manager ask a program to stop.
+/// How a terminal, also one that closes, and a service manager ask a program to stop.
 #[cfg(unix)]
-struct Signals([tokio::signal::unix::Signal; 2]);
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+    /// `None` when it was started to outlive its terminal, as by `nohup`.
+    hangup: Option<Signal>,
+}
 
 #[cfg(unix)]
 impl Signals {
     fn listen() -> io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let interrupt = signal(SignalKind::interrupt())?;
-        Ok(Self([interrupt, signal(SignalKind::terminate())?]))
+        let hangup = (!ignores_hangup()).then(|| signal(SignalKind::hangup()));
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: hangup.transpose()?,
+        })
     }
 
     async fn next(&mut self) {
-        let [interrupt, terminate] = &mut self.0;
+        let hangup = async {
+            match &mut self.hangup {
+                Some(hangup) => hangup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = hangup => {}
         }
     }
 }

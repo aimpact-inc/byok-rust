@@ -19,7 +19,7 @@ mod support;
 #[path = "../../byok-cli/tests/stage/with_files.rs"]
 mod with_files;
 
-use byok_host::http::Work;
+use byok_host::runs::Work;
 use byok_kernel::InstallationId;
 use byok_kernel::run::{Home, Retry};
 use byok_wire::v9::terminal::Complete;
@@ -66,6 +66,7 @@ fn main() -> ExitCode {
         }
     } else {
         runtime.block_on(a_device_works_stops_and_goes_on());
+        runtime.block_on(a_stop_before_the_last_agents_ended_says_so());
         println!("ok");
     }
     ExitCode::SUCCESS
@@ -192,7 +193,9 @@ async fn submit(coordinator: &Coordinator, device: &str, run: &str, target: &Val
         wait: LONG.as_millis().try_into().unwrap(),
         retry: Retry::default(),
     };
-    let submitted = coordinator.host.app.submit(&tenant("a"), work).await;
+    let app = &coordinator.host.app;
+    let now = app.environment.now();
+    let submitted = app.runs.submit(&tenant("a"), work, now).await;
     submitted.unwrap();
 }
 
@@ -274,6 +277,37 @@ async fn a_device_works_stops_and_goes_on() {
     assert!(revoked.unwrap());
     assert_eq!(device.exit(&mut running).await, 4, "{}", device.log());
     third.assert_gone();
+}
+
+/// The record of one agent is damaged, so nothing proves whom the worker of the last run started.
+async fn a_stop_before_the_last_agents_ended_says_so() {
+    let coordinator = Coordinator::start().await;
+    let place = tempfile::tempdir().unwrap();
+    let stage = Stage(stage::real(place.path()));
+    fs::create_dir_all(stage.path("tmp")).unwrap();
+    let device = Device::new(&stage.0, env!("CARGO_BIN_EXE_byok-worker-scripted"));
+    let id = device.pair(&coordinator).await;
+    let scripted = target("scripted", &json!({"mode": "device-default"}));
+    let mut running = device.command(&stage.env(), &["run"]).spawn().unwrap();
+    submit(&coordinator, &id, "endless", &scripted, "endless").await;
+    stage.until("the agent is up", || stage.is_up("agent"));
+    stage::freeze(&stage.pid("worker"));
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let agent = format!(".{}.", stage.pid("agent"));
+    let records = fs::read_dir(stage.path("root").join("processes")).unwrap();
+    let mut records = records.map(|entry| entry.unwrap().path());
+    let record = records.find(|path| path.to_str().unwrap().contains(&agent));
+    fs::write(record.unwrap(), "seen").unwrap();
+
+    let mut running = device.command(&stage.env(), &["run"]).spawn().unwrap();
+    stage.until("the device waits", || {
+        device
+            .log()
+            .contains("waiting for the agents of the last run")
+    });
+    assert_eq!(device.stop(&mut running).await, 5, "{}", device.log());
+    stage.until_gone();
 }
 
 async fn a_task_of_codex_comes_back_to_the_host() {
