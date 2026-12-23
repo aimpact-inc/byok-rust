@@ -6,7 +6,7 @@ mod support;
 use byok_host::http::{AddressKey, Answer};
 use byok_kernel::InstallationId;
 use byok_store::Applied;
-use byok_store::blobs::{BlobId, Upload, put};
+use byok_store::blobs::{BlobId, Upload, put, read};
 use byok_store::runs::RunError;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -17,8 +17,14 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::task::{Context, Poll};
-use support::{BLOBS, Device, Host, offer_payload, submit_offer, tenant};
+use std::time::Duration;
+use support::server::Coordinator;
+use support::{BLOBS, Device, Host, TestClock, offer_payload, submit_offer, tenant};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 const MINUTE: u64 = 60_000;
 /// More than two chunks of the store.
@@ -42,6 +48,22 @@ impl Body for Silent {
             Some(piece) => Poll::Ready(Some(Ok(Frame::data(piece)))),
             None => Poll::Pending,
         }
+    }
+}
+
+/// Sends a byte whenever somebody asks, and lets that take most of the time that it may.
+struct Dripping(Arc<TestClock>);
+
+impl Body for Dripping {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0.now.fetch_add(29_000, SeqCst);
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[1])))))
     }
 }
 
@@ -372,4 +394,78 @@ async fn a_silent_upload_gives_its_place_back() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     drop((other, another));
     assert_eq!(upload(&host, to, &content).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_upload_ends_in_time_and_only_for_a_device_that_is_still_there() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    let content = vec![1; LONG];
+    let (_, body) = declare(&host, &device, &declaration(&content)).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    let dripping = Request::put(to).body(Dripping(host.clock.clone())).unwrap();
+    let answer = host.app.handle(dripping).await;
+    assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let (_, body) = declare(&host, &device, &declaration(&content)).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    let app = host.app.clone();
+    let installation = InstallationId::new(&*device.id).unwrap();
+    let revoked = Box::pin(async move {
+        assert!(app.revoke(&tenant("a"), &installation).await.unwrap());
+    });
+    // While the bytes arrive.
+    *host.clock.meanwhile.lock().unwrap() = Some((5, revoked));
+    assert_eq!(upload(&host, to, &content).await, StatusCode::UNAUTHORIZED);
+    assert!(host.clock.meanwhile.lock().unwrap().is_none());
+    let blobs = host.app.runs.blobs();
+    let stored = blobs.size(&tenant("a"), BlobId::of(&content)).await;
+    assert_eq!(stored.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_arrive_over_a_socket_as_they_come() {
+    let coordinator = Coordinator::start().await;
+    let host = &coordinator.host;
+    let device = host.pair("a", 1).await;
+    // Not UTF-8, and more than one chunk of the store.
+    let content: Vec<u8> = (0..LONG).map(|index| (index * 7 % 251) as u8).collect();
+    let (_, body) = declare(host, &device, &declaration(&content)).await;
+    let to = body["uploadUrl"].as_str().unwrap();
+    let address = coordinator.server.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "PUT {to} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Transfer-Encoding: chunked\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let (first, rest) = content.split_at(300_000);
+    let staged = || {
+        let staged = std::fs::read_dir(host.dir.path().join("blobs/staged")).unwrap();
+        staged
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    for part in [first, rest] {
+        let size = format!("{:x}\r\n", part.len());
+        for bytes in [size.as_bytes(), part, b"\r\n"] {
+            stream.write_all(bytes).await.unwrap();
+        }
+        // The first part is on the disk before the second one is sent.
+        while part.len() == first.len() && staged() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    let stored = read(
+        host.app.runs.blobs(),
+        &tenant("a"),
+        BlobId::of(&content),
+        LONG,
+    )
+    .await;
+    assert!(stored.unwrap().unwrap() == content);
 }
