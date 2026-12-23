@@ -8,6 +8,7 @@ mod host;
 mod http;
 mod ts;
 
+use byok_device::home::DeviceRoot;
 use byok_device::http::{Client, HttpError, Request};
 use byok_device::identity::{Identity, IdentityError, Settings};
 use byok_platform::machine::machine_id;
@@ -578,7 +579,7 @@ fn the_code_goes_only_to_a_server_with_tls_or_on_this_machine() {
             product_id: host::PRODUCT.to_owned(),
             device_name: DeviceName::new("device").unwrap(),
         };
-        let root = directory.path().canonicalize().unwrap();
+        let root = DeviceRoot::open(&directory.path().canonicalize().unwrap()).unwrap();
         Identity::open(&root, settings, Box::new(device::Nothing))
     };
     for url in [

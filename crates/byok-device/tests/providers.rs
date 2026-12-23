@@ -87,14 +87,21 @@ impl Device {
         self.directory.path().canonicalize().unwrap().join("root")
     }
 
+    /// The directories in the root belong to the processes and homes of the device.
+    fn files(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.root()).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        paths.filter(|path| path.is_file()).collect()
+    }
+
     fn open(&self) -> Providers {
         self.open_with(None)
     }
 
     fn open_with(&self, fault: Option<Fault>) -> Providers {
-        let lock = DeviceRoot::open(&self.root()).unwrap();
+        let root = DeviceRoot::open(&self.root()).unwrap();
         let entries = self.memory.entries.clone();
-        Providers::open(&self.root(), lock, Box::new(Memory { entries, fault })).unwrap()
+        Providers::open(&root, Box::new(Memory { entries, fault })).unwrap()
     }
 }
 
@@ -335,10 +342,7 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
         assert!(!format!("{error} {error:?}").contains(MARKER));
     }
     assert!(device.memory.entries.lock().unwrap().is_empty());
-    assert_eq!(
-        fs::read_dir(device.root()).unwrap().count(),
-        files_of_the_lock()
-    );
+    assert_eq!(device.files().len(), files_of_the_lock());
 }
 
 /// Windows locks a file, the other systems lock the directory.
@@ -362,13 +366,12 @@ fn a_key_is_in_no_file_and_in_no_text() {
     let error = providers.list().unwrap_err();
     assert!(matches!(error, ProviderError::Entry(_)));
     texts.push(format!("{error} {error:?}"));
-    for file in fs::read_dir(device.root()).unwrap() {
-        let file = file.unwrap();
+    for file in device.files() {
         // Windows lets nobody read it while the lock is held, and nothing ever writes to it.
-        if file.file_name() == ".byok-device.lock" {
+        if file.ends_with(".byok-device.lock") {
             continue;
         }
-        let bytes = fs::read(file.path()).unwrap();
+        let bytes = fs::read(file).unwrap();
         texts.push(String::from_utf8(bytes).unwrap());
     }
     assert!(texts.iter().any(|text| text.contains("lastRevision")));

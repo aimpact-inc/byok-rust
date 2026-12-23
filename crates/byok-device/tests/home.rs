@@ -1,7 +1,8 @@
 //! The device owns a storage root even while the first Agent is still being admitted.
 #![allow(clippy::unwrap_used)]
 
-use byok_device::home::{Access, DeviceRoot, HomeError};
+use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
+use byok_device::restart::RestartNeeded;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,15 @@ fn storage() -> (TempDir, PathBuf) {
     #[cfg(windows)]
     let base = temp.path().to_owned();
     (temp, base.join("product"))
+}
+
+/// Nothing of an earlier start is left in these tests.
+fn homes(root: &Path) -> Homes {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build();
+    let root = DeviceRoot::open(root).unwrap();
+    runtime.unwrap().block_on(root.recover())
 }
 
 fn wait_for_ready(child: &mut Child, dir: &Path) {
@@ -59,7 +69,7 @@ fn only_one_device_can_hold_a_root_and_death_releases_it() {
 #[test]
 fn a_release_only_returns_its_own_home() {
     let (_temp, root) = storage();
-    let device = DeviceRoot::open(&root).unwrap();
+    let device = homes(&root);
     let mut first = device.acquire("one", Access::Writer).unwrap();
     let mut other = device.acquire("two", Access::Writer).unwrap();
     let busy = |agent| {
@@ -87,12 +97,21 @@ fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
     const CHILD: &str = "HOME_TEST_LOST_WRITER";
     if let Some(root) = std::env::var_os(CHILD) {
         let root = Path::new(&root);
-        let device = DeviceRoot::open(root).unwrap();
+        let device = homes(root);
+        let needed = device.restart_needed();
+        let mut other = device.acquire("two", Access::Writer).unwrap();
+        assert!(needed.borrow().is_empty());
         drop(device.acquire("one", Access::Writer).unwrap());
+        assert!(
+            matches!(&needed.borrow()[..], [RestartNeeded::HomeLost { agent }] if agent.as_str() == "one")
+        );
         assert!(matches!(
             device.acquire("one", Access::Writer),
             Err(HomeError::Busy)
         ));
+        other.release();
+        let mut other = device.acquire("two", Access::Writer).unwrap();
+        other.release();
         drop(device);
         assert!(matches!(DeviceRoot::open(root), Err(HomeError::Busy)));
         return;
@@ -113,7 +132,7 @@ fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
 #[test]
 fn a_home_stays_bound_to_its_agent_after_release() {
     let (_temp, root) = storage();
-    let device = DeviceRoot::open(&root).unwrap();
+    let device = homes(&root);
     let mut writer = device.acquire("Alpha", Access::Writer).unwrap();
     writer.release();
     let alias = root.join("agents/alpha");
@@ -131,7 +150,7 @@ fn a_home_stays_bound_to_its_agent_after_release() {
 fn only_a_writer_with_a_portable_agent_id_can_create_a_home() {
     let (_temp, root) = storage();
     assert!(DeviceRoot::open(Path::new("relative")).is_err());
-    let device = DeviceRoot::open(&root).unwrap();
+    let device = homes(&root);
     for id in [
         "",
         ".",
@@ -227,7 +246,7 @@ fn a_link_at_any_directory_level_is_refused() {
         if link == root {
             assert!(DeviceRoot::open(&root).is_err());
         } else {
-            let device = DeviceRoot::open(&root).unwrap();
+            let device = homes(&root);
             let result = device.acquire("a", Access::Writer);
             if link == root.join("agents") || link == root.join("agents/a") {
                 assert!(result.is_err(), "{replace}");
@@ -252,7 +271,7 @@ fn a_link_at_any_directory_level_is_refused() {
 #[test]
 fn a_renamed_home_stays_pinned_and_the_agent_stays_busy() {
     let (_temp, root) = storage();
-    let device = DeviceRoot::open(&root).unwrap();
+    let device = homes(&root);
     let mut writer = device.acquire("a", Access::Writer).unwrap();
     let home = root.join("agents/a");
     let moved = root.join("agents/b");
@@ -311,7 +330,7 @@ fn opening_files_during_directory_replacement_never_follows_the_link() {
 
     let (_temp, root) = storage();
     let base = root.parent().unwrap();
-    let device = DeviceRoot::open(&root).unwrap();
+    let device = homes(&root);
     let mut writer = device.acquire("a", Access::Writer).unwrap();
     let home = writer.directory().unwrap();
     let live = root.join("agents/a/live");

@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// What a runtime can do. The device reads this; it never compares runtime names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +379,18 @@ pub trait Runtime: Send + Sync {
     /// A caller that drops it gets no proof that everything has ended, so the workspace must stay
     /// locked. Limit the time inside, as the client of a worker process does.
     async fn start(&self, launch: Launch) -> Result<Session, OpenError>;
+
+    /// A start that its caller can give up: once `ended` is `true` or its sender is gone, this
+    /// returns soon, with the proof of any failed start. A driver may ignore `ended`, because the
+    /// device ends its whole worker.
+    async fn start_unless(
+        &self,
+        launch: Launch,
+        ended: watch::Receiver<bool>,
+    ) -> Result<Session, OpenError> {
+        drop(ended);
+        self.start(launch).await
+    }
 }
 
 /// No call waits until somebody takes an event, so a caller that does not read can still interrupt
@@ -404,8 +416,18 @@ pub struct Session {
 
 /// Starts a session, and refuses an option that the runtime would ignore or that it misses.
 pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, OpenError> {
+    let (_never, ended) = watch::channel(false);
+    open_unless(runtime, launch, ended).await
+}
+
+/// [`open`] with [`Runtime::start_unless`].
+pub async fn open_unless(
+    runtime: &dyn Runtime,
+    launch: Launch,
+    ended: watch::Receiver<bool>,
+) -> Result<Session, OpenError> {
     check(runtime.descriptor(), &launch)?;
-    runtime.start(launch).await
+    runtime.start_unless(launch, ended).await
 }
 
 /// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without

@@ -206,6 +206,22 @@ sequenceDiagram
 | 全部 | 数字可以写成 `true`（1）、`""`（0）和 `"0x10"`（16） | 报错；`"10"` 照样接受 | 看不出模型要的是哪个数字 |
 | 全部 | 类型不对时，整数叫 `integer` | 叫 `number` | 不影响含义 |
 
+## 设备启动
+
+顺序由类型保证，跳不过去：
+
+1. `DeviceRoot::open` 拿设备锁。拿不到就是另一台设备还在运行，返回 `Busy`。
+2. `DeviceRoot::recover` 结束上次留下的 agent，确认之后才返回 `Homes`。这一步按整台设备做一次。没确认就一直重试，间隔从 1 秒加倍到 60 秒。
+3. `Executions::open` 收下 `Homes`，读账本，恢复每个执行。之后才能受理任务。
+
+第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
+
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
+
+Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
+
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
+
 ## 给 agent 的工具
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
@@ -315,3 +331,10 @@ stateDiagram-v2
 - 回执和提出方的行（`Asker::ended`）在同一次提交里写入，所以卡片和回执不会说法不同。
 - 确认时记下 `Offered::contract`，它是名字、说明和 schema 的摘要。产品升级后含义变了，旧的确认就作废。
 - 部署方在启动时和 `Actions::next_wake` 给出的时间调用 `Actions::advance`。几个进程共用一个库时，它们的时钟要对准：执行的期限和别人开始查的时间是同一个时刻。
+
+**连接**（`Connector`）通向另一个系统的账号。登录、保存和刷新凭据都归产品，Host 的库里只有连接的 id。
+
+- 一个 id 永远是同一个账号，换账号登录就是新的 id。动作记下确认时的连接，之后查结果也只用它，不会换成另一个账号。
+- 每次调用前都向 `Connector` 要一次凭据。连接收回后，下一次工具调用被拒绝，新的动作不会开始；已经发出的动作不中断，等连接恢复再查，最多等 24 小时。
+- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。只认 `Credential::new` 列出的原文，编码过的（例如 base64）认不出来，扩展自己不要写进文字。
+- 读不到凭据时只说读不到（`Unavailable`），原因由 `Connector` 自己记，因为那段文字里可能有 Host 不认识的密钥。
