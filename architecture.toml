@@ -20,7 +20,7 @@ wasm = true
 
 [crates.byok-store]
 status = "active"
-owns = "Every table, and the atomic commit of a kernel decision"
+owns = "Every table, the atomic commit of a kernel decision, and the blobs"
 internal = ["byok-kernel"]
 wasm = true
 
