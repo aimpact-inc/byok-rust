@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -34,15 +33,10 @@ jobs:
         run: node crates/byok-kernel/rules/check.mjs
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  # The check job covers Linux. Other systems compile other code, so they lint it too.
+  # The check job covers Linux. Windows compiles other code, so it lints it too. macOS runs by hand,
+  # see macos.yml.
   platform:
-    strategy:
-      fail-fast: false
-      matrix:
-        # GitHub often has no arm64 macOS runner for hours. The code has no part for one CPU only.
-        # Its Intel runners are few, so a draft does without them.
-        os: ${{ fromJSON(github.event.pull_request.draft && '["windows-latest"]' || '["macos-26-intel", "windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
