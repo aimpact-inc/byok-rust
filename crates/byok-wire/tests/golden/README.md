@@ -24,6 +24,11 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 - `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 46 lines, 38 are `unchanged` and 8 are in schema key order.
 - `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
+Two more inputs that TypeScript takes and this crate refuses have no row in the file:
+
+- A `MessagesSendRequest` in which one entry has a lone surrogate in a key is refused as a whole batch, not as that one entry.
+- The frame is stricter: `"seq":1.0`, `"seq":-0` and `"v":9.0` are refused, and so is a top-level frame field that appears twice.
+
 An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritten: it keeps the received bytes. TypeScript writes such an entry from its parsed value, and in `MessagesSendRequest` it puts `v` and `id` first and drops a `__proto__` member. The bytes differ only when the sender did not write them that way.
 
 To replace these files, export the TypeScript sources, link their packages, and run the script:

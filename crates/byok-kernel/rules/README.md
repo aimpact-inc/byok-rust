@@ -65,7 +65,6 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 
 | 情况 | TS | 内核 |
 | --- | --- | --- |
-| 认领后直接 `complete` | 接受 | `NotStarted` |
 | 认领后 `decline` | 接受，记为 `failed` | `AlreadyClaimed` |
 
 还没有决定记录的差异。M5-2 要求 TS 行为保持不变，所以动手前要逐条定成同一条规则：

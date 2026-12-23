@@ -32,6 +32,8 @@ const QUESTIONS: usize = 32;
 /// The first start of a new program has taken more than a minute on a busy Mac, perhaps because the
 /// system checks the file.
 const HELLO_WITHIN: Duration = Duration::from_secs(180);
+/// The worker starts its agent in this time, which can be a new program too.
+const OPEN_WITHIN: Duration = Duration::from_secs(180);
 /// How long a worker may take to end its session by itself.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 const END_WITHIN: Duration = Duration::from_secs(10);
@@ -196,6 +198,17 @@ impl Worker {
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
+        let opening = self.open_session(launch, key);
+        timeout(OPEN_WITHIN, opening)
+            .await
+            .unwrap_or_else(|_| Err(failed("the worker did not open the session in time")))
+    }
+
+    async fn open_session(
+        &mut self,
+        launch: pipe::Launch,
+        key: Option<byok_runtime::ProviderKey>,
+    ) -> Result<SessionRef, OpenError> {
         let frames = std::iter::once(ToWorker::Launch(launch)).chain(key.map(ToWorker::Key));
         for frame in frames {
             pipe::write(&mut self.stdin, &frame).await.map_err(failed)?;
