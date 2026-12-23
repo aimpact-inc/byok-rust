@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 pub struct Bot {
     pub(super) id: BotId,
     pub(super) standing: Standing,
+    pub(super) mode: Mode,
+}
+
+/// What a Bot starts by itself, when neither a message nor an answer of the owner asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Auto,
+    /// It opens no threads. The end of its turn says what it would have opened.
+    Observe,
 }
 
 /// Whether a Bot takes new work. What a device already works on goes on. Everything else ends: see
@@ -27,6 +37,10 @@ impl Bot {
 
     pub fn standing(&self) -> Standing {
         self.standing
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     pub(super) fn takes_work(&self) -> Result<(), Refusal> {

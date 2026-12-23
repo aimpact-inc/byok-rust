@@ -6,10 +6,11 @@ use async_trait::async_trait;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
+use byok_store::actions::{ActionChange, ActionStore};
 use byok_store::devices::Revocation;
 use byok_store::runs::{
-    Due, Join, JoinError, Joined, RowChange, RunError, RunStore, Step, apply, execute, report,
-    submit,
+    Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, WakingRow,
+    apply, execute, report, submit, write_rows,
 };
 use byok_store::{Applied, ExecuteError, StoreError, Versioned};
 use std::convert::Infallible;
@@ -424,7 +425,9 @@ impl Join for Counter<'_> {
                 key: "ended".into(),
                 expected: row.map(|row| row.revision),
                 body: (count + 1).to_string(),
+                ..RowChange::default()
             }],
+            checks: Vec::new(),
             submissions: submissions.into_iter().filter(|_| self.submits).collect(),
         })
     }
@@ -488,6 +491,171 @@ pub async fn joined_rows<S: RunStore>(open: impl AsyncFn() -> S) {
             assert_eq!(after, before);
         }
     }
+}
+
+fn note(key: &str, expected: Option<u64>) -> RowChange {
+    RowChange {
+        area: "notes".into(),
+        key: key.into(),
+        expected,
+        ..RowChange::default()
+    }
+}
+
+fn read(key: &str, revision: u64) -> Vec<RowCheck> {
+    let (area, key) = ("notes".into(), key.into());
+    vec![RowCheck {
+        area,
+        key,
+        revision,
+    }]
+}
+
+/// Adds a row that depends on another one, which a writer changes in the first `races` tries.
+struct Dependent<'a> {
+    store: &'a dyn RunStore,
+    races: AtomicUsize,
+}
+
+#[async_trait]
+impl Join for Dependent<'_> {
+    type Refusal = Infallible;
+
+    async fn join(&self, _change: &Change) -> Result<Joined, JoinError<Infallible>> {
+        let tenant = tenant("a");
+        let seen = self.store.load_row(&tenant, "notes", "source").await?;
+        let revision = seen.unwrap().revision;
+        if self.races.load(Ordering::Relaxed) > 0 {
+            self.races.fetch_sub(1, Ordering::Relaxed);
+            let source = note("source", Some(revision));
+            write_rows(self.store, &tenant, Vec::new(), vec![source]).await?;
+        }
+        let mut row = note("derived", None);
+        row.body = revision.to_string();
+        Ok(Joined {
+            checks: read("source", revision),
+            rows: vec![row],
+            submissions: Vec::new(),
+        })
+    }
+}
+
+/// A commit fails when a row that it only read has changed, with a run and without one.
+pub async fn checked_rows<S: RunStore>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let tenant = tenant("a");
+    register(&store, &tenant, &installation()).await;
+    let write = async |checks, row| write_rows(&store, &tenant, checks, vec![row]).await;
+    write(Vec::new(), note("source", None)).await.unwrap();
+    for checks in [read("source", 2), read("missing", 1)] {
+        let lost = write(checks, note("other", None)).await;
+        assert!(matches!(lost, Err(StoreError::Conflict)), "{lost:?}");
+    }
+    let other = store.load_row(&tenant, "notes", "other").await;
+    assert_eq!(other.unwrap(), None);
+    write(read("source", 1), note("other", None)).await.unwrap();
+
+    let join = Dependent {
+        store: &store,
+        races: AtomicUsize::new(2),
+    };
+    let step = Step::Submit(submission("r"), "".into());
+    let applied = apply(&store, &tenant, step, 0, &join).await;
+    assert_eq!(applied.unwrap(), Applied::Committed);
+    let derived = store.load_row(&tenant, "notes", "derived").await.unwrap();
+    let source = store.load_row(&tenant, "notes", "source").await.unwrap();
+    // A check leaves the revision as it is.
+    assert_eq!(source.unwrap().revision, 3);
+    assert_eq!(derived.unwrap().value, "3");
+}
+
+/// The last write of a row alone says where the row is found, whichever commit it came with.
+pub async fn indexed_rows<S: RunStore + ActionStore>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let place = |index: &str, group: &str, at| Place {
+        index: index.into(),
+        group: group.into(),
+        at,
+    };
+    let write = async |owner: &str, key: &str, expected, places, wake| {
+        let row = RowChange {
+            places,
+            wake,
+            ..note(key, expected)
+        };
+        write_rows(&store, &tenant(owner), Vec::new(), vec![row])
+            .await
+            .unwrap();
+    };
+    write("a", "z", None, vec![place("size", "g", 5)], Some(7)).await;
+    write("a", "y", None, vec![place("size", "g", 7)], Some(5)).await;
+    write("a", "x", None, vec![place("size", "g", 7)], None).await;
+    let several = vec![place("size", "h", 1), place("color", "g", 2)];
+    write("a", "w", None, several, Some(9)).await;
+    write("b", "z", None, vec![place("size", "g", 6)], Some(5)).await;
+
+    let found = async |index: &str, group: &str| {
+        let mut found = Vec::new();
+        loop {
+            let owner = tenant("a");
+            let page = store.places(&owner, "notes", index, group, found.last(), 2);
+            let page = page.await.unwrap();
+            if page.is_empty() {
+                return found;
+            }
+            found.extend(page);
+        }
+    };
+    let at = |at: u64, key: &str| (at, key.to_owned());
+    assert_eq!(
+        found("size", "g").await,
+        [at(5, "z"), at(7, "x"), at(7, "y")]
+    );
+    assert_eq!(found("size", "h").await, [at(1, "w")]);
+    assert_eq!(found("color", "g").await, [at(2, "w")]);
+
+    let waking = async |until| {
+        let mut found: Vec<WakingRow> = Vec::new();
+        loop {
+            let page = store.waking_rows("notes", until, found.last(), 2);
+            let page = page.await.unwrap();
+            if page.is_empty() {
+                let name = |row: WakingRow| format!("{}{}{}", row.at, row.tenant, row.key);
+                return found.into_iter().map(name).collect::<Vec<_>>();
+            }
+            found.extend(page);
+        }
+    };
+    assert_eq!(waking(7).await, ["5ay", "5bz", "7az"]);
+
+    write("a", "z", Some(1), vec![place("size", "h", 0)], None).await;
+    write("a", "w", Some(1), Vec::new(), Some(6)).await;
+    assert_eq!(found("size", "g").await, [at(7, "x"), at(7, "y")]);
+    assert_eq!(found("size", "h").await, [at(0, "z")]);
+    assert_eq!(found("color", "g").await, []);
+    assert_eq!(waking(u64::MAX).await, ["5ay", "5bz", "6aw"]);
+
+    let moved = RowChange {
+        places: vec![place("size", "h", 3)],
+        wake: Some(8),
+        ..note("y", Some(1))
+    };
+    let added = RowChange {
+        places: vec![place("size", "g", 1)],
+        wake: Some(4),
+        ..note("v", None)
+    };
+    let action = ActionChange {
+        key: "k".into(),
+        expected: None,
+        body: String::new(),
+        wake: None,
+        rows: vec![moved, added],
+    };
+    store.commit_action(&tenant("a"), action).await.unwrap();
+    assert_eq!(found("size", "g").await, [at(1, "v"), at(7, "x")]);
+    assert_eq!(found("size", "h").await, [at(0, "z"), at(3, "y")]);
+    assert_eq!(waking(u64::MAX).await, ["4av", "5bz", "6aw", "8ay"]);
 }
 
 /// Reads scopes while another connection starts and ends the runs in them.

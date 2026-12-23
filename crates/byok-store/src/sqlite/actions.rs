@@ -1,10 +1,10 @@
+use super::runs::{one, put_row};
 use super::{SqliteStore, backend};
 use crate::actions::{ActionChange, ActionStore, DueAction};
-use crate::runs::RowChange;
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 fn write(
     connection: &mut Connection,
@@ -36,29 +36,6 @@ fn write(
     }
     transaction.commit()?;
     Ok(())
-}
-
-fn put_row(transaction: &Transaction<'_>, tenant: &str, row: &RowChange) -> Result<(), StoreError> {
-    one(match row.expected {
-        None => transaction.execute(
-            "INSERT INTO extension_rows (tenant, area, key, revision, body)
-             VALUES (?1, ?2, ?3, 1, ?4) ON CONFLICT DO NOTHING",
-            params![tenant, row.area, row.key, row.body],
-        )?,
-        Some(expected) => transaction.execute(
-            "UPDATE extension_rows SET revision = revision + 1, body = ?4
-             WHERE tenant = ?1 AND area = ?2 AND key = ?3 AND revision = ?5",
-            params![tenant, row.area, row.key, row.body, expected],
-        )?,
-    })
-}
-
-fn one(changed: usize) -> Result<(), StoreError> {
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StoreError::Conflict)
-    }
 }
 
 fn read_due(
