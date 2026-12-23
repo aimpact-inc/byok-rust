@@ -52,7 +52,7 @@ fn proposal(id: &str) -> NewAsk {
 }
 
 fn question(id: &str) -> NewAsk {
-    let option = |id: &str| Choice {
+    let option = |id: &str| AnswerOption {
         id: id.into(),
         label: id.into(),
         consequence: None,

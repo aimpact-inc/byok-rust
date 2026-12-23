@@ -26,7 +26,7 @@ pub enum Answers {
 /// Options of which the owner takes one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Choices {
-    options: Vec<Choice>,
+    options: Vec<AnswerOption>,
     recommended: String,
     /// The owner can take the choice back after it took effect.
     undoable: bool,
@@ -34,7 +34,7 @@ pub struct Choices {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Choice {
+pub struct AnswerOption {
     pub id: String,
     pub label: String,
     pub consequence: Option<String>,
@@ -56,7 +56,7 @@ impl Choices {
     pub const DEFAULT_AFTER_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
     pub fn new(
-        options: Vec<Choice>,
+        options: Vec<AnswerOption>,
         recommended: String,
         undoable: bool,
         default: Option<DefaultAnswer>,
@@ -86,7 +86,7 @@ impl Choices {
         })
     }
 
-    pub fn options(&self) -> &[Choice] {
+    pub fn options(&self) -> &[AnswerOption] {
         &self.options
     }
 

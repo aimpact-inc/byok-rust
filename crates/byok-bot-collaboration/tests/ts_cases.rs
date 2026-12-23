@@ -1700,7 +1700,7 @@ fn answers(value: &Value) -> Option<Answers> {
         return Some(Answers::Text);
     }
     let options = value["options"].as_array().unwrap().iter();
-    let options = options.map(|option| Choice {
+    let options = options.map(|option| AnswerOption {
         id: text(&option["id"]).to_owned(),
         label: text(&option["label"]).to_owned(),
         consequence: option["consequence"].as_str().map(str::to_owned),
