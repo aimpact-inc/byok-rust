@@ -8,8 +8,8 @@ use crate::content::{
     ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan, Quota,
-    Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
+    Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
+    Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::rows::{Record, change, decode};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
@@ -218,13 +218,18 @@ impl Context {
             Source::Owner { .. }
             | Source::Event { .. }
             | Source::Bot { .. }
+            | Source::Reports { .. }
             | Source::Forward { .. } => None,
         };
-        let earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+        let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+        earlier.retain(|answer| thread.remembers(&answer.turn, answer.ordinal));
         let (items, _) = load::<News>(store, tenant, thread.id().as_str()).await?;
         let items = items.map(|news| news.items).unwrap_or_default();
         let (mut refused, mut news) = (Vec::new(), Vec::new());
         for item in &items {
+            if !remembers(store, tenant, thread, item).await? {
+                continue;
+            }
             match item {
                 Item::Card(card) => {
                     if let Some(Cause::Card(card, end)) = load_card(store, tenant, card).await? {
@@ -303,6 +308,29 @@ pub(super) fn envelope(home: &Home, egress: EgressPolicy) -> Result<Envelope, St
         profile_revision: revision.map_err(backend)?,
         egress,
     })
+}
+
+/// Whether the owner has not cleared the context since then.
+async fn remembers(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    thread: &Thread,
+    item: &Item,
+) -> Result<bool, StoreError> {
+    if thread.cleared().is_none() {
+        return Ok(true);
+    }
+    let card = match item {
+        Item::Card(card) => load::<Card>(store, tenant, card.as_str()).await?.0,
+        Item::Refused(_) => None,
+    };
+    let turn = match (item, &card) {
+        (Item::Refused(turn), _) => turn,
+        (Item::Card(_), Some(card)) => &card.about.turn,
+        (Item::Card(_), None) => return Ok(false),
+    };
+    let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
+    Ok(turn.is_some_and(|turn| thread.remembers(&turn.id, turn.ordinal)))
 }
 
 async fn load_card(

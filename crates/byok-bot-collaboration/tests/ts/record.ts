@@ -70,6 +70,13 @@ const onForward: Read = (state, ref, target) => {
   const look = () => ({ threads: { [target.threadId]: state.threads[target.threadId] }, turns: Object.fromEntries(Object.entries(state.turns).filter(([id]) => !known.has(id))) });
   return { look, args: { ref, target, quoted } };
 };
+/** What `main` has heard about other threads, without the text. Without a report, only a new one states something. */
+const onReports = (args: (rest: any[]) => unknown): Read => (state, ...rest) => {
+  const look = () => ({ reports: Object.values<any>(state.mailbox?.reports ?? {}).map(({ summary: _summary, reason: _reason, id: _id, ...report }) => report),
+    turns: Object.fromEntries(Object.values<any>(state.turns).filter(turn => turn.source === 'thread_report')
+      .map(({ id, root, authority, conclusion }) => [id, { root, authority, conclusion }])) });
+  return look().reports.length > 0 || rest.length > 3 ? { look, args: args(rest) } : false;
+};
 /** What a turn does to other threads, or how it goes on. One item, because each stands for itself except for its place. */
 const onDeeds = (kind: string, given: (args: any[]) => { now?: number; gate?: any; available?: any; runtimeOf?: any; budget?: any; accept: number; outcome: number }): Read => (...args) => {
   const [state, turn] = args, { now, gate, available, runtimeOf, budget, accept, outcome } = given(args);
@@ -119,6 +126,12 @@ const WATCHED: Record<string, Record<string, Read>> = {
       ({ state, thread, args: { thread, now, routineOpen, facts: facts(state, source) } }),
     autoCloseIdleThreads: (state, source, now) => ({ state, args: { now, facts: facts(state, source) } }),
     recordThreadSession: (state, turn, session) => ({ state, thread: turn.threadId, args: { turn: turn.id, session } }),
+  },
+  mailbox: {
+    recordThreadTurnReport: onReports(([turn, status, , now]) => ({ now, turn: { id: turn.id, root: turn.root, authority: turn.authority, threadId: turn.threadId, conclusion: turn.conclusion },
+      status: status.status, memory: status.memoryWarning?.paths })),
+    flushThreadReports: onReports(([, now]) => ({ now })),
+    consumeRootReports: onReports(([turn, , now]) => ({ now, turn: { id: turn.id, root: turn.root } })),
   },
   turn: { addTurn: (state, turn) => ({ state, thread: turn.threadId, open: true, args: turn }) },
   priority: {

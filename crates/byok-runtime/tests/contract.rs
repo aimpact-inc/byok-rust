@@ -150,6 +150,7 @@ async fn a_file_scope_needs_a_tool_gate() {
     let runtime = ScriptedRuntime::new(Descriptor {
         tool_gate: true,
         file_scope: true,
+        usage_per_request: false,
         read_only: false,
         ..ScriptedRuntime::plain().descriptor().clone()
     });

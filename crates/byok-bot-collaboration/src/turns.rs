@@ -408,6 +408,7 @@ impl Turns {
             }
             Intent::Forward { thread, .. }
             | Intent::CancelTurn { thread, .. }
+            | Intent::ClearContext { thread }
             | Intent::CloseThread { thread, .. }
             | Intent::ReopenThread { thread }
             | Intent::RenameThread { thread, .. }
@@ -446,6 +447,7 @@ impl Turns {
             // Of the Host.
             | Intent::CreateBot { .. }
             | Intent::Trigger { .. }
+            | Intent::Report { .. }
             | Intent::Withdraw { .. }
             | Intent::Block { .. }
             | Intent::CloseIdleThread { .. }
@@ -737,6 +739,7 @@ impl Turns {
                 Ask::Card {
                     card,
                     step: Step::Acting { until, .. },
+                    ..
                 } if *until <= now && now < until.saturating_add(GRACE_MS) => {
                     look_again(until.saturating_add(GRACE_MS));
                     continue;
@@ -744,6 +747,7 @@ impl Turns {
                 Ask::Card {
                     card,
                     step: step @ Step::Approved { .. },
+                    ..
                 } if now < step.ends_at() => {
                     approved.push(Approved {
                         tenant: tenant.clone(),
@@ -752,13 +756,14 @@ impl Turns {
                     look_again(now.saturating_add(TAKE_MS));
                     continue;
                 }
-                Ask::Card { card, step } if step.ends_at() <= now => Intent::ExpireCard {
+                Ask::Card { card, step, .. } if step.ends_at() <= now => Intent::ExpireCard {
                     card: card.clone(),
                     new: new_turn(card.as_str())?,
                 },
                 Ask::Question {
                     question,
                     expires_at: Some(at),
+                    ..
                 } if *at <= now => Intent::ExpireQuestion {
                     question: question.clone(),
                     new: new_turn(question.as_str())?,

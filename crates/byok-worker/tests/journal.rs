@@ -145,6 +145,7 @@ impl Outbox for World {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&executions::Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -276,7 +277,7 @@ impl Device {
                     self.world.stored().await;
                 }
                 attempt::Message::Cancel { attempt, .. } => {
-                    self.executions.cancel(&attempt).await.unwrap();
+                    self.executions.cancel(&attempt, None).await.unwrap();
                     assert!(self.world.stored().await.report.is_some());
                 }
             }
