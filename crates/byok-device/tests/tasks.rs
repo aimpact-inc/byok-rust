@@ -69,6 +69,7 @@ struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
     cwd: PathBuf,
+    remembers: Mutex<bool>,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -89,6 +90,7 @@ impl Runtime for Agent {
             agent: self.clone(),
             gate: launch.tool_gate,
             cwd: launch.cwd,
+            remembers: Mutex::default(),
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -108,9 +110,7 @@ impl Control for Playing {
         if text == WAIT {
             return Ok(());
         }
-        if text == REMEMBER {
-            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
-        }
+        *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let call = ToolCall {
                 name: SubmitResult::NAME.into(),
@@ -158,6 +158,10 @@ impl Control for Playing {
 
     async fn close(&self) -> Result<(), StillRunning> {
         self.events.lock().unwrap().take();
+        // The last thing that a process of the agent does.
+        if std::mem::take(&mut *self.remembers.lock().unwrap()) {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
         Ok(())
     }
 }
@@ -166,14 +170,12 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
-    fn home_use(&self, content: &str) -> HomeUse {
-        let Ok(assignment) = Assignment::read(content) else {
-            return HomeUse::default();
-        };
-        HomeUse {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
             is_reader: assignment.is_reader,
             resume: assignment.resume,
-        }
+        })
     }
 
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {

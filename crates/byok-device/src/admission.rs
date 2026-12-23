@@ -83,9 +83,9 @@ impl fmt::Debug for TaskAdmission {
 
 #[async_trait]
 impl Admission for TaskAdmission {
-    fn home_use(&self, content: &str) -> HomeUse {
-        let assignment = Assignment::read(content).ok();
-        assignment.map_or_else(HomeUse::default, |assignment| HomeUse {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
             is_reader: assignment.is_reader,
             resume: assignment.resume,
         })

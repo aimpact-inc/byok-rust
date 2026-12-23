@@ -20,10 +20,9 @@ use tokio::task::spawn_blocking;
 /// Decides whether this device runs an offer, and with what.
 #[async_trait]
 pub trait Admission: Send + Sync {
-    /// What the offer needs of the home of its agent. An offer that cannot be read needs nothing
-    /// special, and [`Self::admit`] refuses it.
-    fn home_use(&self, _content: &str) -> HomeUse {
-        HomeUse::default()
+    /// What the offer needs of the home of its agent. After an error the home was never held.
+    fn home_use(&self, _content: &str) -> Result<HomeUse, Declined> {
+        Ok(HomeUse::default())
     }
 
     /// `place` belongs to the offer. After an error, and after an execution that ended meanwhile, it
@@ -136,7 +135,7 @@ impl Held {
                 })
             }
             (_, _, Err(error)) | (_, Some(Err(error)), _) => {
-                home.release();
+                home.release_unused();
                 Err(error.into())
             }
             (None, ..) | (_, None, _) => unreachable!("the home was just acquired"),
@@ -216,7 +215,7 @@ impl AgentWorkspaces {
 #[async_trait]
 impl Workspaces for AgentWorkspaces {
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined> {
-        let held = self.hold(offer, self.admission.home_use(content)).await?;
+        let mut held = self.hold(offer, self.admission.home_use(content)?).await?;
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
@@ -224,6 +223,7 @@ impl Workspaces for AgentWorkspaces {
                 Ok(work)
             }
             Err(declined) => {
+                held.home.release_unused();
                 held.release(&self.changed).await;
                 Err(declined)
             }
@@ -239,6 +239,12 @@ impl Workspaces for AgentWorkspaces {
             // Without it the Host hears later that the session is not here, and begins another one.
             let _ = spawn_blocking(remember).await;
         }
+    }
+
+    fn watches_memory(&self, attempt: &AttemptId) -> bool {
+        let held = self.held();
+        held.get(attempt)
+            .is_some_and(|held| held.place.reads.is_some())
     }
 
     async fn memory_change(&self, attempt: &AttemptId) -> Option<MemoryChange> {

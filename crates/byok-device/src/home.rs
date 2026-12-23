@@ -137,45 +137,72 @@ impl Registry {
 impl Root {
     /// The directory of the reader that had `session` last.
     fn run_of(&self, agent: &AgentId, session: &str) -> Option<String> {
+        let runs = Path::new(AGENTS).join(agent.as_str()).join(RUNS);
+        let runs = self.directory.open_dir(&runs).ok()?;
         let sessions = self.path.join(READERS).join(agent.as_str());
-        let runs = self.path.join(AGENTS).join(agent.as_str()).join(RUNS);
         let mut entries = fs::read_dir(sessions).ok()?.flatten();
         let entry = entries.find(|entry| {
             let found = fs::read(entry.path());
             found.is_ok_and(|found| found == session.as_bytes())
-                && runs.join(entry.file_name()).is_dir()
+                && runs.open_dir(Path::new(&entry.file_name())).is_ok()
         });
         entry?.file_name().into_string().ok()
     }
 
     /// Removes the directories of readers that nobody needs any more. What stays costs only space.
-    fn remove_old_runs(&self, agent: &AgentId) {
-        let entries = |path| fs::read_dir(path).into_iter().flatten().flatten();
-        let runs = self.path.join(AGENTS).join(agent.as_str()).join(RUNS);
-        let mut all: Vec<_> = entries(&runs)
-            .filter_map(|run| Some((run.metadata().ok()?.modified().ok()?, run.file_name())))
+    ///
+    /// An agent can put a link in the place of any directory in its home. So only the names come
+    /// from a path, and the removal happens outside of the home.
+    fn remove_old_runs(&self, agent: &AgentId, home: &Directory, path: &Path) {
+        let names = |path| {
+            let entries = fs::read_dir(path).into_iter().flatten().flatten();
+            entries.map(|entry| PathBuf::from(entry.file_name()))
+        };
+        let Ok(runs) = home.open_dir(Path::new(RUNS)) else {
+            return;
+        };
+        let used = |name: &Path| runs.open_dir(name)?.as_file().metadata()?.modified();
+        let mut all: Vec<_> = names(path.join(RUNS))
+            .filter_map(|name| Some((used(&name).ok()?, name)))
             .collect();
         all.sort();
         let surplus = all.len().saturating_sub(MOST_RUNS);
-        for (index, (used, name)) in all.into_iter().enumerate() {
-            let age = SystemTime::now().duration_since(used).unwrap_or_default();
-            if index >= surplus && age <= LONGEST_KEPT {
-                continue;
+        let old = all.into_iter().enumerate().filter(|(index, (used, _))| {
+            let age = SystemTime::now().duration_since(*used).unwrap_or_default();
+            *index < surplus || age > LONGEST_KEPT
+        });
+        for (_, (_, name)) in old {
+            let Ok((aside, place)) = self.scratch() else {
+                return;
+            };
+            {
+                let homes = self.homes.lock().expect("home registry poisoned");
+                let active = homes.readers.get(agent);
+                if !active.is_some_and(|active| active.contains(&*name.to_string_lossy())) {
+                    let _ = runs.move_to(&name, &aside, &name);
+                }
             }
-            // No reader has such a name. The removal takes a while, so it is not under the lock.
-            let gone = runs.join(format!(".{}", name.to_string_lossy()));
-            let homes = self.homes.lock().expect("home registry poisoned");
-            let active = homes.readers.get(agent);
-            let is_active = active.is_some_and(|active| active.contains(&*name.to_string_lossy()));
-            let moved = !is_active && fs::rename(runs.join(&name), &gone).is_ok();
-            drop(homes);
-            if moved {
-                let _ = fs::remove_dir_all(gone);
+            // It takes a while, so it is not under the lock.
+            let _ = fs::remove_dir_all(place);
+        }
+        let sessions = self.path.join(READERS).join(agent.as_str());
+        for name in names(sessions.clone()) {
+            let run = runs.open_dir(&name);
+            if run.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                let _ = fs::remove_file(sessions.join(name));
             }
         }
-        for session in entries(&self.path.join(READERS).join(agent.as_str())) {
-            if matches!(runs.join(session.file_name()).try_exists(), Ok(false)) {
-                let _ = fs::remove_file(session.path());
+    }
+
+    /// See [`Homes::scratch`].
+    fn scratch(&self) -> io::Result<(Directory, PathBuf)> {
+        loop {
+            let number = self.scratches.fetch_add(1, Ordering::Relaxed);
+            let name = Path::new(SCRATCH).join(number.to_string());
+            let path = self.path.join(&name);
+            // One of the last start can be left, when it could not be removed.
+            if !path.try_exists()? {
+                return Ok((self.directory.create_dir_all(&name)?, path));
             }
         }
     }
@@ -341,7 +368,8 @@ impl Homes {
         let (Some(home), Some(held)) = (lease.path(), &mut lease.0) else {
             unreachable!("the home was just acquired")
         };
-        held.root.remove_old_runs(&held.agent);
+        held.root
+            .remove_old_runs(&held.agent, &held.directory, &home);
         held.reader = Some(Reader {
             run: run.to_owned(),
             before: Memory::of(&held.directory, &home).map(Arc::new),
@@ -359,17 +387,7 @@ impl Homes {
     /// A new directory for the temporary files of one execution. The next start removes it when
     /// nobody has done so.
     pub(crate) fn scratch(&self) -> io::Result<PathBuf> {
-        let root = &self.0;
-        loop {
-            let number = root.scratches.fetch_add(1, Ordering::Relaxed);
-            let name = Path::new(SCRATCH).join(number.to_string());
-            let path = root.path.join(&name);
-            // One of the last start can be left, when it could not be removed.
-            if !path.try_exists()? {
-                root.directory.create_dir_all(&name)?;
-                return Ok(path);
-            }
-        }
+        self.0.scratch().map(|(_, path)| path)
     }
 }
 
@@ -475,6 +493,18 @@ impl HomeLease {
             before: reader.before.clone(),
             written: reader.written,
         })
+    }
+
+    /// Like [`Self::release`], when no work has started here. Then a reader need not take this writer
+    /// for the source of a change.
+    pub fn release_unused(&mut self) {
+        if let Some(held) = self.0.as_ref().filter(|held| held.reader.is_none()) {
+            let mut homes = held.root.homes.lock().expect("home registry poisoned");
+            if let Some(written) = homes.written.get_mut(&held.agent) {
+                *written -= 1;
+            }
+        }
+        self.release();
     }
 
     /// Call only after the worker is proven stopped. Repeating this cannot release a later one.

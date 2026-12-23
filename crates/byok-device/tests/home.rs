@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Work, Workspaces as _};
+use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
 use byok_device::restart::RestartNeeded;
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
@@ -247,19 +247,34 @@ fn a_reader_goes_on_where_its_session_was() {
     assert!(!root.join("readers/a/first").exists());
 }
 
-/// Admits every offer. Whoever has a content is a reader.
+/// Whoever "reads" is a reader. Declines what cannot be read, and what is "refused".
 struct Anybody;
+
+fn refusal(reason: &str) -> Declined {
+    Declined::Unable(Refusal {
+        reason: reason.to_owned(),
+        code: None,
+        cause: None,
+        retryable: false,
+    })
+}
 
 #[async_trait]
 impl Admission for Anybody {
-    fn home_use(&self, content: &str) -> HomeUse {
-        HomeUse {
-            is_reader: !content.is_empty(),
-            resume: None,
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        if content == "unreadable" {
+            return Err(refusal(content));
         }
+        Ok(HomeUse {
+            is_reader: content == "reads",
+            resume: None,
+        })
     }
 
-    async fn admit(&self, _: &Offer, _: &str, place: &Place) -> Result<Work, Declined> {
+    async fn admit(&self, _: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        if content == "refused" {
+            return Err(refusal(content));
+        }
         Ok(Work {
             runtime: Arc::new(ScriptedRuntime::plain()),
             launch: place.launch(BTreeMap::new()),
@@ -285,6 +300,9 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     let (writer, first, second) = (offer("w"), offer("r1"), offer("r2"));
     let home = root.join("agents/a");
     workspaces.admit(&writer, "").await.unwrap();
+    // Its own refusal, and not that the home has a writer.
+    let refused = workspaces.admit(&first, "unreadable").await;
+    assert!(format!("{refused:?}").contains("unreadable"), "{refused:?}");
     let work = workspaces.admit(&first, "reads").await.unwrap();
     assert_eq!(work.launch.cwd, home.join(".byok/runs/r1"));
     assert_eq!(workspaces.memory_change(&writer.attempt).await, None);
@@ -305,6 +323,8 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     );
 
     workspaces.admit(&second, "reads").await.unwrap();
+    // A writer that never worked is no source.
+    workspaces.admit(&writer, "refused").await.unwrap_err();
     assert_eq!(change(&second).await, "Unchanged");
     fs::remove_file(home.join("notes/old/a.md")).unwrap();
     let changed = change(&second).await;
