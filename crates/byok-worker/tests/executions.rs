@@ -80,7 +80,7 @@ impl Script {
     fn prove(&self) -> Result<(), StillRunning> {
         let left = self
             .unproven
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
             });
         if left.is_ok() {
