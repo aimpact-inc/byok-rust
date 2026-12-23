@@ -260,7 +260,7 @@ impl Watch {
 impl App {
     /// Looks at a run of this tenant, if there is one.
     pub async fn watch(&self, tenant: &TenantId, run: &RunId) -> Result<Option<Watch>, StoreError> {
-        if self.store.load_run(tenant, run).await?.is_none() {
+        if self.runs.store.load_run(tenant, run).await?.is_none() {
             return Ok(None);
         }
         let key = (tenant.clone(), run.clone());
@@ -272,7 +272,7 @@ impl App {
             .push(waiting.clone());
         drop(watched);
         Ok(Some(Watch {
-            store: self.store.clone(),
+            store: self.runs.store.clone(),
             environment: self.environment.clone(),
             live: self.live.clone(),
             key,
