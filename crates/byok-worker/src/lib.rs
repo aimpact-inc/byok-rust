@@ -257,7 +257,9 @@ async fn session(
     send(out, ToDevice::Opened(control.session_ref())).await;
 
     let room = Arc::new(Semaphore::new(0));
-    let sending = send_events(events, &mut redactor, room.clone(), out);
+    let (closed, is_closed) = oneshot::channel();
+    let mut closed = Some(closed);
+    let sending = send_events(events, is_closed, &mut redactor, room.clone(), out);
     tokio::pin!(sending);
     loop {
         let frame = tokio::select! {
@@ -286,9 +288,13 @@ async fn session(
                 });
             }
             Some(ToWorker::Close) => {
-                let control = control.clone();
+                let (control, closed) = (control.clone(), closed.take());
                 // After it the events end, and with them this loop.
-                tokio::spawn(async move { control.close().await });
+                tokio::spawn(async move {
+                    // The device takes its proof from the process tree.
+                    let _ = control.close().await;
+                    drop(closed);
+                });
             }
             Some(ToWorker::Launch(_) | ToWorker::Probe(_) | ToWorker::Key(_)) => {
                 return Err(PipeError::Unexpected("the session is already open"));
@@ -332,14 +338,22 @@ async fn send(out: &mpsc::Sender<ToDevice>, frame: ToDevice) {
     let _ = out.send(frame).await;
 }
 
+/// The driver sends nothing more after its `close`, although something of it may hold the channel.
 async fn send_events(
     mut events: mpsc::Receiver<Event>,
+    mut closed: oneshot::Receiver<()>,
     redactor: &mut Redactor,
     room: Arc<Semaphore>,
     out: &mpsc::Sender<ToDevice>,
 ) {
     loop {
-        let event = events.recv().await;
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = &mut closed, if !events.is_closed() => {
+                events.close();
+                continue;
+            }
+        };
         let last = event.is_none();
         let heard = match event {
             Some(event) => redactor.event(event),

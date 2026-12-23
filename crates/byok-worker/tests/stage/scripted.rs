@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             .block_on(break_protocol(&way));
         return ExitCode::SUCCESS;
     }
-    byok_worker::run(vec![Driver {
+    let code = byok_worker::run(vec![Driver {
         descriptor: stage::descriptor(),
         runtime: |trees| {
             Box::new(Scripted {
@@ -51,7 +51,11 @@ fn main() -> ExitCode {
                 runtime: ScriptedRuntime::new(stage::descriptor()),
             })
         },
-    }])
+    }]);
+    if let Some(stage) = std::env::var_os(STAGE) {
+        fs::write(Stage(stage.into()).path(stage::DONE), "").unwrap();
+    }
+    code
 }
 
 fn stage() -> Stage {
@@ -126,7 +130,20 @@ impl Runtime for Scripted {
             let asking = asking.clone();
             launch.tool_gate = Some(Arc::new(Witness { gate, asking }));
         }
-        let Session { control, events } = self.runtime.start(launch).await?;
+        let Session {
+            control,
+            mut events,
+        } = self.runtime.start(launch).await?;
+        if std::env::var_os(stage::KEEP).is_some() {
+            let (sender, kept) = tokio::sync::mpsc::channel(16);
+            let mut from = std::mem::replace(&mut events, kept);
+            tokio::spawn(async move {
+                while let Some(event) = from.recv().await {
+                    let _ = sender.send(event).await;
+                }
+                std::future::pending::<()>().await;
+            });
+        }
         let control = Arc::new(ScriptedControl {
             control,
             tree: Mutex::new(tree),

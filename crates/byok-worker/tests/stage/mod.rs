@@ -25,6 +25,10 @@ pub const LEAK: &str = "SCRIPTED_LEAK";
 
 /// Makes the worker open no session, after its agent is up.
 pub const HOLD: &str = "SCRIPTED_HOLD";
+/// Makes the driver hold its end of the events for ever.
+pub const KEEP: &str = "SCRIPTED_KEEP";
+/// The file that the worker makes when it ends by itself.
+pub const DONE: &str = "worker.done";
 
 /// The file with the frames that the fake pi has read.
 pub const HEARD: &str = "pi.heard";
