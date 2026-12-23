@@ -36,7 +36,8 @@ pub struct Thread {
     pub(super) state: State,
     running: Option<Running>,
     last: Option<Last>,
-    /// Since when the thread can have been idle. A thread that never ended a turn has no time.
+    /// Since when the thread can have been idle. A thread in which no turn has ended has no
+    /// time.
     quiet_since: Option<u64>,
 }
 
@@ -128,6 +129,9 @@ pub struct Setup {
     /// instructions, the tools with their schemas, and options that a vendor's cache depends on.
     /// What changes from turn to turn has no place there. It goes into the new message.
     pub opening: String,
+    /// The runtime can continue a session in the mode that this thread needs. The main thread
+    /// needs a mode that not every runtime can continue.
+    pub can_resume: bool,
 }
 
 /// How a run gets its session.
@@ -546,9 +550,9 @@ impl Thread {
         }
     }
 
-    /// The main thread gets its context anew each time and a routine starts each run the same way.
+    /// A routine starts each run the same way.
     fn keeps_session(&self) -> bool {
-        self.reviewable()
+        !matches!(self.origin, Origin::Routine)
     }
 
     /// None in a closed thread, where nothing is asked.
@@ -667,24 +671,25 @@ impl Thread {
             .collect())
     }
 
-    /// Ends everything that waits.
+    /// Ends everything that waits. The last result stays: what never started has none.
     pub(super) fn drain(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
         let queue = std::mem::take(&mut self.open()?.queue);
         let mut rows = Vec::new();
         for queued in queue {
-            self.finish(queued.turn.clone(), Ending::Cancelled, now);
+            self.rest(now);
             rows.push(end(queued.turn, Ending::Cancelled, now));
         }
         Ok(rows)
     }
 
-    /// Ends one turn that waits. `None` when it does not wait here.
+    /// Ends one turn that waits, and leaves the last result as it is. `None` when it does not
+    /// wait here.
     pub(super) fn cancel_queued(&mut self, turn: &TurnId, now: u64) -> Option<Row> {
         let queue = &mut self.open().ok()?.queue;
         let place = queue.iter().position(|queued| queued.turn == *turn)?;
         queue.remove(place);
         self.stop_joining_when_idle();
-        self.finish(turn.clone(), Ending::Cancelled, now);
+        self.rest(now);
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
 
@@ -734,7 +739,7 @@ impl Thread {
         device: InstallationId,
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
-        let keeps_session = self.keeps_session();
+        let keeps_session = self.keeps_session() && setup.can_resume;
         let open = self.open()?;
         if open.queue.is_empty() {
             return Err(Refusal::NothingToStart);
@@ -903,7 +908,9 @@ impl Thread {
             session: SessionSlot::None { reset },
             shelf: None,
         });
-        self.rest(now);
+        if self.quiet_since.is_some() {
+            self.rest(now);
+        }
     }
 
     /// Marks a result as seen. Nothing changes when a newer turn has ended since.
@@ -933,9 +940,7 @@ impl Thread {
 
     /// Starts the time to the automatic close again.
     fn rest(&mut self, now: u64) {
-        if self.last.is_some() {
-            self.quiet_since = self.quiet_since.max(Some(now));
-        }
+        self.quiet_since = self.quiet_since.max(Some(now));
     }
 
     fn finish(&mut self, turn: TurnId, ending: Ending, now: u64) {
@@ -968,7 +973,7 @@ impl Setup {
     fn reset_by(&self, now: &Self) -> Option<Reset> {
         if self.provider != now.provider {
             Some(Reset::Retarget)
-        } else if self.runtime != now.runtime {
+        } else if self.runtime != now.runtime || !now.can_resume {
             Some(Reset::RuntimeChanged)
         } else if self.account != now.account {
             Some(Reset::AccountChanged)

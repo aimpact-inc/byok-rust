@@ -324,6 +324,7 @@ impl World {
                         runtime: "runtime".into(),
                         account: None,
                         opening: "1".into(),
+                        can_resume: true,
                     },
                     workers: &workers,
                     device: &device,
@@ -602,21 +603,25 @@ fn walk(start: World, bounds: Bounds) -> usize {
 
 #[test]
 fn an_action_happens_once_and_only_as_the_owner_approved_it() {
-    let mut out = String::new();
-    for (turns, cards, questions) in [(2, 1, 0), (3, 1, 0), (3, 1, 1), (3, 2, 0), (4, 1, 1)] {
-        let bounds = Bounds {
-            turns,
-            cards,
-            questions,
-        };
-        let start = std::time::Instant::now();
-        let states = walk(World::new(Authority::Bot), bounds);
-        out += &format!("{bounds:?} {states} {:?}\n", start.elapsed());
-        if start.elapsed().as_secs() > 25 {
-            break;
-        }
-    }
-    panic!("{out}");
+    let bounds = Bounds {
+        turns: 3,
+        cards: 1,
+        questions: 1,
+    };
+    let states = walk(World::new(Authority::Bot), bounds);
+    assert!(states > 10_000, "{states}");
+}
+
+/// The first card can make a rule that covers the second one.
+#[test]
+fn a_rule_comes_only_from_the_owner_and_ends_with_the_owners_word() {
+    let bounds = Bounds {
+        turns: 3,
+        cards: 2,
+        questions: 0,
+    };
+    let states = walk(World::new(Authority::Bot), bounds);
+    assert!(states > 10_000, "{states}");
 }
 
 #[test]

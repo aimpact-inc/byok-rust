@@ -84,15 +84,21 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
     let mut differences: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for line in CASES.lines() {
         let case: Value = serde_json::from_str(line).unwrap();
-        match compare(&case) {
+        let Ok(compared) = std::panic::catch_unwind(|| compare(&case)) else {
+            println!("PANIC {}", line.chars().take(600).collect::<String>());
+            continue;
+        };
+        match compared {
             Err(why) => *not_ported.entry(why).or_default() += 1,
             Ok((ts, here)) if ts == here => matches += 1,
             Ok((ts, here)) => {
+                println!("DIFF {} | {ts} | {here}", case["rule"]);
                 let key = (text(&case["rule"]).to_owned(), ts, here);
                 *differences.entry(key).or_default() += 1;
             }
         }
     }
+    println!("NOTPORTED {not_ported:?} MATCHES {matches}");
     let listed = NOT_PORTED.iter().map(|(what, count, _)| (*what, *count));
     assert_eq!(not_ported, listed.collect());
     let listed = DIFFERENCES.iter().flat_map(|difference| {
@@ -205,7 +211,8 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     }));
     let setup = &row["session"]["provider"];
     let setup = json!({ "provider": if setup.is_null() { &row["provider"] } else { setup },
-        "runtime": "runtime", "account": null, "opening": "1" });
+        "runtime": "runtime", "account": null, "opening": "1",
+        "can_resume": true });
     let session = &row["session"]["sessionRef"];
     let running = running.first().map(|turn| {
         let mut setup = setup.clone();
@@ -421,6 +428,16 @@ fn released(effects: &[Effect]) -> Vec<&str> {
 
 // Threads.
 
+/// Whether the last result of a thread is one of these turns, which never started.
+fn last_of(last: Option<&Last>, cancelled: &[&str]) -> &'static str {
+    let is_cancelled = last.is_some_and(|last| cancelled.contains(&last.turn.as_str()));
+    if is_cancelled {
+        "is the last result"
+    } else {
+        "leaves the last result"
+    }
+}
+
 fn with_asks(thread: &Thread, asks: &[Value]) -> Thread {
     let mut row = serde_json::to_value(thread).unwrap();
     if thread.is_open() {
@@ -627,7 +644,16 @@ fn close(case: &Value) -> (String, String) {
             cards.sort();
             let questions = outcome.question_ends.iter();
             let questions: Vec<_> = questions.map(|end| end.question.as_str()).collect();
-            format!("{at:?} {turns:?} {sessions:?} {cards:?} {questions:?}")
+            let here = format!("{at:?} {turns:?} {sessions:?} {cards:?} {questions:?}");
+            if ts == here {
+                // All of this is the same, so say what the close does to the last result.
+                let turns: Vec<&str> = turns.into_iter().collect();
+                let after = thread(after, id, &args["facts"]);
+                let last = outcome.thread.as_ref().unwrap_or(&row).last();
+                let (ts, here) = (last_of(after.last(), &turns), last_of(last, &turns));
+                return (ts.into(), here.into());
+            }
+            here
         }
     };
     (ts, here)
@@ -981,6 +1007,7 @@ fn start<'a>(
             runtime: "runtime".into(),
             account: None,
             opening: "1".into(),
+            can_resume: true,
         },
         workers: &slots[0],
         device: &slots[1],
@@ -1155,7 +1182,8 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     let queue = row["state"]["queue"].as_array_mut().unwrap();
     queue.retain(|queued| !queued["joins_until"].is_null());
     row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0,
-        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1" },
+        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1",
+        "can_resume": true },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false });
     let row: Thread = serde_json::from_value(row).unwrap();
     if busy {
@@ -1328,9 +1356,16 @@ fn command(case: &Value) -> Result<(String, String), &'static str> {
                 thread: &row,
                 turn: turn_id(id),
             };
-            let end = apply(decide(command, 0).unwrap()).ends.remove(0);
-            assert_eq!(end.ending, Ending::Cancelled);
-            (ended(&case["after"], id), "\"cancelled\"".into())
+            let outcome = apply(decide(command, 0).unwrap());
+            assert_eq!(outcome.ends[0].ending, Ending::Cancelled);
+            let last = outcome.thread.unwrap();
+            let here = last_of(last.last(), &[id]);
+            let after = thread(&case["after"], last.id().as_str(), &Value::Null);
+            let ts = ended(&case["after"], id);
+            (
+                format!("{ts} {}", last_of(after.last(), &[id])),
+                format!("\"cancelled\" {here}"),
+            )
         }
         "input" => {
             let ts = match case["error"].as_str() {

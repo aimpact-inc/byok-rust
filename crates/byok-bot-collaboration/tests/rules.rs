@@ -45,6 +45,7 @@ fn setup(opening: &str) -> Setup {
         runtime: "runtime".into(),
         account: None,
         opening: opening.into(),
+        can_resume: opening != "no session",
     }
 }
 
@@ -162,6 +163,9 @@ impl World {
         if self.runs < bounds.runs {
             steps.push((NOW, Step::Start("1")));
             steps.push((NOW, Step::Start("2")));
+            if self.thread.is_main() {
+                steps.push((NOW, Step::Start("no session")));
+            }
         }
         steps.extend(
             self.turns
@@ -315,6 +319,11 @@ impl World {
         if ends {
             next.working = None;
         }
+        let result = |world: &Self| {
+            let last = world.thread.last();
+            last.map(|last| (last.turn.clone(), last.ending.clone()))
+        };
+        let before = result(self);
         for row in rows {
             match row {
                 Row::Bot(bot) => next.bot = bot,
@@ -356,6 +365,8 @@ impl World {
                 Effect::StopAction { .. } => panic!("{step:?}"),
             }
         }
+        // What never ran has no result, so it hides none.
+        assert!(ends || result(&next) == before, "{step:?}");
         next
     }
 
@@ -534,17 +545,19 @@ fn world() -> World {
 #[test]
 fn a_session_continues_only_with_the_same_setup() {
     let first = setup("1");
-    let mut changed = [(); 5].map(|()| first.clone());
+    let mut changed = [(); 6].map(|()| first.clone());
     changed[1].provider = "other".into();
     changed[2].runtime = "other".into();
     changed[3].account = Some("other".into());
     changed[4].opening = "other".into();
+    changed[5].can_resume = false;
     let reasons = [
         None,
         Some(Reset::Retarget),
         Some(Reset::RuntimeChanged),
         Some(Reset::AccountChanged),
         Some(Reset::OpeningChanged),
+        Some(Reset::RuntimeChanged),
     ];
     for (setup, reset) in changed.into_iter().zip(reasons) {
         let mut world = world();
