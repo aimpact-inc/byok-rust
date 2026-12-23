@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
+    reacted: &[],
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -542,7 +543,7 @@ impl World {
                     assert_eq!(*rule.owner(), owner());
                     next.rules.insert(connection(rule.target()), rule);
                 }
-                Row::Root(_) | Row::Slots(_) => {}
+                Row::Root(_) | Row::Slots(_) | Row::Reactions(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }

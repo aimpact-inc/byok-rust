@@ -87,18 +87,21 @@ fn start(stage: &Stage, attempt: &str, prompt: &str) -> Child {
     command.spawn().unwrap()
 }
 
-/// A stage on which first the worker and then the device was killed, while the agent worked.
+/// A stage on which the worker and the device were killed, while the agent worked.
 fn killed() -> (TempDir, Stage) {
     let directory = tempfile::tempdir().unwrap();
     let stage = Stage(stage::real(directory.path()));
     let mut device = start(&stage, "killed", PROMPTS.endless);
     let killed = desk::of(&stage, "killed");
     stage.until("the agent is up", || killed.is_up("agent"));
-    // It must not see that its worker is gone.
+    // It must not see that its worker is gone. Nobody can freeze it on Windows, but there the kernel
+    // kills the worker with it.
     stage::freeze(&device.id().to_string());
     let busy = DeviceRoot::open(&stage.path("root"));
     assert!(matches!(busy, Err(HomeError::Busy)), "{busy:?}");
-    killed.kill_worker();
+    if !cfg!(windows) {
+        killed.kill_worker();
+    }
     device.kill().unwrap();
     device.wait().unwrap();
     fs::write(stage.path("open"), "killed").unwrap();
@@ -110,10 +113,7 @@ fn check(stage: &Stage) {
         let report = fs::read_to_string(desk::of(stage, attempt).path("report"));
         serde_json::from_str(&report.unwrap()).unwrap()
     };
-    let killed = report("killed");
-    // Nobody freezes the device on Windows, so it may have stored the end of its worker.
-    let failed = cfg!(windows) && matches!(killed, Report::Failed { .. });
-    assert!(failed || killed == Report::Interrupted, "{killed:?}");
+    assert_eq!(report("killed"), Report::Interrupted);
     assert!(matches!(report("next"), Report::Completed { .. }));
     desk::of(stage, "killed").assert_gone();
 }
