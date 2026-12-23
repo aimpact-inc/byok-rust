@@ -23,7 +23,7 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
-use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+use byok_wire::v9::http::HomeProjectionOutcome;
 use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -248,6 +248,7 @@ fn said(thread: ThreadId, id: &str, text: &str) -> Said {
         message: Message {
             id: id.into(),
             text: text.into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: 1,
         },
@@ -402,13 +403,7 @@ impl Stage {
     }
 
     async fn answer(&self, outcome: HomeProjectionOutcome) {
-        let asked = self.introduction().await.message(&tenant()).unwrap();
-        let said = HomeProjectionCompletion {
-            request_id: asked.request_id,
-            agent_ref: asked.agent_ref,
-            projection_hash: asked.projection_hash,
-            outcome,
-        };
+        let said = support::answer(&self.introduction().await, &tenant(), outcome);
         let (host, tenant, device) = (self.host(), tenant(), device());
         let taken = host.runs().take_home(&tenant, &device, &said, self.now);
         taken.await.unwrap().unwrap();

@@ -7,7 +7,7 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
-use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
+use crate::gateway::{Gateway, Limits, Serving, SubmitResult, Tools as _};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
@@ -17,14 +17,14 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
+    ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::terminal::ResultDocument;
-use sha2::{Digest as _, Sha256};
+use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::pin;
@@ -51,6 +51,20 @@ pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
+
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
+    /// Whether the report says what the execution did to the memory of its agent, because it may
+    /// only read it.
+    fn watches_memory(&self, _attempt: &AttemptId) -> bool {
+        false
+    }
+
+    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
+    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
+        None
+    }
 
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
     /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
@@ -151,6 +165,9 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// the turn, because that report does not wait for the end of the agent.
+    pub memory_change: Option<MemoryChange>,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
 }
@@ -293,8 +310,8 @@ impl Executions {
     }
 
     /// Ends the work of every execution, because the device stops. When it returns, no worker is
-    /// left, not even one that an admission asked, and the outbox has the reports. It waits for a
-    /// worker that cannot be proven ended, so limit the time.
+    /// left but those of [`Homes::restart_needed`], not even one that an admission asked, and the
+    /// outbox has the reports. It waits for a worker that is not proven ended yet, so limit the time.
     ///
     /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
     /// in the journal for the next start.
@@ -304,7 +321,8 @@ impl Executions {
         loop {
             let mut ended = pin!(shared.part_ended.notified());
             ended.as_mut().enable();
-            if lock(&shared.parts).are_over() {
+            let is_stuck = |attempt: &AttemptId| shared.homes.restart().is_stuck(attempt);
+            if lock(&shared.parts).are_over(is_stuck) {
                 return;
             }
             ended.await;
@@ -448,8 +466,9 @@ struct Parts {
 }
 
 impl Parts {
-    fn are_over(&self) -> bool {
-        self.tasks.is_empty() && self.admissions == 0
+    /// A stuck execution ends only with this process.
+    fn are_over(&self, is_stuck: impl Fn(&AttemptId) -> bool) -> bool {
+        self.tasks.keys().all(is_stuck) && self.admissions == 0
     }
 }
 
@@ -507,9 +526,31 @@ impl Shared {
         let _ = task.send(given);
     }
 
+    /// Refuses to resume a session whose tools have changed: its whole history would cost the full
+    /// price again. The Host hears it before the claim and can begin another session.
+    async fn same_tools(&self, work: &Work) -> Result<(), Declined> {
+        let Some(session) = &work.launch.resume else {
+            return Ok(());
+        };
+        let began_with = loop {
+            match self.journal.session_tools(&session.0).await {
+                Ok(tools) => break tools,
+                Err(error) => self.again(error).await,
+            }
+        };
+        let submit = work.result.clone().map(SubmitResult::new);
+        let digests = submit.map(|submit| submit.listed().digest);
+        if began_with == of_session(digests.iter()) {
+            return Ok(());
+        }
+        let refusal = Refusal::lost_session("the session began with other tools");
+        Err(Declined::Unable(refusal))
+    }
+
     async fn serve(
         &self,
         contract: Option<ResultContract>,
+        key: Option<&ProviderKey>,
         read_only: bool,
     ) -> Result<Option<(Arc<SubmitResult>, Serving)>, OpenError> {
         let Some(contract) = contract else {
@@ -519,7 +560,9 @@ impl Shared {
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), read_only, None)?;
+        let serving = gateway.serve(submit.clone(), submit.clone(), read_only)?;
+        let key = key.map(ProviderKey::expose);
+        submit.keep_back(key.into_iter().chain([serving.secret()]));
         Ok(Some((submit, serving)))
     }
 
@@ -554,6 +597,7 @@ impl At {
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
+        self.shared.part_ended.notify_waiters();
     }
 
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
@@ -870,9 +914,21 @@ impl Task {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
-    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+    let admitted = match at.shared.workspaces.admit(&offer, &content).await {
+        // An error releases what the admission holds, because it ends the execution.
+        Ok(work) => at.shared.same_tools(&work).await.map(|()| work),
+        Err(declined) => Err(declined),
+    };
+    at.give(match admitted {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
             let runner = device::Runner {
@@ -925,7 +981,10 @@ async fn run_worker(
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result, launch.read_only).await {
+    let served = at
+        .shared
+        .serve(result, launch.provider_key.as_ref(), launch.read_only);
+    let opened = match served.await {
         Ok(served) => {
             let servers = served.iter().map(|(_, serving)| serving.address().clone());
             launch.mcp_servers.extend(servers);
@@ -958,12 +1017,18 @@ async fn run_worker(
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
         usage: None,
         failure: None,
+        memory_change: None,
         document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
@@ -971,13 +1036,25 @@ async fn run_worker(
     if *ended.borrow() {
         return;
     }
+    // Before the agent reads the tools: later nobody knows what the session began with.
+    let tools = of_session(served.iter().map(|(_, serving)| serving.digest()));
+    if let Some(tools) = tools {
+        let session = control.session_ref();
+        let journal = &at.shared.journal;
+        while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
+            at.shared.again(error).await;
+            if *ended.borrow() {
+                return;
+            }
+        }
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return at.give(fail(error.to_string(), false));
+        return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
-    at.spawn(steer_in_order(at.clone(), control, steers));
+    at.spawn(steer_in_order(at.clone(), control.clone(), steers));
 
     let mut output = 0;
     let mut end = loop {
@@ -988,7 +1065,7 @@ async fn run_worker(
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
-            return at.give(fail(reason, false));
+            return end_turn(&at, &*control, &turn, fail(reason, false)).await;
         }
         match &event {
             Event::Text { delta } => {
@@ -1049,30 +1126,24 @@ async fn run_worker(
         None => Some(FailureClass::RuntimeExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
-    at.give(match end {
-        Some(TurnEnd::Completed) => {
-            let mut digest = Sha256::new();
-            {
-                let turn = lock(&turn);
-                digest.update(&turn.text);
-                if let Some(document) = &turn.document {
-                    digest.update(document.json().to_text());
-                }
-            }
-            let digest: String = digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
-                unreachable!("the digest is not empty")
-            };
-            Input::Completed { result: digest }.into()
-        }
+    let end = match end {
+        Some(TurnEnd::Completed) => Input::Completed.into(),
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
-    });
+    };
+    end_turn(&at, &*control, &turn, end).await;
+}
+
+/// The report says what the agent did to the memory, so for such an execution it waits until no
+/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
+    let workspaces = &at.shared.workspaces;
+    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
+        let change = workspaces.memory_change(&at.attempt).await;
+        lock(turn).memory_change = change;
+    }
+    at.give(end);
 }
 
 /// About as many bytes as the Host gets for the event.

@@ -2,8 +2,8 @@
 
 use crate::device::Device;
 use crate::host::{Host, PRODUCT};
-use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::identity::Identity;
+use byok_device::connection::{HttpTransport, Introduction, remove_files};
+use byok_device::identity::{Identity, stored};
 use byok_device::mailbox::{Halt, Lost, Transport};
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
@@ -268,6 +268,8 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     let identity = paired(&host, &device).await;
     let first = transport(&identity);
     let file = first.mailbox_file();
+    let root = device.root();
+    let before = stored(&root, &device.secrets()).unwrap().paired.unwrap();
 
     identity.pair(&host.code()).await.unwrap();
     let requests = host.state().requests;
@@ -288,20 +290,14 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
         "mailbox-notes.sqlite".to_owned(),
     ];
     kept.iter().for_each(|name| put(name));
-    let left = || {
-        let files = fs::read_dir(directory.path()).unwrap();
-        let mut names: Vec<_> = files
-            .map(|file| file.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    // The old installation speaks for nobody any more.
-    first.remove_old_files(directory.path()).unwrap();
-    assert_eq!(left().len(), 8);
-    second.remove_old_files(directory.path()).unwrap();
+    remove_files(directory.path(), &before).unwrap();
+    let files = fs::read_dir(directory.path()).unwrap();
+    let mut left: Vec<_> = files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
     kept.sort();
-    assert_eq!(left(), kept);
+    assert_eq!(left, kept);
     let file = second.mailbox_file();
     drop((first, second, identity));
 

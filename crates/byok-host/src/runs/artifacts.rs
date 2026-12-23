@@ -4,11 +4,12 @@
 //! together do not get the same number, and the count has a limit.
 
 use super::Runs;
-use super::readers::{Reason, Reference, UnknownBlob, needs};
+use super::readers::{Reference, UnknownBlob};
 use byok_kernel::attempt::{Attempt, Refusal};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_store::blob_rows::{self, Namer, names};
 use byok_store::blobs::BlobId;
-use byok_store::runs::{JoinError, Place, RowChange, write_rows};
+use byok_store::runs::{JoinError, Place, RowChange, RowCheck, write_rows};
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::lifecycle::Artifact;
 use byok_wire::v9::sealed::Ciphertext;
@@ -76,23 +77,29 @@ fn row(area: &str, key: String, expected: Option<u64>, body: String) -> RowChang
 }
 
 impl Runs {
-    /// The device sent the whole content of this blob, so it may name it.
+    /// The device sent the whole content of this blob, so it may name it. The bytes are durable, and
+    /// [`blob_rows::expect`] came before them.
     pub(crate) async fn uploaded(
         &self,
         tenant: &TenantId,
         device: &InstallationId,
         id: BlobId,
+        size: u64,
+        until: u64,
     ) -> Result<(), StoreError> {
         let key = owner_key(device, id);
-        if self.store.load_row(tenant, OWNERS, &key).await?.is_some() {
-            return Ok(());
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = vec![blob_rows::arrived(&*self.store, tenant, id, size, until).await?];
+            if self.store.load_row(tenant, OWNERS, &key).await?.is_none() {
+                rows.push(row(OWNERS, key.clone(), None, String::new()));
+            }
+            match write_rows(&*self.store, tenant, Vec::new(), rows).await {
+                // The same upload, twice at once.
+                Err(StoreError::Conflict) => {}
+                written => return written,
+            }
         }
-        let row = row(OWNERS, key, None, String::new());
-        match write_rows(&*self.store, tenant, Vec::new(), vec![row]).await {
-            // The same upload, twice at once.
-            Err(StoreError::Conflict) => Ok(()),
-            written => written,
-        }
+        Err(StoreError::Conflict)
     }
 
     /// Keeps what an attempt made, once per message. One that comes after the settlement is
@@ -122,12 +129,18 @@ impl Runs {
             // Nothing settles an attempt while its device waits for this answer, except a
             // revocation. One artifact more does no harm then.
             attempt.admits_output(device)?;
-            let mut rows = Vec::new();
-            if let Some(id) = self.own(tenant, device, artifact).await? {
-                let needs = needs(run, id, Reason::Artifact);
-                let there = self.store.load_row(tenant, &needs.area, &needs.key).await?;
+            let (mut rows, mut checks) = (Vec::new(), Vec::new());
+            if let Some(blob) = blob(artifact) {
+                let own = self.own(tenant, device, &blob).await;
+                let (id, check) = own.map_err(|error| match error {
+                    JoinError::Refused(unknown) => NotKept::Blob(unknown),
+                    JoinError::Store(error) => NotKept::Store(error),
+                })?;
+                let name = names(id, Namer::Artifact(run));
+                let there = self.store.load_row(tenant, &name.area, &name.key).await?;
                 if there.is_none() {
-                    rows.push(needs);
+                    rows.push(name);
+                    checks.push(check);
                 }
             }
             let count = self.store.load_row(tenant, COUNTS, run.as_str()).await?;
@@ -145,7 +158,7 @@ impl Runs {
                 }],
                 ..row(AREA, key.clone(), None, body.clone())
             });
-            match write_rows(&*self.store, tenant, Vec::new(), rows).await {
+            match write_rows(&*self.store, tenant, checks, rows).await {
                 Err(StoreError::Conflict) => {}
                 written => return Ok(written.map(|()| Applied::Committed)?),
             }
@@ -153,28 +166,21 @@ impl Runs {
         Err(StoreError::Conflict.into())
     }
 
-    /// The blob of an artifact, if it has one. A digest alone gives no right to content: the
-    /// device uploaded the blob, or it may read it.
-    async fn own(
+    /// A blob that the device names, see [`Self::known`]. A digest alone gives no right to content:
+    /// the device uploaded the blob, or it may read it.
+    pub(super) async fn own(
         &self,
         tenant: &TenantId,
         device: &InstallationId,
-        artifact: &Artifact,
-    ) -> Result<Option<BlobId>, NotKept> {
-        let Some(blob) = blob(artifact) else {
-            return Ok(None);
-        };
-        let known = self.known(tenant, &blob).await;
-        let id = known.map_err(|error| match error {
-            JoinError::Refused(unknown) => NotKept::Blob(unknown),
-            JoinError::Store(error) => NotKept::Store(error),
-        })?;
+        blob: &Reference<'_>,
+    ) -> Result<(BlobId, RowCheck), JoinError<UnknownBlob>> {
+        let (id, check) = self.known(tenant, blob).await?;
         let key = owner_key(device, id);
         let owned = self.store.load_row(tenant, OWNERS, &key).await?.is_some();
         if owned || self.readable(tenant, device, id).await?.is_some() {
-            Ok(Some(id))
+            Ok((id, check))
         } else {
-            Err(UnknownBlob(blob.blob.to_owned()).into())
+            Err(JoinError::Refused(UnknownBlob(blob.blob.to_owned())))
         }
     }
 

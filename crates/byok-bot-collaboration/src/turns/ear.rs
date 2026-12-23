@@ -2,13 +2,14 @@
 
 use super::acts::kind;
 use super::{Choice, Product, backend};
+use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, State, ThreadState, cut, message, name, read_answer,
+    ProposedChange, Role, RoutineState, State, ThreadState, cut, message, name, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, Outcome, Plan, Quota, Row, Source,
-    Status, Target, Thread, Turn, TurnEnd, Usage,
+    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan, Quota,
+    Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::rows::{Record, change, decode};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
@@ -299,6 +300,10 @@ pub(super) fn proposable(
 ) -> Result<Vec<Proposable>, NotOffered> {
     let names: BTreeSet<_> = actions.iter().collect();
     let proposable = names.into_iter().map(|name| {
+        // It is a tool of the Host, and what it sends has no card.
+        if name == channel::SEND {
+            return Err(NotOffered(name.clone()));
+        }
         let definition = registry.action(name)?.definition();
         Ok(Proposable {
             name: name.clone(),
@@ -416,6 +421,12 @@ impl Listener for Ear {
         if made.iter().any(succeeded) {
             rows.extend(has_read(&ended).await?);
         }
+        let text = match heard {
+            Some(Heard::Ended { text, .. }) => text.as_deref(),
+            Some(Heard::SessionLost { .. }) | None => None,
+        };
+        let (thread, turn, now) = (ended.thread, ended.turn, ended.step.now);
+        rows.extend(channel::queue(store, tenant, thread, turn, text, made, now).await?);
         Ok(rows)
     }
 }
@@ -712,12 +723,25 @@ pub(super) async fn state(
             });
         }
     }
+    let mut routines = Vec::new();
+    let (open, _) = load::<OpenRoutines>(store, tenant, bot.as_str()).await?;
+    for id in open.into_iter().flat_map(|open| open.routines) {
+        if let (Some(routine), _) = load::<Routine>(store, tenant, id.as_str()).await? {
+            routines.push(RoutineState {
+                id: routine.id,
+                schedule: routine.schedule,
+                prompt: routine.prompt,
+                status: routine.lifecycle,
+            });
+        }
+    }
     // In an order that does not change when one of them does something.
     threads.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(Some(State::Main {
         mode: row.mode(),
         threads,
         models: product.choice(tenant, bot).await?.models,
+        routines,
     }))
 }
 

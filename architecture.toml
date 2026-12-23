@@ -33,7 +33,7 @@ internal = ["byok-kernel"]
 status = "active"
 owns = "Every OS call that needs unsafe or cfg(os): process trees, directory handles, file durability, key stores"
 internal = []
-external = ["libc", "thiserror", "windows-sys", "zeroize"]
+external = ["libc", "parking_lot", "thiserror", "windows-sys", "zeroize"]
 
 [crates.byok-worker]
 status = "active"

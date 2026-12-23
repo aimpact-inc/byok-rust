@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 files = ["dep:tokio"]
-postgres = ["dep:bytes", "dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres", "tokio/time"]
+postgres = ["dep:bytes", "dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres", "tokio/macros", "tokio/time"]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
 testing = ["sqlite", "rusqlite/trace"]
 
