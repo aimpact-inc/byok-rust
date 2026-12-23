@@ -18,10 +18,12 @@ use std::time::Duration;
 const LOG: &str = "service.log";
 /// How often the service was started without coming to rest.
 const STARTS: &str = "service-starts";
+const WAITS: &str = " waits";
 /// The log and the one before it have at most this size and what one minute adds.
 const LOG_BYTES: u64 = 1 << 20;
 /// A device that ran this long, or stopped in order, has come to rest.
 const RESTED_AFTER: Duration = Duration::from_secs(10 * 60);
+const AS_SERVICE: &str = "--as-service";
 /// Tells the process that the preparation is done. No agent gets it, see `environment::of_agents`.
 const PREPARED: &str = "BYOK_SERVICE";
 
@@ -39,7 +41,8 @@ enum Action {
     /// Installs `byok run` with the --config, --root and --key-file of this command as a service of
     /// your user, or replaces it, and starts it. It starts with your login, and again after a crash
     Install,
-    /// Starts the installed service, also after it gave up
+    /// Starts the installed service, also after it gave up. Like the commands below, it takes the
+    /// device root from the service and not from --root
     Start,
     /// Stops it and waits for its agents to end. Your next login starts it again
     Stop,
@@ -105,7 +108,8 @@ pub(crate) fn act(
             forget_starts(place.root)?;
             service.install(&definition)?;
             let mut text = "Installed and started.\n".to_owned();
-            if service.needs_linger()? {
+            // The service runs, also when nobody can say this.
+            if matches!(service.needs_linger(), Ok(true)) {
                 text.push_str(
                     "It ends when you log out. On a server, let it stay with `loginctl \
                      enable-linger`.\n",
@@ -115,26 +119,63 @@ pub(crate) fn act(
             Ok(text)
         }
         Action::Start => {
-            forget_starts(place.root)?;
-            service.start()?;
-            Ok(format!("Started.\n{}", log_line(place.root)))
+            let root = root_of(&service)?;
+            let is_waiting = starts(&root)?.is_waiting;
+            forget_starts(&root)?;
+            if is_waiting {
+                // It runs already and only sleeps.
+                service.restart()?;
+            } else {
+                service.start()?;
+            }
+            Ok(format!("Started.\n{}", log_line(&root)))
         }
         Action::Stop => {
             service.stop()?;
             Ok("Stopped.\n".into())
         }
         Action::Restart => {
-            forget_starts(place.root)?;
+            let root = root_of(&service)?;
+            forget_starts(&root)?;
             service.restart()?;
-            Ok(format!("Started again.\n{}", log_line(place.root)))
+            Ok(format!("Started again.\n{}", log_line(&root)))
         }
-        Action::Status => status(&service, place.root),
+        Action::Status => status(&service),
         Action::Uninstall => {
+            let installed = service.installed()?;
             service.uninstall()?;
-            forget_starts(place.root)?;
+            if let Some(installed) = installed {
+                forget_starts(&installed.directory)?;
+            }
             Ok("Uninstalled.\n".into())
         }
     }
+}
+
+/// The device root of the installed service, which need not be the one of this command.
+fn root_of(service: &Service) -> Result<PathBuf, Failure> {
+    let installed = service.installed()?.ok_or(ServiceError::NotInstalled)?;
+    Ok(installed.directory)
+}
+
+/// The path by which somebody called this program. An update may move a link in it, and the system
+/// names what is behind the link.
+fn own_program() -> io::Result<PathBuf> {
+    let own = std::env::current_exe()?;
+    let called = std::env::args_os().next().map(PathBuf::from);
+    let called = called.and_then(|called| {
+        if called.components().count() > 1 {
+            return std::path::absolute(called).ok();
+        }
+        let path = std::env::var_os("PATH")?;
+        let mut programs = std::env::split_paths(&path).map(|directory| directory.join(&called));
+        programs.find(|program| program.is_absolute() && program.is_file())
+    });
+    let is_own = |called: &PathBuf| match (called.canonicalize(), own.canonicalize()) {
+        (Ok(called), Ok(own)) => called == own,
+        (Err(_), _) | (_, Err(_)) => false,
+    };
+    Ok(called.filter(is_own).unwrap_or(own))
 }
 
 fn definition(place: &Place<'_>) -> Result<Definition, Failure> {
@@ -149,27 +190,34 @@ fn definition(place: &Place<'_>) -> Result<Definition, Failure> {
             arguments.extend([option.into(), text(&absolute(path)?)?]);
         }
     }
-    arguments.extend(["run".into(), "--as-service".into()]);
+    arguments.extend(["run".into(), AS_SERVICE.into()]);
     Ok(Definition {
         description: "byok, runs agents for a Host".into(),
-        program: std::env::current_exe().map_err(failed)?,
+        program: own_program().map_err(failed)?,
         arguments,
         directory: place.root.to_owned(),
     })
 }
 
-fn status(service: &Service, root: &Path) -> Result<String, Failure> {
-    let mut text = match service.state()? {
-        State::NotInstalled => return Ok("Not installed.\n".into()),
-        State::Stopped => "Stopped.\n".to_owned(),
+fn status(service: &Service) -> Result<String, Failure> {
+    let state = service.state()?;
+    if state == State::NotInstalled {
+        return Ok("Not installed.\n".into());
+    }
+    let root = root_of(service)?;
+    let starts = starts(&root)?;
+    let mut text = match state {
+        State::NotInstalled | State::Stopped => "Stopped.\n".to_owned(),
         State::Waiting => "It ended, and starts again soon.\n".to_owned(),
+        State::Running(_) if starts.is_waiting => {
+            "It waits before its next try. `byok service start` does not wait.\n".to_owned()
+        }
         State::Running(process) => format!("Running as process {process}.\n"),
     };
-    let starts = starts(root)?;
-    if starts > 1 {
-        let _ = writeln!(text, "It ended early {} times in a row.", starts - 1);
+    if starts.count > 1 {
+        let _ = writeln!(text, "It ended early {} times in a row.", starts.count - 1);
     }
-    text.push_str(&log_line(root));
+    text.push_str(&log_line(&root));
     Ok(text)
 }
 
@@ -181,11 +229,22 @@ fn failed(error: io::Error) -> Failure {
     Failure::new(Exit::Failed, error)
 }
 
-pub(crate) fn starts(root: &Path) -> Result<u32, Failure> {
+/// The starts since the service last came to rest.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Starts {
+    pub count: u32,
+    /// The last one sleeps before it begins.
+    pub is_waiting: bool,
+}
+
+pub(crate) fn starts(root: &Path) -> Result<Starts, Failure> {
     match fs::read_to_string(root.join(STARTS)) {
         // A crash of the machine can leave half a file.
-        Ok(text) => Ok(text.trim().parse().unwrap_or_default()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Ok(text) => Ok(Starts {
+            count: text.trim_end_matches(WAITS).parse().unwrap_or_default(),
+            is_waiting: text.ends_with(WAITS),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Starts::default()),
         Err(error) => Err(failed(error)),
     }
 }
@@ -243,15 +302,20 @@ pub(crate) fn prepare(root: &Path, config: &Config) -> Result<(), Failure> {
     let path = log(root);
     limit(&path).map_err(failed)?;
     let mut log = open_log(&path)?;
-    let start = starts(root)?;
-    fs::write(root.join(STARTS), start.saturating_add(1).to_string()).map_err(failed)?;
+    let start = starts(root)?.count;
+    let note = |waits: &str| {
+        let count = start.saturating_add(1);
+        fs::write(root.join(STARTS), format!("{count}{waits}")).map_err(failed)
+    };
     let wait = wait_before(start);
     if !wait.is_zero() {
         let seconds = wait.as_secs();
         let why = format!("ended early {start} times, so it waits {seconds} seconds");
         line(&mut log, why);
+        note(WAITS)?;
         std::thread::sleep(wait);
     }
+    note("")?;
     let mut command = std::process::Command::new(std::env::current_exe().map_err(failed)?);
     command.args(std::env::args_os().skip(1)).env(PREPARED, "1");
     match of_the_shell(config) {
@@ -278,6 +342,17 @@ pub(crate) fn line(log: &mut impl Write, text: impl Display) {
 fn open_log(path: &Path) -> Result<File, Failure> {
     let mut options = File::options();
     options.append(true).create(true).open(path).map_err(failed)
+}
+
+/// The device root, when `arguments` are those that [`definition`] writes. Also a version that does
+/// not know them any more has to find its log.
+pub(crate) fn root_in(arguments: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
+    let arguments: Vec<_> = arguments.into_iter().collect();
+    if !arguments.iter().any(|argument| argument == AS_SERVICE) {
+        return None;
+    }
+    let at = arguments.iter().position(|argument| argument == "--root")?;
+    arguments.get(at + 1).map(PathBuf::from)
 }
 
 /// Exit codes that another start would only repeat end as a success, so that the service manager

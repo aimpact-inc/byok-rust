@@ -19,6 +19,8 @@ use systemd as sys;
 mod files;
 
 use std::io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// How long the program may take to end after SIGTERM. Then it is killed with everything that it
@@ -40,6 +42,13 @@ pub struct Definition {
     pub directory: PathBuf,
 }
 
+/// What an installed service was defined with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub program: PathBuf,
+    pub directory: PathBuf,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     NotInstalled,
@@ -58,7 +67,8 @@ pub enum ServiceError {
     Name,
     #[error("the service is not installed")]
     NotInstalled,
-    /// Somebody else wrote the file of a service with this name.
+    /// The service manager has a service with this name from another file, or somebody else wrote
+    /// ours.
     #[error("{} is not from byok", .0.display())]
     Foreign(PathBuf),
     #[error("{0} cannot be written into the file of a service")]
@@ -107,20 +117,42 @@ impl Service {
         Ok(sys::directory(&home).join(sys::file_name(&self.name)))
     }
 
+    /// What the definition says. It does not ask the service manager.
+    pub fn installed(&self) -> Result<Option<Installed>> {
+        let file = self.file()?;
+        let Some(text) = files::read(&file)? else {
+            return Ok(None);
+        };
+        // Somebody changed what byok wrote.
+        let installed = sys::parse_definition(&text).ok_or(ServiceError::Foreign(file))?;
+        Ok(Some(installed))
+    }
+
     /// Installs the service, or replaces it, and starts it.
     pub fn install(&self, definition: &Definition) -> Result<()> {
         let text = sys::render(&self.name, definition)?;
         let file = self.file()?;
-        files::check(&file)?;
+        let is_new = files::read(&file)?.is_none();
+        // Before the file is there, because the next login would start what it names.
+        sys::reach()?;
+        self.check_owner(&file)?;
         files::write(&file, &text)?;
-        sys::load(&self.name, &file)
+        let loaded = sys::load(&self.name, &file);
+        if loaded.is_err() && is_new {
+            // The first error says more than one of these.
+            let _ = sys::unload(&self.name, &file);
+            let _ = std::fs::remove_file(&file);
+            let _ = sys::forget();
+        }
+        loaded
     }
 
     /// Stops the service and forgets it. A service that is not installed is no error.
     pub fn uninstall(&self) -> Result<()> {
         let file = self.file()?;
-        if files::check(&file)? {
-            sys::unload(&self.name)?;
+        if files::read(&file)?.is_some() {
+            self.check_owner(&file)?;
+            sys::unload(&self.name, &file)?;
             std::fs::remove_file(&file)?;
             sys::forget()?;
         }
@@ -129,26 +161,26 @@ impl Service {
 
     /// A service that runs goes on.
     pub fn start(&self) -> Result<()> {
-        sys::start(&self.name, &self.installed()?)
+        sys::start(&self.name, &self.own_file()?)
     }
 
     /// Returns when the program has ended. The next login starts it again.
     pub fn stop(&self) -> Result<()> {
-        self.installed()?;
-        sys::stop(&self.name)
+        sys::stop(&self.name, &self.own_file()?)
     }
 
     pub fn restart(&self) -> Result<()> {
-        let file = self.installed()?;
-        sys::stop(&self.name)?;
+        let file = self.own_file()?;
+        sys::stop(&self.name, &file)?;
         sys::start(&self.name, &file)
     }
 
     pub fn state(&self) -> Result<State> {
-        if !files::check(&self.file()?)? {
-            return Ok(State::NotInstalled);
+        match self.own_file() {
+            Ok(_) => sys::state(&self.name),
+            Err(ServiceError::NotInstalled) => Ok(State::NotInstalled),
+            Err(error) => Err(error),
         }
-        sys::state(&self.name)
     }
 
     /// `true` when the service would outlive the last login of the user if somebody ran
@@ -157,19 +189,39 @@ impl Service {
         sys::needs_linger()
     }
 
-    fn installed(&self) -> Result<PathBuf> {
+    fn own_file(&self) -> Result<PathBuf> {
         let file = self.file()?;
-        match files::check(&file)? {
-            true => Ok(file),
-            false => Err(ServiceError::NotInstalled),
+        if files::read(&file)?.is_none() {
+            return Err(ServiceError::NotInstalled);
         }
+        self.check_owner(&file)?;
+        Ok(file)
+    }
+
+    /// The service manager also reads other directories, and it has one service for each name.
+    fn check_owner(&self, file: &Path) -> Result<()> {
+        let Some(loaded) = sys::loaded_from(&self.name)? else {
+            return Ok(());
+        };
+        let is_ours = loaded == file
+            || match (loaded.canonicalize(), file.canonicalize()) {
+                (Ok(loaded), Ok(file)) => loaded == file,
+                (Err(_), _) | (_, Err(_)) => false,
+            };
+        if is_ours {
+            return Ok(());
+        }
+        Err(ServiceError::Foreign(loaded))
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[allow(clippy::unused_self)]
 impl Service {
     pub fn file(&self) -> Result<PathBuf> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn installed(&self) -> Result<Option<Installed>> {
         Err(ServiceError::Unsupported)
     }
 
