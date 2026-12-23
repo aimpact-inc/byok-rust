@@ -471,8 +471,13 @@ impl Listener for Ear {
                 };
                 self.told(&ended, said, None).await
             }
-            Some(Payload::TaskDecline(decline)) if lost_session(&ended, details(decline)) => {
-                Ok(Some(Heard::NotStarted { session_lost: true }))
+            Some(Payload::TaskDecline(decline)) => {
+                let details = details(decline);
+                let session_lost = lost_session(&ended, details);
+                let is_outdated = details.code.is_none() && is_outdated(&ended).await?;
+                Ok((session_lost || is_outdated).then_some(Heard::NotStarted {
+                    session_lost: session_lost && !is_outdated,
+                }))
             }
             Some(_) | None => Ok(None),
         }
@@ -723,6 +728,17 @@ fn details(decline: &Decline) -> &DeclineDetails {
         Decline::Plain(decline) => &decline.details,
         Decline::Sealed(decline) => &decline.details,
     }
+}
+
+/// The device was given newer instructions after this offer, and it runs nothing with the old ones. It
+/// has no code for that either.
+async fn is_outdated(ended: &Ended<'_>) -> Result<bool, StoreError> {
+    let Followed { store, tenant, .. } = ended.step;
+    let agent = store::agent(ended.bot.id())?;
+    let home = Home::load(store, tenant, &ended.running.device, &agent).await?;
+    let offer = offer(ended).await?;
+    let offered = offer.terms().agent_ref.profile_revision.as_str();
+    Ok(home.is_some_and(|(home, _)| home.revision().to_string() != offered))
 }
 
 /// The device cannot go on with the session of the run. It has no name of its own for an agent that
