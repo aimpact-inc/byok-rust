@@ -112,7 +112,6 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> 
         Open::CreateDirectory | Open::CreateSharedDirectory => {
             (TRAVERSE, FILE_OPEN_IF, FILE_DIRECTORY_FILE)
         }
-        Open::List => (TRAVERSE | FILE_OPEN, FILE_DIRECTORY_FILE),
         Open::Read => (FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::ReadWrite => (read_write, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::CreateReadWrite | Open::Lock => (read_write, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE),

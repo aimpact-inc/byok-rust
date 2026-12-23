@@ -12,10 +12,10 @@ pub(super) struct Write {
 
 impl Call for Write {
     fn run(self: Box<Self>, session: &Session, stop: &Stop) -> Result<Answer, String> {
-        let path = session.files.resolve(&self.path)?;
-        let failed = |operation, path| {
-            move |error: Failure| error.text("write", &self.path, operation, path)
-        };
+        let given = &self.path;
+        let path = session.files.resolve(given)?;
+        let failed =
+            |operation, path| move |error: Failure| error.text("write", given, operation, path);
         let _one_at_a_time = lock(&session.changes);
         stop.check()?;
         let created = session.files.create_parents(&path);
@@ -30,6 +30,6 @@ impl Call for Write {
         stop.check()?;
         let replaced = target.replace(self.content.as_bytes(), seen);
         replaced.map_err(failed)?;
-        Ok(format!("Successfully wrote to {}", self.path).into())
+        Ok(format!("Successfully wrote to {given}").into())
     }
 }

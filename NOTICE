@@ -1,0 +1,16 @@
+byok-rust
+
+Licensed under Apache-2.0, see LICENSE.
+
+The tools of the built-in agent (crates/byok-worker/src/tools.rs and
+crates/byok-worker/src/tools) are ported from Pi: the package
+@earendil-works/pi-coding-agent 1.9.1 (https://github.com/earendil-works/pi).
+Its Rust port, the crate rpi-tools of https://github.com/Ancienttwo/pi-rust at
+commit 1f57ad0c007477763e592806a74f714acc2be24a, was used as a reference.
+definitions.json there and crates/byok-worker/tests/pi_golden/cases.json are
+output of the package.
+
+Copyright (c) 2025 Mario Zechner (https://github.com/earendil-works/pi)
+Copyright (c) 2026 pi-rust contributors
+
+Both are under the MIT license, whose text is in LICENSES/pi-MIT.txt.
