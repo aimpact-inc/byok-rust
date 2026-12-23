@@ -169,8 +169,8 @@ fn an_offer_waits_while_an_orphan_is_not_proven_ended() {
     let records = desk::records(&stage);
     for path in &records {
         fs::rename(path, aside.join(desk::name(path))).unwrap();
-        // The system refuses to read it as a file.
-        fs::create_dir(path).unwrap();
+        // The system refuses to read a directory as a file.
+        std::os::unix::fs::symlink(&aside, path).unwrap();
     }
     let mut device = start(&stage, "next", PROMPTS.short);
     stage.until("the device says why it waits", || {
@@ -182,8 +182,8 @@ fn an_offer_waits_while_an_orphan_is_not_proven_ended() {
     assert!(device.try_wait().unwrap().is_none());
     assert!(!desk::of(&stage, "next").0.exists());
 
+    // In one step: while a record is missing, its tree counts as ended.
     for path in &records {
-        fs::remove_dir(path).unwrap();
         fs::rename(aside.join(desk::name(path)), path).unwrap();
     }
     assert!(device.wait().unwrap().success());
