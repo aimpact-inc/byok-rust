@@ -1,26 +1,35 @@
 //! One session: which prompt runs, what pi asks for, and what the device hears of it.
 
+use super::read;
 use super::tools::HostTools;
-use super::{read, redact};
+use crate::redact::Redactor;
 use byok_runtime::{
     ControlError, Event, Evidence, Launch, Protocol, ProviderKey, ToolCall, ToolGate, TurnEnd,
     Verdict,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::sleep;
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many. pi stops
 /// when its stdout is not read, so a full channel must not hold up the reader.
 const EVENTS: usize = 64 * 1024;
 /// How many lines wait for pi.
 const LINES: usize = 256;
+/// How long pi may take to end a turn that was interrupted, or that it has settled with calls open.
+const TURN_WITHIN: Duration = Duration::from_secs(10);
+/// How much of the reason for a failed call the model reads. More could make the frame too long, and
+/// then pi would wait for a day.
+const ERROR_CHARS: usize = 16 * 1024;
 /// What the model reads in the place of a result that nobody has. It is also true of a call that did
 /// not begin, and pi cannot always tell the two apart.
 const UNKNOWN: &str = "The call was interrupted and its outcome is unknown. It may have taken \
@@ -52,6 +61,8 @@ struct State {
     /// The tools that run for pi, by the id of its request.
     calls: BTreeMap<String, JoinHandle<()>>,
     closing: bool,
+    /// Why the session has ended.
+    reason: String,
 }
 
 struct Out {
@@ -69,6 +80,11 @@ struct Turn {
     interrupted: bool,
     /// pi has said its last word about it.
     settled: bool,
+    /// The prompt is in the conversation. So the next text of a user there is a steer.
+    prompted: bool,
+    /// The steers that pi has not put into the conversation, by the ids of their frames. It takes
+    /// them in this order.
+    steers: VecDeque<(u64, oneshot::Sender<Result<(), ControlError>>)>,
 }
 
 /// How far pi has got with a turn that it only resumes in order to give it up. The device hears
@@ -85,7 +101,19 @@ enum Leaving {
 #[derive(Debug)]
 pub(super) enum Refused {
     Closed,
+    /// The frame has more bytes than this.
+    TooLong(u64),
     Because(String),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the session has ended"),
+            Self::TooLong(limit) => write!(f, "it is longer than {limit} bytes"),
+            Self::Because(reason) => f.write_str(reason),
+        }
+    }
 }
 
 type Answer = oneshot::Receiver<Result<Value, Refused>>;
@@ -135,6 +163,7 @@ impl Link {
             asked: BTreeMap::new(),
             calls: BTreeMap::new(),
             closing: false,
+            reason: String::new(),
         };
         let link = Self {
             state: Mutex::new(state),
@@ -162,8 +191,7 @@ impl Link {
         let line = format!("{frame}\n");
         // pi would end the session.
         if line.len() as u64 > self.frame_bytes {
-            let limit = self.frame_bytes;
-            return Err(Refused::Because(format!("it is longer than {limit} bytes")));
+            return Err(Refused::TooLong(self.frame_bytes));
         }
         // pi would refuse it without saying which frame it means.
         if self.key.as_ref().is_some_and(|key| quotes(&line, key)) {
@@ -308,20 +336,24 @@ impl Link {
                     id: Value::Null,
                     interrupted: false,
                     settled: false,
+                    prompted: false,
+                    steers: VecDeque::new(),
                 });
             }
             Err(Refused::Closed) => return Err(ControlError::Closed),
-            Err(Refused::Because(reason)) => {
-                self.event(&mut state, Event::TurnEnded(self.failed(reason)));
+            Err(refused) => {
+                self.event(&mut state, Event::TurnEnded(failed(refused.to_string())));
             }
         }
         Ok(())
     }
 
-    /// pi reads the frames in order, so this cannot reach a later prompt. A steer that comes too late
-    /// for the last answer of the model is lost, and only `steering_unapplied` says so.
+    /// Waits until pi has put the text into the conversation. pi takes a steer before it knows whether
+    /// the model will answer once more, and drops it when the turn ends.
+    ///
+    /// pi reads the frames in order, so this cannot reach a later prompt.
     pub(super) async fn steer(&self, text: &str) -> Result<(), ControlError> {
-        let answer = {
+        let taken = {
             let mut state = self.state();
             if state.out.is_none() || state.closing {
                 return Err(ControlError::Closed);
@@ -331,31 +363,59 @@ impl Link {
                 return Err(ControlError::NotRunning);
             }
             let steer = json!({"type": "queue_message", "deliverAs": "steer", "message": text});
-            self.request(&mut state, steer)
+            let frame = self
+                .send(&mut state, steer)
+                .map_err(|refused| match refused {
+                    Refused::Closed => ControlError::Closed,
+                    Refused::TooLong(_) => ControlError::TooLong,
+                    // As a prompt it fails with this reason.
+                    Refused::Because(_) => ControlError::NotRunning,
+                })?;
+            let (sender, taken) = oneshot::channel();
+            if let Some(turn) = &mut state.turn {
+                turn.steers.push_back((frame, sender));
+            }
+            taken
         };
-        let answer = match answer {
-            Ok(answer) => answer.await.unwrap_or(Err(Refused::Closed)),
-            Err(refused) => Err(refused),
-        };
-        answer.map(drop).map_err(|refused| match refused {
-            Refused::Closed => ControlError::Closed,
-            Refused::Because(_) => ControlError::NotRunning,
+        // The end of the turn drops the sender.
+        taken.await.unwrap_or_else(|_| {
+            Err(match self.state().out {
+                Some(_) => ControlError::NotRunning,
+                None => ControlError::Closed,
+            })
         })
     }
 
-    pub(super) fn interrupt(&self) -> Result<(), ControlError> {
+    pub(super) fn interrupt(self: &Arc<Self>) -> Result<(), ControlError> {
         let mut state = self.state();
         if state.out.is_none() || state.closing {
             return Err(ControlError::Closed);
         }
         let turn = state.turn.as_mut().ok_or(ControlError::NotRunning)?;
-        turn.interrupted = true;
+        let frame = turn.frame;
+        let again = std::mem::replace(&mut turn.interrupted, true);
         if turn.settled {
             return Ok(());
+        }
+        if !again {
+            self.limit(frame, false);
         }
         stop(&mut state.calls);
         let sent = self.send(&mut state, json!({"type": "abort"}));
         sent.map(drop).map_err(|_| ControlError::Closed)
+    }
+
+    /// Ends the session when the turn does not get on. Nobody else can end the turn of a pi that hangs.
+    fn limit(self: &Arc<Self>, frame: u64, settled: bool) {
+        let link = self.clone();
+        tokio::spawn(async move {
+            sleep(TURN_WITHIN).await;
+            let mut state = link.state();
+            let turn = state.turn.as_ref();
+            if turn.is_some_and(|turn| turn.frame == frame && turn.settled == settled) {
+                link.end(&mut state, "pi did not end the turn in time");
+            }
+        });
     }
 
     /// Asks pi to exit. When it returns, no tool runs any more.
@@ -380,14 +440,23 @@ impl Link {
         self.end(&mut self.state(), reason);
     }
 
+    /// Why pi did not do it, or why the session has ended meanwhile.
+    pub(super) fn reason(&self, refused: &Refused) -> String {
+        match refused {
+            Refused::Closed => self.state().reason.clone(),
+            Refused::TooLong(_) | Refused::Because(_) => refused.to_string(),
+        }
+    }
+
     fn end(&self, state: &mut State, reason: &str) {
         let Some(out) = state.out.take() else { return };
+        state.reason = reason.into();
         if state.turn.take().is_some() {
             // Whoever closes a session interrupts its turn.
             out.last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
-                self.failed(reason.into())
+                failed(reason.into())
             }));
         }
         self.let_go(state);
@@ -409,17 +478,6 @@ impl Link {
                 return value;
             }
             changed.await;
-        }
-    }
-
-    /// pi says that a run failed in a field of its own, never in what the model wrote.
-    ///
-    /// TODO(aimpact-inc/pi-runtime#14): pi does not say why, so neither does this. `message` is only
-    /// for people.
-    fn failed(&self, message: String) -> TurnEnd {
-        TurnEnd::Failed {
-            message: redact(message, &self.key),
-            evidence: Evidence::Structured,
         }
     }
 
@@ -498,6 +556,16 @@ impl Link {
             "request_usage" => {
                 self.event(state, usage(self.protocol, &frame["usage"]));
             }
+            // pi names no steer here, but it has put it into the conversation.
+            "message_end" if frame["message"]["role"] == "user" => {
+                if !std::mem::replace(&mut turn.prompted, true) {
+                    return;
+                }
+                if let Some((_, taken)) = turn.steers.pop_front() {
+                    // The caller may have gone away.
+                    let _ = taken.send(Ok(()));
+                }
+            }
             "tool_execution_start" => {
                 let (call, name) = (text("toolCallId"), text("toolName"));
                 self.event(state, Event::ToolStarted { call, name });
@@ -512,19 +580,21 @@ impl Link {
                     Some("aborted") => TurnEnd::Interrupted,
                     // An interrupt that meets a running tool is a failure for pi.
                     _ if turn.interrupted => TurnEnd::Interrupted,
-                    _ => self.failed(frame["error"].as_str().unwrap_or("no reason").into()),
+                    _ => failed(frame["error"].as_str().unwrap_or("no reason").into()),
                 };
                 if frame["pendingOperations"] == json!([]) {
                     return self.turn_ended(state, end);
                 }
                 turn.settled = true;
+                turn.steers.clear();
+                self.limit(turn.frame, true);
                 stop(&mut state.calls);
                 let link = self.clone();
                 tokio::spawn(async move {
                     match link.prepare().await {
                         Ok(()) => link.turn_ended(&mut link.state(), end),
-                        Err(Refused::Because(reason)) => link.finish(&reason),
-                        Err(Refused::Closed) => {}
+                        // Nothing happens when that is why.
+                        Err(refused) => link.finish(&refused.to_string()),
                     }
                 });
             }
@@ -534,6 +604,12 @@ impl Link {
 
     fn response(&self, state: &mut State, frame: &Value) {
         let Some(id) = frame["id"].as_u64() else {
+            // Whoever waits for the answer would wait for ever.
+            if frame["success"] != true {
+                let reason = frame["error"].as_str().unwrap_or("no reason");
+                let reason = format!("pi refused a request without saying which: {reason}");
+                self.end(state, &reason);
+            }
             return;
         };
         let answer = if frame["success"] == true {
@@ -547,8 +623,11 @@ impl Link {
         } else if let Some(turn) = state.turn.as_mut().filter(|turn| turn.frame == id) {
             match answer {
                 Ok(mut data) => turn.id = data["turnId"].take(),
-                Err(reason) => self.turn_ended(state, self.failed(reason)),
+                Err(reason) => self.turn_ended(state, failed(reason)),
             }
+        } else if let (Some(turn), Err(_)) = (&mut state.turn, answer) {
+            // pi has no turn any more, and its end is on the way.
+            turn.steers.retain(|(frame, _)| *frame != id);
         }
     }
 
@@ -579,15 +658,29 @@ impl Link {
         };
         let error = match result {
             Ok(result) => match answer("result", result).await {
+                Ok(_) | Err(Refused::Closed) => return,
                 // The request stays open, for example after content that is neither text nor image.
-                Err(Refused::Because(reason)) => {
-                    format!("the tool has run, but its result cannot be shown: {reason}")
+                Err(refused) => {
+                    format!("the tool has run, but its result cannot be shown: {refused}")
                 }
-                _ => return,
             },
             Err(error) => error,
         };
-        let _ = answer("error", redact(error, &self.key).into()).await;
+        // pi would not take it with the key.
+        let error = Redactor::new(self.key.clone()).text(error);
+        let error: String = error.chars().take(ERROR_CHARS).collect();
+        let _ = answer("error", error.into()).await;
+    }
+}
+
+/// pi says that a run failed in a field of its own, never in what the model wrote.
+///
+/// TODO(aimpact-inc/pi-runtime#14): pi does not say why, so neither does this. `message` is only for
+/// people.
+fn failed(message: String) -> TurnEnd {
+    TurnEnd::Failed {
+        message,
+        evidence: Evidence::Structured,
     }
 }
 
@@ -636,6 +729,7 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::Receiver<Vec<u8>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     const KEY: &str = "sk-1";
 
@@ -674,7 +768,8 @@ mod tests {
         }
 
         async fn hears(&mut self) -> Value {
-            serde_json::from_slice(&self.lines.recv().await.unwrap()).unwrap()
+            let line = timeout(Duration::from_secs(60), self.lines.recv()).await;
+            serde_json::from_slice(&line.expect("pi hears nothing").unwrap()).unwrap()
         }
 
         fn told(&mut self) -> Vec<Event> {
@@ -690,7 +785,7 @@ mod tests {
 
     fn settled(turn: &str, outcome: &str) -> Value {
         json!({"type": "agent_settled", "turnId": turn, "outcome": outcome,
-            "error": format!("no to {KEY}"), "pendingOperations": []})
+            "error": "no", "pendingOperations": []})
     }
 
     fn failed(message: &str) -> TurnEnd {
@@ -701,12 +796,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_turn_of_the_prompt_ends_it_and_no_reason_quotes_the_key() {
+    fn only_the_turn_of_the_prompt_ends_it() {
         let mut pi = Pi::new(4);
         pi.link.frame(&settled("another", "completed"));
         assert_eq!(pi.told(), []);
         pi.link.frame(&settled("t", "failed"));
-        assert_eq!(pi.told(), [Event::TurnEnded(failed("no to (key)"))]);
+        assert_eq!(pi.told(), [Event::TurnEnded(failed("no"))]);
         pi.link.frame(&settled("t", "completed"));
         assert_eq!(pi.told(), []);
     }
@@ -728,6 +823,81 @@ mod tests {
             assert_eq!(pi.told(), [Event::TurnEnded(failed(reason))]);
             assert_eq!(pi.link.interrupt(), Err(ControlError::NotRunning));
         }
+    }
+
+    #[tokio::test]
+    async fn a_steer_is_answered_when_pi_has_put_it_into_the_conversation() {
+        let mut pi = Pi::new(4);
+        let long = pi.link.steer(&"a".repeat(200)).await;
+        assert_eq!(long, Err(ControlError::TooLong));
+        pi.hears().await;
+        let mut steers = Vec::new();
+        let mut frames = Vec::new();
+        for text in ["b", "c", "d"] {
+            let link = pi.link.clone();
+            steers.push(tokio::spawn(async move { link.steer(text).await }));
+            frames.push(pi.hears().await["id"].clone());
+        }
+        let user = json!({"type": "message_end", "turnId": "t", "message": {"role": "user"}});
+        // The prompt itself, and then the first steer.
+        pi.link.frame(&user);
+        let taken = json!({"type": "response", "id": frames[0], "success": true, "data": {}});
+        pi.link.frame(&taken);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!steers.iter().any(JoinHandle::is_finished));
+        pi.link.frame(&user);
+        let late = json!({"type": "response", "id": frames[1], "success": false, "error": "no"});
+        pi.link.frame(&late);
+        let mut answers = Vec::new();
+        for (at, steer) in steers.into_iter().enumerate() {
+            if at == 2 {
+                pi.link.frame(&settled("t", "completed"));
+            }
+            answers.push(timeout(Duration::from_secs(60), steer).await.unwrap());
+        }
+        let answers: Vec<_> = answers.into_iter().map(Result::unwrap).collect();
+        let lost = Err(ControlError::NotRunning);
+        assert_eq!(answers, [Ok(()), lost.clone(), lost]);
+    }
+
+    /// The time flies here whenever everybody waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_pi_that_hangs_cannot_hold_the_turn() {
+        for settles in [false, true] {
+            let mut pi = Pi::new(4);
+            if settles {
+                let mut settled = settled("t", "aborted");
+                settled["pendingOperations"] = json!([{}]);
+                pi.link.frame(&settled);
+            } else {
+                pi.link.interrupt().unwrap();
+            }
+            sleep(TURN_WITHIN / 2).await;
+            assert_eq!(pi.told(), []);
+            let end = timeout(TURN_WITHIN, pi.events.recv()).await.unwrap();
+            let hung = failed("pi did not end the turn in time");
+            assert_eq!(end, Some(Event::TurnEnded(hung)));
+            assert_eq!(pi.link.prompt("b"), Err(ControlError::Closed));
+        }
+        // An interrupt has no power over the next turn.
+        let mut pi = Pi::new(4);
+        pi.link.interrupt().unwrap();
+        pi.link.frame(&settled("t", "aborted"));
+        pi.link.prompt("b").unwrap();
+        sleep(TURN_WITHIN * 2).await;
+        assert_eq!(pi.told(), [Event::TurnEnded(TurnEnd::Interrupted)]);
+    }
+
+    #[test]
+    fn a_refusal_that_names_no_request_ends_the_session() {
+        let mut pi = Pi::new(4);
+        pi.link
+            .frame(&json!({"type": "response", "success": false, "error": "no"}));
+        let reason = "pi refused a request without saying which: no";
+        assert_eq!(pi.told(), [Event::TurnEnded(failed(reason))]);
+        assert_eq!(pi.link.prompt("b"), Err(ControlError::Closed));
     }
 
     #[tokio::test]

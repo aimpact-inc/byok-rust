@@ -5,10 +5,12 @@
 //! file that this module writes for it, and keeps the session in [`Launch::state`].
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
-//! always has the tools that it began with, see [`pinned`], and no system prompt that could change.
+//! always has the model and the tools that it began with, see [`pinned`], and no system prompt that
+//! could change.
 //!
 //! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
+mod service;
 mod session;
 mod tools;
 
@@ -17,11 +19,11 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    CacheRetention, Control, ControlError, Descriptor, Event, Launch, OpenError, Protocol,
-    ProviderKey, Runtime, Session, SessionRef, StillRunning,
+    Control, ControlError, Descriptor, Event, Launch, OpenError, Provider, Runtime, Session,
+    SessionRef, StillRunning,
 };
 use serde_json::{Value, json};
-use session::{Link, Refused};
+use session::Link;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -87,68 +89,52 @@ fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
     let known = Uuid::parse_str(&session.0).is_ok_and(|id| id.to_string() == session.0);
     let directory = launch.state.join(&session.0);
     if !known || !directory.is_dir() {
-        return Err(failed(format!("there is no session {}", session.0)));
+        let reason = format!("there is no session {}", session.0);
+        return Err(OpenError::NotResumable(reason));
     }
     Ok((session, directory))
 }
 
-/// The tools of the session in the very words of its first launch. A server may write the same
-/// definitions in another order the next time, and the model service would not know them again.
-fn pinned(resumed: bool, directory: &Path, tools: Value) -> Result<Value, OpenError> {
-    let file = directory.join("tools.json");
+/// What a session keeps for as long as it lives. The tools are in the very words of its first launch:
+/// a server may write the same definitions in another order the next time, and the model service
+/// would not know them again.
+fn pinned(
+    resumed: bool,
+    directory: &Path,
+    provider: &Provider,
+    tools: Value,
+) -> Result<Value, OpenError> {
+    let file = directory.join("began.json");
+    let now = json!({"service": service::identity(provider), "tools": tools});
     if !resumed {
-        fs::write(file, tools.to_string()).map_err(failed)?;
+        fs::write(file, now.to_string()).map_err(failed)?;
         return Ok(tools);
     }
     let first = fs::read(file).map_err(failed)?;
-    let first: Value = serde_json::from_slice(&first).map_err(failed)?;
-    if first != tools {
+    let mut first: Value = serde_json::from_slice(&first).map_err(failed)?;
+    let service = now["service"].as_object().into_iter().flatten();
+    for (name, value) in service {
+        if first["service"][name] != *value {
+            let reason = format!("it began with another `{name}` of the provider");
+            return Err(OpenError::NotResumable(reason));
+        }
+    }
+    if first["tools"] != tools {
         let names = |tools: &Value| -> Vec<String> {
             let tools = tools.as_array().into_iter().flatten();
             tools.map(|tool| tool["name"].to_string()).collect()
         };
-        return Err(failed(format!(
-            "the session began with other tools or other definitions of them: {:?} then, {:?} now",
-            names(&first),
+        return Err(OpenError::NotResumable(format!(
+            "it began with other tools or other definitions of them: {:?} then, {:?} now",
+            names(&first["tools"]),
             names(&tools)
         )));
     }
-    Ok(first)
+    Ok(first["tools"].take())
 }
 
-/// What pi reads when it starts. The key is not in it.
-fn config(launch: &Launch, id: &str, directory: &Path) -> Result<Value, OpenError> {
-    let provider = launch.provider.as_ref();
-    let provider = provider.ok_or_else(|| failed("the launch names no provider"))?;
-    let path = directory.to_str();
-    let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
-    Ok(json!({
-        "sessionDir": path,
-        "sessionId": id,
-        // pi knows some vendors by name, and this is the name of none.
-        "provider": "custom",
-        "api": match provider.protocol {
-            Protocol::OpenAiChat => "openai-completions",
-            Protocol::OpenAiResponses => "openai-responses",
-            Protocol::AnthropicMessages => "anthropic-messages",
-            Protocol::GoogleGenerativeAi => "google-generative-ai",
-        },
-        "baseUrl": provider.base_url,
-        "model": provider.model,
-        "contextWindow": provider.context_tokens,
-        "maxTokens": provider.output_tokens,
-        "cacheRetention": match provider.cache_retention.unwrap_or(CacheRetention::Short) {
-            CacheRetention::Short => "short",
-            CacheRetention::Long => "long",
-            CacheRetention::Off => "none",
-        },
-        // pi takes no HTTP without it, and with it only on this machine.
-        "local": provider.base_url.starts_with("http://"),
-    }))
-}
-
-/// Blocks, because it writes the configuration.
-fn root(launch: &Launch, id: &str, directory: &Path) -> Result<Root, OpenError> {
+/// `config` is what pi reads when it starts. The key is not in it. Blocks, because it writes that.
+fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Result<Root, OpenError> {
     let program = launch.executable.clone().filter(|path| path.is_absolute());
     // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
     let program = program.ok_or_else(|| {
@@ -160,8 +146,12 @@ fn root(launch: &Launch, id: &str, directory: &Path) -> Result<Root, OpenError> 
             "pi: {program} does not exist"
         )));
     }
+    let path = directory.to_str();
+    let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
+    config["sessionDir"] = path.into();
+    config["sessionId"] = id.into();
     let file = launch.scratch.join("pi.json");
-    fs::write(&file, config(launch, id, directory)?.to_string()).map_err(failed)?;
+    fs::write(&file, config.to_string()).map_err(failed)?;
     let mut args = vec![
         "--mode".into(),
         "rpc".into(),
@@ -186,14 +176,17 @@ impl Runtime for Pi {
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let provider = launch.provider.clone();
+        let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
+        let config = service::config(&provider)?;
         let tools = HostTools::connect(&launch.mcp_servers).await;
         let tools = tools.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
         let definitions = tools.definitions();
         let spawned = spawn_blocking(move || {
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(start.resume.is_some(), &directory, definitions)?;
-            let root = root(&start, &session.0, &directory)?;
+            let definitions = pinned(start.resume.is_some(), &directory, &provider, definitions)?;
+            let root = root(&start, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),
                 SpawnError::Own(_) => failed(error),
@@ -202,7 +195,6 @@ impl Runtime for Pi {
         });
         let (session, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
-        let key = launch.provider_key.clone();
         let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
         match connected {
             Ok((link, events)) => {
@@ -216,8 +208,7 @@ impl Runtime for Pi {
             Err(reason) => {
                 tree.end().await?;
                 let last_words = last_words.await.unwrap_or_default();
-                let reason = format!("{reason}: {last_words}");
-                Err(OpenError::Failed(redact(reason, &key)))
+                Err(failed(format!("{reason}: {last_words}")))
             }
         }
     }
@@ -225,14 +216,6 @@ impl Runtime for Pi {
 
 fn failed(error: impl fmt::Display) -> OpenError {
     OpenError::Failed(error.to_string())
-}
-
-/// A provider can quote the key when it refuses it.
-fn redact(text: String, key: &Option<ProviderKey>) -> String {
-    match key.as_ref().map(ProviderKey::expose) {
-        Some(key) if !key.is_empty() => text.replace(key, "(key)"),
-        _ => text,
-    }
 }
 
 /// Its calls block, so they run on threads that may.
@@ -301,8 +284,7 @@ async fn connect(
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
         match link.prepare().await {
             Ok(()) => Ok((link, events)),
-            Err(Refused::Closed) => Err("pi exited".into()),
-            Err(Refused::Because(reason)) => Err(reason),
+            Err(refused) => Err(link.reason(&refused)),
         }
     };
     (connected.await, last_words)
