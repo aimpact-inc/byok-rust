@@ -26,8 +26,14 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fs, io};
+use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout_at};
+
+/// How long a start waits for the agents. One that is slower is not in the hello of this start.
+const LOOK_WITHIN: Duration = Duration::from_secs(60);
 
 /// A runtime that the product offers on this device.
 #[derive(Clone)]
@@ -113,12 +119,14 @@ impl Runtimes {
         let launch = place.launch(env);
         let providers = self.providers.clone();
         let services = spawn_blocking(move || {
-            let mut profiles = providers.list().ok()?;
-            profiles.retain(|profile| profile.key != KeyState::Missing);
-            Some(profiles.into_iter().map(|profile| profile.provider))
+            let profiles = providers.list().ok()?;
+            let is_damaged = profiles.iter().any(Result::is_err);
+            let profiles = profiles.into_iter().flatten();
+            let ready = profiles.filter(|profile| profile.key != KeyState::Missing);
+            let ready: Vec<_> = ready.map(|profile| profile.provider).collect();
+            (!is_damaged || !ready.is_empty()).then_some(ready)
         });
-        let services = services.await.ok().flatten().map(Iterator::collect);
-        let services: Arc<Option<Vec<Provider>>> = Arc::new(services);
+        let services = Arc::new(services.await.ok().flatten());
         let looks: Vec<_> = self
             .candidates
             .iter()
@@ -131,6 +139,7 @@ impl Runtimes {
                 })
             })
             .collect();
+        let deadline = Instant::now() + LOOK_WITHIN;
         let mut scan = Scan::default();
         for (candidate, look) in self.candidates.iter().zip(looks) {
             let descriptor = candidate.runtime.descriptor();
@@ -138,9 +147,11 @@ impl Runtimes {
                 // No offer can name it either.
                 continue;
             };
-            let looked = look
-                .await
-                .unwrap_or(Err(RuntimeUnavailableCause::ProbeFailed));
+            // The look goes on without a reader, because its end also ends the worker.
+            let looked = match timeout_at(deadline, look).await {
+                Ok(looked) => looked.unwrap_or(Err(RuntimeUnavailableCause::ProbeFailed)),
+                Err(_) => Err(RuntimeUnavailableCause::ProbeTimeout),
+            };
             match looked {
                 Ok(found) => {
                     let info =
@@ -277,13 +288,22 @@ impl Candidate {
             return self.find(launch).await.map_err(|error| cause(&error));
         }
         let services = services.ok_or(RuntimeUnavailableCause::ProbeFailed)?;
-        let mut why = RuntimeUnavailableCause::RuntimeNotConfigured;
+        let (sender, mut answers) = mpsc::unbounded_channel();
         for service in services {
             let launch = Launch {
                 provider: Some(service.clone()),
                 ..launch.clone()
             };
-            match self.find(launch).await {
+            let (candidate, sender) = (self.clone(), sender.clone());
+            tokio::spawn(async move {
+                // The first good answer is enough, and nobody waits for the rest.
+                let _ = sender.send(candidate.find(launch).await);
+            });
+        }
+        drop(sender);
+        let mut why = RuntimeUnavailableCause::RuntimeNotConfigured;
+        while let Some(answer) = answers.recv().await {
+            match answer {
                 Ok(found) => return Ok(found),
                 Err(error) => why = cause(&error),
             }

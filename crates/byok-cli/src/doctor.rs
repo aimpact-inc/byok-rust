@@ -201,16 +201,33 @@ fn look_at_the_service(report: &mut Report<'_>, service: &Service) -> Result<boo
             return Ok(false);
         }
     };
-    let log = service::log(report.place.root);
-    let look = format!("Look at its last lines: {}", log.display());
+    let Some(installed) = service.installed()? else {
+        report.good("byok is not installed as a service");
+        return Ok(false);
+    };
+    let root = &installed.directory;
+    if root != report.place.root {
+        report.good(format!(
+            "The service is for the device root {}, and this looks at {}",
+            root.display(),
+            report.place.root.display(),
+        ));
+    }
+    if !installed.program.is_file() {
+        let why = format!(
+            "The service starts {}, which is gone",
+            installed.program.display()
+        );
+        report.run(why, &format!("service --name {} install", service.name()));
+    }
+    let look = format!("Look at its last lines: {}", service::log(root).display());
     match state {
-        State::NotInstalled => {
-            report.good("byok is not installed as a service");
-            return Ok(false);
+        State::NotInstalled | State::Stopped => {
+            let start = format!("service --name {} start", service.name());
+            report.run("The service does not run", &start);
         }
-        State::Stopped => report.run("The service does not run", "service start"),
         State::Waiting => report.bad("The service ended and starts again soon", look),
-        State::Running(_) => match service::starts(report.place.root)? {
+        State::Running(_) => match service::starts(root)?.count {
             0 | 1 => report.good("The service runs"),
             starts => {
                 let ends = starts - 1;

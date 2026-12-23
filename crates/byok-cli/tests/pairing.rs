@@ -7,6 +7,7 @@ mod support;
 
 use byok_device::connection::files;
 use byok_device::identity::{Installation, StoredPairing};
+use byok_store::{Letter, Mailbox as _, SqliteMailbox};
 use byok_wire::v9::http::{DeviceId, TenantId};
 use std::fs;
 use std::path::PathBuf;
@@ -152,7 +153,23 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert!(given_up.text.contains("journal-*"), "{}", given_up.text);
     assert!(files.iter().all(|file| file.exists()));
 
+    fs::remove_file(&files[0]).unwrap();
+    let mailbox = SqliteMailbox::open(&files[0]).unwrap();
+    let letter = |id: &str, droppable| Letter {
+        id: id.into(),
+        lane: "a".into(),
+        droppable,
+        body: "{}".into(),
+    };
+    let letters = [letter("report", false), letter("progress", true)];
+    mailbox.commit(&letters, None, 8).await.unwrap();
+    drop(mailbox);
     let unpaired = machine.byok(&["unpair"], "").await;
+    assert!(
+        unpaired.text.contains("never got 1 report"),
+        "{}",
+        unpaired.text
+    );
     assert_eq!(unpaired.exit, 0, "{}", unpaired.text);
     assert!(!unpaired.text.contains("journal-*"), "{}", unpaired.text);
     assert!(!files.iter().any(|file| file.exists()));
@@ -230,12 +247,18 @@ async fn a_config_file_answers_what_the_command_leaves_out() {
             let service = config(wrong, &service, "").await;
             assert_eq!(service.exit, 0, "{}", service.text);
         }
+        let service = ["run", "--as-service", "--of-another-version", "--root"];
+        let service = [&service[..], &[new.path().to_str().unwrap()]].concat();
+        assert_eq!(config(&own, &service, "").await.exit, 0);
+        let homeless = config(&place("https://a.example"), &["run", "--as-service"], "").await;
+        assert_eq!(homeless.exit, 2, "{}", homeless.text);
         let log = fs::read_to_string(new.path().join("service.log")).unwrap();
         let lines = log.lines().map(|line| line.split_once("Z ").unwrap().1);
         let lines: Vec<_> = lines.collect();
         assert!(lines[0].contains("not paired"), "{log}");
         assert!(lines[1].contains("stays stopped"), "{log}");
         assert!(lines[2].contains("unknown field `rot`"), "{log}");
+        assert!(lines[4].contains("service install"), "{log}");
         assert!(!new.path().join("service-starts").exists());
     }
 

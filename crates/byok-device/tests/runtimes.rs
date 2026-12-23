@@ -26,9 +26,11 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 const MARKER: &str = "sk-marker-91ad";
+/// The probe of an agent with this model has no end.
+const HANGS: &str = "hangs";
 
-#[derive(Default)]
-struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Secrets for Memory {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
@@ -60,6 +62,10 @@ impl Runtime for Agent {
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let model = launch.provider.as_ref().map(|provider| &*provider.model);
+        if model == Some(HANGS) {
+            std::future::pending::<()>().await;
+        }
         match &self.lacks {
             // An agent without a subscription still runs for everybody else.
             Some(OpenError::Missing(_)) if !launch.subscription => {}
@@ -115,6 +121,7 @@ fn built_in() -> Candidate {
 
 struct Device {
     providers: Arc<Providers>,
+    memory: Memory,
     profile: ProviderProfileBinding,
     keyless: ProviderProfileBinding,
     _directory: TempDir,
@@ -125,7 +132,8 @@ impl Device {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
-        let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
+        let memory = Memory::default();
+        let providers = Providers::open(&root, Box::new(memory.clone())).unwrap();
         let put = |name: &str, key| {
             let name = ProviderProfileRef::new(name).unwrap();
             let capabilities = Capabilities::new(Vec::new()).unwrap();
@@ -136,6 +144,7 @@ impl Device {
             profile: put("main", KeyChange::Set(ProviderKey::new(MARKER.into()))),
             keyless: put("keyless", KeyChange::Missing),
             providers: Arc::new(providers),
+            memory,
             _directory: directory,
         }
     }
@@ -482,8 +491,36 @@ async fn a_scan_names_what_an_offer_can_ask_for() {
     // The profile that is left has no key.
     let main = ProviderProfileRef::new("main").unwrap();
     device.providers.remove(&main).unwrap();
-    let found = scan(vec![built_in()]).await;
-    assert!(found.usable.is_empty());
-    let cause = found.unavailable[0].cause.as_str();
-    assert_eq!(cause, "runtime_not_configured");
+    let cause = async || {
+        let found = scan(vec![built_in()]).await;
+        assert!(found.usable.is_empty());
+        found.unavailable[0].cause.as_str().to_owned()
+    };
+    assert_eq!(cause().await, "runtime_not_configured");
+
+    // A profile that nobody can read, or whose agent hangs, takes nothing from the others.
+    device
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(Vec::clear);
+    assert_eq!(cause().await, "probe_failed");
+    let put = |name: &str, model: &str| {
+        let provider = Provider {
+            model: model.into(),
+            ..provider()
+        };
+        let key = KeyChange::Set(ProviderKey::new(MARKER.into()));
+        let name = ProviderProfileRef::new(name).unwrap();
+        let capabilities = Capabilities::new(Vec::new()).unwrap();
+        let profile = device.providers.put(&name, provider, &capabilities, key);
+        profile.unwrap();
+    };
+    put("hung", HANGS);
+    tokio::time::pause();
+    assert_eq!(cause().await, "probe_timeout");
+    put("main", "vendor/model");
+    assert_eq!(scan(vec![built_in()]).await.usable.len(), 1);
 }
