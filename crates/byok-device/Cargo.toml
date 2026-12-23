@@ -10,24 +10,24 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-# At the trace level `ureq` logs every byte of a request and its answer, and it has no other switch.
-# This one removes that level of `log` from every executable that contains the device.
-log = { workspace = true, features = ["max_level_debug"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-ureq.workspace = true
 url.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+log.workspace = true
 tempfile.workspace = true
 
 [lints]

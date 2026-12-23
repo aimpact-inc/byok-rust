@@ -5,7 +5,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::scalar::MAX_SAFE_INTEGER;
-use crate::v9::json::{Json, Number, Object};
+use crate::v9::json::{Json, Number, Object, write_string};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CanonicalError {
@@ -72,9 +72,9 @@ fn write(value: &Json, numbers: Numbers, out: &mut String) -> Result<(), Canonic
             if matches!(numbers, Numbers::SafeIntegers) && !safe {
                 return Err(CanonicalError::Number);
             }
-            out.push_str(&tie_to_even(integer, value.to_text()));
+            value.write(out);
         }
-        Json::Null | Json::Bool(_) | Json::String(_) => out.push_str(&value.to_text()),
+        Json::Null | Json::Bool(_) | Json::String(_) => value.write(out),
         Json::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
@@ -103,43 +103,12 @@ fn write_object(
         if index > 0 {
             out.push(',');
         }
-        out.push_str(&Json::String(key.to_owned()).to_text());
+        write_string(key, out);
         out.push(':');
         write(item, numbers, out)?;
     }
     out.push('}');
     Ok(())
-}
-
-/// Two texts can be the shortest ones for a double and lie equally far from it. ECMAScript takes
-/// the one with the even last digit. `text` has the upper one, as Rust writes it.
-fn tie_to_even(value: f64, text: String) -> String {
-    let mantissa = text.find('e').unwrap_or(text.len());
-    let Some(last) = text[..mantissa].rfind(|digit| matches!(digit, '1'..='9')) else {
-        return text;
-    };
-    let digit = text.as_bytes()[last];
-    if digit.is_multiple_of(2) {
-        return text;
-    }
-    let mut lower = text.clone();
-    lower.replace_range(last..=last, char::from(digit - 1).encode_utf8(&mut [0; 4]));
-    // Under a power of two the doubles are closer, so the lower text can name another double.
-    if lower.parse() != Ok(value) {
-        return text;
-    }
-    let digits = |scientific: String| {
-        let end = scientific.find('e').unwrap_or(scientific.len());
-        scientific[..end].replace(['-', '.'], "")
-    };
-    let count = digits(format!("{value:e}")).len();
-    // No double needs more digits than this for its exact value.
-    let exact = digits(format!("{value:.766e}"));
-    if exact[count..].trim_end_matches('0') == "5" {
-        lower
-    } else {
-        text
-    }
 }
 
 #[cfg(test)]
@@ -154,6 +123,9 @@ mod tests {
         for case in vectors["numbers"].as_array().unwrap() {
             let bits = u64::from_str_radix(case["ieee"].as_str().unwrap(), 16).unwrap();
             let text = Number::new(f64::from_bits(bits)).map(|number| {
+                if let Some(json) = case["json"].as_str() {
+                    assert_eq!(Json::Number(number).to_text(), json, "{case}");
+                }
                 let content = Object::from_iter([("a".to_owned(), Json::Number(number))]);
                 canonical_content(&content).unwrap().to_string()
             });
@@ -165,7 +137,7 @@ mod tests {
         // Not in the vectors: the lower text of this tie is another double.
         let value = f64::from_bits(0x3e70_0000_0000_0000);
         let number = Json::Number(Number::new(value).unwrap());
-        assert_eq!(tie_to_even(value, number.to_text()), "5.960464477539063e-8");
+        assert_eq!(number.to_text(), "5.960464477539063e-8");
         for literal in vectors["nonCanonicalNumbers"].as_array().unwrap() {
             let text = format!("{{\"a\":{}}}", literal.as_str().unwrap());
             let Ok(Json::Object(content)) = Json::parse(&text) else {

@@ -20,18 +20,31 @@ const STOP: &str = "IDENTITY_STOP";
 /// has to find what another one wrote. `byok-platform` tests the real ones.
 pub struct Files {
     directory: PathBuf,
-    /// The process stops here for ever. Each write has an even number before it and an odd one after.
-    stop: Option<usize>,
+    fault: Option<Fault>,
     passed: AtomicUsize,
 }
 
+/// Each write has an even number before it and an odd one after.
+#[derive(Clone, Copy)]
+pub enum Fault {
+    /// The process stops here for ever.
+    Stop(usize),
+    /// The write that begins here fails.
+    Fail(usize),
+}
+
 impl Files {
-    fn pass(&self) {
-        if self.stop == Some(self.passed.fetch_add(1, Ordering::Relaxed)) {
-            println!("@stopped");
-            loop {
-                std::thread::park();
+    fn pass(&self) -> Result<(), KeyStoreError> {
+        let here = self.passed.fetch_add(1, Ordering::Relaxed);
+        match self.fault {
+            Some(Fault::Stop(at)) if at == here => {
+                println!("@stopped");
+                loop {
+                    std::thread::park();
+                }
             }
+            Some(Fault::Fail(at)) if at == here => Err(KeyStoreError::NeedsUser),
+            _ => Ok(()),
         }
     }
 }
@@ -45,12 +58,11 @@ impl Secrets for Files {
     }
 
     fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
-        self.pass();
+        self.pass()?;
         let next = self.directory.join("next");
         fs::write(&next, secret).unwrap();
         fs::rename(next, self.directory.join(name)).unwrap();
-        self.pass();
-        Ok(())
+        self.pass()
     }
 
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
@@ -59,7 +71,7 @@ impl Secrets for Files {
     }
 }
 
-fn open(place: &Path, url: &str, stop: Option<usize>) -> Result<Identity, IdentityError> {
+fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
     let settings = Settings {
         server_url: url.to_owned(),
         product_id: PRODUCT.to_owned(),
@@ -67,7 +79,7 @@ fn open(place: &Path, url: &str, stop: Option<usize>) -> Result<Identity, Identi
     };
     let secrets = Files {
         directory: place.join("secrets"),
-        stop,
+        fault,
         passed: AtomicUsize::new(0),
     };
     Identity::open(&place.join("root"), settings, Box::new(secrets))
@@ -95,17 +107,30 @@ impl Device {
         open(&self.place(), url, None).unwrap()
     }
 
-    /// Everything that the key store holds.
-    pub fn stored(&self) -> Vec<String> {
+    pub fn open_with(&self, url: &str, fault: Fault) -> Identity {
+        open(&self.place(), url, Some(fault)).unwrap()
+    }
+
+    fn entries(&self) -> Vec<PathBuf> {
         fs::read_dir(self.place().join("secrets"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| !path.ends_with("next"))
-            .map(|path| fs::read_to_string(path).unwrap())
             .collect()
     }
 
-    /// Pairs in a process of its own. `stop` counts as in [`Files`].
+    /// Everything that the key store holds.
+    pub fn stored(&self) -> Vec<String> {
+        let read = |path| fs::read_to_string(path).unwrap();
+        self.entries().into_iter().map(read).collect()
+    }
+
+    pub fn damage_the_entry(&self) {
+        let [entry] = self.entries().try_into().unwrap();
+        fs::write(entry, "damaged").unwrap();
+    }
+
+    /// Pairs in a process of its own. `stop` counts as in [`Fault`].
     pub fn pair_elsewhere(&self, url: &str, code: &str, stop: Option<usize>) -> Child {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -128,15 +153,16 @@ pub fn until_stopped(process: &mut Child) {
 }
 
 /// Not a test. This is where a started process enters the executable.
-#[test]
-fn actor() {
+#[tokio::test]
+async fn actor() {
     let Some(place) = std::env::var_os(PLACE) else {
         return;
     };
     let text = |name| std::env::var(name).unwrap();
-    let stop = std::env::var(STOP).ok().map(|stop| stop.parse().unwrap());
+    let stop = std::env::var(STOP).ok();
+    let stop = stop.map(|stop| Fault::Stop(stop.parse().unwrap()));
     let identity = open(Path::new(&place), &text(URL), stop).unwrap();
-    identity.pair(&text(CODE)).unwrap();
+    identity.pair(&text(CODE)).await.unwrap();
     std::process::exit(0);
 }
 

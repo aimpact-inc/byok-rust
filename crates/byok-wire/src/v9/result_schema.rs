@@ -1,7 +1,7 @@
 //! The subset of JSON Schema that an offer may freeze for its result.
 
 use super::json::Json;
-use super::schema::{Result, Rule, Wire, deeper_than};
+use super::schema::{Result, Rule, Wire};
 use std::collections::HashSet;
 
 const MAX_BYTES: usize = 32_768;
@@ -24,7 +24,7 @@ impl ResultSchema {
         if schema.to_text().len() > MAX_BYTES {
             return Err(Rule::Bytes(MAX_BYTES).into());
         }
-        if deeper_than(&schema, MAX_JSON_DEPTH) {
+        if schema.deeper_than(MAX_JSON_DEPTH) {
             return Err(refuse("", "it nests JSON deeper than 128 levels").into());
         }
         check(&schema, "", 0)?;

@@ -2,8 +2,11 @@
 multiple-versions = "warn"
 deny = [
     { crate = "oar", wrappers = ["byok-worker"], reason = "ADR-0004: only byok-worker names oar" },
-    { crate = "rpi-harness", reason = "ADR-0004: pi-rust runs as its own executable" },
-    { crate = "rpi-cli", reason = "ADR-0004: pi-rust runs as its own executable" },
+    { crate = "pi-runtime", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-agent", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-ai", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-cli", reason = "ADR-0004: the built-in agent runs as its own executable" },
+    { crate = "rpi-harness", reason = "ADR-0004: the built-in agent runs as its own executable" },
 ]
 
 [advisories]

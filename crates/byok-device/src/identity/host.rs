@@ -1,13 +1,14 @@
 //! The three requests that work without an access token.
 
+use super::entry::Seed;
 use super::{IdentityError, Result};
 use crate::http::{Client, Request};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{
-    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, PairRequest, PairResponse,
-    PairSupersededResponse, PairingCodeInvalidResponse, TokenRequest, TokenResponse,
+    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredResponse,
+    PairRequest, PairResponse, PairSupersededResponse, PairingCodeInvalidResponse, SecretText,
+    TokenRequest, TokenResponse,
 };
-use serde::Deserialize;
 use std::time::Duration;
 
 pub(super) const PAIR: &str = "/byok/pair";
@@ -15,7 +16,7 @@ const CHALLENGE: &str = "/byok/challenge";
 pub(super) const TOKEN: &str = "/byok/token";
 
 const DEADLINE: Duration = Duration::from_secs(15);
-const MAX_ANSWER_BYTES: u64 = 64 * 1024;
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 pub(super) struct Host(Client);
 
@@ -30,7 +31,7 @@ pub(super) enum Renewed {
     Token(TokenResponse),
     /// The Host does not know the device, because it was revoked or replaced.
     NotRegistered,
-    /// A 401 that does not say why.
+    /// A 401 that does not say why. It may come from something between here and the Host.
     Refused,
 }
 
@@ -53,18 +54,10 @@ impl Answer {
     }
 
     fn refusal(&self) -> Option<Renewed> {
-        #[derive(Deserialize)]
-        struct Refusal {
-            #[serde(rename = "error")]
-            _error: String,
-            code: String,
-        }
         if self.status != 401 {
             return None;
         }
-        // Only this body means a revocation. Its text is for people.
-        let known = serde_json::from_str(&self.text)
-            .is_ok_and(|refusal: Refusal| refusal.code == "device_not_registered");
+        let known = DeviceNotRegisteredResponse::decode(&self.text).is_ok();
         Some(if known {
             Renewed::NotRegistered
         } else {
@@ -78,8 +71,12 @@ impl Host {
         Self(client)
     }
 
-    pub fn pair(&self, request: &PairRequest) -> Result<Paired> {
-        let answer = self.post(PAIR, request)?;
+    pub fn origin(&self) -> String {
+        self.0.origin()
+    }
+
+    pub async fn pair(&self, request: &PairRequest) -> Result<Paired> {
+        let answer = self.post(PAIR, &request.encode()).await?;
         // Any other 401 or 409 may come from something between here and the Host.
         if answer.status == 401 && PairingCodeInvalidResponse::decode(&answer.text).is_ok() {
             return Ok(Paired::CodeRejected);
@@ -92,37 +89,38 @@ impl Host {
         answer.body().map(Paired::Registered)
     }
 
-    /// Proves the possession of the key, which `sign` does over the nonce of the Host.
-    pub fn renew(&self, device: &DeviceId, sign: impl Fn(&str) -> String) -> Result<Renewed> {
+    /// Proves the possession of the key, by a signature over the nonce of the Host.
+    pub async fn renew(&self, device: &DeviceId, key: &Seed) -> Result<Renewed> {
         let device_id = device.as_str().to_owned();
         let challenge = ChallengeRequest {
             device_id: device_id.clone(),
         };
-        let answer = self.post(CHALLENGE, &challenge)?;
+        let answer = self.post(CHALLENGE, &challenge.encode()).await?;
         if let Some(refusal) = answer.refusal() {
             return Ok(refusal);
         }
         let ChallengeResponse { nonce } = answer.body()?;
         let proof = TokenRequest {
             device_id,
-            signature: sign(&nonce),
+            signature: SecretText::new(key.sign_nonce(&nonce)),
             nonce,
         };
-        let answer = self.post(TOKEN, &proof)?;
+        let answer = self.post(TOKEN, &proof.encode()).await?;
         if let Some(refusal) = answer.refusal() {
             return Ok(refusal);
         }
         answer.body().map(Renewed::Token)
     }
 
-    fn post(&self, path: &'static str, body: &impl Body) -> Result<Answer> {
-        let answer = self.0.send(&Request {
+    async fn post(&self, path: &'static str, body: &str) -> Result<Answer> {
+        let request = Request {
             path,
             token: None,
-            body: Some(&body.encode()),
+            body: Some(body),
             deadline: DEADLINE,
             max_answer_bytes: MAX_ANSWER_BYTES,
-        })?;
+        };
+        let answer = self.0.send(&request).await?;
         Ok(Answer {
             path,
             status: answer.status,

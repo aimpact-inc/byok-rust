@@ -11,6 +11,8 @@ flowchart LR
   W --> M2
   M2 --> M3[M3 协调端]
   M3 --> M4[M4 下游切换]
+  M3 --> B[Bot 协作]
+  B --> M4
   M4 --> M5[M5 带回 TS 版]
 ```
 
@@ -30,15 +32,15 @@ M1 和 wire 可以并行，两边不改同一个 crate。M1.5 需要的设备端
 
 ## M1 runtime 接缝
 
-风险最高，所以最先做。它要回答一个问题：`oar` 和 pi-rust 能不能在不 fork、不大改的前提下守住我们的约束。两个上游都在并行开发。
+风险最高，所以最先做。它要回答一个问题：`oar` 和 pi-runtime 能不能在不 fork、不大改的前提下守住我们的约束。两个上游都在并行开发。
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
 | M1-1 | `byok-platform` | 进程树：POSIX 进程组加残留扫描；Windows 先挂起、放进 Job，再恢复 | 对 worker 和设备各做一次 SIGKILL，三个系统上都没有残留进程 |
 | M1-2 | `byok-worker` | 设备与 worker 之间的管道协议，key 只走管道 | 用标记 key 检查环境变量、命令行、子进程环境、scratch 目录和日志，全都找不到 |
 | M1-3 | `byok-worker` | `oar` driver，先做 Codex，再做 Claude Code | 真实 CLI 加本机回环模型，通过 `check_runtime`；Host 的 MCP 工具能被调用；恢复会话后历史还在 |
-| M1-4 | `byok-worker` | pi-rust 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行 |
-| M1-5 | `byok-worker` | 给 pi-rust 用的文件和命令工具 | 路径不能逃出 workspace；取消后命令的子进程全部结束 |
+| M1-4 | `byok-worker` | pi-runtime 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行；连续两轮和重开会话后，模型收到的请求开头与上次逐字节相同 |
+| M1-5 | `byok-worker` | 给 pi-runtime 用的文件和命令工具 | 路径不能逃出 workspace；取消后命令的子进程全部结束 |
 
 依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
 
@@ -49,7 +51,9 @@ M1 结束时要能用证据回答：
 - 恢复会话后上下文还在，Host 的 MCP 工具能稳定调用。
 - agent 崩溃后，能不能确认它的进程都结束了。
 
-M1-4 可以先对着模拟厂商做原型，正式接入的时机以 pi-rust 的 PRD 里程碑为准。另外要它补四项：[失败结果带结构化原因](https://github.com/Ancienttwo/pi-rust/issues/8)、[接受 JSON Schema 2020-12](https://github.com/Ancienttwo/pi-rust/issues/9)、[不在工作目录写文件](https://github.com/Ancienttwo/pi-rust/issues/10)、[发布可固定版本的可执行文件](https://github.com/Ancienttwo/pi-rust/issues/11)。
+M1-4 先对着模拟厂商做原型。正式接入前要 [pi-runtime](https://github.com/aimpact-inc/pi-runtime) 补三项：[失败结果带结构化原因](https://github.com/aimpact-inc/pi-runtime/issues/14)、[接受 JSON Schema 2020-12](https://github.com/aimpact-inc/pi-runtime/issues/15)、[带版本标识并发布可固定版本的可执行文件](https://github.com/aimpact-inc/pi-runtime/issues/16)。
+
+设备重启后，上一次没有结果的工具调用不重跑。driver 告诉 pi-runtime 这次调用被打断、结果未知，由模型核对后决定要不要重新发起，新的调用照常过 `ToolGate`。
 
 ## wire v9
 
@@ -109,9 +113,26 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 
 先做 M3-1 和 M3-2，接口稳定后再做其余三项。
 
+## Bot 协作
+
+crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。它是 AiphaBee 切换的前提，Salesko 不等它。
+
+| 工作包 | 内容 | 完成标准 |
+| --- | --- | --- |
+| B-1 | 纯规则：线程、回合、收件合并、转发、卡片、提问、免确认规则、预算、优先级 | TS 的规则用例导出后逐条对照，结果一致，或者写明为什么不同；不碰 I/O，能编译到 wasm |
+| B-2 | 按行存储，与 Run 在一次提交里写入 | 在每个写入点强杀进程再打开，没有丢失或重复的回合；历史增长到 10 倍，一次命令读写的行数不变；同一个请求重复提交只生效一次 |
+| B-3 | 接到 Host：给 agent 的上下文、回合结果的校验、渠道接口、定时触发 | TS 的 commit、delivery、routine 和 thread lifecycle 共用用例通过；真实 agent 跑完“提问、确认卡片、执行动作”一轮；同一线程连续几轮，系统提示和工具不变，变化的内容只出现在新消息里 |
+| B-4 | 保留期限和压缩 | TS 的 retention 用例通过；清理后，迟到的重复请求仍被拒绝 |
+
+依赖：B-1 现在就能做。M3-1 → B-2 → B-3 和 B-4。B-3 还要 M2-5 和 M3-5。
+
+完成标准：AiphaBee 产品代码用到的 78 个名字逐个有对应，或者写明不再需要；关掉 Bot 协作编译，`byok-host` 的公开接口不变。
+
 ## M4 下游切换
 
-先无界面设备（Salesko 的 local agent），再桌面（AiphaBee）。前一个稳定后才开始后一个。桌面界面已经是 Rust，它和 Host 之间怎么连，开工前写 ADR。
+先无界面设备（Salesko 的 local agent），再桌面（AiphaBee）。前一个稳定后才开始后一个。AiphaBee 还要等 Bot 协作完成。桌面界面已经是 Rust，它和 Host 之间怎么连，开工前写 ADR。
+
+AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果切换前有了真实用户，这一条要重新决定。
 
 完成标准：两个产品的真实流程、重启恢复和约定负载都通过；旧写入者先停。
 
@@ -127,8 +148,9 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 | M5-4 | Host 账本按行存储 | 历史增长到 10 倍，一次命令读写的行数不变 |
 | M5-5 | 设备端改成显式状态机 | `daemon/` 里没有 `this['…']`；合约检查的场景全部通过 |
 | M5-6 | 产品功能移出协议包和设备端，连接器改用注册表 | 加一个连接器不改数据库结构；AiphaBee 和 Salesko 能升级 |
+| M5-7 | 在 TS 原仓库里按 Rust 版重新整理包：边界、名字、职责和依赖方向都对齐。新旧对照和做法见 [TS 版的包怎样对齐 Rust 版](module-map.md) | TS 仓引用同一份 `architecture.toml`，违反方向的依赖让 CI 失败；行为测试除 import 路径外不改；旧包全部删除，没有转发；AiphaBee 和 Salesko 用对照表和脚本改完 import 就能升级 |
 
-依赖：M5-1 → M5-2 → M5-3。其余三项可以并行。M5-6 会改公开接口，要跟一次 MINOR 发布。
+依赖：M5-1 → M5-2 → M5-3，M5-4 到 M5-6 可以并行。M5-7 放在最后，等前面几项把规则各自收拢再搬代码，每个包一个 PR。M5-6 和 M5-7 都会改公开接口，合在一次 MINOR 发布里，下游只改一次。
 
 完成标准：两个版本跑同一份数据文件，结果一致；TS 版的产品源码净减少。
 
@@ -136,7 +158,7 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 
 出现任何一条就停下来重新决定，不靠延期解决：
 
-- M1 要守住约束，就得 fork `oar`，或者 pi-rust 的 RPC 给不出必需的信号。
+- M1 要守住约束，就得 fork `oar`，或者 pi-runtime 的 RPC 给不出必需的信号。
 - M2 结束时，仍有必需的 v9 行为对不上。
 - 任一下游切换后还得自己留一份执行逻辑。
 - TS 仓换到 wire v10，而 Rust 版还没过 M2。
@@ -148,6 +170,7 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 2026-12-23 定下：
 
 - **TS 仓的方向文档**：现在就在 TS 仓补一份 ADR，写明先完成 Rust 版、再按它重构 TS 版。它取代 `product-direction.zh-CN.md` 里沿用 TypeScript Host 的说法。
-- **切换时用户的本地数据**：重新配对，新版不读旧账本。旧数据原样留在磁盘上，新版验证通过后再清理。桌面聊天记录单独做一次性导入。
-- **Bot 协作规则**：先放 AiphaBee。出现第二个使用方再提进 SDK。
+- **切换时用户的本地数据**：重新配对，新版不读旧账本。AiphaBee 现有的都是 owner 的测试账号，旧数据不用保留，聊天记录也不导入。Salesko 的旧数据仍原样留在磁盘上，新版验证通过后再清理。
+- **Bot 协作**：是 SDK 的核心功能，在本仓做成独立的 crate，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。行情和盯盘是产品功能，不进本仓。
 - **Salesko 的 Workers 协调端**：M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM。
+- **TS 版的包**：Rust 版测试完成后，在 byok-sdk 原仓库里重新整理，边界对齐 Rust 版。不另建仓库。

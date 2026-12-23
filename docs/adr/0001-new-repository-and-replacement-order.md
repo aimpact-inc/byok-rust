@@ -11,7 +11,7 @@
 
 ## 理由
 
-设备端是 TS 版最重的部分：`packages/client/src` 有 11.5 万行，另带 7.8 万行 vendored OAR 源码。Node、Bun、koffi、jiti 和 undici 的问题都集中在这里，也是 oar-rs 和 pi-rust 能直接接上的地方。
+设备端是 TS 版最重的部分：`packages/client/src` 有 11.5 万行，另带 7.8 万行 vendored OAR 源码。Node、Bun、koffi、jiti 和 undici 的问题都集中在这里，也是 oar-rs 和 pi-runtime 能直接接上的地方。
 
 一次只换一端，另一端就是现成的对照。两端同时换，出错时分不清是哪一端。
 

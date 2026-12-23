@@ -1,8 +1,9 @@
 //! Requests to the Host. Every one goes to the same origin.
-//!
-//! The client blocks its thread. A thread that waits in a long poll may be abandoned.
 
-use crate::identity::AccessToken;
+use byok_wire::v9::http::SecretText;
+use reqwest::redirect::Policy;
+use reqwest::{Method, Response};
+use std::error::Error as _;
 use std::fmt;
 use std::time::Duration;
 use url::{Host, Url};
@@ -14,6 +15,9 @@ pub enum HttpError {
     /// The server may or may not have acted on the request.
     #[error("no answer from the server: {0}")]
     Network(String),
+    /// The server has acted on the request.
+    #[error("the answer of the server {0}")]
+    Answer(&'static str),
 }
 
 /// A POST with a JSON body, or a GET without one.
@@ -21,11 +25,11 @@ pub enum HttpError {
 pub struct Request<'a> {
     /// From the root of the origin, with the query string when there is one.
     pub path: &'a str,
-    pub token: Option<&'a AccessToken>,
+    pub token: Option<&'a SecretText>,
     pub body: Option<&'a str>,
     /// From the name lookup to the last byte of the answer.
     pub deadline: Duration,
-    pub max_answer_bytes: u64,
+    pub max_answer_bytes: usize,
 }
 
 impl fmt::Debug for Request<'_> {
@@ -54,7 +58,7 @@ impl fmt::Debug for Answer {
 
 #[derive(Clone, Debug)]
 pub struct Client {
-    agent: ureq::Agent,
+    client: reqwest::Client,
     origin: Url,
 }
 
@@ -69,63 +73,87 @@ impl Client {
         if !url.username().is_empty() || url.password().is_some() {
             return refused("must not contain a user name or a password");
         }
-        // The pairing code and the token must not cross a network in the clear.
         let is_local = match url.host() {
-            Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+            Some(Host::Domain(name)) => name == "localhost",
             Some(Host::Ipv4(address)) => address.is_loopback(),
             Some(Host::Ipv6(address)) => address.is_loopback(),
             None => false,
         };
+        // The pairing code and the token must not cross a network in the clear.
         if url.scheme() != "https" && !(url.scheme() == "http" && is_local) {
             return refused("must use https, or http on this machine");
         }
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // A redirect would hand the pairing code to another server.
-            .max_redirects(0)
-            // By default the environment names one, and requests to this machine would go there too.
-            .proxy(None)
-            .build()
-            .new_agent();
+        // A redirect would hand the pairing code to another server.
+        let mut client = reqwest::Client::builder().redirect(Policy::none());
+        if is_local {
+            // Another machine cannot reach this one under a loopback address.
+            client = client.no_proxy();
+        }
+        let client = client.build().map_err(network)?;
         let origin = url.join("/").expect("an http URL has a root");
-        Ok(Self { agent, origin })
+        Ok(Self { client, origin })
     }
 
-    pub fn send(&self, request: &Request<'_>) -> Result<Answer, HttpError> {
-        let network = |error: ureq::Error| HttpError::Network(error.to_string());
-        let mut head = ureq::http::Request::builder().uri(format!(
-            "{}{}",
-            self.origin,
-            request.path.trim_start_matches('/')
-        ));
-        if let Some(token) = request.token {
-            head = head.header("authorization", format!("Bearer {}", token.as_str()));
-        }
-        // The message of this error could quote the token.
-        let malformed = |_| HttpError::Network("the request has no HTTP form".to_owned());
-        let deadline = Some(request.deadline);
-        let response = if let Some(body) = request.body {
-            let head = head
-                .method("POST")
-                .header("content-type", "application/json");
-            let request = head.body(body).map_err(malformed)?;
-            let timed = self.agent.configure_request(request);
-            self.agent.run(timed.timeout_global(deadline).build())
-        } else {
-            let request = head.body(()).map_err(malformed)?;
-            let timed = self.agent.configure_request(request);
-            self.agent.run(timed.timeout_global(deadline).build())
-        };
-        let mut response = response.map_err(network)?;
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(request.max_answer_bytes)
-            .read_to_string()
-            .map_err(network)?;
-        Ok(Answer {
-            status: response.status().as_u16(),
-            text,
-        })
+    /// The scheme, the host and the port, in the one form that a browser gives them.
+    pub fn origin(&self) -> String {
+        self.origin.origin().ascii_serialization()
     }
+
+    /// To drop the future ends the connection, and with it a long poll.
+    pub async fn send(&self, request: &Request<'_>) -> Result<Answer, HttpError> {
+        let conversation = async {
+            let response = self.start(request).await.map_err(network)?;
+            read(response, request.max_answer_bytes).await
+        };
+        tokio::time::timeout(request.deadline, conversation)
+            .await
+            .unwrap_or_else(|_| Err(HttpError::Network("it took too long".to_owned())))
+    }
+
+    async fn start(&self, request: &Request<'_>) -> reqwest::Result<Response> {
+        let mut url = self.origin.clone();
+        let (path, query) = match request.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (request.path, None),
+        };
+        url.set_path(path);
+        url.set_query(query);
+        let mut builder = if let Some(body) = request.body {
+            self.client
+                .request(Method::POST, url)
+                .header("content-type", "application/json")
+                .body(body.to_owned())
+        } else {
+            self.client.request(Method::GET, url)
+        };
+        if let Some(token) = request.token {
+            builder = builder.bearer_auth(token.expose());
+        }
+        builder.send().await
+    }
+}
+
+async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError> {
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(HttpError::Answer("is too long"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))?;
+    Ok(Answer { status, text })
+}
+
+/// With the causes, because the outer error only says that the request failed.
+fn network(error: reqwest::Error) -> HttpError {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text += &format!(": {error}");
+        cause = error.source();
+    }
+    HttpError::Network(text)
 }
