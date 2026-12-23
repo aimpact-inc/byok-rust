@@ -24,6 +24,8 @@ use byok_runtime::{
     ToolText, TurnEnd, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
+#[cfg(unix)]
+use real::processes;
 use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
@@ -50,41 +52,6 @@ impl Rig {
 
     async fn session(&self) -> Session {
         self.open(self.launch()).await.unwrap()
-    }
-}
-
-#[cfg(unix)]
-mod processes {
-    use std::process::Command;
-
-    fn lines(command: &mut Command) -> Vec<String> {
-        let output = command.output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines().map(|line| line.trim().to_owned()).collect()
-    }
-
-    impl super::Rig {
-        pub fn worker(&self) -> String {
-            let path = self.stage.path("byok-worker");
-            let found = lines(Command::new("pgrep").arg("-f").arg(path));
-            assert_eq!(found.len(), 1, "{found:?}");
-            found[0].clone()
-        }
-
-        pub fn agent_process(&self) -> String {
-            let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
-            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
-            children.into_iter().find(is_agent).unwrap()
-        }
-    }
-
-    pub fn args_and_env(pid: &str) -> String {
-        lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
-    }
-
-    pub fn kill(pid: &str) {
-        let status = Command::new("kill").args(["-9", pid]).status().unwrap();
-        assert!(status.success());
     }
 }
 
