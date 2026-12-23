@@ -46,6 +46,13 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
+**Agent 的长期指令。** Host 用 `agent.home.projection` 把 Bot 的人设交给设备，`byok_device::profiles` 存进自己的数据库，每次开始和恢复会话都放进 `Launch::instructions`。文件不放在 home 里，所以 agent 改不到自己的指令；任务正在跑也能收下，下一个会话生效。
+
+- 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
+- 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
+- offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
+- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
+
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
@@ -107,12 +114,12 @@ sequenceDiagram
 | 其他 4xx、500、读不懂的应答 | 可能是这批消息引起的，改成一条一条发 |
 | 只有 `conn.hello` 的请求得到 400，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备。404 不算，正在部署的 Host 也会这样答 |
 
-身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的收发文件和账本。
+身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。存指令的文件也一样，因为别的 Host 从头数版本。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的这些文件。
 
 换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
 
 - 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
-- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- wire v9 没有给输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
 - Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
 - Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
@@ -310,6 +317,18 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。结果从 agent 直接到网关，不经过 worker 的替换，所以里面有 provider key 或网关地址的结果不收，理由里不重复它们。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
+
+### agent 给 Host 的消息
+
+offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读到的那条回复。agent 用 `send_agent_message` 工具在干活途中发，只能发一条，发了不能改。它没有发，设备在回合结束时用它最后的回答代替；没有回答，或者回答超过 `maxBytes`，任务失败。
+
+- **先存后发。** 设备把信封的字节和执行的状态写进同一行 journal，工具才答复“已发出”。之后每次发送都是这些字节，消息 id 也是信封 id。
+- **到 Host 正好一次。** 设备至少发一次，Host 按消息 id 只收一次。设备被杀掉，重启后先补发消息，再发报告，因为任务结束后 Host 不再收消息。取消的任务不补发。
+- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；`held` 就一直等，直到 Host 取消或时限到了。
+- 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
+- 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
+
+不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝。
 
 ### 产品自己的工具
 

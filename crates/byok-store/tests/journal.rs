@@ -24,6 +24,7 @@ async fn only_the_named_executions_are_removed() {
             execution: next,
             offer: "hello".into(),
             report: None,
+            message: None,
         };
         journal.commit(&entry).await.unwrap();
     }
@@ -41,10 +42,10 @@ fn a_journal_of_another_format_and_the_store_of_a_host_are_refused() {
     drop(SqliteJournal::open(&path).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 3)
+        .pragma_update(None, "user_version", 2)
         .unwrap();
     let refused = SqliteJournal::open(&path).unwrap_err();
-    assert!(matches!(refused, StoreError::Format { found: 3, .. }));
+    assert!(matches!(refused, StoreError::Format { found: 2, .. }));
 
     let path = dir.path().join("store");
     drop(SqliteStore::open(&path).unwrap());

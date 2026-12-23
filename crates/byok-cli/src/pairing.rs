@@ -149,8 +149,8 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     Ok(text)
 }
 
-const OTHER_FILES: &str = "The files mailbox-* and journal-* that are still in the device root \
-    belong to another pairing. Delete them only if no other key store has it";
+const OTHER_FILES: &str = "The files mailbox-*, journal-* and profiles-* that are still in the device \
+    root belong to another pairing. Delete them only if no other key store has it";
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
@@ -170,13 +170,14 @@ pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     };
     let mut unsent = 0;
     if let Some(ended) = &forgotten.paired {
-        let [mailbox, _] = files(ended);
+        let [mailbox, ..] = files(ended);
         unsent = reports_in(&root.join(mailbox))?;
         remove_files(root, ended).map_err(|error| {
             let why = format!(
                 "the pairing is gone, but its messages are still in the device root: {error}"
             );
-            Failure::new(Exit::Failed, why).hint("Delete the files mailbox-* and journal-* there")
+            Failure::new(Exit::Failed, why)
+                .hint("Delete the files mailbox-*, journal-* and profiles-* there")
         })?;
     }
     let text =

@@ -3,10 +3,12 @@
 use byok_kernel::device::{self, Message};
 use byok_kernel::{Digest, InstallationId, attempt};
 
-pub fn command(message: Message, by: InstallationId) -> attempt::Command {
-    match message {
+/// `None` for a message to the product.
+pub fn command(message: Message, by: InstallationId) -> Option<attempt::Command> {
+    Some(match message {
         Message::Claim { executor } => attempt::Command::Claim { by, executor },
         Message::Start => attempt::Command::Start { by },
+        Message::Say(_) => return None,
         Message::Settle {
             executor,
             report: sent,
@@ -16,7 +18,7 @@ pub fn command(message: Message, by: InstallationId) -> attempt::Command {
             executor,
             report: report(sent),
         },
-    }
+    })
 }
 
 /// The digest is that of the coordinator. Every completion has the same one here.

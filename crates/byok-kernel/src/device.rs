@@ -6,7 +6,7 @@
 //! not happen and no later effect may run. When a crash cuts the later effects off,
 //! [`Input::Recover`] asks again for those that are still due. It never starts a worker.
 
-use crate::{AgentId, ApprovalId, AttemptId, Executor};
+use crate::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use serde::{Deserialize, Serialize};
 
 /// Approval requests of one execution that can wait behind the one that the Host sees.
@@ -20,6 +20,17 @@ pub struct Execution {
     #[serde(flatten)]
     offer: Offer,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<Said>,
+}
+
+/// The one message that the agent has for the Host while it works. Its content is stored with the
+/// execution.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Said {
+    message: MessageId,
+    /// `None` while the Host has not decided.
+    accepted: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +124,11 @@ pub enum Input {
         approval: ApprovalId,
         verdict: Verdict,
     },
+    /// The Host took the message of the agent, or refused it for ever.
+    MessageDecided {
+        message: MessageId,
+        accepted: bool,
+    },
 
     // Answers of the coordinator to `Effect::Send`.
     ClaimAccepted,
@@ -144,6 +160,9 @@ pub enum Input {
     /// while it persists it, so it gives this input in place of the one whose persist failed.
     Unsealable,
     WorkerStarted,
+    /// The agent has a message for the Host. The device persists its content with this decision.
+    Say(MessageId),
+    /// Not before the Host has accepted what the agent said.
     Completed,
     /// Proof that every process of the worker has ended, in answer to [`Effect::StopWorker`]. A
     /// worker that dies by itself is a [`Input::Fail`] first, and its end is proven after that.
@@ -233,6 +252,11 @@ pub enum Effect {
     Steer,
     /// Tell the coordinator that the steer did not reach the runtime.
     RefuseSteer(NotSteered),
+    /// A turn that has ended waits for an acceptance before it completes. After a refusal the device
+    /// gives [`Input::Fail`].
+    MessageDecided {
+        accepted: bool,
+    },
 }
 
 /// Why a steer did not reach the runtime.
@@ -253,6 +277,8 @@ pub enum Message {
         executor: Executor,
     },
     Start,
+    /// What the agent said. Every delivery has the same content, and the Host takes it once.
+    Say(MessageId),
     Settle {
         executor: Option<Executor>,
         report: Report,
@@ -306,6 +332,12 @@ pub enum Refusal {
     SteerSealing,
     #[error("the execution does not seal this content")]
     NotSealed,
+    #[error("the agent has said something already")]
+    AlreadySaid,
+    #[error("the Host has not accepted what the agent said")]
+    MessageOpen,
+    #[error("the agent did not say this")]
+    NotSaid,
 }
 
 impl Execution {
@@ -432,11 +464,56 @@ impl Execution {
     }
 
     fn completed(&self) -> Decision {
-        if matches!(self.phase, Phase::Running { .. }) {
-            self.end(Report::Completed, self.offer.seals_output, [])
-        } else {
-            refuse(self.not_running(), [])
+        if !matches!(self.phase, Phase::Running { .. }) {
+            return refuse(self.not_running(), []);
         }
+        if self
+            .said
+            .as_ref()
+            .is_some_and(|it| it.accepted != Some(true))
+        {
+            return refuse(Refusal::MessageOpen, []);
+        }
+        self.end(Report::Completed, self.offer.seals_output, [])
+    }
+
+    fn say(&self, message: MessageId) -> Decision {
+        if !matches!(self.phase, Phase::Running { .. }) {
+            return refuse(self.not_running(), []);
+        }
+        if self.said.is_some() {
+            return refuse(Refusal::AlreadySaid, []);
+        }
+        let send = Effect::Send(Message::Say(message.clone()));
+        self.commit_said(message, None, [send])
+    }
+
+    fn message_decided(&self, message: MessageId, accepted: bool) -> Decision {
+        match &self.said {
+            Some(said) if said.message == message => match said.accepted {
+                None => self.commit_said(
+                    message,
+                    Some(accepted),
+                    [Effect::MessageDecided { accepted }, Effect::Acknowledge],
+                ),
+                // The first decision counts.
+                Some(_) => keep([Effect::Acknowledge]),
+            },
+            _ => refuse(Refusal::NotSaid, [Effect::Acknowledge]),
+        }
+    }
+
+    fn commit_said<const N: usize>(
+        &self,
+        message: MessageId,
+        accepted: Option<bool>,
+        effects: [Effect; N],
+    ) -> Decision {
+        let next = Self {
+            said: Some(Said { message, accepted }),
+            ..self.clone()
+        };
+        commit(next, effects)
     }
 
     fn cancel(&self) -> Decision {
@@ -527,7 +604,7 @@ impl Execution {
 
     fn report_too_early(&self) -> Decision {
         match &self.phase {
-            Phase::Ending(ending) if ending.is_reported() => keep(ending.resend()),
+            Phase::Ending(ending) if ending.is_reported() => keep(self.resend(ending)),
             Phase::Ended { .. } => keep([]),
             Phase::Received
             | Phase::Claiming { .. }
@@ -654,14 +731,39 @@ impl Execution {
             // In `Claiming` no worker started, but the workspace lock died with the daemon, and
             // the claim may already count.
             Phase::Claiming { .. } | Phase::Starting { .. } | Phase::Running { .. } => {
-                self.end(Report::Interrupted, false, [])
+                let mut decision = self.end(Report::Interrupted, false, []);
+                if let Decision::Commit { effects, .. } = &mut decision {
+                    self.say_before_report(&Report::Interrupted, effects);
+                }
+                decision
             }
             Phase::Ending(ending) => {
-                let mut effects = ending.resend();
+                let mut effects = self.resend(ending);
                 effects.push(ending.cleanup());
                 keep(effects)
             }
             Phase::Ended { .. } => keep([Effect::ReleaseWorkspace]),
+        }
+    }
+
+    fn resend(&self, ending: &Ending) -> Vec<Effect> {
+        let mut effects = ending.resend();
+        self.say_before_report(&ending.report, &mut effects);
+        effects
+    }
+
+    /// The first delivery of the message may have been lost with the daemon, and the Host takes none
+    /// after the report. Nobody waits for one of a cancelled task.
+    fn say_before_report(&self, report: &Report, effects: &mut Vec<Effect>) {
+        let is_report = |effect: &Effect| matches!(effect, Effect::Send(Message::Settle { .. }));
+        if let Some(Said {
+            message,
+            accepted: None,
+        }) = &self.said
+            && *report != Report::Cancelled
+            && let Some(position) = effects.iter().position(is_report)
+        {
+            effects.insert(position, Effect::Send(Message::Say(message.clone())));
         }
     }
 
@@ -677,7 +779,11 @@ impl Execution {
     }
 
     fn commit(&self, phase: Phase, effects: impl IntoIterator<Item = Effect>) -> Decision {
-        commit(self.offer.clone(), phase, effects)
+        let next = Self {
+            phase,
+            ..self.clone()
+        };
+        commit(next, effects)
     }
 }
 
@@ -759,6 +865,7 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::Cancel => execution.cancel(),
         Input::Steer { sealed } => execution.steer(sealed),
         Input::HostDecided { approval, verdict } => execution.host_decided(&approval, verdict),
+        Input::MessageDecided { message, accepted } => execution.message_decided(message, accepted),
         Input::ClaimAccepted => execution.claim_accepted(),
         Input::ClaimRefused { reason } => execution.claim_refused(reason),
         Input::ReportAnswered => execution.report_answered(),
@@ -770,6 +877,7 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::Unopenable(fault) => execution.unopenable(fault),
         Input::Unsealable => execution.unsealable(),
         Input::WorkerStarted => execution.worker_started(),
+        Input::Say(message) => execution.say(message),
         Input::Completed => execution.completed(),
         Input::WorkerStopped => execution.worker_stopped(),
         Input::StopFailed => execution.stop_failed(),
@@ -782,8 +890,17 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
 fn unknown(input: Input) -> Decision {
     let cause = Refusal::Unknown;
     match input {
-        Input::Offer(offer) => commit(offer, Phase::Received, [Effect::Acknowledge, Effect::Admit]),
-        Input::Cancel | Input::HostDecided { .. } => refuse(cause, [Effect::Acknowledge]),
+        Input::Offer(offer) => {
+            let next = Execution {
+                offer,
+                phase: Phase::Received,
+                said: None,
+            };
+            commit(next, [Effect::Acknowledge, Effect::Admit])
+        }
+        Input::Cancel | Input::HostDecided { .. } | Input::MessageDecided { .. } => {
+            refuse(cause, [Effect::Acknowledge])
+        }
         Input::Steer { .. } => refuse(
             cause,
             [
@@ -801,6 +918,7 @@ fn unknown(input: Input) -> Decision {
         | Input::Unopenable(_)
         | Input::Unsealable
         | Input::WorkerStarted
+        | Input::Say(_)
         | Input::Completed
         | Input::WorkerStopped
         | Input::StopFailed
@@ -809,9 +927,9 @@ fn unknown(input: Input) -> Decision {
     }
 }
 
-fn commit(offer: Offer, phase: Phase, effects: impl IntoIterator<Item = Effect>) -> Decision {
+fn commit(next: Execution, effects: impl IntoIterator<Item = Effect>) -> Decision {
     Decision::Commit {
-        next: Execution { offer, phase },
+        next,
         effects: [Effect::Persist].into_iter().chain(effects).collect(),
     }
 }
