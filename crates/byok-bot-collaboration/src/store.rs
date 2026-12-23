@@ -11,7 +11,6 @@
 mod retention;
 mod rows;
 
-pub use retention::Cleaned;
 pub use rows::Find;
 
 use crate::rules::{
