@@ -15,11 +15,11 @@
 
 READ COMMITTED 加版本号已经够用：会影响一次决定的行，不是带版本号，就是由队列行的版本号保护；设备是唯一的例外，所以要第 6 条。SERIALIZABLE 不需要这些锁，但不相关的提交也会被取消重来。
 
-用数据库的 sequence 发序号会更快，但先拿到小号的事务可能后提交。设备读到大号以后就再也不看小号，消息会丢。
+用数据库的 sequence 发序号会更快，但先拿到小号的事务可能后提交。设备读到大号以后就再也不看小号，消息会丢。TS 版也是这样锁的（`packages/cloud-dataplane/src/stores/core/outbox-writer.ts:33-36`，`ed772a78e`，只读过），这条规则保留。
 
 ## 没有选
 
-- **advisory lock。** 它不在表里，漏加一次不会报错。唯一索引和行锁漏不掉。建表是例外，那时还没有行可以锁。
+- **advisory lock。** 它不在表里，漏加一次不会报错。唯一索引漏不掉。TS 版登记设备时两样都用（`packages/cloud-dataplane/src/stores/devices.ts:190-203`）。建表是例外，那时还没有行可以锁。
 - **一条语句完成整个决定。** 往返更少，但规则要写进 SQL，违反 [ADR-0003](0003-one-kernel-one-commit.md)。
 
 ## 代价
