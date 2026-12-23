@@ -16,8 +16,8 @@ use byok_runtime::{
 };
 use byok_wire::v9::Checked;
 use byok_wire::v9::common::{
-    HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
-    ReasoningEffort, ServiceTier, Uuid,
+    HarnessId, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
+    ProviderProfileRevision, ReasoningEffort, ServiceTier, Uuid,
 };
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, ModelId};
 use std::collections::BTreeMap;
@@ -110,6 +110,7 @@ fn built_in() -> Candidate {
         read_only: false,
         provider: true,
         provider_key: true,
+        images: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     };
     let lacks = None;
@@ -314,6 +315,43 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
             lasting(code),
             "{what}"
         );
+    }
+}
+
+/// A session keeps it, so it does not depend on the offer.
+#[tokio::test]
+async fn a_launch_says_whether_the_model_sees_images() {
+    let device = Device::new();
+    let name = ProviderProfileRef::new("seeing").unwrap();
+    let images = Capabilities::new(vec![ProviderModelCapability::ImageInput]).unwrap();
+    let seeing = device
+        .providers
+        .put(&name, provider(), &images, KeyChange::NotNeeded);
+    let seeing = seeing.unwrap().binding;
+    let runtimes = device.runtimes(vec![cli("cli", None), built_in()]);
+    let profile = |provider_profile: &ProviderProfileBinding| HarnessSelection::ByokProfile {
+        provider_profile: provider_profile.clone(),
+        model_id: None,
+    };
+    for (id, selection, sees) in [
+        ("cli", HarnessSelection::DeviceDefault {}, false),
+        ("built-in", profile(&device.profile), false),
+        ("built-in", profile(&seeing), true),
+    ] {
+        let target = Checked::new(of(id, selection)).unwrap();
+        let target = ExecutionTarget::Harness(target);
+        let plain = runtimes.choose(&target, launch(), false).await;
+        assert_eq!(plain.unwrap().launch.images, sees);
+        let images = Launch {
+            images: true,
+            ..launch()
+        };
+        let with_images = runtimes.choose(&target, images, false).await;
+        if sees {
+            assert!(with_images.unwrap().launch.images);
+        } else {
+            assert_eq!(why(with_images), lasting("bad_request"));
+        }
     }
 }
 

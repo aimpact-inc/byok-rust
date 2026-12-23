@@ -20,6 +20,7 @@ use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -52,6 +53,7 @@ impl Desk {
                 resume: can,
                 tool_gate: can,
                 read_only: can,
+                images: can,
                 instructions: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
@@ -69,7 +71,7 @@ impl Desk {
             place: Place {
                 home: "/home".into(),
                 reads: None,
-                scratch: "/scratch".into(),
+                scratch: directory.path().into(),
                 state: "/state".into(),
             },
             _directory: directory,
@@ -104,6 +106,7 @@ impl Desk {
                 "target": auto(),
                 "limits": { "maxDurationMs": 5000 },
                 "coordinator": true,
+                "images": [{ "blob": blob(TEXT.len())["blobRef"], "mediaType": "image/webp" }],
                 // A new session needs it.
                 "egressPolicy": {
                     "policyRevision": "default-v1",
@@ -212,6 +215,16 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert!(work.launch.read_only);
     assert_eq!(work.launch.cwd, desk.place.home);
     assert_eq!(work.launch.env.len(), 1);
+    assert!(work.launch.images);
+    // Nothing was fetched yet.
+    let address = json!({ "downloadUrl": "/content" }).to_string();
+    desk.host.state().forced = vec![(200, address), (200, TEXT.to_owned())];
+    let images = work.images.unwrap();
+    let files = images.files(images.of_prompt.as_ref()).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].parent(), Some(&*desk.place.scratch));
+    assert_eq!(files[0].extension().unwrap(), "webp");
+    assert_eq!(fs::read_to_string(&files[0]).unwrap(), TEXT);
     // The Host never said any.
     assert_eq!(work.launch.instructions, None);
 

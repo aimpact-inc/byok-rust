@@ -5,7 +5,7 @@
 //! same holds for the end. So no crash leaves a card that knows less than the other side, and the id
 //! of the card is the key that keeps the action from happening twice.
 
-use super::ear::News;
+use super::ear::{Item, News};
 use super::{Turns, backend, new_turn};
 use crate::channel;
 use crate::content::name;
@@ -18,7 +18,7 @@ use byok_host::http::Environment;
 use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{RowChange, RunStore};
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
@@ -96,7 +96,8 @@ impl Turns {
             let start = self.actions.start(tenant, request, rows, checks);
             let started = self.stops.unless_stopped(tenant, card, start).await;
             match started {
-                // After a stop `Actions::advance` finds out what became of it.
+                // After a stop `Actions::advance` finds out what became of it. Another call for the
+                // same card goes on.
                 None | Some(Ok(_)) => return Ok(()),
                 Some(Err(StartError::Store(error))) => {
                     let step = self.step(tenant, thread, card).await?;
@@ -171,7 +172,7 @@ impl Stops {
         }
     }
 
-    /// Drops the work when somebody stops it.
+    /// Drops the work when somebody stops it, or when this process does it already.
     async fn unless_stopped<T>(
         &self,
         tenant: &TenantId,
@@ -184,8 +185,12 @@ impl Stops {
                 self.0.all().remove(&self.1);
             }
         }
-        let forget = Forget(self, (tenant.clone(), card.clone()));
-        self.all().insert(forget.1.clone(), Stop::default());
+        let key = (tenant.clone(), card.clone());
+        match self.all().entry(key.clone()) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(free) => free.insert(Stop::default()),
+        };
+        let forget = Forget(self, key);
         let mut work = pin!(work);
         poll_fn(|context| {
             if let Some(stop) = self.all().get_mut(&forget.1) {
@@ -237,7 +242,8 @@ impl Asker for Cards {
         };
         let mut rows = end.rows;
         if end.is_late {
-            rows.push(News::with(&*self.store, tenant, &end.thread, card).await?);
+            let new = Some(Item::Card(card));
+            rows.extend(News::after(&*self.store, tenant, &end.thread, &[], new).await?);
         }
         Ok(rows)
     }

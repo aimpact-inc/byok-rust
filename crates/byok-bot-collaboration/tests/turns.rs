@@ -9,10 +9,11 @@ mod support;
 use async_trait::async_trait;
 use byok_bot_collaboration::content::{self, Model};
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{Call, Error, Find, Intent, PassOn, Request};
+use byok_bot_collaboration::store::{Bots, Call, Error, Find, Intent, PassOn, Request};
 use byok_bot_collaboration::turns::{
     Approved, Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
+use byok_bot_collaboration::views::{UNCLEAR_MS, Views};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::{
     self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
@@ -29,6 +30,7 @@ use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::future::pending;
 use std::pin::Pin;
+use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::NoBlobs;
@@ -60,6 +62,8 @@ struct Settings {
     is_down: bool,
     device_limit: usize,
     model: &'static str,
+    /// What the owner wrote about the model.
+    note: Option<&'static str>,
     /// The account that the actions can use.
     account: Option<&'static str>,
 }
@@ -109,7 +113,7 @@ impl Product for Fixed {
         Ok(Choice {
             models: vec![Model {
                 id: "fast".into(),
-                note: None,
+                note: self.0.lock().unwrap().note.map(Into::into),
             }],
             accounts: vec![content::Account {
                 action: SEND.into(),
@@ -281,6 +285,7 @@ impl Stage {
             is_down: false,
             device_limit: 16,
             model: "model",
+            note: None,
             account: Some("a"),
         };
         let stage = Self {
@@ -389,21 +394,30 @@ impl Stage {
                 let offer = offer.unwrap().unwrap();
                 offers.push(Offered { attempt, offer });
             } else if let (Mail::Row { .. }, Some(outcome)) = (delivery.mail, self.takes) {
-                self.answer(outcome).await;
+                for bot in ["bot", "other"] {
+                    let home = self.home(bot).await;
+                    if home.is_some_and(|home| home.waits_since().is_some()) {
+                        self.answer(bot, outcome).await;
+                    }
+                }
                 answered = true;
             }
         }
         (offers, answered)
     }
 
-    async fn introduction(&self) -> Home {
-        let agent = AgentId::new("bot").unwrap();
+    async fn home(&self, bot: &str) -> Option<Home> {
+        let agent = AgentId::new(bot).unwrap();
         let home = Home::load(&*self.store(), &tenant(), &device(), &agent).await;
-        home.unwrap().unwrap().0
+        home.unwrap().map(|(home, _)| home)
     }
 
-    async fn answer(&self, outcome: HomeProjectionOutcome) {
-        let said = support::answer(&self.introduction().await, &tenant(), outcome);
+    async fn introduction(&self) -> Home {
+        self.home("bot").await.unwrap()
+    }
+
+    async fn answer(&self, bot: &str, outcome: HomeProjectionOutcome) {
+        let said = support::answer(&self.home(bot).await.unwrap(), &tenant(), outcome);
         let (host, tenant, device) = (self.host(), tenant(), device());
         let taken = host.runs().take_home(&tenant, &device, &said, self.now);
         taken.await.unwrap().unwrap();
@@ -475,7 +489,10 @@ impl Stage {
     /// The newest first.
     async fn texts(&self) -> Vec<String> {
         let host = self.host();
-        let answers = host.answers(&tenant(), &main_thread(), 99).await.unwrap();
+        let answers = host
+            .answers(&tenant(), &owner(), &main_thread(), 99)
+            .await
+            .unwrap();
         answers.into_iter().map(|answer| answer.text).collect()
     }
 }
@@ -530,7 +547,9 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
         .await;
 
     let work = stage.offer().await;
-    let answers = stage.host().answers(&tenant(), &main_thread(), 9).await;
+    let main = main_thread();
+    let host = stage.host();
+    let answers = host.answers(&tenant(), &owner(), &main, 9).await;
     assert_eq!(answers.unwrap()[0].threads.len(), 1);
     let access = work.offer.terms().home_access;
     assert_eq!(access, Some(HomeAccess::MemoryReader));
@@ -566,7 +585,8 @@ async fn a_message_that_joins_a_turn_while_it_starts_reaches_the_agent() {
         authority: Authority::Owner,
     });
     let host = stage.host();
-    host.bots().execute(&tenant(), &planned, 2).await.unwrap();
+    let bots = Bots::new(host.runs().clone());
+    bots.execute(&tenant(), &planned, 2).await.unwrap();
     let turn = stage.say("two").await;
     let (host, now) = (stage.host(), stage.now);
     let joins = async move {
@@ -597,6 +617,31 @@ async fn a_lost_session_starts_again_with_what_it_knew() {
     ] {
         starts_again(said).await;
     }
+}
+
+#[tokio::test]
+async fn a_new_session_in_place_of_a_lost_one_was_told_what_it_was_told() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    stage.complete(&first, "answer one", "s1", None).await;
+    stage.say("two").await;
+    let resumed = stage.offer().await;
+    stage.settings.lock().unwrap().note = Some("slow today");
+    let report = Report::Declined {
+        reason: "gone".into(),
+        retryable: false,
+    };
+    let said = json!({"reason": "gone", "code": "reader_session_unavailable", "retryable": false});
+    let kind = MessageType::TaskDecline;
+    stage.settle(&resumed, report, kind, said).await;
+    let again = stage.offer().await;
+    assert!(again.text().contains("slow today"));
+    stage.complete(&again, "answer two", "s2", None).await;
+    stage.settings.lock().unwrap().note = None;
+    stage.say("three").await;
+    let third = stage.offer().await;
+    assert!(third.text().contains("# State of the Host"));
 }
 
 async fn starts_again(said: Value) {
@@ -646,7 +691,7 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
     };
     assert!(is_blocked(&stage).await);
     // An answer that comes late still starts the turn.
-    stage.answer(HomeProjectionOutcome::Applied).await;
+    stage.answer("bot", HomeProjectionOutcome::Applied).await;
     let first = stage.offer().await;
     let named = |offer: &Offered| {
         let agent = &offer.offer.terms().agent_ref;
@@ -662,7 +707,7 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
         name: "Ada".into(),
         instructions: "Be long.".into(),
     };
-    let described = stage.host().describe(&tenant(), &profile).await;
+    let described = stage.host().describe(&tenant(), &owner(), &profile).await;
     described.unwrap();
     stage.takes = Some(HomeProjectionOutcome::Stale);
     stage.say("two").await;
@@ -901,6 +946,101 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
+    let host = stage.host();
+    let read = host.answers(&tenant(), &other, &main_thread(), 9).await;
+    assert!(matches!(read, Err(Error::Refused(Refusal::NotTheOwner))));
+}
+
+impl Stage {
+    /// Another Bot of another owner, on the same device.
+    async fn other(&self) -> (PersonId, ThreadId) {
+        let (other, main) = (PersonId::new("other").unwrap(), ThreadId::new("main 2"));
+        let (main, title) = (main.unwrap(), Title::new("Main").unwrap());
+        let profile = Profile {
+            bot: BotId::new("other").unwrap(),
+            owner: other.clone(),
+            name: "Bob".into(),
+            instructions: String::new(),
+        };
+        let (host, tenant) = (self.host(), tenant());
+        let made = host.create(&tenant, &profile, main.clone(), title, 1);
+        made.await.unwrap();
+        (other, main)
+    }
+}
+
+#[tokio::test]
+async fn a_worker_without_a_slot_does_not_hold_up_a_main_thread() {
+    let mut stage = Stage::new().await;
+    stage.settings.lock().unwrap().device_limit = 2;
+    stage.say("one").await;
+    let main = stage.offer().await;
+    let open = |id: &str| json!({"localId": id, "title": id, "request": id, "provider": "fast", "reason": "x"});
+    let open = json!({"open_thread": [open("a"), open("b")]});
+    stage.complete(&main, "ok", "s", Some(open)).await;
+    let worker = stage.offer().await;
+    // Its request has the same key as the first one of the other owner.
+    let (other, thread) = stage.other().await;
+    let two = said(thread, "m1", "two");
+    let reply = stage
+        .host()
+        .say(
+            &tenant(),
+            &other,
+            Said {
+                new: TurnId::new("two").unwrap(),
+                ..two
+            },
+            stage.now,
+        )
+        .await;
+    assert_eq!(reply.unwrap(), Reply::Turn(TurnId::new("two").unwrap()));
+    let busy = stage.offer().await;
+    stage.say("three").await;
+    assert!(stage.offers().await.is_empty());
+
+    // The other worker waits longer, and the free place is not for workers.
+    stage.complete(&worker, "done", "s1", None).await;
+    let next = stage.offer().await;
+    assert!(next.text().ends_with("three"), "{}", next.text());
+    stage.complete(&next, "good", "s", None).await;
+    assert!(stage.offers().await.is_empty());
+    stage.complete(&busy, "good", "s3", None).await;
+    assert_ne!(stage.offer().await.text(), worker.text());
+}
+
+#[tokio::test]
+async fn a_refusal_is_told_until_a_turn_has_read_it() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let offer = stage.offer().await;
+    let unfit = json!({"message_thread": [{"threadId": "nothing", "text": "x"}]});
+    stage.complete(&offer, "ok", "s", Some(unfit)).await;
+    for is_told in [true, true, false] {
+        stage.say("and?").await;
+        let offer = stage.offer().await;
+        let text = offer.text();
+        assert_eq!(
+            text.contains("# What the Host did not do"),
+            is_told,
+            "{text}"
+        );
+        if stage.messages == 2 {
+            stage.claim(&offer).await;
+            let report = Report::Failed {
+                reason: "x".into(),
+                retryable: false,
+            };
+            let said = json!({
+                "executor": {"id": "codex"}, "reason": "x", "retryable": false,
+                "failure": {"class": "overloaded"},
+            });
+            let kind = MessageType::TaskFail;
+            stage.settle(&offer, report, kind, said).await;
+        } else {
+            stage.complete(&offer, "good", "s", None).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1051,10 +1191,24 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
         stopped.unwrap();
         assert!(host.advance(stage.now).await.unwrap().failed.is_empty());
     };
-    let (acted, ()) = tokio::join!(host.act(&approved[0]), stop);
+    // The product can give the card to two tasks.
+    let (acted, twice, ()) = tokio::join!(host.act(&approved[0]), host.act(&approved[0]), stop);
     acted.unwrap();
+    twice.unwrap();
     let ended = stage.ended(&card).await;
     assert!(matches!(ended, Some(ActionOutcome::Unknown { .. })));
+    let views = Views::new(stage.store());
+    let unclear = async |now| {
+        let (tenant, owner, bot) = (tenant(), owner(), BotId::new("bot").unwrap());
+        let page = views.unclear(&tenant, &owner, &bot, now, None, 9).await;
+        let bots = views.bots(&tenant, &owner, now, None, 9).await.unwrap();
+        let ids = page.unwrap().items.into_iter().map(|shown| shown.card.id);
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(bots.items[0].needs_you, !ids.is_empty());
+        ids
+    };
+    assert_eq!(unclear(stage.now).await, slice::from_ref(&card.id));
+    assert_eq!(unclear(stage.now + UNCLEAR_MS + 1).await, []);
     let next = stage.offer().await;
     assert!(next.text().contains("it may have happened"));
 
@@ -1066,6 +1220,7 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
         panic!()
     };
     assert!(matches!(later, Later::Learned { .. }));
+    assert_eq!(unclear(stage.now).await, []);
     stage.complete(&next, "I wait", "s2", None).await;
     assert!(stage.offers().await.is_empty());
 
@@ -1116,9 +1271,16 @@ async fn an_action_without_its_account_waits_and_starts_when_the_account_is_back
     stage.decide(&owner(), &card).await.unwrap();
     stage.settings.lock().unwrap().account = None;
     let approved = stage.advance().await;
+    let said = said(card.about.thread.clone(), "w", "and?");
+    let reply = stage.host().say(&tenant(), &owner(), said, stage.now).await;
+    reply.unwrap();
     let failed = stage.host().act(&approved[0]).await;
     assert!(matches!(failed, Err(Error::Action(_))), "{failed:?}");
-    assert_eq!(stage.advance().await, []);
+    // The owner does not wait for the account.
+    stage.advance().await;
+    let next = stage.read().await.0.remove(0);
+    assert!(next.text().ends_with("and?"));
+    stage.complete(&next, "I wait", "s2", None).await;
     stage.settings.lock().unwrap().account = Some("a");
     stage.now += 11 * 60_000;
     let approved = stage.advance().await;

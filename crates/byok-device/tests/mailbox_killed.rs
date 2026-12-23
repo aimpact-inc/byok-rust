@@ -391,6 +391,7 @@ struct World {
 impl Workspaces for World {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         Ok(Work {
+            images: None,
             runtime: Arc::new(ScriptedRuntime::new(Descriptor {
                 tool_gate: true,
                 mcp_servers: true,
@@ -510,6 +511,7 @@ impl Receiver for Device {
                         message: envelope.id().into(),
                         sealed: false,
                         text: "left".into(),
+                        images: None,
                     };
                     self.executions.steer(&attempt(), steer).await
                 }

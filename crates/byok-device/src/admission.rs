@@ -1,7 +1,8 @@
 //! Joins what an offer asks for with what this device can run.
 
-use crate::blobs::{BlobError, Blobs};
+use crate::blobs::{BlobError, Blobs, Download as _};
 use crate::executions::{Declined, Refusal, Work};
+use crate::images::Images;
 use crate::profiles::Profiles;
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
@@ -132,6 +133,7 @@ impl Admission for TaskAdmission {
             time_limit,
             is_reader: _,
             coordinator,
+            images,
             result,
             toolsets,
             message,
@@ -143,6 +145,7 @@ impl Admission for TaskAdmission {
         launch.instructions = brief.instructions.take();
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
+        launch.images = images.is_some();
         if tools.is_some() || result.is_some() || message.is_some() {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.
@@ -177,10 +180,14 @@ impl Admission for TaskAdmission {
         let runtime = brief.bind(&offer.attempt, chosen.runtime, resume.as_ref());
         Ok(Work {
             runtime: runtime.await?,
-            launch: chosen.launch,
             prompt,
             host_approves: self.host_approves,
             time_limit,
+            images: chosen
+                .launch
+                .images
+                .then(|| Images::new(images, Arc::new(self.blobs.clone()), place.scratch.clone())),
+            launch: chosen.launch,
             result,
             tools,
             message,

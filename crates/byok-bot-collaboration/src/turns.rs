@@ -21,7 +21,9 @@ use crate::rules::{
     Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
 use crate::store::rows::{Record as _, change};
-use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started, agent};
+use crate::store::{
+    Bots, Call, Error, Find, Intent, PassOn, Reader, Request, Start, Started, agent,
+};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
 use async_trait::async_trait;
@@ -230,7 +232,7 @@ impl Turns {
         &self.runs
     }
 
-    pub fn bots(&self) -> &Bots {
+    pub fn bots(&self) -> &Reader {
         &self.bots
     }
 
@@ -259,7 +261,7 @@ impl Turns {
             }
         }
         let bot = profile.bot.clone();
-        let key = format!("create/{bot}");
+        let key = format!("host/create/{bot}");
         let request = Request {
             digest: key.clone(),
             key,
@@ -273,11 +275,16 @@ impl Turns {
     }
 
     /// Gives a Bot another name or other instructions. The next turn of each thread waits until the
-    /// device has them, and starts a new session. The owner of a Bot never changes.
-    pub async fn describe(&self, tenant: &TenantId, profile: &Profile) -> Result<(), Error> {
+    /// device has them, and starts a new session. Only its owner can do it, and he stays the owner.
+    pub async fn describe(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        profile: &Profile,
+    ) -> Result<(), Error> {
         let store = self.runs.store();
         let (found, revision) = ear::load::<Profile>(store, tenant, profile.bot.as_str()).await?;
-        if found.ok_or(Error::NotFound)?.owner != profile.owner {
+        if [&found.ok_or(Error::NotFound)?.owner, &profile.owner] != [by; 2] {
             return Err(Refusal::NotTheOwner.into());
         }
         write_rows(store, tenant, Vec::new(), vec![change(profile, revision)?]).await?;
@@ -316,7 +323,8 @@ impl Turns {
     }
 
     /// Carries out a command of `by`, whom the Host has verified. Only the owner of a Bot has a say
-    /// in it, and what belongs to the Host is refused for everybody.
+    /// in it, and what belongs to the Host is refused for everybody. The key of a [`Request`] is his:
+    /// the same key of another person is another request.
     pub async fn command(
         &self,
         tenant: &TenantId,
@@ -340,6 +348,9 @@ impl Turns {
             return Err(Refusal::NotTheOwner.into());
         }
         let mut call = call.clone();
+        if let Some(request) = &mut call.request {
+            request.key = format!("person/{:?}/{}", by.as_str(), request.key);
+        }
         if let Intent::Forward { what, .. } = &mut call.intent {
             *what = self.passed_on(tenant, by, what).await?;
         }
@@ -447,14 +458,20 @@ impl Turns {
         })
     }
 
-    /// What was answered in a thread, the newest first.
+    /// What was answered in a thread, the newest first, for `by`, whom the Host has verified.
     pub async fn answers(
         &self,
         tenant: &TenantId,
+        by: &PersonId,
         thread: &ThreadId,
         limit: u32,
-    ) -> Result<Vec<Answer>, StoreError> {
-        ear::answers(self.runs.store(), tenant, thread, limit).await
+    ) -> Result<Vec<Answer>, Error> {
+        let found = self.bots.thread(tenant, thread).await?;
+        let bot = found.ok_or(Error::NotFound)?.bot().clone();
+        if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
+            return Err(Refusal::NotTheOwner.into());
+        }
+        Ok(ear::answers(self.runs.store(), tenant, thread, limit).await?)
     }
 
     /// The first time at which [`Self::advance`] has something to do. It can lie in the past.
@@ -628,6 +645,7 @@ impl Turns {
                 let tenant = &room.row.tenant;
                 let mut last = None;
                 let mut is_used = true;
+                let mut is_full = false;
                 'room: loop {
                     let page = self.bots.waiting(&room, last.as_ref(), PAGE).await?;
                     last = page.last().cloned();
@@ -635,11 +653,19 @@ impl Turns {
                         break;
                     }
                     for (_, thread) in page {
+                        // One place is kept for main threads.
+                        if is_full && !self.is_main(tenant, &thread).await? {
+                            continue;
+                        }
                         match self.start(tenant, &thread, now).await {
-                            // The device or the Bot is full again. A thread that waits for the
-                            // home is the only one of its Bot that does.
-                            Ok(Some(Full::Device | Full::Bot)) => break 'room,
-                            Ok(Some(Full::Home) | None) => {}
+                            Ok(Waits::For(full)) if room.is_of(&full) => {
+                                if is_full {
+                                    break 'room;
+                                }
+                                is_full = true;
+                            }
+                            // Who waits for something else says nothing about the others here.
+                            Ok(Waits::For(_) | Waits::ForDevice | Waits::No) => {}
                             Err(error) => {
                                 is_used = false;
                                 failed.push(Trouble {
@@ -759,10 +785,12 @@ impl Turns {
                 look_again(later);
             }
         }
+        let mut waits = Waits::No;
         if thread.next().is_some_and(|next| next.block.is_none()) {
-            self.start(tenant, &id, now).await?;
+            waits = self.start(tenant, &id, now).await?;
         }
-        if let Some(at) = again {
+        // A thread that waits is due again by itself, and would lose its place.
+        if let (Some(at), Waits::No) = (again, waits) {
             self.bots.postpone(tenant, &id, now, at).await?;
         }
         Ok(())
@@ -785,20 +813,20 @@ impl Turns {
         Ok(())
     }
 
-    /// Starts the next turn of a thread, or lets it wait or blocks it. Says for what it waits.
-    async fn start(
-        &self,
-        tenant: &TenantId,
-        id: &ThreadId,
-        now: u64,
-    ) -> Result<Option<Full>, Error> {
+    async fn is_main(&self, tenant: &TenantId, thread: &ThreadId) -> Result<bool, StoreError> {
+        let thread = self.bots.thread(tenant, thread).await?;
+        Ok(thread.is_some_and(|thread| thread.is_main()))
+    }
+
+    /// Starts the next turn of a thread, or lets it wait or blocks it.
+    async fn start(&self, tenant: &TenantId, id: &ThreadId, now: u64) -> Result<Waits, Error> {
         for _ in 0..MAX_OUTDATED {
             match self.try_start(tenant, id, now).await {
                 // The settings of the product changed, so it has to say again where the turn runs.
                 Err(Error::Outdated) => {}
                 // Somebody else changed the thread. What is left to do is still due.
                 Err(Error::Refused(Refusal::ThreadBusy | Refusal::NothingToStart)) => {
-                    return Ok(None);
+                    return Ok(Waits::No);
                 }
                 done => return done,
             }
@@ -806,17 +834,12 @@ impl Turns {
         Err(Error::Outdated)
     }
 
-    async fn try_start(
-        &self,
-        tenant: &TenantId,
-        id: &ThreadId,
-        now: u64,
-    ) -> Result<Option<Full>, Error> {
+    async fn try_start(&self, tenant: &TenantId, id: &ThreadId, now: u64) -> Result<Waits, Error> {
         let store = self.runs.store();
         let thread = self.bots.thread(tenant, id).await?;
         let thread = thread.ok_or(Error::NotFound)?;
         let Some(next) = thread.next() else {
-            return Ok(None);
+            return Ok(Waits::No);
         };
         let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
         let (Some(turn), Some(turn_revision)) = (turn, revision) else {
@@ -834,7 +857,7 @@ impl Turns {
                 ..Call::of_host(intent)
             };
             self.bots.execute(tenant, &call, now).await?;
-            Ok(None)
+            Ok(Waits::No)
         };
         let Some(request) = context
             .request
@@ -867,7 +890,7 @@ impl Turns {
                 basis.push(is_the_newest);
                 home
             }
-            Introduced::Waits => return Ok(None),
+            Introduced::Waits => return Ok(Waits::ForDevice),
             Introduced::Never(reason) => return block(reason, basis).await,
         };
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
@@ -923,10 +946,18 @@ impl Turns {
             return block(reason, start.basis).await;
         }
         match started? {
-            Started::Waits(full) => Ok(Some(full)),
-            Started::Run | Started::Nothing => Ok(None),
+            Started::Waits(full) => Ok(Waits::For(full)),
+            Started::Run | Started::Nothing => Ok(Waits::No),
         }
     }
+}
+
+/// For what a turn waits after its start was tried.
+enum Waits {
+    For(Full),
+    /// It does not have the introduction of the Bot yet.
+    ForDevice,
+    No,
 }
 
 /// Whether a device has the introduction of a Bot.
@@ -978,7 +1009,7 @@ impl Turns {
         }
         let waits = self
             .bots
-            .wait_for(tenant, thread.id(), (&home, check), until);
+            .wait_for(tenant, thread.id(), (&home, check), until, now);
         waits.await?;
         Ok(Introduced::Waits)
     }

@@ -11,7 +11,7 @@ use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
 };
-use byok_bot_collaboration::store::Request;
+use byok_bot_collaboration::store::{Bots, Request};
 use byok_bot_collaboration::turns::{
     Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
@@ -228,7 +228,7 @@ impl Stage {
     }
 
     pub fn routines(&self) -> Routines {
-        Routines::new(self.host().bots().clone())
+        Routines::new(Bots::new(self.host().runs().clone()))
     }
 
     /// The owner writes in the main thread.

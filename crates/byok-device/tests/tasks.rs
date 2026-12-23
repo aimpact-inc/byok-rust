@@ -4,13 +4,14 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::blobs::{BlobError, Upload};
+use byok_device::blobs::{BlobError, Download, Upload};
 use byok_device::connection::Speaker;
 use byok_device::executions::{
     Declined, Executions, MESSAGE_REFUSED, RESULT_NOT_SUBMITTED, Refusal, Work,
 };
 use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
+use byok_device::images::Images;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
@@ -36,7 +37,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -176,8 +177,12 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
+        if !images.is_empty() {
+            sender.send(say(&seen(&images))).await.unwrap();
+            return Ok(());
+        }
         let mut events = self.agent.events.clone();
         if text == WAIT {
             return Ok(());
@@ -237,7 +242,12 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
+    async fn steer(&self, UserInput { images, .. }: UserInput) -> Result<(), ControlError> {
+        if !images.is_empty() {
+            let sender = self.events.lock().unwrap().clone().unwrap();
+            sender.send(say(&seen(&images))).await.unwrap();
+            sender.send(end()).await.unwrap();
+        }
         Ok(())
     }
 
@@ -252,6 +262,33 @@ impl Control for Playing {
             fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
         }
         Ok(())
+    }
+}
+
+/// What an agent finds when it opens the images.
+fn seen(images: &[PathBuf]) -> String {
+    let of_one = |path: &PathBuf| {
+        let content = fs::read_to_string(path).unwrap();
+        let extension = path.extension().unwrap().display();
+        format!("{content}.{extension} ")
+    };
+    images.iter().map(of_one).collect()
+}
+
+/// The images of the Host. The name of one says what comes of it.
+#[derive(Debug, Default)]
+struct Album(AtomicU32);
+
+#[async_trait]
+impl Download for Album {
+    async fn fetch(&self, blob: &BlobRef, _most: usize) -> Result<Vec<u8>, BlobError> {
+        let tries = self.0.fetch_add(1, SeqCst);
+        match &*blob.blob_id {
+            "exchanged" => Err(BlobError::Mismatch),
+            "late" if tries > 5 => Ok(b"late".into()),
+            "late" | "never" => Err(BlobError::Unavailable("no answer".into())),
+            name => Ok(name.into()),
+        }
     }
 }
 
@@ -284,6 +321,11 @@ impl Admission for Admit {
         let mut launch = place.launch(BTreeMap::new());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.resume = assignment.resume;
+        let of_prompt = assignment.images;
+        let images = of_prompt.is_some().then(|| {
+            let album = Arc::<Album>::default();
+            Images::new(of_prompt, album, place.scratch.clone())
+        });
         launch.read_only = assignment.coordinator;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
@@ -293,6 +335,7 @@ impl Admission for Admit {
                     .iter()
                     .any(|begin| prompt.starts_with(begin)),
             prompt,
+            images,
             time_limit: assignment.time_limit,
             result: assignment.result,
             tools: None,
@@ -876,10 +919,6 @@ async fn a_cancellation_ends_the_task_even_when_its_reason_cannot_be_read() {
 
 #[tokio::test(start_paused = true)]
 async fn what_this_device_cannot_do_is_declined_with_a_code() {
-    let blob = json!({
-        "blobId": "b", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
-        "contentType": "image/png",
-    });
     let sealing = |categories: &[&str]| {
         json!({
             "scopeId": id(1), "epoch": 1, "categories": categories,
@@ -893,10 +932,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     });
     let missing = "offer_capability_missing";
     for (changes, code) in [
-        (
-            json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
-            missing,
-        ),
         (
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
@@ -956,6 +991,63 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         }
         assert_eq!(device.host.names(), ["task.decline"]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn images_reach_the_agent_or_the_host_learns_why_not() {
+    let images = |names: &[&str]| -> Value {
+        let image = |name: &&str| {
+            let blob = json!({
+                "blobId": name, "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
+                "contentType": "image/jpeg",
+            });
+            json!({ "blob": blob, "mediaType": "image/jpeg" })
+        };
+        names.iter().map(image).collect()
+    };
+    let start = async |names: &[&str]| {
+        let device = Device::start(vec![]).await;
+        let mut offer = offer("look");
+        offer["images"] = images(names);
+        device.host.send("task.offer", &offer);
+        device
+    };
+    for (name, class, retryable) in [
+        ("exchanged", "invalid_request", false),
+        ("never", "unknown", true),
+    ] {
+        let device = start(&["one", name]).await;
+        let fail = device.host.until("task.fail", 1).await.remove(0);
+        assert_eq!(fail["failure"]["class"], class, "{fail}");
+        assert_eq!(fail["retryable"], retryable);
+        assert!(!device.host.names().contains(&"task.started".to_owned()));
+    }
+
+    let device = start(&["one", "two"]).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    assert_eq!(
+        host.received("task.claim")[0]["capabilities"]["images"],
+        true
+    );
+    let steer = |name: &str| json!({ "text": "and this", "images": images(&[name]) });
+    host.send("task.steer", &steer("exchanged"));
+    let refused = host.until("task.steer_refused", 1).await;
+    assert_eq!(refused[0]["reason"], "invalid_request");
+    host.send("task.steer", &steer("late"));
+    let complete = host.until("task.complete", 1).await.remove(0);
+    assert_eq!(complete["summary"], "one.jpg two.jpg late.jpg ");
+
+    let device = start(&["one"]).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    host.send("task.steer", &steer("never"));
+    sleep(Duration::from_secs(60)).await;
+    assert!(host.received("task.steer_refused").is_empty());
+    host.send("task.cancel", &json!({}));
+    host.until("task.cancelled", 1).await;
+    let refused = host.until("task.steer_refused", 1).await;
+    assert_eq!(refused[0]["reason"], "task_not_active");
 }
 
 /// In real time, because the agent calls its tool over a socket. The Host decides about every tool,
@@ -1078,6 +1170,8 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     });
     let images = json!([{ "blob": blob, "mediaType": "image/png" }]);
     host.send("task.steer", &json!({ "text": "look", "images": images }));
+    // The session refuses this one and the receiver the next, so nothing orders the two.
+    host.until("task.steer_refused", 1).await;
     host.send("task.steer", &json!({ "text": 7 }));
     let refused = host.until("task.steer_refused", 2).await;
     let expected = [(2, "steer_unsupported"), (3, "invalid_request")];
