@@ -1,7 +1,9 @@
 //! One installation of a product on a machine.
 
 pub mod admission;
+pub mod blobs;
 pub mod connection;
+pub mod environment;
 pub mod executions;
 pub mod gateway;
 pub mod home;
@@ -11,6 +13,7 @@ pub mod mailbox;
 pub mod providers;
 pub mod restart;
 pub mod runtimes;
+pub mod sealed;
 pub mod tasks;
 pub mod worker;
 pub mod workspaces;
