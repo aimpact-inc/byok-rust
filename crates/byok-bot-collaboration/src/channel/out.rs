@@ -358,6 +358,9 @@ pub fn send_action(store: Arc<dyn RunStore>, channel: Arc<dyn Channel>) -> Box<d
     Box::new(Attempts { store, channel })
 }
 
+/// The index of what the owner can send again, by the time from which he can, the newest first.
+pub const UNDELIVERED: &str = "undelivered";
+
 impl Record for Delivery {
     const AREA: &'static str = "bot.delivery";
 
@@ -375,6 +378,10 @@ impl Record for Delivery {
         let mut places = vec![place("bot", self.bot.to_string(), newest_first)];
         if self.is_open() {
             places.push(place("open", self.route.to_string(), self.created_at));
+        }
+        if let Some(from) = self.can_be_replaced_from() {
+            let newest_first = NEWEST_FIRST.saturating_sub(from);
+            places.push(place(UNDELIVERED, self.bot.to_string(), newest_first));
         }
         places
     }

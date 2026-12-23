@@ -10,14 +10,17 @@ mod support;
 
 use byok_bot_collaboration::routine::New;
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{Call, Error, Intent, Request};
+use byok_bot_collaboration::store::{Bots, Call, Error, Intent, Request};
 use byok_bot_collaboration::turns::Said;
-use byok_bot_collaboration::views::{Known, Located, Page, TurnView, Views, WORDS_MAX, Which};
+use byok_bot_collaboration::views::{
+    Known, Listed, Located, Page, TurnView, Views, WORDS_MAX, Which,
+};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
 use byok_store::testing::{Meter, Work as Cost};
 use serde_json::json;
 use stage::{Stage, bot, main_thread, owner, tenant};
+use std::slice;
 
 const NOW: u64 = 1_767_225_600_000;
 
@@ -29,6 +32,10 @@ fn turn(name: &str) -> TurnId {
     TurnId::new(name).unwrap()
 }
 
+fn stranger() -> PersonId {
+    PersonId::new("other").unwrap()
+}
+
 fn views(stage: &Stage) -> Views {
     Views::new(stage.store())
 }
@@ -38,6 +45,19 @@ async fn command(stage: &Stage, intent: Intent) {
     let call = Call::of_host(intent);
     let done = host.command(&tenant, &owner(), &call, stage.now()).await;
     done.unwrap();
+}
+
+async fn routine(stage: &Stage, name: &str) {
+    let schedule = json!({"minute": 0, "hour": 12, "tz": "UTC"});
+    let new = New {
+        id: id(name),
+        bot: bot(),
+        schedule: serde_json::from_value::<Schedule>(schedule).unwrap(),
+        prompt: Prompt::new("Report").unwrap(),
+    };
+    let (routines, now) = (stage.routines(), stage.now());
+    let made = routines.create(&tenant(), &owner(), &new, now).await;
+    made.unwrap();
 }
 
 async fn open(stage: &Stage, name: &str) {
@@ -93,16 +113,8 @@ async fn talk(stage: &mut Stage, thread: &ThreadId, name: &str, answer: &str) {
 #[tokio::test]
 async fn a_list_shows_what_moved_last_first() {
     let mut stage = Stage::new(NOW).await;
-    let schedule = json!({"minute": 0, "hour": 12, "tz": "UTC"});
-    let routine = New {
-        id: id("routine"),
-        bot: bot(),
-        schedule: serde_json::from_value::<Schedule>(schedule).unwrap(),
-        prompt: Prompt::new("Report").unwrap(),
-    };
-    let (routines, tenant, owner) = (stage.routines(), tenant(), owner());
-    let made = routines.create(&tenant, &owner, &routine, stage.now());
-    made.await.unwrap();
+    let (tenant, owner) = (tenant(), owner());
+    routine(&stage, "routine").await;
     stage.pass(1);
     for name in ["closed", "answered", "quiet"] {
         open(&stage, name).await;
@@ -114,7 +126,7 @@ async fn a_list_shows_what_moved_last_first() {
     say(&stage, &main_thread(), "m2").await;
 
     let views = views(&stage);
-    let bots = views.bots(&tenant, &owner, None, 9).await.unwrap();
+    let bots = views.bots(&tenant, &owner, NOW, None, 9).await.unwrap();
     assert_eq!((bots.items.len(), bots.next), (1, None));
     let shown = &bots.items[0];
     assert_eq!(shown.profile.name, "Ada");
@@ -125,16 +137,29 @@ async fn a_list_shows_what_moved_last_first() {
     assert_eq!((&latest.turn.id, &latest.end), (&turn("m2"), &None));
     assert!(shown.has_work && !shown.needs_you);
 
-    let first = views.threads(&tenant, &owner, &bot(), None, 2).await;
+    let first = views
+        .threads(&tenant, &owner, (&bot(), Listed::All), None, 2)
+        .await;
     let first = first.unwrap();
     let after = first.next.as_ref();
-    let rest = views.threads(&tenant, &owner, &bot(), after, 2).await;
+    let rest = views
+        .threads(&tenant, &owner, (&bot(), Listed::All), after, 2)
+        .await;
     let rest = rest.unwrap();
     assert_eq!(rest.next, None);
     let mut seen = Vec::new();
     for shown in first.items.into_iter().chain(rest.items) {
         seen.push((shown.thread.id().to_string(), shown.status, shown.words));
     }
+    let listed = (&bot(), Listed::Unseen);
+    let unseen = views.threads(&tenant, &owner, listed, None, 9).await;
+    let unseen = unseen.unwrap().items;
+    assert_eq!((unseen.len(), unseen[0].thread.id()), (1, &id("answered")));
+    assert!(shown.has_results);
+    let routines = views.routines(&tenant, &owner, &bot(), None, 9).await;
+    let shown = &routines.unwrap().items[0];
+    assert_eq!(shown.routine.id, id("routine"));
+    assert!(matches!(shown.thread.status, Status::Idle(_)));
     let noon = NOW + 12 * 60 * 60 * 1000;
     let expected = [
         // It closed in the millisecond in which the answer came, so its name decides.
@@ -189,7 +214,7 @@ async fn a_bot_that_needs_its_owner_says_so() {
     stage.claim(&work).await;
     let question = json!({"ask_user": {"question": "Which one?", "answerKind": "text"}});
     stage.complete_with(&work, "", question).await;
-    let bots = views.bots(&tenant, &owner, None, 9).await.unwrap();
+    let bots = views.bots(&tenant, &owner, NOW, None, 9).await.unwrap();
     let shown = &bots.items[0];
     assert!(shown.needs_you && !shown.has_work);
     let status = &shown.main.status;
@@ -197,6 +222,100 @@ async fn a_bot_that_needs_its_owner_says_so() {
     assert!(asks, "{status:?}");
     let attempt = views.attempt(&tenant, &owner, &main_thread()).await;
     assert_eq!(attempt.unwrap(), None);
+    let listed = (&bot(), Listed::NeedsYou);
+    let threads = views.threads(&tenant, &owner, listed, None, 9).await;
+    assert_eq!(threads.unwrap().items, slice::from_ref(&shown.main));
+    let latest = shown.latest.as_ref().unwrap();
+    assert_eq!(latest.questions[0].question.text, "Which one?");
+    assert_eq!((&latest.questions[0].end, latest.cards.len()), (&None, 0));
+}
+
+/// Work of a Bot by itself, which wants to open a thread.
+async fn wants_a_thread(stage: &mut Stage, name: &str) {
+    let intent = Intent::Trigger {
+        thread: main_thread(),
+        new: turn(name),
+        request: "It is time.".into(),
+        authority: Authority::Owner,
+    };
+    // The Host does this itself.
+    let bots = Bots::new(stage.host().runs().clone());
+    let call = Call::of_host(intent);
+    let done = bots.execute(&tenant(), &call, stage.now()).await;
+    done.unwrap();
+    let work = stage.work().await.remove(0);
+    stage.claim(&work).await;
+    let document = json!({"open_thread": [{
+        "localId": "a", "title": "Work", "request": "do it", "provider": "fast", "reason": "fast",
+    }]});
+    stage.complete_with(&work, "", document).await;
+}
+
+async fn set_mode(stage: &Stage, mode: Mode) {
+    command(stage, Intent::SetMode { bot: bot(), mode }).await;
+}
+
+#[tokio::test]
+async fn what_an_observing_bot_would_have_done_is_listed() {
+    let mut stage = Stage::new(NOW).await;
+    set_mode(&stage, Mode::Observe).await;
+    for name in ["one", "two"] {
+        wants_a_thread(&mut stage, name).await;
+        stage.pass(1);
+    }
+    let page = views(&stage)
+        .observed(&tenant(), &owner(), &bot(), None, 9)
+        .await;
+    let items = page.unwrap().items;
+    let turns: Vec<_> = items.iter().map(|shown| shown.turn.id.as_str()).collect();
+    assert_eq!(turns, ["two", "one"]);
+    let refused = &items[0].end.as_ref().unwrap().refused[0];
+    assert_eq!(refused.why, WhyNot::OnlyObserves);
+    assert!(matches!(refused.wanted, Wanted::Deed(Deed::Open { .. })));
+}
+
+fn kind(action: &str) -> Kind {
+    Kind {
+        action: action.into(),
+        contract: "1".into(),
+        repeatable: true,
+    }
+}
+
+async fn allow(stage: &Stage, action: &str) {
+    let intent = Intent::Allow {
+        by: owner(),
+        scope: Scope::Bot(bot()),
+        kind: kind(action),
+        target: Target::NoAccount,
+    };
+    command(stage, intent).await;
+}
+
+async fn revoke(stage: &Stage, action: &str) {
+    let intent = Intent::Revoke {
+        by: owner(),
+        scope: Scope::Bot(bot()),
+        action: action.into(),
+        connection: None,
+    };
+    command(stage, intent).await;
+}
+
+#[tokio::test]
+async fn only_rules_that_hold_are_listed() {
+    let stage = Stage::new(NOW).await;
+    for action in ["old", "new", "gone"] {
+        allow(&stage, action).await;
+        stage.pass(1);
+    }
+    revoke(&stage, "gone").await;
+    let views = views(&stage);
+    for (person, expected) in [(owner(), vec!["new", "old"]), (stranger(), vec![])] {
+        let rules = views.rules(&tenant(), &person, None, 9).await.unwrap();
+        let actions: Vec<_> = rules.items.iter().map(Rule::action).collect();
+        assert_eq!(actions, expected);
+    }
 }
 
 fn ordinals(page: &Page<TurnView, Which>) -> Vec<u64> {
@@ -251,12 +370,15 @@ async fn nobody_but_the_owner_sees_anything() {
     let attempt = views.attempt(&tenant, &owner(), &main).await;
     let attempt = attempt.unwrap().unwrap();
 
-    let other = PersonId::new("other").unwrap();
-    let bots = views.bots(&tenant, &other, None, 9).await.unwrap();
+    let other = stranger();
+    let bots = views.bots(&tenant, &other, NOW, None, 9).await.unwrap();
     assert_eq!(bots.items, []);
     let refused = [
         views.thread(&tenant, &other, &main).await.err(),
-        views.threads(&tenant, &other, &bot(), None, 9).await.err(),
+        views
+            .threads(&tenant, &other, (&bot(), Listed::All), None, 9)
+            .await
+            .err(),
         views
             .turns(&tenant, &other, &main, Which::Newest, 9)
             .await
@@ -268,6 +390,16 @@ async fn nobody_but_the_owner_sees_anything() {
             .err(),
         views
             .locate(&tenant, &other, Known::Attempt(&attempt))
+            .await
+            .err(),
+        views.routines(&tenant, &other, &bot(), None, 9).await.err(),
+        views.observed(&tenant, &other, &bot(), None, 9).await.err(),
+        views
+            .unclear(&tenant, &other, &bot(), NOW, None, 9)
+            .await
+            .err(),
+        views
+            .undelivered(&tenant, &other, &bot(), NOW, None, 9)
             .await
             .err(),
     ];
@@ -286,6 +418,18 @@ async fn costs(past: usize) -> Vec<(&'static str, Cost)> {
         talk(&mut stage, &id(&name), &format!("{name}-1"), "done").await;
         close(&stage, &name).await;
         talk(&mut stage, &main, &format!("m{number}"), "done").await;
+        routine(&stage, &format!("r{number}")).await;
+        let (tenant, id) = (tenant(), id(&format!("r{number}")));
+        let (routines, now) = (stage.routines(), stage.now());
+        let ended = routines.edit(&tenant, &owner(), &id, &Edit::End, now).await;
+        ended.unwrap();
+        allow(&stage, &name).await;
+        if number > 1 {
+            revoke(&stage, &name).await;
+        }
+        set_mode(&stage, Mode::Observe).await;
+        wants_a_thread(&mut stage, &format!("o{number}")).await;
+        set_mode(&stage, Mode::Auto).await;
     }
     say(&stage, &main, "last").await;
     stage.work().await;
@@ -293,10 +437,12 @@ async fn costs(past: usize) -> Vec<(&'static str, Cost)> {
     let meter = Meter::new((*store).clone());
     let views = Views::new(store);
     let (tenant, owner) = (tenant(), owner());
-    let (bots, found) = meter.measure(views.bots(&tenant, &owner, None, 2)).await;
+    let (bots, found) = meter
+        .measure(views.bots(&tenant, &owner, NOW, None, 2))
+        .await;
     assert_eq!(found.unwrap().items.len(), 1);
     let bot = bot();
-    let threads = views.threads(&tenant, &owner, &bot, None, 2);
+    let threads = views.threads(&tenant, &owner, (&bot, Listed::All), None, 2);
     let (threads, found) = meter.measure(threads).await;
     assert_eq!(found.unwrap().items.len(), 2);
     let mut costs = vec![("bots", bots), ("threads", threads)];
@@ -310,6 +456,26 @@ async fn costs(past: usize) -> Vec<(&'static str, Cost)> {
         assert_eq!(found.unwrap().items.len(), 2, "{what}");
         costs.push((what, turns));
     }
+    let routines = views.routines(&tenant, &owner, &bot, None, 2);
+    let (routines, found) = meter.measure(routines).await;
+    assert_eq!(found.unwrap().items.len(), 2);
+    let (rules, found) = meter.measure(views.rules(&tenant, &owner, None, 2)).await;
+    assert_eq!(found.unwrap().items.len(), 2);
+    let observed = views.observed(&tenant, &owner, &bot, None, 2);
+    let (observed, found) = meter.measure(observed).await;
+    assert_eq!(found.unwrap().items.len(), 2);
+    costs.extend([
+        ("routines", routines),
+        ("rules", rules),
+        ("observed", observed),
+    ]);
+    let unclear = views.unclear(&tenant, &owner, &bot, NOW, None, 2);
+    let (unclear, found) = meter.measure(unclear).await;
+    assert_eq!(found.unwrap().items, []);
+    let undelivered = views.undelivered(&tenant, &owner, &bot, NOW, None, 2);
+    let (undelivered, found) = meter.measure(undelivered).await;
+    assert_eq!(found.unwrap().items, []);
+    costs.extend([("unclear", unclear), ("undelivered", undelivered)]);
     let attempt = views.attempt(&tenant, &owner, &main);
     let (cost, attempt) = meter.measure(attempt).await;
     costs.push(("attempt", cost));

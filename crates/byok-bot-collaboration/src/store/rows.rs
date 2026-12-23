@@ -2,9 +2,9 @@
 
 use super::Error;
 use crate::rules::{
-    ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Status, Step, Thread,
-    Turn, TurnEnd,
+    ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
+    Lane, Later, Live, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope,
+    Slots, SlotsOf, Status, Step, Thread, Turn, TurnEnd, WhyNot,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, UnknownBlob};
@@ -95,6 +95,9 @@ pub enum Find<'a> {
     All(&'a BotId),
     /// Threads of a Bot that show [`Status::NeedsYou`], in the same order.
     NeedsYou(&'a BotId),
+    /// Threads of a Bot with a result that the owner has not seen, in the same order. The main
+    /// thread is never here.
+    Unseen(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -120,6 +123,7 @@ impl Find<'_> {
             Self::Open(bot) => ("open", bot.as_str()),
             Self::All(bot) => ("all", bot.as_str()),
             Self::NeedsYou(bot) => ("needs_you", bot.as_str()),
+            Self::Unseen(bot) => ("unseen", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -178,8 +182,14 @@ impl Record for Thread {
         if !self.is_main() {
             places.push(Find::All(bot).at(moved));
         }
-        if matches!(self.status(&Live::default()), Status::NeedsYou(_)) {
-            places.push(Find::NeedsYou(bot).at(moved));
+        match self.status(&Live::default()) {
+            Status::NeedsYou(_) => places.push(Find::NeedsYou(bot).at(moved)),
+            Status::ReadyForReview { .. } => places.push(Find::Unseen(bot).at(moved)),
+            Status::Resolved { .. }
+            | Status::Working { .. }
+            | Status::Acting { .. }
+            | Status::Waiting { .. }
+            | Status::Idle(_) => {}
         }
         let review = self.review(&Live::default());
         if let Some(due) = review.and_then(|review| review.due) {
@@ -274,11 +284,44 @@ pub(super) fn room_of_introduction(device: &InstallationId, agent: &AgentId) -> 
     format!("introduction/{device}/{agent}")
 }
 
+/// The index of the cards and the questions of a turn.
+pub(crate) const TURN: &str = "turn";
+
+fn of_turn(about: &About) -> Vec<Place> {
+    vec![Place {
+        index: TURN.into(),
+        group: about.turn.to_string(),
+        at: 0,
+    }]
+}
+
 impl Record for Card {
     const AREA: &'static str = "bot.card";
 
     fn key(&self) -> String {
         self.id.to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        of_turn(&self.about)
+    }
+}
+
+impl CardEnd {
+    /// The index of the actions of a Bot of which nobody knows how they ended, the newest first.
+    pub(crate) const UNCLEAR: &'static str = "unclear";
+
+    fn is_unclear(&self) -> bool {
+        let unknown = |outcome: &ActionOutcome| {
+            matches!(
+                outcome,
+                ActionOutcome::Unknown {
+                    later: Later::Open,
+                    ..
+                }
+            )
+        };
+        matches!(&self.ending, CardEnding::Approved { outcome, .. } if unknown(outcome))
     }
 }
 
@@ -295,6 +338,10 @@ impl Record for Question {
 
     fn key(&self) -> String {
         self.id.to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        of_turn(&self.about)
     }
 }
 
@@ -314,8 +361,22 @@ impl Record for Reactions {
     }
 }
 
+impl Rule {
+    /// The index of what a person allows now, the newest first.
+    pub(crate) const OWNER: &'static str = "owner";
+}
+
 impl Record for Rule {
     const AREA: &'static str = "bot.rule";
+
+    fn places(&self) -> Vec<Place> {
+        let place = Place {
+            index: Self::OWNER.into(),
+            group: self.owner().to_string(),
+            at: NEWEST_FIRST.saturating_sub(self.changed_at()),
+        };
+        self.is_allowed().then_some(place).into_iter().collect()
+    }
 
     fn key(&self) -> String {
         rule_key(
@@ -360,6 +421,17 @@ impl Record for Turn {
             group: self.thread.to_string(),
             at: self.ordinal,
         }]
+    }
+}
+
+impl TurnEnd {
+    /// The index of the turns of a Bot that only observes and wanted to do something, the newest
+    /// first.
+    pub(crate) const OBSERVED: &'static str = "observed";
+
+    fn has_observed(&self) -> bool {
+        let mut refused = self.refused.iter();
+        refused.any(|refused| refused.why == WhyNot::OnlyObserves)
     }
 }
 
@@ -615,6 +687,17 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
+    /// Puts the last row in an index of a Bot, the newest first.
+    fn list(&mut self, index: &str, bot: Option<&BotId>, at: u64) {
+        if let (Some(row), Some(bot)) = (self.written.last_mut(), bot) {
+            row.places.push(Place {
+                index: index.into(),
+                group: bot.to_string(),
+                at: NEWEST_FIRST.saturating_sub(at),
+            });
+        }
+    }
+
     /// Takes a decision. The runs that it starts are for the caller, all other effects are rows.
     pub fn decided(
         &mut self,
@@ -622,6 +705,14 @@ impl<'a> Rows<'a> {
         effects: Vec<Effect>,
         now: u64,
     ) -> Result<Option<Begin>, Error> {
+        // The end of a turn or of a card does not name its Bot. A decision is about one Bot, and it
+        // writes the thread in which something ends.
+        let bot = rows.iter().find_map(|row| {
+            let Row::Thread(thread) = row else {
+                return None;
+            };
+            Some(thread.bot())
+        });
         for row in &rows {
             match row {
                 Row::Bot(it) => self.put(it)?,
@@ -630,14 +721,24 @@ impl<'a> Rows<'a> {
                     self.put(it)?;
                     self.images.extend(it.images());
                 }
-                Row::TurnEnd(it) => self.put(it)?,
+                Row::TurnEnd(it) => {
+                    self.put(it)?;
+                    if it.has_observed() {
+                        self.list(TurnEnd::OBSERVED, bot, it.at);
+                    }
+                }
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
                 Row::Receipt(it) => self.put(it)?,
                 Row::Question(it) => self.put(it)?,
                 Row::QuestionEnd(it) => self.put(it)?,
                 Row::Card(it) => self.put(it)?,
-                Row::CardEnd(it) => self.put(it)?,
+                Row::CardEnd(it) => {
+                    self.put(it)?;
+                    if it.is_unclear() {
+                        self.list(CardEnd::UNCLEAR, bot, it.at);
+                    }
+                }
                 Row::Rule(it) => self.put(it)?,
                 Row::Reactions(it) => self.put(it)?,
                 Row::Routine(it) => self.put(it)?,

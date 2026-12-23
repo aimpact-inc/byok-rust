@@ -12,9 +12,14 @@
 //! No row holds what only a Host knows at the moment: whether a running agent asks for permission to
 //! use a tool, what is left of a quota, and what a turn that waits for a slot waits for.
 
-use crate::rules::{Bot, Live, Origin, Reactions, Routine, Status, Thread, Turn, TurnEnd};
-use crate::store::rows::{Record, Work};
-use crate::store::{Error, Find};
+use crate::channel::UNDELIVERED;
+use crate::rules::channel::Delivery;
+use crate::rules::{
+    Bot, Card, CardEnd, Live, Origin, Question, QuestionEnd, Reactions, Routine, Rule, Status,
+    Thread, Turn, TurnEnd,
+};
+use crate::store::rows::{Record, TURN, Work};
+use crate::store::{Error, Find, NEWEST_FIRST};
 use crate::table::load;
 use crate::turns::{Answer, Profile};
 use crate::{BotId, PersonId, ThreadId, TurnId};
@@ -25,6 +30,8 @@ use std::sync::Arc;
 
 /// The most entries of a page, whatever the caller asks for.
 pub const PAGE_MAX: u32 = 50;
+/// How long an action whose end nobody knows stays in [`Views::unclear`].
+pub const UNCLEAR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Characters of [`ThreadView::words`].
 pub const WORDS_MAX: usize = 200;
 
@@ -42,6 +49,16 @@ pub struct Cursor {
     key: String,
 }
 
+impl Cursor {
+    /// Before everything that is not newer than this, in a list with the newest first.
+    fn since(time: u64) -> Self {
+        Self {
+            at: NEWEST_FIRST.saturating_sub(time),
+            key: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotView {
     pub profile: Profile,
@@ -51,8 +68,11 @@ pub struct BotView {
     pub latest: Option<TurnView>,
     /// A turn waits or runs in one of its threads.
     pub has_work: bool,
-    /// One of its threads shows [`Status::NeedsYou`].
+    /// Something is in [`Views::threads`] for [`Listed::NeedsYou`], in [`Views::unclear`] or in
+    /// [`Views::undelivered`].
     pub needs_you: bool,
+    /// Something is in [`Views::threads`] for [`Listed::Unseen`].
+    pub has_results: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +85,21 @@ pub struct ThreadView {
     pub next_run_at: Option<u64>,
 }
 
-/// One turn as it is stored. What it waits for or which run it has stands in its thread, see
-/// [`Thread::queue`] and [`Thread::running`].
+/// Threads of a Bot that go together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// All beside the main one, open and closed.
+    All,
+    /// Those that show [`Status::NeedsYou`], also the main one: with a question, a card, a turn that
+    /// failed, or one that cannot start.
+    NeedsYou,
+    /// Those that show [`Status::ReadyForReview`].
+    Unseen,
+}
+
+/// One turn as it is stored. What it waits for, which run it has and where its open cards and
+/// questions stand is in its thread: see [`Thread::queue`], [`Thread::running`] and
+/// [`Thread::asks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnView {
     pub turn: Turn,
@@ -74,6 +107,27 @@ pub struct TurnView {
     pub answer: Option<Answer>,
     /// To the messages of the turn.
     pub reactions: Option<Reactions>,
+    /// What it asked the owner.
+    pub cards: Vec<CardView>,
+    pub questions: Vec<QuestionView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardView {
+    pub card: Card,
+    pub end: Option<CardEnd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionView {
+    pub question: Question,
+    pub end: Option<QuestionEnd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutineView {
+    pub routine: Routine,
+    pub thread: ThreadView,
 }
 
 /// Which turns of a thread to read, by [`Turn::ordinal`].
@@ -120,6 +174,7 @@ impl Views {
         &self,
         tenant: &TenantId,
         person: &PersonId,
+        now: u64,
         after: Option<&Cursor>,
         limit: u32,
     ) -> Result<Page<BotView>, Error> {
@@ -138,7 +193,8 @@ impl Views {
                 profile,
                 latest: latest.items.into_iter().next(),
                 has_work: self.has_any(tenant, Find::WithWork(bot.id())).await?,
-                needs_you: self.has_any(tenant, Find::NeedsYou(bot.id())).await?,
+                needs_you: self.needs_you(tenant, bot.id(), now).await?,
+                has_results: self.has_any(tenant, Find::Unseen(bot.id())).await?,
                 main: self.view(tenant, main).await?,
                 bot,
             });
@@ -149,24 +205,135 @@ impl Views {
         })
     }
 
-    /// The threads of a Bot beside the main one, open and closed. The one in which something
-    /// happened last is first. One that changes between two pages can come twice or not at all.
+    /// The thread in which something happened last is first. One that changes between two pages can
+    /// come twice or not at all.
     pub async fn threads(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        (bot, listed): (&BotId, Listed),
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<ThreadView>, Error> {
+        self.owned(tenant, person, bot).await?;
+        let what = match listed {
+            Listed::All => Find::All(bot),
+            Listed::NeedsYou => Find::NeedsYou(bot),
+            Listed::Unseen => Find::Unseen(bot),
+        };
+        let keys = self.keys::<Thread>(tenant, what.index(), after, limit);
+        let keys = keys.await?;
+        let mut items = Vec::new();
+        for Cursor { key, .. } in keys.items {
+            let thread = self.need(tenant, &key).await?;
+            items.push(self.view(tenant, thread).await?);
+        }
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
+    }
+
+    /// Actions of the last [`UNCLEAR_MS`] of which nobody knows whether they happened, the newest
+    /// first. An older one still says so in its thread.
+    pub async fn unclear(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        bot: &BotId,
+        now: u64,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<CardView>, Error> {
+        self.owned(tenant, person, bot).await?;
+        let keys = self.unclear_keys(tenant, bot, now, after, limit).await?;
+        let mut items = Vec::new();
+        for Cursor { key, .. } in keys.items {
+            items.push(self.card(tenant, &key).await?);
+        }
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
+    }
+
+    /// Messages of a Bot that did not arrive, or perhaps not, and that the owner can send again
+    /// with [`Channels::again`](crate::channel::Channels::again). The newest first.
+    pub async fn undelivered(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        bot: &BotId,
+        now: u64,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<Delivery>, Error> {
+        self.owned(tenant, person, bot).await?;
+        let from = Cursor::since(now);
+        let keys = self.keys::<Delivery>(
+            tenant,
+            (UNDELIVERED, bot.as_str()),
+            after.or(Some(&from)),
+            limit,
+        );
+        self.rows(tenant, keys.await?).await
+    }
+
+    /// What a person allowed for good, the newest first.
+    pub async fn rules(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<Rule>, Error> {
+        let place = (Rule::OWNER, person.as_str());
+        let keys = self.keys::<Rule>(tenant, place, after, limit).await?;
+        self.rows(tenant, keys).await
+    }
+
+    /// The routines of a Bot, also those that ended, the newest first.
+    pub async fn routines(
         &self,
         tenant: &TenantId,
         person: &PersonId,
         bot: &BotId,
         after: Option<&Cursor>,
         limit: u32,
-    ) -> Result<Page<ThreadView>, Error> {
+    ) -> Result<Page<RoutineView>, Error> {
         self.owned(tenant, person, bot).await?;
-        let all = Find::All(bot);
-        let keys = self.keys::<Thread>(tenant, all.index(), after, limit);
-        let keys = keys.await?;
+        let place = (Routine::BOT, bot.as_str());
+        let keys = self.keys::<Routine>(tenant, place, after, limit).await?;
         let mut items = Vec::new();
         for Cursor { key, .. } in keys.items {
             let thread = self.need(tenant, &key).await?;
-            items.push(self.view(tenant, thread).await?);
+            items.push(RoutineView {
+                routine: self.need(tenant, &key).await?,
+                thread: self.view(tenant, thread).await?,
+            });
+        }
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
+    }
+
+    /// Turns of a Bot that wanted to do something while it only observes, the newest first. The end
+    /// of each says what it was.
+    pub async fn observed(
+        &self,
+        tenant: &TenantId,
+        person: &PersonId,
+        bot: &BotId,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<TurnView>, Error> {
+        self.owned(tenant, person, bot).await?;
+        let place = (TurnEnd::OBSERVED, bot.as_str());
+        let keys = self.keys::<TurnEnd>(tenant, place, after, limit).await?;
+        let mut items = Vec::new();
+        for Cursor { key, .. } in keys.items {
+            items.push(self.turn(tenant, &key).await?);
         }
         Ok(Page {
             items,
@@ -299,15 +466,71 @@ impl Views {
             let count = u32::try_from(until - first).unwrap_or(PAGE_MAX);
             let found = self.places::<Turn>(tenant, place, Some(&start), count);
             for Cursor { key, .. } in found.await? {
-                items.push(TurnView {
-                    turn: self.need(tenant, &key).await?,
-                    end: self.get(tenant, &key).await?,
-                    answer: self.get(tenant, &key).await?,
-                    reactions: self.get(tenant, &key).await?,
-                });
+                items.push(self.turn(tenant, &key).await?);
             }
         }
         Ok(Page { items, next })
+    }
+
+    async fn turn(&self, tenant: &TenantId, key: &str) -> Result<TurnView, Error> {
+        let mut cards = Vec::new();
+        let of = (TURN, key);
+        for Cursor { key, .. } in self.places::<Card>(tenant, of, None, PAGE_MAX).await? {
+            cards.push(self.card(tenant, &key).await?);
+        }
+        let mut questions = Vec::new();
+        let found = self.places::<Question>(tenant, of, None, PAGE_MAX).await?;
+        for Cursor { key, .. } in found {
+            questions.push(QuestionView {
+                question: self.need(tenant, &key).await?,
+                end: self.get(tenant, &key).await?,
+            });
+        }
+        Ok(TurnView {
+            turn: self.need(tenant, key).await?,
+            end: self.get(tenant, key).await?,
+            answer: self.get(tenant, key).await?,
+            reactions: self.get(tenant, key).await?,
+            cards,
+            questions,
+        })
+    }
+
+    async fn card(&self, tenant: &TenantId, key: &str) -> Result<CardView, Error> {
+        Ok(CardView {
+            card: self.need(tenant, key).await?,
+            end: self.get(tenant, key).await?,
+        })
+    }
+
+    async fn needs_you(&self, tenant: &TenantId, bot: &BotId, now: u64) -> Result<bool, Error> {
+        if self.has_any(tenant, Find::NeedsYou(bot)).await? {
+            return Ok(true);
+        }
+        let unclear = self.unclear_keys(tenant, bot, now, None, 1).await?;
+        let from = Cursor::since(now);
+        let place = (UNDELIVERED, bot.as_str());
+        let lost = self.places::<Delivery>(tenant, place, Some(&from), 1);
+        Ok(!unclear.items.is_empty() || !lost.await?.is_empty())
+    }
+
+    async fn unclear_keys(
+        &self,
+        tenant: &TenantId,
+        bot: &BotId,
+        now: u64,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Page<Cursor>, Error> {
+        let place = (CardEnd::UNCLEAR, bot.as_str());
+        let mut keys = self.keys::<CardEnd>(tenant, place, after, limit).await?;
+        let oldest = Cursor::since(now.saturating_sub(UNCLEAR_MS)).at;
+        let found = keys.items.len();
+        keys.items.retain(|it| it.at <= oldest);
+        if keys.items.len() < found {
+            keys.next = None;
+        }
+        Ok(keys)
     }
 
     async fn owned(&self, tenant: &TenantId, person: &PersonId, bot: &BotId) -> Result<(), Error> {
@@ -342,6 +565,21 @@ impl Views {
     async fn has_any(&self, tenant: &TenantId, what: Find<'_>) -> Result<bool, Error> {
         let found = self.places::<Thread>(tenant, what.index(), None, 1).await?;
         Ok(!found.is_empty())
+    }
+
+    async fn rows<T: Record>(
+        &self,
+        tenant: &TenantId,
+        keys: Page<Cursor>,
+    ) -> Result<Page<T>, Error> {
+        let mut items = Vec::new();
+        for Cursor { key, .. } in keys.items {
+            items.push(self.need(tenant, &key).await?);
+        }
+        Ok(Page {
+            items,
+            next: keys.next,
+        })
     }
 
     /// A page of keys. It reads one more to know whether there is another page.

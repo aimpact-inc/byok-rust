@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use byok_bot_collaboration::channel::*;
 use byok_bot_collaboration::routine::New;
 use byok_bot_collaboration::rules::{Authority, Coalesce, Prompt, Source};
+use byok_bot_collaboration::views::Views;
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
 use byok_store::actions::ActionStore;
@@ -23,6 +24,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::slice;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::{JoinHandle, yield_now};
@@ -723,9 +725,23 @@ async fn the_owner_sends_a_message_again_as_a_new_one() {
     let channels = stage.channels();
     let not_his = channels.again(&tenant(), &other, &old.id).await;
     assert!(matches!(not_his, Err(Error::NotTheOwner)));
+    let views = Views::new(stage.store());
+    let (tenant, owner, bot) = (tenant(), owner(), bot());
+    let undelivered = async |now| {
+        let page = views.undelivered(&tenant, &owner, &bot, now, None, 9).await;
+        let bots = views.bots(&tenant, &owner, now, None, 9).await.unwrap();
+        let ids = page.unwrap().items.into_iter().map(|shown| shown.id);
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(bots.items[0].needs_you, !ids.is_empty());
+        ids
+    };
+    assert_eq!(undelivered(old.created_at - 1).await, [""; 0]);
+    assert_eq!(undelivered(stage.now()).await, slice::from_ref(&old.id));
+    let (tenant, owner) = (|| tenant.clone(), || owner.clone());
     let first = channels.again(&tenant(), &owner(), &old.id).await.unwrap();
     let second = channels.again(&tenant(), &owner(), &old.id).await.unwrap();
     assert_eq!(first, second);
+    assert_eq!(undelivered(stage.now()).await, [""; 0]);
     let looks = fake.0.lock().unwrap().looks;
     // Now the platform would say that the old one is not there. Nobody asks any more.
     fake.finds(Found::NotThere);
