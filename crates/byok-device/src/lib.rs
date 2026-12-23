@@ -1,5 +1,6 @@
 //! One installation of a product on a machine.
 
+pub mod connection;
 pub mod executions;
 pub mod home;
 pub mod http;
