@@ -10,11 +10,13 @@
 //! [`App::finish_revocations`] and [`Runs::advance`].
 //!
 //! The tenant of a request is the one of its principal: the row of the device, or what the
-//! [`Login`] of the product says. No body, path or header names a tenant. What another tenant owns
+//! [`Login`] of the product says. The address of a blob names its device, under a signature of this
+//! application. No body, path or header names a tenant. What another tenant owns
 //! gets the answer of what does not exist.
 
 mod answer;
 mod auth;
+mod blobs;
 mod events;
 mod host;
 mod messages;
@@ -22,6 +24,7 @@ pub(crate) mod secret;
 mod work;
 
 pub use answer::Answer;
+pub use blobs::{AddressKey, UnknownBlob};
 pub use host::IssuedCode;
 pub use work::Work;
 
@@ -30,6 +33,7 @@ use crate::runs::Runs;
 use ::http::{Method, Request, Response, StatusCode, header, request::Parts};
 use async_trait::async_trait;
 use byok_kernel::{AttemptId, Digest, TenantId};
+use byok_store::blobs::BlobStore;
 use byok_store::runs::RunStore;
 use http_body::Body;
 use std::error::Error;
@@ -82,7 +86,7 @@ pub trait Environment: Send + Sync {
     /// another process.
     async fn sleep(&self, at_most: u64);
 
-    /// The request that caused it got a 500.
+    /// The request that caused it got a 500, or the answer broke off.
     fn failed(&self, failure: &Failure);
 }
 
@@ -108,6 +112,9 @@ pub struct App {
     /// Runs, attempts and devices, in one database.
     pub store: Arc<dyn RunStore>,
     pub results: Arc<dyn Results>,
+    /// The product puts here what an offer names, before it submits the offer.
+    pub blobs: Arc<dyn BlobStore>,
+    pub address_key: AddressKey,
     pub login: Arc<dyn Login>,
     pub environment: Arc<dyn Environment>,
     pub settings: Settings,
@@ -147,7 +154,7 @@ impl App {
     }
 
     async fn route<B: Body>(&self, parts: &Parts, body: B) -> Result<Response<Answer>, Stop> {
-        // The paths are fixed, so a `match` is the whole router.
+        // Only the paths of a blob have a part that changes. `blob` answers every other one.
         match (&parts.method, parts.uri.path()) {
             (&Method::POST, "/byok/pair") => self.pair(&read(body, SMALL_BODY).await?).await,
             (&Method::POST, "/byok/challenge") => {
@@ -158,7 +165,8 @@ impl App {
             (&Method::POST, "/byok/messages") => self.messages(parts, body).await,
             (&Method::POST, "/byok/host/pairing-codes") => self.issue_code(parts).await,
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
-            _ => Err(refuse(StatusCode::NOT_FOUND, "not found").into()),
+            (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
+            _ => self.blob(parts, body).await,
         }
     }
 }

@@ -130,7 +130,10 @@ impl TaskOutbox {
     }
 
     fn post(&self, task: &str, payload: impl Into<Payload>) {
-        let id = uuid::Uuid::new_v4().to_string();
+        self.post_as(uuid::Uuid::new_v4().to_string(), task, payload);
+    }
+
+    fn post_as(&self, id: String, task: &str, payload: impl Into<Payload>) {
         let message = frame(id, Some(task.to_owned()), &payload.into());
         if let Err(error) = self.post.send(message) {
             unreachable!("an envelope that was just made can be read: {error}")
@@ -244,13 +247,13 @@ impl TaskOutbox {
 
     fn refuse_steer(&self, task: &str, message: &str, reason: SteerRefusalReason) {
         match Uuid::new(message) {
-            Ok(steer_message_id) => self.post(
-                task,
-                SteerRefused {
+            Ok(steer_message_id) => {
+                let refusal = SteerRefused {
                     steer_message_id,
                     reason,
-                },
-            ),
+                };
+                self.post_as(refusal.envelope_id(), task, refusal);
+            }
             Err(_) => self.say("a steer without an id cannot be refused"),
         }
     }

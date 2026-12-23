@@ -106,6 +106,18 @@ async fn rows_of_another_aggregate_join_the_commit_of_a_run() {
     contract::runs::joined_rows(async || open(&dir)).await;
 }
 
+#[tokio::test]
+async fn a_row_that_was_only_read_must_be_unchanged() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::checked_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn rows_are_found_where_their_last_write_put_them() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::indexed_rows(async || open(&dir)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decision_reads_one_moment() {
     let dir = TempDir::new().unwrap();
