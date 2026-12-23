@@ -187,7 +187,7 @@ sequenceDiagram
 | --- | --- |
 | `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
 | `byok status` | 显示本机记录的配对，不问 Host |
-| `byok unpair` | 删掉配对和密钥，不通知 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
 - 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。

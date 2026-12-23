@@ -114,6 +114,14 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert!(!refused.text.contains("WRONG-CODE"));
     assert_eq!(machine.byok(&["status"], "").await.text, status.text);
 
+    // Another key store does not have it, and must not say that it is gone.
+    let elsewhere = machine.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let mut unpair = machine.command();
+    unpair.arg("unpair").env("BYOK_TEST_KEYS", elsewhere);
+    assert_eq!(run(&mut unpair, "").await.exit, 3);
+    assert_eq!(machine.byok(&["status"], "").await.exit, 0);
+
     assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
     assert_eq!(machine.stored(), Vec::<String>::new());
     assert_eq!(machine.byok(&["status"], "").await.exit, 3);
