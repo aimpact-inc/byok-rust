@@ -1,0 +1,367 @@
+//! The device owns a storage root even while the first Agent is still being admitted.
+#![allow(clippy::unwrap_used)]
+
+use byok_device::home::{Access, DeviceRoot, HomeError};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn storage() -> (TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    // The system temporary directory may itself be reached through an alias on macOS.
+    #[cfg(unix)]
+    let base = temp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let base = temp.path().to_owned();
+    (temp, base.join("product"))
+}
+
+fn wait_for_ready(child: &mut Child, dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "child exited early");
+        assert!(Instant::now() < deadline, "child did not become ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn only_one_device_can_hold_a_root_and_death_releases_it() {
+    const CHILD: &str = "HOME_TEST_CHILD_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let _device = DeviceRoot::open(Path::new(&root)).unwrap();
+        fs::write(Path::new(&root).join("ready"), []).unwrap();
+        // EOF also releases the child if the parent test fails.
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        return;
+    }
+
+    let (_temp, root) = storage();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "only_one_device_can_hold_a_root_and_death_releases_it",
+        ])
+        .env(CHILD, &root)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_ready(&mut child, &root);
+    assert!(matches!(DeviceRoot::open(&root), Err(HomeError::Busy)));
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let _next_device = DeviceRoot::open(&root).unwrap();
+}
+
+#[test]
+fn a_release_only_returns_its_own_home() {
+    let (_temp, root) = storage();
+    let device = DeviceRoot::open(&root).unwrap();
+    let mut first = device.acquire("one", Access::Writer).unwrap();
+    let mut other = device.acquire("two", Access::Writer).unwrap();
+    let busy = |agent| {
+        assert!(matches!(
+            device.acquire(agent, Access::Writer),
+            Err(HomeError::Busy)
+        ))
+    };
+    busy("one");
+    first.release();
+    assert!(first.directory().is_none());
+    let mut second = device.acquire("one", Access::Writer).unwrap();
+    first.release();
+    busy("one");
+    busy("two");
+    other.release();
+    drop(device);
+    assert!(matches!(DeviceRoot::open(&root), Err(HomeError::Busy)));
+    second.release();
+    let _next_device = DeviceRoot::open(&root).unwrap();
+}
+
+#[test]
+fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
+    const CHILD: &str = "HOME_TEST_LOST_WRITER";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = Path::new(&root);
+        let device = DeviceRoot::open(root).unwrap();
+        drop(device.acquire("one", Access::Writer).unwrap());
+        assert!(matches!(
+            device.acquire("one", Access::Writer),
+            Err(HomeError::Busy)
+        ));
+        drop(device);
+        assert!(matches!(DeviceRoot::open(root), Err(HomeError::Busy)));
+        return;
+    }
+    let (_temp, root) = storage();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "losing_the_writer_is_not_proof_that_its_worker_stopped",
+        ])
+        .env(CHILD, &root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _next_device = DeviceRoot::open(&root).unwrap();
+}
+
+#[test]
+fn a_home_stays_bound_to_its_agent_after_release() {
+    let (_temp, root) = storage();
+    let device = DeviceRoot::open(&root).unwrap();
+    let mut writer = device.acquire("Alpha", Access::Writer).unwrap();
+    writer.release();
+    let alias = root.join("agents/alpha");
+    if !alias.try_exists().unwrap() {
+        // Give the same directory another name on a case-sensitive filesystem too.
+        fs::rename(root.join("agents/Alpha"), alias).unwrap();
+    }
+    assert!(matches!(
+        device.acquire("alpha", Access::Writer),
+        Err(HomeError::Collision)
+    ));
+}
+
+#[test]
+fn only_a_writer_with_a_portable_agent_id_can_create_a_home() {
+    let (_temp, root) = storage();
+    assert!(DeviceRoot::open(Path::new("relative")).is_err());
+    let device = DeviceRoot::open(&root).unwrap();
+    for id in [
+        "",
+        ".",
+        "..",
+        "../other",
+        "a/b",
+        r"a\b",
+        "/home",
+        r"C:\home",
+        "agent:stream",
+        "NUL.txt",
+    ] {
+        assert!(
+            matches!(
+                device.acquire(id, Access::Writer),
+                Err(HomeError::InvalidAgent)
+            ),
+            "{id}"
+        );
+    }
+    for access in [
+        Access::MemoryReader,
+        Access::MemoryCommit,
+        Access::Projection,
+        Access::RetentionCleanup,
+    ] {
+        assert!(
+            matches!(device.acquire("name", access), Err(HomeError::Unsupported(got)) if got == access)
+        );
+    }
+    assert!(!root.join("agents").exists());
+
+    let mut writer = device.acquire("例子", Access::Writer).unwrap();
+    writer
+        .directory()
+        .unwrap()
+        .open_or_create_file(Path::new("note"))
+        .unwrap()
+        .write_all(b"one")
+        .unwrap();
+    assert_eq!(fs::read(root.join("agents/例子/note")).unwrap(), b"one");
+    writer.release();
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    // A junction needs no developer mode. Run mklink from the test directory with local names.
+    let base = target.parent().unwrap();
+    let result = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(
+            link.strip_prefix(base)
+                .unwrap()
+                .components()
+                .collect::<PathBuf>(),
+        )
+        .arg(target.file_name().unwrap())
+        .current_dir(base)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn a_link_at_any_directory_level_is_refused() {
+    for replace in [
+        "product",
+        "product/agents",
+        "product/agents/a",
+        "product/agents/a/one",
+        "product/agents/a/one/two",
+    ] {
+        let (_temp, root) = storage();
+        let base = root.parent().unwrap();
+        let target = base.join("outside");
+        let link = base.join(replace);
+        fs::create_dir_all(root.join("agents/a/one/two")).unwrap();
+        fs::write(root.join("agents/a/one/two/note"), b"outside").unwrap();
+        fs::rename(&link, &target).unwrap();
+        link_dir(&target, &link);
+        let note = root.join("agents/a/one/two/note");
+        assert_eq!(
+            fs::read(&note).unwrap(),
+            b"outside",
+            "broken fixture: {replace}"
+        );
+
+        if link == root {
+            assert!(DeviceRoot::open(&root).is_err());
+        } else {
+            let device = DeviceRoot::open(&root).unwrap();
+            let result = device.acquire("a", Access::Writer);
+            if link == root.join("agents") || link == root.join("agents/a") {
+                assert!(result.is_err(), "{replace}");
+            } else {
+                let mut writer = result.unwrap();
+                let dir = writer.directory().unwrap();
+                let file = Path::new("one/two/note");
+                assert!(dir.open_file(file).is_err(), "{replace}");
+                assert!(dir.open_or_create_file(file).is_err(), "{replace}");
+                assert!(
+                    dir.create_dir_all(Path::new("one/two/new")).is_err(),
+                    "{replace}"
+                );
+                writer.release();
+            }
+        }
+        assert_eq!(fs::read(&note).unwrap(), b"outside");
+        assert!(!note.with_file_name("new").exists());
+    }
+}
+
+#[test]
+fn a_renamed_home_stays_pinned_and_the_agent_stays_busy() {
+    let (_temp, root) = storage();
+    let device = DeviceRoot::open(&root).unwrap();
+    let mut writer = device.acquire("a", Access::Writer).unwrap();
+    let home = root.join("agents/a");
+    let moved = root.join("agents/b");
+    fs::rename(&home, &moved).unwrap();
+    assert!(matches!(
+        device.acquire("a", Access::Writer),
+        Err(HomeError::Busy)
+    ));
+    assert!(matches!(
+        device.acquire("b", Access::Writer),
+        Err(HomeError::Collision)
+    ));
+    assert!(!home.exists());
+    fs::create_dir(&home).unwrap();
+    writer
+        .directory()
+        .unwrap()
+        .open_or_create_file(Path::new("here"))
+        .unwrap();
+    assert!(moved.join("here").exists());
+    assert!(!home.join("here").exists());
+    writer.release();
+}
+
+#[test]
+fn opening_files_during_directory_replacement_never_follows_the_link() {
+    const CHILD: &str = "HOME_TEST_SWAP_ROOT";
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = PathBuf::from(base);
+        let live = base.join("product/agents/a/live");
+        let real = base.join("real");
+        let link = base.join("link");
+        let until = Instant::now() + Duration::from_secs(60);
+        let rename = |from: &Path, to: &Path| {
+            while let Err(error) = fs::rename(from, to) {
+                // Windows can refuse a rename while a child file is open.
+                assert!(Instant::now() < until, "{error}");
+                std::thread::yield_now();
+            }
+        };
+        for round in 0..500 {
+            rename(&live, &real);
+            rename(&link, &live);
+            if round == 0 {
+                // Hold the first replacement until the parent has attempted both operations.
+                fs::write(base.join("ready"), []).unwrap();
+                std::io::stdin().read_exact(&mut [0]).unwrap();
+            }
+            std::thread::yield_now();
+            rename(&live, &link);
+            rename(&real, &live);
+            std::thread::yield_now();
+        }
+        return;
+    }
+
+    let (_temp, root) = storage();
+    let base = root.parent().unwrap();
+    let device = DeviceRoot::open(&root).unwrap();
+    let mut writer = device.acquire("a", Access::Writer).unwrap();
+    let home = writer.directory().unwrap();
+    let live = root.join("agents/a/live");
+    let outside = base.join("outside");
+    for dir in [&live, &outside] {
+        fs::create_dir_all(dir.join("sub")).unwrap();
+    }
+    fs::write(live.join("sub/note"), b"inside").unwrap();
+    fs::write(outside.join("sub/note"), b"outside").unwrap();
+    link_dir(&outside, &base.join("link"));
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "opening_files_during_directory_replacement_never_follows_the_link",
+        ])
+        .env(CHILD, base)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_ready(&mut child, base);
+    let note = Path::new("live/sub/note");
+    let output = Path::new("live/sub/output");
+    assert!(home.open_file(note).is_err());
+    assert!(home.open_or_create_file(output).is_err());
+    child.stdin.take().unwrap().write_all(b"1").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut reads = 0;
+    let mut writes = 0;
+    loop {
+        assert!(Instant::now() < deadline);
+        let status = child.try_wait().unwrap();
+        if let Ok(mut file) = home.open_file(note) {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"inside");
+            reads += 1;
+        }
+        if let Ok(mut file) = home.open_or_create_file(output) {
+            file.write_all(b"here").unwrap();
+            writes += 1;
+        }
+        if let Some(status) = status {
+            assert!(status.success());
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(reads > 0 && writes > 0);
+    assert_eq!(fs::read(live.join("sub/output")).unwrap(), b"here");
+    assert!(!outside.join("sub/output").exists());
+    writer.release();
+}

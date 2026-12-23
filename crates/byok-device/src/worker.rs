@@ -9,7 +9,7 @@ use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolGate, TurnEnd,
+    SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -20,7 +20,7 @@ use std::{fmt, io};
 use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
 use tokio::time::timeout;
 
@@ -29,8 +29,8 @@ const EVENTS: usize = 32;
 const FRAMES: usize = 16;
 /// How many tool calls may wait for the gate.
 const QUESTIONS: usize = 32;
-/// Includes the time in which a system checks a program that it has not seen before. On a busy macOS
-/// that has taken more than a minute.
+/// The first start of a new program has taken more than a minute on a busy Mac, perhaps because the
+/// system checks the file.
 const HELLO_WITHIN: Duration = Duration::from_secs(180);
 /// How long a worker may take to end its session by itself.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
@@ -298,7 +298,7 @@ impl WorkerControl {
                 room: VecDeque::new(),
                 calls: BTreeMap::new(),
                 next_call: 0,
-                running: 0,
+                turn_open: false,
                 closing: false,
                 ended: None,
                 writer: writer.abort_handle(),
@@ -330,9 +330,9 @@ struct State {
     room: VecDeque<OwnedPermit<Event>>,
     calls: BTreeMap<u64, Waiting>,
     next_call: u64,
-    /// Accepted prompts minus ended turns. Below zero, the end of a turn has overtaken the reply to
-    /// its prompt.
-    running: isize,
+    /// A prompt was sent and not refused, and the end of its turn has not arrived. There is only one
+    /// such turn, so `last` is enough to end it.
+    turn_open: bool,
     closing: bool,
     ended: Option<String>,
     writer: AbortHandle,
@@ -341,23 +341,6 @@ struct State {
 struct Waiting {
     prompt: bool,
     answer: oneshot::Sender<Result<(), ControlError>>,
-}
-
-impl State {
-    /// Turns that have not ended, if every prompt without a reply was accepted.
-    fn unfinished(&self) -> isize {
-        let prompts = self.calls.values().filter(|call| call.prompt);
-        self.running + prompts.map(|_| 1).sum::<isize>()
-    }
-
-    fn check(&self) -> Result<(), PipeError> {
-        if self.unfinished() < 0 {
-            return Err(PipeError::Unexpected(
-                "a turn ended that nobody had started",
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl Link {
@@ -371,6 +354,10 @@ impl Link {
                 return Err(ControlError::Closed);
             }
             let prompt = matches!(call, Call::Prompt(_));
+            // The agent may be idle again while the end still waits for room in the worker.
+            if prompt && std::mem::replace(&mut state.turn_open, true) {
+                return Err(ControlError::Busy);
+            }
             state.next_call += 1;
             let id = state.next_call;
             state.calls.insert(id, Waiting { prompt, answer });
@@ -417,6 +404,8 @@ impl Link {
     ) {
         // Dropped with this task, and the questions with it.
         let mut questions = JoinSet::new();
+        // Replaced at the end of a turn, which every open question of the turn sees.
+        let mut turn = watch::Sender::new(());
         let reason = loop {
             let frame = match pipe::read(&mut stdout).await {
                 Ok(Some(frame)) => frame,
@@ -424,7 +413,12 @@ impl Link {
                 Err(error) => break error.to_string(),
             };
             let taken = match frame {
-                ToDevice::Event(event) => self.event(event),
+                ToDevice::Event(event) => {
+                    if matches!(event, Event::TurnEnded(_)) {
+                        turn = watch::Sender::new(());
+                    }
+                    self.event(event)
+                }
                 ToDevice::Reply { id, result } => self.reply(id, result),
                 ToDevice::Ask { id, call } => match gate.clone() {
                     Some(gate) => {
@@ -433,8 +427,15 @@ impl Link {
                             break PipeError::Unexpected("too many questions").to_string();
                         }
                         let link = self.clone();
+                        let mut turn = turn.subscribe();
                         questions.spawn(async move {
-                            let verdict = gate.authorize(&call).await;
+                            // The driver may wait for a verdict even after the turn.
+                            let verdict = tokio::select! {
+                                verdict = gate.authorize(&call) => verdict,
+                                _ = turn.changed() => Verdict::Deny {
+                                    reason: "the turn has ended".into(),
+                                },
+                            };
                             link.send(ToWorker::Verdict { id, verdict }).await;
                         });
                         Ok(())
@@ -462,9 +463,8 @@ impl Link {
             .room
             .pop_front()
             .ok_or(PipeError::Unexpected("there is no room for an event"))?;
-        if matches!(event, Event::TurnEnded(_)) {
-            state.running -= 1;
-            state.check()?;
+        if matches!(event, Event::TurnEnded(_)) && !std::mem::take(&mut state.turn_open) {
+            return Err(PipeError::Unexpected("no turn is open"));
         }
         place.send(event);
         Ok(())
@@ -479,12 +479,12 @@ impl Link {
             .calls
             .remove(&id)
             .ok_or(PipeError::Unexpected("nobody asked for this reply"))?;
-        if call.prompt && result.is_ok() {
-            state.running += 1;
+        if call.prompt && result.is_err() && !std::mem::take(&mut state.turn_open) {
+            return Err(PipeError::Unexpected("a refused prompt had a turn"));
         }
         // The caller may have gone away.
         let _ = call.answer.send(result);
-        state.check()
+        Ok(())
     }
 
     /// Ends the session on this side. The worker sees its stdin close.
@@ -497,8 +497,7 @@ impl Link {
         state.writer.abort();
         state.room.clear();
         // Whoever closes a session interrupts its turn.
-        if state.unfinished() > 0 {
-            state.running -= 1;
+        if state.turn_open {
             last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
@@ -508,12 +507,9 @@ impl Link {
                 }
             }));
         }
-        // Every end belongs to one accepted prompt. A prompt without a reply may have started, so
-        // its caller learns the reason from the end of the turn.
+        // A prompt without a reply has its end already, or it may have started and got the one above.
         for call in std::mem::take(&mut state.calls).into_values() {
-            let accepted = call.prompt && state.running < 0;
-            state.running += isize::from(accepted);
-            let _ = call.answer.send(if accepted {
+            let _ = call.answer.send(if call.prompt {
                 Ok(())
             } else {
                 Err(ControlError::Closed)

@@ -53,6 +53,9 @@ Copied unchanged from `packages/core/src/__tests__/` at the same commit.
 | `direct-channel-v1.json` | `golden/` | `46abb07fcf49a07082af51c2c0a49b6349e393b048f73907c35048b6c4c51a8e` | `direct_channel.rs` |
 | `rfc9180-a3-1-base.json` | `fixtures/` | `f9b1c97b26380502960f2a10286672c034dde51f5bacc7f6ddf81ce415b044a8` | `hpke.rs` |
 | `rust-hpke-interop-vectors.json` | `fixtures/` | `73f88ef304ac47f47d554655db5b4c02971066816821d1be71ad959620238c66` | `hpke.rs` |
+| `sealed-payload-v1.json` | `golden/` | `433828b096f6ec5cb9ec247774e1806d65ddeca3a9bb8a347e6317dd0af1b27b` | `sealed.rs` |
+| `member-rules-v1.json` | `golden/` | `161310ce3e81574c3230c126cd4c0e9420b551b7d1d927a02b5975182c3ae9c4` | `sealed.rs` |
+| `provider-secret-v1.canonical.json` | `golden/` | `cca2dad16dbda7451311e906a5f34c60946f9a24a354e0ad8cc901f3cd90ca54` | `sealed.rs` |
 | `wycheproof-ecdh-secp256r1-ecpoint.json` | `fixtures/` | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` | `hpke.rs` |
 | `wycheproof-aes-gcm.json` | `fixtures/` | `985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7` | `hpke.rs` |
 
@@ -60,3 +63,24 @@ The Wycheproof files are third-party: [Project Wycheproof](https://github.com/C2
 `c0cfeee0654850a5f407628a00381e6e685227cd`, `testvectors_v1/ecdh_secp256r1_ecpoint_test.json` and
 `testvectors_v1/aes_gcm_test.json`, Apache-2.0. The RFC 9180 file transcribes Appendix A.3.1 of the RFC.
 The rust-hpke file was made by the TypeScript SDK with the `hpke` crate 0.15.2.
+
+# Sealed cases
+
+`generate-sealed-cases.ts` writes this file from the TypeScript SDK at the same commit, with zod 4.6.7 and Bun 1.4.5.
+
+| File | SHA-256 | Used by |
+| --- | --- | --- |
+| `sealed-cases-v1.json` | `e44f13aa180689d5464b4e44cc3a999149211d18f3d42c137381da925b06b271` | `sealed.rs` |
+
+It has inputs that the TypeScript SDK made and takes, and inputs that break one rule each, with the TypeScript verdict.
+Every other part of such an input is signed and sealed like a valid one, so only that rule can refuse it.
+The test names the three inputs that TypeScript takes and this crate refuses.
+The keys come from public labels. The signatures and HPKE keys are random, so another run gives another file with the same verdicts.
+
+To replace the file, export the TypeScript sources, link their packages, and run the script:
+
+```bash
+git -C <byok-sdk> archive ed772a78e packages/core | tar x -C <export>
+ln -s <byok-sdk>/packages/core/node_modules <export>/packages/core/node_modules
+bun crates/byok-wire/tests/golden/generate-sealed-cases.ts <export>
+```
