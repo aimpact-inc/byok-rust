@@ -14,10 +14,10 @@ use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
 use byok_store::runs::{
-    Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, apply, execute,
-    forget, submit, write_rows,
+    Join, JoinError, Joined, News, Place, RowChange, RowCheck, RunError, RunStore, Step, apply,
+    execute, forget, submit, write_rows,
 };
-use byok_store::{Applied, PostgresStore, StoreError};
+use byok_store::{Applied, AttemptStore, PostgresStore, StoreError};
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
@@ -248,16 +249,39 @@ async fn the_content_of_a_task_stays_out_of_the_log() {
     assert!(PARAMETERS.load(Relaxed) && !LEAKED.load(Relaxed));
 }
 
-/// Passes one connection after the other on to the server. While `cut` is set, it swallows the
-/// answer to a COMMIT and hangs up.
-async fn proxy(server: String, cut: Arc<AtomicBool>) -> u16 {
+/// Stands between a store and its database.
+struct Proxy {
+    url: String,
+    /// The next answer to a COMMIT gets lost, together with its connection.
+    cut: Arc<AtomicBool>,
+    /// While somebody holds it, no new connection gets through.
+    gate: Arc<Mutex<()>>,
+}
+
+async fn proxy(database: &Database) -> Proxy {
+    let config = &database.config;
+    let (Host::Tcp(host), port) = (&config.get_hosts()[0], config.get_ports()[0]) else {
+        panic!("the test needs a TCP address");
+    };
+    let server = format!("{host}:{port}");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
+    write!(url, " port={port} dbname={}", config.get_dbname().unwrap()).unwrap();
+    if let Some(user) = config.get_user() {
+        write!(url, " user='{user}'").unwrap();
+    }
+    if let Some(password) = config.get_password() {
+        write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
+    }
+    let (cut, gate) = (Arc::<AtomicBool>::default(), Arc::<Mutex<()>>::default());
+    let (cuts, open) = (Arc::clone(&cut), Arc::clone(&gate));
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
+            drop(open.lock().await);
             let server = TcpStream::connect(&server).await.unwrap();
-            let cut = Arc::clone(&cut);
+            let cut = Arc::clone(&cuts);
             tokio::spawn(async move {
                 let (mut from_client, mut to_client) = client.into_split();
                 let (mut from_server, mut to_server) = server.into_split();
@@ -276,46 +300,27 @@ async fn proxy(server: String, cut: Arc<AtomicBool>) -> u16 {
                         to_server.shutdown().await.unwrap();
                         return;
                     }
-                    to_server.write_all(&buffer[..length]).await.unwrap();
+                    if to_server.write_all(&buffer[..length]).await.is_err() {
+                        return;
+                    }
                 }
             });
         }
     });
-    port
+    Proxy { url, cut, gate }
 }
 
 #[tokio::test]
 #[ignore = "needs BYOK_POSTGRES_URL"]
 async fn a_lost_answer_to_a_commit_is_not_taken_for_a_failure() {
     let database = Database::new("lost_answer").await;
-    let (Host::Tcp(host), port) = (
-        &database.config.get_hosts()[0],
-        database.config.get_ports()[0],
-    ) else {
-        panic!("the test needs a TCP address");
-    };
-    let cut = Arc::new(AtomicBool::new(false));
-    let port = proxy(format!("{host}:{port}"), Arc::clone(&cut)).await;
-    let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
-    let (user, password) = (database.config.get_user(), database.config.get_password());
-    write!(
-        url,
-        " port={port} dbname={}",
-        database.config.get_dbname().unwrap()
-    )
-    .unwrap();
-    if let Some(user) = user {
-        write!(url, " user='{user}'").unwrap();
-    }
-    if let Some(password) = password {
-        write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
-    }
-    let store = PostgresStore::connect(&url, NoTls, 1).await.unwrap();
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
     let (tenant, id) = (contract::tenant("a"), contract::installation());
     contract::register::register(&store, &tenant, &id).await;
 
     let submission = contract::runs::submission("r");
-    cut.store(true, Relaxed);
+    proxy.cut.store(true, Relaxed);
     let lost = submit(&store, &tenant, submission.clone(), "".into(), 0).await;
     let uncertain = matches!(lost, Err(RunError::Store(StoreError::Uncertain(_))));
     assert!(uncertain, "{lost:?}");
@@ -612,4 +617,70 @@ async fn concurrent_pairings_follow_each_other() {
         .await;
     assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
     assert_eq!(second, Enrolled::CodeRefused);
+}
+
+/// The second process of the next test, which starts this binary again. Alone it does nothing.
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn another_process() {
+    let Ok(url) = std::env::var(OTHER_DATABASE) else {
+        return;
+    };
+    let store = PostgresStore::connect(&url, NoTls, 1).await.unwrap();
+    let run = std::env::var(OTHER_RUN).unwrap();
+    let mut submission = contract::runs::submission(&run);
+    // A queue of its own, so that its offer goes out at once.
+    submission.agent = AgentId::new(run).unwrap();
+    submit(&store, &contract::tenant("a"), submission, "".into(), 0)
+        .await
+        .unwrap();
+}
+
+const OTHER_DATABASE: &str = "BYOK_TEST_OTHER_DATABASE";
+const OTHER_RUN: &str = "BYOK_TEST_OTHER_RUN";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_listener_hears_another_process_also_after_a_lost_connection() {
+    let database = Database::new("news").await;
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    let control = database.control().await;
+    let sql = "SELECT pid FROM pg_stat_activity
+               WHERE datname = current_database() AND query = 'LISTEN byok'";
+    let listener: i32 = control.query_one(sql, &[]).await.unwrap().get(0);
+    let submit_elsewhere = |run: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "another_process"])
+            .env(OTHER_DATABASE, &database.url)
+            .env(OTHER_RUN, run)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let heard = async |news: News| {
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, news).await.unwrap();
+        let mail = store.deliveries(&tenant, &id, 0, 9).await.unwrap();
+        mail.len()
+    };
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("first");
+    assert_eq!(heard(news).await, 1);
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    let closed = proxy.gate.lock().await;
+    let sql = "SELECT pg_terminate_backend($1)";
+    control.execute(sql, &[&listener]).await.unwrap();
+    submit_elsewhere("second");
+    drop(closed);
+    assert_eq!(heard(news).await, 2);
+
+    // Whatever ended the last wait, the new connection listens now.
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("third");
+    assert_eq!(heard(news).await, 3);
 }

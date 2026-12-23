@@ -7,6 +7,7 @@ mod failure;
 pub mod keys;
 mod pairing;
 mod provider;
+mod run;
 mod secret;
 
 use byok_device::identity::Secrets;
@@ -14,6 +15,7 @@ use byok_platform::key_store::KeyStoreError;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use failure::{EXIT_CODES, Exit, Failure};
+use std::fmt::Display;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -49,6 +51,9 @@ enum Action {
     Pair(pairing::Pair),
     /// Shows the pairing that this device has. Does not ask the Host
     Status,
+    /// Takes tasks from the Host and runs them, until it gets SIGINT, SIGTERM or SIGHUP. The agents
+    /// get the environment of this command
+    Run(run::Run),
     /// The model services for an agent that has no configuration of its own, such as the built-in Pi.
     /// Stop `byok run` before you change one
     #[command(subcommand)]
@@ -74,7 +79,7 @@ pub fn run(open_keys: OpenKeys) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(Failure { exit, text }) => {
-            let _ = writeln!(std::io::stderr(), "byok: {text}.");
+            say(text);
             exit.into()
         }
     }
@@ -87,23 +92,41 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
             .map_err(|error| Failure::new(Exit::Usage, format!("--root: {error}")))?,
         None => default_root()?,
     };
-    let secrets = open_keys(key_file.as_deref()).map_err(|error| {
-        let needs_file = cfg!(target_os = "linux")
-            && key_file.is_none()
-            && matches!(error, KeyStoreError::Unavailable(_));
-        let failure = Failure::from(error);
-        if needs_file {
-            failure.hint("On a machine without a desktop, name a file for the keys with --key-file")
-        } else {
-            failure
-        }
-    })?;
+    let open_keys = || {
+        open_keys(key_file.as_deref()).map_err(|error| {
+            let needs_file = cfg!(target_os = "linux")
+                && key_file.is_none()
+                && matches!(error, KeyStoreError::Unavailable(_));
+            let failure = Failure::from(error);
+            if needs_file {
+                let hint =
+                    "On a machine without a desktop, name a file for the keys with --key-file";
+                failure.hint(hint)
+            } else {
+                failure
+            }
+        })
+    };
     match command.action {
-        Action::Pair(options) => pairing::pair(options, &root, secrets),
-        Action::Status => pairing::status(&root, &*secrets),
-        Action::Provider(action) => provider::act(action, &root, secrets),
-        Action::Unpair => pairing::unpair(&root, &*secrets),
+        Action::Pair(options) => pairing::pair(options, &root, open_keys()?),
+        Action::Status => pairing::status(&root, &*open_keys()?),
+        Action::Run(options) => run::run(&options, &root, open_keys),
+        Action::Provider(action) => provider::act(action, &root, open_keys()?),
+        Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
+}
+
+/// A line for the person or the log of the service manager. It never holds a secret.
+fn say(line: impl Display) {
+    // Nobody may be reading any more.
+    let _ = writeln!(std::io::stderr(), "byok: {line}.");
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::new(Exit::Failed, error))
 }
 
 fn has_root(root: &Path) -> Result<bool, Failure> {
