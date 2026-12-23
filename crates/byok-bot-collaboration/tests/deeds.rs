@@ -141,16 +141,28 @@ impl World {
     }
 
     fn end(&self, id: &ThreadId, deeds: Vec<Deed>, limits: &Limits) -> Result<Decision, Refusal> {
+        self.end_beside(0, id, deeds, limits)
+    }
+
+    /// With this many active threads that the world does not hold.
+    fn end_beside(
+        &self,
+        more: usize,
+        id: &ThreadId,
+        deeds: Vec<Deed>,
+        limits: &Limits,
+    ) -> Result<Decision, Refusal> {
         let thread = &self.threads[id];
         let running = thread.running().unwrap();
         let [workers, device] = slots(&[id]);
         let threads: Vec<Thread> = self.threads.values().cloned().collect();
         let reach = Reach {
             threads: &threads,
-            active: threads
-                .iter()
-                .filter(|it| !it.is_main() && it.is_active())
-                .count(),
+            active: more
+                + threads
+                    .iter()
+                    .filter(|it| !it.is_main() && it.is_active())
+                    .count(),
             providers: &["fast".into(), "deep".into()],
             limits,
         };
@@ -487,4 +499,26 @@ fn a_full_thread_takes_no_more_work() {
         _ => None,
     });
     assert_eq!(serde_json::to_value(root).unwrap()["messages"], 0);
+}
+
+#[test]
+fn a_thread_that_a_message_wakes_counts_as_active() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    world = world
+        .step(Step::Run(id.clone()))
+        .step(Step::End(id.clone(), vec![]));
+    world = world.step(Step::Say).step(Step::Run(main_id()));
+    let deeds = vec![world.message(&id, 0), world.open(1)];
+    for (active, refused) in [(14, vec![]), (15, vec![WhyNot::TooManyThreads])] {
+        let ended = world.end_beside(active, &main_id(), deeds.clone(), &Limits::DEFAULT);
+        let rows = commit(ended.unwrap());
+        assert_eq!(World::refused(&rows), refused);
+    }
 }

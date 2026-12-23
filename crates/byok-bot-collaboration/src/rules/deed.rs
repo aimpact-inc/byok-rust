@@ -102,7 +102,7 @@ impl Asking<'_> {
             asking: self,
             root,
             now,
-            opened: 0,
+            woken: 0,
             changed: Vec::new(),
             turns: Vec::new(),
         };
@@ -124,7 +124,8 @@ struct Doing<'a> {
     asking: &'a Asking<'a>,
     root: &'a mut Root,
     now: u64,
-    opened: usize,
+    /// Threads that had no work before.
+    woken: usize,
     changed: Vec<Thread>,
     turns: Vec<Turn>,
 }
@@ -158,7 +159,7 @@ impl Doing<'_> {
                     return Err(WhyNot::OnlyObserves);
                 }
                 self.offered(provider)?;
-                if reach.active + self.opened >= ACTIVE_THREADS_MAX {
+                if reach.active + self.woken >= ACTIVE_THREADS_MAX {
                     return Err(WhyNot::TooManyThreads);
                 }
                 self.affordable(self.root.opened < OPENED_PER_ROOT)?;
@@ -171,7 +172,6 @@ impl Doing<'_> {
                 let new = self.new_turn(new, request, turn.authority, Lane::Background);
                 self.give(&mut thread, new)?;
                 self.root.opened += 1;
-                self.opened += 1;
                 thread
             }
             Deed::Message {
@@ -271,7 +271,9 @@ impl Doing<'_> {
 
     fn give(&mut self, to: &mut Thread, new: New) -> Result<(), WhyNot> {
         // The thread is open, so only its queue can refuse.
+        let idle = !to.is_active();
         let turn = to.add(new, self.now).map_err(|_| WhyNot::QueueFull)?;
+        self.woken += usize::from(idle);
         self.turns.push(turn);
         Ok(())
     }
