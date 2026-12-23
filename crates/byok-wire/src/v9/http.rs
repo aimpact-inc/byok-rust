@@ -58,6 +58,9 @@ bodies!(
     MessagesSendResponse
 );
 
+mod blob;
+pub use blob::{BlobDownloadUrlResponse, CreateBlobRequest, CreateBlobResponse};
+
 fn parse(text: &str) -> Result<Json, PayloadError> {
     Json::parse(text).map_err(|error| Rule::Json(error.to_string()).into())
 }
