@@ -585,6 +585,23 @@ async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
     assert!(!again.is_there());
     assert!(again.revision() > last.revision());
     assert_eq!(given(&host, &device, 3).await.unwrap().0, 4);
+
+    // The texts of a revoked device go, and those of another one stay.
+    let tenant = tenant("a");
+    let kept = InstallationId::new(other.id.as_str()).unwrap();
+    let agents = ["agent", "agent-2"].map(|agent| AgentId::new(agent).unwrap());
+    for (installation, agent) in [(&installation, &agents[1]), (&kept, &agents[0])] {
+        let runs = &host.app.runs;
+        let given = runs.give_home(&tenant, installation, agent, "Be kind.", START);
+        given.await.unwrap();
+    }
+    let texts = || -> i64 {
+        let sql = "SELECT count(*) FROM extension_rows WHERE body LIKE '%Be kind.%'";
+        host.file().query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(texts(), 3);
+    assert!(host.app.revoke(&tenant, &installation).await.unwrap());
+    assert_eq!(texts(), 1);
 }
 
 #[tokio::test]
