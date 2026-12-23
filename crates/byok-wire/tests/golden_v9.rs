@@ -57,7 +57,7 @@ fn a_malformed_frame_is_refused_with_its_cause() {
     let largest = frame("task.started", r#","task_id":"t","seq":9007199254740991"#);
     assert!(Envelope::decode(&largest).is_ok());
 
-    let cases: [(String, Expected); 10] = [
+    let cases: [(String, Expected); 12] = [
         (valid.replace("\"v\":9", "\"v\":10"), |error| {
             matches!(error, DecodeError::Version(10))
         }),
@@ -92,6 +92,15 @@ fn a_malformed_frame_is_refused_with_its_cause() {
         (frame("task.unknown", r#","task_id":"t""#), |error| {
             matches!(error, DecodeError::Json(_))
         }),
+        // The frame fields by position, which a derived struct would read.
+        (
+            r#"[9,"00000000-0000-4000-8000-000000000001","2026-01-01T00:00:00.000Z","task.started","t",null,null,{}]"#.into(),
+            |error| matches!(error, DecodeError::Json(_)),
+        ),
+        (
+            valid.replace(r#""task.started""#, r#"{"task.started":null}"#),
+            |error| matches!(error, DecodeError::Json(_)),
+        ),
     ];
     for (text, expected) in cases {
         let error = Envelope::decode(&text).expect_err(&text);

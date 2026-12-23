@@ -3,6 +3,7 @@
 //! The frame owns the version, the identity and timestamp formats, and which message carries
 //! `task_id` and `seq`. An envelope keeps its payload as the received bytes, so it can relay them.
 //! [`Envelope::task`] reads the payload of a `task.*` message. The other payloads have no types yet.
+//! `tests/golden/README.md` lists the input that TypeScript accepts and this codec refuses.
 
 pub mod common;
 pub mod event;
@@ -25,8 +26,10 @@ pub use schema::{
 };
 pub use task::TaskPayload;
 
+use crate::object;
 use format::{Fraction, Zone, is_date_time, is_uuid};
 use schema::MAX_SAFE_INTEGER;
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -164,12 +167,20 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// A string only. The derived form also reads `{"task.cancel":null}`.
+fn message_type<'de, D>(deserializer: D) -> Result<MessageType, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    MessageType::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
 #[derive(Deserialize)]
 struct Frame {
     v: u64,
     id: String,
     ts: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "message_type")]
     message_type: MessageType,
     #[serde(default, deserialize_with = "present")]
     task_id: Option<String>,
@@ -187,12 +198,12 @@ impl Envelope {
         struct Version {
             v: u64,
         }
-        let Version { v } = serde_json::from_str(text)?;
+        let Version { v } = object::from_str(text)?;
         if v != VERSION {
             return Err(DecodeError::Version(v));
         }
 
-        serde_json::from_str::<Frame>(text)?.check()
+        object::from_str::<Frame>(text)?.check()
     }
 
     /// Frames a payload. The same rules hold as for a received envelope.
