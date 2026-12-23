@@ -147,10 +147,10 @@ async fn a_device_can_go_on_after_its_old_work_was_forgotten() {
     assert_eq!(page.unwrap().next, None);
 
     // Its position is that of a message that is gone.
-    for query in ["cursor=0", "cursor=1", "cursor=2"] {
+    for query in ["cursor=0", "cursor=1", "cursor=3"] {
         let (status, page) = host.poll(&device, query).await;
         let page: Value = serde_json::from_str(&page).unwrap();
-        assert_eq!((status, &page["cursor"]), (StatusCode::OK, &json!(3)));
+        assert_eq!((status, &page["cursor"]), (StatusCode::OK, &json!(4)));
         assert_eq!(page["events"][0]["task_id"], "open.1");
         assert_eq!(page["events"].as_array().unwrap().len(), 1);
     }

@@ -86,7 +86,7 @@ impl Runs {
             return if run.is_some_and(|run| run.forgotten().is_some()) {
                 Ok(None)
             } else {
-                Err(StoreError::Backend("a run has no stored request".into()))
+                Err(StoreError::Backend("an attempt has no stored offer".into()))
             };
         };
         match Payload::decode(MessageType::TaskOffer, &request) {
