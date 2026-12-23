@@ -19,7 +19,7 @@ use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
 };
-use crate::store::rows::change;
+use crate::store::rows::{Record as _, change};
 use crate::store::{Bots, Call, Error, Find, Intent, PassOn, Request, Start, Started, agent};
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
@@ -808,8 +808,10 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Ok(None);
         };
-        let turn = self.bots.turn(tenant, &next.turn).await?;
-        let turn = turn.ok_or(Error::NotFound)?;
+        let (turn, revision) = ear::load::<Turn>(store, tenant, next.turn.as_str()).await?;
+        let (Some(turn), Some(turn_revision)) = (turn, revision) else {
+            return Err(Error::NotFound);
+        };
         let context = Context::load(store, tenant, &thread, &turn).await?;
         let block = async |reason: String, basis| {
             let intent = Intent::Block {
@@ -832,20 +834,28 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
+        // Another message can join the turn until it starts, and the agent has to read it.
+        let mut basis = place.basis;
+        basis.push(RowCheck {
+            area: Turn::AREA.into(),
+            key: turn.id.to_string(),
+            revision: turn_revision,
+        });
         let registry = &self.actions.registry;
         let actions = match ear::proposable(registry, &place.actions) {
             Ok(actions) => actions,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
-        let introduction = match self
-            .introduce(tenant, &thread, &place, &context.profile, now)
-            .await?
-        {
-            Introduced::There(home, check) => (home, check),
+        let to = (&place.device, place.wait);
+        let introduced = self.introduce(tenant, &thread, to, &context.profile, now);
+        let home = match introduced.await? {
+            Introduced::There(home, is_the_newest) => {
+                basis.push(is_the_newest);
+                home
+            }
             Introduced::Waits => return Ok(None),
-            Introduced::Never(reason) => return block(reason, place.basis).await,
+            Introduced::Never(reason) => return block(reason, basis).await,
         };
-        let (home, is_the_newest) = introduction;
         let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &actions);
         let (before, revision) = ear::load::<Told>(store, tenant, id.as_str()).await?;
@@ -861,7 +871,7 @@ impl Turns {
         let envelope = ear::envelope(&home, place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,
-            Err(error) => return block(error.to_string(), place.basis).await,
+            Err(error) => return block(error.to_string(), basis).await,
         };
         let start = Start {
             thread: id.clone(),
@@ -873,13 +883,13 @@ impl Turns {
                 runtime: place.runtime,
                 account: place.account,
                 opening: digest,
-                can_resume: place.can_resume,
+                can_resume: place.can_resume && !ear::may_have_broken(&thread),
             },
             device: place.device,
             device_limit: place.device_limit.0,
             limits: place.limits,
             wait: place.wait,
-            basis: place.basis.into_iter().chain([is_the_newest]).collect(),
+            basis,
             beside: vec![change(&told, revision)?],
         };
         // Trying again would not help, so the owner has to know.
@@ -919,7 +929,7 @@ impl Turns {
         &self,
         tenant: &TenantId,
         thread: &Thread,
-        place: &Place,
+        (device, wait): (&InstallationId, u64),
         profile: &Profile,
         now: u64,
     ) -> Result<Introduced, Error> {
@@ -928,7 +938,7 @@ impl Turns {
         };
         let text = content::introduction(&profile.name, &profile.instructions);
         let agent = agent(&profile.bot)?;
-        let before = Home::load(self.runs.store(), tenant, &place.device, &agent).await?;
+        let before = Home::load(self.runs.store(), tenant, device, &agent).await?;
         if let Some((home, _)) = before
             && home.text() == text
             && home
@@ -938,9 +948,7 @@ impl Turns {
             let reason = "the device does not take the instructions of this Bot";
             return Ok(Introduced::Never(reason.into()));
         }
-        let given = self
-            .runs
-            .give_home(tenant, &place.device, &agent, &text, now);
+        let given = self.runs.give_home(tenant, device, &agent, &text, now);
         let (home, check) = match given.await {
             Ok(given) => given,
             Err(HomeError::Unfit(why)) => return Ok(Introduced::Never(why.to_string())),
@@ -949,7 +957,7 @@ impl Turns {
         let Some(asked) = home.waits_since() else {
             return Ok(Introduced::There(home, check));
         };
-        let until = asked.max(next.since).saturating_add(place.wait);
+        let until = asked.max(next.since).saturating_add(wait);
         if until <= now {
             let reason = "the device did not say in time that it has the instructions of this Bot";
             return Ok(Introduced::Never(reason.into()));

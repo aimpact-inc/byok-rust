@@ -103,6 +103,9 @@ fn load_run(
 
 fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((installation, _)) = commit.mail() {
+        registered(&transaction, tenant, installation.as_str())?;
+    }
     for change in commit.runs() {
         write_runs(&transaction, tenant, change)?;
     }
@@ -113,7 +116,6 @@ fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(
         put_row(&transaction, tenant, row)?;
     }
     if let Some((installation, mail)) = commit.mail() {
-        registered(&transaction, tenant, installation.as_str())?;
         post(&transaction, tenant, installation, mail)?;
     }
     transaction.commit()?;

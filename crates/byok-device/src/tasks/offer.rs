@@ -10,7 +10,7 @@ use byok_wire::v9::offer::{
     TaskLimits, TerminalProjection,
 };
 use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::{Envelope, Payload};
+use byok_wire::v9::{Envelope, Payload, ResultContract};
 use std::fmt;
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ pub struct Assignment {
     pub target: ExecutionTarget,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
+    /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
+    pub coordinator: bool,
+    /// For [`Work::result`](crate::executions::Work::result).
+    pub result: Option<ResultContract>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -35,6 +39,8 @@ impl fmt::Debug for Assignment {
             .field("resume", &self.resume)
             .field("target", &self.target)
             .field("time_limit", &self.time_limit)
+            .field("coordinator", &self.coordinator)
+            .field("has_result", &self.result.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -100,10 +106,6 @@ impl Assignment {
             let code = DeclineCode::InputPreparationUnconfigured;
             return Err(never(code, "this device prepares no input"));
         }
-        if coordinator.is_some() {
-            let code = DeclineCode::CoordinatorUnsupported;
-            return Err(never(code, "this device runs no coordinator"));
-        }
         match agent_memory {
             // Without the tools for its memory a task runs as with `none`, and `IfAdmitted` asks for
             // just that.
@@ -120,13 +122,14 @@ impl Assignment {
             let code = DeclineCode::AgentMemoryCommitUnavailable;
             return Err(never(code, "this device has no memory for an agent"));
         }
-        match terminal_projection {
-            None | Some(TerminalProjection::None {}) => {}
-            Some(TerminalProjection::ResultDocument { .. }) => {
+        let result = match terminal_projection {
+            None | Some(TerminalProjection::None {}) => None,
+            Some(TerminalProjection::ResultDocument { contract, schema }) => {
+                let result = ResultContract::new(&contract, schema);
                 let code = DeclineCode::ResultContractUnknown;
-                return Err(never(code, "this device returns no result document"));
+                Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
-        }
+        };
         for (is_asked, what) in [
             (images.is_some(), "input images"),
             (home_access.is_some(), "readers of an agent home"),
@@ -153,6 +156,8 @@ impl Assignment {
             },
             target,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
+            coordinator: coordinator.is_some(),
+            result,
         })
     }
 }

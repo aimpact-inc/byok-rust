@@ -28,6 +28,7 @@ use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::future::pending;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::NoBlobs;
@@ -63,11 +64,18 @@ struct Settings {
     account: Option<&'static str>,
 }
 
-struct Fixed(Arc<Mutex<Settings>>);
+/// Happens while the product looks for a place.
+type Meanwhile = Arc<Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>>;
+
+struct Fixed(Arc<Mutex<Settings>>, Meanwhile);
 
 #[async_trait]
 impl Product for Fixed {
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
+        let meanwhile = self.1.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
         let settings = self.0.lock().unwrap().clone();
         if settings.is_down {
             return Err(StoreError::Backend("no settings".into()));
@@ -254,6 +262,7 @@ fn said(thread: ThreadId, id: &str, text: &str) -> Said {
 struct Stage {
     dir: TempDir,
     settings: Arc<Mutex<Settings>>,
+    meanwhile: Meanwhile,
     mails: Mails,
     clock: Clock,
     now: u64,
@@ -276,6 +285,7 @@ impl Stage {
         let stage = Self {
             dir: TempDir::new().unwrap(),
             settings: Arc::new(Mutex::new(settings)),
+            meanwhile: Meanwhile::default(),
             mails: Mails::default(),
             clock: Clock::default(),
             now: 1,
@@ -320,7 +330,7 @@ impl Stage {
             blobs: Arc::new(NoBlobs),
             registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
-            product: Arc::new(Fixed(self.settings.clone())),
+            product: Arc::new(Fixed(self.settings.clone(), self.meanwhile.clone())),
             keep: Keep::DEFAULT,
         })
     }
@@ -549,7 +559,52 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
 }
 
 #[tokio::test]
+async fn a_message_that_joins_a_turn_while_it_starts_reaches_the_agent() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    // The owner goes ahead of it, and messages join his turn while something else waits.
+    let planned = Call::of_host(Intent::Trigger {
+        thread: main_thread(),
+        new: TurnId::new("planned").unwrap(),
+        request: "the plan".into(),
+        authority: Authority::Owner,
+    });
+    let host = stage.host();
+    host.bots().execute(&tenant(), &planned, 2).await.unwrap();
+    let turn = stage.say("two").await;
+    let (host, now) = (stage.host(), stage.now);
+    let joins = async move {
+        let third = said(main_thread(), "third", "three");
+        let joined = host.say(&tenant(), &owner(), third, now).await.unwrap();
+        assert_eq!(joined, Reply::Turn(turn));
+    };
+    *stage.meanwhile.lock().unwrap() = Some(Box::pin(joins));
+    stage.complete(&first, "answer one", "s1", None).await;
+    let second = stage.offer().await;
+    assert!(
+        second.text().ends_with("(1) two\n\n(2) three"),
+        "{}",
+        second.text()
+    );
+}
+
+#[tokio::test]
 async fn a_lost_session_starts_again_with_what_it_knew() {
+    let unavailable = json!({"cause": "probe_failed"});
+    for said in [
+        json!({"reason": "gone", "code": "reader_session_unavailable", "retryable": false}),
+        json!({
+            "reason": "gone", "code": "runtime_unavailable", "runtimeUnavailable": unavailable,
+            "retryable": false,
+        }),
+        json!({"reason": "gone", "retryable": false}),
+    ] {
+        starts_again(said).await;
+    }
+}
+
+async fn starts_again(said: Value) {
     let mut stage = Stage::new().await;
     stage.say("one").await;
     let first = stage.offer().await;
@@ -561,8 +616,6 @@ async fn a_lost_session_starts_again_with_what_it_knew() {
         reason: "gone".into(),
         retryable: false,
     };
-    // A device has no code for a writer.
-    let said = json!({"reason": "gone", "retryable": false});
     let kind = MessageType::TaskDecline;
     stage.settle(&resumed, report, kind, said).await;
     let again = stage.offer().await;
@@ -632,6 +685,32 @@ async fn a_bot_works_only_where_its_newest_instructions_are() {
     // The old session read the old instructions.
     assert_eq!(second.session(), None);
     assert!(second.text().contains("answer one"));
+}
+
+#[tokio::test]
+async fn a_turn_after_an_unclear_failure_does_not_go_on_with_the_session() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    stage.complete(&first, "answer one", "s1", None).await;
+    stage.say("two").await;
+    let second = stage.offer().await;
+    assert_eq!(second.session(), Some("s1"));
+    stage.claim(&second).await;
+    let report = Report::Failed {
+        reason: "there is no session s1".into(),
+        retryable: false,
+    };
+    let said = json!({
+        "executor": {"id": "codex"}, "reason": "there is no session s1", "retryable": false,
+        "failure": {"class": "unknown"},
+    });
+    let kind = MessageType::TaskFail;
+    stage.settle(&second, report, kind, said).await;
+    stage.say("three").await;
+    let third = stage.offer().await;
+    assert_eq!(third.session(), None);
+    assert!(third.text().contains("answer one"));
 }
 
 #[tokio::test]

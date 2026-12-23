@@ -220,6 +220,10 @@ impl Refusal {
                 code: Some(DeclineCode::FileScopeUnsupported),
                 ..unable
             },
+            OpenError::Unsupported(what) if what == "read_only" => Self {
+                code: Some(DeclineCode::CoordinatorUnsupported),
+                ..unable
+            },
             OpenError::Unsupported(_) | OpenError::Missing(_) => unable,
             OpenError::Unavailable(Unavailable { cause, .. }) => Self::unavailable(match cause {
                 UnavailableCause::NotInstalled => RuntimeUnavailableCause::NotInstalled,

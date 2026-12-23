@@ -148,6 +148,7 @@ impl From<IdentityError> for Failure {
             IdentityError::Slot(_)
             | IdentityError::Random
             | IdentityError::InstalledElsewhere(_)
+            | IdentityError::Claim(_)
             | IdentityError::Canonical(_) => Exit::Failed,
         };
         Self::new(exit, error)

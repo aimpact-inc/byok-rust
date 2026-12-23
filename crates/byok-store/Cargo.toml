@@ -29,9 +29,12 @@ tokio-postgres = { workspace = true, optional = true }
 [dev-dependencies]
 byok-store = { path = ".", features = ["files", "postgres", "sqlite", "testing"] }
 log.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true

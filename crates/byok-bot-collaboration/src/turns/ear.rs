@@ -19,11 +19,11 @@ use byok_host::runs::{Added, Followed, Follower, Home};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RunStore};
-use byok_wire::v9::common::{AgentProfileRevision, ToolsetId};
+use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
-    AgentEvidence, Complete, Fail, InferenceUsage, MemoryChange, TaskFailure,
+    AgentEvidence, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure, TaskFailure,
 };
 use byok_wire::v9::{MessageType, Payload, UniqueList};
 use serde::{Deserialize, Serialize};
@@ -644,14 +644,35 @@ fn details(decline: &Decline) -> &DeclineDetails {
     }
 }
 
-/// The device does not have the session that the run continues, or cannot go on with it. It has no
-/// code of its own for a writer. A new session that is declined for another reason ends the turn.
+/// The device cannot go on with the session of the run. It has no name of its own for an agent that
+/// does not open an old session: that looks like an agent that does not start at all. A turn that is
+/// declined with a new session too fails.
 fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
-    matches!(ended.running.session, Plan::Resume { .. })
-        && match &details.code {
-            Some(code) => matches!(code, DeclineCode::ReaderSessionUnavailable),
-            None => details.retryable == Some(false),
+    let cause = details.runtime_unavailable.as_ref().map(|it| &it.cause);
+    let is_lost = match &details.code {
+        Some(DeclineCode::ReaderSessionUnavailable) => true,
+        Some(DeclineCode::RuntimeUnavailable) => {
+            matches!(cause, Some(RuntimeUnavailableCause::ProbeFailed))
         }
+        // It has another introduction of the Bot than the session, or no such session.
+        None => details.retryable == Some(false),
+        Some(_) => false,
+    };
+    is_lost && matches!(ended.running.session, Plan::Resume { .. })
+}
+
+/// The last turn failed without a reason that the device knows. An agent that cannot open its old
+/// session after the claim looks like this too, and then no later turn could go on with it.
+pub(super) fn may_have_broken(thread: &Thread) -> bool {
+    let ending = thread.last().map(|last| &last.ending);
+    let Some(Ending::Failed {
+        failure: Failure::Run { class, .. },
+    }) = ending
+    else {
+        return false;
+    };
+    let unclear = [RuntimeFailure::Unknown, RuntimeFailure::RuntimeExited];
+    unclear.iter().any(|it| it.as_str() == class)
 }
 
 /// Open threads that the main thread hears of.

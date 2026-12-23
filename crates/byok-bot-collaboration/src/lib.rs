@@ -12,4 +12,4 @@ pub mod rules;
 pub mod store;
 pub mod turns;
 
-pub use ids::{BotId, CardId, ClaimId, IdError, PersonId, QuestionId, ThreadId, TurnId};
+pub use ids::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
