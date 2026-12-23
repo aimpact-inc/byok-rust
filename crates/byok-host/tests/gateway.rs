@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use byok_device::gateway::{Gateway, Grant, Limits, Listed, Permission, Tools};
 use byok_host::extensions::{self, Caller, Credential, Definition, Registry, Tool, ToolError};
 use byok_kernel::{AgentId, AttemptId, RunId, TenantId};
-use byok_runtime::{OpenError, ToolCall};
+use byok_runtime::ToolCall;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -125,7 +125,7 @@ async fn an_agent_gets_the_toolsets_of_the_registry_as_they_are() {
     let (_holder, grant) = Grant::new();
     let always = Arc::new(Always(grant));
     let tools = served("Reads a price.");
-    let serving = gateway.serve(tools.clone(), always.clone(), None).unwrap();
+    let serving = gateway.serve(tools.clone(), always).unwrap();
     let url = &serving.address().url;
 
     let listed = tools.listed();
@@ -148,9 +148,7 @@ async fn an_agent_gets_the_toolsets_of_the_registry_as_they_are() {
     assert_eq!(call(json!({})).await, ("the tool failed".into(), true));
 
     // The product starts again, first as it was, then with other words for the model.
-    let first = Some(serving.digest());
-    let same = gateway.serve(served("Reads a price."), always.clone(), first);
-    assert_eq!(same.unwrap().digest(), serving.digest());
-    let changed = gateway.serve(served("Reads a share price."), always, first);
-    assert!(matches!(changed, Err(OpenError::NotResumable(_))));
+    assert_eq!(served("Reads a price.").listed().digest, listed.digest);
+    let changed = served("Reads a share price.").listed().digest;
+    assert_ne!(changed, listed.digest);
 }
