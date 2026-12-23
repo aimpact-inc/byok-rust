@@ -175,9 +175,17 @@ fn readers_work_beside_the_writer_in_directories_of_their_own() {
         } else {
             day - Duration::from_secs(index.into())
         };
-        let _ = fs::File::open(&run)
-            .unwrap()
-            .set_modified(SystemTime::now() - age);
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opens a directory.
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        let run = options.open(&run).unwrap();
+        run.set_modified(SystemTime::now() - age).unwrap();
     }
 
     let mut writer = device.acquire("a", Access::Writer).unwrap();
@@ -190,11 +198,8 @@ fn readers_work_beside_the_writer_in_directories_of_their_own() {
     assert!(busy("task.9"));
     device.read("b", "task.1", None).unwrap().release();
 
-    if cfg!(unix) {
-        // Windows does not let this test change the times.
-        assert_eq!(fs::read_dir(&runs).unwrap().count(), 32);
-        assert!(!runs.join("old-15").exists() && runs.join("old-16").exists());
-    }
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 32);
+    assert!(!runs.join("old-15").exists() && runs.join("old-16").exists());
 
     readers[0].release();
     readers[0].release();
