@@ -8,4 +8,5 @@ pub mod http;
 pub mod identity;
 pub mod mailbox;
 pub mod providers;
+pub mod runtimes;
 pub mod worker;

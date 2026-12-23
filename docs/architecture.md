@@ -105,6 +105,18 @@ sequenceDiagram
 
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 
+## 准入
+
+`byok_device::runtimes` 在认领之前选好 runtime，填好 `Launch`。做不到的在这里拒绝，任务还能去别的设备。
+
+- Host 点名了 runtime，就用那一个。让设备自己选时，按产品给的顺序取第一个能跑的。
+- 用 agent 自己的登录：`device-default` 什么都不改，`subscription` 指定模型，并要求登录的确是订阅，免得改走按量付费的 key。
+- 用 byok 的服务：`byok-profile` 从本机的档案里取地址、模型和 key。没有 runtime 支持 `byok` 和 `adapter-model`，所以拒绝。
+- 选好后 `probe` 一次：选项按 `Descriptor` 核对，和 `open` 用同一个函数；再确认程序在哪、能不能启动、版本够不够。CLI 按用户的 `PATH` 和常见安装位置找，内置 Pi 的位置由产品给。
+- 拒绝带 wire v9 的代码和能不能重试。原因里不写本机路径，也不引用 agent 的原话。
+
+Codex 要先问过自己的服务，才说得出登录是不是订阅，所以断网时答案是“没查到”，可以重试。
+
 ## Attempt 的状态
 
 ```mermaid
