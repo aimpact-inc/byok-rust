@@ -4,6 +4,7 @@
 //! every user of the machine can read those.
 
 mod config;
+mod doctor;
 mod failure;
 pub mod keys;
 mod pairing;
@@ -69,6 +70,8 @@ enum Action {
     Provider(provider::Action),
     /// `byok run` in the background, by launchd on macOS or systemd on Linux
     Service(service::Options),
+    /// Looks for what keeps this device from its work, and says how to repair it. Changes nothing
+    Doctor(doctor::Options),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -89,6 +92,7 @@ pub fn run(open_keys: OpenKeys) -> ExitCode {
         | Action::Status
         | Action::Run(_)
         | Action::Service(_)
+        | Action::Doctor(_)
         | Action::Provider(_)
         | Action::Unpair => None,
     };
@@ -120,6 +124,16 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         Some(path) => Config::read(path)?,
         None => Config::default(),
     };
+    let given = [
+        ("--config", &config_file),
+        ("--root", &root),
+        ("--key-file", &key_file),
+    ];
+    let given = given.into_iter().filter_map(|(option, path)| {
+        let path = path.as_ref()?.display().to_string();
+        Some(format!(" {option} '{}'", path.replace('\'', "'\\''")))
+    });
+    let given = given.collect();
     let key_file = key_file.or_else(|| config.key_file.clone());
     let root = match root.or_else(|| config.root.clone()) {
         Some(root) => std::path::absolute(root)
@@ -141,18 +155,18 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
             }
         })
     };
+    let place = service::Place {
+        given,
+        config: config_file.as_deref(),
+        root: &root,
+        key_file: key_file.as_deref(),
+    };
     match command.action {
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) => run::run(&options, &config, &root, open_keys),
-        Action::Service(options) => {
-            let place = service::Place {
-                config: config_file.as_deref(),
-                root: &root,
-                key_file: key_file.as_deref(),
-            };
-            service::act(options, &place, &config, open_keys)
-        }
+        Action::Service(options) => service::act(options, &place, &config, open_keys),
+        Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
         Action::Provider(action) => provider::act(action, &root, open_keys()?),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }

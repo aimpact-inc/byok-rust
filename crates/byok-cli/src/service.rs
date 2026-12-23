@@ -5,6 +5,9 @@ use crate::failure::{Exit, Failure};
 use crate::{pairing, say};
 use byok_device::identity::{Secrets, stored};
 use byok_platform::service::{Definition, Service, ServiceError, State};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt::{Display, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -69,9 +72,17 @@ impl From<ServiceError> for Failure {
 
 /// Where the options of the command and its config file lead to.
 pub(crate) struct Place<'p> {
+    /// The options as the person gave them, to repeat them in a command.
+    pub given: String,
     pub config: Option<&'p Path>,
     pub root: &'p Path,
     pub key_file: Option<&'p Path>,
+}
+
+impl Place<'_> {
+    pub fn command(&self, command: &str) -> String {
+        format!("byok{} {command}", self.given)
+    }
 }
 
 pub(crate) fn act(
@@ -170,7 +181,7 @@ fn failed(error: io::Error) -> Failure {
     Failure::new(Exit::Failed, error)
 }
 
-fn starts(root: &Path) -> Result<u32, Failure> {
+pub(crate) fn starts(root: &Path) -> Result<u32, Failure> {
     match fs::read_to_string(root.join(STARTS)) {
         // A crash of the machine can leave half a file.
         Ok(text) => Ok(text.trim().parse().unwrap_or_default()),
@@ -204,16 +215,30 @@ pub(crate) fn is_prepared() -> bool {
     std::env::var_os(PREPARED).is_some()
 }
 
+/// What a service takes from the login shell: the `PATH` and the variables that the config file
+/// names. The rest may hold secrets that no agent needs.
+#[cfg(unix)]
+pub(crate) fn of_the_shell(config: &Config) -> Result<Vec<(OsString, OsString)>, String> {
+    const WITHIN: Duration = Duration::from_secs(20);
+
+    let shell = byok_platform::login_shell::environment(WITHIN);
+    let mut shell = shell.map_err(|error| error.to_string())?;
+    let named = config.environment.iter().map(String::as_str);
+    let entries = named.chain(["PATH"]);
+    let entries = entries.filter_map(|name| shell.remove_entry(OsStr::new(name)));
+    Ok(entries.collect())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn of_the_shell(_: &Config) -> Result<Vec<(OsString, OsString)>, String> {
+    Err("this system has no login shell".into())
+}
+
 /// Turns this process into one with a log and with what the shell of the user sets up. It returns
 /// only when it fails. Until then a signal ends it as any other process, because no agent runs yet.
-///
-/// Of the shell only the `PATH` and the variables that the config file names count. The rest may
-/// hold secrets that no agent needs.
 #[cfg(unix)]
 pub(crate) fn prepare(root: &Path, config: &Config) -> Result<(), Failure> {
     use std::os::unix::process::CommandExt as _;
-
-    const SHELL_WITHIN: Duration = Duration::from_secs(20);
 
     let path = log(root);
     limit(&path).map_err(failed)?;
@@ -229,14 +254,9 @@ pub(crate) fn prepare(root: &Path, config: &Config) -> Result<(), Failure> {
     }
     let mut command = std::process::Command::new(std::env::current_exe().map_err(failed)?);
     command.args(std::env::args_os().skip(1)).env(PREPARED, "1");
-    match byok_platform::login_shell::environment(SHELL_WITHIN) {
+    match of_the_shell(config) {
         Ok(shell) => {
-            let named = config.environment.iter().map(String::as_str);
-            for name in named.chain(["PATH"]) {
-                if let Some(value) = shell.get(std::ffi::OsStr::new(name)) {
-                    command.env(name, value);
-                }
-            }
+            command.envs(shell);
         }
         // A program that the config file names still works.
         Err(error) => line(&mut log, format!("the agents miss your PATH: {error}")),
@@ -310,7 +330,7 @@ pub(crate) async fn keep(root: PathBuf) {
     }
 }
 
-fn log(root: &Path) -> PathBuf {
+pub(crate) fn log(root: &Path) -> PathBuf {
     root.join(LOG)
 }
 
