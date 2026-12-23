@@ -409,3 +409,15 @@ fn only_the_end_of_an_endless_output_is_held() {
             .contains("[Showing lines 976-1000 of 1000 (50.0KB limit).")
     );
 }
+
+#[test]
+fn an_output_that_would_fill_the_disk_is_not_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut output = Output::new(directory.path().into());
+    output.push(&[b'a'; MAX_BYTES + 1], &"a".repeat(MAX_BYTES + 1));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    output.bytes = MAX_SAVED;
+    output.push(b"a", "a");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    assert!(output.text("").contains("Could not save the full output"));
+}
