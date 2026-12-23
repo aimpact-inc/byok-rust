@@ -18,7 +18,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value};
 use server::Server;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -50,12 +49,12 @@ pub trait Tools: Send + Sync {
     /// Read once for each session.
     fn definitions(&self) -> Vec<Definition>;
 
-    /// Runs only with a [`Grant`]. `arguments` are as the model wrote them, so nobody has compared
-    /// them with the schema. The model reads both texts, `Err` as a failure.
+    /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
+    /// compared it with the schema. The model reads both texts, `Err` as a failure.
     ///
     /// The future is dropped when the grant or the session ends, the agent gives the call up, or the
     /// time is over. What must not stop half-way belongs into a task of its own.
-    async fn call(&self, tool: &str, arguments: Map<String, Value>) -> Result<String, String>;
+    async fn call(&self, tool: &str, arguments: &str) -> Result<String, String>;
 }
 
 /// Decides about the calls of one session.

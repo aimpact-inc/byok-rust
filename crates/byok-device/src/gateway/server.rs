@@ -10,7 +10,7 @@ use hyper::header::{ALLOW, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::{Entry, HashMap};
 use std::fmt::{self, Write as _};
@@ -71,8 +71,31 @@ struct Message {
     /// A notification has none.
     id: Option<Value>,
     method: String,
-    #[serde(default)]
-    params: Value,
+    params: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Hello {
+    protocol_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cancelled {
+    request_id: Value,
+}
+
+#[derive(Deserialize)]
+struct Call {
+    name: String,
+    arguments: Option<Box<RawValue>>,
+}
+
+impl Message {
+    fn params<'a, T: Deserialize<'a>>(&'a self) -> Option<T> {
+        serde_json::from_str(self.params.as_ref()?.get()).ok()
+    }
 }
 
 impl Server {
@@ -148,57 +171,61 @@ impl Server {
     }
 
     async fn hear(&self, client: Option<HeaderValue>, message: Message) -> Response<Full<Bytes>> {
-        let Message { id, method, params } = message;
-        let Some(id) = id else {
-            if method == "notifications/cancelled" {
-                let call = (client, params["requestId"].to_string());
+        let Some(id) = &message.id else {
+            let cancelled = message.params::<Cancelled>();
+            let cancelled = cancelled.filter(|_| message.method == "notifications/cancelled");
+            if let Some(Cancelled { request_id }) = cancelled {
+                let call = (client, request_id.to_string());
                 if let Some(running) = self.running().get(&call) {
                     running.notify_one();
                 }
             }
             return empty(StatusCode::ACCEPTED);
         };
-        match method.as_str() {
+        match message.method.as_str() {
             "initialize" => {
-                let asked = params["protocolVersion"].as_str();
-                let version = PROTOCOLS.into_iter().find(|known| Some(*known) == asked);
+                let asked = message
+                    .params::<Hello>()
+                    .map(|hello| hello.protocol_version);
+                let version = PROTOCOLS
+                    .into_iter()
+                    .find(|known| asked.as_deref() == Some(*known));
                 // The version is fixed, because an agent may show it to the model.
                 let hello = json!({"protocolVersion": version.unwrap_or(PROTOCOLS[0]),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": self.name, "version": "1"}});
-                let mut response = result(&id, hello);
+                let mut response = result(id, hello);
                 let client = self.clients.fetch_add(1, Ordering::Relaxed);
                 response.headers_mut().insert(CLIENT, client.into());
                 response
             }
-            "ping" => result(&id, "{}"),
-            "tools/list" => result(&id, &self.list),
-            "tools/call" => self.call((client, id.to_string()), &id, params).await,
-            _ => refusal(&id, METHOD_NOT_FOUND, "there is no such method"),
+            "ping" => result(id, "{}"),
+            "tools/list" => result(id, &self.list),
+            "tools/call" => {
+                let Some(call) = message.params() else {
+                    return refusal(id, INVALID_PARAMS, "the call names no tool");
+                };
+                self.call((client, id.to_string()), id, call).await
+            }
+            _ => refusal(id, METHOD_NOT_FOUND, "there is no such method"),
         }
     }
 
-    async fn call(&self, call: CallId, id: &Value, mut params: Value) -> Response<Full<Bytes>> {
-        let Some(tool) = params["name"].as_str().map(str::to_owned) else {
-            return refusal(id, INVALID_PARAMS, "the call names no tool");
-        };
-        if !self.names.contains(&tool) {
+    async fn call(&self, key: CallId, id: &Value, call: Call) -> Response<Full<Bytes>> {
+        if !self.names.contains(&call.name) {
             return refusal(id, INVALID_PARAMS, "there is no such tool");
         }
-        let arguments = match params["arguments"].take() {
-            Value::Object(arguments) => arguments,
-            Value::Null => Map::new(),
-            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
-                return refusal(id, INVALID_PARAMS, "the arguments are not an object");
-            }
-        };
+        let arguments = call.arguments.as_ref().map_or("{}", |object| object.get());
+        if !arguments.starts_with('{') {
+            return refusal(id, INVALID_PARAMS, "the arguments are not an object");
+        }
         // Declared first, so given back last.
         let Ok(_place) = self.places.try_acquire() else {
             let calls = self.limits.calls;
             let reason = format!("{calls} calls run already, and {DID_NOT_RUN}");
             return told(id, &Err(reason));
         };
-        let Some(running) = Running::start(self, call) else {
+        let Some(running) = Running::start(self, key) else {
             return refusal(id, INVALID_REQUEST, "a call with this id is running");
         };
         let mut has_begun = false;
@@ -207,7 +234,7 @@ impl Server {
             () = self.session.over() => "the session has ended",
             () = running.cancelled.notified() => return empty(StatusCode::ACCEPTED),
             () = sleep(self.limits.time) => "the time for a call is over",
-            answer = self.run(&tool, arguments, &mut has_begun) => return self.fitting(id, &answer),
+            answer = self.run(&call.name, arguments, &mut has_begun) => return self.fitting(id, &answer),
         };
         let outcome = if has_begun { UNKNOWN } else { DID_NOT_RUN };
         told(id, &Err(format!("{end}, and {outcome}")))
@@ -216,22 +243,18 @@ impl Server {
     async fn run(
         &self,
         tool: &str,
-        arguments: Map<String, Value>,
+        arguments: &str,
         has_begun: &mut bool,
     ) -> Result<String, String> {
-        let arguments = Value::Object(arguments);
         let call = ToolCall {
             name: full_name(&self.name, tool),
-            arguments: arguments.to_string(),
+            arguments: arguments.into(),
         };
         let grant = self.permission.ask(&call).await;
         let grant = grant.map_err(|reason| format!("not permitted: {reason}"))?;
         if grant.is_over() {
             return Err(format!("the permission was taken back, and {DID_NOT_RUN}"));
         }
-        let Value::Object(arguments) = arguments else {
-            unreachable!("it was made of an object")
-        };
         *has_begun = true;
         tokio::select! {
             biased;

@@ -5,8 +5,8 @@
 use async_trait::async_trait;
 use byok_device::gateway::{Definition, Grant, GrantHolder, Permission, Tools};
 use byok_runtime::ToolCall;
+use serde_json::json;
 use serde_json::value::to_raw_value;
-use serde_json::{Map, Value, json};
 use std::sync::Mutex;
 
 pub const ANSWER: &str = "the gateway says 4711";
@@ -25,7 +25,7 @@ impl Tools for Ask {
         }]
     }
 
-    async fn call(&self, tool: &str, _: Map<String, Value>) -> Result<String, String> {
+    async fn call(&self, tool: &str, _: &str) -> Result<String, String> {
         assert_eq!(tool, "ask");
         Ok(ANSWER.into())
     }

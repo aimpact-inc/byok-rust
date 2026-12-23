@@ -9,7 +9,7 @@ use byok_device::gateway::{
 use byok_runtime::{OpenError, ToolCall};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,11 +49,14 @@ impl Tools for Shelf {
         self.names.iter().map(definition).collect()
     }
 
-    async fn call(&self, tool: &str, arguments: Map<String, Value>) -> Result<String, String> {
+    async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
         match tool {
-            "echo" => Ok(Value::Object(arguments).to_string()),
+            "echo" => Ok(arguments.into()),
             "fail" => Err("it is closed".into()),
-            "long" => Ok("a".repeat(arguments["bytes"].as_u64().unwrap() as usize)),
+            "long" => {
+                let arguments: Value = serde_json::from_str(arguments).unwrap();
+                Ok("a".repeat(arguments["bytes"].as_u64().unwrap() as usize))
+            }
             "wait" => {
                 let _stopped = Stopped(self.told.clone());
                 self.told.send("started").unwrap();
