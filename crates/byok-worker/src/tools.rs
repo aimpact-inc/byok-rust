@@ -42,7 +42,7 @@ use std::time::Duration;
 use std::{fmt, io};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// The largest file that is edited, or shown as an image.
 const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -306,13 +306,14 @@ impl Tools {
     }
 
     /// Stops every call and refuses new ones. `Ok` proves that everything has ended that the
-    /// commands had started, as far as [`byok_platform::process_tree`] can. The call can be
-    /// repeated.
-    pub async fn close(&self) -> Result<(), StillRunning> {
+    /// commands had started, as far as [`byok_platform::process_tree`] can. It answers `within` the
+    /// time. The call can be repeated.
+    pub async fn close(&self, within: Duration) -> Result<(), StillRunning> {
+        let deadline = Instant::now() + within;
         self.0.calls.send_modify(|calls| calls.closed = true);
         let mut calls = self.0.calls.subscribe();
         let idle = calls.wait_for(|calls| calls.running == 0);
-        if timeout(STOP_WITHIN, idle).await.is_err() {
+        if timeout_at(deadline, idle).await.is_err() {
             return Err(StillRunning("a tool call has not come to an end".into()));
         }
         let session = self.0.clone();
@@ -323,7 +324,10 @@ impl Tools {
             let ended: Vec<Result<(), String>> = std::thread::scope(|scope| {
                 let ending: Vec<_> = leftovers
                     .iter_mut()
-                    .map(|left| scope.spawn(move || left.end(|_, _| {})))
+                    .map(|left| {
+                        let rest = deadline.saturating_duration_since(Instant::now());
+                        scope.spawn(move || left.end(rest, |_, _| {}))
+                    })
                     .collect();
                 let broken = |_| Err("ending a command broke down".into());
                 let ended = ending.into_iter();
@@ -335,9 +339,10 @@ impl Tools {
             leftovers.retain(|_| left.next().unwrap_or(true));
             ended.into_iter().collect()
         });
-        match ended.await {
-            Ok(result) => result.map_err(StillRunning),
-            Err(error) => Err(StillRunning(error.to_string())),
+        match timeout_at(deadline, ended).await {
+            Ok(Ok(result)) => result.map_err(StillRunning),
+            Ok(Err(error)) => Err(StillRunning(error.to_string())),
+            Err(_) => Err(StillRunning("what a command left has not ended".into())),
         }
     }
 }

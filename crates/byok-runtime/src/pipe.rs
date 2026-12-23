@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The version of the release that both programs belong to.
@@ -36,6 +37,10 @@ const _: () = assert!(6 * crate::MAX_TOOL_TEXT < MAX_FRAME);
 /// How many [`ToDevice::Ask`] may wait for their [`ToWorker::Verdict`] at one time. The device ends a
 /// session that asks more.
 pub const QUESTIONS: usize = 32;
+
+/// How long the device waits after [`ToWorker::Close`] for the worker to exit, before it ends the
+/// process tree of the worker.
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// The first frame in both directions. Everything after it may differ between two builds.
 #[derive(Debug, Serialize, Deserialize)]
