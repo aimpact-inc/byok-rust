@@ -10,6 +10,7 @@
 mod cli;
 mod gate;
 mod redact;
+pub mod tools;
 
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
