@@ -1,6 +1,6 @@
 //! What the key store holds of an installation, and the digests over its ids.
 
-use super::Installation;
+use super::{Installation, StoredPairing};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_wire::proof::DeviceSigningKey;
@@ -53,6 +53,16 @@ pub(super) struct Enrollment {
     pub product_id: String,
     pub installation: Installation,
     pub key: Seed,
+}
+
+impl Enrollment {
+    pub fn pairing(&self) -> StoredPairing {
+        StoredPairing {
+            origin: self.origin.clone(),
+            product_id: self.product_id.clone(),
+            installation: self.installation.clone(),
+        }
+    }
 }
 
 /// A pairing that the Host may or may not have seen. A retry sends exactly this request: the Host

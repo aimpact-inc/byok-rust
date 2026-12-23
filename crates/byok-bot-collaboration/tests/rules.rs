@@ -323,6 +323,7 @@ impl World {
                 run: self.working.as_ref().unwrap().0.clone(),
             },
             Step::Block => Command::Block {
+                roots: &[],
                 thread,
                 turn: thread.next().ok_or(Refusal::NothingToStart)?.turn.clone(),
                 reason: "no model".into(),
@@ -333,11 +334,13 @@ impl World {
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
             Step::Stopped => ended(Outcome::Cancelled, false),
             Step::Cancel(turn) => Command::CancelTurn {
+                roots: &[],
                 thread,
                 turn: turn.clone(),
             },
             Step::Clear => Command::ClearContext { thread },
             Step::Close => Command::CloseThread {
+                roots: &[],
                 thread,
                 routine_active: false,
             },
@@ -400,6 +403,10 @@ impl World {
             // The thread shows the turn that ended, as something that the owner has not seen.
             let running = self.thread.running().unwrap();
             if let Some(Row::TurnEnd(end)) = rows.iter().find(|row| ended_here(row)) {
+                let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
+                let resumes = matches!(running.session, Plan::Resume { .. });
+                let goes_on = resumes && self.thread.is_open() && !running.cancelling && !stopped;
+                assert!(!(matches!(step, Step::Lost) && goes_on), "{step:?}");
                 let last = thread.last().unwrap();
                 assert_eq!((&last.turn, &end.turn), (&running.turn, &running.turn));
                 assert_eq!(
@@ -414,6 +421,15 @@ impl World {
             } else {
                 let went_on = self.stopped_at().is_none_or(|at| running.since > at);
                 assert!(matches!(step, Step::Lost) && went_on && !running.cancelling);
+                // A turn whose context the owner cleared runs again in the new one.
+                let cleared = next.old.remove(&running.turn);
+                let reset = if cleared {
+                    Reset::Cleared
+                } else {
+                    Reset::ResumeFailed
+                };
+                let session = &thread.running().unwrap().session;
+                assert_eq!(*session, Plan::Fresh { reset: Some(reset) });
             }
         }
         let result = |world: &Self| {

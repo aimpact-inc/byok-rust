@@ -218,7 +218,8 @@ async fn begin(
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let uploads = Arc::new(transport.blobs());
+    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), Some(uploads)));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     let env = environment::of_agents(std::env::vars_os());

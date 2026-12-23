@@ -418,6 +418,7 @@ impl World {
             }
             Move::Close => {
                 let command = Command::CloseThread {
+                    roots: &[],
                     thread,
                     routine_active: false,
                 };

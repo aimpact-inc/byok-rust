@@ -72,6 +72,16 @@ pub trait Tools: Send + Sync {
         false
     }
 
+    /// Whether an agent that only reads gets this tool, although its definition does not say that it
+    /// only reads. For what changes nothing outside of the task.
+    fn is_for_read_only(&self, _tool: &str) -> bool {
+        false
+    }
+
+    /// A call has arrived, or a request that nobody can read and that may be one. It can still be
+    /// refused before it runs.
+    fn attempted(&self) {}
+
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
     /// compared it with the schema. The model reads both texts, `Err` as a failure.
     ///
@@ -179,7 +189,9 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session.
+    /// Opens a server for one session. An agent that only reads neither sees nor calls a tool that
+    /// changes something. This is the one place that decides it, because the agents do not agree about
+    /// the hints of a tool. `read_only` is that of the launch, see [`byok_runtime::Launch::read_only`].
     ///
     /// `began_with` is the [`Serving::digest`] of the first launch of the session, and `None` only
     /// for a new one. With other tools, or other words about them, the session cannot go on: its whole
@@ -188,10 +200,14 @@ impl Gateway {
         &self,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
+        read_only: bool,
         began_with: Option<&Digest>,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let listed = tools.listed();
+        let mut listed = tools.listed();
+        if read_only {
+            listed = listed.for_read_only(|tool| tools.is_for_read_only(tool))?;
+        }
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
             server: name,
