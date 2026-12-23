@@ -44,7 +44,11 @@ async fn the_end_of_an_execution_touches_no_other_one() {
     device.offer("a2", "a", PROMPTS.endless).await;
     assert_busy(&device.report("a2").await);
 
-    device.executions.cancel(&attempt("a1")).await.unwrap();
+    device
+        .executions
+        .cancel(&attempt("a1"), None)
+        .await
+        .unwrap();
     assert_eq!(device.report("a1").await, Report::Cancelled);
     desk::of(&stage, "a1").assert_gone();
     // As soon as the Host has the report.
@@ -54,14 +58,18 @@ async fn the_end_of_an_execution_touches_no_other_one() {
 
     // The end of the first one comes again. It must not free the home of its successor.
     device.workspaces.release(&offer("a1", "a")).await;
-    device.executions.cancel(&attempt("a1")).await.unwrap();
+    device
+        .executions
+        .cancel(&attempt("a1"), None)
+        .await
+        .unwrap();
     device.offer("a4", "a", PROMPTS.endless).await;
     assert_busy(&device.report("a4").await);
     assert!(!desk::of(&stage, "a3").is_dead("agent"));
     assert!(device.restart.borrow().is_empty());
 
     for id in ["a3", "b1"] {
-        device.executions.cancel(&attempt(id)).await.unwrap();
+        device.executions.cancel(&attempt(id), None).await.unwrap();
         assert_eq!(device.report(id).await, Report::Cancelled);
     }
 }
@@ -79,7 +87,7 @@ async fn a_cancellation_does_not_wait_for_a_start_that_hangs() {
     }
     assert!(!hanging.is_dead("worker"));
     let cancelled = Instant::now();
-    device.executions.cancel(&attempt("1")).await.unwrap();
+    device.executions.cancel(&attempt("1"), None).await.unwrap();
     assert_eq!(device.report("1").await, Report::Cancelled);
     assert!(cancelled.elapsed() < LONG / 6, "{:?}", cancelled.elapsed());
     if cfg!(windows) {
@@ -141,7 +149,11 @@ async fn an_admission_that_ends_too_late_or_declines_keeps_nothing() {
         device.offer(prompt, "a", prompt).await;
         let admitting = timeout(LONG, device.admitting.recv()).await.unwrap();
         assert_eq!(admitting.unwrap().as_str(), prompt);
-        device.executions.cancel(&attempt(prompt)).await.unwrap();
+        device
+            .executions
+            .cancel(&attempt(prompt), None)
+            .await
+            .unwrap();
         assert_eq!(device.report(prompt).await, Report::Cancelled);
         // The release has overtaken the admission, which still uses the home.
         let next = format!("after {prompt}");

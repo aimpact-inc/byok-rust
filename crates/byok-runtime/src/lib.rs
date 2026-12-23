@@ -40,6 +40,8 @@ pub struct Descriptor {
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime sends an [`Event::Usage`] for each request to its model, and not one for the turn.
+    pub usage_per_request: bool,
     /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
     pub subscription: bool,
 }

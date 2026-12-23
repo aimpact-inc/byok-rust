@@ -391,6 +391,7 @@ impl Outbox for World {
         _offer: &str,
         _turn: Option<&Turn>,
         _refusal: Option<&executions::Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
@@ -444,7 +445,7 @@ impl Receiver for Device {
     async fn take(&self, message: Incoming) -> Result<(), Unacknowledged> {
         match message {
             Incoming::Message { envelope, payload } => match payload {
-                Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
+                Payload::TaskCancel(_) => self.executions.cancel(&attempt(), None).await,
                 Payload::TaskSteer(_) => {
                     let steer = Steer {
                         message: envelope.id().into(),

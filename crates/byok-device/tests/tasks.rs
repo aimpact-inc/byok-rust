@@ -486,6 +486,12 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         started("3", &deepest),
         ended("3", cut),
         Event::Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(1),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        },
+        Event::Usage {
             input_tokens: Some(30),
             output_tokens: Some(4),
             cache_read_tokens: Some(20),
@@ -517,6 +523,15 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             "promptTokens": 30,
             "completionTokens": 4,
             "cachedInputTokens": 20,
+            "stepGranularity": "turn_aggregate",
+            "steps": [
+                { "scope": "root", "inputTokens": 5, "outputTokens": 1, "totalTokens": 6 },
+                {
+                    "scope": "root", "inputTokens": 30, "cachedInputTokens": 20,
+                    "outputTokens": 4, "totalTokens": 34,
+                },
+            ],
+            "durationMs": 0,
             "clientVersion": "1.2.3",
         },
         "agentRef": agent_ref(),
@@ -685,8 +700,9 @@ async fn the_report_of_a_reader_says_whether_the_memory_changed() {
     let device = Device::start(events()).await;
     device.host.send("task.offer", &read(WAIT));
     device.host.until("task.started", 1).await;
-    device.host.send("task.cancel", &json!({}));
+    device.host.send("task.cancel", &json!({ "reason": "why" }));
     let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    assert_eq!(cancelled["reason"], "why");
     let unmeasured = json!({ "outcome": "unmeasured" });
     assert_eq!(cancelled["agentHomeMemoryChange"], unmeasured);
 }
@@ -987,10 +1003,11 @@ async fn a_cancelled_task_that_was_never_claimed_ends_without_an_executor() {
     device.host.state.lock().unwrap().delay = Duration::from_secs(1);
     device.host.send("task.offer", &offer("go"));
     device.host.until("task.claim", 1).await;
-    device.host.send("task.cancel", &json!({}));
+    device.host.send("task.cancel", &json!({ "reason": "why" }));
     sleep(Duration::from_secs(3600)).await;
-    let named = json!({ "executor": { "id": "pi" }, "agentRef": agent_ref() });
-    let bare = json!({ "agentRef": agent_ref() });
+    let bare = json!({ "reason": "why", "agentRef": agent_ref() });
+    let mut named = bare.clone();
+    named["executor"] = json!({ "id": "pi" });
     assert_eq!(device.host.received("task.cancelled"), [named, bare]);
 }
 

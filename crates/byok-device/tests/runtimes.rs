@@ -100,6 +100,7 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        usage_per_request: false,
         provider: true,
         provider_key: true,
         ..ScriptedRuntime::plain().descriptor().clone()

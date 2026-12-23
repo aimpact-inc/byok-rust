@@ -142,6 +142,7 @@ impl Agent {
             effort: true,
             instructions: false,
             file_scope: false,
+            usage_per_request: false,
             provider: false,
             subscription: true,
         }

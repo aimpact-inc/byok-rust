@@ -164,8 +164,10 @@ impl Outbox for Stopping {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&executions::Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
-        self.outbox.encode(execution, offer, turn, refusal)
+        self.outbox
+            .encode(execution, offer, turn, refusal, cancel_reason)
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {

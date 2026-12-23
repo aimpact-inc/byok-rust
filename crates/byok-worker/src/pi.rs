@@ -77,6 +77,7 @@ fn descriptor() -> Descriptor {
         effort: false,
         instructions: true,
         file_scope: true,
+        usage_per_request: true,
         provider: true,
         subscription: false,
     }
