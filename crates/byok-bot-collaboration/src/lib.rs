@@ -15,4 +15,4 @@ pub mod store;
 mod table;
 pub mod turns;
 
-pub use ids::{BotId, CardId, ClaimId, IdError, PersonId, QuestionId, ThreadId, TurnId};
+pub use ids::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};

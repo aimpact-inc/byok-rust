@@ -1039,6 +1039,43 @@ mod with_a_fake {
         assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn has_no_tool_that_changes_something_when_it_is_read_only() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.read_only = true;
+        let mut session = rig.open(launch).await.unwrap();
+        fs::write(rig.stage.path("workspace/note"), "as it was").unwrap();
+        for (tool, arguments, answer) in [
+            (
+                "bash",
+                json!({"command": "echo no >note"}),
+                "there is no such tool",
+            ),
+            (
+                "write",
+                json!({"path": "note", "content": "no"}),
+                "there is no such tool",
+            ),
+            ("read", json!({"path": "note"}), "as it was"),
+            (ASK, json!({"text": "hello"}), "seen"),
+        ] {
+            let told = allow(&mut session, &questions, tool, arguments).await;
+            assert!(told.contains(answer), "{tool}: {told}");
+        }
+        session.control.close().await.unwrap();
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        let heard = heard
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        let mut tools = heard.filter(|frame: &Value| frame["type"] == "configure_external_tools");
+        let tools = tools.next().unwrap();
+        let names = tools["tools"].as_array().unwrap().iter();
+        let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["read", ASK, LOOK]);
+    }
+
     /// Without the device, which would end everything too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_is_dead_after_an_interrupt_and_after_the_end() {
@@ -1099,7 +1136,7 @@ mod with_a_fake {
         let rig = Rig::new();
         let gateway = Gateway::open(Limits::default()).await.unwrap();
         let grants = Arc::new(OneGrant::new());
-        let first = gateway.serve(Arc::new(Ask), grants.clone(), None);
+        let first = gateway.serve(Arc::new(Ask), grants.clone(), false, None);
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
         launch.mcp_servers = vec![first.address().clone()];
@@ -1113,7 +1150,7 @@ mod with_a_fake {
 
         // The driver compares the definitions too.
         let grants = Arc::new(OneGrant::new());
-        let second = gateway.serve(Arc::new(Ask), grants, Some(first.digest()));
+        let second = gateway.serve(Arc::new(Ask), grants, false, Some(first.digest()));
         let second = second.unwrap();
         first.close().await;
         launch.mcp_servers = vec![second.address().clone()];
