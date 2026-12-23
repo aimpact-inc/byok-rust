@@ -7,7 +7,7 @@
 
 use byok_platform::directory::{Directory, DirectoryId, DirectoryLock};
 use byok_wire::v9::common::AgentId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
@@ -18,6 +18,9 @@ pub enum HomeError {
     /// Retry after the holder releases the root or home.
     #[error("the device root or Agent home is busy")]
     Busy,
+    /// Another Agent owns this directory for the lifetime of the device.
+    #[error("the home is already bound to another Agent")]
+    Collision,
     #[error("the Agent id is not a portable directory name")]
     InvalidAgent,
     #[error("unsupported Agent home operation: {0:?}")]
@@ -43,7 +46,13 @@ pub struct DeviceRoot(Arc<Root>);
 struct Root {
     directory: Directory,
     _lock: DirectoryLock,
-    writers: Mutex<HashMap<AgentId, DirectoryId>>,
+    homes: Mutex<Homes>,
+}
+
+#[derive(Debug, Default)]
+struct Homes {
+    owners: HashMap<DirectoryId, AgentId>,
+    writers: HashSet<AgentId>,
 }
 
 impl DeviceRoot {
@@ -57,7 +66,7 @@ impl DeviceRoot {
         Ok(Self(Arc::new(Root {
             directory,
             _lock: lock,
-            writers: Mutex::default(),
+            homes: Mutex::default(),
         })))
     }
 
@@ -68,20 +77,24 @@ impl DeviceRoot {
         }
         let agent = AgentId::new(agent_id).map_err(|_| HomeError::InvalidAgent)?;
         let root = &self.0;
-        let mut writers = root.writers.lock().expect("writer registry poisoned");
+        let mut homes = root.homes.lock().expect("home registry poisoned");
         // Even if the home moved, a second writer must not create a replacement.
-        if writers.contains_key(&agent) {
+        if homes.writers.contains(&agent) {
             return Err(HomeError::Busy);
         }
         let directory = root
             .directory
             .create_dir_all(&Path::new("agents").join(agent.as_str()))?;
-        let id = directory.id()?;
-        // Two ids can also name one directory, e.g. on a case-insensitive volume.
-        if writers.values().any(|held| *held == id) {
-            return Err(HomeError::Busy);
+        // Releasing a writer never transfers its files to a different Agent, even on
+        // case-insensitive volumes or after a rename.
+        let owner = homes
+            .owners
+            .entry(directory.id()?)
+            .or_insert_with(|| agent.clone());
+        if owner != &agent {
+            return Err(HomeError::Collision);
         }
-        writers.insert(agent.clone(), id);
+        homes.writers.insert(agent.clone());
         Ok(HomeWriter(Some(Held {
             root: root.clone(),
             agent,
@@ -97,8 +110,8 @@ struct Held {
     directory: Directory,
 }
 
-/// Dropping a writer without releasing it leaves its reservation in the device. A dropped
-/// task cannot prove its worker has stopped.
+/// Dropping a writer without releasing it reserves the home and keeps the device lock
+/// until process exit. A dropped task cannot prove its worker has stopped.
 #[derive(Debug)]
 #[must_use]
 pub struct HomeWriter(Option<Held>);
@@ -113,10 +126,21 @@ impl HomeWriter {
     pub fn release(&mut self) {
         if let Some(held) = self.0.take() {
             held.root
-                .writers
+                .homes
                 .lock()
-                .expect("writer registry poisoned")
+                .expect("home registry poisoned")
+                .writers
                 .remove(&held.agent);
+        }
+    }
+}
+
+impl Drop for HomeWriter {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            // Recovery skips trees whose owner is still alive. Intentionally retain one
+            // root reference so reopening the device in this process cannot bypass I8.
+            std::mem::forget(held.root);
         }
     }
 }

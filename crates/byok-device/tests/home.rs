@@ -84,12 +84,46 @@ fn a_release_only_returns_its_own_home() {
 
 #[test]
 fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
+    const CHILD: &str = "HOME_TEST_LOST_WRITER";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = Path::new(&root);
+        let device = DeviceRoot::open(root).unwrap();
+        drop(device.acquire("one", Access::Writer).unwrap());
+        assert!(matches!(
+            device.acquire("one", Access::Writer),
+            Err(HomeError::Busy)
+        ));
+        drop(device);
+        assert!(matches!(DeviceRoot::open(root), Err(HomeError::Busy)));
+        return;
+    }
+    let (_temp, root) = storage();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "losing_the_writer_is_not_proof_that_its_worker_stopped",
+        ])
+        .env(CHILD, &root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _next_device = DeviceRoot::open(&root).unwrap();
+}
+
+#[test]
+fn a_home_stays_bound_to_its_agent_after_release() {
     let (_temp, root) = storage();
     let device = DeviceRoot::open(&root).unwrap();
-    drop(device.acquire("one", Access::Writer).unwrap());
+    let mut writer = device.acquire("Alpha", Access::Writer).unwrap();
+    writer.release();
+    let alias = root.join("agents/alpha");
+    if !alias.try_exists().unwrap() {
+        // Give the same directory another name on a case-sensitive filesystem too.
+        fs::rename(root.join("agents/Alpha"), alias).unwrap();
+    }
     assert!(matches!(
-        device.acquire("one", Access::Writer),
-        Err(HomeError::Busy)
+        device.acquire("alpha", Access::Writer),
+        Err(HomeError::Collision)
     ));
 }
 
@@ -223,12 +257,14 @@ fn a_renamed_home_stays_pinned_and_the_agent_stays_busy() {
     let home = root.join("agents/a");
     let moved = root.join("agents/b");
     fs::rename(&home, &moved).unwrap();
-    for id in ["a", "b"] {
-        assert!(matches!(
-            device.acquire(id, Access::Writer),
-            Err(HomeError::Busy)
-        ));
-    }
+    assert!(matches!(
+        device.acquire("a", Access::Writer),
+        Err(HomeError::Busy)
+    ));
+    assert!(matches!(
+        device.acquire("b", Access::Writer),
+        Err(HomeError::Collision)
+    ));
     assert!(!home.exists());
     fs::create_dir(&home).unwrap();
     writer

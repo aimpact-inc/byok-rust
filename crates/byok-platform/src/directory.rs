@@ -3,6 +3,9 @@
 //! Start at the filesystem root and open one name at a time. A renamed directory stays
 //! attached to its handle. No lookup below it consults the old pathname. This does not
 //! isolate a program that can make its own filesystem calls.
+//!
+//! On Unix each ancestor is opened read-only. Search permission alone (for example,
+//! another user's access to a mode 0711 `/home`) is insufficient.
 
 #[cfg(unix)]
 #[path = "directory/unix.rs"]
@@ -20,7 +23,7 @@ use std::path::{Component, Components, Path};
 pub struct Directory(File);
 
 /// Two spellings may name the same directory on a case-insensitive volume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DirectoryId(u64, u128);
 
 /// The operating system releases the lock when this guard closes or its process dies.
