@@ -7,8 +7,11 @@ use crate::support::{NoBlobs, offer};
 use async_trait::async_trait;
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::routine::Routines;
-use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Turns};
+use byok_bot_collaboration::rules::{
+    Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
+};
+use byok_bot_collaboration::store::Request;
+use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Said, Turns};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::Registry;
 use byok_host::http::{Environment, Failure as Internal};
@@ -16,6 +19,7 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
+use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -110,6 +114,8 @@ pub struct Stage {
 /// A run that the device was offered.
 pub struct Work {
     attempt: AttemptId,
+    /// What the agent reads.
+    pub text: String,
 }
 
 impl Stage {
@@ -165,6 +171,31 @@ impl Stage {
         Routines::new(self.host().bots().clone())
     }
 
+    /// The owner writes in the main thread.
+    pub async fn say(&self, id: &str, text: &str) -> TurnId {
+        let said = Said {
+            thread: main_thread(),
+            new: TurnId::new(id).unwrap(),
+            message: Message {
+                id: id.into(),
+                text: text.into(),
+                images: Vec::new(),
+                received_at: self.now(),
+            },
+            request: Request {
+                key: id.into(),
+                digest: id.into(),
+            },
+            coalesce: Coalesce::new(10_000, 8, 1024, 32_768).unwrap(),
+        };
+        let (host, tenant) = (self.host(), tenant());
+        let reply = host.say(&tenant, &owner(), said, self.now()).await;
+        let Reply::Turn(turn) = reply.unwrap() else {
+            panic!()
+        };
+        turn
+    }
+
     /// Lets the Host do everything that waits, except for the routines.
     pub async fn advance(&self) {
         let done = self.host().advance(self.now()).await.unwrap();
@@ -180,7 +211,15 @@ impl Stage {
         for mail in mail.unwrap() {
             self.seen = mail.seq;
             if let attempt::Message::Offer { attempt, .. } = mail.message {
-                work.push(Work { attempt });
+                let offer = self.host().runs().offer(&tenant(), &attempt).await;
+                let Some(Offer::Plain(offer)) = offer.unwrap() else {
+                    panic!()
+                };
+                let Some(Instruction::Text(text)) = &offer.instruction else {
+                    panic!()
+                };
+                let text = text.clone();
+                work.push(Work { attempt, text });
             }
         }
         work

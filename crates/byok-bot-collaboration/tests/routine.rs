@@ -8,7 +8,7 @@ mod register;
 mod stage;
 mod support;
 
-use byok_bot_collaboration::routine::{Became, Edit, Error, Lifecycle, New, Routine};
+use byok_bot_collaboration::routine::{Error, New};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{self, Call, Intent};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
@@ -40,7 +40,7 @@ fn new(name: &str) -> New {
         id: id(name),
         bot: bot(),
         schedule: daily(),
-        prompt: "Daily report\nShort.".into(),
+        prompt: Prompt::new("Daily report\nShort.").unwrap(),
     }
 }
 
@@ -63,6 +63,20 @@ async fn edit(stage: &Stage, edit: Edit) -> Result<(), Error> {
     let routines = stage.routines();
     let (tenant, id, now) = (tenant(), id("r"), stage.now());
     routines.edit(&tenant, &owner(), &id, &edit, now).await
+}
+
+fn prompt(text: &str) -> Edit {
+    Edit::Change {
+        schedule: None,
+        prompt: Some(Prompt::new(text).unwrap()),
+    }
+}
+
+fn at(schedule: Schedule) -> Edit {
+    Edit::Change {
+        schedule: Some(schedule),
+        prompt: None,
+    }
 }
 
 async fn start_at(stage: &Stage, now: u64) {
@@ -129,9 +143,7 @@ async fn after_a_time_without_the_host_only_the_latest_start_of_seven_days_is_ma
 
     // Once a month, and the time was more than seven days ago.
     let monthly = json!({"minute": 0, "hour": 12, "dayOfMonth": 1, "tz": "UTC"});
-    edit(&stage, Edit::Schedule(schedule(monthly)))
-        .await
-        .unwrap();
+    edit(&stage, at(schedule(monthly))).await.unwrap();
     let february = routine(&stage).await.next.unwrap();
     let last = routine(&stage).await.last;
     start_at(&stage, february + 7 * DAY + 1).await;
@@ -166,12 +178,10 @@ async fn a_change_holds_for_the_next_start_and_not_for_the_open_one() {
     let (open, ..) = started(&stage).await;
     let work = stage.work().await.remove(0);
     stage.claim(&work).await;
-    edit(&stage, Edit::Prompt("Version 2".into()))
-        .await
-        .unwrap();
+    edit(&stage, prompt("Version 2")).await.unwrap();
     assert_eq!(routine(&stage).await.next, Some(FIRST + DAY));
     let evening = schedule(json!({"minute": 0, "hour": 20, "tz": "UTC"}));
-    edit(&stage, Edit::Schedule(evening)).await.unwrap();
+    edit(&stage, at(evening)).await.unwrap();
     assert_eq!(routine(&stage).await.next, Some(FIRST + 8 * HOUR));
     assert_eq!(request(&stage, &open).await, "Daily report\nShort.");
     assert_eq!(stage.ending(&open).await, None);
@@ -181,12 +191,9 @@ async fn a_change_holds_for_the_next_start_and_not_for_the_open_one() {
     stage.complete(&work, "report").await;
     assert!(stage.ending(&open).await.is_some());
 
-    let before = routine(&stage).await;
-    for prompt in ["", " \n", &"x".repeat(501)] {
-        let refused = edit(&stage, Edit::Prompt(prompt.into())).await;
-        assert!(matches!(refused, Err(Error::Prompt)));
+    for text in ["", " \n", &"x".repeat(501)] {
+        assert_eq!(Prompt::new(text), Err(PromptError));
     }
-    assert_eq!(routine(&stage).await, before);
 }
 
 #[tokio::test]
@@ -228,10 +235,12 @@ async fn a_routine_that_ended_starts_no_more_and_lets_its_thread_close() {
     start_at(&stage, FIRST + 2 * DAY).await;
     assert_eq!(started(&stage).await.0, open);
     assert_eq!(stage.ending(&open).await, None);
+    let refused = edit(&stage, Edit::Resume).await;
     assert!(matches!(
-        edit(&stage, Edit::Resume).await,
-        Err(Error::Ended)
+        refused,
+        Err(Error::Bot(store::Error::Refused(Refusal::RoutineEnded)))
     ));
+    close().await.unwrap();
 }
 
 #[tokio::test]
@@ -257,7 +266,7 @@ async fn only_the_owner_makes_and_changes_routines_and_a_bot_has_at_most_eight()
         .await
         .unwrap();
     let mut changed = new("r7");
-    changed.prompt = "else".into();
+    changed.prompt = Prompt::new("else").unwrap();
     let refused = routines.create(&tenant, &owner(), &changed, NOW).await;
     assert!(matches!(refused, Err(Error::IdTaken)));
     let mut taken = new("x");
@@ -299,4 +308,77 @@ async fn a_bot_that_is_paused_starts_nothing_and_one_that_is_archived_never_agai
     start_at(&stage, FIRST + 2 * DAY).await;
     let after = routine(&stage).await;
     assert_eq!((after.lifecycle, after.next), (Lifecycle::Ended, None));
+}
+
+/// The owner says something in the main thread, and the Bot answers with this document.
+async fn answer(stage: &mut Stage, message: &str, document: Value) -> (TurnId, String) {
+    let turn = stage.say(message, message).await;
+    let work = stage.work().await.remove(0);
+    stage.claim(&work).await;
+    stage.complete_with(&work, "ok", document).await;
+    (turn, work.text)
+}
+
+async fn refused(stage: &Stage, turn: &TurnId) -> Vec<WhyNot> {
+    let end = stage.host().bots().turn_end(&tenant(), turn).await;
+    let refused = end.unwrap().unwrap().refused;
+    refused.into_iter().map(|refused| refused.why).collect()
+}
+
+#[tokio::test]
+async fn a_bot_plans_changes_and_ends_routines_from_its_main_thread() {
+    let mut stage = Stage::new(NOW).await;
+    let plan = |prompt: &str| {
+        json!({"create_routine": [{
+            "localId": "a", "prompt": prompt,
+            "schedule": {"minute": 0, "hour": 12, "tz": "UTC"},
+        }]})
+    };
+    let list = async |stage: &Stage| {
+        let all = stage.routines().list(&tenant(), &bot(), 99).await;
+        all.unwrap()
+    };
+    let (turn, _) = answer(&mut stage, "plan", plan("Report")).await;
+    assert_eq!(refused(&stage, &turn).await, []);
+    let made = list(&stage).await.remove(0);
+    assert_eq!((made.next, made.authority), (Some(FIRST), Authority::Owner));
+    let thread = stage.host().bots().thread(&tenant(), &made.id).await;
+    let thread = thread.unwrap().unwrap();
+    assert_eq!(
+        (thread.origin(), thread.title().as_str()),
+        (&Origin::Routine, "Report")
+    );
+
+    let change = json!({"update_routine": [{
+        "routineId": made.id, "schedule": {"minute": 30, "hour": 12, "tz": "UTC"},
+    }]});
+    let (turn, text) = answer(&mut stage, "change", change).await;
+    assert!(
+        text.contains(made.id.as_str()) && text.contains("Report"),
+        "{text}"
+    );
+    assert_eq!(refused(&stage, &turn).await, []);
+    let changed = list(&stage).await.remove(0);
+    assert_eq!(changed.next, Some(FIRST + HOUR / 2));
+    assert_eq!(changed.prompt, made.prompt);
+    start_at(&stage, FIRST + HOUR / 2).await;
+    let work = stage.work().await.remove(0);
+    assert!(work.text.contains("Report"), "{}", work.text);
+
+    for number in 1..8 {
+        answer(&mut stage, &format!("m{number}"), plan("Report")).await;
+    }
+    let (turn, _) = answer(&mut stage, "ninth", plan("Report")).await;
+    assert_eq!(refused(&stage, &turn).await, [WhyNot::TooManyRoutines]);
+    // Ending one makes room in the same answer.
+    let mut both = plan("Report");
+    both["cancel_routine"] = json!([{"routineId": made.id}]);
+    let (turn, _) = answer(&mut stage, "both", both.clone()).await;
+    assert_eq!(refused(&stage, &turn).await, []);
+    let ended = stage.routines().get(&tenant(), &made.id).await;
+    assert_eq!(ended.unwrap().unwrap().next, None);
+    assert_eq!(list(&stage).await.len(), 9);
+    let change = json!({"update_routine": [{"routineId": made.id, "prompt": "Again"}]});
+    let (turn, _) = answer(&mut stage, "again", change).await;
+    assert_eq!(refused(&stage, &turn).await, [WhyNot::NoRoutine]);
 }
