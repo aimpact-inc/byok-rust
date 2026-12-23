@@ -432,7 +432,7 @@ async fn a_sealed_task_goes_in_and_out() {
     assert_eq!(content.unwrap(), json!({ "reason": "tool crashed" }));
 
     // The number of a batch is in the binding, so that the Host cannot put them in another order.
-    let events = json!([{ "type": "text", "text": "hello" }]);
+    let events = json!([{ "type": "progress", "text": "hello" }]);
     let progress = send(
         MessageType::TaskProgress,
         json!({ "seq": 7, "events": events }),
