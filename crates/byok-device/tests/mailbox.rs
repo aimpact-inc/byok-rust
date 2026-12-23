@@ -318,8 +318,9 @@ impl Receiver for Taker {
         if let (Answer::Rejected(_), Some((post, message))) = (answer, &*self.again.lock().unwrap())
         {
             post.send(message.clone()).unwrap();
-            // Whatever does not wait for the end of this call happens now.
-            std::thread::sleep(Duration::from_millis(100));
+            // Whatever does not wait for the end of this call happens now, also when it first fails.
+            // The writer was woken on this thread, and runs on another one only after this hint.
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(1)));
         }
         let answer = (number(message.id()), answer);
         self.answers.lock().unwrap().push(answer);

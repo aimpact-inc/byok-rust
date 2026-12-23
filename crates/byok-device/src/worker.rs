@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
+    Session, SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -533,6 +533,7 @@ impl Link {
                 TurnEnd::Failed {
                     message: reason.into(),
                     evidence: Evidence::Structured,
+                    class: FailureClass::RuntimeExited,
                 }
             }));
         }

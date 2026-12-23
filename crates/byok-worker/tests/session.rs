@@ -10,8 +10,8 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
+    ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
@@ -69,6 +69,7 @@ fn failure(events: &[Event]) -> &str {
         Some(Event::TurnEnded(TurnEnd::Failed {
             message,
             evidence: Evidence::Structured,
+            class: FailureClass::RuntimeExited,
         })) => message,
         other => panic!("{other:?}"),
     }
