@@ -425,6 +425,31 @@ async fn a_host_that_stopped_while_it_sent_does_not_send_again() {
 }
 
 #[tokio::test]
+async fn an_answer_that_comes_after_another_host_took_over_changes_nothing() {
+    let late = Then::Hold(Sent::Taken {
+        message: "late".into(),
+    });
+    let fake = Fake::new([late, taken("p2")]);
+    fake.finds(Found::NotThere);
+    let mut stage = stage(&fake).await;
+    stage.answered("in1", Some(HOUR)).await;
+    let sending = stage.hold(&fake).await;
+    // This Host does nothing for the task that still sends.
+    stage.pass_and_run(SEND_MS + 60_000).await;
+    assert_eq!(
+        (stage.all_shown().await, fake.calls().len()),
+        (vec!["on its way".into()], 1)
+    );
+    stage.pass_and_run(1_000).await;
+    assert_eq!(stage.all_shown().await, ["arrived p2"]);
+    fake.release();
+    sending.await.unwrap();
+    stage.pass_and_run(HOUR).await;
+    assert_eq!(stage.all_shown().await, ["arrived p2"]);
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test]
 async fn after_the_time_for_an_answer_it_goes_where_the_owner_allowed_it() {
     let fake = Fake::new([refused("503", Some(20_000)), taken("pushed")]);
     let mut stage = stage(&fake).await;
