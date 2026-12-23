@@ -23,7 +23,7 @@ use crate::crypto::{
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
 use crate::padding::{pad, unpad};
-use crate::scalar::is_js_space;
+use crate::scalar::{has_control, is_js_space};
 
 /// How far the clocks of a phone and a host may be apart during pairing.
 pub const MAX_CLOCK_SKEW_MS: u64 = 300_000;
@@ -82,7 +82,7 @@ fn normalize_label(raw: &str) -> Result<&str, Error> {
     if label.is_empty()
         || label.chars().count() > MAX_LABEL_CHARS
         || label.len() > MAX_LABEL_BYTES
-        || label.contains(|char: char| char.is_ascii_control())
+        || has_control(label)
     {
         return Err(Error::PairingInvalid);
     }
