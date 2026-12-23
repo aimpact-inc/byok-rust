@@ -324,7 +324,7 @@ async fn device(stage: &Stage, agent: Agent, host: &Host) {
         client_version: None,
         ingress: watch::channel(None).1,
     };
-    let outbox = Arc::new(TaskOutbox::new(post, speaker));
+    let outbox = Arc::new(TaskOutbox::new(post, speaker, None));
     let homes = root.recover().await;
     let workers = homes.workers(agent.worker.clone());
     let admission = Arc::new(Admit { agent, workers });
