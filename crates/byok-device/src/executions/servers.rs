@@ -1,6 +1,6 @@
 //! The MCP servers that the device itself gives the agent of a task.
 
-use super::{Work, of_session};
+use super::{At, SendMessage, Work, of_session};
 use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, listed};
 use async_trait::async_trait;
 use byok_kernel::Digest;
@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 /// In the order in which the session has them. What is compared before the claim, stored with the
 /// session and opened for it comes from the one list here.
 pub(super) struct Servers {
+    pub message: Option<Arc<SendMessage>>,
     pub submit: Option<Arc<SubmitResult>>,
     all: Vec<Server>,
     /// The agent only reads, see [`byok_runtime::Launch::read_only`].
@@ -22,8 +23,9 @@ type Server = (Arc<dyn Tools>, Arc<dyn Permission>);
 type Secrets = OnceLock<Vec<Zeroizing<String>>>;
 
 impl Servers {
-    pub fn new(work: &Work) -> Self {
+    pub fn new(at: &At, work: &Work) -> Self {
         let mut servers = Self {
+            message: None,
             submit: None,
             all: Vec::new(),
             read_only: work.launch.read_only,
@@ -31,6 +33,11 @@ impl Servers {
         };
         for tools in work.tools.iter().flat_map(|tools| &tools.tools) {
             servers.push(tools.clone());
+        }
+        if let Some(most_bytes) = work.message {
+            let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
+            servers.push(message.clone());
+            servers.message = Some(message);
         }
         if let Some(contract) = work.result.clone() {
             let submit = Arc::new(SubmitResult::new(contract));
@@ -50,6 +57,13 @@ impl Servers {
 
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
+    }
+
+    /// What an agent calls the tools of the device itself. They take only what the offer asks for.
+    pub fn own_tools(&self) -> Vec<&'static str> {
+        let message = self.message.as_ref().map(|_| SendMessage::NAME);
+        let submit = self.submit.as_ref().map(|_| SubmitResult::NAME);
+        message.into_iter().chain(submit).collect()
     }
 
     pub fn open(&self, gateway: &Gateway) -> Result<Vec<Serving>, OpenError> {

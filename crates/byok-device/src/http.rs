@@ -21,15 +21,32 @@ pub enum HttpError {
     Answer(&'static str),
 }
 
-/// A POST with a JSON body, or a GET without one.
-///
+/// A body is JSON.
+#[derive(Clone, Copy)]
+pub enum Ask<'a> {
+    Get,
+    Post(&'a str),
+    Put(&'a str),
+}
+
+impl fmt::Debug for Ask<'_> {
+    /// The body may hold secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Get => "Get",
+            Self::Post(_) => "Post(..)",
+            Self::Put(_) => "Put(..)",
+        })
+    }
+}
+
 /// An address that the Host gives for a content is no part of this. See [`Client::download`].
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// From the root of the origin, with the query string when there is one.
     pub path: &'a str,
     pub token: Option<&'a SecretText>,
-    pub body: Option<&'a str>,
+    pub ask: Ask<'a>,
     /// The Host does the same thing once, however often it is asked with one key.
     pub idempotency_key: Option<&'a str>,
     /// From the name lookup to the last byte of the answer.
@@ -166,14 +183,17 @@ impl Client {
         };
         url.set_path(path);
         url.set_query(query);
-        let mut builder = if let Some(body) = request.body {
-            self.client
-                .request(Method::POST, url)
-                .header("content-type", "application/json")
-                .body(body.to_owned())
-        } else {
-            self.client.request(Method::GET, url)
+        let (method, body) = match request.ask {
+            Ask::Get => (Method::GET, None),
+            Ask::Post(body) => (Method::POST, Some(body)),
+            Ask::Put(body) => (Method::PUT, Some(body)),
         };
+        let mut builder = self.client.request(method, url);
+        if let Some(body) = body {
+            builder = builder
+                .header("content-type", "application/json")
+                .body(body.to_owned());
+        }
         if let Some(token) = request.token {
             builder = builder.bearer_auth(token.expose());
         }

@@ -13,13 +13,15 @@
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
 use crate::blobs::Blobs;
-use crate::http::{Answer, Client, HttpError, Request};
+use crate::http::{Answer, Ask, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::profiles::Profiles;
 use crate::runtimes::Scan;
 use crate::tasks::CAPABILITIES;
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
+use byok_store::ProfileStore;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
 use byok_wire::v9::http::{
@@ -53,6 +55,7 @@ const MOST_OUTCOME_BYTES: usize = 256 * 1024;
 
 const MAILBOX: &str = "mailbox-";
 const JOURNAL: &str = "journal-";
+const PROFILES: &str = "profiles-";
 const DATABASE: &str = ".sqlite";
 
 /// What this device can do, as every hello says it.
@@ -79,8 +82,8 @@ impl Introduction {
     }
 }
 
-/// Removes the mailbox and the journal of a pairing that has ended, because they may hold results of
-/// the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
+/// Removes the mailbox, the journal and the profiles of a pairing that has ended, because they may
+/// hold results of the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
 /// after another pairing took its place, and never before: a pairing without its journal would do
 /// again what the Host delivers again.
 ///
@@ -96,17 +99,17 @@ pub fn remove_files(root: &Path, ended: &StoredPairing) -> io::Result<()> {
     Ok(())
 }
 
-/// The names of the mailbox and of the journal of a pairing.
-pub fn files(pairing: &StoredPairing) -> [String; 2] {
-    [MAILBOX, JOURNAL].map(|kind| file(kind, &pairing.origin, &pairing.installation))
+/// The names of the mailbox, of the journal and of the profiles of a pairing.
+pub fn files(pairing: &StoredPairing) -> [String; 3] {
+    [MAILBOX, JOURNAL, PROFILES].map(|kind| file(kind, &pairing.origin, &pairing.installation))
 }
 
-/// Whether the root has a mailbox or a journal of any pairing.
+/// Whether the root has such a file of any pairing.
 pub fn has_files(root: &Path) -> io::Result<bool> {
     Ok(!databases(root)?.is_empty())
 }
 
-/// The files of the root that belong to a mailbox or a journal, with its name.
+/// The files of the root that belong to such a database, with its name.
 fn databases(root: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -151,6 +154,10 @@ pub(crate) struct Session {
 impl Session {
     pub fn client(&self) -> &Client {
         self.identity.client()
+    }
+
+    pub fn installation(&self) -> &Installation {
+        &self.installation
     }
 
     /// Any answer but a 401.
@@ -227,6 +234,11 @@ impl HttpTransport {
         Blobs::new(self.session.clone())
     }
 
+    /// The profiles that this installation gets. `store` is the one of [`Self::profiles_file`].
+    pub fn profiles(&self, store: Arc<dyn ProfileStore>) -> Profiles {
+        Profiles::new(store, Arc::new(self.session.clone()))
+    }
+
     fn introduced(&self) -> MutexGuard<'_, watch::Receiver<Introduction>> {
         self.introduced
             .lock()
@@ -251,6 +263,11 @@ impl HttpTransport {
     /// The name of the file for the journal of the executions. No other Host may get their reports.
     pub fn journal_file(&self) -> String {
         self.file(JOURNAL)
+    }
+
+    /// The name of the file for the [`Self::profiles`]. Another Host counts their revisions anew.
+    pub fn profiles_file(&self) -> String {
+        self.file(PROFILES)
     }
 
     fn file(&self, kind: &str) -> String {
@@ -300,7 +317,7 @@ impl Transport for HttpTransport {
             .ask(Request {
                 path: MESSAGES,
                 token: None,
-                body: Some(&batch(&hello).encode()),
+                ask: Ask::Post(&batch(&hello).encode()),
                 deadline: HELLO_DEADLINE,
                 idempotency_key: None,
                 max_answer_bytes: MOST_OUTCOME_BYTES,
@@ -350,7 +367,7 @@ impl Transport for HttpTransport {
         let request = Request {
             path: &path,
             token: None,
-            body: None,
+            ask: Ask::Get,
             deadline: DEADLINE,
             idempotency_key: None,
             max_answer_bytes: MOST_PAGE_BYTES,
@@ -371,7 +388,7 @@ impl Transport for HttpTransport {
         let request = Request {
             path: MESSAGES,
             token: None,
-            body: Some(&request.encode()),
+            ask: Ask::Post(&request.encode()),
             deadline: DEADLINE,
             idempotency_key: None,
             max_answer_bytes: MOST_OUTCOME_BYTES,
@@ -418,12 +435,12 @@ pub(crate) fn time(at: SystemTime) -> String {
     date_time(since.unwrap_or_default().as_millis() as u64)
 }
 
-/// The mailbox or journal that `file` is, or that SQLite made it for.
+/// The database that `file` is, or that SQLite made it for.
 fn database(file: &str) -> Option<&str> {
     let of_sqlite = ["-wal", "-shm", "-journal"];
     let database = of_sqlite.iter().find_map(|end| file.strip_suffix(end));
     let database = database.unwrap_or(file);
-    let name = [MAILBOX, JOURNAL]
+    let name = [MAILBOX, JOURNAL, PROFILES]
         .iter()
         .find_map(|kind| database.strip_prefix(kind))?;
     let digest = name.strip_suffix(DATABASE)?;

@@ -91,6 +91,38 @@ record! {
     }
 }
 
+impl InferenceUsage {
+    /// All tokens of the task, `None` when the runtime told no number. The totals beside the steps
+    /// are those of the last request only.
+    pub fn tokens(&self) -> Option<u64> {
+        // Wire v9 keeps the count of each runtime: only Claude counts its input without the cache.
+        let is_without_cache = match self.runtime {
+            RuntimeId::Claude => true,
+            RuntimeId::Pi | RuntimeId::Codex | RuntimeId::Agy => false,
+        };
+        let sum = |input, cache: [Option<TokenCount>; 2], output| {
+            let cache = cache.into_iter().filter(|_| is_without_cache);
+            total(cache.chain([input, output]))
+        };
+        let steps = self.steps.iter().flat_map(|steps| steps.iter());
+        let steps = steps.map(|step| {
+            let cache = [step.cached_input_tokens, step.cache_write_input_tokens];
+            let whole = total([step.total_tokens]);
+            whole.or_else(|| sum(step.input_tokens, cache, step.output_tokens))
+        });
+        let steps = steps.flatten().reduce(u64::saturating_add);
+        let cache = [self.cached_input_tokens, None];
+        steps.or_else(|| sum(self.prompt_tokens, cache, self.completion_tokens))
+    }
+}
+
+/// `None` when none of the numbers is there.
+fn total(counts: impl IntoIterator<Item = Option<TokenCount>>) -> Option<u64> {
+    let counts = counts.into_iter().flatten();
+    let counts = counts.map(|count| count.get().unsigned_abs());
+    counts.reduce(u64::saturating_add)
+}
+
 record! {
     /// The prompt sizes of a prepared execution, bound to the frozen request that it ran.
     strict PreparedObservation {
