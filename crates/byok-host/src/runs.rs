@@ -1,9 +1,11 @@
 //! Runs as the coordinator uses them.
 //!
 //! Every method commits what it did before it returns, and may be repeated after a lost answer.
-//! The caller owns the clock. It calls [`Runs::advance`] when it opens the store and at
-//! [`Runs::next_wake`], and asks for the next time again after every other method, because each of
-//! them can bring an earlier one. Milliseconds since the Unix epoch are the unit.
+//! The caller owns the clock. It calls [`Runs::advance`] at [`Runs::next_wake`], at once when that
+//! time has passed. It asks for the time when it opens the store and after every other method,
+//! because each of them can bring an earlier one. A run that failed in [`Runs::advance`] stays due,
+//! so after a failure the caller waits for a pause of its own first. Times are milliseconds since
+//! the Unix epoch.
 
 use byok_kernel::attempt;
 use byok_kernel::run::{Command, Run, Submission};
@@ -97,8 +99,7 @@ impl Runs {
         Ok(())
     }
 
-    /// Does what the time asks for, in all tenants. A run that fails stops no other one. It stays
-    /// due, and the caller chooses when to try again.
+    /// Does what the time asks for, in all tenants. A run that fails stops no other one.
     pub async fn advance(&self, now: u64) -> Result<Vec<(Due, RunError)>, StoreError> {
         let mut failed = Vec::new();
         let mut last = None;
@@ -117,8 +118,8 @@ impl Runs {
         }
     }
 
-    /// The first time after `now` at which [`Runs::advance`] has something to do.
-    pub async fn next_wake(&self, now: u64) -> Result<Option<u64>, StoreError> {
-        self.store.next_wake(now).await
+    /// The first time at which [`Runs::advance`] has something to do. It can lie in the past.
+    pub async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
+        self.store.next_wake().await
     }
 }

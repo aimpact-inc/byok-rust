@@ -237,9 +237,14 @@ pub async fn due_in_order<S: RunStore>(open: impl AsyncFn() -> S) {
         found.extend(page.iter().map(|due| format!("{}{}", due.tenant, due.run)));
     }
     assert_eq!(found, ["ar", "at", "br"]);
-    assert_eq!(store.next_wake(0).await.unwrap(), Some(1005));
-    assert_eq!(store.next_wake(1005).await.unwrap(), Some(1007));
-    assert_eq!(store.next_wake(1007).await.unwrap(), None);
+    // A time that has passed still counts, until the run was woken.
+    assert_eq!(store.next_wake().await.unwrap(), Some(1005));
+    for (name, id) in [("a", "r"), ("a", "t"), ("b", "r")] {
+        execute(&store, &tenant(name), &run_id(id), Command::Wake, 1006)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.next_wake().await.unwrap(), Some(1007));
 }
 
 /// Counts the runs that ended in a row of its own, and asks for one more run in the same queue and

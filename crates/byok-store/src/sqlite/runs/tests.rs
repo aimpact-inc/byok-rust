@@ -230,7 +230,7 @@ async fn costs(ended: usize, queued: usize) -> Vec<(String, Work)> {
     let (work, due) = meter.measure(store.due(2_000_000, None, 2)).await;
     assert_eq!(due.unwrap().len(), 2);
     costs.push(("due".into(), work));
-    let (work, next) = meter.measure(store.next_wake(0)).await;
+    let (work, next) = meter.measure(store.next_wake()).await;
     assert_eq!(next.unwrap(), Some(1_000_020));
     costs.push(("next_wake".into(), work));
     let (tenant, installation) = (tenant(), installation());

@@ -171,8 +171,8 @@ pub trait RunStore: AttemptStore {
     /// Runs of all tenants whose time is not after `now`, in order, without those up to `after`.
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError>;
 
-    /// The first [`Run::wake`] after this time, over all tenants.
-    async fn next_wake(&self, after: u64) -> Result<Option<u64>, StoreError>;
+    /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
+    async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
 
     /// A run of this installation that has not ended. One that holds a queue comes after all that
     /// wait, so that ending them in this order starts nothing.
