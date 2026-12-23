@@ -1,0 +1,54 @@
+[package]
+name = "byok-cli"
+description = "The headless device of byok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+default-run = "byok"
+
+[features]
+testing = []
+
+[[bin]]
+name = "byok"
+path = "src/main.rs"
+
+# The same program with its secrets in files, because a test must not touch the key store of whoever
+# runs it. No build without the feature contains it.
+[[bin]]
+name = "byok-with-files"
+path = "tests/stage/with_files.rs"
+required-features = ["testing"]
+test = false
+
+[dependencies]
+byok-device.workspace = true
+byok-platform.workspace = true
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+base64.workspace = true
+byok-cli = { path = ".", features = ["testing"] }
+byok-host = { path = "../byok-host" }
+byok-kernel.workspace = true
+byok-store = { workspace = true, features = ["sqlite"] }
+byok-wire = { path = "../byok-wire" }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+http = "1"
+http-body = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rusqlite.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+
+[lints]
+workspace = true

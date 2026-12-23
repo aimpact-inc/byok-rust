@@ -8,8 +8,11 @@ mod host;
 mod http;
 mod ts;
 
+use byok_device::home::HomeError;
 use byok_device::http::{Client, HttpError, Request};
-use byok_device::identity::{Identity, IdentityError, Settings};
+use byok_device::identity::{
+    Identity, IdentityError, Settings, Stored, StoredPairing, forget, stored,
+};
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
 use byok_wire::v9::http::{DeviceName, SecretText};
@@ -605,4 +608,48 @@ fn the_code_goes_only_to_a_server_with_tls_or_on_this_machine() {
         );
         assert!(!error.to_string().contains("secret"));
     }
+}
+
+#[tokio::test]
+async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() {
+    let (host, other, device) = (Host::start(), Host::start(), Device::new());
+    let root = device.root();
+    let nothing = Stored {
+        paired: None,
+        unfinished: None,
+    };
+    assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
+    forget(&root, &device.secrets()).unwrap();
+    assert!(!root.exists());
+
+    let identity = device.open(&host.url);
+    identity.pair(&host.code()).await.unwrap();
+    let paired = StoredPairing {
+        origin: host.url.clone(),
+        product_id: host::PRODUCT.to_owned(),
+        installation: identity.installation().unwrap(),
+    };
+    let known = Stored {
+        paired: Some(paired),
+        unfinished: None,
+    };
+    assert_eq!(stored(&root, &device.secrets()).unwrap(), known);
+    let busy = forget(&root, &device.secrets());
+    assert!(matches!(busy, Err(IdentityError::Root(HomeError::Busy))));
+    drop(identity);
+
+    let identity = device.open_with(&other.url, Fault::Fail(2));
+    identity.pair(&other.code()).await.unwrap_err();
+    drop(identity);
+    let both = Stored {
+        unfinished: Some(other.url.clone()),
+        ..known
+    };
+    assert_eq!(stored(&root, &device.secrets()).unwrap(), both);
+
+    device.damage_the_entry();
+    let damaged = stored(&root, &device.secrets());
+    assert!(matches!(damaged, Err(IdentityError::Entry)));
+    forget(&root, &device.secrets()).unwrap();
+    assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

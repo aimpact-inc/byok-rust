@@ -77,12 +77,15 @@ fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, Ident
         product_id: PRODUCT.to_owned(),
         device_name: DeviceName::new("test \"device\"").unwrap(),
     };
-    let secrets = Files {
+    Identity::open(&place.join("root"), settings, Box::new(files(place, fault)))
+}
+
+fn files(place: &Path, fault: Option<Fault>) -> Files {
+    Files {
         directory: place.join("secrets"),
         fault,
         passed: AtomicUsize::new(0),
-    };
-    Identity::open(&place.join("root"), settings, Box::new(secrets))
+    }
 }
 
 pub struct Device(TempDir);
@@ -101,6 +104,10 @@ impl Device {
 
     pub fn root(&self) -> PathBuf {
         self.place().join("root")
+    }
+
+    pub fn secrets(&self) -> Files {
+        files(&self.place(), None)
     }
 
     pub fn open(&self, url: &str) -> Identity {
