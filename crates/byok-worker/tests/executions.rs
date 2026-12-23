@@ -158,9 +158,11 @@ impl Workspaces for Seams {
             launch: Launch {
                 cwd: PathBuf::new(),
                 scratch: PathBuf::new(),
+                state: PathBuf::new(),
                 env: [].into(),
                 executable: None,
                 model: None,
+                provider: None,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
@@ -356,10 +358,12 @@ impl Device {
         for (delta, input_tokens) in [("all ", 3), ("done", 4)] {
             let delta = delta.into();
             self.script.event(Event::Text { delta }).await;
-            let output_tokens = 1;
             let usage = Event::Usage {
-                input_tokens,
-                output_tokens,
+                input_tokens: Some(input_tokens),
+                output_tokens: Some(1),
+                cache_read_tokens: Some(2),
+                // Only the second request says it.
+                cache_write_tokens: (input_tokens == 4).then_some(1),
             };
             self.script.event(usage).await;
         }
@@ -455,6 +459,7 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
     for (refusal, cause) in [
         (ControlError::Unsupported, NotSteered::Unsupported),
         (ControlError::NotRunning, NotSteered::NotActive),
+        (ControlError::TooLong, NotSteered::TooLong),
     ] {
         let refusal = Some(refusal);
         let plan = Plan {
@@ -518,8 +523,10 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
     device.run().await;
     device.complete().await;
     let usage = Usage {
-        input_tokens: 7,
-        output_tokens: 2,
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+        cache_read_tokens: Some(4),
+        cache_write_tokens: None,
     };
     let (_, report) = device.next_with_report().await;
     assert_eq!(report, turn("all done", Some(usage)));

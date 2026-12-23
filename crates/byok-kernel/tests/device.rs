@@ -444,7 +444,7 @@ fn sealed_content_never_leaves_or_enters_in_plaintext() {
                     allowed: _,
                 }
                 | Effect::Acknowledge
-                | Effect::RefuseSteer(NotSteered::Unsupported | NotSteered::NotActive) => {}
+                | Effect::RefuseSteer(_) => {}
                 // These stay on the device.
                 Effect::Persist
                 | Effect::Admit

@@ -29,22 +29,21 @@ pub struct Place {
     pub home: PathBuf,
     /// Empty, and removed after the execution.
     pub scratch: PathBuf,
+    /// Belongs to the agent like its home, see [`Launch::state`].
+    pub state: PathBuf,
 }
 
 impl Place {
-    /// A launch in this place that asks for nothing else. `env` is the environment of the agent. Its
-    /// temporary files go to [`Place::scratch`].
-    pub fn launch(&self, mut env: BTreeMap<OsString, OsString>) -> Launch {
-        const TEMPORARY: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
-        // Windows does not tell `Temp` from `TEMP`.
-        env.retain(|name, _| !TEMPORARY.iter().any(|one| name.eq_ignore_ascii_case(one)));
-        env.extend(TEMPORARY.map(|name| (name.into(), self.scratch.clone().into())));
+    /// A launch in this place that asks for nothing else. `env` is the environment of the agent.
+    pub fn launch(&self, env: BTreeMap<OsString, OsString>) -> Launch {
         Launch {
             cwd: self.home.clone(),
             scratch: self.scratch.clone(),
+            state: self.state.clone(),
             env,
             executable: None,
             model: None,
+            provider: None,
             resume: None,
             provider_key: None,
             mcp_servers: Vec::new(),
@@ -84,11 +83,12 @@ struct Held {
 impl Held {
     fn new(homes: &Homes, agent: AgentId) -> Result<Self, HomeError> {
         let mut home = homes.acquire(agent.as_str(), Access::Writer)?;
-        match (home.path(), homes.scratch()) {
-            (Some(path), Ok(scratch)) => {
+        match (home.path(), home.state(), homes.scratch()) {
+            (Some(path), Some(Ok(state)), Ok(scratch)) => {
                 let place = Place {
                     home: path,
                     scratch,
+                    state,
                 };
                 Ok(Self {
                     agent,
@@ -97,11 +97,11 @@ impl Held {
                     place,
                 })
             }
-            (_, Err(error)) => {
+            (_, _, Err(error)) | (_, Some(Err(error)), _) => {
                 home.release();
                 Err(error.into())
             }
-            (None, _) => unreachable!("the home was just acquired"),
+            (None, ..) | (_, None, _) => unreachable!("the home was just acquired"),
         }
     }
 

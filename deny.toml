@@ -13,6 +13,12 @@ deny = [
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
+# Neither has a known hole or a newer version. Only `oar` uses them. Remove an entry when `oar` does
+# without the crate.
+ignore = [
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml: oar reads skill files with it, which byok never asks for" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: oar formats times with it" },
+]
 
 [licenses]
 # The list of Ancienttwo/pi-rust plus ISC and CDLA-Permissive-2.0, which the TLS stack of `oar`
@@ -38,3 +44,5 @@ ignore = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Cargo.toml pins the commit. It goes away when `oar` is on crates.io (ADR-0004).
+allow-git = ["https://github.com/botiverse/oar-rs"]

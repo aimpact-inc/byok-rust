@@ -1,0 +1,38 @@
+use super::Refusal;
+use crate::BotId;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Bot {
+    pub(super) id: BotId,
+    pub(super) standing: Standing,
+}
+
+/// Whether a Bot takes new work. Work that already runs is not touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    Active,
+    /// The owner paused the Bot. It keeps its threads.
+    Suspended,
+    /// Final. A Bot that comes back is a new Bot.
+    Archived,
+}
+
+impl Bot {
+    pub fn id(&self) -> &BotId {
+        &self.id
+    }
+
+    pub fn standing(&self) -> Standing {
+        self.standing
+    }
+
+    pub(super) fn takes_work(&self) -> Result<(), Refusal> {
+        match self.standing {
+            Standing::Active => Ok(()),
+            Standing::Suspended => Err(Refusal::BotSuspended),
+            Standing::Archived => Err(Refusal::BotArchived),
+        }
+    }
+}

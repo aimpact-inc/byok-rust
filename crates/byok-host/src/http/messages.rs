@@ -1,0 +1,413 @@
+//! `POST /byok/messages`: what an installation reports.
+//!
+//! Every entry gets its own outcome. The client sends a batch again when it lost the answer. The
+//! kernel recognizes a repeated report or refuses it, and neither changes anything.
+
+use super::answer::{Answer, Stop, internal, json, read, refuse};
+use super::events::{ingress, offer_id};
+use super::{App, secret};
+use byok_kernel::attempt::{Command, Refusal, Report};
+use byok_kernel::run;
+use byok_kernel::{AttemptId, Digest, Executor};
+use byok_store::Applied;
+use byok_store::devices::Device;
+use byok_store::runs::RunError;
+use byok_wire::v9::common::{AgentRef, ClaimedExecutor, Uuid};
+use byok_wire::v9::conn::Hello;
+use byok_wire::v9::http::{
+    Body, Entry, MessageOutcome, MessagesSendRequest, MessagesSendResponse, RefusalReason,
+    SendOutcome,
+};
+use byok_wire::v9::lifecycle::Decline;
+use byok_wire::v9::offer::ExecutionTarget;
+use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
+use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
+use http::request::Parts;
+use http::{Response, StatusCode};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+
+/// The limit of the TypeScript server, which its client splits batches for.
+const BATCH_BODY: usize = 2 * 1024 * 1024;
+
+/// Why an entry was not applied.
+enum Unapplied {
+    Rejected(RefusalReason),
+    Stopped(Stop),
+}
+
+impl From<RefusalReason> for Unapplied {
+    fn from(reason: RefusalReason) -> Self {
+        Self::Rejected(reason)
+    }
+}
+
+impl From<Stop> for Unapplied {
+    fn from(stop: Stop) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
+/// `not_permitted` is the answer for everything that would tell a device about work which is not
+/// its own.
+impl From<Refusal> for Unapplied {
+    fn from(refusal: Refusal) -> Self {
+        Self::Rejected(match refusal {
+            Refusal::WrongInstallation | Refusal::ExecutorMismatch | Refusal::NotClaimed => {
+                RefusalReason::NotPermitted
+            }
+            Refusal::AlreadyClaimed | Refusal::Cancelled | Refusal::AlreadySettled => {
+                RefusalReason::StateConflict
+            }
+        })
+    }
+}
+
+impl From<RunError> for Unapplied {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::NotFound => Self::Rejected(RefusalReason::NotPermitted),
+            RunError::Refused(run::Refusal::Attempt(refusal)) => refusal.into(),
+            // No report causes these.
+            RunError::Refused(run::Refusal::Ended | run::Refusal::AttemptMissing)
+            | RunError::IdReused
+            | RunError::Store(_) => Self::Stopped(internal(error)),
+        }
+    }
+}
+
+/// A report about an attempt, before it is compared with what was offered.
+struct Reported<'a> {
+    agent: Option<&'a AgentRef>,
+    executor: Option<&'a ClaimedExecutor>,
+    /// Of an interrupted device.
+    offer_id: Option<&'a Uuid>,
+    command: Command,
+    /// Has the digest that the command names.
+    content: Option<&'a str>,
+}
+
+impl App {
+    pub(super) async fn messages<B: http_body::Body>(
+        &self,
+        parts: &Parts,
+        body: B,
+    ) -> Result<Response<Answer>, Stop> {
+        let device = self.authenticate(parts).await?;
+        let batch = MessagesSendRequest::decode(&read(body, BATCH_BODY).await?)
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, "invalid message batch"))?;
+        let mut outcomes = Vec::new();
+        let mut accepted = 0;
+        let mut greeted = false;
+        for entry in batch.messages() {
+            let members = members(entry)?;
+            let (outcome, reason) = match self.receive(&device, entry, &members).await {
+                Ok(Received::Hello) => {
+                    greeted = true;
+                    (SendOutcome::Accepted, None)
+                }
+                Ok(Received::Report(Applied::Committed)) => (SendOutcome::Accepted, None),
+                Ok(Received::Report(Applied::Replayed)) => (SendOutcome::Duplicate, None),
+                Err(Unapplied::Rejected(reason)) => (SendOutcome::Rejected, Some(reason)),
+                // The client sends the whole batch again.
+                Err(Unapplied::Stopped(stop)) => return Err(stop),
+            };
+            accepted += i64::from(reason.is_none());
+            let id = text(&members, "id").ok_or_else(|| internal("a checked entry has no id"))?;
+            outcomes.push(MessageOutcome {
+                id: Uuid::new(id).map_err(internal)?,
+                outcome,
+                reason,
+            });
+        }
+        let rejected = batch.messages().len() as i64 - accepted;
+        let body = MessagesSendResponse {
+            accepted: Count::new(accepted).map_err(internal)?,
+            rejected: Some(Count::new(rejected).map_err(internal)?),
+            ingress: greeted.then(ingress).transpose()?,
+            outcomes: List::new(outcomes).map_err(internal)?,
+        };
+        Ok(json(StatusCode::OK, body.encode()))
+    }
+
+    async fn receive(
+        &self,
+        device: &Device,
+        entry: &Entry,
+        members: &Members<'_>,
+    ) -> Result<Received, Unapplied> {
+        let envelope = Envelope::decode(entry.text()).map_err(|error| {
+            let known = |name: &str| MessageType::ALL.iter().any(|kind| kind.as_str() == name);
+            if matches!(error, DecodeError::Version(_)) {
+                RefusalReason::ProtocolVersionUnsupported
+            } else if text(members, "type").is_some_and(|name| !known(&name)) {
+                RefusalReason::TypeUnsupported
+            } else {
+                RefusalReason::PayloadInvalid
+            }
+        })?;
+        let payload = envelope
+            .typed()
+            .map_err(|_| RefusalReason::PayloadInvalid)?;
+        let reported = match &payload {
+            Payload::ConnHello(hello) => return greet(device, hello),
+            Payload::TaskStarted(_) => {
+                let by = device.installation.clone();
+                let attempt = attempt_id(&envelope)?;
+                let command = Command::Start { by };
+                return Ok(self.apply(device, &attempt, command).await?);
+            }
+            Payload::TaskClaim(claim) => Reported {
+                agent: claim.agent_ref.as_ref(),
+                executor: Some(&claim.executor),
+                offer_id: None,
+                command: Command::Claim {
+                    by: device.installation.clone(),
+                    executor: executor(&claim.executor)?,
+                },
+                content: None,
+            },
+            Payload::TaskDecline(decline) => declined(device, decline),
+            Payload::TaskComplete(complete) => completed(device, complete, envelope.payload())?,
+            Payload::TaskFail(fail) => failed(device, fail)?,
+            Payload::TaskCancelled(cancelled) => stopped(device, cancelled)?,
+            // Nothing decides yet who may send these. The client stops sending a type that got
+            // this answer, and keeps its work.
+            Payload::TaskProgress(_)
+            | Payload::TaskArtifact(_)
+            | Payload::TaskAwaitApproval(_)
+            | Payload::TaskApprovalResolved(_)
+            | Payload::TaskSteerRefused(_)
+            | Payload::AgentEgressReliable(_)
+            | Payload::AgentMessageDraft(_)
+            | Payload::AgentMessagePublish(_)
+            | Payload::AgentContentReceipt(_) => return Err(RefusalReason::TypeUnsupported.into()),
+            // Only the coordinator sends these.
+            Payload::TaskOffer(_)
+            | Payload::AgentEgressAck(_)
+            | Payload::AgentMessageDisposition(_)
+            | Payload::AgentContentRead(_)
+            | Payload::AgentHomeProjection(_)
+            | Payload::AgentInputPreparation(_)
+            | Payload::ProviderProvisioningAvailable(_)
+            | Payload::AgentMemoryIntentAvailable(_)
+            | Payload::TaskApprove(_)
+            | Payload::TaskReject(_)
+            | Payload::TaskCancel(_)
+            | Payload::TaskSteer(_)
+            | Payload::E2eeKeyPackageAvailable(_) => {
+                return Err(RefusalReason::Unsupported.into());
+            }
+        };
+        if let Payload::TaskClaim(claim) = &payload
+            && claim.device_id != device.installation.as_str()
+        {
+            return Err(RefusalReason::NotPermitted.into());
+        }
+        let attempt = attempt_id(&envelope)?;
+        self.report(device, &attempt, reported).await
+    }
+
+    async fn apply(
+        &self,
+        device: &Device,
+        attempt: &AttemptId,
+        command: Command,
+    ) -> Result<Received, RunError> {
+        let now = self.environment.now();
+        let applied = self
+            .runs()
+            .report(&device.tenant, attempt, command, now)
+            .await?;
+        Ok(Received::Report(applied))
+    }
+
+    async fn report(
+        &self,
+        device: &Device,
+        attempt: &AttemptId,
+        reported: Reported<'_>,
+    ) -> Result<Received, Unapplied> {
+        let state = self
+            .store
+            .load(&device.tenant, attempt)
+            .await
+            .map_err(internal)?
+            .filter(|state| *state.value.installation() == device.installation)
+            .ok_or(RefusalReason::NotPermitted)?;
+        let offer = self.offer(&device.tenant, attempt).await?;
+        let terms = offer.terms();
+        let admitted = match (&terms.target, reported.executor) {
+            (ExecutionTarget::Harness(target), Some(executor)) => target.harness_id == executor.id,
+            (ExecutionTarget::Auto, _) | (ExecutionTarget::Harness(_), None) => true,
+        };
+        // Another Agent, or another revision of it, cannot speak for this work.
+        let same_agent = reported.agent == Some(&terms.agent_ref);
+        let same_offer = reported
+            .offer_id
+            .is_none_or(|id| id.as_str() == offer_id(device, attempt));
+        if !(admitted && same_agent && same_offer) {
+            return Err(RefusalReason::NotPermitted.into());
+        }
+        if let Some(content) = reported.content {
+            // A refused report must not leave its content behind.
+            state.value.decide(reported.command.clone())?;
+            self.results
+                .keep(&device.tenant, attempt, &digest(content)?, content)
+                .await
+                .map_err(Stop::from)?;
+        }
+        Ok(self.apply(device, attempt, reported.command).await?)
+    }
+}
+
+enum Received {
+    Hello,
+    Report(Applied),
+}
+
+type Members<'a> = BTreeMap<String, &'a RawValue>;
+
+/// The batch was checked, so this reads every entry.
+fn members(entry: &Entry) -> Result<Members<'_>, Stop> {
+    serde_json::from_str(entry.text()).map_err(internal)
+}
+
+fn text(members: &Members<'_>, name: &str) -> Option<String> {
+    serde_json::from_str(members.get(name)?.get()).ok()
+}
+
+fn greet(device: &Device, hello: &Hello) -> Result<Received, Unapplied> {
+    if hello.device_id != device.installation.as_str() || hello.product_id != device.product {
+        return Err(RefusalReason::NotPermitted.into());
+    }
+    let speaks = |version: i64| u64::try_from(version) == Ok(VERSION);
+    if !hello.protocol_versions.iter().any(|v| speaks(v.get())) {
+        return Err(RefusalReason::ProtocolVersionUnsupported.into());
+    }
+    Ok(Received::Hello)
+}
+
+fn attempt_id(envelope: &Envelope) -> Result<AttemptId, Unapplied> {
+    AttemptId::new(envelope.task_id().unwrap_or_default())
+        .map_err(|_| RefusalReason::PayloadInvalid.into())
+}
+
+fn executor(claimed: &ClaimedExecutor) -> Result<Executor, Unapplied> {
+    Executor::new(claimed.id.as_str()).map_err(|_| RefusalReason::PayloadInvalid.into())
+}
+
+fn digest(content: &str) -> Result<Digest, Stop> {
+    Digest::new(secret::content_hash(content)).map_err(internal)
+}
+
+fn settle<'a>(
+    device: &Device,
+    agent: Option<&'a AgentRef>,
+    claimed: Option<&'a ClaimedExecutor>,
+    report: Report,
+) -> Result<Reported<'a>, Unapplied> {
+    Ok(Reported {
+        agent,
+        executor: claimed,
+        offer_id: None,
+        command: Command::Settle {
+            by: device.installation.clone(),
+            executor: claimed.map(executor).transpose()?,
+            report,
+        },
+        content: None,
+    })
+}
+
+/// Stands for a reason that only the holder of the key can read.
+const SEALED: &str = "sealed";
+
+fn declined<'a>(device: &Device, decline: &'a Decline) -> Reported<'a> {
+    let (reason, details) = match decline {
+        Decline::Plain(plain) => (plain.reason.as_str(), &plain.details),
+        Decline::Sealed(sealed) => (SEALED, &sealed.details),
+    };
+    Reported {
+        agent: details.agent_ref.as_ref(),
+        executor: None,
+        offer_id: None,
+        command: Command::Settle {
+            by: device.installation.clone(),
+            executor: None,
+            report: Report::Declined {
+                reason: reason.to_owned(),
+                retryable: details.retryable.unwrap_or(false),
+            },
+        },
+        content: None,
+    }
+}
+
+fn completed<'a>(
+    device: &Device,
+    complete: &'a Complete,
+    payload: &'a str,
+) -> Result<Reported<'a>, Unapplied> {
+    let (evidence, executor) = match complete {
+        Complete::Plain(plain) => (&plain.evidence, &plain.executor),
+        Complete::Sealed(sealed) => (&sealed.evidence, &sealed.executor),
+    };
+    let result = digest(payload)?;
+    let report = Report::Completed { result };
+    let reported = settle(device, evidence.agent_ref.as_ref(), Some(executor), report)?;
+    Ok(Reported {
+        content: Some(payload),
+        ..reported
+    })
+}
+
+fn failed<'a>(device: &Device, fail: &'a Fail) -> Result<Reported<'a>, Unapplied> {
+    let (reason, retryable, recovery, executor, evidence) = match fail {
+        Fail::Plain(plain) => (
+            plain.reason.as_str(),
+            plain.retryable,
+            &plain.recovery,
+            &plain.executor,
+            &plain.evidence,
+        ),
+        Fail::Sealed(sealed) => (
+            SEALED,
+            sealed.retryable,
+            &sealed.recovery,
+            &sealed.executor,
+            &sealed.evidence,
+        ),
+    };
+    let report = if recovery.is_some() {
+        Report::Interrupted
+    } else {
+        Report::Failed {
+            reason: reason.to_owned(),
+            retryable: retryable.unwrap_or(true),
+        }
+    };
+    let reported = settle(
+        device,
+        evidence.agent_ref.as_ref(),
+        executor.as_ref(),
+        report,
+    )?;
+    Ok(Reported {
+        offer_id: recovery.as_ref().map(|recovery| &recovery.offer_id),
+        ..reported
+    })
+}
+
+fn stopped<'a>(device: &Device, cancelled: &'a Cancelled) -> Result<Reported<'a>, Unapplied> {
+    let (evidence, executor) = match cancelled {
+        Cancelled::Plain(plain) => (&plain.evidence, &plain.executor),
+        Cancelled::Sealed(sealed) => (&sealed.evidence, &sealed.executor),
+    };
+    settle(
+        device,
+        evidence.agent_ref.as_ref(),
+        executor.as_ref(),
+        Report::Cancelled,
+    )
+}

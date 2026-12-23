@@ -9,17 +9,29 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
 byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+url.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+byok-runtime = { workspace = true, features = ["testing"] }
+byok-store = { workspace = true, features = ["sqlite"] }
+log.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

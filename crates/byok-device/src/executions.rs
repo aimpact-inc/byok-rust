@@ -84,10 +84,25 @@ pub struct Turn {
     pub usage: Option<Usage>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn plus(self, more: Self) -> Self {
+        let sum = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
+        Self {
+            input_tokens: sum(self.input_tokens, more.input_tokens),
+            output_tokens: sum(self.output_tokens, more.output_tokens),
+            cache_read_tokens: sum(self.cache_read_tokens, more.cache_read_tokens),
+            cache_write_tokens: sum(self.cache_write_tokens, more.cache_write_tokens),
+        }
+    }
 }
 
 /// Where messages to the coordinator go. No call may wait for the coordinator.
@@ -632,9 +647,11 @@ async fn run_worker(
             ));
             started.send_replace(Some(match error {
                 OpenError::StillRunning(error) => Started::Unproven(error),
-                OpenError::Unsupported(_) | OpenError::Unavailable(_) | OpenError::Failed(_) => {
-                    Started::Nothing
-                }
+                OpenError::Unsupported(_)
+                | OpenError::Missing(_)
+                | OpenError::NotResumable(_)
+                | OpenError::Unavailable(_)
+                | OpenError::Failed(_) => Started::Nothing,
             }));
             return;
         }
@@ -663,11 +680,17 @@ async fn run_worker(
             Some(Event::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
             }) => {
+                let more = Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                };
                 let mut turn = lock(&turn);
-                let usage = turn.usage.get_or_insert_default();
-                usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
-                usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
+                turn.usage = Some(turn.usage.map_or(more, |usage| usage.plus(more)));
             }
             Some(Event::TurnEnded(end)) => break Some(end),
             Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {}
@@ -721,6 +744,7 @@ async fn steer_in_order(
         if let Err(error) = control.steer(text).await {
             let cause = match error {
                 ControlError::Unsupported => NotSteered::Unsupported,
+                ControlError::TooLong => NotSteered::TooLong,
                 ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
                     NotSteered::NotActive
                 }

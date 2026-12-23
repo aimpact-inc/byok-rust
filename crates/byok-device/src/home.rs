@@ -28,6 +28,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
 const AGENTS: &str = "agents";
+const STATE: &str = "state";
 const PROCESSES: &str = "processes";
 /// Short, because an agent may open a socket in there, and macOS allows 104 bytes for its path.
 const SCRATCH: &str = "tmp";
@@ -97,7 +98,7 @@ struct Registry {
 
 impl DeviceRoot {
     /// Opens or creates the product's absolute storage root and takes its lock without waiting.
-    /// The names `agents`, `processes` and `tmp` in it belong to this module.
+    /// The names `agents`, `state`, `processes` and `tmp` in it belong to this module.
     pub fn open(path: &Path) -> Result<Self, HomeError> {
         let directory = Directory::create(path)?;
         let lock = directory.try_lock().map_err(|error| match error {
@@ -114,6 +115,15 @@ impl DeviceRoot {
             orphans: watch::Sender::default(),
             restart: Restart::default(),
         })))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Keeps the lock too.
+    pub(crate) fn share(&self) -> Self {
+        Self(self.0.clone())
     }
 
     /// Why [`Self::recover`] has not returned yet, after its first try. `None` when nothing holds it
@@ -233,6 +243,14 @@ struct Held {
 pub struct HomeWriter(Option<Held>);
 
 impl HomeWriter {
+    /// Where the runtimes keep what the next session of the agent needs. `None` after a release.
+    pub(crate) fn state(&self) -> Option<io::Result<PathBuf>> {
+        let held = self.0.as_ref()?;
+        let name = Path::new(STATE).join(held.agent.as_str());
+        let made = held.root.directory.create_dir_all(&name);
+        Some(made.map(|_| held.root.path.join(name)))
+    }
+
     /// The pinned directory, available only until release.
     pub fn directory(&self) -> Option<&Directory> {
         self.0.as_ref().map(|held| &held.directory)
