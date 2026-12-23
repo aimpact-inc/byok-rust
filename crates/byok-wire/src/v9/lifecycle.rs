@@ -17,7 +17,7 @@ macro_rules! sealable {
     ($($(#[$meta:meta])* $name:ident = $plain:ty | $sealed:ty;)+) => {$(
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq)]
-        #[allow(clippy::large_enum_variant)] // `TaskPayload` boxes it.
+        #[allow(clippy::large_enum_variant)] // `Payload` boxes it.
         pub enum $name {
             Plain($plain),
             Sealed($sealed),
@@ -241,7 +241,7 @@ impl Check for DeclineDetails {
 record! {
     strip PlainDecline {
         reason: FailureReason = "reason",
-        ..details: DeclineDetails,
+        details: DeclineDetails = ..,
     }
 }
 
@@ -266,7 +266,7 @@ impl Check for PlainDecline {
 record! {
     strict SealedDecline {
         sealed: SealedOutput = "sealed",
-        ..details: DeclineDetails,
+        details: DeclineDetails = ..,
     }
 }
 
