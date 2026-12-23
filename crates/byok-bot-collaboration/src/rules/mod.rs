@@ -7,14 +7,28 @@
 //!
 //! The time and every new identifier come in with the command.
 
+mod ask;
 mod bot;
 mod budget;
+mod card;
+mod question;
+mod rule;
 mod slots;
 mod thread;
 mod turn;
 
+pub use ask::{ASKS_MAX, About, Ask, NewAsk, NoAsk, Refused, Wanted};
 pub use bot::{Bot, Standing};
 pub use budget::{Limits, Root, Spent, Usage};
+pub use card::{
+    APPROVAL_MS, Action, ActionOutcome, ActionReport, Approval, Approver, CARD_MS, Card, CardEnd,
+    CardEnding, ERROR_MAX_CHARS, Lost, NotRun, Offer, OfferError, OnCard, Proposal, Step, Verdict,
+};
+pub use question::{
+    AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
+    QuestionEnd, QuestionEnding,
+};
+pub use rule::{Kind, Rule, Scope};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
     AUTO_CLOSE_MS, Account, Block, Idle, Lane, Last, Live, Need, Open, Origin, Plan, QUEUE_MAX,
@@ -25,7 +39,8 @@ pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
 };
 
-use crate::{BotId, ThreadId, TurnId};
+use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
+use ask::Asking;
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +85,8 @@ pub enum Command<'a> {
         thread: &'a Thread,
         new: TurnId,
         request: String,
-        /// The authority of whoever set the trigger up, never of the content of the event.
+        /// Of whoever set up a schedule, and [`Authority::Outside`] when the request holds content
+        /// from outside.
         authority: Authority,
     },
     /// Ends what no device works on, after the Bot stopped: the turns that wait, and a run that
@@ -113,7 +129,44 @@ pub enum Command<'a> {
         /// Of [`Running::device`].
         device: &'a Slots,
         run: RunId,
+        /// Of [`Running::turn`].
+        turn: &'a Turn,
+        /// Who has to answer what the Bot asks.
+        owner: &'a PersonId,
+        /// The rules of this owner for the actions that the Bot asks for: for each action at most
+        /// one for this Bot and one for all.
+        rules: &'a [Rule],
         report: Report,
+    },
+    Card {
+        thread: &'a Thread,
+        card: &'a Card,
+        /// The turn that tells the Bot, if the card ends now.
+        new: TurnId,
+        step: OnCard<'a>,
+    },
+    Question {
+        bot: &'a Bot,
+        thread: &'a Thread,
+        question: &'a Question,
+        /// The turn that brings the answer to the Bot.
+        new: TurnId,
+        step: OnQuestion<'a>,
+    },
+    /// The owner allows an action for good, in the settings.
+    Allow {
+        /// The row of this person, scope and action.
+        rule: Option<&'a Rule>,
+        /// It becomes the owner of the rule. The rule covers only the Bots of this person.
+        by: PersonId,
+        scope: Scope,
+        kind: &'a Kind,
+    },
+    /// The owner wants to be asked again. What the owner approved on a card stays approved. What
+    /// the rule approved does not start any more.
+    Revoke {
+        rule: &'a Rule,
+        by: PersonId,
     },
     CancelTurn {
         thread: &'a Thread,
@@ -181,7 +234,10 @@ pub enum Report {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Succeeded { note: Option<String> },
+    Succeeded {
+        note: Option<String>,
+        asks: Vec<NewAsk>,
+    },
     Failed(Failure),
     Cancelled,
 }
@@ -205,6 +261,11 @@ pub enum Row {
     TurnEnd(TurnEnd),
     Root(Root),
     Slots(Slots),
+    Question(Question),
+    QuestionEnd(QuestionEnd),
+    Card(Card),
+    CardEnd(CardEnd),
+    Rule(Rule),
     Receipt(Receipt),
 }
 
@@ -219,6 +280,10 @@ pub enum Effect {
     },
     CancelRun {
         run: RunId,
+    },
+    /// Whoever carries out the action should stop. Its result does not count any more.
+    StopAction {
+        card: CardId,
     },
     /// No turn will use this session again. The device can remove it with its working directory.
     Release {
@@ -255,6 +320,13 @@ pub enum Reply {
     Thread(ThreadId),
     /// The turn that answers the message. Several messages can get the same.
     Turn(TurnId),
+    /// The caller, and nobody else, now carries out the action of the card. It is a reply and not
+    /// an effect, because an effect can arrive twice and an action outside must not. When the
+    /// caller dies, the action has an unknown end: [`ActionReport::HostRestarted`].
+    Act {
+        card: CardId,
+        until: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -279,10 +351,28 @@ pub enum Refusal {
     NoSlot(Full),
     #[error("a run that did not continue a session cannot lose one")]
     NoSession,
-    #[error("the thread is not due to close")]
+    #[error("it is not time for this yet")]
     NotDue,
     #[error("the owner is not asked about this result now")]
     NotForReview,
+    #[error("the owner is asked, and this is somebody else")]
+    NotTheOwner,
+    #[error("the card is not the one that was shown")]
+    CardDiffers,
+    #[error("the card was decided in another way")]
+    AlreadyDecided,
+    #[error("the question has another answer")]
+    AlreadyAnswered,
+    #[error("the time to decide is over")]
+    TooLate,
+    #[error("the question does not take this answer")]
+    InvalidAnswer,
+    #[error("the action of the card cannot start or end now")]
+    CardNotReady,
+    #[error("somebody else carries out the action")]
+    ClaimedByAnother,
+    #[error("the owner has to be asked about this every time")]
+    AlwaysAsk,
     #[error("the request was already used for something else")]
     RequestReused,
     /// The caller loaded a row that the command is not about.
@@ -335,7 +425,11 @@ pub fn decide_once(
     rows.push(Row::Receipt(Receipt {
         key: request.key.to_owned(),
         digest: request.digest.to_owned(),
-        reply: reply.clone(),
+        reply: match &reply {
+            // A repeated request must not carry out the action again.
+            Reply::Act { .. } => Reply::Done,
+            Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
+        },
     }));
     Ok(Decision::Commit {
         rows,
@@ -534,6 +628,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             workers,
             device,
             run,
+            turn,
+            owner,
+            rules,
             report,
         } => {
             thread.belongs_to(&bot.id)?;
@@ -541,14 +638,44 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 return Ok(Decision::Unchanged(Reply::Done));
             };
             root.is(&running.root)?;
+            turn.is(&running.turn)?;
             workers.is(&SlotsOf::Bot(bot.id.clone()))?;
             device.is(&SlotsOf::Device(running.device.clone()))?;
             let mut free = vec![Row::Slots(device.without(&thread.id))];
             if !thread.is_main() {
                 free.push(Row::Slots(workers.without(&thread.id)));
             }
-            end(bot, thread.clone(), root, free, &run, report, now)
+            let asking = Asking {
+                bot,
+                turn,
+                owner,
+                rules,
+            };
+            end(&asking, thread.clone(), root, free, &run, report, now)
         }
+        Command::Card {
+            thread,
+            card,
+            new,
+            step,
+        } => card::decide(thread, card, new, step, now),
+        Command::Question {
+            bot,
+            thread,
+            question,
+            new,
+            step,
+        } => question::decide(bot, thread, question, new, step, now),
+        Command::Allow {
+            rule,
+            by,
+            scope,
+            kind,
+        } => {
+            let row = Rule::allow(rule, &by, scope, kind, now)?;
+            Ok(commit_or_nothing(row))
+        }
+        Command::Revoke { rule, by } => Ok(commit_or_nothing(rule.revoke(&by, now)?)),
         Command::CancelTurn { thread, turn } => {
             let mut next = thread.clone();
             let mut rows: Vec<Row> = next.cancel_queued(&turn, now).into_iter().collect();
@@ -688,7 +815,7 @@ fn block(mut thread: Thread, block: Block) -> Result<Decision, Refusal> {
 }
 
 fn end(
-    bot: &Bot,
+    asking: &Asking<'_>,
     mut thread: Thread,
     root: &Root,
     free: Vec<Row>,
@@ -697,7 +824,7 @@ fn end(
     now: u64,
 ) -> Result<Decision, Refusal> {
     let mut effects = Vec::new();
-    let (outcome, session, used, memory_changed) = match report {
+    let (mut outcome, session, used, memory_changed) = match report {
         Report::SessionLost { retry } => {
             let running = thread.running().ok_or(Refusal::NoSession)?;
             if !matches!(running.session, Plan::Resume { .. }) {
@@ -708,7 +835,7 @@ fn end(
             } else {
                 Outcome::Failed(Failure::Declined)
             };
-            if bot.takes_work().is_ok()
+            if asking.bot.takes_work().is_ok()
                 && let Some(restarted) = thread.restart(retry, now)
             {
                 effects.extend(restarted);
@@ -730,10 +857,16 @@ fn end(
             memory_changed,
         } => (outcome, session, used, memory_changed),
     };
-    let (mut rows, more) = thread.end(outcome, session, memory_changed, now);
+    let asks = match &mut outcome {
+        Outcome::Succeeded { asks, .. } => std::mem::take(asks),
+        Outcome::Failed(_) | Outcome::Cancelled => Vec::new(),
+    };
+    let (asked, refused) = asking.open(&mut thread, asks, now);
+    let (mut rows, more) = thread.end(outcome, refused, session, memory_changed, now);
     effects.extend(more);
     let settled = root.settle(run, used, now);
     effects.extend(retry_blocked(root, &settled, now));
+    rows.extend(asked);
     rows.extend([Row::Thread(thread), Row::Root(settled)]);
     rows.extend(free);
     Ok(Decision::Commit {
@@ -761,6 +894,13 @@ fn close(thread: &Thread, now: u64) -> Result<Decision, Refusal> {
         effects,
         reply: Reply::Done,
     })
+}
+
+fn commit_or_nothing(row: Option<Row>) -> Decision {
+    match row {
+        Some(row) => commit(vec![row], Reply::Done),
+        None => Decision::Unchanged(Reply::Done),
+    }
 }
 
 fn commit(rows: Vec<Row>, reply: Reply) -> Decision {

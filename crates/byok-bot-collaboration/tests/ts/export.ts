@@ -11,8 +11,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const COMMIT = 'ed772a78ef022ee0a330516a0c6e88235be3a189';
-const TESTS = ['rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
-  'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce'].map(name => `src/${name}.test.ts`);
+const files = (...names: string[]) => names.map(name => `src/${name}.test.ts`);
+const TESTS = files('rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
+  'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce');
+// These test the store too. Only their cards and questions are cases of a rule.
+const ASKS = files('rules/questions', 'commit-contract', 'card-call-contract');
 // The random walk states no single results.
 const NOT_FUZZ = '^(?!.*under random interleaving)';
 
@@ -47,10 +50,12 @@ try {
   }
   const out = join(root, 'calls.ndjson');
   writeFileSync(out, '');
-  const log = spawnSync('bun', ['test', '--preload', join(here, 'record.ts'), '--test-name-pattern', NOT_FUZZ, ...TESTS],
-    { cwd: join(root, 'packages/bot-collaboration'), env: { ...process.env, CALLS: out }, maxBuffer: 1 << 30 });
-  process.stderr.write(log.stderr);
-  if (log.status !== 0) throw new Error('A test of the TypeScript SDK failed');
+  for (const [tests, env] of [[TESTS, {}], [ASKS, { ONLY_ASKS: '1' }]] as const) {
+    const log = spawnSync('bun', ['test', '--preload', join(here, 'record.ts'), '--test-name-pattern', NOT_FUZZ, ...tests],
+      { cwd: join(root, 'packages/bot-collaboration'), env: { ...process.env, ...env, CALLS: out }, maxBuffer: 1 << 30 });
+    process.stderr.write(log.stderr);
+    if (log.status !== 0) throw new Error('A test of the TypeScript SDK failed');
+  }
   const cases = [...new Set(readFileSync(out, 'utf8').trimEnd().split('\n'))].sort();
   writeFileSync(join(here, 'rule-cases.ndjson'), cases.join('\n') + '\n');
   console.log(`${cases.length} cases`);
