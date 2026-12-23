@@ -28,7 +28,7 @@ pub mod terminal;
 pub use failure_reason::FailureReason;
 pub use format::date_time;
 pub use payload::Payload;
-pub use result_schema::{Mismatch, ResultSchema};
+pub use result_schema::{Mismatch, ResultContract, ResultSchema, UnknownContract};
 pub use schema::{
     Check, Checked, Count, FreeJson, Int, List, Nullable, PayloadError, Positive, Rule,
     SafeInteger, True, UniqueList, UnrecognizedToken,

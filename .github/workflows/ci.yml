@@ -2,10 +2,17 @@
 # tests the changed crates.
 name: CI
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: The only job to run
+        type: choice
+        default: all
+        options: [all, check, secret-service, platform, interop, agents, pi]
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.job }}
   cancel-in-progress: true
 
 permissions:
@@ -13,6 +20,7 @@ permissions:
 
 jobs:
   check:
+    if: contains(fromJSON('["all", "check"]'), inputs.job)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,6 +43,7 @@ jobs:
   # The check job has no Secret Service. The tests start one of their own here, on a bus and in a home
   # directory that end with them.
   secret-service:
+    if: contains(fromJSON('["all", "secret-service"]'), inputs.job)
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +66,7 @@ jobs:
   # The check job covers Linux. Windows compiles other code, so it lints it too. macOS runs by hand,
   # see macos.yml.
   platform:
+    if: contains(fromJSON('["all", "platform"]'), inputs.job)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -69,10 +79,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --all-targets --locked -- -D warnings
-      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked
+      # An unused import, which the authors on macOS cannot see, must not hide what the tests say.
+      - if: ${{ !cancelled() }}
+        run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
 
   # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
   interop:
+    if: contains(fromJSON('["all", "interop"]'), inputs.job)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -92,6 +105,7 @@ jobs:
   # The real programs of the agents against a model on the loopback interface, with a key that is
   # worth nothing.
   agents:
+    if: contains(fromJSON('["all", "agents"]'), inputs.job)
     strategy:
       fail-fast: false
       matrix:
@@ -119,10 +133,12 @@ jobs:
           echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
+      - run: cargo test --package byok-worker --test byok --locked -- --ignored
 
   # The same for pi-runtime, which has no release yet, so this builds one commit of it.
   # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
   pi:
+    if: contains(fromJSON('["all", "pi"]'), inputs.job)
     strategy:
       fail-fast: false
       matrix:
@@ -151,3 +167,4 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
+      - run: cargo test --package byok-worker --test byok --locked -- --ignored

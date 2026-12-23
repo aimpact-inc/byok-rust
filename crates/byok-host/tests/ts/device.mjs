@@ -2,6 +2,7 @@
 // is below one folder, its credential is a file there, and it may start no process: so it reaches
 // neither a keychain nor the CLI of a real agent.
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
@@ -26,20 +27,28 @@ const agent = fakeRuntimeAdapter('pi', {
   prepare: async () => ({
     kind: 'prepared',
     operation: {
-      start: async ({ instruction }) => ({
+      start: async ({ instruction, manifest }) => ({
         sessionRef: 'session-1',
         events: (async function* () {
+          // Only the task with the long instruction is watched, and the others end soon.
+          const watched = instruction.length > 10_000;
+          const step = () => pause(watched ? 400 : 0);
           yield { type: 'progress', text: 'Hello from the fake agent.' };
           // Of all events within 250 ms, the client sends only the last one.
-          await pause(400);
+          await step();
           // The client puts its own text before the instruction, and moves a long result into a blob.
           const output = instruction.slice(instruction.indexOf('Say hello.'));
           yield { type: 'tool_use', tool: 'echo', input: { say: 'hello' } };
-          await pause(400);
+          await step();
           yield { type: 'tool_result', tool: 'echo', output };
-          await pause(400);
+          await step();
           yield { type: 'usage', inputTokens: 7, outputTokens: 5 };
-          await pause(400);
+          await step();
+          // The client sends a small file in the message, and a larger one as a blob.
+          for (const [name, size] of watched ? [['small.txt', 10], ['large.txt', 100_000]] : []) {
+            await writeFile(join(manifest.cwd ?? manifest.workspace.workspaceDir, name), 'a'.repeat(size));
+            yield { type: 'artifact', name, contentType: 'text/plain' };
+          }
           yield { type: 'turn_end' };
         })(),
         steer: async () => {},

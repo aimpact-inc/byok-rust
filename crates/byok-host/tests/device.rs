@@ -159,7 +159,7 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
                 // Its instruction lies beside the messages.
                 let text = "Say hello, at length.";
                 let owner = tenant("a");
-                let blob = put(&*host.app.blobs, &owner, text.as_bytes());
+                let blob = put(host.app.runs.blobs(), &owner, text.as_bytes());
                 let blob = blob.await.unwrap().to_string();
                 let mut offer = offer_payload("agent");
                 offer["instruction"] = json!({ "blobRef": {
