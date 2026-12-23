@@ -143,11 +143,11 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 
 停下之后，已经验证的状态规则仍可以按 M5-1 到 M5-3 带回 TS 版，M1 的 `byok-platform` 仍可以给 TS 设备端当 helper 用。
 
-## 要 owner 定的事
+## owner 已定的事
 
-| 问题 | 建议 | 最晚 |
-| --- | --- | --- |
-| 切换时用户的本地数据 | 重新配对，新版不读旧账本。旧数据原样留在磁盘上，新版验证通过后再清理。桌面聊天记录单独做一次性导入 | M2-1 开工前 |
-| Bot 协作规则放哪 | 先放 AiphaBee。出现第二个使用方再提进 SDK | M4 开工前 |
-| Salesko 的 Workers 协调端 | M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM | M3 结束时 |
-| TS 仓的方向文档 | `product-direction.zh-CN.md` 写着沿用 TypeScript Host。现在就在 TS 仓补一份 ADR，写明先完成 Rust 版、再按它重构 TS 版 | 现在 |
+2026-12-23 定下：
+
+- **TS 仓的方向文档**：现在就在 TS 仓补一份 ADR，写明先完成 Rust 版、再按它重构 TS 版。它取代 `product-direction.zh-CN.md` 里沿用 TypeScript Host 的说法。
+- **切换时用户的本地数据**：重新配对，新版不读旧账本。旧数据原样留在磁盘上，新版验证通过后再清理。桌面聊天记录单独做一次性导入。
+- **Bot 协作规则**：先放 AiphaBee。出现第二个使用方再提进 SDK。
+- **Salesko 的 Workers 协调端**：M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM。
