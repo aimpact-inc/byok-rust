@@ -16,8 +16,8 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, FailureClass, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, FailureClass, Launch, OpenError, Runtime, Session,
+    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::http::EventsPollQuery;
@@ -27,7 +27,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
 /// find its execution, or its work is done twice.
@@ -79,6 +79,14 @@ impl fmt::Debug for Work {
             .field("host_approves", &self.host_approves)
             .finish_non_exhaustive()
     }
+}
+
+/// What a claim can say of its admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub runtime: Descriptor,
+    /// From the start of the admission to its end, with the wait for the home of the agent.
+    pub took: Duration,
 }
 
 /// Why this device does not run an offer.
@@ -175,6 +183,9 @@ pub enum Outgoing {
         offer: String,
         /// The stored bytes of a [`Message::Settle`].
         report: Option<String>,
+        /// With a [`Message::Claim`], unless it goes out again after the start of the work or of
+        /// the device.
+        admitted: Option<Admitted>,
     },
     /// What the agent does. The first one can come before the [`Message::Start`], and the last one
     /// after the report. It may be lost.
@@ -348,8 +359,8 @@ struct Given {
     content: String,
     /// With [`Input::Steer`].
     steer: Option<Steer>,
-    /// With [`Input::Admitted`].
-    work: Option<Work>,
+    /// With [`Input::Admitted`], and how long that took.
+    work: Option<(Work, Duration)>,
     /// With an [`Input::Fail`] of the admission.
     refusal: Option<Refusal>,
     /// Dropped when the message has to come again.
@@ -487,7 +498,7 @@ struct Task {
     /// What the journal holds.
     entry: Option<Entry>,
     /// Between the admission and the start.
-    work: Option<Work>,
+    work: Option<(Work, Duration)>,
     /// Between the start and the proof that it ended.
     worker: Option<Worker>,
 }
@@ -565,15 +576,24 @@ impl Task {
                         Message::Settle { .. } => stored.report.clone(),
                         Message::Claim { .. } | Message::Start => None,
                     };
+                    let admitted = match &message {
+                        Message::Claim { .. } => self.work.as_ref(),
+                        Message::Settle { .. } | Message::Start => None,
+                    };
+                    let admitted = admitted.map(|(work, took)| Admitted {
+                        runtime: work.runtime.descriptor().clone(),
+                        took: *took,
+                    });
                     let outgoing = Outgoing::Execution {
                         message,
                         offer: stored.offer.clone(),
                         report,
+                        admitted,
                     };
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
-                    let Some(work) = self.work.take() else {
+                    let Some((work, _)) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let tools = Arc::new(Tools {
@@ -722,6 +742,7 @@ impl Task {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
+    let start = Instant::now();
     at.give(match at.shared.workspaces.admit(&offer, &content).await {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
@@ -730,7 +751,7 @@ async fn admit(at: At, offer: Offer, content: String) {
                 steer: runtime.steer,
             };
             Given {
-                work: Some(work),
+                work: Some((work, start.elapsed())),
                 ..Input::Admitted(runner).into()
             }
         }
