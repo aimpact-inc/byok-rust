@@ -112,7 +112,7 @@ async fn victim() {
     let (round, dir) = place.split_once(' ').unwrap();
     let store = FileBlobs::open(Path::new(dir), ROOMY).unwrap();
     let tenant = TenantId::new("a").unwrap();
-    for number in 0.. {
+    for number in 0..10_000 {
         let bytes = content(round.parse().unwrap(), number);
         put(&store, &tenant, &bytes).await.unwrap();
         println!("\nstored {number}");
