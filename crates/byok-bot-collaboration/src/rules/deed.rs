@@ -7,10 +7,11 @@
 use super::ask::Asking;
 use super::thread::New;
 use super::{
-    Authority, Lane, Limits, Mode, Origin, Refused, Root, Row, Source, Thread, Title, Turn, Wanted,
-    WhyNot,
+    Authority, Edit, Lane, Limits, Mode, OpenRoutines, Origin, Prompt, Refused, Root, Routine, Row,
+    Source, Thread, Title, Turn, Wanted, WhyNot,
 };
 use crate::{ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -81,6 +82,16 @@ pub enum Deed {
         provider: String,
         reason: String,
     },
+    /// Starts work at planned times, in a new thread.
+    Plan {
+        thread: ThreadId,
+        schedule: Schedule,
+        prompt: Prompt,
+    },
+    EditRoutine {
+        thread: ThreadId,
+        edit: Edit,
+    },
 }
 
 /// What the deeds of one turn can touch and what limits them.
@@ -90,6 +101,10 @@ pub struct Reach<'a> {
     pub threads: &'a [Thread],
     /// The turns whose messages get a reaction, as far as they exist.
     pub reacted: &'a [Reacted],
+    /// The routines that the deeds name, as far as they exist.
+    pub routines: &'a [Routine],
+    /// Of the Bot, when it ever had one.
+    pub open_routines: Option<&'a OpenRoutines>,
     /// How many threads of the Bot satisfy [`Thread::is_active`].
     pub active: usize,
     /// The models that the Bot can use now.
@@ -114,7 +129,7 @@ pub struct Reactions {
 
 impl Turn {
     /// The owner said or answered something, and this turn works on just that.
-    fn is_asked_by_owner(&self) -> bool {
+    pub(super) fn is_asked_by_owner(&self) -> bool {
         // The default answer of a question stays in the root of the turn that asked.
         let own_root = self.root == self.id;
         match self.source {
@@ -149,6 +164,8 @@ impl Asking<'_> {
             changed: Vec::new(),
             turns: Vec::new(),
             reactions: Vec::new(),
+            routines: Vec::new(),
+            open_routines: None,
         };
         let mut refused = Vec::new();
         for deed in deeds {
@@ -160,15 +177,18 @@ impl Asking<'_> {
         let threads = doing.changed.into_iter().map(Row::Thread);
         let turns = doing.turns.into_iter().map(Row::Turn);
         let reactions = doing.reactions.into_iter().map(Row::Reactions);
-        (threads.chain(turns).chain(reactions).collect(), refused)
+        let routines = doing.routines.into_iter().map(Row::Routine);
+        let open_routines = doing.open_routines.into_iter().map(Row::OpenRoutines);
+        let rows = threads.chain(turns).chain(reactions).chain(routines);
+        (rows.chain(open_routines).collect(), refused)
     }
 }
 
 /// The work of [`Asking::carry_out`]. A deed sees what those before it changed.
-struct Doing<'a> {
-    asking: &'a Asking<'a>,
+pub(super) struct Doing<'a> {
+    pub(super) asking: &'a Asking<'a>,
     root: &'a mut Root,
-    now: u64,
+    pub(super) now: u64,
     /// Threads that had no work before.
     woken: usize,
     forwards: usize,
@@ -176,6 +196,8 @@ struct Doing<'a> {
     changed: Vec<Thread>,
     turns: Vec<Turn>,
     reactions: Vec<Reactions>,
+    pub(super) routines: Vec<Routine>,
+    pub(super) open_routines: Option<OpenRoutines>,
 }
 
 impl Doing<'_> {
@@ -309,6 +331,12 @@ impl Doing<'_> {
                 target.retarget(provider.clone(), reason.clone());
                 target
             }
+            Deed::Plan {
+                thread,
+                schedule,
+                prompt,
+            } => self.plan(thread, schedule, prompt)?,
+            Deed::EditRoutine { thread, edit } => return self.edit_routine(thread, edit),
         };
         self.changed.retain(|thread| thread.id() != changed.id());
         self.changed.push(changed);
@@ -354,7 +382,7 @@ impl Doing<'_> {
         }
     }
 
-    fn affordable(&self, below_limit: bool) -> Result<(), WhyNot> {
+    pub(super) fn affordable(&self, below_limit: bool) -> Result<(), WhyNot> {
         if !below_limit {
             Err(WhyNot::LimitReached)
         } else if self.root.exhausted(self.asking.reach.limits, self.now) {
