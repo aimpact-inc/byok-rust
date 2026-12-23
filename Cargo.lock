@@ -279,6 +279,9 @@ dependencies = [
  "async-trait",
  "byok-platform",
  "byok-runtime",
+ "byok-wire",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 

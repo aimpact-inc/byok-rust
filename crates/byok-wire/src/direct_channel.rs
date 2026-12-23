@@ -7,7 +7,6 @@
 //!
 //! There is no plaintext form of a frame. What does not open is an error (I10).
 
-mod crypto;
 mod framing;
 mod keys;
 mod pairing;
@@ -23,6 +22,8 @@ pub use session::{
     ConfirmAnswer, FenceResult, HelloAnswer, HostSession, MAX_CHALLENGE_AGE_MS, PhoneSession,
     PhoneStatus, ServerAnswer, SessionId,
 };
+
+use crate::padding::FrameError;
 
 const VERSION: u8 = 1;
 const SUITE: &str = "byok-direct-v1.p256.hkdf-sha256.aes-256-gcm";
@@ -54,4 +55,13 @@ pub enum Error {
     TooLarge,
     #[error("the frame does not open")]
     DecryptFailed,
+}
+
+impl From<FrameError> for Error {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::TooLarge => Self::TooLarge,
+            FrameError::Malformed => Self::DecryptFailed,
+        }
+    }
 }

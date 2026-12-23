@@ -3,8 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::Error;
-use super::crypto::sha256;
-use super::wire::{Base64, point};
+use crate::base64url::{Base64, point};
+use crate::crypto::sha256;
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
 
@@ -13,7 +13,7 @@ macro_rules! identifier {
         $(#[$doc])*
         #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
         #[serde(transparent)]
-        pub struct $name(pub(super) $crate::direct_channel::wire::Base64<$bytes>);
+        pub struct $name(pub(super) $crate::base64url::Base64<$bytes>);
 
         impl $name {
             pub fn as_bytes(&self) -> &[u8; $bytes] {

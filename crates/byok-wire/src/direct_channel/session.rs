@@ -5,17 +5,18 @@ use std::sync::Arc;
 
 use p256::elliptic_curve::rand_core::CryptoRng;
 
-use super::crypto::{
-    Kdf, Secret, length_prefix, mac, mac_matches, sha256, sign, signature_matches,
-};
 use super::framing::{DirectionKeys, FrameKey, Transport};
 use super::keys::{HostIdentity, HostKeys, PhoneId, PhoneKeys, identifier, trust_context};
 use super::pairing::PairedHost;
 use super::wire::{
-    Base64, ClientConfirm, ClientHello, MaxFrames, Message, Millis, RevocationNotice,
-    ServerActivate, ServerChallenge, ServerHello, Suite, TrustMode, V1,
+    ClientConfirm, ClientHello, MaxFrames, Message, Millis, RevocationNotice, ServerActivate,
+    ServerChallenge, ServerHello, Suite, TrustMode, V1,
 };
 use super::{Error, SUITE, TRUST_MODE, VERSION};
+use crate::base64url::Base64;
+use crate::crypto::{
+    Kdf, Secret, length_prefix, mac, mac_matches, sha256, sign, signature_matches,
+};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 
 /// How long a host waits for the answer to its challenge.

@@ -3,11 +3,13 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
-use super::claim::{ClaimError, Claims, is_base64url, present, require, unix_ms, unsigned};
+use super::claim::{ClaimError, Claims, require};
 use super::envelope::{DecodeError, DeviceKeyRow, Envelope, VerifyError};
-use super::{MAX_SAFE_INTEGER, claim};
+use crate::scalar::{
+    MAX_SAFE_INTEGER, content_hash, is_base64url, is_content_hash, is_trimmed, present, unix_ms,
+    unsigned,
+};
 
 /// The HTTP header that carries the base64url envelope.
 pub const DEVICE_PROOF_HEADER: &str = "x-byok-device-proof";
@@ -134,15 +136,6 @@ impl Claims for DeviceProofClaims {
     }
 }
 
-fn is_content_hash(text: &str) -> bool {
-    text.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
 /// The request a proof must be bound to, as the server received it.
 #[derive(Clone, Copy, Debug)]
 pub struct ProofRequest<'a> {
@@ -260,17 +253,9 @@ impl Envelope<DeviceProofClaims> {
     }
 }
 
-fn content_hash(body: &[u8]) -> String {
-    let hex: String = Sha256::digest(body)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{hex}")
-}
-
 pub(super) fn is_tenant_id(text: &str) -> bool {
     !text.is_empty()
-        && claim::is_trimmed(text)
+        && is_trimmed(text)
         && text.encode_utf16().count() <= TENANT_ID_MAX_UTF16
         && !text.chars().any(char::is_control)
 }

@@ -10,8 +10,8 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Launch, OpenError, Runtime, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, Verdict,
 };
 use byok_worker::Driver;
 use stage::{BREAK, LEAK, LONG, STAGE, Stage};
@@ -194,9 +194,6 @@ async fn break_protocol(way: &str) {
     ] {
         pipe::write(&mut stdout, &frame).await.unwrap();
     }
-    if way == "overtake" {
-        return overtake(&mut stdin, &mut stdout).await;
-    }
     while let Some(frame) = pipe::read(&mut stdin).await.unwrap() {
         if let ToWorker::Call { .. } = frame {
             let bytes = match way {
@@ -215,21 +212,6 @@ async fn break_protocol(way: &str) {
             use tokio::io::AsyncWriteExt;
             stdout.write_all(&bytes).await.unwrap();
             stdout.flush().await.unwrap();
-        }
-    }
-}
-
-/// Ends the turn of the first prompt, but dies at the second one without a reply to either.
-async fn overtake(stdin: &mut tokio::io::Stdin, stdout: &mut tokio::io::Stdout) {
-    let (mut prompts, mut room) = (0, 0);
-    while prompts < 2 {
-        let frame = pipe::read(stdin).await.unwrap().unwrap();
-        let waited = prompts == 0 || room == 0;
-        prompts += i32::from(matches!(frame, ToWorker::Call { .. }));
-        room += i32::from(matches!(frame, ToWorker::Room));
-        if waited && prompts > 0 && room > 0 {
-            let end = ToDevice::Event(Event::TurnEnded(TurnEnd::Completed));
-            pipe::write(stdout, &end).await.unwrap();
         }
     }
 }

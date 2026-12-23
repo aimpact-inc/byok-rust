@@ -514,47 +514,76 @@ fn every_state_survives_the_journal() {
 /// A journal outlives the version of the device that wrote it.
 #[test]
 fn the_journal_format_is_fixed() {
-    let steps = [
-        (offer(true, false), r#"{"phase":"received"}"#),
-        (
-            Input::Admitted(runner("codex", true)),
-            r#"{"phase":"claiming","runner":{"executor":"codex","steer":true}}"#,
-        ),
-        (
-            Input::ClaimAccepted,
-            r#"{"phase":"starting","runner":{"executor":"codex","steer":true}}"#,
-        ),
-        (
-            Input::WorkerStarted,
-            r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]}"#,
-        ),
-        (
-            Input::ApprovalRequested(approval("a")),
-            r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":["a"]}"#,
-        ),
-        (
-            Input::Fail {
-                reason: "broken".into(),
-                retryable: true,
-            },
-            r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker_and_answer"}"#,
-        ),
-        (
-            Input::ReportAnswered,
-            r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker"}"#,
-        ),
-        (
-            Input::WorkerStopped,
-            r#"{"phase":"ended","report":{"kind":"failed","reason":"broken","retryable":true}}"#,
-        ),
-    ];
-    let mut state = None;
-    for (input, phase) in steps {
-        state = after(&state, &decide(state.as_ref(), input));
+    fn step(before: &State, input: Input, phase: &str) -> State {
+        let state = after(before, &decide(before.as_ref(), input));
         let stored = format!(
             r#"{{"attempt":"attempt-1","agent":"agent-1","seals_input":true,"seals_output":false,"phase":{phase}}}"#
         );
         assert_eq!(serde_json::to_string(&state).unwrap(), stored);
         assert_eq!(serde_json::from_str::<State>(&stored).unwrap(), state);
+        state
     }
+
+    let received = step(&None, offer(true, false), r#"{"phase":"received"}"#);
+    let failure = || Input::Fail {
+        reason: "broken".into(),
+        retryable: true,
+    };
+    step(
+        &received,
+        failure(),
+        r#"{"phase":"ending","executor":null,"report":{"kind":"declined","reason":"broken","retryable":true},"sealed":false,"open":"answer"}"#,
+    );
+    let claiming = step(
+        &received,
+        Input::Admitted(runner("codex", true)),
+        r#"{"phase":"claiming","runner":{"executor":"codex","steer":true}}"#,
+    );
+    step(
+        &claiming,
+        Input::Recover,
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"interrupted"},"sealed":false,"open":"answer"}"#,
+    );
+    let starting = step(
+        &claiming,
+        Input::ClaimAccepted,
+        r#"{"phase":"starting","runner":{"executor":"codex","steer":true}}"#,
+    );
+    step(
+        &starting,
+        Input::Cancel,
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"cancelled"},"sealed":false,"open":"worker_and_answer"}"#,
+    );
+    let running = step(
+        &starting,
+        Input::WorkerStarted,
+        r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]}"#,
+    );
+    step(
+        &running,
+        Input::Completed {
+            result: Digest::new("sha256:a").unwrap(),
+        },
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"completed","result":"sha256:a"},"sealed":false,"open":"worker_and_answer"}"#,
+    );
+    let waiting = step(
+        &running,
+        Input::ApprovalRequested(approval("a")),
+        r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":["a"]}"#,
+    );
+    let failed = step(
+        &waiting,
+        failure(),
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker_and_answer"}"#,
+    );
+    let stopping = step(
+        &failed,
+        Input::ReportAnswered,
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"failed","reason":"broken","retryable":true},"sealed":false,"open":"worker"}"#,
+    );
+    step(
+        &stopping,
+        Input::WorkerStopped,
+        r#"{"phase":"ended","report":{"kind":"failed","reason":"broken","retryable":true}}"#,
+    );
 }

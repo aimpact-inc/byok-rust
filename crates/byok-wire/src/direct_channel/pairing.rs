@@ -10,18 +10,20 @@ use serde_json::{Map, Value};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::crypto::{
-    Cipher, Kdf, Secret, TAG_BYTES, length_prefix, sha256, sign, signature_matches,
-};
-use super::framing::{pad, unpad};
 use super::keys::{HostIdentity, HostKeyId, HostKeys, PhoneId, PhoneKeys};
 use super::wire::{
-    Base64, Ciphertext, Message, Millis, PairingConfirmation, PairingIdentity, PairingReceipt,
-    PairingRequest, Suite, TrustMode, V1, has_forbidden_key,
+    Message, Millis, PairingConfirmation, PairingIdentity, PairingReceipt, PairingRequest, Suite,
+    TrustMode, V1, has_forbidden_key,
 };
 use super::{Error, SUITE, TRUST_MODE, VERSION};
+use crate::base64url::{Base64, Bytes};
+use crate::crypto::{
+    Cipher, Kdf, Secret, TAG_BYTES, length_prefix, sha256, sign, signature_matches,
+};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
+use crate::padding::{pad, unpad};
+use crate::scalar::is_js_space;
 
 /// How far the clocks of a phone and a host may be apart during pairing.
 pub const MAX_CLOCK_SKEW_MS: u64 = 300_000;
@@ -52,17 +54,12 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-/// `\s` of JavaScript, which has the byte order mark and lacks U+0085.
-fn is_js_whitespace(char: char) -> bool {
-    (char.is_whitespace() && char != '\u{85}') || char == '\u{feff}'
-}
-
 /// Both sides must bind the same text, so the WHATWG form without a trailing slash is used.
 fn normalize_url(raw: &str) -> Result<String, Error> {
     if raw.encode_utf16().count() > MAX_URL_UNITS
         || raw
             .chars()
-            .any(|char| char.is_ascii_control() || is_js_whitespace(char))
+            .any(|char| char.is_ascii_control() || is_js_space(char))
     {
         return Err(Error::PairingInvalid);
     }
@@ -81,7 +78,7 @@ fn normalize_url(raw: &str) -> Result<String, Error> {
 }
 
 fn normalize_label(raw: &str) -> Result<&str, Error> {
-    let label = raw.trim_matches(is_js_whitespace);
+    let label = raw.trim_matches(is_js_space);
     if label.is_empty()
         || label.chars().count() > MAX_LABEL_CHARS
         || label.len() > MAX_LABEL_BYTES
@@ -159,8 +156,7 @@ impl QrPayload {
 
     pub fn decode(uri: &str) -> Result<Self, Error> {
         let query = uri.strip_prefix(URI_PREFIX).ok_or(Error::PairingInvalid)?;
-        if query
-            .contains(|char: char| char == '#' || char.is_ascii_control() || is_js_whitespace(char))
+        if query.contains(|char: char| char == '#' || char.is_ascii_control() || is_js_space(char))
         {
             return Err(Error::PairingInvalid);
         }
@@ -329,11 +325,13 @@ impl PendingPairing {
             phone_pop_sig: sign(&phone.signing, &[POP_DOMAIN, &binding]),
         });
         let (key, iv) = &exchange.request;
-        let ciphertext = Cipher::new(key).seal(
-            iv.as_bytes(),
-            &exchange.aad,
-            &pad(&content, MAX_CONTENT_BYTES)?,
-        )?;
+        let ciphertext = Cipher::new(key)
+            .seal(
+                iv.as_bytes(),
+                &exchange.aad,
+                &pad(&content, MAX_CONTENT_BYTES)?,
+            )
+            .ok_or(Error::TooLarge)?;
         let request = Message::PairingRequest(PairingRequest {
             v: V1,
             suite: Suite::V1,
@@ -342,7 +340,7 @@ impl PendingPairing {
             phone_pair_eph_pub: ephemeral_public,
             client_pairing_nonce: nonce,
             issued_at_ms: issued_at,
-            ciphertext: Ciphertext(ciphertext),
+            ciphertext: Bytes(ciphertext),
         });
         let pending = Self {
             host_url: qr.host_url.clone(),
@@ -537,11 +535,13 @@ impl Redemption<'_> {
             host_metadata: self.metadata,
         });
         let (key, iv) = &self.response;
-        let ciphertext = Cipher::new(key).seal(
-            iv.as_bytes(),
-            &[CONFIRM_AAD_DOMAIN, &self.binding].concat(),
-            &pad(&content, MAX_CONTENT_BYTES)?,
-        )?;
+        let ciphertext = Cipher::new(key)
+            .seal(
+                iv.as_bytes(),
+                &[CONFIRM_AAD_DOMAIN, &self.binding].concat(),
+                &pad(&content, MAX_CONTENT_BYTES)?,
+            )
+            .ok_or(Error::TooLarge)?;
         let signed = [
             CONFIRM_SIG_DOMAIN,
             &self.binding,
@@ -553,7 +553,7 @@ impl Redemption<'_> {
             suite: Suite::V1,
             trust_mode: TrustMode::QrPinned,
             host_key_id: self.host.identity().id(),
-            ciphertext: Ciphertext(ciphertext),
+            ciphertext: Bytes(ciphertext),
             host_confirm_sig,
         })
         .encode())
