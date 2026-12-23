@@ -71,6 +71,8 @@ async fn device() {
             fs::write(desk::of(&stage, attempt.as_str()).path("report"), report).unwrap();
         }
     }
+    // The report does not wait for the end of the worker.
+    stage.until("no worker is left", || desk::records(&stage).is_empty());
 }
 
 fn start(stage: &Stage, attempt: &str, prompt: &str) -> Child {
