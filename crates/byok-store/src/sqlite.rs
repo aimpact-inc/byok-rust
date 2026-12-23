@@ -2,6 +2,7 @@ mod actions;
 mod devices;
 mod runs;
 
+use crate::adapter::{Listeners, backend};
 use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
@@ -12,7 +13,6 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::broadcast;
 
 /// What a file of this crate holds. Every kind of file has an owner id of its own.
 pub(crate) struct Format {
@@ -154,18 +154,8 @@ pub(crate) struct Database {
     pub connection: Arc<Mutex<Connection>>,
 }
 
-pub(crate) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
-    StoreError::Backend(Box::new(error))
-}
-
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
-        backend(error)
-    }
-}
-
-impl From<serde_json::Error> for StoreError {
-    fn from(error: serde_json::Error) -> Self {
         backend(error)
     }
 }
@@ -277,13 +267,6 @@ impl Database {
     }
 }
 
-type Listeners = broadcast::Sender<(TenantId, InstallationId)>;
-
-/// Nobody may listen, which is no error.
-fn tell(news: &Listeners, tenant: &TenantId, installation: &InstallationId) {
-    _ = news.send((tenant.clone(), installation.clone()));
-}
-
 /// The embedded store of a coordinator. Its clones hear each other, see
 /// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
@@ -298,8 +281,7 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             database: Database::open(path, &STORE)?,
-            // Whoever falls further behind than this wakes up and reads.
-            news: broadcast::Sender::new(256),
+            news: Listeners::new(),
         })
     }
 }
@@ -401,7 +383,7 @@ impl AttemptStore for SqliteStore {
             .run(move |connection| {
                 write(connection, tenant.as_str(), &change)?;
                 if !change.messages().is_empty() {
-                    tell(&news, &tenant, change.attempt().installation());
+                    news.tell(&tenant, change.attempt().installation());
                 }
                 Ok(())
             })

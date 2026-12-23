@@ -31,7 +31,7 @@ use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_host::http::Work as Submission;
+use byok_host::runs::Work as Submission;
 use byok_kernel::attempt::{self, Report, Settlement};
 use byok_kernel::device::{Execution, Offer, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry};
@@ -369,7 +369,8 @@ impl Host {
             retry: Retry::default(),
         };
         let app = &self.coordinator.host.app;
-        app.submit(&tenant(OWNER), work).await.unwrap();
+        let now = app.environment.now();
+        app.runs.submit(&tenant(OWNER), work, now).await.unwrap();
     }
 
     /// Runs the device in this process until its work is done.
@@ -400,13 +401,13 @@ impl Host {
     }
 
     async fn attempt(&self, run: &str) -> attempt::Phase {
-        let store = &self.coordinator.host.app.store;
+        let store = self.coordinator.host.app.runs.store();
         let attempt = store.load(&tenant(OWNER), &only_attempt(run)).await;
         attempt.unwrap().unwrap().value.phase().clone()
     }
 
     async fn has_open_run(&self) -> bool {
-        let store = &self.coordinator.host.app.store;
+        let store = self.coordinator.host.app.runs.store();
         let open = store.open_run(&tenant(OWNER), &self.installation).await;
         open.unwrap().is_some()
     }

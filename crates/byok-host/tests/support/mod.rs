@@ -8,8 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
     AddressKey, Answer, App, Environment, Failure, IssuedCode, Live, Login, Owner, Results,
-    Settings, UnknownBlob, Work,
+    Settings,
 };
+use byok_host::runs::{Refused, Runs, Work};
 use byok_kernel::attempt::Outcome;
 use byok_kernel::run::{Home, Phase, Retry};
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
@@ -164,7 +165,8 @@ pub async fn submit_as(
     retry: Retry,
 ) {
     let work = work(run, installation, &offer_payload("agent"), home, retry);
-    app.submit(&tenant(owner), work).await.unwrap();
+    let now = app.environment.now();
+    app.runs.submit(&tenant(owner), work, now).await.unwrap();
 }
 
 pub async fn submit_offer(
@@ -173,12 +175,13 @@ pub async fn submit_offer(
     run: &str,
     installation: &str,
     payload: &Value,
-) -> Result<Applied, RunError<UnknownBlob>> {
+) -> Result<Applied, RunError<Refused>> {
     let work = work(run, installation, payload, Home::Writer, Retry::default());
-    app.submit(&tenant(owner), work).await
+    let now = app.environment.now();
+    app.runs.submit(&tenant(owner), work, now).await
 }
 
-fn work(run: &str, installation: &str, offer: &Value, home: Home, retry: Retry) -> Work {
+pub fn work(run: &str, installation: &str, offer: &Value, home: Home, retry: Retry) -> Work {
     let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
     let Payload::TaskOffer(offer) = offer.unwrap() else {
         unreachable!()
@@ -245,9 +248,11 @@ impl Host {
         let dir = TempDir::new().unwrap();
         let contents = Arc::<Contents>::default();
         let app = App {
-            store: Arc::new(SqliteStore::open(&dir.path().join(FILE)).unwrap()),
+            runs: Runs::alone(
+                Arc::new(SqliteStore::open(&dir.path().join(FILE)).unwrap()),
+                Arc::new(FileBlobs::open(&dir.path().join("blobs"), BLOBS).unwrap()),
+            ),
             results: contents.clone(),
-            blobs: Arc::new(FileBlobs::open(&dir.path().join("blobs"), BLOBS).unwrap()),
             address_key: AddressKey::new([7; 32]),
             live: Live::default(),
             login: Arc::new(Sessions),
@@ -281,7 +286,7 @@ impl Host {
     }
 
     pub async fn phase(&self, owner: &str, run: &str) -> Phase {
-        let run = self.app.runs().get(&tenant(owner), &run_id(run)).await;
+        let run = self.app.runs.get(&tenant(owner), &run_id(run)).await;
         run.unwrap().unwrap().phase().clone()
     }
 
@@ -292,7 +297,12 @@ impl Host {
 
     /// Debug text of the outcome, or nothing for work that is still open.
     pub async fn outcome(&self, owner: &str, id: &str) -> Option<String> {
-        let state = self.app.store.load(&tenant(owner), &attempt(id)).await;
+        let state = self
+            .app
+            .runs
+            .store()
+            .load(&tenant(owner), &attempt(id))
+            .await;
         let state = state.unwrap().unwrap().value;
         state
             .outcome()

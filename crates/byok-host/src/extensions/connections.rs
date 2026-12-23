@@ -67,11 +67,10 @@ impl Credential {
     fn hide(&self, text: String) -> String {
         let secrets = self.0.iter().filter(|(_, secret)| !secret.is_empty());
         secrets.fold(text, |text, (_, secret)| {
-            let mut text = hide_escaped(&text.replace(secret.as_str(), REDACTED), secret);
-            for piece in base64_pieces(secret) {
-                text = text.replace(piece.as_str(), REDACTED);
-            }
-            text
+            let pieces = base64_pieces(secret);
+            let pieces = pieces.iter().map(|piece| piece.as_str());
+            let forms: Vec<_> = std::iter::once(secret.as_str()).chain(pieces).collect();
+            hide_escaped(&text.replace(secret.as_str(), REDACTED), &forms)
         })
     }
 
@@ -113,12 +112,13 @@ const PIECE_MIN: usize = 8;
 
 /// Every client escapes other characters, and some texts are escaped twice. So this compares
 /// character by character, each as it is or in any escape, instead of listing the spellings.
-fn hide_escaped(text: &str, secret: &str) -> String {
+fn hide_escaped(text: &str, secrets: &[&str]) -> String {
     let escaped = Escaped::new(text.as_bytes());
     let mut hidden = String::with_capacity(text.len());
     let mut at = 0;
     while let Some(first) = text[at..].chars().next() {
-        if let Some(end) = escaped.end_of(secret, at) {
+        let end = secrets.iter().find_map(|secret| escaped.end_of(secret, at));
+        if let Some(end) = end {
             hidden += REDACTED;
             at = end;
         } else {
@@ -180,13 +180,20 @@ impl<'a> Escaped<'a> {
             '\0' => Some(b'0'),
             _ => None,
         };
-        let short = short.is_some_and(|short| text.first() == Some(&short));
-        let one = [
-            text.starts_with(raw).then_some(at + raw.len()),
-            short.then_some(at + 1),
-            percent(text, raw).map(|length| at + length),
-            self.end_of_code(wanted, at),
-        ];
+        let first = text.first().copied();
+        let is_short = first.is_some() && first == short;
+        // Most places end here, and a long text has many.
+        let can_start = first == Some(raw[0]) || is_short || matches!(first, Some(b'%' | b'u'));
+        let one = if can_start {
+            [
+                text.starts_with(raw).then_some(at + raw.len()),
+                is_short.then_some(at + 1),
+                percent(text, raw).map(|length| at + length),
+                self.end_of_code(wanted, at),
+            ]
+        } else {
+            [None; 4]
+        };
         let levels = if wanted == '%' { levels(text) } else { 0 };
         let percents = (1..=levels).map(move |level| at + 1 + 2 * level);
         one.into_iter().flatten().chain(percents)
@@ -212,11 +219,16 @@ impl<'a> Escaped<'a> {
     }
 }
 
+/// A backslash as it is or in a URL. Some clients write it into JSON as `\u005c`.
 fn backslash(text: &[u8]) -> Option<usize> {
-    if text.starts_with(b"\\") {
-        return Some(1);
-    }
-    percent(text, b"\\")
+    let length = if text.starts_with(b"\\") {
+        1
+    } else {
+        percent(text, b"\\")?
+    };
+    let code = text[length..].get(..5);
+    let is_code = code.is_some_and(|code| code.eq_ignore_ascii_case(b"u005c"));
+    Some(if is_code { length + 5 } else { length })
 }
 
 /// The length of these bytes in a URL. Each further level of escapes puts one more `25` between
@@ -261,7 +273,10 @@ fn base64_pieces(secret: &str) -> Vec<Zeroizing<String>> {
         }
         for engine in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
             let all = Zeroizing::new(engine.encode(&*bytes));
-            pieces.push(Zeroizing::new(all[inside.clone()].to_owned()));
+            let piece = Zeroizing::new(all[inside.clone()].to_owned());
+            if !pieces.contains(&piece) {
+                pieces.push(piece);
+            }
         }
     }
     pieces
@@ -295,6 +310,7 @@ mod tests {
             // A client of another language escapes more of it.
             json.replace('<', "\\u003c").replace('é', "\\u00E9"),
             json.replace('😀', "\\ud83d\\uDE00"),
+            json.replace("\\\\", "\\u005C"),
             serde_json::to_string(&json.replace('😀', "\\ud83d\\ude00")).unwrap(),
             url.clone(),
             url.to_lowercase(),
@@ -316,6 +332,14 @@ mod tests {
             // At most a few bits of the first and the last byte are left.
             assert!(hidden.len() <= 6 + REDACTED.len() + 12, "{hidden}");
         }
+        let credential = Credential::new([("key".into(), ">>>???>>>???".into())]);
+        let text = STANDARD_NO_PAD.encode(">>>???>>>???");
+        assert!(text.contains('+') && text.contains('/'));
+        let url = text.replace('+', "%2B").replace('/', "%2f");
+        let json = text.replace('/', "\\/").replace('+', "\\u002b");
+        for text in [url.replace('%', "%25"), url, json] {
+            assert_eq!(credential.hide(text.clone()), REDACTED, "{text}");
+        }
         let other = r#"{"text":"pass\n","url":"/a%20b?c=%"}"#;
         assert_eq!(hide(other), other);
     }
@@ -336,7 +360,9 @@ mod tests {
     fn long_escapes_take_linear_time() {
         let credential = Credential::new([("key".into(), "C%25u\"5C%".into())]);
         let start = std::time::Instant::now();
-        for part in ["\\", "%5C", "%255C", "%25", "25", "u{", "\\u{", "C%5C", "%"] {
+        for part in [
+            "\\", "%5C", "\\u005c", "%255C", "%25", "25", "u{", "\\u{", "C%5C", "%",
+        ] {
             let text = format!("C%{}", part.repeat(400_000 / part.len()));
             assert_eq!(credential.hide(text.clone()), text);
         }
