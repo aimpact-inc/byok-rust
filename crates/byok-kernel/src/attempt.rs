@@ -127,6 +127,14 @@ pub enum Message {
     Cancel { attempt: AttemptId, reason: String },
 }
 
+impl Message {
+    pub fn attempt(&self) -> &AttemptId {
+        match self {
+            Self::Offer { attempt, .. } | Self::Cancel { attempt, .. } => attempt,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Commit {

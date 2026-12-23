@@ -2,13 +2,12 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
+use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
-use byok_kernel::{AttemptId, TenantId};
 use byok_store::Delivery;
 use byok_store::devices::Device;
 use byok_wire::v9::http::{ActivityIngress, Body, Entry, EventsPollResponse};
 use byok_wire::v9::lifecycle::Cancel;
-use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{Envelope, Header, Int, Payload, Positive, SafeInteger, date_time};
 use http::request::Parts;
 use http::{Response, StatusCode};
@@ -66,7 +65,11 @@ impl App {
         let device = self.authenticate(parts).await?;
         let mut after = position(parts.uri.query().unwrap_or_default())
             .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "invalid cursor or afterSeq"))?;
-        if after > 0 && !self.has_message(&device, after).await? {
+        let last = self
+            .runs
+            .store
+            .last_seq(&device.tenant, &device.installation);
+        if after > last.await.map_err(internal)? {
             // The client saw messages that this store never had. From here it would miss new ones
             // without a sign, because their numbers are below its cursor.
             let why = "cursor exceeds delivered watermark";
@@ -113,27 +116,6 @@ impl App {
         }
     }
 
-    /// No message is ever removed, so the last one that a client saw is still there.
-    async fn has_message(&self, device: &Device, seq: u64) -> Result<bool, Stop> {
-        let found = self
-            .runs
-            .store
-            .deliveries(&device.tenant, &device.installation, seq - 1, 1)
-            .await
-            .map_err(internal)?;
-        Ok(found.first().is_some_and(|delivery| delivery.seq == seq))
-    }
-
-    /// What was offered as this attempt.
-    pub(super) async fn offer(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-    ) -> Result<Offer, Stop> {
-        let offer = self.runs.offer(tenant, attempt).await.map_err(internal)?;
-        offer.ok_or_else(|| internal("an attempt has no stored offer"))
-    }
-
     async fn render(&self, device: &Device, delivery: &Delivery) -> Result<Option<Entry>, Stop> {
         let tenant = &device.tenant;
         let (Message::Offer { attempt, .. } | Message::Cancel { attempt, .. }) = &delivery.message;
@@ -150,7 +132,9 @@ impl App {
                 if matches!(state.value.outcome(), Some(Outcome::Cancelled { .. })) {
                     return Ok(None);
                 }
-                let offer = self.offer(tenant, attempt).await?;
+                let offer = self.runs.offer(tenant, attempt).await.map_err(internal)?;
+                // The run was forgotten after this page was read.
+                let Some(offer) = offer else { return Ok(None) };
                 (offer_id(device, attempt), Payload::from(offer))
             }
             Message::Cancel { reason, .. } => {
