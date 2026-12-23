@@ -16,6 +16,7 @@ use crate::blobs::Blobs;
 use crate::http::{Answer, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::tasks::CAPABILITIES;
 use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
@@ -58,6 +59,24 @@ pub struct Introduction {
     pub harnesses: Inventory<HarnessInfo>,
     pub runtime_unavailable: Option<Inventory<UnavailableHarness>>,
     pub configured_toolsets: Option<ConfiguredToolsets>,
+}
+
+impl Introduction {
+    /// A device that takes [`Tasks`](crate::tasks::Tasks). It does not say which agents it has, so a
+    /// Host that asks for that first gives it no work.
+    pub fn of_tasks(client_version: &str) -> Self {
+        let capabilities = List::new(CAPABILITIES.map(str::to_owned).to_vec());
+        let (Ok(capabilities), Ok(harnesses)) = (capabilities, Inventory::new(Vec::new())) else {
+            unreachable!("both lists are short")
+        };
+        Self {
+            capabilities,
+            client_version: ClientVersion::new(client_version).ok(),
+            harnesses,
+            runtime_unavailable: None,
+            configured_toolsets: None,
+        }
+    }
 }
 
 /// Asks in the name of one installation, and of no later one of the same identity.

@@ -8,6 +8,7 @@ use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
 use byok_kernel::{Executor, InstallationId};
 use byok_store::blobs::{BlobId, put};
+use byok_wire::v9::lifecycle::Artifact;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
@@ -85,7 +86,7 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     }
     // This instruction is a blob. The agent gives it back, which the client makes another blob of.
     let long = "Say hello. ".repeat(60_000);
-    let blobs = &*host.app.blobs;
+    let blobs = host.app.runs.blobs();
     let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": {
@@ -105,6 +106,21 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     let echo = BlobId::of(json!(long).to_string().as_bytes());
     let echo = blobs.size(&tenant("a"), echo).await.unwrap();
     assert_eq!(echo, Some(long.len() as u64 + 2));
+    // What the agent made is kept with the run, and the large file is a blob of the tenant.
+    let runs = &host.app.runs;
+    let made = runs.artifacts(&tenant("a"), &run_id("long"), 0, 10).await;
+    let made = made.unwrap();
+    let made = made.iter().map(|made| match &made.artifact {
+        Artifact::Plain(plain) => {
+            let blob = plain.blob_ref.as_ref().map(|blob| blob.blob_id.clone());
+            (&*plain.name, plain.inline.is_some(), blob)
+        }
+        Artifact::Sealed(_) => unreachable!(),
+    });
+    let large = BlobId::of("a".repeat(100_000).as_bytes()).to_string();
+    let expected = [("small.txt", true, None), ("large.txt", false, Some(large))];
+    assert_eq!(made.collect::<Vec<_>>(), expected);
+
     // The product saw the work in its order, and where the long output is.
     let mut rest = &*seen;
     for part in [
@@ -203,7 +219,7 @@ impl Coordinator {
         let app = self.host.app.clone();
         async move {
             let (tenant, run, now) = (tenant("a"), run_id(run), Machine.now());
-            let runs = app.runs();
+            let runs = &app.runs;
             runs.cancel(&tenant, &run, "user".into(), now)
                 .await
                 .unwrap();
@@ -219,8 +235,8 @@ impl Coordinator {
         let app = self.host.app.clone();
         async move {
             let (tenant, task, now) = (tenant("a"), attempt(task), Machine.now());
-            app.runs()
-                .report(&tenant, &task, command, now)
+            app.runs
+                .report(&tenant, &task, command, None, now)
                 .await
                 .unwrap();
         }
@@ -247,7 +263,13 @@ impl Coordinator {
     }
 
     async fn attempt_phase(&self, task: &str) -> attempt::Phase {
-        let state = self.host.app.store.load(&tenant("a"), &attempt(task)).await;
+        let state = self
+            .host
+            .app
+            .runs
+            .store()
+            .load(&tenant("a"), &attempt(task))
+            .await;
         state.unwrap().unwrap().value.phase().clone()
     }
 }
@@ -358,7 +380,7 @@ async fn a_typescript_device_takes_the_answers_of_the_kernel_as_final() {
         .await;
 
     // 3. A cancellation of an ended attempt is a request of the product. The device hears nothing.
-    let (runs, owner, ended) = (host.app.runs(), tenant("a"), run_id("ended"));
+    let (runs, owner, ended) = (&host.app.runs, tenant("a"), run_id("ended"));
     let late = runs
         .cancel(&owner, &ended, "late".into(), Machine.now())
         .await;

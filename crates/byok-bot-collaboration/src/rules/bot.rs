@@ -7,6 +7,8 @@ pub struct Bot {
     pub(super) id: BotId,
     pub(super) standing: Standing,
     pub(super) mode: Mode,
+    /// The last time when the owner stopped it.
+    pub(super) stopped_at: Option<u64>,
 }
 
 /// What a Bot starts by itself, when neither a message nor an answer of the owner asks for it.
@@ -41,6 +43,12 @@ impl Bot {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Whether the owner stopped the Bot after this time. What waited or ran then does not go on by
+    /// itself, also when the Bot works again.
+    pub(super) fn has_stopped_since(&self, time: u64) -> bool {
+        self.standing != Standing::Active || self.stopped_at.is_some_and(|at| time <= at)
     }
 
     pub(super) fn takes_work(&self) -> Result<(), Refusal> {
