@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
-use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
+use byok_runtime::pipe::{self, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, Launch, OpenError, Runtime, Session,
     SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
@@ -20,15 +20,13 @@ use std::{fmt, io};
 use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
 use tokio::time::timeout;
 
 /// How many events wait for whoever reads them. After that the worker, and then the agent, waits.
 const EVENTS: usize = 32;
 const FRAMES: usize = 16;
-/// How many tool calls may wait for the gate.
-const QUESTIONS: usize = 32;
 /// The first start of a new program has taken more than a minute on a busy Mac, perhaps because the
 /// system checks the file.
 const HELLO_WITHIN: Duration = Duration::from_secs(180);
@@ -203,10 +201,8 @@ impl Worker {
         }
         match self.next().await.map_err(failed)? {
             ToDevice::Opened(session) => Ok(session),
-            ToDevice::Refused(Refusal::Unavailable(reason)) => Err(OpenError::Unavailable(reason)),
-            ToDevice::Refused(Refusal::Failed(reason)) | ToDevice::Failed(reason) => {
-                Err(OpenError::Failed(reason))
-            }
+            ToDevice::Refused(error) => Err(error),
+            ToDevice::Failed(reason) => Err(OpenError::Failed(reason)),
             ToDevice::Runtimes(_)
             | ToDevice::Event(_)
             | ToDevice::Reply { .. }
@@ -421,6 +417,7 @@ impl Link {
     ) {
         // Dropped with this task, and the questions with it.
         let mut questions = JoinSet::new();
+        let places = Arc::new(Semaphore::new(QUESTIONS));
         // Replaced at the end of a turn, which every open question of the turn sees.
         let mut turn = watch::Sender::new(());
         let reason = loop {
@@ -440,9 +437,9 @@ impl Link {
                 ToDevice::Ask { id, call } => match gate.clone() {
                     Some(gate) => {
                         while questions.try_join_next().is_some() {}
-                        if questions.len() == QUESTIONS {
+                        let Ok(place) = places.clone().try_acquire_owned() else {
                             break PipeError::Unexpected("too many questions").to_string();
-                        }
+                        };
                         let link = self.clone();
                         let mut turn = turn.subscribe();
                         questions.spawn(async move {
@@ -453,6 +450,8 @@ impl Link {
                                     reason: "the turn has ended".into(),
                                 },
                             };
+                            // The worker may ask again as soon as it has the verdict.
+                            drop(place);
                             link.send(ToWorker::Verdict { id, verdict }).await;
                         });
                         Ok(())

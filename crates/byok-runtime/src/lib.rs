@@ -30,7 +30,7 @@ pub struct Descriptor {
     /// The runtime takes its provider key from byok and not from its own login.
     pub provider_key: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
-    /// its own.
+    /// its own, so every launch has to name one.
     pub provider: bool,
 }
 
@@ -40,8 +40,10 @@ pub struct Launch {
     pub cwd: PathBuf,
     /// The temporary directory of the agent. Removed after [`Control::close`] succeeds.
     pub scratch: PathBuf,
-    /// Where the runtime keeps what a later [`Launch::resume`] needs. The device provides it, keeps it
-    /// between sessions and gives it to nobody else. It is neither in `cwd` nor in `scratch`.
+    /// Where a runtime without a place of its own keeps what a later [`Launch::resume`] needs. The
+    /// device provides it, keeps it between sessions and gives it to nobody else. It is neither in
+    /// `cwd` nor in `scratch`. Codex and Claude Code ignore it: they keep their sessions in the home
+    /// of the user.
     pub state: PathBuf,
     /// The complete environment of the agent, not an overlay. The device decides what the agent
     /// inherits from the user.
@@ -62,6 +64,11 @@ pub struct Launch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
     pub protocol: Protocol,
+    /// Who runs the service, by the name that the runtime has for it, such as `openrouter`. Vendors
+    /// of one protocol differ, above all in how they are asked to keep the start of a request. The
+    /// runtime follows the rules of this one, and refuses a name that it does not know. Without a
+    /// name it assumes nothing beyond the protocol. `base_url` says where the service is in any case.
+    pub vendor: Option<String>,
     /// What stands before the path of the protocol, such as `https://api.openai.com/v1` or
     /// `https://api.anthropic.com`.
     pub base_url: String,
@@ -70,19 +77,20 @@ pub struct Provider {
     pub context_tokens: u64,
     /// How many tokens an answer may have.
     pub output_tokens: u64,
-    /// [`CacheRetention::Short`] when it is not given.
+    /// Without it the runtime asks for [`CacheRetention::Short`] where it knows how, and elsewhere for
+    /// nothing. A runtime that cannot ask this service for a given value refuses the launch.
     pub cache_retention: Option<CacheRetention>,
 }
 
 /// How long the service is asked to keep the start of a request, so that the next one costs less.
-/// Some services do it unasked.
+/// Some services keep it unasked, and no value stops them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheRetention {
     /// For work that goes on without a pause.
     Short,
     /// For a person who reads and answers in between. It can cost more to write.
     Long,
-    /// Not at all.
+    /// The service is not asked.
     Off,
 }
 
@@ -194,10 +202,16 @@ pub enum Evidence {
     Text,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum OpenError {
     #[error("the runtime cannot honor `{0}`")]
-    Unsupported(&'static str),
+    Unsupported(String),
+    #[error("the runtime needs `{0}`")]
+    Missing(String),
+    /// Another try cannot help. The session began with something that this launch does not have, such
+    /// as another model or other tools, or there is no such session.
+    #[error("the session cannot be resumed: {0}")]
+    NotResumable(String),
     #[error("the runtime is not available: {0}")]
     Unavailable(String),
     #[error("the runtime did not start: {0}")]
@@ -217,10 +231,12 @@ pub enum ControlError {
     Closed,
     #[error("the runtime cannot steer")]
     Unsupported,
+    #[error("the text is too long for the runtime")]
+    TooLong,
 }
 
 /// At least one process of the session may still run. The workspace must stay locked.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("the runtime is not proven stopped: {0}")]
 pub struct StillRunning(pub String);
 
@@ -241,6 +257,8 @@ pub trait Runtime: Send + Sync {
 pub trait Control: fmt::Debug + Send + Sync {
     fn session_ref(&self) -> SessionRef;
     async fn prompt(&self, text: String) -> Result<(), ControlError>;
+    /// `Ok` when the agent has the text for good, which can take until a running tool has ended.
+    /// [`ControlError::NotRunning`] also when the turn has ended without it.
     async fn steer(&self, text: String) -> Result<(), ControlError>;
     async fn interrupt(&self) -> Result<(), ControlError>;
     /// `Ok` proves that every process of the session has ended. The call can be repeated.
@@ -254,7 +272,7 @@ pub struct Session {
     pub events: mpsc::Receiver<Event>,
 }
 
-/// Starts a session, and refuses an option that the runtime would ignore.
+/// Starts a session, and refuses an option that the runtime would ignore or that it misses.
 pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, OpenError> {
     let can = runtime.descriptor();
     for (requested, supported, option) in [
@@ -278,8 +296,11 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
         ),
     ] {
         if requested && !supported {
-            return Err(OpenError::Unsupported(option));
+            return Err(OpenError::Unsupported(option.into()));
         }
+    }
+    if can.provider && launch.provider.is_none() {
+        return Err(OpenError::Missing("provider".into()));
     }
     runtime.start(launch).await
 }

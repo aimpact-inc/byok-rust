@@ -83,7 +83,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         let printed = format!("{launch:?}");
         assert!(!printed.contains("secret"), "{printed}");
         let refused = open(&ScriptedRuntime::plain(), launch).await.map(drop);
-        assert_eq!(refused, Err(OpenError::Unsupported(option)));
+        assert_eq!(refused, Err(OpenError::Unsupported(option.into())));
     }
 }
 
@@ -92,6 +92,7 @@ fn with_provider(model: Option<String>) -> Launch {
         model,
         provider: Some(Provider {
             protocol: Protocol::AnthropicMessages,
+            vendor: None,
             base_url: "https://api.anthropic.com".into(),
             model: "m".into(),
             context_tokens: 2,
@@ -103,7 +104,7 @@ fn with_provider(model: Option<String>) -> Launch {
 }
 
 #[tokio::test]
-async fn a_launch_names_one_model() {
+async fn a_launch_names_the_one_model_that_the_runtime_needs() {
     let descriptor = Descriptor {
         provider: true,
         ..ScriptedRuntime::plain().descriptor().clone()
@@ -111,5 +112,13 @@ async fn a_launch_names_one_model() {
     let runtime = ScriptedRuntime::new(descriptor);
     assert!(open(&runtime, with_provider(None)).await.is_ok());
     let refused = open(&runtime, with_provider(Some("n".into()))).await;
-    assert_eq!(refused.map(drop), Err(OpenError::Unsupported("model")));
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Unsupported("model".into()))
+    );
+    let refused = open(&runtime, launch()).await;
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Missing("provider".into()))
+    );
 }

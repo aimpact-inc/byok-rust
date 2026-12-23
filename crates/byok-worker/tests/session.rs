@@ -119,6 +119,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
         let descriptor = runtime.descriptor();
         launch.provider = descriptor.provider.then(|| Provider {
             protocol: Protocol::AnthropicMessages,
+            vendor: None,
             base_url: "http://127.0.0.1:1".into(),
             model: "m".into(),
             context_tokens: 2,

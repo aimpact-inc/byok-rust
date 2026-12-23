@@ -15,8 +15,8 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, McpServer, Provider, ProviderKey, SessionRef, ToolCall,
-    Verdict,
+    ControlError, Descriptor, Event, McpServer, OpenError, Provider, ProviderKey, SessionRef,
+    ToolCall, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -30,6 +30,10 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// The longest frame without its length.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+
+/// How many [`ToDevice::Ask`] may wait for their [`ToWorker::Verdict`] at one time. The device ends a
+/// session that asks more.
+pub const QUESTIONS: usize = 32;
 
 /// The first frame in both directions. Everything after it may differ between two builds.
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,7 +82,7 @@ pub enum ToDevice {
     /// What this worker can run.
     Runtimes(Vec<Descriptor>),
     Opened(SessionRef),
-    Refused(Refusal),
+    Refused(OpenError),
     Event(Event),
     Reply {
         id: u64,
@@ -117,12 +121,6 @@ pub enum Call {
     Prompt(String),
     Steer(String),
     Interrupt,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Refusal {
-    Unavailable(String),
-    Failed(String),
 }
 
 /// No message quotes a frame, because the frame can hold the key.

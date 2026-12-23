@@ -120,6 +120,7 @@ impl Rig {
 fn provider(base_url: String) -> Provider {
     Provider {
         protocol: Protocol::AnthropicMessages,
+        vendor: None,
         base_url,
         model: "test-model".into(),
         context_tokens: 100_000,
@@ -654,17 +655,16 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn refuses_what_it_cannot_honor() {
     let rig = Rig::new();
-    let mut launches = [(); 5].map(|()| rig.launch());
+    let mut launches = [(); 4].map(|()| rig.launch());
     launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
-    launches[1].provider = None;
-    launches[2].mcp_servers = vec![McpServer {
+    launches[1].mcp_servers = vec![McpServer {
         name: "host".into(),
         url: rig.model.url("nothing"),
     }];
     // TODO(aimpact-inc/pi-runtime#15): it opens when pi takes such a schema.
     let dialect = "https://json-schema.org/draft/2020-12/schema";
     let host = Host::start(&rig, json!({"$schema": dialect, "type": "object"}), None);
-    launches[3].mcp_servers = vec![host.server];
+    launches[2].mcp_servers = vec![host.server];
     let host = Host::start(&rig, plain(), None);
     let mut began = rig.launch();
     began.mcp_servers = vec![host.server];
@@ -672,11 +672,10 @@ async fn refuses_what_it_cannot_honor() {
     began.control.close().await.unwrap();
     let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
     let host = Host::start(&rig, other, None);
-    launches[4].mcp_servers = vec![host.server];
-    launches[4].resume = Some(began.control.session_ref());
+    launches[3].mcp_servers = vec![host.server];
+    launches[3].resume = Some(began.control.session_ref());
     for (launch, why) in launches.into_iter().zip([
         "no session 0198c0de",
-        "no provider",
         "the MCP server host",
         "$schema dialect",
         "began with other tools",

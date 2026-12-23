@@ -529,9 +529,11 @@ async fn run_worker(
             ));
             started.send_replace(Some(match error {
                 OpenError::StillRunning(error) => Started::Unproven(error),
-                OpenError::Unsupported(_) | OpenError::Unavailable(_) | OpenError::Failed(_) => {
-                    Started::Nothing
-                }
+                OpenError::Unsupported(_)
+                | OpenError::Missing(_)
+                | OpenError::NotResumable(_)
+                | OpenError::Unavailable(_)
+                | OpenError::Failed(_) => Started::Nothing,
             }));
             return;
         }

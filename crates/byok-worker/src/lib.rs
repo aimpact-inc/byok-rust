@@ -13,7 +13,7 @@ mod pi;
 mod redact;
 
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
+use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::{Control, Descriptor, Event, Launch, OpenError, Runtime, Session};
 use gate::PipeGate;
 use redact::Redactor;
@@ -266,14 +266,15 @@ fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, O
     Ok((driver.runtime)(Arc::new(trees)))
 }
 
-fn refusal(error: OpenError, redactor: &Redactor) -> Refusal {
+fn refusal(error: OpenError, redactor: &Redactor) -> OpenError {
     match error {
-        OpenError::Unavailable(reason) => Refusal::Unavailable(redactor.text(reason)),
-        OpenError::Failed(reason) => Refusal::Failed(redactor.text(reason)),
-        // The device has checked the options, and it ends whatever still runs.
-        OpenError::Unsupported(_) | OpenError::StillRunning(_) => {
-            Refusal::Failed(redactor.text(error.to_string()))
-        }
+        OpenError::Unavailable(reason) => OpenError::Unavailable(redactor.text(reason)),
+        OpenError::NotResumable(reason) => OpenError::NotResumable(redactor.text(reason)),
+        OpenError::Failed(reason) => OpenError::Failed(redactor.text(reason)),
+        // The device ends whatever still runs.
+        OpenError::StillRunning(_) => OpenError::Failed(redactor.text(error.to_string())),
+        // Names of options.
+        OpenError::Unsupported(_) | OpenError::Missing(_) => error,
     }
 }
 
