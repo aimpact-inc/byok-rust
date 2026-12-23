@@ -100,6 +100,35 @@ stateDiagram-v2
 
 Installation 被吊销时，还没结束的 Attempt 直接进入 `Settled`。
 
+## 设备身份
+
+一次登记的全部长期状态是系统密钥库里的一个条目：当前的登记（Host 的 origin、租户、设备 id、密钥），加上还没完成的配对（origin、新密钥、完整的请求）。条目的名字是随机数，写在 device root 的 `identity-slot` 文件里。`DeviceRoot` 的锁让一个 root 同一时间只有一个进程使用。它管不到 root 的副本：在同一台 Mac 或 PC 上复制一份 root，两份指向同一个条目，同一个身份就会被打开两次。
+
+```mermaid
+sequenceDiagram
+  participant D as byok-device
+  participant K as 系统密钥库
+  participant H as Host
+  D->>K: 写入 1：新密钥和请求，旧登记保留
+  D->>H: /byok/pair
+  H-->>D: 租户、设备 id、访问令牌
+  D->>K: 写入 2：新登记，替换前面两样
+  Note over D: 令牌只在内存里
+  D->>H: 到期前：/byok/challenge，/byok/token
+```
+
+| 进程死在 | 留下什么 | 再启动 |
+| --- | --- | --- |
+| 写入 1 之前 | 和没开始一样 | 重新配对 |
+| 写入 1 和写入 2 之间 | 旧登记和未完成的配对 | `Identity::resume` 重发同一个请求。Host 按配对码和公钥认出它，只登记一次。用户拿新配对码来，也先把这一次做完 |
+| 写入 2 之后 | 新登记 | 用密钥换一个令牌 |
+
+未完成的配对只发给它自己的 origin。登记也只在自己的 origin 上换令牌，换一个 URL 打开时什么都不发：别的服务器可以随便回一个令牌，或者把请求转给真的 Host，自己留下令牌。Host 搬家后要重新配对。吊销只认 Host 带 `device_not_registered` 的 401，没有原因的 401 可能来自网关，隔一段时间再试，间隔逐次加倍。
+
+配对、换令牌各在自己的 task 里跑完，调用方丢掉 future 也不会让密钥库比内存新。
+
+吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
+
 ## 内置 agent 的工具
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit` 和 `write`。它们移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样。`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。
