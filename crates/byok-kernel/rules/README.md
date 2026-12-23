@@ -52,7 +52,7 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 | `cancelling`，`executor` 为空 | `cancelled`，带 `cancellation` |
 | `cancelling`，`executor` 有值 | `cancel_requested`，带 `cancellation` |
 | `settled.by = installation` | 按 `outcome`：`complete`、`failed` 或 `cancelled` |
-| `settled.by = host` | `cancelled`，带 `cancellation` |
+| `settled.by = host` | `cancelled`，带 `cancellation`；`closed_by.retirement` 时 `terminalCause` 是吊销原因 |
 | `settled.by = retired` | `cancelled`，`terminalCause` 是吊销原因 |
 
 `reserveAgentMessage` 的条件是目标设备且 `outcome` 为 `null`。`recordFirstOutput` 的条件是 `claimed`、`running`，或带 `executor` 的 `cancelling`。这两个不改状态，文件里没有单独的命令。
@@ -61,24 +61,20 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 
 下面的 TS 行为读自 `byok-sdk@ed772a78e` 的 `cloud/src/inbound.ts` 和三套 store，只读过代码，没有运行。
 
-已经定下来的差异（[ADR-0003](../../../docs/adr/0003-one-kernel-one-commit.md)）：
+这些差异都已经定下来（[ADR-0003](../../../docs/adr/0003-one-kernel-one-commit.md)），TS 在 M5-2 按内核改：
 
 | 情况 | TS | 内核 |
 | --- | --- | --- |
 | 认领后 `decline` | 接受，记为 `failed` | `AlreadyClaimed` |
-
-还没有决定记录的差异。M5-2 要求 TS 行为保持不变，所以动手前要逐条定成同一条规则：
-
-| 情况 | TS | 内核 |
-| --- | --- | --- |
 | 设备报告结束后又来一份不同的报告 | 回 `accepted`，保留第一份 | `AlreadySettled` |
 | 认领过的 attempt 在取消或设备报告结束后，原 executor 重发 `claim` | 接受 | `Cancelled` / `AlreadySettled` |
 | 认领过的 attempt 在取消或设备报告结束后来了 `task.started` | 接受，状态不变 | `Cancelled` / `AlreadySettled` |
 | 对已结束的 attempt 请求取消（结束原因不是 Host 取消） | 原样返回 | `AlreadySettled` |
 | 认领前的 `task.cancelled` 带了 executor | 拒绝 | 接受，不记 executor |
-| 认领前就取消，之后这台设备报 `complete` 或普通 `fail` | `task_not_claimed` | 收下作 `late_report`，结果仍是取消 |
+| 认领前就取消，之后这台设备报 `complete` 或普通 `fail` | `task_not_claimed` | 收下作 `closed_by.report`，结果仍是取消 |
 | 认领前就取消 | 直接是终态 `cancelled` | `cancelling`，结果已定，等设备报告或 `retire` |
-| 取消中被吊销 | `terminalCause` 记吊销原因 | 保留 Host 的取消原因，丢掉吊销原因 |
+
+取消中被吊销，两边一样：结果和原因仍是 Host 的取消，吊销原因另记一份（TS 的 `terminalCause`，内核的 `closed_by.retirement.cause`）。
 
 内核没有、TS 有的部分：`cancellations.request` 的 `ifUnclaimed`、审批状态、claim 时的 capabilities 快照、各种时间戳、归档和脱敏。
 

@@ -4,7 +4,7 @@
 //! together do not get the same number, and the count has a limit.
 
 use super::Runs;
-use super::readers::{Reference, UnknownBlob};
+use super::readers::{Reference, UnknownBlob, needs};
 use byok_kernel::attempt::{Attempt, Refusal};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::blobs::BlobId;
@@ -117,23 +117,28 @@ impl Runs {
             // Nothing settles an attempt while its device waits for this answer, except a
             // revocation. One artifact more does no harm then.
             attempt.admits_output(device)?;
-            self.own(tenant, device, artifact).await?;
+            let mut rows = Vec::new();
+            if let Some(id) = self.own(tenant, device, artifact).await?
+                && !self.needed(tenant, run, id).await?
+            {
+                rows.push(needs(run, id));
+            }
             let count = self.store.load_row(tenant, COUNTS, run.as_str()).await?;
             let count = count.map(|count| count.revision);
             let number = count.map_or(1, |count| count + 1);
             if number > MAX_ARTIFACTS {
                 return Err(NotKept::TooMany);
             }
-            let made = RowChange {
+            rows.push(row(COUNTS, run.as_str().into(), count, String::new()));
+            rows.push(RowChange {
                 places: vec![Place {
                     index: BY_RUN.into(),
                     group: run.as_str().into(),
                     at: number,
                 }],
                 ..row(AREA, key.clone(), None, body.clone())
-            };
-            let count = row(COUNTS, run.as_str().into(), count, String::new());
-            match write_rows(&*self.store, tenant, Vec::new(), vec![count, made]).await {
+            });
+            match write_rows(&*self.store, tenant, Vec::new(), rows).await {
                 Err(StoreError::Conflict) => {}
                 written => return Ok(written.map(|()| Applied::Committed)?),
             }
@@ -141,15 +146,16 @@ impl Runs {
         Err(StoreError::Conflict.into())
     }
 
-    /// A digest alone gives no right to content: the device uploaded the blob, or it may read it.
+    /// The blob of an artifact, if it has one. A digest alone gives no right to content: the
+    /// device uploaded the blob, or it may read it.
     async fn own(
         &self,
         tenant: &TenantId,
         device: &InstallationId,
         artifact: &Artifact,
-    ) -> Result<(), NotKept> {
+    ) -> Result<Option<BlobId>, NotKept> {
         let Some(blob) = blob(artifact) else {
-            return Ok(());
+            return Ok(None);
         };
         let known = self.known(tenant, &blob).await;
         let id = known.map_err(|error| match error {
@@ -159,7 +165,7 @@ impl Runs {
         let key = owner_key(device, id);
         let owned = self.store.load_row(tenant, OWNERS, &key).await?.is_some();
         if owned || self.readable(tenant, device, id).await?.is_some() {
-            Ok(())
+            Ok(Some(id))
         } else {
             Err(UnknownBlob(blob.blob.to_owned()).into())
         }
@@ -174,7 +180,7 @@ impl Runs {
         limit: u32,
     ) -> Result<Vec<Made>, StoreError> {
         // No key is empty, so this is right before the next number.
-        let after = (after + 1, String::new());
+        let after = (after.saturating_add(1), String::new());
         let places = self
             .store
             .places(tenant, AREA, BY_RUN, run.as_str(), Some(&after), limit);

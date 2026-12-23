@@ -540,6 +540,16 @@ async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
         runs.artifacts(&owner, &task, 1, 10).await.unwrap(),
         all[1..]
     );
+    // A clean-up finds the blob from the run, and the run from the blob.
+    let mine = BlobId::of(b"mine").hex();
+    let used = format!("{mine}/task");
+    for (index, group) in [("run", "task"), ("blob", &*mine)] {
+        let store = runs.store();
+        let found = store
+            .places(&owner, "blob-uses", index, group, None, 10)
+            .await;
+        assert_eq!(found.unwrap(), [(0, used.clone())]);
+    }
     let elsewhere = runs.artifacts(&tenant("b"), &task, 0, 10).await;
     assert_eq!(elsewhere.unwrap(), []);
 }

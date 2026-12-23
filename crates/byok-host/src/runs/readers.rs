@@ -1,19 +1,24 @@
-//! Which device may read which blob.
+//! Which device may read which blob, and which run names it.
 //!
-//! The commit that creates a run writes one row for each blob that its offer names. The body of the
-//! row is the content type that the offer gives.
+//! The commit that creates a run writes two rows for each blob that its offer names. One lets the
+//! device read the blob, and its body is the content type that the offer gives. The other, in the
+//! area `blob-uses`, says that the run needs the blob. A clean-up finds it from both sides: in the
+//! index `run` by the id of the run, and in the index `blob` by the digest. An artifact that names
+//! a blob writes that row too.
 
 use super::Runs;
-use byok_kernel::{InstallationId, TenantId};
+use byok_kernel::run::Submission;
+use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::blobs::BlobId;
-use byok_store::runs::{JoinError, RowChange};
+use byok_store::runs::{JoinError, Place, RowChange};
 use byok_wire::v9::common::{BlobRef, InputImage};
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::sealed::{Ciphertext, CiphertextRef};
 use std::collections::BTreeMap;
 
 const AREA: &str = "blob-readers";
+const USES: &str = "blob-uses";
 
 fn key(device: &InstallationId, id: BlobId) -> String {
     format!("{device}/{}", id.hex())
@@ -77,9 +82,26 @@ fn named(offer: &Offer) -> Vec<Reference<'_>> {
     named
 }
 
-/// The rows that a commit needs for its new runs.
+/// The run needs the blob.
+pub(super) fn needs(run: &RunId, id: BlobId) -> RowChange {
+    let place = |index: &str, group: String| Place {
+        index: index.into(),
+        group,
+        at: 0,
+    };
+    RowChange {
+        area: USES.into(),
+        key: format!("{}/{run}", id.hex()),
+        expected: None,
+        body: String::new(),
+        places: vec![place("run", run.to_string()), place("blob", id.hex())],
+        wake: None,
+    }
+}
+
+/// The rows that a commit needs for its new runs, by area and key.
 #[derive(Default)]
-pub(super) struct Readers(BTreeMap<String, RowChange>);
+pub(super) struct Readers(BTreeMap<(String, String), RowChange>);
 
 impl Readers {
     /// Fails when the tenant does not have a blob that the offer names.
@@ -87,26 +109,30 @@ impl Readers {
         &mut self,
         runs: &Runs,
         tenant: &TenantId,
-        device: &InstallationId,
+        submission: &Submission,
         offer: &Offer,
     ) -> Result<(), JoinError<UnknownBlob>> {
         for blob in named(offer) {
             let id = runs.known(tenant, &blob).await?;
-            let key = key(device, id);
+            self.add(needs(&submission.id, id));
+            let key = key(&submission.installation, id);
             let row = runs.store.load_row(tenant, AREA, &key).await?;
             if row.as_ref().map(|row| &*row.value) != Some(blob.content_type) {
-                let change = RowChange {
+                self.add(RowChange {
                     area: AREA.into(),
-                    key: key.clone(),
+                    key,
                     expected: row.map(|row| row.revision),
                     body: blob.content_type.to_owned(),
                     places: Vec::new(),
                     wake: None,
-                };
-                self.0.insert(key, change);
+                });
             }
         }
         Ok(())
+    }
+
+    fn add(&mut self, row: RowChange) {
+        self.0.insert((row.area.clone(), row.key.clone()), row);
     }
 
     pub fn into_rows(self) -> impl Iterator<Item = RowChange> {
@@ -131,6 +157,16 @@ impl Runs {
         } else {
             Err(unknown())
         }
+    }
+
+    pub(super) async fn needed(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        id: BlobId,
+    ) -> Result<bool, StoreError> {
+        let row = self.store.load_row(tenant, USES, &needs(run, id).key).await;
+        Ok(row?.is_some())
     }
 
     /// The content type of a blob that the device may read.

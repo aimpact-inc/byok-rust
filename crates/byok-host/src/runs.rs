@@ -60,8 +60,9 @@ pub trait Join: Send + Sync {
 /// What else changes with a run, whoever changes it.
 #[async_trait]
 pub trait Follower: Send + Sync {
-    /// Like [`Join::join`], but it cannot refuse. An error writes nothing, and the step can be
-    /// repeated.
+    /// Like [`Join::join`], but it cannot refuse. An error writes nothing, and whoever took the
+    /// step repeats it. So a follower that fails at the same step every time keeps this report,
+    /// wake or revocation from ever being written: it returns an error only for what can pass.
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
 }
 
@@ -141,7 +142,7 @@ struct Together<'a, J> {
     tenant: &'a TenantId,
     step: &'a runs::Step,
     /// Of the run that the step itself creates.
-    offer: Option<(&'a InstallationId, &'a Offer)>,
+    offer: Option<&'a Offer>,
     said: Option<&'a Payload>,
     now: u64,
     join: &'a J,
@@ -161,8 +162,8 @@ impl<J: Join> runs::Join for Together<'_, J> {
             }
         };
         let mut readers = Readers::default();
-        if let Some((device, offer)) = self.offer {
-            let admitted = readers.admit(self.runs, self.tenant, device, offer);
+        if let (runs::Step::Submit(submission, _), Some(offer)) = (self.step, self.offer) {
+            let admitted = readers.admit(self.runs, self.tenant, submission, offer);
             admitted.await.map_err(blob(true))?;
         }
         let added = self.join.join(change).await.map_err(|error| match error {
@@ -185,8 +186,8 @@ impl<J: Join> runs::Join for Together<'_, J> {
             joined.rows.extend(added.rows);
             for work in added.work {
                 let ready = work.ready()?;
-                let device = &ready.submission.installation;
-                let admitted = readers.admit(self.runs, self.tenant, device, &ready.offer);
+                let submission = &ready.submission;
+                let admitted = readers.admit(self.runs, self.tenant, submission, &ready.offer);
                 admitted.await.map_err(blob(asked))?;
                 joined.submissions.push((ready.submission, ready.request));
             }
@@ -264,10 +265,9 @@ impl Runs {
                     request,
                     offer,
                 } = work.ready()?;
-                let device = submission.installation.clone();
                 let step = runs::Step::Submit(submission, request);
-                let offer = Some((&device, &offer));
-                self.take(tenant, &step, offer, None, now, join).await
+                self.take(tenant, &step, Some(&offer), None, now, join)
+                    .await
             }
             Step::Execute(run, command) => {
                 let step = runs::Step::Execute(run, command);
@@ -280,7 +280,7 @@ impl Runs {
         &self,
         tenant: &TenantId,
         step: &runs::Step,
-        offer: Option<(&InstallationId, &Offer)>,
+        offer: Option<&Offer>,
         said: Option<&Payload>,
         now: u64,
         join: &J,

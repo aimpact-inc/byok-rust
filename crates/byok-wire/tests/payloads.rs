@@ -13,6 +13,7 @@ use byok_wire::v9::lifecycle::{Decline, Started, SteerRefusalReason};
 use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
 use byok_wire::v9::offer::SessionSelection;
 use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
+use byok_wire::v9::split::Output as Outgoing;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, PlainCancelled, ResultDocument, TaskFailure,
 };
@@ -580,6 +581,83 @@ fn read(message_type: &str, payload: &str) -> Payload {
         r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","payload":{payload}}}"#
     );
     Envelope::decode(&line).unwrap().typed().unwrap()
+}
+
+/// The rows are those of `sealed-plain-codes.test.ts` of the TypeScript SDK.
+#[test]
+fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {
+    const OBSERVED: &str = r#""preparedObservation":{"requestDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","initialPromptTokens":1,"maxPromptTokens":1}"#;
+    let observed = format!(r#"{{"reason":"sealed_key_unavailable","retryable":false,{OBSERVED}}}"#);
+    let blob = r#"{"blobRef":{"blobId":"b","contentHash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":1,"contentType":"text/plain"},"name":"a","contentType":"text/plain"}"#;
+    for (message_type, payload, expected) in [
+        (
+            "task.fail",
+            r#"{"reason":"daemon_interrupted","retryable":false}"#,
+            "plain",
+        ),
+        (
+            "task.fail",
+            r#"{"reason":"sealed_key_unavailable","retryable":false}"#,
+            "plain",
+        ),
+        ("task.fail", r#"{"reason":"tool crashed"}"#, "reason"),
+        (
+            "task.fail",
+            r#"{"reason":"sealed_key_unavailable: no key"}"#,
+            "reason",
+        ),
+        ("task.fail", r#"{"reason":"sealed_open_failed"}"#, "reason"),
+        ("task.fail", &observed, "reason"),
+        (
+            "task.decline",
+            r#"{"code":"sealed_open_failed","reason":"sealed_open_failed","retryable":false}"#,
+            "plain",
+        ),
+        ("task.decline", r#"{"reason":"busy"}"#, "reason"),
+        (
+            "task.decline",
+            r#"{"reason":"sealed_open_failed"}"#,
+            "reason",
+        ),
+        ("task.cancelled", "{}", "plain"),
+        ("task.cancelled", r#"{"reason":"operator"}"#, "reason"),
+        (
+            "task.cancelled",
+            r#"{"reason":"daemon_interrupted"}"#,
+            "reason",
+        ),
+        (
+            "task.complete",
+            r#"{"executor":{"id":"a"},"sessionRef":"s","summary":"s","finalMessage":"m"}"#,
+            "summary finalMessage",
+        ),
+        ("task.progress", r#"{"seq":1,"events":[]}"#, "events"),
+        (
+            "task.await_approval",
+            r#"{"approvalId":"a","summary":"ok?"}"#,
+            "summary",
+        ),
+        (
+            "task.claim",
+            r#"{"deviceId":"device-1","executor":{"id":"a"}}"#,
+            "plain",
+        ),
+        ("task.started", "{}", "plain"),
+        ("task.artifact", blob, "refused"),
+    ] {
+        let split = match read(message_type, payload).into_output() {
+            Some(Outgoing::Plain(sent)) => {
+                assert_eq!(sent, read(message_type, payload));
+                "plain".to_owned()
+            }
+            Some(Outgoing::Split(split)) => {
+                let moved: Vec<&str> = split.content.iter().map(|(name, _)| name).collect();
+                moved.join(" ")
+            }
+            None => "refused".to_owned(),
+        };
+        assert_eq!(split, expected, "{message_type} {payload}");
+    }
 }
 
 #[test]

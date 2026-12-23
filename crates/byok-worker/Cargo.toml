@@ -40,8 +40,13 @@ byok-host = { path = "../byok-host" }
 byok-store = { workspace = true, features = ["files", "sqlite"] }
 byok-wire = { path = "../byok-wire" }
 byok-worker = { path = ".", features = ["testing"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+http = "1"
+http-body = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
