@@ -617,7 +617,7 @@ fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {
         ),
         (
             "task.complete",
-            r#"{"summary":"s","finalMessage":"m"}"#,
+            r#"{"executor":{"id":"a"},"sessionRef":"s","summary":"s","finalMessage":"m"}"#,
             "summary finalMessage",
         ),
         ("task.progress", r#"{"seq":1,"events":[]}"#, "events"),
@@ -626,7 +626,11 @@ fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {
             r#"{"approvalId":"a","summary":"ok?"}"#,
             "summary",
         ),
-        ("task.claim", r#"{"deviceId":"device-1"}"#, "plain"),
+        (
+            "task.claim",
+            r#"{"deviceId":"device-1","executor":{"id":"a"}}"#,
+            "plain",
+        ),
         ("task.started", "{}", "plain"),
         ("task.artifact", blob, "refused"),
     ] {

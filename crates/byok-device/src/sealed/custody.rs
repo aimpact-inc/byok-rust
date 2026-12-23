@@ -263,23 +263,23 @@ impl Custody {
         self.blocking(|secrets, entry| secrets.delete(entry)).await
     }
 
-    /// Every verified chain goes through here before anything is opened with it: the device is still a
-    /// member, and the new head is stored first.
+    /// Every verified chain goes through here before anything is opened with it. The new head is stored
+    /// first, also when it removes this device: the Host cannot hide that later.
     pub(super) async fn accept(
         &self,
         keys: &MemberKeys,
         approval: Approval,
         chain: &MemberChain,
     ) -> Result<Approval> {
+        let head = chain.head().ok_or(MemberError::Removed)?.clone();
+        let approval = Approval { head, ..approval };
+        self.store.save(approval.encode()).await?;
         let current = chain.member(keys.id()).ok_or(MemberError::Removed)?;
         // The current key, or the next one of a rotation whose entry is already on the chain.
         let mut kems = [Some(keys.kem()), keys.next_kem()].into_iter().flatten();
         if !kems.any(|kem| kem.public_key() == *current.kem_key()) {
             return Err(MemberError::KemKey);
         }
-        let head = chain.head().ok_or(MemberError::Removed)?.clone();
-        let approval = Approval { head, ..approval };
-        self.store.save(approval.encode()).await?;
         Ok(approval)
     }
 

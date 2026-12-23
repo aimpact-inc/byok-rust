@@ -163,7 +163,6 @@ struct Stage {
     /// The key of epoch 1.
     key: ScopeKey,
     host: Arc<Host>,
-    vault: Arc<Vault>,
     disk: Arc<Disk>,
     custody: Custody,
     keyring: Keyring,
@@ -221,7 +220,6 @@ async fn stage(policy: &[SealedCategory]) -> Stage {
         chain,
         key: ScopeKey::generate(&mut Given(bytes.collect())),
         host,
-        vault,
         disk,
         custody,
         keyring,
@@ -445,7 +443,11 @@ async fn a_sealed_task_goes_in_and_out() {
     assert_eq!(moved, Err(OpenError::OpenFailed));
 
     // It would need a blob for its ciphertext.
-    let long = json!({ "summary": "x".repeat(300_000) });
+    let long = json!({
+        "executor": { "id": "a" },
+        "sessionRef": "s",
+        "summary": "x".repeat(300_000),
+    });
     let refused = send(MessageType::TaskComplete, long);
     assert_eq!(refused, Err(Unsealable::Report));
 }
@@ -834,8 +836,11 @@ async fn a_member_comes_back_only_to_a_chain_that_it_knows() {
     let device = stage.device.clone();
     stage.change(Change::Remove(&device));
     let entries = stage.host.entries.lock().unwrap().clone();
+    stage.open(&stage.offer()).await.unwrap_err();
     let removed = stage.custody.resume(&entries).await;
     assert!(matches!(removed, Err(MemberError::Removed)));
+    let hidden = stage.custody.resume(&entries[..entries.len() - 1]).await;
+    assert!(matches!(hidden, Err(MemberError::Rewound)));
 
     stage.custody.forget().await.unwrap();
     let forgotten = stage.custody.resume(&entries).await;
