@@ -39,7 +39,7 @@ M1 和 wire 可以并行，两边不改同一个 crate。M1.5 需要的设备端
 | M1-1 | `byok-platform` | 进程树：POSIX 进程组加残留扫描；Windows 先挂起、放进 Job，再恢复 | 对 worker 和设备各做一次 SIGKILL，三个系统上都没有残留进程 |
 | M1-2 | `byok-worker` | 设备与 worker 之间的管道协议，key 只走管道 | 用标记 key 检查环境变量、命令行、子进程环境、scratch 目录和日志，全都找不到 |
 | M1-3 | `byok-worker` | `oar` driver，先做 Codex，再做 Claude Code | 真实 CLI 加本机回环模型，通过 `check_runtime`；Host 的 MCP 工具能被调用；恢复会话后历史还在 |
-| M1-4 | `byok-worker` | pi-runtime 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行 |
+| M1-4 | `byok-worker` | pi-runtime 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行；连续两轮和重开会话后，模型收到的请求开头与上次逐字节相同 |
 | M1-5 | `byok-worker` | 给 pi-runtime 用的文件和命令工具 | 路径不能逃出 workspace；取消后命令的子进程全部结束 |
 
 依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
@@ -121,7 +121,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 | --- | --- | --- |
 | B-1 | 纯规则：线程、回合、收件合并、转发、卡片、提问、免确认规则、预算、优先级 | TS 的规则用例导出后逐条对照，结果一致，或者写明为什么不同；不碰 I/O，能编译到 wasm |
 | B-2 | 按行存储，与 Run 在一次提交里写入 | 在每个写入点强杀进程再打开，没有丢失或重复的回合；历史增长到 10 倍，一次命令读写的行数不变；同一个请求重复提交只生效一次 |
-| B-3 | 接到 Host：给 agent 的上下文、回合结果的校验、渠道接口、定时触发 | TS 的 commit、delivery、routine 和 thread lifecycle 共用用例通过；真实 agent 跑完“提问、确认卡片、执行动作”一轮 |
+| B-3 | 接到 Host：给 agent 的上下文、回合结果的校验、渠道接口、定时触发 | TS 的 commit、delivery、routine 和 thread lifecycle 共用用例通过；真实 agent 跑完“提问、确认卡片、执行动作”一轮；同一线程连续几轮，系统提示和工具不变，变化的内容只出现在新消息里 |
 | B-4 | 保留期限和压缩 | TS 的 retention 用例通过；清理后，迟到的重复请求仍被拒绝 |
 
 依赖：B-1 现在就能做。M3-1 → B-2 → B-3 和 B-4。B-3 还要 M2-5 和 M3-5。
