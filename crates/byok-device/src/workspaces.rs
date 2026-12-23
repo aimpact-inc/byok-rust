@@ -1,11 +1,12 @@
 //! What an execution holds on this device: the home of its agent and a temporary directory.
 
-use crate::executions::{DeclineCode, Declined, Work, Workspaces};
+use crate::executions::{Declined, Refusal, Work, Workspaces};
 use crate::home::{Access, HomeError, HomeWriter, Homes};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::Launch;
+use byok_wire::v9::lifecycle::DeclineCode;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
@@ -45,6 +46,7 @@ impl Place {
             model: None,
             effort: None,
             instructions: None,
+            subscription: false,
             provider: None,
             resume: None,
             provider_key: None,
@@ -147,8 +149,9 @@ impl AgentWorkspaces {
                 Ok(Err(error)) => error,
                 Err(panic) => HomeError::Io(panic.into()),
             };
-            return Err(Declined::Unable {
+            return Err(Declined::Unable(Refusal {
                 code: matches!(error, HomeError::Busy).then_some(DeclineCode::AgentHomeWriterBusy),
+                cause: None,
                 reason: error.to_string(),
                 retryable: match error {
                     HomeError::Busy | HomeError::Io(_) => true,
@@ -156,7 +159,7 @@ impl AgentWorkspaces {
                         false
                     }
                 },
-            });
+            }));
         }
     }
 }

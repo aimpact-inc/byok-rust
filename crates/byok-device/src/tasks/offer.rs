@@ -1,9 +1,10 @@
 //! What a plain offer asks this device to do.
 
-use crate::executions::{DeclineCode, Declined};
+use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
 use byok_wire::v9::common::{AgentRef, Uuid};
+use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
     TaskLimits, TerminalProjection,
@@ -149,11 +150,12 @@ impl Assignment {
 }
 
 fn never(code: DeclineCode, reason: impl Into<String>) -> Declined {
-    Declined::Unable {
-        code: Some(code),
+    Declined::Unable(Refusal {
         reason: reason.into(),
+        code: Some(code),
+        cause: None,
         retryable: false,
-    }
+    })
 }
 
 fn missing(what: impl std::fmt::Display) -> Declined {

@@ -34,7 +34,7 @@ pub use offer::Assignment;
 
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    DeclineCode, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable,
+    Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
@@ -45,14 +45,14 @@ use byok_kernel::device::{
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use byok_runtime::{FailureClass, ToolCall};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, Timestamp, UtcMilliseconds,
-    UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
+    UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::lifecycle::{
     ApprovalDecision, ApprovalResolved, ApprovalResolver, AwaitApproval, Claim, Decline,
-    DeclineDetails, PlainAwaitApproval, PlainDecline, Started, Steer as WireSteer,
+    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, Started, Steer as WireSteer,
     SteerRefusalReason, SteerRefused,
 };
 use byok_wire::v9::sealed::SealedCategory;
@@ -141,7 +141,7 @@ impl TaskOutbox {
         report: &Report,
         stored: &Stored,
         turn: Option<&Turn>,
-        code: Option<&DeclineCode>,
+        refusal: Option<&Refusal>,
     ) -> Payload {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().map(claimed),
@@ -196,8 +196,14 @@ impl TaskOutbox {
             }
             Report::Declined { reason, retryable } => {
                 // A fault of the seal is its own code.
-                let code = code.cloned().or_else(|| closed_decline(reason));
-                decline(reason, *retryable, code, evidence.agent_ref).into()
+                let closed = || Refusal {
+                    reason: reason.clone(),
+                    code: closed_decline(reason),
+                    cause: None,
+                    retryable: *retryable,
+                };
+                let refusal = refusal.cloned().unwrap_or_else(closed);
+                decline(refusal, evidence.agent_ref).into()
             }
             Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
         }
@@ -254,13 +260,13 @@ impl Outbox for TaskOutbox {
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
-        code: Option<&DeclineCode>,
+        refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable> {
         let stored = Stored::read(offer);
         let Some(report) = execution.report() else {
             unreachable!("only a report is encoded")
         };
-        let payload = self.payload(execution, report, &stored, turn, code);
+        let payload = self.payload(execution, report, &stored, turn, refusal);
         let payload = protect(execution.offer(), report, payload)?;
         let id = uuid::Uuid::new_v4().to_string();
         let task = execution.offer().attempt.as_str().to_owned();
@@ -412,20 +418,22 @@ fn failure(class: Option<FailureClass>) -> TaskFailure {
     })
 }
 
-fn decline(
-    reason: &str,
-    retryable: bool,
-    code: Option<DeclineCode>,
-    agent_ref: Option<AgentRef>,
-) -> Decline {
+fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
+    let Refusal {
+        reason,
+        code,
+        cause,
+        retryable,
+    } = refusal;
+    let cause = cause.and_then(|cause| Checked::new(RuntimeUnavailable { cause, code: None }).ok());
     let decline = |code| {
         Checked::new(PlainDecline {
-            reason: FailureReason::new(reason),
+            reason: FailureReason::new(&reason),
             details: DeclineDetails {
                 retryable: Some(retryable),
                 agent_ref: agent_ref.clone(),
                 code,
-                runtime_unavailable: None,
+                runtime_unavailable: cause.clone(),
                 admission: None,
             },
         })
@@ -508,7 +516,13 @@ fn bare(refused: Payload) -> Option<Payload> {
         };
         let code = closed_decline(reason);
         let retryable = code.is_none() && details.retryable == Some(true);
-        Some(decline(reason, retryable, code, details.agent_ref).into())
+        let refusal = Refusal {
+            reason: reason.to_owned(),
+            code,
+            cause: None,
+            retryable,
+        };
+        Some(decline(refusal, details.agent_ref).into())
     } else if let Payload::TaskCancelled(refused) = refused {
         let (executor, evidence) = match *refused {
             Cancelled::Plain(it) if it.usage.is_none() => return None,
@@ -709,7 +723,13 @@ impl Tasks {
             } else {
                 (&*trouble, DeclineCode::InvalidRequest)
             };
-            let decline = decline(reason, false, Some(code), agent_ref);
+            let refusal = Refusal {
+                reason: reason.to_owned(),
+                code: Some(code),
+                cause: None,
+                retryable: false,
+            };
+            let decline = decline(refusal, agent_ref);
             self.outbox.post(task, decline);
         } else if message_type == MessageType::TaskCancel {
             // Only its reason can be wrong, and the work has to stop.

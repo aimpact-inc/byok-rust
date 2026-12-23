@@ -9,6 +9,7 @@ pub mod identity;
 pub mod mailbox;
 pub mod providers;
 pub mod restart;
+pub mod runtimes;
 pub mod tasks;
 pub mod worker;
 pub mod workspaces;

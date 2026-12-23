@@ -7,7 +7,7 @@
 use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
 use byok_device::executions::{
-    DeclineCode, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work,
+    Declined, Executions, Outbox, Outgoing, Refusal, Turn, Unsealable, Work,
 };
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
@@ -82,11 +82,12 @@ impl Admission for Admit {
             self.gate.acquire().await.unwrap().forget();
         }
         if prompt == DECLINE {
-            return Err(Declined::Unable {
+            return Err(Declined::Unable(Refusal {
                 code: None,
+                cause: None,
                 reason: "scripted".into(),
                 retryable: false,
-            });
+            }));
         }
         let past = OpenOptions::new().create(true).append(true).open(past);
         writeln!(past.unwrap(), "{id}").unwrap();
@@ -115,7 +116,7 @@ impl Outbox for Post {
         _execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
-        _code: Option<&DeclineCode>,
+        _refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }

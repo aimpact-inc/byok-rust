@@ -9,6 +9,7 @@
 
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
+pub use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
@@ -19,7 +20,6 @@ use byok_runtime::{
     StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
-pub use byok_wire::v9::lifecycle::DeclineCode;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -74,12 +74,7 @@ impl fmt::Debug for Work {
 /// Why this device does not run an offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Declined {
-    Unable {
-        /// Tells the Host what no text can.
-        code: Option<DeclineCode>,
-        reason: String,
-        retryable: bool,
-    },
+    Unable(Refusal),
     /// The offer seals something, and this device cannot open its input or seal its output. The Host
     /// gets a fixed code, because a reason would have to be sealed too.
     Unopenable(OpenFault),
@@ -146,7 +141,7 @@ pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
     /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
-    /// device started. A completed execution always has one. `code` is that of [`Declined::Unable`].
+    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`].
     ///
     /// A closed code without content always has bytes.
     fn encode(
@@ -154,7 +149,7 @@ pub trait Outbox: Send + Sync {
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
-        code: Option<&DeclineCode>,
+        refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable>;
 
     /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
@@ -332,7 +327,7 @@ struct Given {
     /// With [`Input::Admitted`].
     work: Option<Work>,
     /// With an [`Input::Fail`] of the admission.
-    code: Option<DeclineCode>,
+    refusal: Option<Refusal>,
     /// Dropped when the message has to come again.
     acknowledge: Option<oneshot::Sender<()>>,
 }
@@ -344,7 +339,7 @@ impl From<Input> for Given {
             content: String::new(),
             steer: None,
             work: None,
-            code: None,
+            refusal: None,
             acknowledge: None,
         }
     }
@@ -509,10 +504,10 @@ impl Task {
             content,
             mut steer,
             work,
-            code,
+            refusal,
             mut acknowledge,
         } = given;
-        let (decision, report) = self.decide(input, &content, code.as_ref());
+        let (decision, report) = self.decide(input, &content, refusal.as_ref());
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 self.persist(next, content, report).await;
@@ -635,22 +630,23 @@ impl Task {
         &self,
         input: Input,
         content: &str,
-        code: Option<&DeclineCode>,
+        refusal: Option<&Refusal>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
         let is_fixed = current.is_some_and(|current| current.report().is_some());
         let turn = self.worker.as_ref().and_then(Worker::turn);
-        let encode = |decision: &Decision, code| match decision {
+        let encode = |decision: &Decision, refusal| match decision {
             Decision::Commit { next, .. } if !is_fixed && next.report().is_some() => {
                 let turn = turn.as_deref().map(lock);
                 let outbox = &self.at.shared.outbox;
-                outbox.encode(next, offer, turn.as_deref(), code).map(Some)
+                let report = outbox.encode(next, offer, turn.as_deref(), refusal);
+                report.map(Some)
             }
             Decision::Commit { .. } | Decision::Keep { .. } | Decision::Refuse { .. } => Ok(None),
         };
         let mut decision = decide(current, input);
-        let mut report = encode(&decision, code);
+        let mut report = encode(&decision, refusal);
         let instead = match report {
             Err(Unsealable::Report) => Some(REPORT_UNSEALABLE),
             Err(Unsealable::TooLong) => Some(REPORT_TOO_LONG),
@@ -714,14 +710,13 @@ async fn admit(at: At, offer: Offer, content: String) {
                 ..Input::Admitted(runner).into()
             }
         }
-        Err(Declined::Unable {
-            code,
-            reason,
-            retryable,
-        }) => Given {
-            code,
-            ..fail(reason, retryable)
-        },
+        Err(Declined::Unable(refusal)) => {
+            let given = fail(refusal.reason.clone(), refusal.retryable);
+            Given {
+                refusal: Some(refusal),
+                ..given
+            }
+        }
         Err(Declined::Unopenable(fault)) => Input::Unopenable(fault).into(),
     });
 }

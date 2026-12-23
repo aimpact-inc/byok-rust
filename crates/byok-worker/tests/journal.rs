@@ -9,7 +9,7 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    DeclineCode, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+    self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
 };
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
@@ -17,7 +17,7 @@ use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
 use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
-use byok_runtime::{Descriptor, Launch, OpenError, Runtime, Session};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
     offer,
@@ -155,7 +155,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
-        _code: Option<&DeclineCode>,
+        _refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -178,6 +178,10 @@ struct Counted {
 impl Runtime for Counted {
     fn descriptor(&self) -> &Descriptor {
         self.runtime.descriptor()
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        self.runtime.probe(launch).await
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {

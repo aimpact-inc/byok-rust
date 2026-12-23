@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, Work};
+use byok_device::executions::{Declined, Executions, Refusal, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
@@ -14,15 +14,16 @@ use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
+    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
-use byok_wire::v9::common::ClientVersion;
+use byok_wire::v9::common::{ClientVersion, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse,
 };
+use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -36,6 +37,8 @@ use tokio::time::{Instant, sleep, timeout};
 const ASK: &str = "ask";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
+/// A prompt for an agent that is not installed.
+const ABSENT: &str = "absent";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
@@ -62,6 +65,10 @@ struct Playing {
 impl Runtime for Agent {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+
+    async fn probe(&self, _launch: Launch) -> Result<Found, OpenError> {
+        unreachable!("the admission here knows its runtime")
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
@@ -128,6 +135,14 @@ struct Admit(Agent);
 impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         let assignment = Assignment::read(content)?;
+        if assignment.instruction == ABSENT {
+            return Err(Declined::Unable(Refusal {
+                reason: "no pi".into(),
+                code: Some(DeclineCode::RuntimeUnavailable),
+                cause: Some(RuntimeUnavailableCause::NotInstalled),
+                retryable: true,
+            }));
+        }
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch: place.launch(BTreeMap::new()),
@@ -597,6 +612,20 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         }
         assert_eq!(device.host.names(), ["task.decline"]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refusal_of_the_admission_reaches_the_host() {
+    let device = Device::with_offer(vec![], ABSENT).await;
+    let decline = device.host.until("task.decline", 1).await.remove(0);
+    let expected = json!({
+        "reason": "no pi",
+        "retryable": true,
+        "agentRef": agent_ref(),
+        "code": "runtime_unavailable",
+        "runtimeUnavailable": { "cause": "not_installed" },
+    });
+    assert_eq!(decline, expected);
 }
 
 #[tokio::test(start_paused = true)]

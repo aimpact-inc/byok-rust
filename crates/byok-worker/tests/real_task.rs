@@ -18,7 +18,7 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, Work};
+use byok_device::executions::{self, Declined, Executions, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
@@ -274,11 +274,12 @@ struct Admit {
 }
 
 fn declined(reason: impl ToString) -> Declined {
-    Declined::Unable {
-        code: None,
+    Declined::Unable(executions::Refusal {
         reason: reason.to_string(),
+        code: None,
+        cause: None,
         retryable: false,
-    }
+    })
 }
 
 #[async_trait]

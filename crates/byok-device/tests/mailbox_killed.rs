@@ -9,8 +9,8 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    DeclineCode, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable,
-    Work, Workspaces,
+    self, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
+    Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
@@ -360,6 +360,7 @@ impl Workspaces for World {
                 effort: None,
                 instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
@@ -384,7 +385,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         _turn: Option<&Turn>,
-        _code: Option<&DeclineCode>,
+        _refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
