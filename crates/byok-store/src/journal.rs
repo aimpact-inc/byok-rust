@@ -1,0 +1,29 @@
+use crate::StoreError;
+use async_trait::async_trait;
+use byok_kernel::AttemptId;
+use byok_kernel::device::Execution;
+
+/// One execution, with the content that a device needs to act on it after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub execution: Execution,
+    /// The offer as it arrived. Once it is stored, the coordinator may forget it.
+    pub offer: String,
+    /// The report as it is sent, since it was fixed. Every delivery repeats these bytes.
+    pub report: Option<String>,
+}
+
+/// The executions of one installation. It has one writer and holds no rules: only
+/// [`byok_kernel::device::decide`] makes a state to write.
+#[async_trait]
+pub trait Journal: Send + Sync {
+    /// Every execution. One that cannot be read fails the call.
+    async fn executions(&self) -> Result<Vec<Execution>, StoreError>;
+
+    async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError>;
+
+    /// Replaces the entry of the attempt in one durable transaction. After an error the old entry
+    /// counts, but a disk that failed may still hold the new one. The caller therefore repeats the
+    /// same write, and does nothing else for the execution before that succeeds.
+    async fn commit(&self, entry: &Entry) -> Result<(), StoreError>;
+}

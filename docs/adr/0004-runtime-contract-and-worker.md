@@ -18,7 +18,7 @@
 ## 依赖规则
 
 - `oar` 固定到上游的一个提交。它 12 月 20 日才建仓，唯一的 tag 之后还在改 API。发布到 crates.io 后改用版本号。
-- 不依赖 `pi-runtime` 和任何 `rpi-*` crate，`deny.toml` 会拒绝。
+- 不依赖 `pi-runtime` 和任何 `rpi-*` crate。`cargo xtask arch` 按包名前缀检查每个 crate 的直接依赖，起别名也拦得下；`deny.toml` 按名单检查整棵依赖树。
 - pi-runtime 按版本和 SHA-256 固定，摘要对不上就拒绝启动。
 - 许可证白名单是 pi-rust 的那一份，加上 ISC 和 CDLA-Permissive-2.0。`oar` 通过 rustls 引入 `ring`、`rustls-webpki`、`untrusted` 和 `webpki-roots`，要用到这两种。owner 在 2026-12-23 批准。再放宽也要 owner 批准。发布可执行文件时附上第三方许可证文本。
 
