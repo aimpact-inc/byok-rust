@@ -531,6 +531,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "byok-bot-collaboration",
  "byok-cli",
  "byok-device",
  "byok-host",

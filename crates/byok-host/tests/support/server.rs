@@ -262,7 +262,10 @@ impl Coordinator {
             ..Settings::default()
         };
         let clock = Host::new().clock;
-        let host = Host::with(Arc::new(Machine), clock, settings);
+        Self::serving(Host::with(Arc::new(Machine), clock, settings)).await
+    }
+
+    pub async fn serving(host: Host) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         let (log, lost, turns) = (Log::default(), Lost::default(), Turns::default());

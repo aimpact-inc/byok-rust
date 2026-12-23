@@ -14,6 +14,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[cfg(unix)]
+#[path = "real_task/bots.rs"]
+mod bots;
 #[path = "stage/real.rs"]
 mod real;
 mod stage;
@@ -110,6 +113,11 @@ fn scripted() -> Checks {
             "a_device_that_lost_an_agent_stops".into(),
             Box::new(|| Box::pin(a_device_that_lost_an_agent_stops())),
         ));
+        #[cfg(unix)]
+        checks.push((
+            "a_bot_works_and_stops".into(),
+            Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::pi()))),
+        ));
     }
     checks
 }
@@ -127,6 +135,10 @@ fn real_agents() -> Checks {
         checks.push((
             format!("{}::the_instructions_of_the_host_stay", agent.id),
             Box::new(|| Box::pin(the_instructions_of_the_host_stay(Rig::new(agent)))),
+        ));
+        checks.push((
+            format!("{}::a_bot_works_and_stops", agent.id),
+            Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::Real(Rig::new(agent))))),
         ));
         checks
     });
@@ -289,6 +301,8 @@ impl Device {
 enum Agent {
     /// A process that never ends by itself.
     Scripted { stage: Stage, _directory: TempDir },
+    /// The driver of pi with a program that plays pi.
+    Pi { stage: Stage, _directory: TempDir },
     /// With a model on the loopback interface.
     #[cfg_attr(windows, allow(dead_code))]
     Real(Rig),
@@ -296,18 +310,25 @@ enum Agent {
 
 impl Agent {
     fn scripted() -> Self {
+        let (stage, _directory) = Self::place();
+        Self::Scripted { stage, _directory }
+    }
+
+    fn pi() -> Self {
+        let (stage, _directory) = Self::place();
+        Self::Pi { stage, _directory }
+    }
+
+    fn place() -> (Stage, TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let stage = Stage(stage::real(directory.path()));
         fs::create_dir(stage.path("tmp")).unwrap();
-        Self::Scripted {
-            stage,
-            _directory: directory,
-        }
+        (stage, directory)
     }
 
     fn stage(&self) -> &Stage {
         match self {
-            Self::Scripted { stage, .. } => stage,
+            Self::Scripted { stage, .. } | Self::Pi { stage, .. } => stage,
             Self::Real(rig) => &rig.stage,
         }
     }
@@ -316,14 +337,14 @@ impl Agent {
     fn prompts(&self) -> [&'static str; 2] {
         match self {
             Self::Scripted { .. } => [PROMPTS.short, PROMPTS.endless],
-            Self::Real(_) => ["[[say hi]]", "[[endless]]"],
+            Self::Pi { .. } | Self::Real(_) => ["[[say hi]]", "[[endless]]"],
         }
     }
 
     fn answer(&self) -> &'static str {
         match self {
             Self::Scripted { .. } => PROMPTS.short,
-            Self::Real(_) => "hi",
+            Self::Pi { .. } | Self::Real(_) => "hi",
         }
     }
 
@@ -331,6 +352,7 @@ impl Agent {
     fn tasks(&self) -> usize {
         match self {
             Self::Scripted { stage, .. } => notes(stage, "started").len(),
+            Self::Pi { stage, .. } => notes(stage, stage::INSTRUCTIONS).len(),
             Self::Real(rig) => {
                 let asked = rig.model.asked();
                 assert!(asked.iter().all(|(key, _)| key == OWN_KEY));
@@ -342,6 +364,7 @@ impl Agent {
     fn is_at_work(&self) -> bool {
         match self {
             Self::Scripted { stage, .. } => stage.is_up("agent"),
+            Self::Pi { .. } => self.tasks() > 0,
             Self::Real(rig) => {
                 let is_at_work = !rig.model.asked().is_empty();
                 #[cfg(unix)]
@@ -359,6 +382,7 @@ impl Agent {
     fn assert_gone(&self) {
         match self {
             Self::Scripted { stage, .. } => stage.assert_gone(),
+            Self::Pi { .. } => unreachable!("nobody asks"),
             Self::Real(rig) => {
                 let pids = notes(&rig.stage, "pids");
                 assert!(!pids.is_empty());
@@ -384,11 +408,18 @@ struct Scene {
 
 impl Scene {
     async fn new(agent: Agent) -> Self {
-        let coordinator = Coordinator::start().await;
+        Self::with(agent, Coordinator::start().await).await
+    }
+
+    async fn with(agent: Agent, coordinator: Coordinator) -> Self {
         let (program, id, env, executable) = match &agent {
             Agent::Scripted { stage, .. } => {
                 let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
                 (program, "scripted", stage.env(), None)
+            }
+            Agent::Pi { stage, .. } => {
+                let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
+                (real::PROGRAM, "pi", stage.env(), Some(program.into()))
             }
             Agent::Real(rig) => {
                 let (launch, id) = (rig.launch(), rig.agent.id);
@@ -401,9 +432,14 @@ impl Scene {
             config.push_str(&format!("program = {program:?}\n"));
         }
         fs::write(device.place.join("config.toml"), config).unwrap();
-        let selection = match &agent {
-            Agent::Real(rig) if rig.agent.needs_profile => {
-                let url = rig.model.url("");
+        let service = match &agent {
+            Agent::Real(rig) => rig.agent.needs_profile.then(|| rig.model.url("")),
+            // Nobody asks it.
+            Agent::Pi { .. } => Some("http://127.0.0.1:1".into()),
+            Agent::Scripted { .. } => None,
+        };
+        let selection = match service {
+            Some(url) => {
                 let service = ["provider", "set", "loopback", "--url", &url];
                 let speaks = ["--protocol", "anthropic-messages", "--model", "test-model"];
                 let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
@@ -416,7 +452,7 @@ impl Scene {
                     "requiredCapabilities": [],
                 }})
             }
-            Agent::Real(_) | Agent::Scripted { .. } => json!({"mode": "device-default"}),
+            None => json!({"mode": "device-default"}),
         };
         Self {
             installation: device.pair(&coordinator).await,
