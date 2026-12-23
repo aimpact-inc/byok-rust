@@ -6,8 +6,7 @@ mod desk;
 mod stage;
 
 use byok_device::executions::{Declined, Workspaces};
-use byok_kernel::attempt::Report;
-use byok_kernel::device::Message;
+use byok_kernel::device::{Message, Report};
 use byok_wire::v9::lifecycle::DeclineCode;
 use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
 use stage::{LONG, PROMPTS, Stage};
@@ -96,7 +95,7 @@ async fn the_next_work_waits_for_a_home_whose_work_is_reported() {
     device.offer("1", "a", PROMPTS.short).await;
     for id in 1..4 {
         let report = device.report(&id.to_string()).await;
-        assert!(matches!(report, Report::Completed { .. }), "{report:?}");
+        assert!(matches!(report, Report::Completed), "{report:?}");
         let next = (id + 1).to_string();
         device.offer(&next, "a", PROMPTS.short).await;
     }
@@ -153,7 +152,7 @@ async fn an_admission_that_ends_too_late_or_declines_keeps_nothing() {
             for id in 0.. {
                 let next = format!("{id} after {prompt}");
                 device.offer(&next, "a", PROMPTS.short).await;
-                if let Report::Completed { .. } = device.report(&next).await {
+                if let Report::Completed = device.report(&next).await {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -199,5 +198,5 @@ async fn a_lost_worker_that_is_not_proven_ended_asks_for_a_restart() {
     let mut device = Desk::open(&stage, homes).await;
     device.offer("1", "a", PROMPTS.short).await;
     let report = device.report("1").await;
-    assert!(matches!(report, Report::Completed { .. }), "{report:?}");
+    assert!(matches!(report, Report::Completed), "{report:?}");
 }

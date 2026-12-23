@@ -61,6 +61,7 @@ impl Desk {
             blobs,
             place: Place {
                 home: "/home".into(),
+                reads: None,
                 scratch: directory.path().into(),
                 state: "/state".into(),
             },

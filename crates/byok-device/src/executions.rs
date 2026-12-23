@@ -29,8 +29,7 @@ use byok_wire::v9::ResultContract;
 use byok_wire::v9::common::InputImages;
 use byok_wire::v9::http::EventsPollQuery;
 use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::terminal::ResultDocument;
-use sha2::{Digest as _, Sha256};
+use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -58,6 +57,20 @@ pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
+
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
+    /// Whether the report says what the execution did to the memory of its agent, because it may
+    /// only read it.
+    fn watches_memory(&self, _attempt: &AttemptId) -> bool {
+        false
+    }
+
+    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
+    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
+        None
+    }
 
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
     /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
@@ -160,6 +173,9 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// the turn, because that report does not wait for the end of the agent.
+    pub memory_change: Option<MemoryChange>,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
 }
@@ -1053,12 +1069,18 @@ async fn run_worker(
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
         usage: None,
         failure: None,
+        memory_change: None,
         document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
@@ -1082,11 +1104,11 @@ async fn run_worker(
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return at.give(fail(error.to_string(), false));
+        return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
     at.spawn(steer_in_order(
         at.clone(),
-        control,
+        control.clone(),
         images,
         steers,
         ended.clone(),
@@ -1101,7 +1123,7 @@ async fn run_worker(
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
-            return at.give(fail(reason, false));
+            return end_turn(&at, &*control, &turn, fail(reason, false)).await;
         }
         match &event {
             Event::Text { delta } => {
@@ -1162,30 +1184,24 @@ async fn run_worker(
         None => Some(FailureClass::RuntimeExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
-    at.give(match end {
-        Some(TurnEnd::Completed) => {
-            let mut digest = Sha256::new();
-            {
-                let turn = lock(&turn);
-                digest.update(&turn.text);
-                if let Some(document) = &turn.document {
-                    digest.update(document.json().to_text());
-                }
-            }
-            let digest: String = digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
-                unreachable!("the digest is not empty")
-            };
-            Input::Completed { result: digest }.into()
-        }
+    let end = match end {
+        Some(TurnEnd::Completed) => Input::Completed.into(),
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
-    });
+    };
+    end_turn(&at, &*control, &turn, end).await;
+}
+
+/// The report says what the agent did to the memory, so for such an execution it waits until no
+/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
+    let workspaces = &at.shared.workspaces;
+    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
+        let change = workspaces.memory_change(&at.attempt).await;
+        lock(turn).memory_change = change;
+    }
+    at.give(end);
 }
 
 /// About as many bytes as the Host gets for the event.
