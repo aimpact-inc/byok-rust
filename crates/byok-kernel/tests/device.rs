@@ -1,12 +1,11 @@
 //! Checks the device rules over every reachable state and every input, not over chosen examples.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
     Decision, Effect, Execution, Input, MAX_WAITING_APPROVALS, Message, NotSteered, Offer, Open,
-    OpenFault, Phase, Refusal, Runner, SEALED_KEY_UNAVAILABLE, Verdict, decide,
+    OpenFault, Phase, Refusal, Report, Runner, SEALED_KEY_UNAVAILABLE, Verdict, decide,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use std::collections::{HashSet, VecDeque};
 
 type State = Option<Execution>;
@@ -64,12 +63,7 @@ fn inputs() -> Vec<Input> {
         Input::Unopenable(OpenFault::PolicyMismatch),
         Input::Unsealable,
         Input::WorkerStarted,
-        Input::Completed {
-            result: Digest::new("sha256:a").unwrap(),
-        },
-        Input::Completed {
-            result: Digest::new("sha256:b").unwrap(),
-        },
+        Input::Completed,
         Input::WorkerStopped,
         Input::StopFailed,
         Input::Recover,
@@ -163,7 +157,7 @@ fn is_host_message(input: &Input) -> bool {
         | Input::Unopenable(_)
         | Input::Unsealable
         | Input::WorkerStarted
-        | Input::Completed { .. }
+        | Input::Completed
         | Input::WorkerStopped
         | Input::StopFailed
         | Input::ApprovalRequested(_)
@@ -420,7 +414,7 @@ fn sealed_content_never_leaves_or_enters_in_plaintext() {
                     sealed,
                 }) => {
                     let without_content = match report {
-                        Report::Completed { result: _ } => false,
+                        Report::Completed => false,
                         Report::Failed { reason, retryable }
                         | Report::Declined { reason, retryable } => {
                             codes.contains(&reason.as_str()) && !retryable
@@ -622,10 +616,8 @@ fn the_journal_format_is_fixed() {
     );
     step(
         &running,
-        Input::Completed {
-            result: Digest::new("sha256:a").unwrap(),
-        },
-        r#"{"phase":"ending","executor":"codex","report":{"kind":"completed","result":"sha256:a"},"sealed":false,"open":"worker_and_answer"}"#,
+        Input::Completed,
+        r#"{"phase":"ending","executor":"codex","report":{"kind":"completed"},"sealed":false,"open":"worker_and_answer"}"#,
     );
     let waiting = step(
         &running,

@@ -15,6 +15,7 @@ pub use acts::Approved;
 pub use ear::{Answer, Profile};
 
 use crate::content::{Account, Model, name};
+use crate::routine;
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
     Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
@@ -305,13 +306,17 @@ impl Turns {
         if owner.as_ref() != Some(by) {
             return Err(Refusal::NotTheOwner.into());
         }
-        let Intent::Forward { what, .. } = &call.intent else {
-            return self.bots.execute(tenant, call, now).await;
-        };
-        let passed_on = self.passed_on(tenant, by, what).await?;
         let mut call = call.clone();
         if let Intent::Forward { what, .. } = &mut call.intent {
-            *what = passed_on;
+            *what = self.passed_on(tenant, by, what).await?;
+        }
+        if let Intent::CloseThread {
+            thread,
+            routine_active,
+        } = &mut call.intent
+        {
+            // A routine that has ended never goes on, so nothing has to be checked at the commit.
+            *routine_active = routine::is_active(self.runs.store(), tenant, thread).await?;
         }
         self.bots.execute(tenant, &call, now).await
     }

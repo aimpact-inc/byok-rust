@@ -63,6 +63,9 @@ pub struct Message {
     /// The name that a quote or a reaction uses.
     pub id: String,
     pub text: String,
+    /// Words of somebody else that the owner sent along: what he forwarded, or what he replied to.
+    /// They are data for the Bot and ask for nothing.
+    pub quoted: Vec<String>,
     /// The ids of stored blobs. They stay as long as the message.
     pub images: Vec<String>,
     pub received_at: u64,
@@ -167,6 +170,22 @@ impl Coalesce {
     }
 }
 
+impl Message {
+    /// Who sends on the words of somebody else, and says nothing himself, has asked for nothing.
+    pub fn authority(&self) -> Authority {
+        if self.text.trim().is_empty() && !self.quoted.is_empty() {
+            Authority::Outside
+        } else {
+            Authority::Owner
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let quoted = self.quoted.iter().map(String::len);
+        self.text.len() + quoted.sum::<usize>()
+    }
+}
+
 impl Turn {
     /// The images that its messages name, or the message that it passes on.
     pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
@@ -191,9 +210,11 @@ impl Turn {
             return None;
         };
         let all = || messages.iter().chain([message]);
-        let bytes: usize = all().map(|m| m.text.len()).sum();
+        let bytes: usize = all().map(Message::bytes).sum();
         let images: usize = all().map(|m| m.images.len()).sum();
+        // Words that weigh nothing do not get weight from the company that they are in.
         if sender != from
+            || message.authority() != self.authority
             || messages.len() >= limits.max_messages
             || bytes > limits.max_bytes
             || images > Coalesce::MAX_IMAGES

@@ -386,7 +386,7 @@ impl Scene {
             }
         };
         let device = Device::new(&agent.stage().0, program);
-        let mut config = format!("[[agents]]\nid = {id:?}\n");
+        let mut config = format!("environment = [\"NAMED\"]\n[[agents]]\nid = {id:?}\n");
         if let Some(program) = executable {
             config.push_str(&format!("program = {program:?}\n"));
         }
@@ -419,19 +419,44 @@ impl Scene {
     }
 
     fn start(&self) -> Started {
+        self.start_with(&[])
+    }
+
+    fn start_as_service(&self) -> Started {
+        self.start_with(&["--as-service"])
+    }
+
+    fn start_with(&self, more: &[&str]) -> Started {
+        self.start_command("run", more)
+    }
+
+    fn start_command(&self, command: &str, more: &[&str]) -> Started {
         let config = self.device.place.join("config.toml");
-        let run = ["run", "--config", config.to_str().unwrap()];
-        self.device.start(&self.env, &run)
+        let command = [command, "--config", config.to_str().unwrap()];
+        self.device.start(&self.env, &[&command, more].concat())
+    }
+
+    /// The exit code of `byok doctor` says if the device needs a person.
+    async fn assert_doctor_says(&self, needs: bool, words: &[&str]) {
+        let before = self.device.log().len();
+        let doctor = self.start_command("doctor", &[]);
+        let exit = self.device.exit(doctor).await;
+        let said = self.device.log().split_off(before);
+        assert_eq!(exit, i32::from(needs), "{said}");
+        for words in words {
+            assert!(said.contains(words), "{words}: {said}");
+        }
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
-        self.submit_with(run, prompt, json!({ "mode": "none" }))
-            .await;
+        self.submit_with(run, prompt, json!({})).await;
     }
 
-    async fn submit_with(&self, run: &str, prompt: &str, projection: Value) {
+    async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
         let mut offer = offer_payload("agent-1");
-        offer["terminalProjection"] = projection;
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+        }
         offer["target"] = self.target.clone();
         offer["instruction"] = prompt.into();
         let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
@@ -524,12 +549,18 @@ async fn a_result_document_comes_back(rig: Rig) {
     let projection = json!({
         "mode": "result-document", "contract": "c", "schema": { "type": "object" },
     });
-    scene.submit_with("run-1", "[[ask]]", projection).await;
-    let running = scene.start();
-    scene.assert_completed("run-1").await;
-    scene.device.stop(running).await;
-    let [complete] = scene.completes().try_into().unwrap();
-    assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+    // The second one goes on with the session, after the device has started again.
+    let mut session = json!({ "mode": "fresh" });
+    for run in ["run-1", "run-2"] {
+        let changes = json!({ "terminalProjection": projection, "session": session });
+        scene.submit_with(run, "[[ask]]", changes).await;
+        let running = scene.start();
+        scene.assert_completed(run).await;
+        scene.device.stop(running).await;
+        let complete = scene.completes().pop().unwrap();
+        assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+        session = json!({ "mode": "resume", "sessionRef": complete.session_ref });
+    }
     let Agent::Real(rig) = &scene.agent else {
         unreachable!()
     };
@@ -600,11 +631,15 @@ async fn a_device_stops_and_goes_on() {
     let twice = ["run", "--agent", "scripted", "--agent", "scripted"];
     let twice = device.start(&scene.env, &twice);
     assert_eq!(device.exit(twice).await, 2, "{}", device.log());
+    let healthy = ["knows this device", "scripted can take tasks"];
+    scene.assert_doctor_says(false, &healthy).await;
     let running = scene.start();
     scene.submit("short", PROMPTS.short).await;
     scene.assert_completed("short").await;
     let other = scene.start();
     assert_eq!(device.exit(other).await, 5, "one root, one device");
+    let busy = ["byok runs", "scripted can take tasks"];
+    scene.assert_doctor_says(false, &busy).await;
     // Neither the settings of byok nor its keys go to an agent.
     let env = fs::read_to_string(stage.path("agent.env")).unwrap();
     assert!(!env.contains("BYOK_"), "{env}");
@@ -622,12 +657,34 @@ async fn a_device_stops_and_goes_on() {
 
     // Offered while no device runs.
     scene.submit("later", PROMPTS.short).await;
-    let running = scene.start();
+    let service = device.place.join("root").join("service.log");
+    let running = if cfg!(unix) {
+        for file in [".zshenv", ".bash_profile", ".profile"] {
+            fs::write(device.place.join(file), "export NAMED=1 UNNAMED=1\n").unwrap();
+        }
+        scene.start_as_service()
+    } else {
+        scene.start()
+    };
     scene.assert_completed("later").await;
+    if cfg!(unix) {
+        let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+        assert!(env.contains(r#""NAMED"="1""#), "{env}");
+        assert!(!env.contains("UNNAMED"), "{env}");
+    }
     let app = &scene.coordinator.host.app;
     let revoked = app.revoke(&tenant(OWNER), &scene.installation).await;
     assert!(revoked.unwrap());
-    assert_eq!(device.exit(running).await, 4, "{}", device.log());
+    // A service manager would start it again after any other code.
+    let code = if cfg!(unix) { 0 } else { 4 };
+    assert_eq!(device.exit(running).await, code, "{}", device.log());
+    if cfg!(unix) {
+        let log = fs::read_to_string(service).unwrap();
+        assert!(log.contains("revoked"), "{log}");
+    }
+
+    let revoked = ["revoked this device", "Run: byok --config", " pair http"];
+    scene.assert_doctor_says(true, &revoked).await;
 
     // Both can hold what the user asked and what the agent said.
     assert!(!device.files("mailbox-").is_empty());
@@ -637,6 +694,8 @@ async fn a_device_stops_and_goes_on() {
     assert_eq!(device.files("mailbox-"), Vec::<PathBuf>::new());
     assert_eq!(device.files("journal-"), Vec::<PathBuf>::new());
     assert_eq!(device.exit(scene.start()).await, 3);
+    let unpaired = ["not paired", "pair <HOST URL>", "scripted can take tasks"];
+    scene.assert_doctor_says(true, &unpaired).await;
 }
 
 /// After this nothing proves whom the worker started.

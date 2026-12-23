@@ -2,15 +2,13 @@
 
 use crate::config::{Agent, Config};
 use crate::failure::{Exit, Failure};
-use crate::{pairing, runtime, say};
+use crate::{pairing, runtime, say, service};
 use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
 use byok_device::executions::Executions;
 use byok_device::home::{DeviceRoot, Homes};
-use byok_device::identity::{
-    DeviceName, Identity, IdentityError, Secrets, Settings, StoredPairing, stored,
-};
+use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, stored};
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
@@ -20,7 +18,7 @@ use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
 #[cfg(unix)]
 use byok_platform::machine::ignores_hangup;
-use byok_store::{Mailbox, SqliteJournal, SqliteMailbox};
+use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, StoreError};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Display;
@@ -38,7 +36,7 @@ use tokio::time::{sleep, timeout};
 /// The program that runs an agent. It is installed beside this one, see ADR-0004.
 const WORKER: &str = "byok-worker";
 /// The agents of a machine that somebody set up for a Host run by their own rules.
-const HOST_APPROVES: bool = false;
+pub(crate) const HOST_APPROVES: bool = false;
 /// Longer than a worker may take to end its agent and the device to prove it.
 const STOP_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last reports may take to the Host. What is left goes out after the next start.
@@ -52,6 +50,11 @@ pub(crate) struct Run {
     /// knows
     #[arg(long = "agent", value_name = "ID[=PROGRAM]")]
     agents: Vec<Agent>,
+    /// For a service manager, as `byok service install` sets it up: writes to service.log in the
+    /// device root, takes the PATH of your login shell, waits longer after each early end, and ends
+    /// with 0 when another start would not help. It needs --root
+    #[arg(long)]
+    pub as_service: bool,
 }
 
 pub(crate) fn run(
@@ -60,27 +63,20 @@ pub(crate) fn run(
     path: &Path,
     open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
+    if options.as_service && !service::is_prepared() {
+        service::prepare(path, config)?;
+    }
     let secrets = open_keys()?;
     let known = stored(path, &*secrets)?;
     let Some(pairing) = known.paired else {
         return Err(pairing::not_paired(known.unfinished));
     };
-    let StoredPairing {
-        origin, product_id, ..
-    } = pairing.clone();
-    config.check(&origin, &product_id)?;
+    config.check(&pairing.origin, &pairing.product_id)?;
     let agents = match &options.agents[..] {
         [] => config.agents.as_deref().unwrap_or_default(),
         named => named,
     };
-    let device_name = DeviceName::new("byok")
-        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
-    let settings = Settings {
-        server_url: origin,
-        product_id,
-        // Only a new pairing sends it.
-        device_name,
-    };
+    let settings = pairing::settings_of(&pairing)?;
     let root = DeviceRoot::open(path)?;
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
@@ -91,6 +87,9 @@ pub(crate) fn run(
         pairing,
     };
     let runtime = runtime()?;
+    if options.as_service {
+        runtime.spawn(service::keep(path.to_owned()));
+    }
     let result = runtime.block_on(work(agents, parts));
     // A call that blocks may be left when the device could not stop in time.
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -129,7 +128,7 @@ fn failed(error: impl Display) -> Failure {
     Failure::new(Exit::Failed, error)
 }
 
-fn worker() -> Result<PathBuf, Failure> {
+pub(crate) fn worker() -> Result<PathBuf, Failure> {
     // Somebody may have put a link to this program into a directory of the `PATH`.
     let own = std::env::current_exe().and_then(|own| own.canonicalize());
     let program = own
@@ -263,7 +262,15 @@ async fn begin(
     let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
     let transport = HttpTransport::new(identity, introduction)?;
     let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
-    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(failed)?;
+    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(|error| {
+        let is_of_another_build = matches!(error, StoreError::Format { .. });
+        let failure = failed(format!("the journal of the tasks: {error}"));
+        if is_of_another_build {
+            failure.hint("Pair this device again with `byok pair`, which begins a new journal")
+        } else {
+            failure
+        }
+    })?;
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
@@ -318,7 +325,10 @@ fn id(candidate: &Candidate) -> &str {
 }
 
 /// The `known` runtimes, or those that `named` says, in its order.
-fn candidates(known: Vec<WorkerRuntime>, named: &[Agent]) -> Result<Vec<Candidate>, Failure> {
+pub(crate) fn candidates(
+    known: Vec<WorkerRuntime>,
+    named: &[Agent],
+) -> Result<Vec<Candidate>, Failure> {
     let known = known.into_iter().map(|runtime| Candidate {
         runtime: Arc::new(runtime),
         executable: None,
