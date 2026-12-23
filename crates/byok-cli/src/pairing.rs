@@ -107,7 +107,7 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     let Stored { paired, unfinished } = stored(root, secrets)?;
     let unfinished = unfinished.map(|origin| {
         format!(
-            "A pairing with {origin} has begun and is not finished. Repeat it with the same code."
+            "A pairing with {origin} has begun and is not finished. Repeat it with the same code"
         )
     });
     let Some(paired) = paired else {
