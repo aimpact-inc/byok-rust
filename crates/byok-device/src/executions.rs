@@ -8,7 +8,7 @@
 //! that wait. While an execution has neither, it lives in the journal alone.
 
 use crate::home::Homes;
-use crate::restart::RestartNeeded;
+use crate::restart::{RestartNeeded, Stuck};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, decide,
@@ -346,10 +346,10 @@ impl At {
 
     /// The execution stays as it is until the device restarts. Nothing is tried again, acknowledged
     /// or released in its place.
-    fn stuck(&self, reason: String) {
+    fn stuck(&self, why: Stuck) {
         self.shared.workspaces.expect_release(&self.attempt, false);
         let attempt = self.attempt.clone();
-        let cause = RestartNeeded::ExecutionStuck { attempt, reason };
+        let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
     }
 
@@ -358,8 +358,8 @@ impl At {
         let part = tokio::spawn(part);
         let at = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = part.await {
-                at.stuck(error.to_string());
+            if part.await.is_err() {
+                at.stuck(Stuck::Panicked);
             }
         });
     }
@@ -703,7 +703,7 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
                 }
             }
             Some(Started::Nothing) => {}
-            Some(Started::Unproven(error)) => return at.stuck(error.to_string()),
+            Some(Started::Unproven(error)) => return at.stuck(Stuck::StartNotProven(error)),
             // The start panicked, which was reported then.
             None => return,
         }

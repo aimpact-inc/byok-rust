@@ -10,7 +10,7 @@ use byok_device::executions::{
     Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
-use byok_device::restart::RestartNeeded;
+use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
 use byok_kernel::{AgentId, AttemptId};
@@ -214,6 +214,7 @@ impl Control for Seams {
     }
 
     async fn steer(&self, text: String) -> Result<(), ControlError> {
+        self.0.enter("steer");
         self.0.note(format!("steer {text}"));
         if let Some(refusal) = &self.0.plan.refusal {
             return Err(refusal.clone());
@@ -368,17 +369,17 @@ impl Device {
 }
 
 /// Why the one execution stays as it is.
-async fn stuck(restart: &mut watch::Receiver<Vec<RestartNeeded>>) -> String {
+async fn stuck(restart: &mut watch::Receiver<Vec<RestartNeeded>>) -> Stuck {
     let needed = timeout(
         Duration::from_secs(60),
         restart.wait_for(|needed| !needed.is_empty()),
     );
     let needed = needed.await.expect("no restart is needed").unwrap();
-    let [RestartNeeded::ExecutionStuck { attempt, reason }] = &needed[..] else {
+    let [RestartNeeded::ExecutionStuck { attempt, why }] = &needed[..] else {
         panic!("{needed:?}")
     };
     assert_eq!(attempt, &self::attempt());
-    reason.clone()
+    why.clone()
 }
 
 /// The state of an execution whose worker runs.
@@ -578,15 +579,15 @@ async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     };
     let mut device = Device::open(None, plan).await;
     device.claim().await;
-    let reason = stuck(&mut device.restart).await;
-    assert_eq!(reason, StillRunning("scripted".into()).to_string());
+    let why = stuck(&mut device.restart).await;
+    assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
     sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_is_reported_and_releases_nothing() {
-    for call in ["admit", "start", "encode", "close"] {
+    for call in ["admit", "start", "encode", "close", "steer"] {
         let plan = Plan {
             panic: Some(call),
             ..Plan::default()
@@ -598,13 +599,18 @@ async fn a_panic_is_reported_and_releases_nothing() {
             assert!(matches!(device.next().await, Message::Claim { .. }));
             device.executions.claim_accepted(&attempt());
         }
+        if call == "steer" {
+            assert_eq!(device.next().await, Message::Start);
+            let steered = device.executions.steer(&attempt(), steer("1")).await;
+            assert_eq!(steered, Err(Unacknowledged));
+        }
         if matches!(call, "encode" | "close") {
             assert_eq!(device.next().await, Message::Start);
             let cancelled = device.executions.cancel(&attempt()).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
-        let reported = stuck(&mut device.restart).await;
-        assert!(reported.contains("panicked"), "{call}: {reported}");
+        let why = stuck(&mut device.restart).await;
+        assert_eq!(why, Stuck::Panicked, "{call}");
         if call == "start" {
             device.executions.cancel(&attempt()).await.unwrap();
         }

@@ -13,9 +13,16 @@ pub enum RestartNeeded {
     HomeLost { agent: AgentId },
     /// Nobody holds this worker any more, and it is not proven ended.
     WorkerLost(StillRunning),
-    /// The execution stays as it is, and so does its home: a part of it panicked, or its start
-    /// failed and may have left something behind.
-    ExecutionStuck { attempt: AttemptId, reason: String },
+    /// The execution may stay as it is, and its home with it.
+    ExecutionStuck { attempt: AttemptId, why: Stuck },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stuck {
+    /// A part of it. The message of the panic can hold content of the user, so it is not here.
+    Panicked,
+    /// The start failed and may have left something behind.
+    StartNotProven(StillRunning),
 }
 
 #[derive(Clone, Debug, Default)]
