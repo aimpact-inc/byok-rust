@@ -257,6 +257,7 @@ fn no_token(error: IdentityError) -> Lost {
         | IdentityError::Slot(_)
         | IdentityError::KeyStore(_)
         | IdentityError::Random
+        | IdentityError::ShutDown
         | IdentityError::Canonical(_)
         | IdentityError::CodeRejected
         | IdentityError::PairingBusy => unavailable(error, None),
