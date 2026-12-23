@@ -18,7 +18,7 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Unsealable, Work, Workspaces,
 };
 use byok_device::home::{Access, DeviceRoot, HomeWriter};
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
@@ -279,7 +279,7 @@ struct World {
 }
 
 fn declined(reason: impl ToString) -> Declined {
-    Declined {
+    Declined::Unable {
         reason: reason.to_string(),
         retryable: false,
     }
@@ -373,7 +373,12 @@ fn from_device(attempt: &AttemptId, payload: impl Into<Payload>) -> String {
 }
 
 impl Outbox for World {
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         let attempt = &execution.offer().attempt;
         let Phase::Ending(ending) = execution.phase() else {
             panic!("{execution:?}")
@@ -398,7 +403,7 @@ impl Outbox for World {
                     prepared_observation: None,
                     evidence,
                 });
-                from_device(attempt, complete)
+                Ok(from_device(attempt, complete))
             }
             other => panic!("{other:?}"),
         }
