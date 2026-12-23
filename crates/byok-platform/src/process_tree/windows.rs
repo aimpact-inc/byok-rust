@@ -56,6 +56,10 @@ impl Trees {
 pub(super) struct Tree(Job);
 
 impl Tree {
+    pub(super) fn is_gone(&self, root: &mut Child) -> bool {
+        matches!(self.0.running(), Ok(0)) && matches!(root.try_wait(), Ok(Some(_)))
+    }
+
     pub(super) fn end(&mut self, root: &mut Child, deadline: Instant) -> Result<(), NotProven> {
         let unknown = |error: io::Error| NotProven(error.to_string());
         loop {

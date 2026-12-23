@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "fake_pi.rs"]
+mod fake_pi;
 #[path = "mod.rs"]
 mod stage;
 
@@ -21,8 +23,17 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 fn main() -> ExitCode {
-    if std::env::args_os().len() > 1 {
-        agent();
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        // What a tool of a real agent leaves behind.
+        Some(role) if role == "detached" => {
+            Stage(args.next().unwrap().into()).appear("detached");
+            std::thread::sleep(LONG * 4);
+            return ExitCode::SUCCESS;
+        }
+        Some(flag) if flag == "--mode" => return fake_pi::run(args),
+        Some(_) => agent(),
+        None => {}
     }
     if let Ok(way) = std::env::var(BREAK) {
         tokio::runtime::Builder::new_current_thread()
@@ -169,7 +180,7 @@ impl Control for ScriptedControl {
     }
 }
 
-/// A worker that is broken in one way. All but one of them can open a session.
+/// A worker that is broken in one way. All but two of them can open a session.
 async fn break_protocol(way: &str) {
     let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
     if way == "build" {
@@ -180,12 +191,17 @@ async fn break_protocol(way: &str) {
         .await
         .unwrap();
     let _: Hello = pipe::read(&mut stdin).await.unwrap().unwrap();
-    for frame in [
-        ToDevice::Runtimes(vec![stage::descriptor()]),
-        ToDevice::Opened(SessionRef("broken".into())),
-    ] {
-        pipe::write(&mut stdout, &frame).await.unwrap();
+    let runtimes = ToDevice::Runtimes(vec![stage::descriptor()]);
+    pipe::write(&mut stdout, &runtimes).await.unwrap();
+    if way == "silent" {
+        if let Some(ToWorker::Launch(_)) = pipe::read(&mut stdin).await.unwrap() {
+            stage().appear("worker");
+            std::future::pending::<()>().await;
+        }
+        return;
     }
+    let opened = ToDevice::Opened(SessionRef("broken".into()));
+    pipe::write(&mut stdout, &opened).await.unwrap();
     while let Some(frame) = pipe::read(&mut stdin).await.unwrap() {
         if let ToWorker::Call { .. } = frame {
             let bytes = match way {

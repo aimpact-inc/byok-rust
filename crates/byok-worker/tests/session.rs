@@ -10,14 +10,12 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, OpenError, ProviderKey, Runtime, Session, ToolCall,
-    ToolGate, TurnEnd, Verdict, open,
+    ControlError, Event, Evidence, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
+    Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -86,42 +84,73 @@ async fn a_worker_process_passes_the_checks_of_a_driver() {
     stage.assert_gone();
 }
 
-// --- The key ------------------------------------------------------------------------------------
+/// The scripted agent gets the environment of its worker.
+#[tokio::test]
+async fn a_worker_gets_the_environment_of_the_launch_but_no_settings_of_its_library() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert("OAR_CODEX_BIN".into(), "other".into());
+    launch.env.insert("USER_SETTING".into(), "kept".into());
+    let scratch = launch.scratch.clone();
+    session(&stage, launch).await.control.close().await.unwrap();
+    let env = fs::read_to_string(stage.path("worker.env")).unwrap();
+    assert!(
+        env.contains("USER_SETTING") && !env.contains("OAR_"),
+        "{env}"
+    );
+    assert!(env.contains(&format!("\"TMPDIR\"={scratch:?}")), "{env}");
+}
 
-/// Names every file below the stage that holds the marker.
-fn leaks(stage: &Stage) -> Vec<String> {
-    fn search(root: &Path, directory: &Path, found: &mut Vec<String>) {
-        for entry in fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-            assert!(!name.contains(MARKER), "{name}");
-            // Empty, and Windows lets nobody read a file that is locked.
-            if ["worker", "agent"].contains(&name) {
-                continue;
-            }
-            if path.is_dir() {
-                search(root, &path, found);
-                continue;
-            }
-            let bytes = match fs::read(&path) {
-                // An owner replaces and removes its records at any time.
-                Err(error)
-                    if error.kind() == ErrorKind::NotFound && directory == root.join("records") =>
-                {
-                    continue;
-                }
-                bytes => bytes.unwrap(),
+/// The program that ships, without any agent on the machine.
+#[tokio::test]
+async fn an_agent_that_cannot_run_is_not_available() {
+    let (_directory, stage) = stage();
+    let workers = Workers::open(
+        env!("CARGO_BIN_EXE_byok-worker").into(),
+        &stage.path("records"),
+    );
+    let mut launch = stage.launch();
+    for name in ["HOME", "USERPROFILE"] {
+        launch.env.insert(name.into(), stage.path("tmp").into());
+    }
+    let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
+    assert_eq!(runtimes.len(), 3);
+    for runtime in &runtimes {
+        let descriptor = runtime.descriptor();
+        launch.provider = descriptor.provider.then(|| Provider {
+            protocol: Protocol::AnthropicMessages,
+            vendor: None,
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+            context_tokens: 2,
+            output_tokens: 1,
+            cache_retention: None,
+        });
+        for (executable, reason) in [
+            (None, "names no absolute executable"),
+            (Some(stage.path("nothing")), "does not exist"),
+            // Some other program.
+            (std::env::current_exe().ok(), descriptor.id.as_str()),
+        ] {
+            let launch = Launch {
+                executable,
+                ..launch.clone()
             };
-            if String::from_utf8_lossy(&bytes).contains(MARKER) {
-                found.push(name.replace('\\', "/"));
-            }
+            // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
+            // also be a pi that does not like its configuration.
+            let unknown = descriptor.provider && reason == descriptor.id.as_str();
+            let refused = open(runtime, launch).await.unwrap_err();
+            let (OpenError::Unavailable(why) | OpenError::Failed(why)) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains(reason), "{refused}");
+            let failed = matches!(&refused, OpenError::Failed(_));
+            assert_eq!(failed, unknown, "{refused}");
         }
     }
-    let mut found = Vec::new();
-    search(&stage.0, &stage.0, &mut found);
-    found.sort();
-    found
 }
+
+// --- The key ------------------------------------------------------------------------------------
 
 /// The agent writes the key down backwards, so that the search does not find it.
 fn assert_agent_has_the_key(stage: &Stage) {
@@ -151,7 +180,7 @@ async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, 
         let seen = fs::read_to_string(stage.path(&format!("{actor}.env"))).unwrap();
         assert_eq!(seen, env.join("\n"), "{actor}");
     }
-    let mut early = leaks(&stage);
+    let mut early = stage.files_with(MARKER);
 
     let mut stderr = Vec::new();
     drop(worker.stdin);
@@ -159,7 +188,7 @@ async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, 
     fs::write(stage.path("stderr"), &stderr).unwrap();
     assert!(!stderr.is_empty());
     stage.until_gone();
-    early.extend(leaks(&stage));
+    early.extend(stage.files_with(MARKER));
     early.sort();
     early.dedup();
     (early, stage, directory)
@@ -199,11 +228,11 @@ async fn a_device_does_not_leak_the_key() {
     let Session { control, .. } = session(&stage, launch).await;
     assert_agent_has_the_key(&stage);
     assert!(!format!("{control:?}").contains(MARKER));
-    assert_eq!(leaks(&stage), Vec::<String>::new());
+    assert_eq!(stage.files_with(MARKER), Vec::<String>::new());
     let args = fs::read_to_string(stage.path("worker.args")).unwrap();
     assert_eq!(args, format!("{:?}", [PROGRAM]));
     control.close().await.unwrap();
-    assert_eq!(leaks(&stage), Vec::<String>::new());
+    assert_eq!(stage.files_with(MARKER), Vec::<String>::new());
 }
 
 // --- A session that breaks ----------------------------------------------------------------------
@@ -218,6 +247,39 @@ async fn a_worker_of_another_build_is_refused() {
         matches!(&refused, OpenError::Failed(reason) if reason.contains("another build")),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn a_worker_that_never_opens_its_session_is_given_up_and_ended() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(BREAK.into(), "silent".into());
+    let runtime = timeout(LONG * 2, runtime(&stage, &launch)).await;
+    let runtime = runtime
+        .expect("the worker did not describe itself")
+        .unwrap();
+    let opening = tokio::spawn(async move { open(&runtime, launch).await });
+    let deadline = Instant::now() + LONG;
+    while !stage.is_up("worker") {
+        assert!(Instant::now() < deadline, "the worker got no launch");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!opening.is_finished() && !stage.is_dead("worker"));
+    // Moved by hand: on Windows a thread waits for the pipe, and a paused clock stands still then.
+    // The end of the worker takes real time.
+    tokio::time::pause();
+    tokio::time::advance(LONG * 2).await;
+    tokio::time::resume();
+    let refused = timeout(LONG, opening).await.expect("no limit");
+    let refused = refused.unwrap().unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::Failed(reason) if reason.contains("in time")),
+        "{refused}"
+    );
+    if cfg!(windows) {
+        stage.until("the worker is gone", || stage.is_dead("worker"));
+    }
+    assert!(stage.is_dead("worker"));
 }
 
 #[tokio::test]
@@ -518,14 +580,16 @@ impl RawWorker {
             records: stage.path("records").into(),
             cwd: stage.path("workspace").into(),
             scratch: stage.path("scratch").into(),
+            state: stage.path("state").into(),
             executable: None,
             model: None,
+            provider: None,
             resume: None,
             mcp_servers: Vec::new(),
             tool_gate,
             provider_key,
         };
-        self.write(&ToWorker::Launch(launch)).await;
+        self.write(&ToWorker::Launch(Box::new(launch))).await;
         if provider_key {
             let key = ToWorker::Key(ProviderKey::new(MARKER.into()));
             assert!(!format!("{key:?}").contains(MARKER));

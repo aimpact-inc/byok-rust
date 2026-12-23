@@ -4,17 +4,19 @@
 //! TypeScript `isSealedTaskPlainOutput` (`SEALED_TASK_PLAIN_CODES`) is left to the Host and device.
 
 use super::common::{ContentHash, NonEmpty, UtcMilliseconds};
-use super::format::{base64url_length, is_digest, matches};
+use super::format::matches;
 use super::json::{Json, Object};
 use super::schema::{
     Check, Count, Fields, Int, List, PayloadError, Positive, Result, Rule, Wire, closed, member,
     put_member, record, text,
 };
+use crate::base64url::decoded_length;
+use crate::padding::{frame_length, padded_length};
+use crate::scalar::{is_base64url, is_digest};
 
 /// A longer padded frame travels as a blob.
-const INLINE_MAX_PADDED_LENGTH: i64 = 256 * 1024;
-const MAX_CONTENT_LENGTH: i64 = 2 * 1024 * 1024;
-const FRAME_HEADER: i64 = 4;
+pub(crate) const INLINE_MAX_PADDED_BYTES: usize = 256 * 1024;
+const MAX_CONTENT_LENGTH: usize = 2 * 1024 * 1024;
 const AEAD_TAG: i64 = 16;
 
 closed! {
@@ -33,17 +35,14 @@ closed! {
 
 fn base64url(text: &str, bytes: usize) -> Result<(), Rule> {
     matches(
-        base64url_length(text) == Some(bytes),
+        decoded_length(text) == Some(bytes),
         "canonical unpadded base64url of the fixed length",
     )
 }
 
 /// The key identities are names, so their unused tail bits are not checked.
 fn key_name(text: &str, characters: usize) -> Result<(), Rule> {
-    let valid = text.len() == characters
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    let valid = text.len() == characters && is_base64url(text);
     matches(valid, "base64url characters of the fixed length")
 }
 
@@ -62,8 +61,11 @@ pub struct PaddedLength(Positive);
 impl PaddedLength {
     pub fn new(value: i64) -> Result<Self, PayloadError> {
         let length = Positive::new(value)?;
-        let legal = (256..=padded_length(FRAME_HEADER + MAX_CONTENT_LENGTH)).contains(&value)
-            && padded_length(value) == value;
+        let frame = u64::try_from(value).ok();
+        let longest =
+            frame_length(MAX_CONTENT_LENGTH).and_then(|length| u64::try_from(length).ok());
+        let legal =
+            frame >= Some(256) && frame <= longest && frame.and_then(padded_length) == frame;
         matches(legal, "a legal padded frame length")?;
         Ok(Self(length))
     }
@@ -81,17 +83,6 @@ impl Wire for PaddedLength {
     fn write(&self) -> Json {
         self.0.write()
     }
-}
-
-/// The next multiple of 256 up to 16 KiB, and Padmé above.
-fn padded_length(frame: i64) -> i64 {
-    let step = if frame <= 16 * 1024 {
-        256
-    } else {
-        let exponent = frame.ilog2();
-        1 << (exponent - (exponent.ilog2() + 1))
-    };
-    (frame + step - 1) / step * step
 }
 
 record! {
@@ -168,7 +159,7 @@ impl Check for SealedFields {
     fn check(&self) -> Result<(), PayloadError> {
         let padded = self.padded_length.get();
         let expected = padded + AEAD_TAG;
-        let inline = padded <= INLINE_MAX_PADDED_LENGTH;
+        let inline = padded <= INLINE_MAX_PADDED_BYTES as i64;
         match &self.ciphertext {
             Ciphertext::Inline(_) if !inline => Err(error(
                 "ciphertextRef",
@@ -178,7 +169,7 @@ impl Check for SealedFields {
                 Err(error("ciphertext", "is required up to 262144 padded bytes"))
             }
             Ciphertext::Inline(text)
-                if base64url_length(text).and_then(|length| i64::try_from(length).ok())
+                if decoded_length(text).and_then(|length| i64::try_from(length).ok())
                     != Some(expected) =>
             {
                 Err(error(
@@ -272,6 +263,11 @@ impl SealedCategories {
             return Err(Rule::Relation("needs `task-output` with `memory-projection`").into());
         }
         List::new(categories).map(Self)
+    }
+
+    /// In canonical order.
+    pub fn as_slice(&self) -> &[SealedCategory] {
+        &self.0
     }
 
     pub fn contains(&self, category: SealedCategory) -> bool {

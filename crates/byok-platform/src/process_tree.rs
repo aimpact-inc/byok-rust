@@ -184,6 +184,13 @@ impl OwnedTree {
         self.child.try_wait()
     }
 
+    /// Whether nothing of the tree runs any more, with the proof that [`Self::end`] gives. This
+    /// kills nothing. `false` can also mean that the proof is missing.
+    pub fn is_gone(&mut self) -> bool {
+        self.ended = self.ended || self.tree.is_gone(&mut self.child);
+        self.ended
+    }
+
     /// Kills the tree without asking.
     ///
     /// `Ok` means on Windows that every process of the tree is gone, and on Linux and macOS that

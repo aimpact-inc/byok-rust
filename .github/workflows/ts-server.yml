@@ -1,0 +1,27 @@
+name: TypeScript server
+
+on: workflow_dispatch
+
+concurrency:
+  group: ts-server-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The device against the published `@byok-sdk/server`. It needs Node and the npm registry, which
+  # `cargo test` never does.
+  pairing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - run: crates/byok-device/tests/ts/run.sh

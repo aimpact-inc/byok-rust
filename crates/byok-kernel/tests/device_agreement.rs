@@ -167,7 +167,10 @@ impl World {
                 self.worker = Worker::Possible;
                 self.starting = true;
             }
-            Effect::StopWorker => self.stopping = true,
+            Effect::StopWorker => {
+                assert!(!self.stopping, "two stops run side by side");
+                self.stopping = true;
+            }
             Effect::ReleaseWorkspace => {
                 assert_ne!(self.worker, Worker::Possible, "the worker may still run");
                 self.locked = false;
@@ -177,7 +180,7 @@ impl World {
             | Effect::TellHost { .. }
             | Effect::Answer { .. }
             | Effect::Steer
-            | Effect::RefuseSteer => panic!("{effect:?} was not asked for"),
+            | Effect::RefuseSteer(_) => panic!("{effect:?} was not asked for"),
         }
     }
 
@@ -185,7 +188,16 @@ impl World {
     fn deliver(&self, position: usize) -> (Self, Option<Answer>) {
         let mut world = self.clone();
         let message = world.outbox[position].clone();
-        let command = message.clone().command(installation());
+        let mut command = message.clone().command(installation());
+        // A decline has no executor on the wire.
+        if let attempt::Command::Settle {
+            executor,
+            report: Report::Declined { .. },
+            ..
+        } = &mut command
+        {
+            *executor = None;
+        }
         let decided = world.attempt.decide(command);
         if let Ok(attempt::Decision::Commit { next, .. }) = &decided {
             world.attempt = next.clone();
@@ -211,10 +223,7 @@ impl World {
             }
             Message::Settle { .. }
                 if (self.overtaken || position > 0)
-                    && matches!(
-                        decided,
-                        Err(attempt::Refusal::NotClaimed | attempt::Refusal::NotStarted)
-                    ) =>
+                    && matches!(decided, Err(attempt::Refusal::NotClaimed)) =>
             {
                 Some(Answer::ReportTooEarly)
             }
@@ -292,7 +301,7 @@ impl World {
                     reason: "refused".into(),
                 },
                 Answer::Report => Input::ReportAnswered,
-                Answer::ReportTooEarly => Input::Recover,
+                Answer::ReportTooEarly => Input::ReportTooEarly,
             }));
         }
         let fail = || Input::Fail {
