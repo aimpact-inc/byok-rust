@@ -8,7 +8,9 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work, Workspaces};
+use byok_device::executions::{
+    Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+};
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
@@ -59,6 +61,7 @@ fn tenant() -> TenantId {
 fn note(stage: &Stage, file: &str, line: &str) {
     let path = stage.path(file);
     let mut file = OpenOptions::new().create(true).append(true).open(path);
+    // In one write: a kill between the line and its end would join it to the next one.
     let line = format!("{line}\n");
     file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
 }
@@ -146,10 +149,15 @@ impl Workspaces for Checked {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        format!("{now} {:?} {text:?}", execution.report().unwrap())
+        Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -225,6 +233,9 @@ impl Device {
     }
 
     async fn play(mut self, prompt: &str) {
+        let before = self.world.journal.load(&attempt()).await.unwrap();
+        // Then the last device had it, and its locks died with it.
+        let nothing_held = before.is_some_and(|entry| entry.execution.has_ended());
         self.submit(prompt).await;
         loop {
             tokio::select! {
@@ -234,7 +245,8 @@ impl Device {
                         self.world.stored().await.execution.phase(),
                         Phase::Ended { .. }
                     );
-                    if ended && !notes(&self.world.stage, "released").is_empty() {
+                    let released = !notes(&self.world.stage, "released").is_empty();
+                    if ended && (released || nothing_held) {
                         return;
                     }
                 }
@@ -378,6 +390,10 @@ impl Journal for Stopping {
         self.journal.commit(entry).await?;
         self.stop.at(&format!("{write} after"), writing).await;
         Ok(())
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.journal.remove(attempts).await
     }
 }
 
