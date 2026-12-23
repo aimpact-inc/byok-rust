@@ -8,8 +8,7 @@
 //! A blob belongs to a tenant. The same bytes in two tenants are two blobs, so that no tenant can
 //! find out what another one has.
 //!
-//! Nothing here removes a blob. A cleanup has to know which open runs still name it, and must not
-//! take one between its upload and the commit that names it.
+//! Nothing here knows what names a blob. [`crate::blob_rows`] does, and removes what nothing names.
 
 use async_trait::async_trait;
 use byok_kernel::TenantId;
@@ -109,6 +108,17 @@ pub trait BlobStore: Send + Sync {
         size: u64,
     ) -> Result<Box<dyn Stage>, BlobError>;
 
+    /// Which copy of the bytes is here.
+    async fn version(&self, tenant: &TenantId, id: BlobId) -> Result<Option<Version>, BlobError>;
+
+    /// Removes this copy durably. One that was committed since then stays.
+    async fn remove(
+        &self,
+        tenant: &TenantId,
+        id: BlobId,
+        version: Version,
+    ) -> Result<(), BlobError>;
+
     /// The size of a blob that was committed.
     async fn size(&self, tenant: &TenantId, id: BlobId) -> Result<Option<u64>, BlobError>;
 
@@ -132,6 +142,10 @@ pub trait Stage: Send {
     /// damaged.
     async fn commit(self: Box<Self>, checked: Checked) -> Result<(), BlobError>;
 }
+
+/// Every commit of an upload makes a new one, also when the bytes are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version(pub u64);
 
 /// The staged bytes have the declared size and digest.
 #[derive(Debug)]

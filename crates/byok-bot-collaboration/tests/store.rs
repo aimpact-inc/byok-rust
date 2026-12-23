@@ -12,13 +12,16 @@ use byok_bot_collaboration::store::{
     Request, Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
-use byok_host::runs::{self, Added, Alone, Followed, Follower, Runs, Work as NewRun};
+use byok_host::runs::{self, Added, Alone, Followed, Follower, Runs, UnknownBlob, Work as NewRun};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
 use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
+use byok_store::blobs::{BlobId, BlobStore as _, Limits as Room};
 use byok_store::runs::{RowChange, RowCheck, RunError, RunStore, Step, write_rows};
 use byok_store::testing::{self, Meter, Work, dump};
-use byok_store::{Applied, AttemptStore, Mail as Letter, SqliteStore, StoreError};
+use byok_store::{
+    Applied, AttemptStore, FileBlobs, Mail as Letter, SqliteStore, StoreError, blob_rows,
+};
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
@@ -1553,4 +1556,73 @@ async fn a_result_cannot_ask_under_a_name_that_is_in_use() {
     let taken = act(&bots, ask("t2.1", "s", vec![action("c1")]), 1).await;
     assert!(matches!(taken, Err(Error::IdTaken)), "{taken:?}");
     assert_eq!(dump(&path), before);
+}
+
+#[tokio::test]
+async fn a_stored_message_keeps_its_images() {
+    let dir = TempDir::new().unwrap();
+    let (store, bots) = open(&dir.path().join(FILE)).await;
+    let room = Room {
+        blob: 1 << 20,
+        tenant: 1 << 20,
+        uploads: 1,
+    };
+    let blobs = FileBlobs::open(&dir.path().join("blobs"), room).unwrap();
+    for image in [b"one", b"two", b"not"] {
+        blob_rows::put(&*store, &blobs, &tenant(), image, 5)
+            .await
+            .unwrap();
+    }
+    let id = |image: &[u8]| BlobId::of(image).to_string();
+    let shows = |new: &str, images: Vec<String>| {
+        let mut send = send("main", new);
+        if let Intent::Send { message, .. } = &mut send {
+            message.images = images;
+        }
+        send
+    };
+    act(&bots, create(), 0).await.unwrap();
+    for (number, unknown) in [id(b"else"), "image-1".into()].into_iter().enumerate() {
+        let send = shows(&format!("bad{number}"), vec![unknown.clone()]);
+        let refused = call(&bots, None, send, 0).await;
+        assert!(matches!(refused, Err(Error::Blob(UnknownBlob(image))) if image == unknown));
+    }
+    let first = shows("t1", vec![id(b"one"), id(b"one")]);
+    call(&bots, None, first, 0).await.unwrap();
+    let start = Do::Start(start("main", "t1", "r1"));
+    act(&bots, start, 1).await.unwrap();
+    // The second of these joins the turn of the first.
+    for (new, images) in [
+        ("t2", vec![id(b"one")]),
+        ("t3", vec![id(b"one"), id(b"two")]),
+    ] {
+        call(&bots, None, shows(new, images), 2).await.unwrap();
+    }
+    assert_eq!(bots.turn(&tenant(), &turn("t3")).await.unwrap(), None);
+
+    call(&bots, None, opens("side"), 2).await.unwrap();
+    let quote = Intent::Forward {
+        thread: thread("side"),
+        new: turn("f1"),
+        what: PassOn::Message {
+            turn: turn("t1"),
+            id: "t1".into(),
+        },
+        note: None,
+    };
+    call(&bots, None, quote, 2).await.unwrap();
+    let (tenant, one) = (tenant(), BlobId::of(b"one").hex());
+    let names = store.places(&tenant, "blob-uses", "blob", &one, None, 9);
+    let turns = names.await.unwrap().into_iter().map(|(_, key)| key);
+    let turns: Vec<String> = turns
+        .filter_map(|key| Some(key.split('/').nth(1)?.to_owned()))
+        .collect();
+    assert_eq!(turns, ["f1", "t1", "t2"]);
+
+    let page = blob_rows::clean(&*store, &blobs, 5, None, 9).await;
+    assert!(page.unwrap().failed.is_empty());
+    for (image, stays) in [(b"one", true), (b"two", true), (b"not", false)] {
+        let size = blobs.size(&tenant, BlobId::of(image)).await.unwrap();
+        assert_eq!(size.is_some(), stays, "{image:?}");
+    }
 }
