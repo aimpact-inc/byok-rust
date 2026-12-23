@@ -3,10 +3,9 @@
 mod stage;
 mod tool_stage;
 
-use async_trait::async_trait;
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{McpServer, ProviderKey, ToolCall, ToolGate, Verdict};
-use byok_worker::tools::{Answer, ScopeRoot, Tools, definitions};
+use byok_runtime::{FileRoot, McpServer, ProviderKey};
+use byok_worker::tools::{Answer, Tools, definitions};
 use serde_json::{Value, json};
 use stage::Stage;
 use std::fs;
@@ -25,16 +24,6 @@ struct Scene {
     _directory: tempfile::TempDir,
 }
 
-#[derive(Debug)]
-struct Asked;
-
-#[async_trait]
-impl ToolGate for Asked {
-    async fn authorize(&self, _call: &ToolCall) -> Verdict {
-        Verdict::Allow
-    }
-}
-
 fn scene() -> Scene {
     scene_with(None)
 }
@@ -49,15 +38,11 @@ fn scene_with(scope: Option<&[(&str, bool)]>) -> Scene {
     let root = |(path, writable): &(&str, bool)| {
         let (path, writable) = (stage.path(path), *writable);
         fs::create_dir_all(&path).unwrap();
-        ScopeRoot { path, writable }
+        FileRoot { path, writable }
     };
-    let scope: Option<Vec<_>> = scope.map(|roots| roots.iter().map(root).collect());
+    launch.file_scope = scope.map(|roots| roots.iter().map(root).collect());
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-    if scope.is_some() {
-        assert!(Tools::open(&launch, trees.clone(), scope.clone()).is_err());
-        launch.tool_gate = Some(Arc::new(Asked));
-    }
-    let tools = Tools::open(&launch, trees, scope).unwrap();
+    let tools = Tools::open(&launch, trees).unwrap();
     Scene {
         stage,
         tools: Arc::new(tools),
@@ -205,7 +190,7 @@ async fn every_answer_is_the_one_of_pi() {
         launch.env.insert("HOME".into(), place.clone().into());
         launch.env.insert("LC_ALL".into(), "C".into());
         let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-        let tools = Tools::open(&launch, trees, None).unwrap();
+        let tools = Tools::open(&launch, trees).unwrap();
         let mut arguments = case["arguments"].clone();
         if let Some(Value::String(path)) = arguments.get_mut("path") {
             *path = path.replace("{stage}", &place);
@@ -238,7 +223,7 @@ async fn every_answer_is_the_one_of_pi() {
             found["next"] = json!([answer.failed, answer.text]);
             expected["next"] = json!([next["failed"], next["text"]]);
         }
-        tools.close().await.unwrap();
+        tools.close(stage::LONG).await.unwrap();
         if found != expected {
             let arguments = &case["arguments"];
             different.push(format!(
@@ -560,7 +545,7 @@ async fn a_command_gets_the_environment_of_the_launch_without_a_key() {
         launch.env.insert(name.into(), value.into());
     }
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-    let tools = Tools::open(&launch, trees, None).unwrap();
+    let tools = Tools::open(&launch, trees).unwrap();
     let arguments = json!({ "command": run_actor("starter") });
     let answer = tools.call("bash", arguments, pending()).await;
     assert!(!answer.failed, "{}", answer.text);
@@ -594,7 +579,7 @@ async fn a_server_that_a_command_leaves_behind_answers_the_next_one_until_the_en
     assert!(text.contains("the server says hello"), "{text}");
     assert!(!scene.stage.is_dead("server"));
 
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["server"]);
 }
 
@@ -623,7 +608,7 @@ async fn only_so_many_commands_leave_processes_behind() {
         let trees = paths.filter(|path| path.extension() == Some("tree".as_ref()));
         assert_eq!(trees.count(), 32);
     }
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,7 +678,7 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["parent", "child"]);
 }
 
@@ -701,8 +686,10 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
 async fn closing_ends_every_command_and_refuses_the_next_call() {
     let scene = scene();
     let call = scene.start(pending(), None);
+    // Without the time for it there is no proof, but the end goes on.
+    scene.tools.close(Duration::ZERO).await.unwrap_err();
     let start = Instant::now();
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["parent", "child"]);
     assert!(start.elapsed() < Duration::from_secs(60));
     assert!(call.await.unwrap().failed);
@@ -710,7 +697,7 @@ async fn closing_ends_every_command_and_refuses_the_next_call() {
         .failed("write", json!({ "path": "note", "content": "late" }))
         .await;
     assert!(text == "Operation aborted" && !scene.path("note").exists());
-    scene.tools.close().await.unwrap();
+    scene.tools.close(stage::LONG).await.unwrap();
 }
 
 #[test]

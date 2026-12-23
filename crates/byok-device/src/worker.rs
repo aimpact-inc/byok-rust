@@ -7,7 +7,9 @@
 use crate::restart::{Restart, RestartNeeded};
 use async_trait::async_trait;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
-use byok_runtime::pipe::{self, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker};
+use byok_runtime::pipe::{
+    self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
+};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
     Session, SessionRef, StillRunning, ToolGate, TurnEnd, Verdict,
@@ -33,8 +35,6 @@ const FRAMES: usize = 16;
 const HELLO_WITHIN: Duration = Duration::from_secs(180);
 /// The worker starts its agent in this time, which can be a new program too.
 const OPEN_WITHIN: Duration = Duration::from_secs(180);
-/// How long a worker may take to end its session by itself.
-const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 const END_WITHIN: Duration = Duration::from_secs(10);
 
 /// Starts the worker program.
@@ -300,6 +300,7 @@ impl Runtime for WorkerRuntime {
             provider_key,
             mcp_servers,
             tool_gate,
+            file_scope,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -320,6 +321,7 @@ impl Runtime for WorkerRuntime {
             resume,
             mcp_servers,
             tool_gate: tool_gate.is_some(),
+            file_scope,
             provider_key: provider_key.is_some(),
         };
         let opened = tokio::select! {

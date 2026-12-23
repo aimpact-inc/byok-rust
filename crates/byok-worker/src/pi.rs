@@ -1,8 +1,9 @@
 //! Drives pi-runtime, a program of its own, over the JSON lines of its host profile.
 //!
-//! pi only runs the loop around the model. It has no tools: it asks this process to run a tool of
-//! the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It reads nothing but the
-//! file that this module writes for it, and keeps the session in [`Launch::state`].
+//! pi only runs the loop around the model. It has no tools: it asks this process to run one of
+//! [`crate::tools`] or of the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It
+//! reads nothing but the file that this module writes for it, and keeps the session in
+//! [`Launch::state`].
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
 //! always has the model, the tools and the instructions that it began with, see [`pinned`].
@@ -14,12 +15,13 @@ mod session;
 mod tools;
 
 use crate::Driver;
+use crate::tools::Tools;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Launch, OpenError, Provider, Runtime, Session,
-    SessionRef, StillRunning,
+    SessionRef, StillRunning, pipe,
 };
 use serde_json::{Value, json};
 use session::Link;
@@ -32,13 +34,19 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
-use tools::HostTools;
+use tools::{HostTools, PiTools};
 use uuid::Uuid;
 
-/// How long pi may take to end by itself. With [`END_WITHIN`] it is shorter than the device waits
-/// for this process.
+/// How long pi may take to end by itself.
 const EXIT_WITHIN: Duration = Duration::from_secs(2);
-const END_WITHIN: Duration = Duration::from_secs(2);
+const END_WITHIN: Duration = Duration::from_millis(1500);
+/// How long a session may take to end, with pi and every tool. The rest of the time that the device
+/// waits is for the end of this process.
+const CLOSE_WITHIN: Duration = Duration::from_secs(4);
+const _: () = {
+    assert!(EXIT_WITHIN.as_millis() + END_WITHIN.as_millis() < CLOSE_WITHIN.as_millis());
+    assert!(CLOSE_WITHIN.as_millis() < pipe::CLOSE_WITHIN.as_millis());
+};
 /// How much of the end of stderr tells why pi did not start.
 const REASON_BYTES: usize = 1024;
 
@@ -68,6 +76,7 @@ fn descriptor() -> Descriptor {
         // pi passes on any word, also to a service that ignores it, so nobody could tell.
         effort: false,
         instructions: true,
+        file_scope: true,
         provider: true,
     }
 }
@@ -192,21 +201,23 @@ impl Runtime for Pi {
         let provider = launch.provider.clone();
         let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
         let config = service::config(&provider)?;
-        let tools = HostTools::connect(&launch.mcp_servers).await;
-        let tools = tools.map_err(OpenError::Failed)?;
+        let host = HostTools::connect(&launch.mcp_servers).await;
+        let host = host.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
-        let definitions = tools.definitions();
         let spawned = spawn_blocking(move || {
+            let built_in = Tools::open(&start, trees.clone());
+            let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
+            let tools = PiTools { built_in, host };
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(&start, &directory, &provider, definitions)?;
+            let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
             let root = root(&start, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),
                 SpawnError::Own(_) => failed(error),
             })?;
-            Ok::<_, OpenError>((session, definitions, tree, pipes))
+            Ok::<_, OpenError>((session, tools, definitions, tree, pipes))
         });
-        let (session, definitions, tree, pipes) = spawned.await.map_err(failed)??;
+        let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
         let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
         match connected {
@@ -257,7 +268,7 @@ async fn connect(
     pipes: Pipes,
     session: &SessionRef,
     launch: Launch,
-    tools: HostTools,
+    tools: PiTools,
     definitions: Value,
 ) -> (Connected, JoinHandle<String>) {
     let Pipes {
@@ -357,12 +368,19 @@ impl Control for PiControl {
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
-        self.link.close().await;
-        let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-        self.tree.end().await?;
-        // What pi wrote last is still in the pipe.
-        let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-        self.link.finish("the session is closed");
-        Ok(())
+        self.link.close();
+        let pi = async {
+            let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
+            self.tree.end().await?;
+            // What pi wrote last is still in the pipe. Whoever holds that open still runs.
+            self.link.ended().await;
+            Ok(())
+        };
+        let both = async {
+            let (pi, tools) = tokio::join!(pi, self.link.end_tools(CLOSE_WITHIN));
+            pi.and(tools)
+        };
+        let ended = timeout(CLOSE_WITHIN, both).await;
+        ended.unwrap_or_else(|_| Err(StillRunning("the session did not end in time".into())))
     }
 }
