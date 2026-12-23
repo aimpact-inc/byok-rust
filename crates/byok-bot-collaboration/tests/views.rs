@@ -10,7 +10,7 @@ mod support;
 
 use byok_bot_collaboration::routine::New;
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{Call, Error, Intent, Request};
+use byok_bot_collaboration::store::{Bots, Call, Error, Intent, Request};
 use byok_bot_collaboration::turns::Said;
 use byok_bot_collaboration::views::{
     Known, Listed, Located, Page, TurnView, Views, WORDS_MAX, Which,
@@ -238,9 +238,10 @@ async fn wants_a_thread(stage: &mut Stage, name: &str) {
         request: "It is time.".into(),
         authority: Authority::Owner,
     };
-    let (host, tenant) = (stage.host(), tenant());
+    // The Host does this itself.
+    let bots = Bots::new(stage.host().runs().clone());
     let call = Call::of_host(intent);
-    let done = host.bots().execute(&tenant, &call, stage.now()).await;
+    let done = bots.execute(&tenant(), &call, stage.now()).await;
     done.unwrap();
     let work = stage.work().await.remove(0);
     stage.claim(&work).await;
