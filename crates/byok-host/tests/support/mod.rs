@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
     AddressKey, Answer, App, Environment, Failure, IssuedCode, Live, Login, Owner, Results,
-    Settings,
+    Settings, Usage,
 };
 use byok_host::runs::{Refused, Runs, Work};
 use byok_kernel::attempt::Outcome;
@@ -255,6 +255,7 @@ impl Host {
             results: contents.clone(),
             address_key: AddressKey::new([7; 32]),
             live: Live::default(),
+            usage: Usage::default(),
             login: Arc::new(Sessions),
             environment,
             settings,
