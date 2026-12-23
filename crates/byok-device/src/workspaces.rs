@@ -80,7 +80,9 @@ impl fmt::Debug for AgentWorkspaces {
 #[derive(Debug)]
 struct Held {
     agent: AgentId,
-    ending: bool,
+    /// `None` until somebody says it. After `false` the home can still become free, but nobody waits
+    /// for it any more.
+    ending: Option<bool>,
     home: HomeWriter,
     place: Place,
 }
@@ -97,7 +99,7 @@ impl Held {
                 };
                 Ok(Self {
                     agent,
-                    ending: false,
+                    ending: None,
                     home,
                     place,
                 })
@@ -137,7 +139,7 @@ impl AgentWorkspaces {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let ending = |held: &Held| held.ending && held.agent == *agent;
+            let ending = |held: &Held| held.ending == Some(true) && held.agent == *agent;
             let soon_free = self.held().values().any(ending);
             let (homes, agent) = (self.homes.share(), agent.clone());
             let error = match spawn_blocking(move || Held::new(&homes, agent)).await {
@@ -187,9 +189,10 @@ impl Workspaces for AgentWorkspaces {
             held.release(&self.changed).await;
         }
     }
+
     fn expect_release(&self, attempt: &AttemptId, soon: bool) {
         if let Some(held) = self.held().get_mut(attempt) {
-            held.ending = soon;
+            held.ending = Some(soon && held.ending != Some(false));
         }
         self.changed.notify_waiters();
     }
