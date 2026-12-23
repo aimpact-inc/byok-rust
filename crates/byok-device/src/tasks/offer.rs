@@ -12,11 +12,12 @@ use byok_wire::v9::offer::{
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::{Envelope, Payload};
+use std::fmt;
 use std::time::Duration;
 
 /// A task that this device can take, as far as its offer says. Admission still has to find a
 /// runtime for the target.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Assignment {
     pub agent: AgentRef,
     pub instruction: String,
@@ -25,6 +26,18 @@ pub struct Assignment {
     pub target: ExecutionTarget,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
+}
+
+/// Without the instruction, which belongs to the user.
+impl fmt::Debug for Assignment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Assignment")
+            .field("agent", &self.agent)
+            .field("resume", &self.resume)
+            .field("target", &self.target)
+            .field("time_limit", &self.time_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Assignment {
@@ -162,7 +175,7 @@ fn never(code: DeclineCode, reason: impl Into<String>) -> Declined {
     })
 }
 
-fn missing(what: impl std::fmt::Display) -> Declined {
+fn missing(what: impl fmt::Display) -> Declined {
     let code = DeclineCode::OfferCapabilityMissing;
     never(code, format!("this device does not support {what}"))
 }

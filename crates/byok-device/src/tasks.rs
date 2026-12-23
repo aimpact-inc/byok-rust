@@ -16,6 +16,7 @@
 //! | A steer with images | `steer_unsupported` |
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
+//! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
 //! | `agent.home.projection`, `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
 //!
 //! What the Host says about a report:
@@ -23,7 +24,8 @@
 //! | Outcome | What follows |
 //! | --- | --- |
 //! | accepted, `state_conflict` | The report is answered: this one, or an outcome before it. |
-//! | `not_permitted` | It may have come before its claim. Claim and report go out again after a pause that doubles, [`MOST_TRIES`] times, and then after a restart. |
+//! | `not_permitted`, for a cancellation | The Host never took the claim. The same goes out without the executor, once. |
+//! | `not_permitted`, for another report | It may have come before its claim. Claim and report go out again after a pause that doubles, [`MOST_TRIES`] times, and then after a restart. |
 //! | Any other refusal | The Host will never take these bytes. A report that says no more than that takes their place, once. |
 //!
 //! A task that seals its output says nothing of the agent in plain: every message about it passes
@@ -841,6 +843,14 @@ impl Tasks {
         } else if message_type == MessageType::TaskCancel {
             // Only its reason can be wrong, and the work has to stop.
             self.executions.cancel(&attempt).await?;
+        } else if [MessageType::TaskApprove, MessageType::TaskReject].contains(&message_type) {
+            // The agent waits for it. Nobody can say that this was a yes.
+            let payload = json.as_ref().and_then(|json| member(json, "payload"));
+            let approval = payload.and_then(|payload| string(payload, "approvalId"));
+            if let Some(approval) = approval.filter(|approval| !approval.is_empty()) {
+                let verdict = Verdict::Deny { reason: trouble };
+                self.decided(&attempt, approval, verdict).await?;
+            }
         } else if message_type == MessageType::TaskSteer {
             let id = json.as_ref().and_then(|json| string(json, "id"));
             if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
@@ -880,13 +890,35 @@ impl Tasks {
         });
     }
 
+    /// The Host takes the executor of a cancelled task only when it has taken its claim. A
+    /// cancellation that was faster than the claim left the task without one, and the bytes of the
+    /// report were fixed before the claim had its answer.
+    fn never_claimed(&self, attempt: &AttemptId, refused: Cancelled) {
+        let (executor, evidence) = match refused {
+            Cancelled::Plain(it) => (it.executor, it.evidence),
+            Cancelled::Sealed(it) => (it.executor, it.evidence),
+        };
+        let task = attempt.as_str();
+        if executor.is_some() {
+            self.outbox
+                .post(task, cancelled(None, None, evidence.agent_ref));
+        } else {
+            self.outbox.say(format!(
+                "the Host does not permit the end of the cancelled task {task}"
+            ));
+        }
+    }
+
     fn report_answered(&self, attempt: AttemptId, message: &Envelope, answer: Answer) {
         match answer {
             Answer::Accepted | Answer::Rejected(RefusalReason::StateConflict) => {
                 lock(&self.early).remove(&attempt);
                 self.executions.report_answered(&attempt);
             }
-            Answer::Rejected(RefusalReason::NotPermitted) => self.too_early(attempt),
+            Answer::Rejected(RefusalReason::NotPermitted) => match message.typed() {
+                Ok(Payload::TaskCancelled(refused)) => self.never_claimed(&attempt, *refused),
+                _ => self.too_early(attempt),
+            },
             Answer::Rejected(
                 reason @ (RefusalReason::PayloadInvalid
                 | RefusalReason::LimitExceeded
