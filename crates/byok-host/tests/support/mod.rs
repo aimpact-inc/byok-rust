@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
-    AddressKey, Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
-    UnknownBlob, Work,
+    AddressKey, Answer, App, Environment, Failure, IssuedCode, Live, Login, Owner, Results,
+    Settings, UnknownBlob, Work,
 };
 use byok_kernel::attempt::Outcome;
 use byok_kernel::run::{Home, Phase, Retry};
@@ -23,7 +23,7 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body::Body as _;
 use serde_json::{Value, json};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tempfile::TempDir;
@@ -122,6 +122,20 @@ impl Login for Sessions {
             tenant: self::tenant(tenant.to_str().unwrap()),
             product: PRODUCT.into(),
         }))
+    }
+}
+
+/// A session that the user can leave.
+#[derive(Default)]
+pub struct Leaving {
+    pub left: AtomicBool,
+}
+
+#[async_trait]
+impl Login for Leaving {
+    async fn owner(&self, request: &Parts) -> Result<Option<Owner>, Failure> {
+        let owner = Sessions.owner(request).await?;
+        Ok(owner.filter(|_| !self.left.load(SeqCst)))
     }
 }
 
@@ -235,6 +249,7 @@ impl Host {
             results: contents.clone(),
             blobs: Arc::new(FileBlobs::open(&dir.path().join("blobs"), BLOBS).unwrap()),
             address_key: AddressKey::new([7; 32]),
+            live: Live::default(),
             login: Arc::new(Sessions),
             environment,
             settings,

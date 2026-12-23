@@ -12,8 +12,8 @@ use byok_runtime::testing::{Prompts, ScriptedRuntime};
 use byok_runtime::{Descriptor, Launch, Runtime};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -204,6 +204,19 @@ pub fn freeze(pid: &str) {
 fn run(program: &str, args: &[&str]) {
     let status = std::process::Command::new(program).args(args).status();
     assert!(status.unwrap().success());
+}
+
+/// Adds a line that survives a kill. One write, or a kill could leave a part of the line.
+pub fn note(stage: &Stage, file: &str, line: &str) {
+    let path = stage.path(file);
+    let mut file = OpenOptions::new().create(true).append(true).open(path);
+    let line = format!("{line}\n");
+    file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
+}
+
+pub fn notes(stage: &Stage, file: &str) -> Vec<String> {
+    let notes = fs::read_to_string(stage.path(file)).unwrap_or_default();
+    notes.lines().map(Into::into).collect()
 }
 
 pub fn descriptor() -> Descriptor {

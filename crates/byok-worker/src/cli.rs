@@ -1,7 +1,7 @@
 //! Drives the command line programs of Codex and Claude Code. No type of `oar` leaves this module.
 //!
 //! `oar` starts an agent with the environment of this process, and that is the environment that the
-//! device made for the agent. So the overlay of `oar` stays empty.
+//! device made for the agent. The overlay of `oar` only adds to it what the proxy must not see.
 //!
 //! `oar` also starts the processes itself. It ends what it can still find, but not a process that a
 //! tool of the agent detached, and it does not say so. Only the device can prove the end, through
@@ -25,7 +25,8 @@ use oar::{
     ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use turns::{Running, Turns};
 const EVENTS: usize = 64 * 1024;
 /// How much of the raw frames `oar` keeps.
 const RETAINED_BYTES: usize = 1024 * 1024;
+const LOOPBACK: &str = "127.0.0.1,localhost";
 /// Shorter than the device waits before it ends the process tree.
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
 /// How long the agent may take to begin a turn that a steer or an interrupt is for.
@@ -73,6 +75,9 @@ struct Agent {
     /// `oar` turns the approvals of an agent off when it is not told otherwise.
     native_permissions: Option<&'static str>,
     args: &'static [&'static str],
+    /// The arguments after which the agent runs every tool of these MCP servers without asking. The
+    /// device asks for those itself. What the user forbids stays forbidden.
+    allow_servers: fn(&[&str]) -> Vec<String>,
     /// See [`Turns`].
     names_inputs: bool,
     account: Account,
@@ -86,6 +91,9 @@ const CODEX: Agent = Agent {
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
     native_permissions: Some("inherit"),
     args: &[],
+    // Codex has a setting for this, but `oar` replaces every other setting of a server that it adds.
+    // So Codex asks for a tool that does not say of itself that it is harmless, and is refused.
+    allow_servers: |_| Vec::new(),
     names_inputs: false,
     account: Account::AppServer,
     reports_mcp: true,
@@ -99,6 +107,11 @@ const CLAUDE: Agent = Agent {
     // rules of the user do, and everything else is denied.
     native_permissions: None,
     args: &["--permission-mode", "default"],
+    allow_servers: |names| {
+        let servers = names.iter().map(|name| format!("mcp__{name}"));
+        let servers = servers.collect::<Vec<_>>().join(",");
+        vec![format!("--allowedTools={servers}")]
+    },
     names_inputs: true,
     account: Account::AuthStatus,
     reports_mcp: false,
@@ -193,12 +206,42 @@ impl Agent {
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
         let args = self.args.iter().chain(key_args.into_iter().flatten());
         options.launch_args = args.map(ToString::to_string).collect();
+        if !launch.mcp_servers.is_empty() {
+            let names = launch.mcp_servers.iter().map(|server| &*server.name);
+            let allowed = (self.allow_servers)(&names.collect::<Vec<_>>());
+            options.launch_args.extend(allowed);
+            let exempt = without_proxy(&launch.env);
+            options.env = NO_PROXY
+                .map(|name| (name.to_owned(), Some(exempt.clone())))
+                .into();
+        }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
             .map(|server| McpServer::http(server.name, server.url))
             .collect();
         options
     }
+}
+
+const NO_PROXY: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
+/// What the agent reaches without the proxy of the user: what the user has there, and this machine. A
+/// proxy would learn the addresses of the MCP servers.
+fn without_proxy(env: &BTreeMap<OsString, OsString>) -> String {
+    let mut hosts: Vec<&str> = Vec::new();
+    let users = NO_PROXY.iter().filter_map(|name| env.get(OsStr::new(name)));
+    let users = users.filter_map(|hosts| hosts.to_str());
+    for host in users.chain([LOOPBACK]).flat_map(|hosts| hosts.split(',')) {
+        let host = host.trim();
+        // For some programs it means every host only when it is alone.
+        if host == "*" {
+            return host.into();
+        }
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts.join(",")
 }
 
 #[derive(Debug)]
@@ -467,5 +510,26 @@ impl Control for CliControl {
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the agent did not end in time".into(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hosts_of_the_user_stay_without_a_proxy() {
+        for (own, expected) in [
+            (&[][..], LOOPBACK),
+            (&[("no_proxy", "")], LOOPBACK),
+            (
+                &[("no_proxy", ".corp, localhost"), ("NO_PROXY", "10.0.0.1")],
+                "10.0.0.1,.corp,localhost,127.0.0.1",
+            ),
+            (&[("NO_PROXY", "*")], "*"),
+        ] {
+            let env = own.iter().map(|(name, value)| (name.into(), value.into()));
+            assert_eq!(without_proxy(&env.collect()), expected);
+        }
     }
 }
