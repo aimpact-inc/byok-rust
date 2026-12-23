@@ -6,8 +6,8 @@
 
 use super::turn::{Ending, Failure, Quota, TurnEnd};
 use super::{Effect, Full, Outcome, Refusal, Row};
-use crate::{BotId, RunId, ThreadId, TurnId};
-use byok_kernel::InstallationId;
+use crate::{BotId, ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 
 /// Turns that can wait in one thread. It bounds the rows of every command.
