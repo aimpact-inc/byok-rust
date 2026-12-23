@@ -12,7 +12,7 @@ use tokio_postgres::Row;
 /// Each lost race means that another request succeeded, and few requests are about one machine.
 const MAX_CONFLICTS: usize = 8;
 
-fn tenant(row: &Row) -> Result<TenantId, StoreError> {
+pub(super) fn to_tenant(row: &Row) -> Result<TenantId, StoreError> {
     TenantId::new(row.try_get::<_, String>("tenant")?).map_err(backend)
 }
 
@@ -22,7 +22,7 @@ fn installation(row: &Row) -> Result<InstallationId, StoreError> {
 
 fn to_device(row: &Row) -> Result<Device, StoreError> {
     Ok(Device {
-        tenant: tenant(row)?,
+        tenant: to_tenant(row)?,
         product: row.try_get("product")?,
         installation: installation(row)?,
         name: row.try_get("name")?,
@@ -133,7 +133,7 @@ async fn enroll(
     }
 
     let device = Device {
-        tenant: tenant(&code)?,
+        tenant: to_tenant(&code)?,
         product: code.try_get("product")?,
         installation: enrollment.installation.clone(),
         name: enrollment.name.clone(),
@@ -173,7 +173,7 @@ async fn enroll(
     let id = device.installation.as_str();
     let sql = "INSERT INTO byok.devices
                    (installation, tenant, product, name, public_key, machine)
-               VALUES ($1, $2, $3, $4, $5, $6)";
+               VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
     let values: Values<'_> = &[
         &id,
         &owner,
@@ -314,7 +314,7 @@ impl DeviceStore for PostgresStore {
         rows.iter()
             .map(|row| {
                 Ok(Revocation {
-                    tenant: tenant(row)?,
+                    tenant: to_tenant(row)?,
                     installation: installation(row)?,
                     cause: row.try_get("revoked")?,
                 })

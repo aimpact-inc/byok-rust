@@ -1,10 +1,12 @@
-use super::devices::lock_registered;
+use super::devices::{lock_registered, to_tenant};
 use super::{
-    ATTEMPT, PostgresStore, Values, begin, deliver, first, one, put_attempt, signed, to_attempt,
-    unsigned,
+    ATTEMPT, PostgresStore, Values, begin, deliver, execute, first, one, put_attempt, signed,
+    to_attempt, to_body, unsigned,
 };
 use crate::adapter::{backend, lane};
-use crate::runs::{Commit, Due, News, RowChange, RunChange, RunStore, Scope};
+use crate::runs::{
+    Commit, Due, News, Place, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow,
+};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::run::{Queue, QueueKey, Run};
@@ -135,27 +137,80 @@ async fn put_run(
     }
 }
 
+/// Two transactions that check what the other writes take their locks in the same order.
+pub(super) async fn put_rows(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    checks: &[RowCheck],
+    rows: &[RowChange],
+) -> Result<(), StoreError> {
+    let checks = checks.iter().map(|row| ((&row.area, &row.key), Err(row)));
+    let rows = rows.iter().map(|row| ((&row.area, &row.key), Ok(row)));
+    let mut all: Vec<_> = checks.chain(rows).collect();
+    all.sort_by_key(|(key, _)| *key);
+    for (_, row) in all {
+        match row {
+            Ok(row) => put_row(transaction, tenant, row).await?,
+            Err(row) => check_row(transaction, tenant, row).await?,
+        }
+    }
+    Ok(())
+}
+
+/// The lock keeps the revision until the commit.
+async fn check_row(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    row: &RowCheck,
+) -> Result<(), StoreError> {
+    let sql = "SELECT 1 FROM byok.extension_rows
+               WHERE tenant = $1 AND area = $2 AND key = $3 AND revision = $4 FOR SHARE";
+    let values: Values<'_> = &[&tenant, &row.area, &row.key, &signed(row.revision)?];
+    match first(transaction, sql, values).await? {
+        Some(_) => Ok(()),
+        None => Err(StoreError::Conflict),
+    }
+}
+
 async fn put_row(
     transaction: &Transaction<'_>,
     tenant: &str,
     row: &RowChange,
 ) -> Result<(), StoreError> {
     let RowChange {
-        area, key, body, ..
+        area,
+        key,
+        expected,
+        body,
+        places,
+        wake,
     } = row;
-    match row.expected {
+    let wake = wake.map(signed).transpose()?;
+    match expected {
         None => {
-            let sql = "INSERT INTO byok.extension_rows (tenant, area, key, revision, body)
-                       VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING";
-            one(transaction, sql, &[&tenant, area, key, body]).await
+            let sql = "INSERT INTO byok.extension_rows (tenant, area, key, revision, wake, body)
+                       VALUES ($1, $2, $3, 1, $4, $5) ON CONFLICT DO NOTHING";
+            one(transaction, sql, &[&tenant, area, key, &wake, body]).await?;
         }
         Some(expected) => {
-            let sql = "UPDATE byok.extension_rows SET revision = revision + 1, body = $4
-                       WHERE tenant = $1 AND area = $2 AND key = $3 AND revision = $5";
-            let expected = signed(expected)?;
-            one(transaction, sql, &[&tenant, area, key, body, &expected]).await
+            let sql = "UPDATE byok.extension_rows
+                       SET revision = revision + 1, wake = $4, body = $5
+                       WHERE tenant = $1 AND area = $2 AND key = $3 AND revision = $6";
+            let expected = signed(*expected)?;
+            let values: Values<'_> = &[&tenant, area, key, &wake, body, &expected];
+            one(transaction, sql, values).await?;
+            let sql = "DELETE FROM byok.extension_places
+                       WHERE tenant = $1 AND area = $2 AND key = $3";
+            execute(transaction, sql, &[&tenant, area, key]).await?;
         }
     }
+    for Place { index, group, at } in places {
+        let sql = "INSERT INTO byok.extension_places (tenant, area, name, grp, at, key)
+                   VALUES ($1, $2, $3, $4, $5, $6)";
+        let values: Values<'_> = &[&tenant, area, index, group, &signed(*at)?, key];
+        one(transaction, sql, values).await?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -226,9 +281,13 @@ impl RunStore for PostgresStore {
         for change in commit.runs() {
             write_runs(&transaction, tenant.as_str(), change).await?;
         }
-        for row in commit.rows() {
-            put_row(&transaction, tenant.as_str(), row).await?;
-        }
+        put_rows(
+            &transaction,
+            tenant.as_str(),
+            commit.checks(),
+            commit.rows(),
+        )
+        .await?;
         for change in commit.runs() {
             let messages = &change.change().messages;
             deliver(
@@ -257,13 +316,61 @@ impl RunStore for PostgresStore {
         let sql = "SELECT revision, body FROM byok.extension_rows
                    WHERE tenant = $1 AND area = $2 AND key = $3";
         let row = self.row(sql, &[&tenant.as_str(), &area, &key]).await?;
-        row.map(|row| {
-            Ok(Versioned {
-                revision: unsigned(&row, "revision")?,
-                value: row.try_get("body")?,
+        row.as_ref().map(to_body).transpose()
+    }
+
+    async fn places(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        index: &str,
+        group: &str,
+        after: Option<&(u64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, String)>, StoreError> {
+        let (at, key) = match after {
+            Some((at, key)) => (signed(*at)?, key.as_str()),
+            None => (-1, ""),
+        };
+        let sql = "SELECT at, key FROM byok.extension_places
+                   WHERE tenant = $1 AND area = $2 AND name = $3 AND grp = $4
+                     AND (at, key) > ($5, $6)
+                   ORDER BY at, key LIMIT $7";
+        let limit = i64::from(limit);
+        let values: Values<'_> = &[&tenant.as_str(), &area, &index, &group, &at, &key, &limit];
+        let rows = self.rows(sql, values).await?;
+        rows.iter()
+            .map(|row| Ok((unsigned(row, "at")?, row.try_get("key")?)))
+            .collect()
+    }
+
+    async fn waking_rows(
+        &self,
+        area: &str,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        let until = i64::try_from(until).unwrap_or(i64::MAX);
+        let (at, tenant, key) = match after {
+            Some(row) => (signed(row.at)?, row.tenant.as_str(), row.key.as_str()),
+            None => (-1, "", ""),
+        };
+        let sql = "SELECT wake, tenant, key FROM byok.extension_rows
+                   WHERE area = $1 AND wake <= $2 AND (wake, tenant, key) > ($3, $4, $5)
+                   ORDER BY wake, tenant, key LIMIT $6";
+        let limit = i64::from(limit);
+        let values: Values<'_> = &[&area, &until, &at, &tenant, &key, &limit];
+        let rows = self.rows(sql, values).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(WakingRow {
+                    at: unsigned(row, "wake")?,
+                    tenant: to_tenant(row)?,
+                    key: row.try_get("key")?,
+                })
             })
-        })
-        .transpose()
+            .collect()
     }
 
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError> {
@@ -280,7 +387,7 @@ impl RunStore for PostgresStore {
             .map(|row| {
                 Ok(Due {
                     at: unsigned(row, "wake")?,
-                    tenant: TenantId::new(row.try_get::<_, String>("tenant")?).map_err(backend)?,
+                    tenant: to_tenant(row)?,
                     run: RunId::new(row.try_get::<_, String>("id")?).map_err(backend)?,
                 })
             })

@@ -1,3 +1,4 @@
+mod actions;
 mod devices;
 mod runs;
 mod schema;
@@ -30,7 +31,7 @@ WHERE current_setting('synchronous_commit') = 'off';
 /// The store of a coordinator that several processes share. Its tables are in the schema `byok`.
 ///
 /// Every transaction is READ COMMITTED and takes its locks in this order: queues with their runs
-/// and attempts, devices, rows of other aggregates, streams. A stream stays locked until the
+/// and attempts, devices, actions, rows of other aggregates by their keys, streams. A stream stays locked until the
 /// commit, so messages become visible in the order of their numbers. When two transactions still
 /// wait for each other, Postgres ends one of them, which is a [`StoreError::Conflict`].
 #[derive(Clone)]
@@ -48,20 +49,9 @@ impl fmt::Debug for PostgresStore {
     }
 }
 
-/// One session writes over the state that another read, or both wait for each other.
-fn is_conflict(error: &tokio_postgres::Error) -> bool {
-    [
-        SqlState::T_R_DEADLOCK_DETECTED,
-        SqlState::T_R_SERIALIZATION_FAILURE,
-        SqlState::UNIQUE_VIOLATION,
-    ]
-    .iter()
-    .any(|state| error.code() == Some(state))
-}
-
 impl From<tokio_postgres::Error> for StoreError {
     fn from(error: tokio_postgres::Error) -> Self {
-        if is_conflict(&error) {
+        if error.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) {
             Self::Conflict
         } else {
             backend(error)
@@ -170,6 +160,13 @@ impl PostgresStore {
     async fn row(&self, sql: &str, values: Values<'_>) -> Result<Option<Row>, StoreError> {
         Ok(self.rows(sql, values).await?.into_iter().next())
     }
+}
+
+fn to_body(row: &Row) -> Result<Versioned<String>, StoreError> {
+    Ok(Versioned {
+        revision: unsigned(row, "revision")?,
+        value: row.try_get("body")?,
+    })
 }
 
 const ATTEMPT: &str = "SELECT revision, body FROM byok.attempts WHERE tenant = $1 AND id = $2";

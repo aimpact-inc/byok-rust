@@ -59,9 +59,30 @@ CREATE TABLE byok.extension_rows (
     area     TEXT COLLATE "C" NOT NULL,
     key      TEXT COLLATE "C" NOT NULL,
     revision BIGINT NOT NULL,
+    wake     BIGINT,
     body     TEXT NOT NULL,
     PRIMARY KEY (tenant, area, key)
 );
+CREATE INDEX waking_rows ON byok.extension_rows (area, wake, tenant, key) WHERE wake IS NOT NULL;
+CREATE TABLE byok.extension_places (
+    tenant TEXT COLLATE "C" NOT NULL,
+    area   TEXT COLLATE "C" NOT NULL,
+    name   TEXT COLLATE "C" NOT NULL,
+    grp    TEXT COLLATE "C" NOT NULL,
+    at     BIGINT NOT NULL,
+    key    TEXT COLLATE "C" NOT NULL,
+    PRIMARY KEY (tenant, area, name, grp, at, key)
+);
+CREATE INDEX places_of_rows ON byok.extension_places (tenant, area, key);
+CREATE TABLE byok.actions (
+    tenant   TEXT COLLATE "C" NOT NULL,
+    key      TEXT COLLATE "C" NOT NULL,
+    revision BIGINT NOT NULL,
+    wake     BIGINT,
+    body     TEXT NOT NULL,
+    PRIMARY KEY (tenant, key)
+);
+CREATE INDEX waking_actions ON byok.actions (wake, tenant, key) WHERE wake IS NOT NULL;
 CREATE TABLE byok.streams (
     tenant       TEXT COLLATE "C" NOT NULL,
     installation TEXT COLLATE "C" NOT NULL,

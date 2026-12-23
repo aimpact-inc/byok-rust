@@ -6,10 +6,11 @@
 mod contract;
 
 use byok_kernel::InstallationId;
+use byok_store::actions::ActionStore;
 use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
-use byok_store::runs::{RunStore, submit};
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore, submit, write_rows};
 use byok_store::{PostgresStore, StoreError};
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -131,6 +132,10 @@ contract! {
     a_decision_reads_one_moment: runs::one_moment;
     a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
+    a_row_that_was_only_read_is_checked: runs::checked_rows;
+    a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
+    an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
+    due_actions_come_in_order_and_page_by_page: actions::due_in_order;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
     a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
@@ -197,6 +202,13 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         store.due(9, None, 10).await.unwrap();
         store.next_wake().await.unwrap();
         store.revocations().await.unwrap();
+        store
+            .places(&tenant, "area", "name", "group", None, 9)
+            .await
+            .unwrap();
+        store.waking_rows("area", 9, None, 9).await.unwrap();
+        store.due_actions(9, None, 9).await.unwrap();
+        store.next_action().await.unwrap();
         let run = contract::runs::submission("none").id;
         assert!(store.load_run(&tenant, &run).await.unwrap().is_none());
     };
@@ -210,6 +222,12 @@ async fn rows_read(name: &str, old: u32) -> i64 {
          INSERT INTO byok.queues SELECT 'a', 'installation-1', 'agent-1', 'old-' || n, 1, 1, NULL
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.attempts SELECT 'a', 'old-' || n, 1, '' FROM generate_series(1, {old}) n;
+         INSERT INTO byok.extension_rows SELECT 'a', 'area', 'old-' || n, 1, NULL, ''
+             FROM generate_series(1, {old}) n;
+         INSERT INTO byok.extension_places SELECT 'a', 'area', 'name', 'old-' || n, 1, 'old-' || n
+             FROM generate_series(1, {old}) n;
+         INSERT INTO byok.actions SELECT 'a', 'old-' || n, 1, NULL, ''
+             FROM generate_series(1, {old}) n;
          INSERT INTO byok.mailbox SELECT 'a', 'old', n, '' FROM generate_series(1, {old}) n;
          INSERT INTO byok.devices SELECT 'old-' || n, 'a', 'product', '', '', NULL, NULL
              FROM generate_series(1, {old}) n;
@@ -270,6 +288,46 @@ async fn a_revocation_waits_for_a_run_that_is_being_submitted() {
     assert!(submitted.is_ok() && revoked.unwrap());
     // Whoever closes the open runs now sees all that will ever be there.
     assert!(store.open_run(&tenant, &id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_checked_row_stays_as_it_is_until_the_commit() {
+    let database = Database::new("checked").await;
+    let store = database.open().await;
+    let row = |key: &str| RowChange {
+        area: "area".into(),
+        key: key.into(),
+        ..RowChange::default()
+    };
+    let owner = contract::tenant("a");
+    let read = row("read");
+    write_rows(&store, &owner, Vec::new(), vec![read])
+        .await
+        .unwrap();
+    let check = RowCheck {
+        area: "area".into(),
+        key: "read".into(),
+        revision: 1,
+    };
+    let mut derived = row("written");
+    let (index, group) = (String::new(), String::new());
+    derived.places = vec![Place {
+        index,
+        group,
+        at: 1,
+    }];
+    let writing = async move { write_rows(&store, &owner, vec![check], vec![derived]).await };
+    let other = database.control().await;
+    let changing = async move {
+        let sql = "UPDATE byok.extension_rows SET revision = 2 WHERE key = 'read'";
+        other.execute(sql, &[]).await
+    };
+    let (written, changed) = database
+        .overlap("extension_places", writing, changing)
+        .await;
+    written.unwrap();
+    assert_eq!(changed.unwrap(), 1);
 }
 
 #[tokio::test]
