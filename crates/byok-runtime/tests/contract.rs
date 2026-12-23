@@ -1,6 +1,7 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
-    Launch, McpServer, OpenError, ProviderKey, SessionRef, ToolCall, ToolGate, Verdict, open,
+    Descriptor, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime, SessionRef,
+    ToolCall, ToolGate, Verdict, open,
 };
 use std::sync::Arc;
 
@@ -8,9 +9,11 @@ fn launch() -> Launch {
     Launch {
         cwd: "/workspace".into(),
         scratch: "/scratch".into(),
+        state: "/state".into(),
         env: [("PATH".into(), "/usr/bin".into())].into(),
         executable: None,
         model: None,
+        provider: None,
         resume: None,
         provider_key: None,
         mcp_servers: Vec::new(),
@@ -45,7 +48,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 4] = [
+    let cases: [(&str, Launch); 5] = [
         (
             "resume",
             Launch {
@@ -74,11 +77,48 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
                 ..launch()
             },
         ),
+        ("provider", with_provider(None)),
     ];
     for (option, launch) in cases {
         let printed = format!("{launch:?}");
         assert!(!printed.contains("secret"), "{printed}");
         let refused = open(&ScriptedRuntime::plain(), launch).await.map(drop);
-        assert_eq!(refused, Err(OpenError::Unsupported(option)));
+        assert_eq!(refused, Err(OpenError::Unsupported(option.into())));
     }
+}
+
+fn with_provider(model: Option<String>) -> Launch {
+    Launch {
+        model,
+        provider: Some(Provider {
+            protocol: Protocol::AnthropicMessages,
+            vendor: None,
+            base_url: "https://api.anthropic.com".into(),
+            model: "m".into(),
+            context_tokens: 2,
+            output_tokens: 1,
+            cache_retention: None,
+        }),
+        ..launch()
+    }
+}
+
+#[tokio::test]
+async fn a_launch_names_the_one_model_that_the_runtime_needs() {
+    let descriptor = Descriptor {
+        provider: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    };
+    let runtime = ScriptedRuntime::new(descriptor);
+    assert!(open(&runtime, with_provider(None)).await.is_ok());
+    let refused = open(&runtime, with_provider(Some("n".into()))).await;
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Unsupported("model".into()))
+    );
+    let refused = open(&runtime, launch()).await;
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Missing("provider".into()))
+    );
 }

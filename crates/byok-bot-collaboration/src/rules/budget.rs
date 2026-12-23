@@ -1,0 +1,119 @@
+//! What the work that follows from one request may use.
+//!
+//! The first turn of a request is its root. Every turn that work of the root causes is charged
+//! to it, so a Bot cannot escape a limit by starting more turns.
+
+use super::Refusal;
+use crate::{RunId, TurnId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+/// The spending of one root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Root {
+    id: TurnId,
+    spent: Spent,
+    /// When each run that has not ended started. A run counts while it works, and an end that
+    /// arrives twice finds nothing to charge.
+    running: BTreeMap<RunId, u64>,
+    /// The owner's own limits for this root.
+    limits: Limits,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Spent {
+    pub ms: u64,
+    pub tokens: u64,
+}
+
+/// An axis without a value has no limit of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Limits {
+    pub ms: Option<NonZeroU64>,
+    /// Zero is allowed: a product that shares one limit between roots gives a root what is left.
+    pub tokens: Option<u64>,
+}
+
+impl Limits {
+    /// Two hours of work and any number of tokens.
+    pub const DEFAULT: Self = Self {
+        ms: NonZeroU64::new(2 * 60 * 60 * 1000),
+        tokens: None,
+    };
+}
+
+/// What a run used. The Host reports it only for a run that worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Usage {
+    /// Absent when the runtime does not measure it. The time since the start counts then.
+    pub ms: Option<u64>,
+    pub tokens: u64,
+}
+
+impl Root {
+    pub(super) fn new(id: TurnId) -> Self {
+        Self {
+            id,
+            spent: Spent::default(),
+            running: BTreeMap::new(),
+            limits: Limits::default(),
+        }
+    }
+
+    pub fn id(&self) -> &TurnId {
+        &self.id
+    }
+
+    /// Everything used up to `now`, including the time of the runs that still work.
+    pub fn spent(&self, now: u64) -> Spent {
+        let running = self
+            .running
+            .values()
+            .map(|start| now.saturating_sub(*start));
+        Spent {
+            ms: running.fold(self.spent.ms, u64::saturating_add),
+            tokens: self.spent.tokens,
+        }
+    }
+
+    /// Whether the root may start no more work. `default` holds where the owner set nothing.
+    pub fn exhausted(&self, default: &Limits, now: u64) -> bool {
+        let spent = self.spent(now);
+        let ms = self.limits.ms.or(default.ms);
+        let tokens = self.limits.tokens.or(default.tokens);
+        ms.is_some_and(|limit| spent.ms >= limit.get())
+            || tokens.is_some_and(|limit| spent.tokens >= limit)
+    }
+
+    pub(super) fn is(&self, id: &TurnId) -> Result<(), Refusal> {
+        if self.id == *id {
+            Ok(())
+        } else {
+            Err(Refusal::WrongRow)
+        }
+    }
+
+    pub(super) fn with_limits(&self, limits: Limits) -> Self {
+        Self {
+            limits,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn start(&self, run: RunId, now: u64) -> Self {
+        let mut next = self.clone();
+        next.running.insert(run, now);
+        next
+    }
+
+    pub(super) fn settle(&self, run: &RunId, usage: Option<Usage>, now: u64) -> Self {
+        let mut next = self.clone();
+        if let (Some(start), Some(usage)) = (next.running.remove(run), usage) {
+            let ms = usage.ms.unwrap_or(now.saturating_sub(start));
+            next.spent.ms = next.spent.ms.saturating_add(ms);
+            next.spent.tokens = next.spent.tokens.saturating_add(usage.tokens);
+        }
+        next
+    }
+}
