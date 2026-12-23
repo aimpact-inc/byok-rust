@@ -4,7 +4,7 @@
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
 use super::Refusal;
-use crate::TurnId;
+use crate::{ThreadId, TurnId};
 use byok_kernel::RunId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +20,11 @@ pub struct Root {
     running: BTreeMap<RunId, u64>,
     /// The owner's own limits for this root.
     limits: Limits,
+    /// Threads that work of the root opened, and messages that it sent to other threads.
+    pub(super) opened: usize,
+    pub(super) messages: usize,
+    /// How often each thread went on by itself.
+    pub(super) continued: BTreeMap<ThreadId, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +65,9 @@ impl Root {
             spent: Spent::default(),
             running: BTreeMap::new(),
             limits: Limits::default(),
+            opened: 0,
+            messages: 0,
+            continued: BTreeMap::new(),
         }
     }
 

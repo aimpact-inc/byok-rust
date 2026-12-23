@@ -9,6 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 
 const NOW: u64 = 1_000;
+const NOTHING: Reach<'static> = Reach {
+    threads: &[],
+    active: 0,
+    providers: &[],
+    limits: &Limits::DEFAULT,
+};
 const MAX_MESSAGES: usize = 3;
 
 /// How far a walk goes.
@@ -58,6 +64,7 @@ fn succeeded() -> Outcome {
     Outcome::Succeeded {
         note: None,
         asks: Vec::new(),
+        deeds: Vec::new(),
     }
 }
 
@@ -239,6 +246,7 @@ impl World {
                 turn: &self.turns[&running.turn],
                 owner: &owner,
                 rules: &[],
+                reach: &NOTHING,
                 report,
             }
         };
@@ -496,6 +504,7 @@ impl World {
                 turn: self.turns.values().next().unwrap(),
                 owner: &owner(),
                 rules: &[],
+                reach: &NOTHING,
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
                     session: Some("old".into()),
@@ -839,6 +848,7 @@ fn a_turn(world: World, used: Option<Usage>, now: u64) -> (World, Vec<Effect>) {
         turn: &world.turns[&running.turn],
         owner: &owner(),
         rules: &[],
+        reach: &NOTHING,
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             session: None,
@@ -1016,8 +1026,10 @@ fn a_repeated_request_gets_the_first_reply() {
 fn rows_that_do_not_belong_together_are_refused() {
     let steps = [Step::Send(false), Step::Start("1", 1)];
     let (waits, works) = (played(&steps[..1]), played(&steps));
-    let bot: Bot =
-        serde_json::from_value(serde_json::json!({ "id": "other", "standing": "active" })).unwrap();
+    let bot: Bot = serde_json::from_value(
+        serde_json::json!({ "id": "other", "standing": "active", "mode": "auto" }),
+    )
+    .unwrap();
     let other_root = {
         let mut row = serde_json::to_value(&waits.roots[&turn("t0")]).unwrap();
         row["id"] = "other".into();
@@ -1051,6 +1063,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         turn: &works.turns[&turn("t0")],
         owner: &person,
         rules: &[],
+        reach: &NOTHING,
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             session: None,
@@ -1258,6 +1271,7 @@ fn a_store_finds_a_thread_that_failed_for_its_quota() {
         turn: &world.turns[&running.turn],
         owner: &owner(),
         rules: &[],
+        reach: &NOTHING,
         report: Report::Ended {
             outcome: Outcome::Failed(Failure::Quota(Quota::default())),
             session: None,
