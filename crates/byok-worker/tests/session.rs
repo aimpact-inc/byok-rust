@@ -19,7 +19,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -229,7 +229,7 @@ async fn a_bad_frame_of_the_worker_ends_the_session() {
     ] {
         let (_directory, stage) = stage();
         let mut launch = Launch {
-            tool_gate: Some(Arc::new(Undecided)),
+            tool_gate: Some(Arc::new(Undecided::default())),
             ..stage.launch()
         };
         launch.env.insert(BREAK.into(), way.into());
@@ -243,26 +243,6 @@ async fn a_bad_frame_of_the_worker_ends_the_session() {
         assert_eq!(control.interrupt().await, Err(ControlError::Closed));
         control.close().await.unwrap();
     }
-}
-
-/// The worker ends the turn of the first prompt, and dies before it has replied to anything.
-#[tokio::test]
-async fn every_accepted_prompt_has_one_end_when_an_end_overtakes_its_reply() {
-    let (_directory, stage) = stage();
-    let mut launch = stage.launch();
-    launch.env.insert(BREAK.into(), "overtake".into());
-    let Session {
-        control,
-        mut events,
-    } = session(&stage, launch).await;
-    let (first, second) = tokio::join!(control.prompt("first".into()), async {
-        let end = Event::TurnEnded(TurnEnd::Completed);
-        assert_eq!(next(&mut events).await, Some(end));
-        control.prompt("second".into()).await
-    });
-    assert_eq!((first, second), (Ok(()), Ok(())));
-    failure(&rest(&mut events).await);
-    control.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -341,6 +321,32 @@ async fn an_interrupt_does_not_wait_for_a_reader_and_no_event_is_lost() {
 }
 
 #[tokio::test]
+async fn every_accepted_prompt_has_one_end_when_nobody_reads() {
+    let (_directory, stage) = stage();
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, stage.launch()).await;
+    let (mut accepted, mut since) = (0, Instant::now());
+    // The session stays busy when the end of a turn has no room.
+    while since.elapsed() < Duration::from_secs(1) {
+        match control.prompt("hello".into()).await {
+            Ok(()) => (accepted, since) = (accepted + 1, Instant::now()),
+            Err(error) => {
+                assert_eq!(error, ControlError::Busy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    stage.kill_worker();
+    let events = rest(&mut events).await;
+    let ends = events.iter().filter(|e| matches!(e, Event::TurnEnded(_)));
+    assert_eq!(ends.count(), accepted);
+    control.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_close_does_not_wait_for_a_reader() {
     let (_directory, stage) = stage();
     let Session {
@@ -359,12 +365,14 @@ async fn a_close_does_not_wait_for_a_reader() {
 
 // --- The tool gate ------------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct Undecided;
+/// Counts the questions that are open, with the clones of what it holds.
+#[derive(Debug, Default)]
+struct Undecided(Arc<()>);
 
 #[async_trait]
 impl ToolGate for Undecided {
     async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        let _open = self.0.clone();
         std::future::pending().await
     }
 }
@@ -406,6 +414,31 @@ async fn the_gate_of_the_device_decides() {
         }
         control.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_question_is_dropped_with_its_turn() {
+    let (_directory, stage) = stage();
+    let open = Arc::new(());
+    let launch = Launch {
+        tool_gate: Some(Arc::new(Undecided(open.clone()))),
+        ..stage.launch()
+    };
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, launch).await;
+    control.prompt("tool".into()).await.unwrap();
+    let questions = async |count: usize| {
+        while Arc::strong_count(&open) != 2 + count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LONG, questions(1)).await.unwrap();
+    control.interrupt().await.unwrap();
+    while !matches!(next(&mut events).await.unwrap(), Event::TurnEnded(_)) {}
+    timeout(LONG, questions(0)).await.unwrap();
+    control.close().await.unwrap();
 }
 
 #[tokio::test]
