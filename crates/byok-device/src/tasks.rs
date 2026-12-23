@@ -766,14 +766,12 @@ impl Tasks {
             self.outbox.refuse_steer(attempt.as_str(), &message, reason);
             return Ok(());
         }
-        let text = opened.text;
-        let sealed = true;
-        let given = Steer {
+        let input = Steer {
             message,
-            sealed,
-            text,
+            sealed: true,
+            text: opened.text,
         };
-        let taken = self.executions.steer(attempt, given).await;
+        let taken = self.executions.steer(attempt, input).await;
         if taken.is_err() {
             // It comes again.
             task.forget_steer(&steer.steer_id);
