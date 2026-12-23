@@ -21,6 +21,7 @@ fn card(expected: Option<u64>, body: &str) -> RowChange {
         key: "card-1".into(),
         expected,
         body: body.into(),
+        ..RowChange::default()
     }
 }
 

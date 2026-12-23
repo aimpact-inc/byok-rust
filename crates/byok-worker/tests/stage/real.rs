@@ -91,7 +91,7 @@ pub const CLAUDE: Agent = Agent {
         // With a directory of its own it also uses its own entry in the keychain of the system.
         let home = rig.stage.path("home/.claude");
         fs::create_dir_all(&home).unwrap();
-        let allow = ["Bash", "PowerShell", "mcp__host__ask"];
+        let allow = ["Bash", "PowerShell"];
         let settings = json!({"permissions": {"allow": allow}});
         fs::write(home.join("settings.json"), settings.to_string()).unwrap();
         launch.env.insert("CLAUDE_CONFIG_DIR".into(), home.into());
@@ -188,5 +188,40 @@ impl Rig {
         }
         #[cfg(windows)]
         PROGRAM.into()
+    }
+}
+
+#[cfg(unix)]
+pub mod processes {
+    use std::process::Command;
+
+    fn lines(command: &mut Command) -> Vec<String> {
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.lines().map(|line| line.trim().to_owned()).collect()
+    }
+
+    impl super::Rig {
+        pub fn worker(&self) -> String {
+            let path = self.stage.path("byok-worker");
+            let found = lines(Command::new("pgrep").arg("-f").arg(path));
+            assert_eq!(found.len(), 1, "{found:?}");
+            found[0].clone()
+        }
+
+        pub fn agent_process(&self) -> String {
+            let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
+            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
+            children.into_iter().find(is_agent).unwrap()
+        }
+    }
+
+    pub fn args_and_env(pid: &str) -> String {
+        lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
+    }
+
+    pub fn kill(pid: &str) {
+        let status = Command::new("kill").args(["-9", pid]).status().unwrap();
+        assert!(status.success());
     }
 }

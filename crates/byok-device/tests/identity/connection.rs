@@ -9,18 +9,22 @@ use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
 use byok_wire::v9::{Count, List};
 use serde_json::{Value, json};
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn transport(identity: &Arc<Identity>) -> HttpTransport {
-    let introduction = Introduction {
+fn introduction() -> Introduction {
+    Introduction {
         capabilities: List::new(vec![]).unwrap(),
         client_version: None,
         harnesses: Inventory::new(vec![]).unwrap(),
         runtime_unavailable: None,
         configured_toolsets: None,
-    };
-    HttpTransport::new(identity.clone(), introduction).unwrap()
+    }
+}
+
+pub fn transport(identity: &Arc<Identity>) -> HttpTransport {
+    HttpTransport::new(identity.clone(), introduction()).unwrap()
 }
 
 fn count(seq: i64) -> Count {
@@ -86,7 +90,15 @@ async fn every_answer_of_the_host_has_one_meaning() {
         (507, error("storage_quota_exceeded"), "later 7", None),
         (503, "<html>".to_owned(), "later 7", None),
         (302, String::new(), "later 7", None),
-        (409, error("cursor_too_old"), "CursorTooOld", None),
+        (
+            409,
+            json!({ "error": "cursor_too_old", "recoverableFrom": 12 }).to_string(),
+            "CursorTooOld",
+            None,
+        ),
+        (409, error("cursor_too_old"), "refused", None),
+        // The page of a gateway, longer than any answer to a report.
+        (502, "x".repeat(300 * 1024), "later 7", None),
         (
             409,
             error("cursor exceeds delivered watermark"),
@@ -99,7 +111,7 @@ async fn every_answer_of_the_host_has_one_meaning() {
             "refused",
             Some(hello_refused),
         ),
-        (404, String::new(), "refused", Some(hello_refused)),
+        (404, String::new(), "refused", None),
         (403, "<html>".to_owned(), "refused", None),
         (413, error("request body too large"), "refused", None),
         (500, error("internal error"), "refused", None),
@@ -146,19 +158,37 @@ async fn the_hello_names_the_device_and_a_host_can_refuse_it() {
     let (host, device) = (Host::start(), Device::new());
     let identity = paired(&host, &device).await;
     let transport = transport(&identity);
-    let answer = |outcome: Value| {
-        let mut outcome = outcome;
-        outcome["id"] = json!("00000000-0000-4000-8000-000000000001");
-        (
-            200,
-            json!({ "accepted": 0, "outcomes": [outcome] }).to_string(),
-        )
+    // The Host of this test puts the id of the message in place of `ID`.
+    let answer = |id: &str, outcome: Value, limits: Value| {
+        let mut answer = json!({ "accepted": 0, "outcomes": [outcome] });
+        answer["outcomes"][0]["id"] = json!(id);
+        if !limits.is_null() {
+            answer["ingress"] = limits;
+        }
+        (200, answer.to_string())
     };
+    let accepted = json!({ "outcome": "accepted" });
+    let limits = json!({ "activityMaxEvents": 5, "activityMaxBytes": 1000 });
+    let another = "00000000-0000-4000-8000-000000000001";
     host.state().forced = vec![
-        answer(json!({ "outcome": "accepted" })),
-        answer(json!({ "outcome": "rejected", "reason": "protocol_version_unsupported" })),
+        answer(another, accepted.clone(), limits.clone()),
+        answer("ID", accepted.clone(), Value::Null),
+        answer("ID", accepted, limits),
+        answer(
+            "ID",
+            json!({ "outcome": "rejected", "reason": "protocol_version_unsupported" }),
+            Value::Null,
+        ),
     ];
+    let speaker = transport.speaker();
+    for _ in 0..2 {
+        let lost = transport.connect(count(5)).await.unwrap_err();
+        assert_eq!(kind(&lost), "refused");
+        assert!(speaker.ingress.borrow().is_none());
+    }
     transport.connect(count(5)).await.unwrap();
+    let limits = speaker.ingress.borrow().clone().unwrap();
+    assert_eq!(limits.activity_max_events.get(), 5);
     let hello = host.state().body["messages"][0].clone();
     assert_eq!(hello["type"], "conn.hello");
     let id = identity.installation().unwrap().device_id;
@@ -175,6 +205,32 @@ async fn the_hello_names_the_device_and_a_host_can_refuse_it() {
     let refused = Halt::HelloRefused("protocol_version_unsupported".to_owned());
     let heard = transport.connect(count(5)).await;
     assert_eq!(heard, Err(Lost::Halt(refused)));
+}
+
+#[tokio::test]
+async fn a_changed_introduction_ends_the_poll_and_is_in_the_next_hello() {
+    let (host, device) = (Host::start(), Device::new());
+    let transport = transport(&paired(&host, &device).await);
+    host.state().holds = true;
+    let (_, lost) = tokio::join!(
+        async {
+            // The Host has the poll, and holds it.
+            while !host.state().last.0.starts_with("GET /byok/events") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let changed = Introduction {
+                capabilities: List::new(vec!["agent-home-contract".to_owned()]).unwrap(),
+                ..introduction()
+            };
+            transport.introduce(changed);
+        },
+        transport.events(query())
+    );
+    assert_eq!(kind(&lost.unwrap_err()), "later 0");
+    host.state().forced = vec![(200, String::new())];
+    transport.connect(count(0)).await.unwrap_err();
+    let hello = host.state().body["messages"][0]["payload"].clone();
+    assert_eq!(hello["capabilities"], json!(["agent-home-contract"]));
 }
 
 #[tokio::test]
@@ -220,6 +276,32 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     assert_eq!(host.state().requests, requests);
     let second = transport(&identity);
     assert_ne!(second.mailbox_file(), file);
+    let directory = tempfile::tempdir().unwrap();
+    let put = |name: &str| fs::write(directory.path().join(name), "").unwrap();
+    let old = [first.mailbox_file(), first.journal_file()];
+    old.iter().for_each(|name| put(name));
+    old.iter().for_each(|name| put(&format!("{name}-wal")));
+    let mut kept = [
+        second.mailbox_file(),
+        second.journal_file(),
+        second.mailbox_file() + "-shm",
+        "mailbox-notes.sqlite".to_owned(),
+    ];
+    kept.iter().for_each(|name| put(name));
+    let left = || {
+        let files = fs::read_dir(directory.path()).unwrap();
+        let mut names: Vec<_> = files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    // The old installation speaks for nobody any more.
+    first.remove_old_files(directory.path()).unwrap();
+    assert_eq!(left().len(), 8);
+    second.remove_old_files(directory.path()).unwrap();
+    kept.sort();
+    assert_eq!(left(), kept);
     let file = second.mailbox_file();
     drop((first, second, identity));
 

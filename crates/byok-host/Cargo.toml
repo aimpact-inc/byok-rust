@@ -27,6 +27,7 @@ zeroize.workspace = true
 [dev-dependencies]
 byok-device.workspace = true
 byok-platform.workspace = true
+byok-runtime = { workspace = true, features = ["testing"] }
 byok-store = { path = "../byok-store", features = ["files", "sqlite"] }
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }

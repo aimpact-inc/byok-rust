@@ -9,7 +9,7 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+    self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
 };
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
@@ -22,9 +22,8 @@ use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
     offer,
 };
-use stage::{LONG, STAGE, Stage};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use stage::{LONG, STAGE, Stage, note, notes};
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -55,20 +54,6 @@ fn installation() -> InstallationId {
 
 fn tenant() -> TenantId {
     TenantId::new("tenant-1").unwrap()
-}
-
-/// Adds a line that survives a kill. One write, or a kill could leave a part of the line.
-fn note(stage: &Stage, file: &str, line: &str) {
-    let path = stage.path(file);
-    let mut file = OpenOptions::new().create(true).append(true).open(path);
-    // In one write: a kill between the line and its end would join it to the next one.
-    let line = format!("{line}\n");
-    file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
-}
-
-fn notes(stage: &Stage, file: &str) -> Vec<String> {
-    let notes = fs::read_to_string(stage.path(file)).unwrap_or_default();
-    notes.lines().map(Into::into).collect()
 }
 
 fn journal(stage: &Stage) -> SqliteJournal {
@@ -107,6 +92,7 @@ impl Admission for World {
             launch,
             prompt: prompt.into(),
             host_approves: prompt == "tool",
+            time_limit: None,
         })
     }
 }
@@ -154,6 +140,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
+        _refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -295,7 +282,10 @@ impl Device {
         let phase = stored.execution.phase();
         let ended = stored.execution.report().is_some();
         match outgoing {
-            Outgoing::Execution { message, report } => {
+            Outgoing::Event(_) => {}
+            Outgoing::Execution {
+                message, report, ..
+            } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),
