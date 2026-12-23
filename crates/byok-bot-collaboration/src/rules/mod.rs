@@ -11,6 +11,7 @@ mod ask;
 mod bot;
 mod budget;
 mod card;
+pub mod channel;
 mod deed;
 mod question;
 mod quote;
@@ -566,12 +567,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 }
             }
             let window = coalesce.filter(|_| thread.is_busy());
+            let authority = message.authority();
             let messages = vec![message];
             let new = New {
                 root: new.clone(),
                 id: new,
                 lane: Lane::Foreground,
-                authority: Authority::Owner,
+                authority,
                 source: Source::Owner { sender, messages },
                 joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
             };

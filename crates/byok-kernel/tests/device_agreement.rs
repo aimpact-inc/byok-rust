@@ -4,11 +4,13 @@
 //! message overtakes the ones before it.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Report, Settlement};
+mod coordinator;
+
+use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Settlement};
 use byok_kernel::device::{
-    Decision, Effect, Execution, Input, Message, Offer, Phase, Runner, decide,
+    Decision, Effect, Execution, Input, Message, Offer, Phase, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId};
+use byok_kernel::{AgentId, AttemptId, Executor, InstallationId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,10 +74,6 @@ fn runner() -> Runner {
         executor: Executor::new("codex").unwrap(),
         steer: false,
     }
-}
-
-fn result() -> Digest {
-    Digest::new("sha256:a").unwrap()
 }
 
 impl World {
@@ -188,11 +186,11 @@ impl World {
     fn deliver(&self, position: usize) -> (Self, Option<Answer>) {
         let mut world = self.clone();
         let message = world.outbox[position].clone();
-        let mut command = message.clone().command(installation());
+        let mut command = coordinator::command(message.clone(), installation());
         // A decline has no executor on the wire.
         if let attempt::Command::Settle {
             executor,
-            report: Report::Declined { .. },
+            report: attempt::Report::Declined { .. },
             ..
         } = &mut command
         {
@@ -324,7 +322,7 @@ impl World {
         let phase = self.journal.as_ref().map(Execution::phase);
         if matches!(phase, Some(Phase::Running { .. })) {
             worlds.extend(self.clone().feed(fail()));
-            worlds.extend(self.clone().feed(Input::Completed { result: result() }));
+            worlds.extend(self.clone().feed(Input::Completed));
         }
         if self.stopping {
             let mut world = self.clone();
@@ -399,24 +397,20 @@ impl World {
             panic!("the attempt stays open: {self:#?}");
         };
         let report = execution.report().unwrap();
+        let expected = coordinator::report(report.clone());
         match settlement {
             Settlement::Installation {
                 report: settled, ..
-            } => assert_eq!(settled, report),
+            } => assert_eq!(*settled, expected),
             Settlement::Host { closed_by, .. } => {
                 assert!(
-                    matches!(closed_by, Closing::Report(late) if late == report) || self.retired
+                    matches!(closed_by, Closing::Report(late) if *late == expected) || self.retired
                 );
             }
             Settlement::Retired { .. } => assert!(self.retired),
         }
-        if let Some(Outcome::Completed { result }) = self.attempt.outcome() {
-            assert_eq!(
-                report,
-                &Report::Completed {
-                    result: result.clone()
-                }
-            );
+        if let Some(Outcome::Completed { .. }) = self.attempt.outcome() {
+            assert_eq!(report, &Report::Completed);
         }
     }
 }

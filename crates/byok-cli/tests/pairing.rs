@@ -215,6 +215,30 @@ async fn a_config_file_answers_what_the_command_leaves_out() {
     let other_root = ["status", "--root", other_root.to_str().unwrap()];
     assert_eq!(config(&own, &other_root, "").await.exit, 3);
 
+    // Another start would not pair it, so the service manager has to let it rest, and only the log
+    // knows why.
+    #[cfg(unix)]
+    {
+        let new = tempfile::tempdir_in(machine.path("")).unwrap();
+        for wrong in [&own, "rot = 'x'"] {
+            let service = [
+                "run",
+                "--as-service",
+                "--root",
+                new.path().to_str().unwrap(),
+            ];
+            let service = config(wrong, &service, "").await;
+            assert_eq!(service.exit, 0, "{}", service.text);
+        }
+        let log = fs::read_to_string(new.path().join("service.log")).unwrap();
+        let lines = log.lines().map(|line| line.split_once("Z ").unwrap().1);
+        let lines: Vec<_> = lines.collect();
+        assert!(lines[0].contains("not paired"), "{log}");
+        assert!(lines[1].contains("stays stopped"), "{log}");
+        assert!(lines[2].contains("unknown field `rot`"), "{log}");
+        assert!(!new.path().join("service-starts").exists());
+    }
+
     let other = config(&place("https://other.example"), &["run"], "").await;
     assert_eq!(other.exit, 3, "{}", other.text);
     assert!(other.text.contains("https://other.example"));
