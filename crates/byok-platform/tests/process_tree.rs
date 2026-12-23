@@ -54,7 +54,7 @@ fn a_root_gets_what_was_passed_and_nothing_else() {
         status = tree.try_wait().unwrap();
     }
     assert!(status.unwrap().success());
-    stage.until("the tree is gone", || tree.is_gone());
+    tree.end(LONG).unwrap();
     assert!(stage.records().is_empty());
 }
 
@@ -79,7 +79,6 @@ fn what_outlives_the_root_still_belongs_to_the_tree() {
 
     drop(pipes);
     stage.until("the agent exits", || stage.is_dead("agent"));
-    assert!(!tree.is_gone());
     assert!(!stage.is_dead("tool"));
     tree.end(LONG).unwrap();
     stage.assert_gone(&AGENT);

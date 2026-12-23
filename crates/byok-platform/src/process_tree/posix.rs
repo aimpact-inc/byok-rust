@@ -810,6 +810,17 @@ mod tests {
             [(vec![], true), (vec![orphan.id.pid], true)]
         );
 
+        // One tree has nobody left before the orphan of the other one appears.
+        let mut owned = new();
+        let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
+        look(&[this, alive, dead]);
+        look(&[this, alive]);
+        look(&[this, alive]);
+        assert_eq!(
+            look(&[this, orphan]),
+            [(vec![orphan.id.pid], false), (vec![], false)]
+        );
+
         // A root is read, creates the orphan and dies, and then the orphan is read.
         let mut owned = new();
         look_while(&mut owned, &[&[this, alive, dead]], &[]);

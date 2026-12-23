@@ -29,8 +29,10 @@ pub(super) struct Tracked {
     unread: Option<String>,
     before: BTreeSet<Identity>,
     stopped_before: bool,
-    /// How many looks in a row have found nothing of the tree.
+    /// How many steps to the end in a row have found nothing of the tree.
     pub quiet: u32,
+    /// The same for all looks, without the trees that its processes own.
+    empty: u32,
 }
 
 impl Tracked {
@@ -50,6 +52,7 @@ impl Tracked {
             before: BTreeSet::new(),
             stopped_before: false,
             quiet: 0,
+            empty: 0,
         }
     }
 
@@ -72,11 +75,19 @@ impl Tracked {
                 .collect();
         }
         self.members.keep(table, found);
+        let doubtful = self.contested || !self.members.doubtful.is_empty();
+        self.empty = if self.members.running.is_empty() && !doubtful {
+            self.empty + 1
+        } else {
+            0
+        };
     }
 
-    /// Whether an orphan that this process adopted can come from the tree.
+    /// Whether an orphan that this process adopted can come from the tree. One that had nobody left
+    /// at two looks creates nothing any more, also while its owner still holds it.
     pub(super) fn can_have_created(&self, table: &Table, orphan: &Entry) -> bool {
-        !table.runs(self.root())
+        self.empty < 2
+            && !table.runs(self.root())
             && orphan.id.start >= self.root().start
             && !self.strangers.contains(&orphan.id)
     }
