@@ -83,7 +83,12 @@ pub enum Conclusion {
     Completed {
         result: Digest,
     },
+    /// The last attempt was claimed, and may have changed something before it failed.
     Failed {
+        reason: String,
+    },
+    /// The installation refused the last attempt before its claim, so that attempt did nothing.
+    Declined {
         reason: String,
     },
     Cancelled {
