@@ -321,7 +321,7 @@ impl Stage {
         }
     }
 
-    pub fn until(&self, what: &str, condition: impl Fn() -> bool) {
+    pub fn until(&self, what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + LONG;
         while !condition() {
             if Instant::now() >= deadline {

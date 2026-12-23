@@ -29,7 +29,8 @@ pub(super) struct Tracked {
     unread: Option<String>,
     before: BTreeSet<Identity>,
     stopped_before: bool,
-    quiet: u32,
+    /// How many looks in a row have found nothing of the tree.
+    pub quiet: u32,
 }
 
 impl Tracked {
@@ -89,19 +90,14 @@ impl Tracked {
         })
     }
 
-    /// Does the next step to the end of the tree. `true` proves that it is reached. An error means
-    /// that more steps are of no use.
+    /// `true` proves that nothing of the tree runs. An error means that more looks are of no use.
     ///
-    /// First every member is stopped. A stopped process creates nothing, and its children stay
-    /// linked to it. When two looks in a row see the same members, and all of them stopped, they are
-    /// killed. A fork that was under way until then is found by the looks after the kill, because
-    /// a member that is gone still counts at the next one. `recorded` was read before the table, so what an
-    /// owner added in between is found by the next look, and the end needs two quiet ones.
-    pub(super) fn advance(
+    /// `recorded` was read before the table, so what an owner added in between is found by the next
+    /// look, and the proof needs two quiet ones.
+    pub(super) fn is_gone(
         &mut self,
         table: &Table,
         recorded: &io::Result<Vec<Record>>,
-        last: bool,
     ) -> Result<bool, NotProven> {
         self.unread = None;
         match recorded {
@@ -133,10 +129,26 @@ impl Tracked {
         if self.quiet >= 2 && !self.damaged.is_empty() {
             return Err(self.problem());
         }
-        if self.quiet >= 2 && self.unread.is_none() {
+        Ok(self.quiet >= 2 && self.unread.is_none())
+    }
+
+    /// Does the next step to the end of the tree. `true` proves that it is reached. An error means
+    /// that more steps are of no use.
+    ///
+    /// First every member is stopped. A stopped process creates nothing, and its children stay
+    /// linked to it. When two looks in a row see the same members, and all of them stopped, they are
+    /// killed. A fork that was under way until then is found by the looks after the kill, because
+    /// a member that is gone still counts at the next one.
+    pub(super) fn advance(
+        &mut self,
+        table: &Table,
+        recorded: &io::Result<Vec<Record>>,
+        last: bool,
+    ) -> Result<bool, NotProven> {
+        if self.is_gone(table, recorded)? {
             return Ok(true);
         }
-
+        let running = self.running();
         let same = running.keys().eq(&self.before);
         let stopped = running.values().all(|entry| entry.state == State::Stopped);
         if last || (same && stopped && self.stopped_before) {

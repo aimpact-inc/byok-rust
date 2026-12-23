@@ -457,7 +457,7 @@ impl Tree {
             {
                 let mut owned = lock(&OWNED);
                 let Some(tree) = owned.tree(self.root) else {
-                    unreachable!("only `end` and `forget` remove a tree")
+                    unreachable!("only `finish` and `forget` remove a tree")
                 };
                 tree.ending = true;
                 match owned.table() {
@@ -466,12 +466,7 @@ impl Tree {
                         if let Some(tree) = owned.tree(self.root) {
                             let ended = tree.advance(&table, &recorded, last)?;
                             if ended {
-                                // It has ended, so this only collects the exit status. Before the
-                                // tree is removed, or it would be collected as an orphan.
-                                let _ = child.wait();
-                                let ended = owned.remove(self.root);
-                                drop(owned);
-                                ended.iter().for_each(forget);
+                                self.finish(owned, child);
                                 return Ok(());
                             }
                             if last {
@@ -488,6 +483,42 @@ impl Tree {
             }
             thread::sleep(POLL);
         }
+    }
+
+    pub(super) fn is_gone(&self, child: &mut Child) -> bool {
+        loop {
+            // Before the table, see `Tracked::is_gone`.
+            let recorded = self.records.all();
+            {
+                let mut owned = lock(&OWNED);
+                let Ok(table) = owned.table() else {
+                    return false;
+                };
+                owned.look(&table);
+                let Some(tree) = owned.tree(self.root) else {
+                    unreachable!("only `finish` and `forget` remove a tree")
+                };
+                match tree.is_gone(&table, &recorded) {
+                    Ok(true) => {
+                        self.finish(owned, child);
+                        return true;
+                    }
+                    Ok(false) if tree.quiet == 1 => {}
+                    Ok(false) | Err(_) => return false,
+                }
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Call it only after the end was proven.
+    fn finish(&self, mut owned: MutexGuard<'_, Owned>, child: &mut Child) {
+        // It has ended, so this only collects the exit status. Before the tree is removed, or it
+        // would be collected as an orphan.
+        let _ = child.wait();
+        let ended = owned.remove(self.root);
+        drop(owned);
+        ended.iter().for_each(forget);
     }
 
     /// For a root that never ran.
