@@ -5,6 +5,9 @@ use std::fmt;
 pub enum IdError {
     #[error("{0} must not be empty")]
     Empty(&'static str),
+    /// Not every store has text with one.
+    #[error("{0} must not contain a NUL byte")]
+    Nul(&'static str),
     #[error("{0} must not be longer than {1}")]
     TooLong(&'static str, &'static str),
 }
@@ -30,6 +33,9 @@ macro_rules! id {
                 let value = value.into();
                 if value.is_empty() {
                     return Err(IdError::Empty(stringify!($name)));
+                }
+                if value.contains('\0') {
+                    return Err(IdError::Nul(stringify!($name)));
                 }
                 $(if $unit(&value) > $max {
                     let limit = concat!(stringify!($max), " ", stringify!($unit));

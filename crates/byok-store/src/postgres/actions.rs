@@ -23,6 +23,7 @@ impl ActionStore for PostgresStore {
         tenant: &TenantId,
         change: ActionChange,
     ) -> Result<(), StoreError> {
+        change.check_texts()?;
         let ActionChange {
             key,
             expected,

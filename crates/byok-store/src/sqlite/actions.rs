@@ -98,6 +98,7 @@ impl ActionStore for SqliteStore {
         tenant: &TenantId,
         change: ActionChange,
     ) -> Result<(), StoreError> {
+        change.check_texts()?;
         let tenant = tenant.clone();
         self.database
             .run(move |connection| write(connection, tenant.as_str(), &change))

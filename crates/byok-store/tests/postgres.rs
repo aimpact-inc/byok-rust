@@ -162,6 +162,7 @@ contract! {
     a_row_that_was_only_read_is_checked: runs::checked_rows;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
     an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
+    a_text_with_a_nul_byte_is_refused: actions::no_nul;
     due_actions_come_in_order_and_page_by_page: actions::due_in_order;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;

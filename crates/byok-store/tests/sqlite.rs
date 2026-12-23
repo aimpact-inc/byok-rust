@@ -163,6 +163,12 @@ async fn an_action_and_the_rows_of_its_asker_commit_together() {
 }
 
 #[tokio::test]
+async fn a_text_with_a_nul_byte_is_refused() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::no_nul(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn due_actions_come_in_order_and_page_by_page() {
     let dir = TempDir::new().unwrap();
     contract::actions::due_in_order(async || open(&dir)).await;

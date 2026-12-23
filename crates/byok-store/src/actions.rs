@@ -5,8 +5,8 @@
 //! action together with the rows of whoever asked for it, so that neither can say something that
 //! the other does not know.
 
-use crate::runs::{RowChange, RowCheck};
-use crate::{StoreError, Versioned};
+use crate::runs::{RowChange, RowCheck, check_texts};
+use crate::{StoreError, Versioned, without_nul};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
 
@@ -20,6 +20,14 @@ pub struct ActionChange {
     pub wake: Option<u64>,
     pub rows: Vec<RowChange>,
     pub checks: Vec<RowCheck>,
+}
+
+impl ActionChange {
+    /// See [`StoreError::Nul`].
+    pub(crate) fn check_texts(&self) -> Result<(), StoreError> {
+        without_nul([self.key.as_str(), self.body.as_str()])?;
+        check_texts(&self.checks, &self.rows)
+    }
 }
 
 /// An action whose [`ActionChange::wake`] has come.
