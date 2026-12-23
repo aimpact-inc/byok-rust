@@ -10,6 +10,7 @@
 // `oar` adds variants without notice. What this module does not know, it does not translate.
 #![allow(clippy::wildcard_enum_match_arm)]
 
+mod app_server;
 mod subscription;
 mod turns;
 mod without_proxy;
@@ -22,8 +23,9 @@ use byok_runtime::{
     Runtime, Session, SessionRef, StillRunning, Unavailable, UnavailableCause,
 };
 use oar::{
-    ControlOutcome, EventBody, Input, Installation, InstallationCode, McpServer, McpStartupStatus,
-    ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
+    ConfigurationCategory, ControlOutcome, EventBody, Input, Installation, InstallationCode,
+    McpServer, McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody, SessionOptions,
+    Subscription, UserConfiguration,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -44,8 +46,8 @@ const RETAINED_BYTES: usize = 1024 * 1024;
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
 /// How long the agent may take to begin a turn that a steer or an interrupt is for.
 const BEGIN_WITHIN: Duration = Duration::from_secs(60);
-/// How long the agent may take to tell what it is signed in with.
-const ACCOUNT_WITHIN: Duration = Duration::from_secs(25);
+/// How long the agent may take to tell what it is signed in with, or what the user has configured.
+const ASKED_WITHIN: Duration = Duration::from_secs(25);
 /// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
@@ -84,6 +86,45 @@ struct Agent {
     account: Account,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
+    read_only: ReadOnly,
+}
+
+/// How an agent is kept from every change. What the user allows it otherwise does not count.
+#[derive(Clone, Copy, Debug)]
+enum ReadOnly {
+    /// Codex gets no shell, although it then reads no files: a command that a rule of the user allows
+    /// runs outside of every sandbox. The read-only sandbox is for its other tools.
+    WithoutShell,
+    /// The built-in tools that Claude Code keeps. A list of those that it may not use would miss the
+    /// next one that runs commands.
+    Tools(&'static str),
+}
+
+impl ReadOnly {
+    fn apply(self, options: &mut SessionOptions) {
+        match self {
+            Self::WithoutShell => {
+                // `oar` then also turns the questions of Codex off, because nobody would answer them,
+                // and repeats the sandbox when it resumes a session.
+                options.native_permissions = None;
+                let sandbox = Some("read-only".into());
+                options.env.insert("OAR_CODEX_SANDBOX".into(), sandbox);
+                for setting in [
+                    "features.shell_tool=false",
+                    "features.plugins=false",
+                    "features.apps=false",
+                ] {
+                    options.launch_args.extend(["-c".into(), setting.into()]);
+                }
+            }
+            Self::Tools(tools) => {
+                options.launch_args.push(format!("--tools={tools}"));
+                options.user_configuration = Some(UserConfiguration::Partial {
+                    exclude: vec![ConfigurationCategory::Mcp],
+                });
+            }
+        }
+    }
 }
 
 const CODEX: Agent = Agent {
@@ -102,6 +143,7 @@ const CODEX: Agent = Agent {
     names_inputs: false,
     account: Account::AppServer,
     reports_mcp: true,
+    read_only: ReadOnly::WithoutShell,
 };
 
 const CLAUDE: Agent = Agent {
@@ -124,6 +166,7 @@ const CLAUDE: Agent = Agent {
     names_inputs: true,
     account: Account::AuthStatus,
     reports_mcp: false,
+    read_only: ReadOnly::Tools("Read,Glob,Grep,WebFetch,WebSearch,TodoWrite,ToolSearch"),
 };
 
 impl Agent {
@@ -140,8 +183,9 @@ impl Agent {
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
             effort: true,
-            instructions: false,
+            instructions: true,
             file_scope: false,
+            read_only: true,
             provider: false,
             subscription: true,
         }
@@ -195,7 +239,7 @@ impl Agent {
         }
         if launch.subscription {
             let asked = self.account.is_subscription(command(&found)?, &launch.cwd);
-            match timeout(ACCOUNT_WITHIN, asked).await {
+            match timeout(ASKED_WITHIN, asked).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Err(OpenError::Missing("subscription".into())),
                 Ok(Err(error)) => return Err(self.unavailable(Unrecognized, &error.to_string())),
@@ -205,7 +249,25 @@ impl Agent {
         Ok(found)
     }
 
-    fn options(&self, launch: Launch) -> Result<SessionOptions, OpenError> {
+    /// What takes the place of the MCP servers of the user, when no option of `oar` leaves them out.
+    async fn dead_servers(
+        &self,
+        installation: &Installation,
+        launch: &Launch,
+    ) -> Result<Vec<McpServer>, OpenError> {
+        match self.read_only {
+            ReadOnly::WithoutShell if launch.read_only => {}
+            ReadOnly::WithoutShell | ReadOnly::Tools(_) => return Ok(Vec::new()),
+        }
+        let asked =
+            app_server::dead_servers(command(installation)?, &launch.cwd, &launch.mcp_servers);
+        match timeout(ASKED_WITHIN, asked).await {
+            Ok(dead) => dead.map_err(|error| OpenError::Failed(error.to_string())),
+            Err(_) => Err(OpenError::Failed("the agent names no MCP servers".into())),
+        }
+    }
+
+    fn options(&self, launch: Launch, dead: Vec<McpServer>) -> Result<SessionOptions, OpenError> {
         let exempt = match &launch.mcp_servers[..] {
             [] => None,
             _ => Some(self.without_proxy.of(&launch)?),
@@ -213,6 +275,7 @@ impl Agent {
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
         options.effort = launch.effort;
+        options.append_system_prompt = launch.instructions;
         options.resume = launch.resume.map(|session| session.0);
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = self.native_permissions.map(Into::into);
@@ -226,9 +289,13 @@ impl Agent {
             options.launch_args.extend(args);
             options.env = env;
         }
+        if launch.read_only {
+            self.read_only.apply(&mut options);
+        }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
             .map(|server| McpServer::http(server.name, server.url))
+            .chain(dead)
             .collect();
         Ok(options)
     }
@@ -284,7 +351,8 @@ impl Runtime for Cli {
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
-        let options = self.agent.options(launch)?;
+        let dead = self.agent.dead_servers(&installation, &launch).await?;
+        let options = self.agent.options(launch, dead)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
