@@ -44,6 +44,8 @@ I12 保护用户的账单。厂商只对和上次完全相同的开头按缓存�
 
 有的厂商要先收到请求才会缓存，做法各不相同。走 OpenAI Chat 协议的服务尤其如此，所以启动参数要写明厂商（`Provider::vendor`）：不写的话，OpenRouter 上的 Claude 每一轮都按原价收费。
 
+device 和 worker 用完 key 就清零自己的内存，包括管道两端编码和解码的缓冲。清不到的是 JSON 解析器、流的缓冲和 agent 客户端内部的副本，它们留到内存被重新使用。
+
 I9 管不到 agent 自己写的文件：服务商的报错里如果带着 key，Codex 会把这段文字写进自己的 home。
 
 I9 不承诺 agent 读不到 key。agent 与 worker 属于同一个系统用户，默认按用户自己的配置运行（见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)）。

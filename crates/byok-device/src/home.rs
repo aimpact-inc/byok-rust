@@ -98,6 +98,11 @@ struct Registry {
 
 impl DeviceRoot {
     /// Opens or creates the product's absolute storage root and takes its lock without waiting.
+    ///
+    /// On Unix this device creates its directories for the user alone, also when others can read the
+    /// root itself. Windows gives them the rights of the directory above, so the product has to
+    /// choose a root that only the user can read, such as one in `%LOCALAPPDATA%`.
+    ///
     /// The names `agents`, `state`, `processes` and `tmp` in it belong to this module.
     pub fn open(path: &Path) -> Result<Self, HomeError> {
         let directory = Directory::create(path)?;
@@ -105,6 +110,8 @@ impl DeviceRoot {
             TryLockError::WouldBlock => HomeError::Busy,
             TryLockError::Error(error) => HomeError::Io(error),
         })?;
+        // `ProcessTrees` would create it with the umask.
+        directory.create_dir_all(Path::new(PROCESSES))?;
         Ok(Self(Arc::new(Root {
             path: path.to_owned(),
             directory,
