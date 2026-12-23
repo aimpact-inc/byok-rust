@@ -105,7 +105,9 @@ fn actor() {
             first.end(LONG).unwrap();
             stage.assert_gone(&["holder"]);
             assert!(!stage.is_dead("daemon-0"), "it belongs to the other tree");
-            second.end(LONG).unwrap();
+            assert!(!second.is_gone(), "the daemon belongs to it");
+            system::kill(stage.pid("daemon-0"));
+            stage.until("the tree is gone", || second.is_gone());
             stage.assert_gone(&["daemon-0"]);
         }
         "mirror" => {
@@ -321,7 +323,7 @@ impl Stage {
         }
     }
 
-    pub fn until(&self, what: &str, condition: impl Fn() -> bool) {
+    pub fn until(&self, what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + LONG;
         while !condition() {
             if Instant::now() >= deadline {

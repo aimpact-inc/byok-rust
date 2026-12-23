@@ -1,19 +1,31 @@
 #![allow(unsafe_code)]
 
-use super::{DirectoryId, Open, invalid};
-use std::ffi::{CString, OsStr};
-use std::fs::File;
+use super::{DirectoryId, Kind, Open, invalid};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Components};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Components, Path};
 
 pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
     if parts.next() != Some(Component::RootDir) {
         return Err(invalid());
     }
     File::open("/")
+}
+
+pub(super) fn follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+pub(super) fn is_plain(name: &OsStr) -> bool {
+    !name.as_bytes().contains(&0)
 }
 
 pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> {
@@ -24,36 +36,109 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> 
         | libc::O_NONBLOCK
         | libc::O_NOCTTY
         | match mode {
-            Open::Directory | Open::CreateDirectory => libc::O_RDONLY | libc::O_DIRECTORY,
+            Open::Directory | Open::CreateDirectory | Open::CreateSharedDirectory => {
+                libc::O_RDONLY | libc::O_DIRECTORY
+            }
             Open::Read => libc::O_RDONLY,
-            Open::ReadWrite => libc::O_RDWR | libc::O_CREAT,
+            Open::ReadWrite => libc::O_RDWR,
+            Open::CreateReadWrite => libc::O_RDWR | libc::O_CREAT,
+            Open::New | Open::NewShared => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         };
+    let permissions: libc::c_int = if matches!(mode, Open::NewShared) {
+        0o666
+    } else {
+        0o600
+    };
+    let create_directory: Option<libc::mode_t> = match mode {
+        Open::CreateDirectory => Some(0o700),
+        Open::CreateSharedDirectory => Some(0o777),
+        Open::Directory
+        | Open::Read
+        | Open::ReadWrite
+        | Open::CreateReadWrite
+        | Open::New
+        | Open::NewShared => None,
+    };
     let open_one = || {
         // SAFETY: parent and the single NUL-terminated name live through the call.
         // The variadic mode is passed as a promoted integer, also on macOS.
-        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, 0o600 as libc::c_int) };
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, permissions) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: openat returned a fresh descriptor and we take ownership exactly once.
         Ok(unsafe { File::from_raw_fd(fd) })
     };
-    match open_one() {
-        Err(error)
-            if matches!(mode, Open::CreateDirectory) && error.kind() == io::ErrorKind::NotFound =>
-        {
+    match (open_one(), create_directory) {
+        (Err(error), Some(permissions)) if error.kind() == io::ErrorKind::NotFound => {
             // SAFETY: same directory descriptor and name as the open above.
-            if unsafe { libc::mkdirat(dir, name.as_ptr(), 0o700) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
+            let result = unsafe { libc::mkdirat(dir, name.as_ptr(), permissions) };
+            if let Err(error) = succeeded(result)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error);
             }
             // Even the directory we just created may already have been replaced.
             open_one()
         }
-        result => result,
+        (result, _) => result,
     }
+}
+
+fn succeeded(result: libc::c_int) -> io::Result<()> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn kind(parent: &File, name: &OsStr) -> io::Result<Kind> {
+    let name = CString::new(name.as_bytes())?;
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the name ends in a NUL and `stat` is writable storage of the type that is filled.
+    succeeded(unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    // SAFETY: the call succeeded, so it has filled the whole value.
+    let mode = unsafe { stat.assume_init() }.st_mode;
+    Ok(match mode & libc::S_IFMT {
+        libc::S_IFREG => Kind::File,
+        libc::S_IFDIR => Kind::Directory,
+        libc::S_IFLNK => Kind::Link,
+        _ => Kind::Other,
+    })
+}
+
+pub(super) fn remove(parent: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: the descriptor stays open and the name ends in a NUL. Without a flag the call
+    // removes no directory.
+    succeeded(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) })
+}
+
+pub(super) fn rename(from: &File, old: &OsStr, to: &File, new: &OsStr) -> io::Result<()> {
+    let (old, new) = (CString::new(old.as_bytes())?, CString::new(new.as_bytes())?);
+    // SAFETY: both descriptors stay open and both names end in a NUL.
+    succeeded(unsafe {
+        libc::renameat(from.as_raw_fd(), old.as_ptr(), to.as_raw_fd(), new.as_ptr())
+    })
+}
+
+/// Without the bits that let a program run as somebody else, as the system does on a write.
+pub(super) fn copy_mode(from: &File, to: &File) -> io::Result<()> {
+    let mode = from.metadata()?.mode() & 0o777;
+    to.set_permissions(Permissions::from_mode(mode))
+}
+
+/// A rename onto a file keeps the spelling of the name that is there.
+pub(super) fn stored_name(_file: &File, given: &OsStr) -> io::Result<OsString> {
+    Ok(given.to_owned())
 }
 
 pub(super) fn id(file: &File) -> io::Result<DirectoryId> {

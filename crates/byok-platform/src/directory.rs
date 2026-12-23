@@ -1,8 +1,11 @@
-//! Directory handles for the device and its file tools.
+//! Directory handles for the device and the tools of the worker.
 //!
 //! Start at the filesystem root and open one name at a time. A renamed directory stays
 //! attached to its handle. No lookup below it consults the old pathname. This does not
 //! isolate a program that can make its own filesystem calls.
+//!
+//! A hard link is an ordinary file here: no name of a file tells where its other names are.
+//! [`Directory::replace_file`] gives a name a new file, so the other names keep the old bytes.
 //!
 //! On Unix each ancestor is opened read-only. Search permission alone (for example,
 //! another user's access to a mode 0711 `/home`) is insufficient.
@@ -14,10 +17,12 @@ mod sys;
 #[path = "directory/windows.rs"]
 mod sys;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Components, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 #[derive(Debug)]
 pub struct Directory(File);
@@ -39,14 +44,64 @@ impl Drop for DirectoryLock {
     }
 }
 
+/// What a name stands for. A link is told as such and never followed. On Windows that is every
+/// reparse point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Directory,
+    Link,
+    Other,
+}
+
+/// Tells whether a file is still the one that was read, with the same contents. Two changes of the
+/// same length within one tick of the clock of the file system look the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    file: DirectoryId,
+    length: u64,
+    modified: SystemTime,
+}
+
+impl FileVersion {
+    /// Take it before the contents are read.
+    pub fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            file: sys::id(file)?,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+/// The file has kept its old contents.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    #[error("somebody else has changed the file")]
+    Changed,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// `Shared` leaves the permissions of what is created to the umask of the user. Everything else is
+/// created for the user alone. Windows takes them from the directory above in both cases.
 #[derive(Clone, Copy)]
 enum Open {
     Directory,
     CreateDirectory,
+    CreateSharedDirectory,
     Read,
     ReadWrite,
+    CreateReadWrite,
+    New,
+    NewShared,
     #[cfg(windows)]
     Lock,
+    #[cfg(windows)]
+    Rename,
+    #[cfg(windows)]
+    Remove,
 }
 
 fn invalid() -> io::Error {
@@ -58,7 +113,7 @@ fn invalid() -> io::Error {
 
 fn name(component: Component<'_>) -> io::Result<&OsStr> {
     if let Component::Normal(name) = component
-        && !name.as_encoded_bytes().contains(&0)
+        && sys::is_plain(name)
     {
         Ok(name)
     } else {
@@ -78,6 +133,12 @@ impl Directory {
         Self::absolute(root, Open::CreateDirectory)
     }
 
+    /// Opens a directory as every program does: through links, and also on a network share. For a
+    /// caller that may use every path. Nothing below the handle is followed any more.
+    pub fn follow(path: &Path) -> io::Result<Self> {
+        sys::follow(path).map(Self)
+    }
+
     fn absolute(root: &Path, mode: Open) -> io::Result<Self> {
         if !root.is_absolute() {
             return Err(invalid());
@@ -94,6 +155,11 @@ impl Directory {
     /// Opens a relative directory, creating missing directories.
     pub fn create_dir_all(&self, path: &Path) -> io::Result<Self> {
         self.walk(path.components(), Open::CreateDirectory)
+    }
+
+    /// Like [`Self::create_dir_all`], for directories that the user shares as usual.
+    pub fn create_shared_dir_all(&self, path: &Path) -> io::Result<Self> {
+        self.walk(path.components(), Open::CreateSharedDirectory)
     }
 
     fn walk(&self, parts: Components<'_>, mode: Open) -> io::Result<Self> {
@@ -115,18 +181,100 @@ impl Directory {
 
     /// Opens a regular file for reading and writing. Creates it if missing, never truncates.
     pub fn open_or_create_file(&self, path: &Path) -> io::Result<File> {
-        self.file(path, Open::ReadWrite)
+        self.file(path, Open::CreateReadWrite)
+    }
+
+    /// Creates a file for reading and writing, and fails if the name is taken, also by a link.
+    pub fn create_new_file(&self, path: &Path) -> io::Result<File> {
+        self.file(path, Open::New)
     }
 
     fn file(&self, path: &Path, mode: Open) -> io::Result<File> {
+        let (parent, leaf) = self.parent(path)?;
+        parent.regular(leaf, mode)
+    }
+
+    fn parent<'a>(&self, path: &'a Path) -> io::Result<(Self, &'a OsStr)> {
         let mut parts = path.components();
         let leaf = name(parts.next_back().ok_or_else(invalid)?)?;
-        let parent = self.walk(parts, Open::Directory)?;
-        let file = sys::open(&parent.0, leaf, mode)?;
+        Ok((self.walk(parts, Open::Directory)?, leaf))
+    }
+
+    fn regular(&self, leaf: &OsStr, mode: Open) -> io::Result<File> {
+        let file = sys::open(&self.0, leaf, mode)?;
         if !file.metadata()?.is_file() {
             return Err(invalid());
         }
         Ok(file)
+    }
+
+    pub fn kind(&self, path: &Path) -> io::Result<Kind> {
+        let (parent, leaf) = self.parent(path)?;
+        sys::kind(&parent.0, leaf)
+    }
+
+    /// Gives `path` a new file with these bytes. Everybody sees either the old contents or the
+    /// new, also after a crash. It fails unless the file is still `seen`, or still missing if that
+    /// is `None`. The last look and the change are two steps, so a write between them is lost.
+    ///
+    /// The new file keeps the mode of the old one on Unix. It does not keep its owner, its access
+    /// control list, its extended attributes or its streams. A process that dies in here can leave
+    /// a file named `.byok-*.tmp`.
+    pub fn replace_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        seen: Option<FileVersion>,
+    ) -> Result<(), ReplaceError> {
+        let (parent, leaf) = self.parent(path)?;
+        // Open it for writing, because the rename would not mind that a file is read-only.
+        let old = parent.current(leaf)?;
+        // The path may use another case or a short name, which must not become the name.
+        let leaf = match &old {
+            Some(old) => &sys::stored_name(old, leaf)?,
+            None => leaf,
+        };
+        if old.as_ref().map(FileVersion::of).transpose()? != seen {
+            return Err(ReplaceError::Changed);
+        }
+        let (mut file, temporary) = parent.temporary(old.is_none())?;
+        let replaced = (|| {
+            if let Some(old) = &old {
+                sys::copy_mode(old, &file)?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            let now = parent.current(leaf)?;
+            if now.as_ref().map(FileVersion::of).transpose()? != seen {
+                return Err(ReplaceError::Changed);
+            }
+            Ok(sys::rename(&parent.0, &temporary, &parent.0, leaf)?)
+        })();
+        if replaced.is_err() {
+            let _ = sys::remove(&parent.0, &temporary);
+        }
+        replaced
+    }
+
+    fn current(&self, leaf: &OsStr) -> io::Result<Option<File>> {
+        match self.regular(leaf, Open::ReadWrite) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            file => file.map(Some),
+        }
+    }
+
+    fn temporary(&self, shared: bool) -> io::Result<(File, OsString)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mode = if shared { Open::NewShared } else { Open::New };
+        loop {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = OsString::from(format!(".byok-{}-{next}.tmp", std::process::id()));
+            match sys::open(&self.0, &name, mode) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                file => return Ok((file?, name)),
+            }
+        }
     }
 
     pub fn id(&self) -> io::Result<DirectoryId> {
