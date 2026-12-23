@@ -20,7 +20,7 @@ mod sys;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
-use std::path::{Component, Components, Path};
+use std::path::{Component, Components, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -107,7 +107,7 @@ enum Open {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected a plain path component",
+        "the path has a link, or a name that not every program takes",
     )
 }
 
@@ -131,6 +131,13 @@ impl Directory {
     /// Like [`Self::open`], creating missing directories.
     pub fn create(root: &Path) -> io::Result<Self> {
         Self::absolute(root, Open::CreateDirectory)
+    }
+
+    /// The path of an existing absolute directory in the spelling that every program takes: on Windows
+    /// with a drive letter, without `\\?\` and without short names such as `RUNNER~1`. Follows no
+    /// link either.
+    pub fn full_path(root: &Path) -> io::Result<PathBuf> {
+        sys::full_path(root)
     }
 
     /// Opens a directory as every program does: through links, and also on a network share. For a

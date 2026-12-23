@@ -34,6 +34,9 @@ const STATE: &str = "state";
 const PROCESSES: &str = "processes";
 /// Short, because an agent may open a socket in there, and macOS allows 104 bytes for its path.
 const SCRATCH: &str = "tmp";
+/// In characters of Windows, whose programs take 260 for a path and 258 for the directory that they
+/// start in. The directory of a reader needs about 90 below the root.
+const LONGEST_ROOT: usize = 160;
 
 /// In a home. Each reader has a directory of its own there, below the files that it reads.
 const RUNS: &str = ".byok/runs";
@@ -215,6 +218,8 @@ impl DeviceRoot {
     /// root itself. Windows gives them the rights of the directory above, so the product has to
     /// choose a root that only the user can read, such as one in `%LOCALAPPDATA%`.
     ///
+    /// `path` can have any spelling. The agents get the one that every program takes.
+    ///
     /// The names `agents`, `state`, `readers`, `processes` and `tmp` in it belong to this module.
     pub fn open(path: &Path) -> Result<Self, HomeError> {
         let directory = Directory::create(path)?;
@@ -224,11 +229,19 @@ impl DeviceRoot {
         })?;
         // `ProcessTrees` would create it with the umask.
         directory.create_dir_all(Path::new(PROCESSES))?;
+        let path = Directory::full_path(path)?;
+        if cfg!(windows) && path.to_string_lossy().encode_utf16().count() > LONGEST_ROOT {
+            let why = format!(
+                "its path has more than {LONGEST_ROOT} characters, so programs could not open what \
+                 agents write below it"
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why).into());
+        }
         Ok(Self(Arc::new(Root {
-            path: path.to_owned(),
             directory,
             _lock: lock,
             trees: Arc::new(ProcessTrees::open(&path.join(PROCESSES))?),
+            path,
             homes: Mutex::default(),
             scratches: AtomicU64::new(0),
             orphans: watch::Sender::default(),

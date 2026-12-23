@@ -20,12 +20,12 @@ use tempfile::TempDir;
 
 fn storage() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    // The system temporary directory may itself be reached through an alias on macOS.
-    #[cfg(unix)]
+    // The system may name its temporary directory through a link, and on Windows by a short name.
     let base = temp.path().canonicalize().unwrap();
-    #[cfg(windows)]
-    let base = temp.path().to_owned();
-    (temp, base.join("product"))
+    let base = base.to_str().unwrap();
+    let base = Path::new(base.strip_prefix(r"\\?\").unwrap_or(base));
+    let product = base.join("product");
+    (temp, product)
 }
 
 /// Nothing of an earlier start is left in these tests.
@@ -44,6 +44,33 @@ fn wait_for_ready(child: &mut Child, dir: &Path) {
         assert!(Instant::now() < deadline, "child did not become ready");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Claude Code writes to no path with `\\?\` or `RUNNER~1` in it.
+#[cfg(windows)]
+#[test]
+fn every_spelling_of_a_root_gives_the_agents_the_full_path() {
+    let (_temp, full) = storage();
+    fs::create_dir_all(&full).unwrap();
+    let verbatim = full.canonicalize().unwrap();
+    let short = Command::new("cmd")
+        .args(["/D", "/C", "for %I in (%FULL%) do @echo %~sI"])
+        .env("FULL", &full)
+        .output()
+        .unwrap();
+    let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
+    assert!(short.contains('~'), "{short}");
+    let shouted = full.to_str().unwrap().to_uppercase();
+    for given in [&*verbatim, Path::new(&short), Path::new(&shouted)] {
+        let homes = homes(given);
+        let mut home = homes.acquire("a", Access::Writer).unwrap();
+        assert_eq!(home.path().unwrap(), full.join("agents").join("a"));
+        home.release();
+    }
+
+    let long = verbatim.join("x".repeat(100)).join("y".repeat(100));
+    let refused = DeviceRoot::open(&long).unwrap_err().to_string();
+    assert!(refused.contains("more than 160 characters"), "{refused}");
 }
 
 #[test]

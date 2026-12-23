@@ -155,6 +155,9 @@ fn real_agents() -> Checks {
 /// A directory with both programs, and the state of the device.
 struct Device {
     place: PathBuf,
+    root: PathBuf,
+    /// `byok` finds the root without `--root`.
+    is_default: bool,
 }
 
 /// A command of `byok`. It is killed when a check fails.
@@ -168,7 +171,7 @@ impl Drop for Started {
 }
 
 impl Device {
-    fn new(place: &Path, worker: &str) -> Self {
+    fn new(place: &Path, worker: &str, is_default: bool) -> Self {
         let place = place.to_owned();
         fs::create_dir_all(place.join("keys")).unwrap();
         let own = std::env::current_exe().unwrap();
@@ -179,7 +182,11 @@ impl Device {
                 fs::copy(from, &to).unwrap();
             }
         }
-        Self { place }
+        Self {
+            root: place.join(if is_default { ".byok-device" } else { "root" }),
+            place,
+            is_default,
+        }
     }
 
     fn command(&self, env: &BTreeMap<OsString, OsString>, arguments: &[&str]) -> Command {
@@ -196,14 +203,16 @@ impl Device {
         }
         command
             .env("HOME", &self.place)
+            .env("USERPROFILE", &self.place)
             .envs(env)
             .env("BYOK_TEST_KEYS", self.place.join("keys"))
-            .arg("--root")
-            .arg(self.place.join("root"))
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
+        if !self.is_default || arguments.contains(&"--as-service") {
+            command.arg("--root").arg(&self.root);
+        }
         command
     }
 
@@ -282,7 +291,7 @@ impl Device {
     }
 
     fn files(&self, start: &str) -> Vec<PathBuf> {
-        let entries = fs::read_dir(self.place.join("root")).unwrap();
+        let entries = fs::read_dir(&self.root).unwrap();
         let paths = entries.map(|entry| entry.unwrap().path());
         let is_it = |path: &PathBuf| {
             let name = path.file_name().unwrap().to_str().unwrap();
@@ -428,7 +437,9 @@ impl Scene {
                 (real::PROGRAM, id, launch.env, launch.executable)
             }
         };
-        let device = Device::new(&agent.stage().0, program);
+        // The others have a home of their own, so `byok run` would look for the root there.
+        let is_default = matches!(agent, Agent::Scripted { .. });
+        let device = Device::new(&agent.stage().0, program, is_default);
         let mut config = format!("environment = [\"NAMED\"]\n[[agents]]\nid = {id:?}\n");
         if let Some(program) = executable {
             config.push_str(&format!("program = {program:?}\n"));
@@ -635,6 +646,12 @@ async fn a_task_comes_back(agent: Agent) {
     let hello = scene.coordinator.hello.lock().unwrap().clone().unwrap();
     let id = scene.target["harnessId"].to_string();
     assert!(hello.contains(&format!("\"id\":{id}")), "{hello}");
+    if let Agent::Scripted { stage, .. } = &scene.agent {
+        // The spelling that every program takes, whatever the system calls the home directory.
+        let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+        let temporary = format!("\"TEMP\"={:?}", scene.device.root.join("tmp"));
+        assert!(env.contains(temporary.trim_end_matches('"')), "{env}");
+    }
 }
 
 #[cfg(unix)]
@@ -796,7 +813,7 @@ async fn a_device_stops_and_goes_on() {
 
     // Offered while no device runs.
     scene.submit("later", PROMPTS.short).await;
-    let service = device.place.join("root").join("service.log");
+    let service = device.root.join("service.log");
     let running = if cfg!(unix) {
         for file in [".zshenv", ".bash_profile", ".profile"] {
             fs::write(device.place.join(file), "export NAMED=1 UNNAMED=1\n").unwrap();
@@ -839,9 +856,9 @@ async fn a_device_stops_and_goes_on() {
 }
 
 /// After this nothing proves whom the worker started.
-fn damage_the_record(stage: &Stage) {
-    let agent = format!(".{}.", stage.pid("agent"));
-    let records = fs::read_dir(stage.path("root").join("processes")).unwrap();
+fn damage_the_record(scene: &Scene) {
+    let agent = format!(".{}.", scene.agent.stage().pid("agent"));
+    let records = fs::read_dir(scene.device.root.join("processes")).unwrap();
     let mut records = records.map(|entry| entry.unwrap().path());
     let record = records.find(|path| path.to_str().unwrap().contains(&agent));
     fs::write(record.unwrap(), "seen").unwrap();
@@ -856,7 +873,7 @@ async fn a_stop_before_the_last_agents_ended_says_so() {
     device.until("the agent is up", is_up).await;
     stage::freeze(&stage.pid("worker"));
     device.kill(running);
-    damage_the_record(stage);
+    damage_the_record(&scene);
 
     let running = scene.start();
     let waits = "waiting for the agents of the last run";
@@ -877,7 +894,7 @@ async fn a_device_that_lost_an_agent_stops() {
     let is_up = async || scene.agent.tasks() == 1;
     device.until("the agent is up", is_up).await;
     stage::freeze(&stage.pid("worker"));
-    damage_the_record(stage);
+    damage_the_record(&scene);
     let app = &scene.coordinator.host.app;
     let (owner, run) = (tenant(OWNER), run_id("lost"));
     let now = app.environment.now();
