@@ -9,6 +9,8 @@ use crate::rules::{
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
 use byok_store::StoreError;
+use byok_store::blob_rows::{self, Namer, names};
+use byok_store::blobs::BlobId;
 use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -343,6 +345,8 @@ pub(super) struct Rows<'a> {
     /// Names of new rows that exist already.
     taken: BTreeSet<(&'static str, String)>,
     written: Vec<RowChange>,
+    /// What the messages of the written turns name.
+    images: BTreeSet<(TurnId, String)>,
 }
 
 impl<'a> Rows<'a> {
@@ -353,6 +357,7 @@ impl<'a> Rows<'a> {
             seen: BTreeMap::new(),
             taken: BTreeSet::new(),
             written: Vec::new(),
+            images: BTreeSet::new(),
         }
     }
 
@@ -429,7 +434,10 @@ impl<'a> Rows<'a> {
             match row {
                 Row::Bot(it) => self.put(it)?,
                 Row::Thread(it) => self.put(it)?,
-                Row::Turn(it) => self.put(it)?,
+                Row::Turn(it) => {
+                    self.put(it)?;
+                    self.images.extend(it.images());
+                }
                 Row::TurnEnd(it) => self.put(it)?,
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
@@ -466,8 +474,22 @@ impl<'a> Rows<'a> {
     }
 
     /// What the commit writes, and what must be unchanged. `basis` holds rows of the caller.
-    pub fn finish(self, basis: &[RowCheck]) -> Joined {
-        let written = self.written;
+    pub async fn finish(self, basis: &[RowCheck]) -> Result<Joined, Error> {
+        let mut written = self.written;
+        let mut checks: Vec<RowCheck> = basis.to_vec();
+        for (turn, image) in self.images {
+            let Some(id) = BlobId::parse(&image) else {
+                return Err(Error::UnknownImage(image));
+            };
+            let name = names(id, Namer::Turn(turn.as_str()));
+            let named = self.store.load_row(self.tenant, &name.area, &name.key);
+            // An earlier commit of this turn named it.
+            if named.await?.is_none() {
+                let found = blob_rows::find(self.store, self.tenant, id).await?;
+                checks.push(found.ok_or(Error::UnknownImage(image))?.check);
+                written.push(name);
+            }
+        }
         let read = self.seen.into_iter().filter_map(|((area, key), revision)| {
             Some(RowCheck {
                 area: area.into(),
@@ -475,14 +497,13 @@ impl<'a> Rows<'a> {
                 revision: revision?,
             })
         });
-        let mut checks: Vec<RowCheck> = basis.to_vec();
         checks.extend(read);
         let is = |check: &RowCheck, row: &RowChange| check.area == row.area && check.key == row.key;
         checks.retain(|check| !written.iter().any(|row| is(check, row)));
-        Joined {
+        Ok(Joined {
             checks,
             rows: written,
             submissions: Vec::new(),
-        }
+        })
     }
 }

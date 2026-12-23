@@ -269,7 +269,12 @@ pub(super) fn one(changed: usize) -> Result<(), StoreError> {
     }
 }
 
-fn forget(connection: &mut Connection, tenant: &str, run: &Run) -> Result<(), StoreError> {
+fn forget(
+    connection: &mut Connection,
+    tenant: &str,
+    run: &Run,
+    rows: &[RowChange],
+) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = run.id().as_str();
     one(transaction.execute(
@@ -288,6 +293,9 @@ fn forget(connection: &mut Connection, tenant: &str, run: &Run) -> Result<(), St
              WHERE tenant = ?1 AND attempt = ?2",
             params![tenant, attempt.as_str()],
         )?;
+    }
+    for row in rows {
+        put_row(&transaction, tenant, row)?;
     }
     transaction.commit()?;
     Ok(())
@@ -506,10 +514,15 @@ impl RunStore for SqliteStore {
             .await
     }
 
-    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError> {
-        let (tenant, run) = (tenant.clone(), run.clone());
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError> {
+        let (tenant, run, rows) = (tenant.clone(), run.clone(), rows.to_vec());
         self.database
-            .run(move |connection| forget(connection, tenant.as_str(), &run))
+            .run(move |connection| forget(connection, tenant.as_str(), &run, &rows))
             .await
     }
 

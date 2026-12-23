@@ -48,6 +48,9 @@ pub enum Error {
     /// See [`Call::basis`].
     #[error("a row changed that the caller had read")]
     Outdated,
+    /// A message names an image that is no stored blob of the tenant.
+    #[error("the tenant has no such image: {0:?}")]
+    UnknownImage(String),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -610,7 +613,7 @@ impl Bots {
                 Decision::Unchanged(reply) => return Ok(reply),
             };
             rows.decided(changed, effects, now)?;
-            if self.write(tenant, rows.finish(basis)).await? {
+            if self.write(tenant, rows.finish(basis).await?).await? {
                 return Ok(reply);
             }
         }
@@ -698,14 +701,14 @@ impl Bots {
                 return Ok(Started::Nothing);
             };
             let Some(begin) = rows.decided(changed, effects, now)? else {
-                if self.write(tenant, rows.finish(&start.basis)).await? {
+                if self.write(tenant, rows.finish(&start.basis).await?).await? {
                     return Ok(Started::Nothing);
                 }
                 continue;
             };
             let request = request(&begin.session);
             rows.put(&begin.work(&thread, &start.owner))?;
-            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis))));
+            let join = Prepared(Mutex::new(Some(rows.finish(&start.basis).await?)));
             let step = Step::Submit(submission, request);
             match apply(&*self.store, tenant, step, now, &join).await {
                 Ok(Applied::Committed) => return Ok(Started::Run),
@@ -1315,7 +1318,7 @@ impl Follow<'_> {
                 run: work.run.clone(),
             };
             let decision = decide(command, self.now)?;
-            return self.finish(rows, &[], &thread, &work.owner, decision);
+            return self.finish(rows, &[], &thread, &work.owner, decision).await;
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
         let turn: Turn = rows.need(running.turn.as_str()).await?;
@@ -1363,9 +1366,10 @@ impl Follow<'_> {
         };
         let decision = decide(command, self.now)?;
         self.finish(rows, basis, &thread, &work.owner, decision)
+            .await
     }
 
-    fn finish(
+    async fn finish(
         &self,
         mut rows: Rows<'_>,
         basis: &[RowCheck],
@@ -1392,7 +1396,7 @@ impl Follow<'_> {
         }
         Ok(Joined {
             submissions,
-            ..rows.finish(basis)
+            ..rows.finish(basis).await?
         })
     }
 }

@@ -16,7 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-byok-store = { workspace = true, features = ["testing"] }
+byok-store = { workspace = true, features = ["files", "testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

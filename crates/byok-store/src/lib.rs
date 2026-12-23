@@ -14,6 +14,7 @@
 pub mod actions;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod adapter;
+pub mod blob_rows;
 pub mod blobs;
 pub mod devices;
 #[cfg(feature = "files")]

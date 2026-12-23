@@ -63,7 +63,7 @@ pub struct Message {
     /// The name that a quote or a reaction uses.
     pub id: String,
     pub text: String,
-    /// References to stored images. The Host checked them at its border.
+    /// The ids of stored blobs. They stay as long as the message.
     pub images: Vec<String>,
     pub received_at: u64,
 }
@@ -168,6 +168,20 @@ impl Coalesce {
 }
 
 impl Turn {
+    /// The images that its messages name.
+    pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
+        let messages = match &self.source {
+            Source::Owner { messages, .. } => &messages[..],
+            Source::Event { .. }
+            | Source::Bot { .. }
+            | Source::Forward { .. }
+            | Source::Answer { .. }
+            | Source::Action { .. } => &[],
+        };
+        let images = messages.iter().flat_map(|message| &message.images);
+        images.map(|image| (self.id.clone(), image.clone()))
+    }
+
     /// This turn with one more message, or `None` when the message needs a turn of its own.
     pub(super) fn join(&self, from: &str, message: &Message, limits: &Coalesce) -> Option<Self> {
         let Source::Owner { sender, messages } = &self.source else {
