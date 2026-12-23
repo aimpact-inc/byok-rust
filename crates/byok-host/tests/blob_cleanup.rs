@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use support::{START, offer_payload, run_id};
 use tempfile::TempDir;
+use tokio::task::JoinSet;
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const WEEK: u64 = 7 * DAY;
@@ -212,8 +213,10 @@ impl Host {
     }
 }
 
+/// None of these tests is about a loss of power, so the disk may be slow.
 async fn host(dir: &TempDir) -> Host {
     let host = Host::open(dir.path());
+    testing::relax(&host.store);
     let device = byok_kernel::InstallationId::new(DEVICE).unwrap();
     register::register(&host.store, &owner(), &device).await;
     host
@@ -430,12 +433,52 @@ async fn day(host: &Host) {
     host.clean(WEEK).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kill_at_any_write_loses_no_blob_that_a_run_names() {
-    const TEST: &str = "a_kill_at_any_write_loses_no_blob_that_a_run_names";
+/// The runs of the past, and the blobs that they name.
+const PAST: [(&str, &[u8]); 3] = [("ended", b"ended"), ("half", b"both"), ("open", b"both")];
+const KILLED: &str = "a_kill_at_any_commit_loses_no_blob_that_a_run_names";
+
+/// Kills a process at this point of its day and looks at what it left. `false` when the day has no
+/// such point.
+async fn killed_at(point: usize, past: &Path) -> bool {
+    let dir = TempDir::new().unwrap();
+    copy(past, dir.path());
+    let killed = testing::kill_at_write(KILLED, dir.path(), point);
+    let host = Host::open(dir.path());
+    testing::relax(&host.store);
+    let named = [("again", &b"again"[..]), ("new", b"new")];
+    let mut exist = Vec::new();
+    for (run, content) in PAST.into_iter().chain(named) {
+        let request = host.store.request(&owner(), &run_id(run)).await.unwrap();
+        exist.push(request.is_some());
+        let whole = host.is_whole(content).await;
+        assert!(request.is_none() || whole, "commit {point}: {run}");
+    }
+    // Whatever the dead process left without a name goes in the end.
+    host.clean(3 * WEEK).await;
+    for ((run, content), exists) in named.into_iter().zip(&exist[PAST.len()..]) {
+        let left = (host.is_whole(content).await, host.is_gone(content).await);
+        assert_eq!(left, (*exists, !exists), "commit {point}: {run}");
+    }
+    day(&host).await;
+    for (content, stays) in [
+        (&b"idle"[..], false),
+        (b"ended", false),
+        (b"again", true),
+        (b"new", true),
+        (b"both", true),
+    ] {
+        let left = (host.is_whole(content).await, host.is_gone(content).await);
+        assert_eq!(left, (stays, !stays), "commit {point}: {content:?}");
+    }
+    killed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_kill_at_any_commit_loses_no_blob_that_a_run_names() {
     if let Some(point) = testing::point() {
         let host = Host::open(Path::new("."));
-        testing::stop_at_write(&host.store, point);
+        testing::relax(&host.store);
+        testing::stop_at_commit(&host.store, point);
         return day(&host).await;
     }
     let prepared = TempDir::new().unwrap();
@@ -443,55 +486,28 @@ async fn a_kill_at_any_write_loses_no_blob_that_a_run_names() {
     for content in [&b"idle"[..], b"again", b"ended", b"both"] {
         past.put(content, 0).await;
     }
-    let runs = [
-        ("ended", &b"ended"[..]),
-        ("half", b"both"),
-        ("open", b"both"),
-    ];
-    for (run, content) in runs {
+    for (run, content) in PAST {
         assert!(past.submit(run, content, 0).await);
     }
     past.cancel("ended", 0).await;
     past.cancel("half", 0).await;
     drop(past);
 
-    let mut stopped = 0;
-    for point in 0.. {
-        let dir = TempDir::new().unwrap();
-        copy(prepared.path(), dir.path());
-        let killed = testing::kill_at_write(TEST, dir.path(), point);
-        let host = Host::open(dir.path());
-        testing::relax(&host.store);
-        let named = [("again", &b"again"[..]), ("new", b"new")];
-        let mut exist = Vec::new();
-        for (run, content) in runs.into_iter().chain(named) {
-            let request = host.store.request(&owner(), &run_id(run)).await.unwrap();
-            exist.push(request.is_some());
-            let whole = host.is_whole(content).await;
-            assert!(request.is_none() || whole, "write {point}: {run}");
-        }
-        // Whatever the dead process left without a name goes in the end.
-        host.clean(3 * WEEK).await;
-        for ((run, content), exists) in named.into_iter().zip(&exist[runs.len()..]) {
-            let left = (host.is_whole(content).await, host.is_gone(content).await);
-            assert_eq!(left, (*exists, !exists), "write {point}: {run}");
-        }
-        day(&host).await;
-        for (content, stays) in [
-            (&b"idle"[..], false),
-            (b"ended", false),
-            (b"again", true),
-            (b"new", true),
-            (b"both", true),
-        ] {
-            let left = (host.is_whole(content).await, host.is_gone(content).await);
-            assert_eq!(left, (stays, !stays), "write {point}: {content:?}");
-        }
-        if !killed {
-            break;
-        }
-        stopped += 1;
+    // Each process mostly waits for the disk.
+    const SIDES: usize = 8;
+    let mut sides = JoinSet::new();
+    for side in 0..SIDES {
+        let past = prepared.path().to_owned();
+        sides.spawn(async move {
+            let mut stopped = 0;
+            while killed_at(side + SIDES * stopped, &past).await {
+                stopped += 1;
+            }
+            stopped
+        });
     }
-    // Two commits for each upload, one for each run and at least two for each blob that goes.
-    assert!(stopped > 2 * (4 + 2 + 2 + 4), "{stopped}");
+    let stopped: usize = sides.join_all().await.into_iter().sum();
+    // Two commits for each upload, one for each run, one for each that is forgotten, two for each
+    // blob that goes, and one for the blob that still has a name. Each has two points.
+    assert_eq!(stopped, 2 * (4 + 2 + 2 + 4 + 1));
 }
