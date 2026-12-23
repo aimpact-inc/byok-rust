@@ -7,8 +7,13 @@
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
 //! in a [`Mailbox`].
+//!
+//! Contents that are too large for a row are [`blobs`].
 
+pub mod blobs;
 pub mod devices;
+#[cfg(feature = "files")]
+mod file_blobs;
 mod journal;
 mod mailbox;
 pub mod runs;
@@ -21,6 +26,8 @@ mod sqlite_mailbox;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+#[cfg(feature = "files")]
+pub use file_blobs::FileBlobs;
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
 #[cfg(feature = "sqlite")]

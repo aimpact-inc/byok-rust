@@ -202,10 +202,12 @@ impl Leftover {
         self.tree.is_gone() && self.drain(Duration::ZERO, |_, _| {}).is_ok()
     }
 
-    pub(super) fn end(&mut self, got: impl FnMut(Stream, &[u8])) -> Result<(), String> {
-        self.tree
-            .end(END_WITHIN)
-            .map_err(|error| error.to_string())?;
+    pub(super) fn end(
+        &mut self,
+        within: Duration,
+        got: impl FnMut(Stream, &[u8]),
+    ) -> Result<(), String> {
+        self.tree.end(within).map_err(|error| error.to_string())?;
         self.drain(DRAIN_WITHIN, got)
     }
 
@@ -257,7 +259,7 @@ impl Session {
     }
 
     fn end(&self, mut left: Leftover, got: impl FnMut(Stream, &[u8])) -> Result<(), String> {
-        left.end(got).map_err(|error| {
+        left.end(END_WITHIN, got).map_err(|error| {
             lock(&self.leftovers).push(left);
             format!("Processes of this command may still run: {error}.")
         })
