@@ -58,6 +58,7 @@ impl Desk {
             blobs,
             place: Place {
                 home: "/home".into(),
+                reads: None,
                 scratch: "/scratch".into(),
                 state: "/state".into(),
             },

@@ -252,6 +252,10 @@ sequenceDiagram
 
 Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
 
+`homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。
+
+**没有哪个 runtime 能完全挡住读者写记忆。** 设备在开始和结束时比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。读者看到的是正在用的文件，没有快照。
+
 有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
 
 ## 给 agent 的工具

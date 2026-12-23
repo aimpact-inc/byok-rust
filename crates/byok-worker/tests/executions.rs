@@ -575,6 +575,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             reply: text.into(),
             usage,
             failure,
+            memory_change: None,
         };
         Some(format!("{:?}", Some(turn)))
     };

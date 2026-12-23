@@ -79,6 +79,7 @@ impl From<HomeError> for Failure {
             HomeError::Collision
             | HomeError::InvalidAgent
             | HomeError::Unsupported(_)
+            | HomeError::InvalidRun
             | HomeError::Io(_) => Self::new(Exit::Failed, format!("the device root: {error}")),
         }
     }

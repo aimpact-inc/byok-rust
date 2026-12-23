@@ -1,12 +1,13 @@
 //! What an execution holds on this device: the home of its agent and a temporary directory.
 
 use crate::executions::{Declined, Refusal, Work, Workspaces};
-use crate::home::{Access, HomeError, HomeWriter, Homes};
+use crate::home::{Access, HomeError, HomeLease, Homes};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::Launch;
 use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v9::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
@@ -19,6 +20,12 @@ use tokio::task::spawn_blocking;
 /// Decides whether this device runs an offer, and with what.
 #[async_trait]
 pub trait Admission: Send + Sync {
+    /// Whether the offer only reads the home of its agent. An offer that cannot be read is no
+    /// reader, and [`Self::admit`] refuses it.
+    fn is_reader(&self, _content: &str) -> bool {
+        false
+    }
+
     /// `place` belongs to the offer. After an error, and after an execution that ended meanwhile, it
     /// goes to somebody else, so nothing that this started may still run in it when it returns.
     async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined>;
@@ -27,7 +34,10 @@ pub trait Admission: Send + Sync {
 /// Where an execution runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
+    /// The directory that the agent starts in: its home, or that of the reader below the home.
     pub home: PathBuf,
+    /// The home that a reader reads. Nothing here keeps it from writing there.
+    pub reads: Option<PathBuf>,
     /// Empty, and removed after the execution.
     pub scratch: PathBuf,
     /// Belongs to the agent like its home, see [`Launch::state`].
@@ -57,7 +67,8 @@ impl Place {
     }
 }
 
-/// Gives each execution the home of its agent, and nobody else until its worker has ended.
+/// Gives each execution the home of its agent, and no other writer until its worker has ended. A few
+/// readers can work beside the writer.
 ///
 /// An offer for a home in use is declined, and can come again. It waits only while the execution
 /// that holds the home has its report already, because its worker is about to end.
@@ -83,17 +94,26 @@ struct Held {
     /// `None` until somebody says it. After `false` the home can still become free, but nobody waits
     /// for it any more.
     ending: Option<bool>,
-    home: HomeWriter,
+    home: HomeLease,
     place: Place,
 }
 
 impl Held {
-    fn new(homes: &Homes, agent: AgentId) -> Result<Self, HomeError> {
-        let mut home = homes.acquire(agent.as_str(), Access::Writer)?;
+    fn new(homes: &Homes, agent: AgentId, reader: Option<&str>) -> Result<Self, HomeError> {
+        let mut home = match reader {
+            Some(run) => homes.read(agent.as_str(), run)?,
+            None => homes.acquire(agent.as_str(), Access::Writer)?,
+        };
+        let run = home.run_path();
         match (home.path(), home.state(), homes.scratch()) {
             (Some(path), Some(Ok(state)), Ok(scratch)) => {
+                let (cwd, reads) = match run {
+                    Some(run) => (run, Some(path)),
+                    None => (path, None),
+                };
                 let place = Place {
-                    home: path,
+                    home: cwd,
+                    reads,
                     scratch,
                     state,
                 };
@@ -135,14 +155,21 @@ impl AgentWorkspaces {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn hold(&self, agent: &AgentId) -> Result<Held, Declined> {
+    async fn hold(&self, offer: &Offer, is_reader: bool) -> Result<Held, Declined> {
+        let agent = &offer.agent;
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let ending = |held: &Held| held.ending == Some(true) && held.agent == *agent;
+            let ending = |held: &Held| {
+                held.ending == Some(true)
+                    && held.agent == *agent
+                    && held.place.reads.is_some() == is_reader
+            };
             let soon_free = self.held().values().any(ending);
             let (homes, agent) = (self.homes.share(), agent.clone());
-            let error = match spawn_blocking(move || Held::new(&homes, agent)).await {
+            let run = is_reader.then(|| offer.attempt.as_str().to_owned());
+            let held = move || Held::new(&homes, agent, run.as_deref());
+            let error = match spawn_blocking(held).await {
                 Ok(Ok(held)) => return Ok(held),
                 Ok(Err(HomeError::Busy)) if soon_free => {
                     changed.await;
@@ -151,15 +178,21 @@ impl AgentWorkspaces {
                 Ok(Err(error)) => error,
                 Err(panic) => HomeError::Io(panic.into()),
             };
+            let busy = if is_reader {
+                DeclineCode::AgentHomeReaderBusy
+            } else {
+                DeclineCode::AgentHomeWriterBusy
+            };
             return Err(Declined::Unable(Refusal {
-                code: matches!(error, HomeError::Busy).then_some(DeclineCode::AgentHomeWriterBusy),
+                code: matches!(error, HomeError::Busy).then_some(busy),
                 cause: None,
                 reason: error.to_string(),
                 retryable: match error {
                     HomeError::Busy | HomeError::Io(_) => true,
-                    HomeError::Collision | HomeError::InvalidAgent | HomeError::Unsupported(_) => {
-                        false
-                    }
+                    HomeError::Collision
+                    | HomeError::InvalidAgent
+                    | HomeError::InvalidRun
+                    | HomeError::Unsupported(_) => false,
                 },
             }));
         }
@@ -169,7 +202,7 @@ impl AgentWorkspaces {
 #[async_trait]
 impl Workspaces for AgentWorkspaces {
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined> {
-        let held = self.hold(&offer.agent).await?;
+        let held = self.hold(offer, self.admission.is_reader(content)).await?;
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
@@ -181,6 +214,12 @@ impl Workspaces for AgentWorkspaces {
                 Err(declined)
             }
         }
+    }
+
+    async fn memory_change(&self, attempt: &AttemptId) -> Option<MemoryChange> {
+        let changes = self.held().get(attempt)?.home.changes()?;
+        let change = spawn_blocking(move || changes.now()).await;
+        Some(change.unwrap_or(MemoryChange::Unmeasured {}))
     }
 
     async fn release(&self, offer: &Offer) {

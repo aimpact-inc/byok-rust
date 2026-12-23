@@ -21,6 +21,7 @@ use byok_runtime::{
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::http::EventsPollQuery;
+use byok_wire::v9::terminal::MemoryChange;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,6 +48,12 @@ pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
+
+    /// How the memory of the agent has changed since the admission. `None` when the execution may
+    /// change it.
+    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
+        None
+    }
 
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
     /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
@@ -130,7 +137,7 @@ pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
 pub const REPORT_TOO_LONG: &str = "terminal_result_too_large";
 
 /// What the agent did for an execution until its report was fixed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
@@ -141,6 +148,8 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// See [`Workspaces::memory_change`]. `None` too when the device ended the turn.
+    pub memory_change: Option<MemoryChange>,
 }
 
 /// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
@@ -834,6 +843,7 @@ async fn run_worker(
         reply: String::new(),
         usage: None,
         failure: None,
+        memory_change: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
     // The session opened too late. The agent must not begin, because that costs money.
@@ -844,7 +854,7 @@ async fn run_worker(
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return at.give(fail(error.to_string(), false));
+        return end_turn(&at, &turn, fail(error.to_string(), false)).await;
     }
     at.spawn(steer_in_order(at.clone(), control, steers));
 
@@ -857,7 +867,7 @@ async fn run_worker(
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
-            return at.give(fail(reason, false));
+            return end_turn(&at, &turn, fail(reason, false)).await;
         }
         match &event {
             Event::Text { delta } => {
@@ -903,7 +913,7 @@ async fn run_worker(
         None => Some(FailureClass::RuntimeExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
-    at.give(match end {
+    let end = match end {
         Some(TurnEnd::Completed) => {
             let digest = Sha256::digest(&lock(&turn).text);
             let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -915,7 +925,15 @@ async fn run_worker(
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
-    });
+    };
+    end_turn(&at, &turn, end).await;
+}
+
+/// The report says what the turn did to the memory, so this looks before anything can fix it.
+async fn end_turn(at: &At, turn: &Mutex<Turn>, end: Given) {
+    let change = at.shared.workspaces.memory_change(&at.attempt).await;
+    lock(turn).memory_change = change;
+    at.give(end);
 }
 
 /// About as many bytes as the Host gets for the event.
