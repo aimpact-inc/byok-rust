@@ -33,7 +33,7 @@ struct Scene {
 
 fn scene() -> Scene {
     let directory = tempfile::tempdir().unwrap();
-    let stage = Stage(directory.path().canonicalize().unwrap());
+    let stage = Stage(directory.path().to_owned());
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
     let tools = Tools::open(&launch(&stage), trees).unwrap();
     Scene {
@@ -390,7 +390,7 @@ async fn a_command_gets_the_environment_of_the_launch_without_a_key() {
     const KEY: &str = "key-5b1d";
     const URL: &str = "http://127.0.0.1:1/capability-77aa";
     let directory = tempfile::tempdir().unwrap();
-    let stage = Stage(directory.path().canonicalize().unwrap());
+    let stage = Stage(directory.path().to_owned());
     let mut launch = launch(&stage);
     launch.provider_key = Some(ProviderKey::new(KEY.into()));
     launch.mcp_servers = vec![McpServer {
@@ -435,7 +435,7 @@ async fn a_command_tells_its_output_and_status_and_leaves_nothing_behind() {
 
     // It has an input, and that is empty.
     let command = if cfg!(windows) {
-        "[Console]::In.ReadToEnd(); [Console]::Error.WriteLine('é'); cmd /c 'exit 3'"
+        "$null = [Console]::In.ReadToEnd(); [Console]::Error.WriteLine('é'); cmd /c 'exit 3'"
     } else {
         "cat; echo é >&2; exit 3"
     };

@@ -1,6 +1,5 @@
 use super::text::{lossy, whole_end, whole_start, with_notes};
-use super::{Call, MAX_OUTPUT, Stop, Why, Workspace, lock};
-use byok_platform::directory::Directory;
+use super::{Call, MAX_OUTPUT, Stop, Why, Workspace, lock, resolve};
 use byok_platform::process_tree::OwnedTree;
 use byok_platform::shell;
 use serde::Deserialize;
@@ -160,7 +159,7 @@ impl Call for Run {
     fn run(self: Box<Self>, workspace: &Workspace, stop: &Stop) -> Result<String, String> {
         let failed = |error: io::Error| format!("The command did not start: {error}.");
         // A program takes a path and no handle.
-        let here = Directory::open(&workspace.path).and_then(|directory| directory.id());
+        let here = resolve(&workspace.path).and_then(|directory| directory.id());
         if here.map_err(failed)? != workspace.root.id().map_err(failed)? {
             return Err(
                 "The workspace is no longer in its place. The command did not start.".into(),

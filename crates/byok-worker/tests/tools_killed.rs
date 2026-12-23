@@ -13,7 +13,7 @@ use std::fs;
 #[test]
 fn a_command_ends_when_its_caller_is_killed() {
     let directory = tempfile::tempdir().unwrap();
-    let stage = Stage(directory.path().canonicalize().unwrap());
+    let stage = Stage(directory.path().to_owned());
     let mut caller = tool_stage::start("caller")
         .env(STAGE, &stage.0)
         .stdout(std::process::Stdio::null())

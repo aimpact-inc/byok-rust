@@ -182,7 +182,7 @@ pub struct Tools(Arc<Workspace>);
 
 struct Workspace {
     root: Directory,
-    /// Only for commands. The file tools use the handle.
+    /// Only for commands, in the spelling of the launch. The file tools use the handle.
     path: PathBuf,
     env: BTreeMap<OsString, OsString>,
     trees: Arc<ProcessTrees>,
@@ -222,7 +222,7 @@ impl Tools {
     /// `launch.env` and nothing of the environment of this process. A variable that holds the
     /// provider key or the address of an MCP server is left out.
     pub fn open(launch: &Launch, trees: Arc<ProcessTrees>) -> io::Result<Self> {
-        let path = launch.cwd.canonicalize()?;
+        let path = std::path::absolute(&launch.cwd)?;
         let key = launch.provider_key.iter().map(|key| key.expose());
         let servers = launch.mcp_servers.iter().map(|server| &*server.url);
         let secrets: Vec<&str> = key.chain(servers).filter(|s| !s.is_empty()).collect();
@@ -240,7 +240,7 @@ impl Tools {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         Ok(Self(Arc::new(Workspace {
-            root: Directory::open(&path)?,
+            root: resolve(&path)?,
             path,
             env,
             trees,
@@ -335,6 +335,11 @@ impl Tools {
             Err(error) => Err(StillRunning(error.to_string())),
         }
     }
+}
+
+/// Follows the links in the path of the workspace itself, which the user has chosen.
+fn resolve(path: &Path) -> io::Result<Directory> {
+    Directory::open(&path.canonicalize()?)
 }
 
 fn finished(result: Result<Result<String, String>, tokio::task::JoinError>) -> Answer {
