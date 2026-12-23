@@ -12,7 +12,7 @@ use byok_host::extensions::{
 use byok_host::http::{Environment, Failure};
 use byok_kernel::TenantId;
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
-use byok_store::runs::{RowChange, RunStore};
+use byok_store::runs::{RowChange, RowCheck, RunStore, write_rows};
 use byok_store::{SqliteStore, StoreError, Versioned};
 use std::fs::{self, OpenOptions};
 use std::future::pending;
@@ -110,7 +110,11 @@ impl Action for Send {
 }
 
 /// A card that shows how its action stands.
-struct Cards(SqliteStore);
+struct Cards {
+    store: SqliteStore,
+    /// So many ends cannot be written.
+    failing: AtomicU32,
+}
 
 fn card(expected: Option<u64>, body: String) -> RowChange {
     RowChange {
@@ -123,8 +127,13 @@ fn card(expected: Option<u64>, body: String) -> RowChange {
 }
 
 impl Cards {
+    fn new(store: SqliteStore) -> Self {
+        let failing = 0.into();
+        Self { store, failing }
+    }
+
     async fn shown(&self) -> Option<Versioned<String>> {
-        let row = self.0.load_row(&tenant(), "cards", "card-1").await;
+        let row = self.store.load_row(&tenant(), "cards", "card-1").await;
         row.unwrap()
     }
 }
@@ -138,6 +147,10 @@ impl Asker for Cards {
         ending: &Ending,
     ) -> Result<Vec<RowChange>, StoreError> {
         assert_eq!(request.key, "card-1");
+        let fails = |left: u32| left.checked_sub(1);
+        if self.failing.try_update(SeqCst, SeqCst, fails).is_ok() {
+            return Err(StoreError::Backend("no card".into()));
+        }
         let shown = self.shown().await.unwrap();
         assert_eq!(shown.value, "acting", "it ends once");
         Ok(vec![card(Some(shown.revision), format!("{ending:?}"))])
@@ -164,7 +177,7 @@ impl Host {
             registry: Arc::default(),
             store: Arc::new(store.clone()),
             environment: clock.clone(),
-            asker: Arc::new(Cards(store.clone())),
+            asker: Arc::new(Cards::new(store.clone())),
         };
         let mut host = Self {
             actions,
@@ -197,11 +210,13 @@ impl Host {
 
     async fn start(&self) -> Result<Progress, StartError> {
         let request = request(&self.actions.registry);
-        self.actions.start(&tenant(), request, acting()).await
+        self.actions
+            .start(&tenant(), request, acting(), vec![])
+            .await
     }
 
     async fn shown(&self) -> String {
-        let shown = Cards(self.store.clone()).shown().await;
+        let shown = Cards::new(self.store.clone()).shown().await;
         shown.map_or(String::new(), |shown| shown.value)
     }
 
@@ -245,7 +260,7 @@ async fn an_action_whose_answer_was_lost_is_found_and_not_repeated() {
 
     let mut other = request(&host.actions.registry);
     other.input = r#"{"text":"Something else."}"#.into();
-    let reused = host.actions.start(&tenant(), other, vec![]).await;
+    let reused = host.actions.start(&tenant(), other, vec![], vec![]).await;
     assert!(matches!(reused, Err(StartError::KeyReused)), "{reused:?}");
 }
 
@@ -281,15 +296,84 @@ async fn an_end_that_nobody_finds_out_is_unknown_and_not_repeated() {
 }
 
 #[tokio::test]
+async fn a_host_that_was_away_looks_more_than_once_before_it_gives_up() {
+    let host = Host::new(Line::Mute, 9);
+    host.start().await.unwrap();
+    host.clock.now.fetch_add(3 * GIVE_UP_MS, SeqCst);
+    // One look came with the start. The network is not there yet for the next eight.
+    for _ in 0..8 {
+        assert!(host.advance().await);
+        assert_eq!(host.shown().await, "acting");
+    }
+    assert!(host.advance().await);
+    assert!(host.shown().await.starts_with("Done"));
+
+    let host = Host::new(Line::Mute, u32::MAX);
+    host.start().await.unwrap();
+    host.clock.now.fetch_add(3 * GIVE_UP_MS, SeqCst);
+    let mut looks = 0;
+    while host.advance().await {
+        looks += 1;
+    }
+    assert_eq!((looks, host.shown().await.as_str()), (10, "Unknown"));
+}
+
+#[tokio::test]
+async fn a_host_that_always_looks_late_gives_up_too() {
+    let host = Host::new(Line::Mute, u32::MAX);
+    host.start().await.unwrap();
+    let mut looks = 1;
+    while let Some(wake) = host.actions.next_wake().await.unwrap() {
+        host.clock.now.store(wake + 11 * 60_000, SeqCst);
+        assert!(host.actions.advance().await.unwrap().is_empty());
+        looks += 1;
+        assert!(looks <= 150, "it never gives up");
+    }
+    assert!(host.clock.now() >= START + GIVE_UP_MS);
+    assert_eq!(host.shown().await, "Unknown");
+}
+
+#[tokio::test]
+async fn a_receipt_is_kept_while_its_asker_fails() {
+    let mut host = Host::new(Line::Good, 0);
+    host.actions.asker = Arc::new(Cards {
+        store: host.store.clone(),
+        failing: 3.into(),
+    });
+    let failed = host.start().await.unwrap_err();
+    assert_eq!(failed.to_string(), "no card");
+    let known = host.start().await.unwrap();
+    assert!(matches!(known, Progress::Ended(Ending::Done { .. })));
+    // Nobody could look any more, and nobody has to.
+    host.actions.registry = Arc::default();
+    for _ in 0..2 {
+        let wake = host.actions.next_wake().await.unwrap().unwrap();
+        assert!(wake > host.clock.now());
+        host.clock.now.store(wake, SeqCst);
+        let failed = host.actions.advance().await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(host.shown().await, "acting");
+    }
+    assert!(host.advance().await);
+    assert!(host.shown().await.starts_with("Done"));
+    assert!(!host.advance().await);
+    assert_eq!(host.sent(), 1);
+    assert!(host.clock.failures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_approval_holds_only_for_what_was_approved() {
     let mut host = Host::new(Line::Mute, 1);
     let approved = request(&host.actions.registry);
     host.offer(Line::Mute, 1, "Sends a message to everybody.");
-    let started = host.actions.start(&tenant(), approved, acting()).await;
+    let started = host
+        .actions
+        .start(&tenant(), approved, acting(), vec![])
+        .await;
     assert!(matches!(started, Err(StartError::ContractChanged)));
     let mut gone = request(&host.actions.registry);
     gone.action = "crm/gone".into();
-    let started = host.actions.start(&tenant(), gone, acting()).await;
+    let started = host.actions.start(&tenant(), gone, acting(), vec![]).await;
     assert!(matches!(started, Err(StartError::NotOffered(_))));
     assert_eq!((host.sent(), host.shown().await), (0, String::new()));
 
@@ -309,12 +393,51 @@ async fn an_asker_that_changed_its_mind_sends_nothing() {
     let host = Host::new(Line::Good, 0);
     let rows = vec![card(Some(1), "acting".into())];
     let request = request(&host.actions.registry);
-    let started = host.actions.start(&tenant(), request, rows).await;
+    let started = host.actions.start(&tenant(), request, rows, vec![]).await;
     assert!(matches!(
         started,
         Err(StartError::Store(StoreError::Conflict))
     ));
     assert_eq!(host.sent(), 0);
+}
+
+#[tokio::test]
+async fn a_rule_that_was_taken_back_starts_nothing() {
+    let host = Host::new(Line::Good, 0);
+    let write = async |expected, body: &str| {
+        let rule = RowChange {
+            key: "rule".into(),
+            ..card(expected, body.into())
+        };
+        let written = write_rows(&host.store, &tenant(), vec![], vec![rule]).await;
+        written.unwrap();
+    };
+    let start = async |revision| {
+        let rule = RowCheck {
+            area: "cards".into(),
+            key: "rule".into(),
+            revision,
+        };
+        let (tenant, request) = (tenant(), request(&host.actions.registry));
+        let started = host.actions.start(&tenant, request, acting(), vec![rule]);
+        started.await
+    };
+    write(None, "allowed").await;
+    write(Some(1), "taken back").await;
+    let refused = start(1).await;
+    assert!(matches!(
+        refused,
+        Err(StartError::Store(StoreError::Conflict))
+    ));
+    assert_eq!((host.sent(), host.shown().await), (0, String::new()));
+
+    write(Some(2), "allowed again").await;
+    let ended = start(3).await.unwrap();
+    assert!(matches!(ended, Progress::Ended(Ending::Done { .. })));
+    // It has started, so what became of the rule since then does not matter.
+    write(Some(3), "taken back").await;
+    assert_eq!(start(3).await.unwrap(), ended);
+    assert_eq!(host.sent(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -323,7 +446,7 @@ async fn concurrent_requests_send_once() {
     host.actions.asker = Arc::new(Nobody);
     let start = |_| {
         let (actions, request) = (host.actions.clone(), request(&host.actions.registry));
-        tokio::spawn(async move { actions.start(&tenant(), request, vec![]).await })
+        tokio::spawn(async move { actions.start(&tenant(), request, vec![], vec![]).await })
     };
     let starts: Vec<_> = (0..8).map(start).collect();
     for start in starts {
@@ -508,9 +631,9 @@ async fn host() {
             stopping,
         }),
         environment: Arc::new(RealTime),
-        asker: Arc::new(Cards(store)),
+        asker: Arc::new(Cards::new(store)),
     };
-    let started = actions.start(&tenant(), request, acting()).await;
+    let started = actions.start(&tenant(), request, acting(), vec![]).await;
     started.unwrap();
     while actions.next_wake().await.unwrap().is_some() {
         assert!(actions.advance().await.unwrap().is_empty());
@@ -582,7 +705,7 @@ async fn kill_everywhere(mute: bool, first: Option<&str>) -> Vec<String> {
 /// The card and the receipt say the same, and it is what the other system says.
 async fn check(stage: &Path) -> String {
     let store = SqliteStore::open(&stage.join("store")).unwrap();
-    let shown = Cards(store.clone()).shown().await.unwrap().value;
+    let shown = Cards::new(store.clone()).shown().await.unwrap().value;
     let stored = store.load_action(&tenant(), "card-1").await;
     let stored = stored.unwrap().unwrap().value;
     let sent = fs::read_to_string(stage.join("system")).unwrap_or_default();
