@@ -4,7 +4,7 @@
 
 crate 清单和依赖方向写在 [architecture.toml](../../architecture.toml)，`cargo xtask arch` 在 CI 里检查。拆出一个 crate 必须满足至少一条：
 
-- 它要挡住一类依赖或能力。`byok-kernel` 挡 I/O，`byok-platform` 圈住 `unsafe`，`byok-worker` 圈住 `oar` 和 pi-rust 的 RPC。
+- 它要挡住一类依赖或能力。`byok-kernel` 挡 I/O，`byok-platform` 圈住 `unsafe`，`byok-worker` 圈住 `oar` 和 pi-runtime 的 RPC。
 - 它有两个以上真实使用方。`byok-store`、`byok-wire` 和 `byok-runtime` 属于这类。
 - 它是一个可以单独部署的组合：`byok-device`、`byok-host`、`byok-cli`。
 - 它是一块只有部分产品要用的核心功能：`byok-bot-collaboration`，见 [ADR-0008](0008-bot-collaboration-crate.md)。

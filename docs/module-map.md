@@ -24,10 +24,12 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 有三处 TS 自己的约束：
 
 - **部署环境用子入口隔开。** Workers 上不能带 Node 的 SQLite。`store` 分成 `store`、`store/sqlite` 和 `store/postgres`，`host` 的 Node 监听放在 `host/node`。CI 检查主入口能在 Workers 上加载。
-- **`worker` 仍在 daemon 进程里运行。** 边界对齐，进程布局不带回，见 [ADR-0007](adr/0007-carry-results-back.md) 第 5 条。
+- **`worker` 仍在 daemon 进程里运行，由可执行入口组装。** Rust 里没有谁依赖 `worker`，因为它是单独的进程。TS 里由 `cli` 或产品自己的入口创建驱动，再按 `runtime` 的合约传给 `device`；`device` 不 import `worker`。进程布局不带回，见 [ADR-0007](adr/0007-carry-results-back.md) 第 5 条。
 - **`execution-core` 用到 `node:async_hooks` 等 Node 模块。** 搬进 `host` 前要换掉，或者确认 Workers 支持。
 
-依赖方向以 [architecture.toml](../architecture.toml) 为准。TS 仓整份引用，在 CI 里检查包的依赖。
+依赖方向以 [architecture.toml](../architecture.toml) 为准。TS 仓整份引用，在 CI 里检查包的依赖。TS 只多一条，单独列在检查脚本里：`cli` 可以依赖 `worker`。检查要有反例：往 `device` 加一个 `worker` 的 import，CI 失败；从干净安装的 CLI 能启动默认驱动。
+
+这些边界在仓库里都保留。对外公开哪几个包，发布前再由 owner 决定。
 
 ## 只属于一边
 
@@ -55,7 +57,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 
 1. Rust 版通过下游验收后开始，排在 M5-1 到 M5-6 之后。那时规则已经各自收拢，搬动时只移动代码，不改行为。
 2. 顺序从没有依赖的开始：`kernel`、`wire`、`store`、`platform`、`runtime`、`worker`、`device`、`host`、`bot-collaboration`、`cli`。
-3. 一次搬一个包，一个 PR。用 `git mv` 保留历史，改掉所有引用，现有测试除 import 路径外一字不改并全部通过，同一个 PR 里删掉旧的那份。不留转发和别名。
+3. 一次搬一个包，一个 PR。用 `git mv` 保留历史，改掉所有引用，同一个 PR 里删掉旧的那份。状态、协议和执行行为的测试除 import 路径外一字不改，并全部通过。检查包名、路径和发布清单的测试随对应的 PR 更新，列在 PR 里，原来能拦下的反例仍要拦得下。不留转发和别名。
 4. 全部搬完再发一个版本，和 M5-6 合在一起，下游只改一次。
 
 从第一步到最后一步之间，main 不能发版。期间要修线上的缺陷，就从上一个发布的提交拉分支去发，再把修复带回 main。所以这段时间要短，开始前先停掉会改同一批文件的功能开发。
