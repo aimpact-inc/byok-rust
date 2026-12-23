@@ -90,7 +90,11 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         _ if path.ends_with(CAPABILITY) && body.is_object() => return mcp(stream, &body),
         _ => return answer(&mut stream, 404, &json!({"error": {"message": "not here"}})),
     };
-    shared.asked.lock().unwrap().push((key, body.clone()));
+    shared
+        .asked
+        .lock()
+        .unwrap()
+        .push((key.clone(), body.clone()));
     let mut reply = Reply {
         stream,
         protocol,
@@ -101,6 +105,16 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             reply.open()?;
             reply.text(&[&format!("result: {text}")])?;
             reply.close("end_turn")
+        }
+        // Like a real provider that does not know the key.
+        Next::Order(order) if order == "quote" => {
+            let message = format!("Incorrect API key provided: {key}. Check it.");
+            let error = json!({"type": "invalid_request_error", "message": message});
+            answer(
+                &mut reply.stream,
+                401,
+                &json!({"type": "error", "error": error}),
+            )
         }
         Next::Order(order) => obey(&mut reply, &order, &body, shared),
     }

@@ -18,7 +18,7 @@ use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, Launch, McpServer, OpenError, Runtime, Session, TurnEnd, open,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use stage::Stage;
 use stage::model::{CAPABILITY, Model, TOOL_ANSWER};
 use std::ffi::OsString;
@@ -299,6 +299,7 @@ tests! {
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
     remembers_after_a_resume
+    keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     ends_one_prompt_once_however_it_is_steered
@@ -365,6 +366,103 @@ async fn remembers_after_a_resume(rig: Rig) {
     second.control.close().await.unwrap();
 }
 
+/// What a provider has cached, it charges less for, but only while the start of a request stays the
+/// same (I12). The resumed session gets another temporary directory and another address of the MCP
+/// server, as from a device.
+async fn keeps_the_start_of_the_request(rig: Rig) {
+    let launch = |session: &str| {
+        let mut launch = rig.launch();
+        launch.scratch = rig.stage.path(session);
+        fs::create_dir(&launch.scratch).unwrap();
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: rig.model.url(&format!("mcp/{session}/{CAPABILITY}")),
+        }];
+        launch
+    };
+    let mut first = rig.open(launch("first")).await.unwrap();
+    for prompt in ["[[say one]]", "[[ask]]", "[[say two]]"] {
+        let (_, end) = ask(&mut first, prompt).await;
+        assert_eq!(end, TurnEnd::Completed);
+    }
+    first.control.close().await.unwrap();
+    let mut again = launch("second");
+    again.resume = Some(first.control.session_ref());
+    let mut second = rig.open(again).await.unwrap();
+    let (_, end) = ask(&mut second, "[[say three]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    second.control.close().await.unwrap();
+
+    let asked: Vec<_> = rig
+        .model
+        .asked()
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect();
+    let mut changes = Vec::new();
+    for (at, pair) in asked.windows(2).enumerate() {
+        for change in request_changes(&pair[0], &pair[1]) {
+            changes.push(format!("{at} -> {}: {change}", at + 1));
+        }
+    }
+    assert!(
+        changes.is_empty(),
+        "{} requests\n{}",
+        asked.len(),
+        changes.join("\n")
+    );
+}
+
+/// What the later request does not have in common with the start of the earlier one.
+fn request_changes(earlier: &Value, later: &Value) -> Vec<String> {
+    let mut changes = Vec::new();
+    let names =
+        |body: &Value| -> Vec<String> { body.as_object().unwrap().keys().cloned().collect() };
+    let mut all = names(earlier);
+    all.extend(names(later));
+    all.sort();
+    all.dedup();
+    for name in all {
+        let (old, new) = (&earlier[&name], &later[&name]);
+        if ["messages", "input"].contains(&name.as_str()) {
+            let (old, new) = (old.as_array().unwrap(), new.as_array().unwrap());
+            for (at, old) in old.iter().enumerate() {
+                let new = new.get(at).unwrap_or(&Value::Null);
+                compare(&format!("{name}/{at}"), old, new, &mut changes);
+            }
+        } else {
+            compare(&name, old, new, &mut changes);
+        }
+    }
+    changes
+}
+
+fn compare(path: &str, old: &Value, new: &Value, changes: &mut Vec<String>) {
+    if let (Some(old), Some(new)) = (old.as_object(), new.as_object()) {
+        let mut names: Vec<_> = old.keys().chain(new.keys()).collect();
+        names.sort();
+        names.dedup();
+        // Only marks the place, which moves with every request.
+        for name in names.into_iter().filter(|name| *name != "cache_control") {
+            let of =
+                |map: &serde_json::Map<String, Value>| map.get(name).cloned().unwrap_or_default();
+            compare(&format!("{path}/{name}"), &of(old), &of(new), changes);
+        }
+    } else if let (Some(old), Some(new)) = (old.as_array(), new.as_array()) {
+        for at in 0..old.len().max(new.len()) {
+            let of = |list: &Vec<Value>| list.get(at).cloned().unwrap_or_default();
+            compare(&format!("{path}/{at}"), &of(old), &of(new), changes);
+        }
+    } else if old != new {
+        let brief = |value: &Value| value.to_string().chars().take(300).collect::<String>();
+        changes.push(format!(
+            "{path}\n  old {}\n  new {}",
+            brief(old),
+            brief(new)
+        ));
+    }
+}
+
 async fn stops_at_once_after_a_prompt(rig: Rig) {
     let mut session = rig.session().await;
     for _ in 0..2 {
@@ -419,6 +517,18 @@ async fn ends_one_prompt_once_however_it_is_steered(rig: Rig) {
         (text(&events).as_str(), end),
         ("steered", TurnEnd::Completed)
     );
+
+    // The agent has taken the steer into the turn that is interrupted.
+    control.prompt("[[run sleep 2]]".into()).await.unwrap();
+    while !matches!(
+        next(&mut session.events).await,
+        Some(Event::ToolStarted { .. })
+    ) {}
+    control.steer("[[endless]]".into()).await.unwrap();
+    while text(&[next(&mut session.events).await.unwrap()]).is_empty() {}
+    control.interrupt().await.unwrap();
+    let (_, end) = turn(&mut session.events).await;
+    assert_eq!(end, TurnEnd::Interrupted);
 
     control.prompt("[[endless]]".into()).await.unwrap();
     while text(&[next(&mut session.events).await.unwrap()]).is_empty() {}
@@ -533,6 +643,20 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
     // The search finds what is there.
     assert_eq!(rig.stage.files_with(OWN_KEY), ["home/.codex/auth.json"]);
+
+    // Codex passes on what the provider says, and keeps it in its own files.
+    let mut launch = rig.launch();
+    launch.provider_key = Some(byok_runtime::ProviderKey::new(MARKER.into()));
+    let mut session = rig.open(launch).await.unwrap();
+    let (_, end) = ask(&mut session, "[[quote]]").await;
+    let TurnEnd::Failed { message, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(message.contains("provided: [redacted]."), "{message}");
+    session.control.close().await.unwrap();
+    let found = rig.stage.files_with(MARKER);
+    let of_codex = |file: &String| file.starts_with("home/.codex/");
+    assert!(found.iter().all(of_codex), "{found:?}");
 }
 
 /// Claude Code does not tell whether it reached the server.
