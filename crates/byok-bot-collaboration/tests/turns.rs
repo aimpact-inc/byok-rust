@@ -666,6 +666,32 @@ async fn a_turn_ends_whoever_ends_its_run() {
 }
 
 #[tokio::test]
+async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
+    let mut stage = Stage::new().await;
+    let turn = stage.say("one").await;
+    let offer = stage.offer().await;
+    stage.claim(&offer).await;
+    let thread = main_thread();
+    let cancel = Intent::CancelTurn {
+        thread,
+        turn: turn.clone(),
+    };
+    stage.command(&owner(), cancel).await.unwrap();
+    assert_eq!(stage.advance().await, []);
+    assert_eq!(stage.ending(&turn).await, None);
+    let request = json!({"scope": "root", "inputTokens": 10, "outputTokens": 1});
+    let said = json!({"executor": {"id": "codex"}, "usage": {
+        "runtime": "codex", "promptTokens": 10, "completionTokens": 1,
+        "steps": [request, request], "clientVersion": "1", "reportedAt": "2026-01-01T00:00:00.000Z",
+    }});
+    let kind = MessageType::TaskCancelled;
+    stage.settle(&offer, Report::Cancelled, kind, said).await;
+    assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let root = stage.host().bots().root(&tenant(), &turn).await;
+    assert_eq!(root.unwrap().unwrap().spent(stage.now).tokens, 22);
+}
+
+#[tokio::test]
 async fn a_failure_says_why_and_a_broken_result_keeps_its_text() {
     let mut stage = Stage::new().await;
     let turn = stage.say("one").await;

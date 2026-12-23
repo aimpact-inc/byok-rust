@@ -24,7 +24,8 @@ use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, Tools
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
-    AgentEvidence, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure, TaskFailure,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure,
+    TaskFailure,
 };
 use byok_wire::v9::{MessageType, Payload, UniqueList};
 use serde::{Deserialize, Serialize};
@@ -342,9 +343,11 @@ impl Listener for Ear {
                 Complete::Plain(complete) => {
                     let offer = offer(&ended).await?;
                     let asked = read_answer(ended.turn, &offer, complete.document.as_ref());
-                    let asked = asked.map_err(|unfit| Failure::Run {
-                        class: "output_schema".into(),
-                        reason: Some(unfit.to_string()),
+                    let asked = asked.map_err(|unfit| {
+                        Outcome::Failed(Failure::Run {
+                            class: "output_schema".into(),
+                            reason: Some(unfit.to_string()),
+                        })
                     });
                     let text = complete.final_message.as_ref();
                     let text = text.unwrap_or(&complete.summary).clone();
@@ -370,7 +373,21 @@ impl Listener for Ear {
                     Fail::Sealed(fail) => (None, &fail.failure, &fail.usage, &fail.evidence),
                 };
                 let said = Said {
-                    asked: Err(failed(failure.as_ref(), reason)),
+                    asked: Err(Outcome::Failed(failed(failure.as_ref(), reason))),
+                    session: None,
+                    usage: usage.as_ref(),
+                    evidence,
+                };
+                self.told(&ended, said, None).await
+            }
+            // What it used until then counts too.
+            Some(Payload::TaskCancelled(cancelled)) => {
+                let (usage, evidence) = match &**cancelled {
+                    Cancelled::Plain(cancelled) => (&cancelled.usage, &cancelled.evidence),
+                    Cancelled::Sealed(cancelled) => (&cancelled.usage, &cancelled.evidence),
+                };
+                let said = Said {
+                    asked: Err(Outcome::Cancelled),
                     session: None,
                     usage: usage.as_ref(),
                     evidence,
@@ -427,7 +444,8 @@ impl Listener for Ear {
 }
 
 struct Said<'a> {
-    asked: Result<Asked, Failure>,
+    /// Or how the turn ends without a result.
+    asked: Result<Asked, Outcome>,
     session: Option<String>,
     usage: Option<&'a InferenceUsage>,
     evidence: &'a AgentEvidence,
@@ -553,7 +571,7 @@ impl Ear {
                     deeds: asked.deeds,
                 }
             }
-            Err(failure) => Outcome::Failed(failure),
+            Err(outcome) => outcome,
         };
         let changed = match &said.evidence.memory_change {
             Some(MemoryChange::ReaderAttributed { paths }) => {
@@ -614,12 +632,9 @@ async fn offer(ended: &Ended<'_>) -> Result<Offer, StoreError> {
 }
 
 fn usage(usage: &InferenceUsage) -> Usage {
-    let tokens = [usage.prompt_tokens, usage.completion_tokens];
-    let tokens = tokens.into_iter().flatten().map(|count| count.get());
-    let number = |number: i64| u64::try_from(number).unwrap_or(0);
     Usage {
-        ms: usage.duration_ms.map(|ms| number(ms.get())),
-        tokens: number(tokens.sum()),
+        ms: usage.duration_ms.map(|ms| ms.get().unsigned_abs()),
+        tokens: usage.tokens().unwrap_or_default(),
     }
 }
 
