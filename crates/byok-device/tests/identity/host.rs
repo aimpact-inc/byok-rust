@@ -57,11 +57,6 @@ impl Host {
         })))
     }
 
-    /// The same Host under another URL.
-    pub fn moved(&self) -> Self {
-        Self::serving(self.state.clone())
-    }
-
     fn serving(state: Arc<Mutex<State>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = Self {

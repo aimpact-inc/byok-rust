@@ -14,8 +14,9 @@
 //!
 //! A new pairing never reuses a key. The access token is never written: the key gets another one.
 //!
-//! The entry names the origin of the Host. An unfinished pairing goes to no other one, and only the
-//! Host that answered last for an enrollment can revoke it.
+//! The entry names the origin of the Host. An unfinished pairing goes to no other one, and an
+//! installation renews only at its own Host: a wrong one could answer any token, or pass the nonce
+//! of the right one through and keep the token.
 
 mod entry;
 mod host;
@@ -106,9 +107,9 @@ pub enum IdentityError {
     /// Only a new pairing helps.
     #[error("the Host revoked this installation")]
     Revoked,
-    /// The URL may be wrong, so this revokes nothing.
-    #[error("the Host does not know this installation, which belongs to {0}")]
-    UnknownHere(String),
+    /// The URL may be wrong, so nothing was sent and nothing is revoked.
+    #[error("this installation belongs to {0}")]
+    InstalledElsewhere(String),
     /// Not a revocation: a gateway may have said it. The next try is possible after the pause.
     #[error("the server answered 401 and gave no reason")]
     Refused { retry_after: Duration },
@@ -430,35 +431,32 @@ impl Inner {
     }
 
     async fn renew(self: &Arc<Self>) -> Result<SecretText> {
-        let mut entry = self.state().entry()?.clone();
-        let enrollment = entry.enrollment.as_mut().ok_or(IdentityError::Unpaired)?;
+        let entry = self.state().entry()?.clone();
+        let enrollment = entry.enrollment.ok_or(IdentityError::Unpaired)?;
         let here = self.host.origin();
+        let unfinished = entry.attempt.is_some_and(|attempt| attempt.origin == here);
+        if enrollment.origin != here {
+            return Err(if unfinished {
+                IdentityError::PairingUnfinished
+            } else {
+                IdentityError::InstalledElsewhere(enrollment.origin)
+            });
+        }
         let device = &enrollment.installation.device_id;
         match self.host.renew(device, &enrollment.key).await? {
             Renewed::Token(answer) => {
                 let held = Held::new(answer.access_token, answer.expires_in.get())
                     .ok_or(IdentityError::Answer(host::TOKEN))?;
                 let token = held.token.clone();
-                let then = |state: &mut State| {
-                    state.refused = None;
-                    state.token = Some(held);
-                };
-                if enrollment.origin == here {
-                    then(&mut self.state());
-                } else {
-                    // The Host has moved. From now on it can revoke the installation here.
-                    enrollment.origin = here;
-                    self.save(entry, then).await?;
-                }
+                let mut state = self.state();
+                state.refused = None;
+                state.token = Some(held);
                 Ok(token)
             }
             Renewed::NotRegistered => {
                 // The Host drops the old installation when it registers the new one.
-                if entry.attempt.is_some_and(|attempt| attempt.origin == here) {
+                if unfinished {
                     return Err(IdentityError::PairingUnfinished);
-                }
-                if enrollment.origin != here {
-                    return Err(IdentityError::UnknownHere(enrollment.origin.clone()));
                 }
                 let mut state = self.state();
                 state.forget();
