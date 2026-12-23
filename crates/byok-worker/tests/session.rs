@@ -307,7 +307,7 @@ async fn session_that_nobody_reads(stage: &Stage) -> Session {
     let mut before = 0;
     // The agent is stuck when no more events come.
     loop {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let now = session.events.len();
         if now > 0 && now == before {
             return session;

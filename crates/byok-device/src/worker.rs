@@ -29,8 +29,9 @@ const EVENTS: usize = 32;
 const FRAMES: usize = 16;
 /// How many tool calls may wait for the gate.
 const QUESTIONS: usize = 32;
-/// Includes the time in which a system checks a program that it has not seen before.
-const HELLO_WITHIN: Duration = Duration::from_secs(60);
+/// Includes the time in which a system checks a program that it has not seen before. On a busy macOS
+/// that has taken more than a minute.
+const HELLO_WITHIN: Duration = Duration::from_secs(180);
 /// How long a worker may take to end its session by itself.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 const END_WITHIN: Duration = Duration::from_secs(10);
