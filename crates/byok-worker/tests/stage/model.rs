@@ -1,0 +1,386 @@
+//! The model provider and the MCP server of the tests, on the loopback interface.
+//!
+//! A prompt tells the model what to do: `[[say hi]]`. The last such order in the conversation
+//! counts, or the result of a tool when it is newer.
+
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// The capability in the address of the MCP server.
+pub const CAPABILITY: &str = "capability-51c8";
+/// What the MCP tool answers.
+pub const TOOL_ANSWER: &str = "the host says 4711";
+
+#[derive(Default)]
+struct Shared {
+    /// The key and the body of every request to the provider.
+    asked: Mutex<Vec<(String, Value)>>,
+    released: Mutex<bool>,
+    release: Condvar,
+}
+
+/// The threads end with the test process.
+pub struct Model {
+    port: u16,
+    shared: Arc<Shared>,
+}
+
+impl Model {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::<Shared>::default();
+        let served = shared.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = served.clone();
+                // The client may close the connection at any time.
+                std::thread::spawn(move || drop(serve(stream, &shared)));
+            }
+        });
+        Self { port, shared }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
+    }
+
+    /// Ends the wait of `[[hold]]`.
+    pub fn release(&self) {
+        *self.shared.released.lock().unwrap() = true;
+        self.shared.release.notify_all();
+    }
+
+    /// The key and the body of every request so far.
+    pub fn asked(&self) -> Vec<(String, Value)> {
+        self.shared.asked.lock().unwrap().clone()
+    }
+}
+
+fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let path = line.split([' ', '?']).nth(1).unwrap_or_default().to_owned();
+    let (mut length, mut key) = (0, String::new());
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? <= 2 {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap_or_default();
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().unwrap(),
+            "authorization" | "x-api-key" => {
+                key = value.trim().trim_start_matches("Bearer ").to_owned();
+            }
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+
+    let protocol = match path.as_str() {
+        "/v1/responses" => Protocol::OpenAi,
+        "/v1/messages" => Protocol::Anthropic,
+        _ if path.ends_with(CAPABILITY) && body.is_object() => return mcp(stream, &body),
+        _ => return answer(&mut stream, 404, &json!({"error": {"message": "not here"}})),
+    };
+    shared.asked.lock().unwrap().push((key, body.clone()));
+    let mut reply = Reply {
+        stream,
+        protocol,
+        blocks: 0,
+    };
+    match next(&body) {
+        Next::Result(text) => {
+            reply.open()?;
+            reply.text(&[&format!("result: {text}")])?;
+            reply.close("end_turn")
+        }
+        Next::Order(order) => obey(&mut reply, &order, &body, shared),
+    }
+}
+
+fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
+    let body = body.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\nconnection: close\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn mcp(mut stream: TcpStream, body: &Value) -> io::Result<()> {
+    let result = match body["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({
+            "protocolVersion": body["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "host", "version": "1"},
+        }),
+        "tools/list" => json!({"tools": [{
+            "name": "ask",
+            "description": "Asks the host",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]}),
+        "tools/call" => json!({"content": [{"type": "text", "text": TOOL_ANSWER}]}),
+        _ if body["id"].is_null() => return answer(&mut stream, 202, &Value::Null),
+        _ => json!({}),
+    };
+    let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+    answer(&mut stream, 200, &reply)
+}
+
+enum Next {
+    Order(String),
+    Result(String),
+}
+
+fn next(body: &Value) -> Next {
+    let mut next = Next::Order("say nothing to do".into());
+    let messages = body["input"].as_array().or(body["messages"].as_array());
+    for message in messages.into_iter().flatten() {
+        if message["type"] == "function_call_output" {
+            next = Next::Result(text(&message["output"]));
+        }
+        if message["role"] != "user" {
+            continue;
+        }
+        for part in parts(&message["content"]) {
+            if part["type"] == "tool_result" {
+                next = Next::Result(text(&part["content"]));
+            } else if let Some(order) = orders(&text(&part)).pop() {
+                next = Next::Order(order);
+            }
+        }
+    }
+    next
+}
+
+fn parts(content: &Value) -> Vec<Value> {
+    match content {
+        Value::Array(parts) => parts.clone(),
+        other => vec![other.clone()],
+    }
+}
+
+fn text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().map(text).collect(),
+        other => other["text"].as_str().unwrap_or_default().into(),
+    }
+}
+
+fn orders(text: &str) -> Vec<String> {
+    let after = text.split("[[").skip(1);
+    let orders = after.filter_map(|rest| Some(rest.split_once("]]")?.0.to_owned()));
+    orders.collect()
+}
+
+fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Result<()> {
+    let (verb, rest) = order.split_once(' ').unwrap_or((order, ""));
+    if verb == "status" {
+        let status = rest.parse().unwrap();
+        let error = json!({"type": "error", "error": {"type": "refused", "message": "refused"}});
+        return answer(&mut reply.stream, status, &error);
+    }
+    reply.open()?;
+    match verb {
+        "say" => reply.text(&[rest])?,
+        // Every order of the conversation, so also those from before a resume.
+        "recall" => {
+            let messages = body["input"].as_array().or(body["messages"].as_array());
+            let users = messages.into_iter().flatten().filter(|m| m["role"] == "user");
+            let told: String = users.map(|m| text(&m["content"])).collect();
+            reply.text(&[&orders(&told).join(", ")])?;
+        }
+        "endless" => loop {
+            reply.text(&["on "; 10])?;
+            std::thread::sleep(Duration::from_millis(100));
+        },
+        "hold" => {
+            reply.start_text()?;
+            reply.delta("holding ")?;
+            let released = shared.released.lock().unwrap();
+            drop(shared.release.wait_while(released, |released| !*released));
+            reply.end_text("holding ")?;
+        }
+        "run" => {
+            reply.call(&shell(body, rest))?;
+            return reply.close("tool_use");
+        }
+        "ask" => {
+            reply.call(&host_tool(body))?;
+            return reply.close("tool_use");
+        }
+        _ => panic!("unknown order {order}"),
+    }
+    reply.close("end_turn")
+}
+
+struct ToolCall {
+    name: String,
+    namespace: Option<String>,
+    arguments: Value,
+}
+
+/// Every tool that the agent offers, with its namespace.
+fn tools(body: &Value) -> Vec<(Option<String>, String)> {
+    let name = |tool: &Value| tool["name"].as_str().unwrap_or_default().to_owned();
+    let mut tools = Vec::new();
+    for tool in parts(&body["tools"]) {
+        if tool["type"] == "namespace" {
+            let inner = parts(&tool["tools"]);
+            tools.extend(inner.iter().map(|inner| (Some(name(&tool)), name(inner))));
+        } else {
+            tools.push((None, name(&tool)));
+        }
+    }
+    tools
+}
+
+fn shell(body: &Value, command: &str) -> ToolCall {
+    let tools = tools(body);
+    let known = ["exec_command", "shell_command", "Bash", "PowerShell"];
+    let mut found = known.iter().filter(|name| tools.iter().any(|tool| tool.1 == **name));
+    let name = found.next().unwrap_or_else(|| panic!("no shell in {tools:?}"));
+    let argument = if *name == "exec_command" { "cmd" } else { "command" };
+    ToolCall {
+        name: (*name).into(),
+        namespace: None,
+        arguments: json!({argument: command}),
+    }
+}
+
+fn host_tool(body: &Value) -> ToolCall {
+    let tools = tools(body);
+    let of_host = |(namespace, name): &&(Option<String>, String)| {
+        let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
+        full.starts_with("mcp__host") && full.ends_with("ask")
+    };
+    let found = tools.iter().find(of_host);
+    let (namespace, name) = found.unwrap_or_else(|| panic!("no tool of the host in {tools:?}"));
+    ToolCall {
+        name: name.clone(),
+        namespace: namespace.clone(),
+        arguments: json!({}),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    OpenAi,
+    Anthropic,
+}
+
+/// A streamed answer in the protocol of its request.
+struct Reply {
+    stream: TcpStream,
+    protocol: Protocol,
+    /// How many blocks of text have started.
+    blocks: u64,
+}
+
+impl Reply {
+    fn event(&mut self, event: Value) -> io::Result<()> {
+        let name = event["type"].as_str().unwrap().to_owned();
+        write!(self.stream, "event: {name}\ndata: {event}\n\n")?;
+        self.stream.flush()
+    }
+
+    fn open(&mut self) -> io::Result<()> {
+        write!(
+            self.stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+        )?;
+        self.event(match self.protocol {
+            Protocol::OpenAi => json!({"type": "response.created", "response": {"id": "r"}}),
+            Protocol::Anthropic => json!({"type": "message_start", "message": {
+                "id": "m", "type": "message", "role": "assistant", "content": [],
+                "model": "test-model", "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 7, "output_tokens": 1},
+            }}),
+        })
+    }
+
+    fn text(&mut self, deltas: &[&str]) -> io::Result<()> {
+        self.start_text()?;
+        for delta in deltas {
+            self.delta(delta)?;
+        }
+        self.end_text(&deltas.concat())
+    }
+
+    fn start_text(&mut self) -> io::Result<()> {
+        let index = self.blocks;
+        self.blocks += 1;
+        self.event(match self.protocol {
+            Protocol::OpenAi => json!({"type": "response.output_item.added",
+                "output_index": index, "item": message(index, "")}),
+            Protocol::Anthropic => json!({"type": "content_block_start",
+                "index": index, "content_block": {"type": "text", "text": ""}}),
+        })
+    }
+
+    fn delta(&mut self, delta: &str) -> io::Result<()> {
+        let index = self.blocks - 1;
+        self.event(match self.protocol {
+            Protocol::OpenAi => json!({"type": "response.output_text.delta",
+                "item_id": format!("i{index}"), "output_index": index, "content_index": 0,
+                "delta": delta}),
+            Protocol::Anthropic => json!({"type": "content_block_delta",
+                "index": index, "delta": {"type": "text_delta", "text": delta}}),
+        })
+    }
+
+    fn end_text(&mut self, text: &str) -> io::Result<()> {
+        let index = self.blocks - 1;
+        self.event(match self.protocol {
+            Protocol::OpenAi => json!({"type": "response.output_item.done",
+                "output_index": index, "item": message(index, text)}),
+            Protocol::Anthropic => json!({"type": "content_block_stop", "index": index}),
+        })
+    }
+
+    fn call(&mut self, call: &ToolCall) -> io::Result<()> {
+        let arguments = call.arguments.to_string();
+        if let Protocol::OpenAi = self.protocol {
+            let mut item = json!({"type": "function_call", "id": "f", "call_id": "call-1",
+                "name": call.name, "arguments": arguments});
+            if let Some(namespace) = &call.namespace {
+                item["namespace"] = json!(namespace);
+            }
+            return self.event(json!({"type": "response.output_item.done",
+                "output_index": 0, "item": item}));
+        }
+        self.event(json!({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "call-1", "name": call.name, "input": {}}}))?;
+        self.event(json!({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": arguments}}))?;
+        self.event(json!({"type": "content_block_stop", "index": 0}))
+    }
+
+    fn close(&mut self, reason: &str) -> io::Result<()> {
+        if let Protocol::OpenAi = self.protocol {
+            return self.event(json!({"type": "response.completed", "response": {
+                "id": "r", "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
+                    "input_tokens_details": null, "output_tokens_details": null}}}));
+        }
+        self.event(json!({"type": "message_delta",
+            "delta": {"stop_reason": reason, "stop_sequence": null},
+            "usage": {"output_tokens": 3}}))?;
+        self.event(json!({"type": "message_stop"}))
+    }
+}
+
+fn message(index: u64, text: &str) -> Value {
+    let content = json!([{"type": "output_text", "text": text, "annotations": []}]);
+    let content = if text.is_empty() { json!([]) } else { content };
+    json!({"type": "message", "id": format!("i{index}"), "role": "assistant", "content": content})
+}
