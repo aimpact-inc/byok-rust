@@ -208,7 +208,10 @@ fn look_at_the_service(report: &mut Report<'_>, service: &Service) -> Result<boo
             report.good("byok is not installed as a service");
             return Ok(false);
         }
-        State::Stopped => report.run("The service does not run", "service start"),
+        State::Stopped => {
+            let start = format!("service --name {} start", service.name());
+            report.run("The service does not run", &start);
+        }
         State::Waiting => report.bad("The service ended and starts again soon", look),
         State::Running(_) => match service::starts(report.place.root)? {
             0 | 1 => report.good("The service runs"),

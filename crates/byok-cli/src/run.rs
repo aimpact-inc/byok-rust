@@ -18,7 +18,7 @@ use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
 #[cfg(unix)]
 use byok_platform::machine::ignores_hangup;
-use byok_store::{Mailbox, SqliteJournal, SqliteMailbox};
+use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, StoreError};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Display;
@@ -262,7 +262,15 @@ async fn begin(
     let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
     let transport = HttpTransport::new(identity, introduction)?;
     let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
-    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(failed)?;
+    let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(|error| {
+        let is_of_another_build = matches!(error, StoreError::Format { .. });
+        let failure = failed(format!("the journal of the tasks: {error}"));
+        if is_of_another_build {
+            failure.hint("Pair this device again with `byok pair`, which begins a new journal")
+        } else {
+            failure
+        }
+    })?;
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));

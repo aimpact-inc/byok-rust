@@ -12,6 +12,8 @@ const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
     reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -543,7 +545,11 @@ impl World {
                     assert_eq!(*rule.owner(), owner());
                     next.rules.insert(connection(rule.target()), rule);
                 }
-                Row::Root(_) | Row::Slots(_) | Row::Reactions(_) => {}
+                Row::Root(_)
+                | Row::Slots(_)
+                | Row::Reactions(_)
+                | Row::Routine(_)
+                | Row::OpenRoutines(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }
