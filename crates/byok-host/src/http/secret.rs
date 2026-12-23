@@ -63,7 +63,7 @@ pub(super) fn device_digest(device: &Device) -> String {
 }
 
 /// A UUID that everybody who knows the fields computes again.
-pub(super) fn uuid_of(fields: &[&str]) -> String {
+pub(crate) fn uuid_of(fields: &[&str]) -> String {
     let digest = json_digest(fields);
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);

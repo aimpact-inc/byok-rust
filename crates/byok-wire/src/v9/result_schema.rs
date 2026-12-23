@@ -1,7 +1,10 @@
 //! The subset of JSON Schema that an offer may freeze for its result.
 
+mod admit;
+
 use super::json::Json;
 use super::schema::{Result, Rule, Wire};
+pub use admit::Mismatch;
 use std::collections::HashSet;
 
 const MAX_BYTES: usize = 32_768;

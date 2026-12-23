@@ -145,13 +145,14 @@ impl fmt::Debug for Providers {
 }
 
 impl Providers {
-    /// `lock` is the one of the device root at `path`.
-    pub fn open(path: &Path, lock: DeviceRoot, secrets: Box<dyn Secrets>) -> Result<Self> {
+    /// Keeps the lock of the root.
+    pub fn open(root: &DeviceRoot, secrets: Box<dyn Secrets>) -> Result<Self> {
+        let path = root.path();
         let directory = Directory::open(path).map_err(ProviderError::Index)?;
         Ok(Self {
             directory: Mutex::new(directory),
             secrets,
-            _lock: lock,
+            _lock: root.share(),
         })
     }
 

@@ -3,17 +3,21 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod stage;
+
 use async_trait::async_trait;
 use byok_device::executions::{
     Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
 };
+use byok_device::home::DeviceRoot;
+use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, TurnEnd,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
+    Runtime, Session, SessionRef, StillRunning, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use std::fmt;
@@ -69,6 +73,8 @@ struct Plan {
     start_unproven: bool,
     /// The answer to every steer.
     refusal: Option<ControlError>,
+    /// The session opens only when its execution has its report.
+    slow_start: bool,
     /// The call that panics.
     panic: Option<&'static str>,
 }
@@ -81,6 +87,8 @@ struct Script {
     log: Mutex<Vec<String>>,
     plan: Plan,
     proofs: AtomicUsize,
+    /// Each one lets the runtime open one session.
+    opens: Semaphore,
     /// Each one lets the runtime answer one steer.
     answers: Semaphore,
     events: Mutex<Option<mpsc::Sender<Event>>>,
@@ -157,6 +165,7 @@ impl Workspaces for Seams {
                 effort: None,
                 instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
@@ -168,13 +177,11 @@ impl Workspaces for Seams {
         })
     }
 
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        self.0.prove()
-    }
-
     async fn release(&self, _offer: &Offer) {
         self.0.note("released");
     }
+
+    fn expect_release(&self, _attempt: &AttemptId, _soon: bool) {}
 }
 
 #[async_trait]
@@ -183,11 +190,18 @@ impl Runtime for Seams {
         &self.1
     }
 
+    async fn probe(&self, _launch: Launch) -> Result<Found, OpenError> {
+        unreachable!("the offer is admitted")
+    }
+
     async fn start(&self, _launch: Launch) -> Result<Session, OpenError> {
         self.0.enter("start");
         if self.0.plan.start_unproven {
             self.0.note("not started");
             return Err(StillRunning("scripted".into()).into());
+        }
+        if self.0.plan.slow_start {
+            self.0.opens.acquire().await.unwrap().forget();
         }
         let (sender, events) = mpsc::channel(1);
         *self.0.events.lock().unwrap() = Some(sender);
@@ -205,10 +219,12 @@ impl Control for Seams {
     }
 
     async fn prompt(&self, _text: String) -> Result<(), ControlError> {
+        self.0.enter("prompt");
         Ok(())
     }
 
     async fn steer(&self, text: String) -> Result<(), ControlError> {
+        self.0.enter("steer");
         self.0.note(format!("steer {text}"));
         if let Some(refusal) = &self.0.plan.refusal {
             return Err(refusal.clone());
@@ -261,6 +277,7 @@ struct Device {
     script: Arc<Script>,
     executions: Executions,
     outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    restart: watch::Receiver<Vec<RestartNeeded>>,
     _directory: tempfile::TempDir,
 }
 
@@ -268,7 +285,10 @@ impl Device {
     /// Opens a device whose earlier start has stored `state`.
     async fn open(state: Option<Execution>, plan: Plan) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let journal = SqliteJournal::open(&directory.path().join("journal")).unwrap();
+        let root = stage::real(directory.path());
+        let homes = DeviceRoot::open(&root).unwrap().recover().await;
+        let restart = homes.restart_needed();
+        let journal = SqliteJournal::open(&root.join("journal")).unwrap();
         if let Some(execution) = state {
             let entry = Entry {
                 execution,
@@ -282,17 +302,19 @@ impl Device {
             log: Mutex::default(),
             plan,
             proofs: AtomicUsize::new(0),
+            opens: Semaphore::new(0),
             answers: Semaphore::new(0),
             events: Mutex::default(),
             unacknowledged: Mutex::default(),
             outgoing: sender,
         });
         let seams = Arc::new(Seams(script.clone(), descriptor()));
-        let executions = Executions::open(Arc::new(journal), seams.clone(), seams).await;
+        let executions = Executions::open(homes, Arc::new(journal), seams.clone(), seams).await;
         Self {
             script,
             executions: executions.unwrap(),
             outgoing,
+            restart,
             _directory: directory,
         }
     }
@@ -358,10 +380,18 @@ impl Device {
     }
 }
 
-async fn next_trouble(trouble: &mut watch::Receiver<String>) -> String {
-    let changed = timeout(Duration::from_secs(60), trouble.changed()).await;
-    changed.expect("no trouble").unwrap();
-    trouble.borrow_and_update().clone()
+/// Why the one execution stays as it is.
+async fn stuck(restart: &mut watch::Receiver<Vec<RestartNeeded>>) -> Stuck {
+    let needed = timeout(
+        Duration::from_secs(60),
+        restart.wait_for(|needed| !needed.is_empty()),
+    );
+    let needed = needed.await.expect("no restart is needed").unwrap();
+    let [RestartNeeded::ExecutionStuck { attempt, why }] = &needed[..] else {
+        panic!("{needed:?}")
+    };
+    assert_eq!(attempt, &self::attempt());
+    why.clone()
 }
 
 /// The state of an execution whose worker runs.
@@ -466,6 +496,23 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
     }
 }
 
+/// The start has not seen the cancellation. Its session is closed, and the agent never begins.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
+    let plan = Plan {
+        slow_start: true,
+        panic: Some("prompt"),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    device.claim().await;
+    device.executions.cancel(&attempt()).await.unwrap();
+    device.script.opens.add_permits(1);
+    device.script.until("released").await;
+    assert_eq!(device.script.log(), ["proven", "cancelled", "released"]);
+    assert!(device.restart.borrow().is_empty());
+}
+
 // --- Reports ------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -557,58 +604,45 @@ async fn a_worker_that_does_not_close_keeps_its_workspace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_orphan_that_does_not_end_keeps_its_workspace() {
-    let plan = Plan {
-        unproven: 3,
-        ..Plan::default()
-    };
-    let device = Device::open(Some(running()), plan).await;
-    device.script.until("released").await;
-    // An interruption does not say that the work has stopped.
-    let unproven = ["interrupted", "unproven", "unproven", "unproven"];
-    let ended = ["proven", "released"];
-    assert_eq!(device.script.log(), [&unproven[..], &ended[..]].concat());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     let plan = Plan {
         start_unproven: true,
         ..Plan::default()
     };
     let mut device = Device::open(None, plan).await;
-    let mut trouble = device.executions.trouble();
     device.claim().await;
-    for _ in 0..3 {
-        let trouble = next_trouble(&mut trouble).await;
-        assert_eq!(trouble, StillRunning("scripted".into()).to_string());
-    }
+    let why = stuck(&mut device.restart).await;
+    assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
+    sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_is_reported_and_releases_nothing() {
-    for call in ["admit", "start", "encode", "close"] {
+    for call in ["admit", "start", "encode", "close", "steer"] {
         let plan = Plan {
             panic: Some(call),
             ..Plan::default()
         };
         let mut device = Device::open(None, plan).await;
-        let mut trouble = device.executions.trouble();
         let offered = device.executions.offer(offer(), String::new()).await;
         offered.unwrap();
         if call != "admit" {
             assert!(matches!(device.next().await, Message::Claim { .. }));
             device.executions.claim_accepted(&attempt());
         }
+        if call == "steer" {
+            assert_eq!(device.next().await, Message::Start);
+            let steered = device.executions.steer(&attempt(), steer("1")).await;
+            assert_eq!(steered, Err(Unacknowledged));
+        }
         if matches!(call, "encode" | "close") {
             assert_eq!(device.next().await, Message::Start);
             let cancelled = device.executions.cancel(&attempt()).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
-        let reported = next_trouble(&mut trouble).await;
-        assert!(reported.contains("attempt-1"), "{call}: {reported}");
-        assert!(reported.contains("panicked"), "{call}: {reported}");
+        let why = stuck(&mut device.restart).await;
+        assert_eq!(why, Stuck::Panicked, "{call}");
         if call == "start" {
             device.executions.cancel(&attempt()).await.unwrap();
         }
