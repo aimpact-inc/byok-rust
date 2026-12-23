@@ -282,10 +282,14 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 name = "byok-bot-collaboration"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "byok-kernel",
+ "byok-store",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -355,6 +359,7 @@ dependencies = [
  "byok-device",
  "byok-kernel",
  "byok-platform",
+ "byok-runtime",
  "byok-store",
  "byok-wire",
  "bytes",

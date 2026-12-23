@@ -53,6 +53,19 @@ impl Failure {
         self.text = format!("{}. {hint}", self.text);
         self
     }
+
+    /// For something that the open key store does not have. The one of the desktop and a file do not
+    /// know of each other.
+    pub fn maybe_in_another_store(self) -> Self {
+        if cfg!(target_os = "linux") {
+            self.hint(
+                "If you gave --key-file before, name the same file here, and if you did not, \
+                 leave it out",
+            )
+        } else {
+            self
+        }
+    }
 }
 
 impl From<KeyStoreError> for Failure {

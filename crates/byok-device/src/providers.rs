@@ -216,16 +216,21 @@ impl Providers {
         Ok(profile)
     }
 
-    /// An absent profile is already removed. After an error it may be gone or not.
-    pub fn remove(&self, profile_ref: &ProviderProfileRef) -> Result<()> {
+    /// `false` when the key store of this value has no such profile. Its name stays then, because
+    /// another key store may have it. After an error it may be gone or not.
+    pub fn remove(&self, profile_ref: &ProviderProfileRef) -> Result<bool> {
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
         let Some(name) = index.name(profile_ref.as_str()) else {
-            return Ok(());
+            return Ok(false);
         };
+        if self.secrets.read(&name)?.map(Zeroizing::new).is_none() {
+            return Ok(false);
+        }
         self.secrets.delete(&name)?;
         index.entries.remove(profile_ref.as_str());
-        index.write(&directory, seen)
+        index.write(&directory, seen)?;
+        Ok(true)
     }
 
     /// In the order of their refs.

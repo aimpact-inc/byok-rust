@@ -1,7 +1,7 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
 use crate::failure::{Exit, Failure};
-use crate::secret;
+use crate::{has_root, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
@@ -74,20 +74,24 @@ pub(crate) fn pair(
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
 }
 
+/// `unfinished` is the Host of a pairing that has begun.
+fn not_paired(unfinished: Option<String>) -> Failure {
+    let failure = Failure::new(Exit::NotPaired, "this device is not paired");
+    match unfinished {
+        Some(origin) => failure.hint(finish(&origin)),
+        None => failure.maybe_in_another_store(),
+    }
+}
+
+fn finish(origin: &str) -> String {
+    format!("A pairing with {origin} has begun and is not finished. Repeat it with the same code")
+}
+
 /// What this machine knows. It does not ask the Host.
 pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     let Stored { paired, unfinished } = stored(root, secrets)?;
-    let unfinished = unfinished.map(|origin| {
-        format!(
-            "A pairing with {origin} has begun and is not finished. Repeat it with the same code"
-        )
-    });
     let Some(paired) = paired else {
-        let failure = Failure::new(Exit::NotPaired, "this device is not paired");
-        return Err(match unfinished {
-            Some(unfinished) => failure.hint(unfinished),
-            None => failure,
-        });
+        return Err(not_paired(unfinished));
     };
     let Installation {
         tenant_id,
@@ -100,16 +104,16 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
         tenant_id.as_str(),
         device_id.as_str(),
     );
-    if let Some(unfinished) = unfinished {
-        let _ = writeln!(text, "{unfinished}.");
+    if let Some(origin) = unfinished {
+        let _ = writeln!(text, "{}.", finish(&origin));
     }
     Ok(text)
 }
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
-    if root.exists() {
-        forget(&DeviceRoot::open(root)?, secrets)?;
+    if !has_root(root)? || !forget(&DeviceRoot::open(root)?, secrets)? {
+        return Err(not_paired(None));
     }
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";

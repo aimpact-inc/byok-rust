@@ -73,12 +73,16 @@ impl Secrets for Files {
     }
 }
 
-fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
-    let settings = Settings {
+pub fn settings(url: &str) -> Settings {
+    Settings {
         server_url: url.to_owned(),
         product_id: PRODUCT.to_owned(),
         device_name: DeviceName::new("test \"device\"").unwrap(),
-    };
+    }
+}
+
+fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
+    let settings = settings(url);
     Identity::open(&lock(place), settings, Box::new(files(place, fault)))
 }
 
@@ -127,6 +131,10 @@ impl Device {
 
     pub fn secrets(&self) -> Files {
         files(&self.place(), None)
+    }
+
+    pub fn secrets_with(&self, fault: Fault) -> Files {
+        files(&self.place(), Some(fault))
     }
 
     pub fn open(&self, url: &str) -> Identity {

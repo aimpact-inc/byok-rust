@@ -260,7 +260,9 @@ fn a_runtime_that_shuts_down_gives_a_waiting_caller_an_error() {
     assert!(matches!(result, Err(IdentityError::ShutDown)), "{result:?}");
 }
 
-#[tokio::test]
+/// The pairing still runs when the root is opened again, which blocks this thread. So the pairing
+/// needs another one to end on.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_pairing_is_finished_and_known() {
     let (host, device) = (Host::start(), Device::new());
     let identity = device.open(&host.url);
@@ -302,6 +304,24 @@ async fn an_unfinished_pairing_goes_to_no_other_host() {
     assert!(matches!(kept, Err(IdentityError::PairingUnfinished)));
     identity.resume().await.unwrap().unwrap();
     assert_eq!(host.device_ids(), [device_id(&identity)]);
+}
+
+#[tokio::test]
+async fn a_repeat_with_the_same_code_corrects_the_product() {
+    let (host, device) = (Host::start(), Device::new());
+    let mut settings = device::settings(&host.url);
+    settings.product_id = "mistyped".to_owned();
+    let secrets = device.secrets_with(Fault::Fail(2));
+    let identity = Identity::open(&device.lock(), settings, Box::new(secrets)).unwrap();
+    let code = host.code();
+    identity.pair(&code).await.unwrap_err();
+    drop(identity);
+
+    let identity = device.open(&host.url);
+    identity.pair(&code).await.unwrap();
+    assert_eq!(host.state().registrations, 1);
+    let known = stored(&device.root(), &device.secrets()).unwrap();
+    assert_eq!(known.paired.unwrap().product_id, host::PRODUCT);
 }
 
 #[tokio::test]
@@ -648,6 +668,8 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    forget(&device.lock(), &device.secrets()).unwrap();
+    assert!(!forget(&device.lock(), &device::Nothing).unwrap());
+    assert!(forget(&device.lock(), &device.secrets()).unwrap());
+    assert!(!forget(&device.lock(), &device.secrets()).unwrap());
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

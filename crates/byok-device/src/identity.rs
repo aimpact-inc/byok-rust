@@ -184,12 +184,17 @@ pub fn stored(root: &Path, secrets: &dyn Secrets) -> Result<Stored> {
     })
 }
 
-/// [`Identity::unpair`] for somebody who does not know the Host, also when the entry cannot be read.
-pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<()> {
-    if let Some(slot) = existing_slot(root.path()).map_err(IdentityError::Slot)? {
-        secrets.delete(&slot)?;
+/// [`Identity::unpair`] for somebody who does not know the Host, also when nobody can decode the
+/// entry. `false` when `secrets` had no entry: the pairing may be in another key store.
+pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<bool> {
+    let Some(slot) = existing_slot(root.path()).map_err(IdentityError::Slot)? else {
+        return Ok(false);
+    };
+    if secrets.read(&slot)?.map(Zeroizing::new).is_none() {
+        return Ok(false);
     }
-    Ok(())
+    secrets.delete(&slot)?;
+    Ok(true)
 }
 
 /// `None` for an entry that this version did not write.
@@ -422,8 +427,12 @@ impl Inner {
     async fn pair(self: Arc<Self>, code: SecretText) -> Result<Installation> {
         // An entry that cannot be read has nothing to finish.
         let staged = self.state().entry.clone().and_then(|entry| entry.attempt);
-        if let Some(staged) = staged {
+        if let Some(mut staged) = staged {
             let is_same = staged.request.pairing_code == code;
+            if is_same {
+                // The user may have corrected it. The request has only digests of it, and stays.
+                staged.product_id.clone_from(&self.settings.product_id);
+            }
             match self.finish(staged).await {
                 Ok(_) | Err(IdentityError::CodeRejected) if !is_same => {}
                 decided => return decided,

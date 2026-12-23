@@ -44,6 +44,14 @@ impl Machine {
         run(self.command().args(arguments), input).await
     }
 
+    async fn with_another_store(&self, arguments: &[&str]) -> Said {
+        let elsewhere = self.path("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let mut command = self.command();
+        command.args(arguments).env("BYOK_TEST_KEYS", elsewhere);
+        run(&mut command, "").await
+    }
+
     async fn pair(&self, host: &str, code: &str) -> Said {
         let arguments = ["pair", host, "--product", PRODUCT, "--name", "box"];
         self.byok(&arguments, &format!("{code}\n")).await
@@ -113,6 +121,10 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert_eq!(refused.exit, 4, "{}", refused.text);
     assert!(!refused.text.contains("WRONG-CODE"));
     assert_eq!(machine.byok(&["status"], "").await.text, status.text);
+
+    // Another key store does not have it, and must not say that it is gone.
+    assert_eq!(machine.with_another_store(&["unpair"]).await.exit, 3);
+    assert_eq!(machine.byok(&["status"], "").await.exit, 0);
 
     assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
     assert_eq!(machine.stored(), Vec::<String>::new());
@@ -190,7 +202,10 @@ async fn a_profile_of_a_model_service_is_set_shown_and_removed() {
     assert_eq!(kept.exit, 0, "{}", kept.text);
     assert!(machine.stored()[0].contains(KEY));
 
-    let removed = machine.byok(&["provider", "remove", "mine"], "").await;
+    let remove = ["provider", "remove", "mine"];
+    let absent = machine.with_another_store(&remove).await;
+    assert_eq!(absent.exit, 1, "{}", absent.text);
+    let removed = machine.byok(&remove, "").await;
     assert_eq!(removed.exit, 0, "{}", removed.text);
     assert_eq!(machine.stored(), Vec::<String>::new());
     assert_eq!(machine.byok(&["provider", "list"], "").await.text, "");
