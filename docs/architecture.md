@@ -311,6 +311,8 @@ stateDiagram-v2
 
 改变 Run 只有一个入口 `byok_host::runs::Runs`：产品的提交和取消、设备的报告、定时器和吊销都经过它。所以每个新的 Run 都检查过它引用的 blob，跟着 Run 一起变的数据（例如 Bot 的回合）只要实现一次 `Follower`，就和每一步写在同一次提交里。只在某一步附加的内容用 `Runs::apply` 的 `Join`，它可以拒绝这一步。
 
+agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把它用 `agent.home.projection` 先送到设备，设备存好以后用 `PUT /byok/agent-home-projections/{请求}/completion` 回一次，之后每个 Run 都带着它。说明存成一行，mailbox 里的消息只指向这一行，所以没被读过的旧说明不会再送。修订号只增不减，也不小于时钟，Host 丢了数据也不会落后于设备。`Follower::home` 和这次回答在同一次提交里写自己的行。
+
 | 路径 | 谁调用 | 凭证 |
 | --- | --- | --- |
 | `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |

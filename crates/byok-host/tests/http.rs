@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::Owner;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
-use byok_kernel::{InstallationId, Lane};
+use byok_kernel::{AgentId, InstallationId, Lane};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -498,6 +498,93 @@ async fn a_run_that_reads_the_home_is_offered_beside_its_writer() {
         (access(0), access(1)),
         (&Value::Null, &json!("memory-reader"))
     );
+}
+
+/// The last text that a device was given: the number of its message, and the message.
+async fn given(host: &Host, device: &Device, after: u64) -> Option<(u64, Value)> {
+    let (status, body) = host.poll(device, &format!("cursor={after}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let event = body["events"].as_array().unwrap().last()?.clone();
+    assert_eq!(event["type"], "agent.home.projection");
+    assert_eq!(event["task_id"], Value::Null);
+    Some((body["cursor"].as_u64().unwrap(), event["payload"].clone()))
+}
+
+async fn answers(
+    host: &Host,
+    device: &Device,
+    question: &Value,
+    outcome: &str,
+) -> (StatusCode, Value) {
+    let id = question["requestId"].as_str().unwrap();
+    let path = format!("/byok/agent-home-projections/{id}/completion");
+    let mut body = question.clone();
+    body.as_object_mut().unwrap().remove("projection");
+    body["outcome"] = outcome.into();
+    let request = device.request(Method::PUT, &path);
+    host.send(request.body(body.to_string()).unwrap()).await
+}
+
+#[tokio::test]
+async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
+    let host = Host::new();
+    let [device, other] = [host.pair("a", 1).await, host.pair("a", 2).await];
+    let installation = InstallationId::new(device.id.as_str()).unwrap();
+    let agent = AgentId::new("agent").unwrap();
+    let give = async |text: &str| {
+        let now = host.app.environment.now();
+        let runs = &host.app.runs;
+        let tenant = tenant("a");
+        let given = runs.give_home(&tenant, &installation, &agent, text, now);
+        given.await.unwrap().0
+    };
+    let first = give(r#"Be "short"."#).await;
+    assert!(!first.is_there());
+    assert_eq!(give(r#"Be "short"."#).await, first);
+    let (seq, question) = given(&host, &device, 0).await.unwrap();
+    assert_eq!(seq, 1);
+    // The hash of the canonical JSON, computed by another program.
+    assert_eq!(
+        question["projectionHash"],
+        "sha256:ff06ba2bf6fb0896f6cf70fe4633f399632436f82a38988212547c805b47284d"
+    );
+    let projection = json!({"schemaVersion": "bot-profile.v1", "persona": r#"Be "short"."#});
+    assert_eq!(question["projection"], projection);
+    let revision = question["agentRef"]["profileRevision"].as_str().unwrap();
+    assert_eq!(revision, first.revision().to_string());
+
+    let mut wrong = question.clone();
+    wrong["projectionHash"] = format!("sha256:{}", "0".repeat(64)).into();
+    for (device, question, outcome, status) in [
+        (&other, &question, "applied", StatusCode::NOT_FOUND),
+        (&device, &wrong, "applied", StatusCode::UNPROCESSABLE_ENTITY),
+        (&device, &question, "applied", StatusCode::OK),
+        (&device, &question, "applied", StatusCode::OK),
+        (&device, &question, "idempotent", StatusCode::CONFLICT),
+    ] {
+        let (found, body) = answers(&host, device, question, outcome).await;
+        assert_eq!(found, status, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(body["status"], "applied");
+        }
+    }
+    let there = give(r#"Be "short"."#).await;
+    assert!(there.is_there());
+    assert_eq!(there.revision(), first.revision());
+    assert_eq!(given(&host, &device, 0).await, None);
+
+    // A newer text takes the place of one that nobody read, and a refused one goes out again.
+    give("Be long.").await;
+    let last = give("Be kind.").await;
+    let (seq, question) = given(&host, &device, 1).await.unwrap();
+    assert_eq!(seq, 3);
+    assert_eq!(question["projection"]["persona"], "Be kind.");
+    answers(&host, &device, &question, "stale").await;
+    let again = give("Be kind.").await;
+    assert!(!again.is_there());
+    assert!(again.revision() > last.revision());
+    assert_eq!(given(&host, &device, 3).await.unwrap().0, 4);
 }
 
 #[tokio::test]

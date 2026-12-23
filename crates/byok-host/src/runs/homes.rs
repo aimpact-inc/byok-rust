@@ -12,6 +12,7 @@ use byok_store::{StoreError, Versioned};
 use byok_wire::v9::PayloadError;
 use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
 use byok_wire::v9::common::{self, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid};
+use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::json::Json;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -49,6 +50,17 @@ pub(crate) enum Taken {
     Stale,
     /// It has this revision with another text.
     Conflict,
+}
+
+impl From<HomeProjectionOutcome> for Taken {
+    fn from(outcome: HomeProjectionOutcome) -> Self {
+        match outcome {
+            HomeProjectionOutcome::Applied => Self::Applied,
+            HomeProjectionOutcome::Idempotent => Self::Idempotent,
+            HomeProjectionOutcome::Stale => Self::Stale,
+            HomeProjectionOutcome::Conflict => Self::Conflict,
+        }
+    }
 }
 
 /// Without the text, which belongs to the user.
@@ -248,19 +260,18 @@ impl Runs {
         &self,
         tenant: &TenantId,
         installation: &InstallationId,
-        said: &HomeAgentRef,
-        request: &str,
-        hash: &str,
-        taken: Taken,
+        said: &HomeProjectionCompletion,
         now: u64,
-    ) -> Result<Result<Home, NotTaken>, StoreError> {
-        let Ok(agent) = AgentId::new(said.agent_id.as_str()) else {
+    ) -> Result<Result<Answer, NotTaken>, StoreError> {
+        let taken = Taken::from(said.outcome);
+        let Ok(agent) = AgentId::new(said.agent_ref.agent_id.as_str()) else {
             return Ok(Err(NotTaken::Unknown));
         };
         let key = key(installation, &agent);
         for _ in 0..MAX_CONFLICTS {
             let row = self.load_home(tenant, &key).await?;
-            let Some(row) = row.filter(|row| row.value.request(tenant) == request) else {
+            let Some(row) = row.filter(|row| row.value.request(tenant) == said.request_id.as_str())
+            else {
                 return Ok(Err(NotTaken::Unknown));
             };
             let mut home = row.value;
@@ -268,19 +279,20 @@ impl Runs {
                 HomeError::Unfit(error) => backend(error),
                 HomeError::Store(error) => error,
             })?;
-            if asked.agent_ref != *said || asked.projection_hash.as_str() != hash {
+            if asked.agent_ref != said.agent_ref || asked.projection_hash != said.projection_hash {
                 return Ok(Err(NotTaken::Mismatch));
             }
             if let Some(answer) = home.answer {
                 let same = answer.taken == taken;
-                return Ok(same.then_some(home).ok_or(NotTaken::Answered));
+                return Ok(same.then_some(answer).ok_or(NotTaken::Answered));
             }
-            home.answer = Some(Answer { taken, at: now });
+            let answer = Answer { taken, at: now };
+            home.answer = Some(answer);
             let mut rows = vec![home.row(Some(row.revision))?];
             let follower = self.follower.home(&*self.store, tenant, &home, now);
             rows.extend(follower.await?);
             match write_rows(&*self.store, tenant, Vec::new(), rows).await {
-                Ok(()) => return Ok(Ok(home)),
+                Ok(()) => return Ok(Ok(answer)),
                 Err(StoreError::Conflict) => {}
                 Err(error) => return Err(error),
             }
