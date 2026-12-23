@@ -23,8 +23,9 @@ use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 #[cfg(unix)]
 use real::processes;
@@ -206,6 +207,7 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
     }
 }
 
+/// Codex cannot win over its own file, so there the session does not start.
 async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", proxy.local_addr().unwrap());
@@ -230,11 +232,39 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
         name: "host".into(),
         url: rig.model.url(&format!("mcp/{CAPABILITY}")),
     }];
-    let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, "[[ask]]").await;
-    assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
-    session.control.close().await.unwrap();
+    let is_codex = rig.agent.id == "codex";
+    let write = |hosts: &str| {
+        if is_codex {
+            fs::write(
+                rig.stage.path("home/.codex/.env"),
+                format!("NO_PROXY={hosts}\n"),
+            )
+        } else {
+            let project = rig.stage.path("workspace/.claude");
+            fs::create_dir_all(&project).unwrap();
+            let settings = json!({"env": {"NO_PROXY": hosts, "no_proxy": hosts}});
+            fs::write(project.join("settings.json"), settings.to_string())
+        }
+        .unwrap();
+    };
+    for hosts in [None, Some("model.test"), Some("model.test,127.0.0.1")] {
+        hosts.inspect(|hosts| write(hosts));
+        let opened = rig.open(launch.clone()).await;
+        if is_codex && hosts == Some("model.test") {
+            let refused = opened.err().unwrap().to_string();
+            assert!(refused.contains("NO_PROXY without 127.0.0.1"), "{refused}");
+            continue;
+        }
+        let mut session = opened.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+        if cfg!(unix) && hosts.is_some() {
+            let (events, _) = ask(&mut session, "[[run printenv NO_PROXY]]").await;
+            assert!(format!("{events:?}").contains("model.test"), "{events:?}");
+        }
+        session.control.close().await.unwrap();
+    }
     let heard: Vec<String> = heard.try_iter().collect();
     assert!(
         !heard.iter().any(|line| line.contains("127.0.0.1")),
@@ -246,7 +276,7 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let grants = Arc::new(OneGrant::new());
-    let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+    let first = gateway.serve(Arc::new(Ask), grants.clone(), None);
     let first = first.unwrap();
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
@@ -271,7 +301,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     session.control.close().await.unwrap();
 
     let grants = Arc::new(OneGrant::new());
-    let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+    let second = gateway.serve(Arc::new(Ask), grants, Some(first.digest()));
     let second = second.unwrap();
     let addresses = [first.address().clone(), second.address().clone()];
     first.close().await;
@@ -305,8 +335,10 @@ async fn submits_a_result(rig: Rig) {
     }
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
-    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
-    let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
+    let contract = TerminalContract::new("report.v1").unwrap();
+    let contract = ResultContract::new(&contract, schema).unwrap();
+    let submit = Arc::new(SubmitResult::new(contract));
+    let serving = gateway.serve(submit.clone(), submit, None).unwrap();
     launch.mcp_servers = vec![serving.address().clone()];
     let mut session = rig.open(launch).await.unwrap();
     let (events, end) = ask(&mut session, "[[ask]]").await;

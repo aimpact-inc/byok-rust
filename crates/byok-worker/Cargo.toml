@@ -24,6 +24,7 @@ base64.workspace = true
 byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+dotenvy.workspace = true
 image.workspace = true
 oar.workspace = true
 reqwest.workspace = true
@@ -33,6 +34,7 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process"
 unicode-normalization.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 byok-device.workspace = true
