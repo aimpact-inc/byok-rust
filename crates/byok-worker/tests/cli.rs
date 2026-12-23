@@ -21,10 +21,10 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    ToolText, TurnEnd, open,
+    ToolText, TurnEnd, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
-use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
+use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::fs;
@@ -151,6 +151,7 @@ tests! {
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
+    tells_a_subscription_from_a_key
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
 }
@@ -403,6 +404,21 @@ async fn asks_the_model_for_the_effort(rig: Rig) {
     assert!(efforts.contains(&Some("low")), "{efforts:?}");
 }
 
+async fn tells_a_subscription_from_a_key(rig: Rig) {
+    let mut launch = rig.launch();
+    launch.subscription = true;
+    let runtime = rig.runtime(&launch).await;
+    let refused = probe(&runtime, launch.clone()).await;
+    let missing = OpenError::Missing("subscription".into());
+    assert_eq!(refused, Err(missing.clone()));
+    let refused = open(&runtime, launch.clone()).await;
+    assert_eq!(refused.map(drop), Err(missing));
+
+    (rig.agent.subscribe)(&rig, &mut launch);
+    let found = probe(&runtime, launch.clone()).await.unwrap();
+    assert_eq!(Some(found.executable), launch.executable);
+}
+
 async fn fails_only_when_the_provider_does(rig: Rig) {
     let mut session = rig.session().await;
     for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
@@ -586,7 +602,10 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     session.control.close().await.unwrap();
     assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
     // The search finds what is there.
-    assert_eq!(rig.stage.files_with(OWN_KEY), ["home/.codex/auth.json"]);
+    assert_eq!(
+        rig.stage.files_with(real::OWN_KEY),
+        ["home/.codex/auth.json"]
+    );
 
     // Codex passes on what the provider says, and keeps it in its own files.
     let mut launch = rig.launch();

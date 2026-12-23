@@ -45,6 +45,31 @@
 | 20 | 一页里未知类型之前有空号就整页拒绝，说不出它保护什么 | `client/src/daemon/long-poll-transport.ts:192` | 不要这条。未知类型本来就挡住游标 | 删掉这项检查 |
 | 21 | 第一条消息前要先把游标 0 写盘，用“没有游标”和“0”表示两种状态 | `client/src/daemon/connection-manager.ts:910` | 游标总是一个数字，轮询总是带上它。少一次写入和一个状态 | 游标默认 0，删掉初始化分支。要先确认 Host 对 `cursor=0` 和省略游标的处理 |
 | 22 | 单写者靠租约标记文件，要比主机、启动次数、pid 和启动时间来猜写入者还在不在，Windows 上复用的 pid 会让标记留到重启 | `client/src/agent-home-writer.ts:18`、`:269` | 用系统文件锁，进程死了内核自己放开。不用推断 | Node 没有这个调用，要靠原生模块。不单独带回 |
+| 23 | runtime 做不做得到一个选项要查四遍：设备拿广播过的能力查一遍、拿 descriptor 查一遍，adapter 的 `prepare()` 再查，启动时又和 manifest 比一遍 | `client/src/daemon/task-runner/offer-runtime.ts:592`；`client/src/adapters/cursor/cursor-adapter.ts:154`、`:171` | 只有 `byok_runtime` 里的一个函数，认领前的 `probe` 和认领后的 `open` 都用它 | adapter 只填 descriptor，`prepare()` 和 `start()` 里的重复检查删掉 |
+| 24 | 一个太大的工具回答会关掉整个 MCP 会话 | `client/src/mcp-server/index.ts` 的 `closeOutboundLimit` | 只有这一次调用失败，其他工具照常 | 默认返回工具错误 |
+| 25 | 网关的工具按上游给的顺序列出，重开会话时不核对 | `client/src/mcp/loopback-gateway.ts:266` | 排好序，带摘要。工具变了就换新会话，不悄悄丢掉厂商缓存 | 排序，摘要和会话一起存 |
+| 26 | 网关为一次请求维护会话表、淘汰、SSE 和模拟的 stdio | `client/src/mcp-server/http.ts:86-224` | 一个请求一个 JSON 应答，地址就是会话 | 没有进度的自定义工具先改 |
+| 27 | 路由状态靠可选字段和标记拼出来 | `client/src/mcp/loopback-gateway.ts:69-85` | 会话和授权各有一个生命周期值 | 每条路由和每次授权各用一个 AbortController |
+| 28 | agent 结果先写一个持久文件，但重启、失败和取消都不读它 | `client/src/daemon/agent-result-store.ts` | 放在内存里，终态才是持久的事实。少一次写入，不用清理 | 删掉这个 store |
+| 29 | 为一个工具单独起进程和控制 socket | `client/src/bin/agent-result-mcp-server.ts` | 在进程内提供 | 用网关的 `custom` 上游 |
+| 30 | 只读工具在 MCP 服务旁边再声明一遍 | `client/src/host-extensions.ts:63`、`:144` | 定义和实现是同一个 `Tool`，不会不一致 | 删 `readOperations`，从注册的工具得出 |
+| 31 | 外部动作超时或 Host 重启后，结果永远是未知 | `bot-collaboration/src/rules/cards.ts:40` | 用只读的 `find` 去问对方系统，把回执补上。动作不重做 | 给 `CardConnector` 加 `find` |
+| 32 | 回执丢了会把文档再建一次 | `CliConnectorService`，见 `docs/researches/2026-12-19-3326-external-write-recovery.md` | 先提交“开始了”，一个 key 只执行一次 | 调用厂商之前先写一行 |
+| 33 | 连接器用返回 `true` 或 `false` 认领卡片 | `examples/desktop-bot-app/src/host/k8/conversation.ts:150-180` | 按名字找到动作，动作返回 `Outcome` | 每个分支写成自己的 `run` 和 `find` |
+| 34 | 对账在哪把锁下做的，存下来到运行时再比 | `client/src/daemon/create-daemon/start-run.ts:48` | 用类型串起来，漏不掉一步 | 同样用类型传递 |
+| 35 | 进程记录有一份坏了就停下，让用户手工清理 | `client/src/daemon/owned-process-ledger.ts:32`、`:125` | 能读的都收尾，再说出剩下的，并继续重试 | 同样处理 |
+| 36 | 启动时收不了尾，只写 `console.error` | `client/src/daemon/startup-ownership.ts:84`、`:104` | 有一个可读的状态，界面能告诉用户 | 把状态放进 daemon 的 status |
+| 37 | 临时目录有认领、第二个短根目录和 `released` 标记 | `client/src/daemon/retention/scratch.ts:82`、`:221`、`:318` | 设备锁下的 `tmp/<n>`，启动时清空 | 同样处理 |
+| 38 | 谁能等 home 空出来，由三种计数拼出来 | `client/src/daemon/task-runner/offer-admission.ts:70-130` | 只有 `expect_release` 一处 | 合成一条规则（TS #476） |
+| 39 | 内容存储用清单、预留和 `uploaded` 标记说同一件事 | `core/src/blob.ts:122`；`cloud/src/handlers/blobs.ts:85`、`:139` | 有名字的文件就是事实 | 删清单和预留 |
+| 40 | 上传整份读进内存，同时只能有一个 PUT | `cloud/src/handlers/blobs.ts:240`、`:264` | 按 256 KiB 流式写，边收边算摘要 | 改成流式 |
+| 41 | 读元数据时把内容也读出来 | `sqlite/blobs.ts:83`、`:125` | `size()` 只读元数据 | 选列 |
+| 42 | 同样的内容换一个类型就拒绝 | `in-memory/blobs.ts:112`；`sqlite/blobs.ts:154` | 类型属于引用，不属于内容 | 把类型移到引用上 |
+| 43 | 第二个没有类型的 401 算作吊销 | `client/src/daemon/auth-manager.ts:35-42` | 算暂时性失败，代理出错不会让设备停下 | 只认带类型的 401 |
+| 44 | 轮询的应答没有时限和大小上限 | `client/src/daemon/long-poll-transport.ts` | 两样都有 | 加上 |
+| 45 | 一个太大的进度事件会让任务失败 | `client/src/daemon/progress-batcher.ts:77` | 只发开头和结尾，实时显示不会毁掉工作 | 同样截短 |
+| 46 | 被永远拒绝的终态，只有带 blob 的加密报告才会换一条 | `client/src/daemon/sealed-task.ts:470`；`create-daemon/start-terminals.ts:166` | 所有永远不会收的报告都换成不带内容的终态，Host 知道每个任务的结局 | 同样处理 |
+| 47 | 不认识的控制消息会挡住整个收件箱 | `client/src/daemon` | 读过它继续往下，任务照常 | 同样处理 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 
@@ -65,7 +90,7 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 | macOS 上普通 fsync 不够，要用 `fullfsync` | `util/sqlite-support.ts` | store 已采用 |
 | Windows 的 Job 在启动后才绑定，中间派生的进程会漏掉 | `adapters/process-tree.ts` | M1-1 改为先挂起 |
 | Windows 上 `O_NOFOLLOW` 不起作用 | `task-runner/support.ts:614` | M2-4 用目录句柄 |
-| 对象存储路径不重算摘要，真正的校验在读取方 | `cloud-dataplane/src/stores/r2-blobs.ts` | M3-4 |
+| 内容的摘要由读取方校验，存储层不替它担保 | `cloud-dataplane/src/stores/r2-blobs.ts` | M3-4 |
 
 ## 下游实际用了什么
 

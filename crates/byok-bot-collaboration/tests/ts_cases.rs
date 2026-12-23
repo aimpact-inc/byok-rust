@@ -37,7 +37,7 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     ),
     ("an emoji that is not one", 13, "B-3, at the border"),
     (
-        "a reply with a text of the client",
+        "a reply that does not match its digest",
         2,
         "the text of a reply comes from the store",
     ),
@@ -2581,7 +2581,7 @@ fn framed(turn: &Value, said: &Value, items: &[Value]) -> String {
 fn owner_forward(case: &Value) -> Result<(String, String), &'static str> {
     let (args, after) = (&case["args"], &case["after"]);
     if case["error"] == "content_mismatch" {
-        return Err("a reply with a text of the client");
+        return Err("a reply that does not match its digest");
     }
     let (named, target) = (&args["quoted"][0], &args["target"]);
     let turn = |row: &Value, source: Source| Turn {

@@ -17,7 +17,7 @@ pub struct Entry {
 /// [`byok_kernel::device::decide`] makes a state to write.
 #[async_trait]
 pub trait Journal: Send + Sync {
-    /// Every execution. One that cannot be read fails the call.
+    /// Every execution, in the order in which they were first stored. One that cannot be read fails the call.
     async fn executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     async fn load(&self, attempt: &AttemptId) -> Result<Option<Entry>, StoreError>;
@@ -26,4 +26,7 @@ pub trait Journal: Send + Sync {
     /// counts, but a disk that failed may still hold the new one. The caller therefore repeats the
     /// same write, and does nothing else for the execution before that succeeds.
     async fn commit(&self, entry: &Entry) -> Result<(), StoreError>;
+
+    /// Forgets executions. One that is gone already is no error.
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError>;
 }

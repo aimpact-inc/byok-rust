@@ -564,6 +564,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use members::{Lineage, Mark, Seen};
+    use records::{Record, Unseen};
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -644,7 +645,8 @@ mod tests {
     }
 
     /// The session number of one record is in use, but nothing shows that it is the same session.
-    /// Another record is damaged. The healthy tree next to them still ends.
+    /// Another record is damaged, and one cannot be read for a while. The healthy tree next to them
+    /// still ends.
     #[test]
     fn a_tree_in_doubt_is_spared_and_does_not_hold_up_the_others() {
         let directory = tempfile::tempdir().unwrap();
@@ -664,6 +666,20 @@ mod tests {
                 std::fs::write(path, "seen 1").unwrap();
             }
         }
+        // It says nothing before it can be read, and no number leads to this session.
+        let (mut unread, unread_leader, unread_member) = abandoned_session();
+        unread.wait().unwrap();
+        record(&trees.records, unread_leader, &[unread_member]);
+        let unreadable = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let root = format!("{}.{}.tree", unread_leader.pid, unread_leader.start);
+                path.to_str().unwrap().ends_with(&root)
+            });
+        let unreadable = unreadable.unwrap();
+        std::fs::remove_file(&unreadable).unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
         let other_boot = "01234567-89AB-cdef-0123-456789abcdef.1.1.1.1";
         for name in [
             &format!("{other_boot}.tree"),
@@ -675,21 +691,29 @@ mod tests {
 
         let error = trees.end_orphans(within(3_000)).unwrap_err().to_string();
         assert!(
-            error.contains(&format!("[{}]", damaged_leader.pid)),
+            error.contains(&format!("root {} is damaged", damaged_leader.pid)),
             "{error}"
         );
+        assert!(
+            error.contains(&format!("root {} cannot be read", unread_leader.pid)),
+            "{error}"
+        );
+        assert!(runs(unread_member));
         assert!(error.contains(&format!("{{{}}}", leader.pid)), "{error}");
         assert!(runs(doubtful));
         assert!(!runs(healthy_member));
         // Its leader still has its number, so the session is known without the record.
         assert!(!runs(damaged_member));
-        // Both trees without a proof, and the file that is no record.
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
+        // The trees without a proof, and the file that is no record.
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 4);
         assert!(directory.path().join("journal.sqlite").exists());
 
         record(&trees.records, leader, &[doubtful]);
+        std::fs::remove_dir(&unreadable).unwrap();
+        record(&trees.records, unread_leader, &[unread_member]);
         trees.end_orphans(within(20_000)).unwrap_err();
         assert!(!runs(doubtful));
+        assert!(!runs(unread_member));
         healthy.wait().unwrap();
         damaged.wait().unwrap();
     }
@@ -728,6 +752,34 @@ mod tests {
         assert_eq!(look(&mut members, &[root, stranger, strangers_child]), [10]);
         // The stranger ends and leaves its child in the session.
         assert_eq!(look(&mut members, &[root, strangers_child]), [10]);
+    }
+
+    #[test]
+    fn a_member_that_a_record_names_late_is_looked_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let records = Records::new(directory.path(), "boot".into());
+        let root = entry(10, 1, 2, 10);
+        let mut known = Members::new(&root);
+        look(&mut known, &[root, entry(11, 2, 10, 11)]);
+        let record = |seen| Record {
+            owner: entry(9, 1, 1, 9).id,
+            root: root.id,
+            seen,
+        };
+        let unread = record(Err(Unseen::Unread("busy".into())));
+        let mut tree = Tracked::orphan(records, &unread);
+        // Without the record nothing leads to the member.
+        let table = Table::new(vec![entry(11, 2, 1, 11)]);
+        let mut gone = |record: &Record| {
+            let found = tree.members.find(&table);
+            tree.keep(&table, found);
+            let gone = tree.is_gone(&table, &Ok(vec![record.clone()]));
+            (gone.unwrap(), tree.members.running.len())
+        };
+        assert_eq!(gone(&unread), (false, 0));
+        let read = record(Ok(known.seen));
+        assert_eq!(gone(&read), (false, 0));
+        assert_eq!(gone(&read), (false, 1));
     }
 
     /// Where the system does not adopt, it tells the creator.

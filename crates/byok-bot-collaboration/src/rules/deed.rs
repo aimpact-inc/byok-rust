@@ -281,6 +281,10 @@ impl Doing<'_> {
                 return self.react(own.id(), of, message, emoji);
             }
             Deed::Continue { turn: new, request } => {
+                // One turn has one next step.
+                if self.turns.iter().any(|turn| turn.thread == *own.id()) {
+                    return Err(WhyNot::LimitReached);
+                }
                 let here = self.root.continued.get(own.id()).copied().unwrap_or(0);
                 let all: usize = self.root.continued.values().sum();
                 self.affordable(here < CONTINUED_PER_THREAD && all < CONTINUED_PER_ROOT)?;

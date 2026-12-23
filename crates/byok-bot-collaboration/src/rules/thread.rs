@@ -537,9 +537,14 @@ impl Thread {
         }
     }
 
-    /// The thread works, waits for something, or needs the owner. A store counts these threads
-    /// for each Bot, so nothing but the row decides it.
+    /// Another thread than the main one works, waits for something, or needs the owner. A store
+    /// counts these threads for each Bot, so nothing but the row decides it. The quota of now is
+    /// not in the row: a thread without work is not active when its model has none, and one whose
+    /// last turn failed for want of it is active until its next turn, even when it is back.
     pub fn is_active(&self) -> bool {
+        if self.is_main() {
+            return false;
+        }
         match self.status(&Live::default()) {
             Status::NeedsYou(_)
             | Status::Working { .. }
@@ -674,7 +679,12 @@ impl Thread {
     pub(super) fn retarget(&mut self, provider: String, reason: String) {
         self.provider = Some(provider);
         self.provider_reason = Some(reason);
-        self.unblock();
+        if let State::Open(open) = &mut self.state {
+            // A turn of the owner can wait in front of the blocked one.
+            for queued in &mut open.queue {
+                queued.block = None;
+            }
+        }
     }
 
     /// Puts a turn in its place and returns its position in the thread's history.
@@ -749,13 +759,17 @@ impl Thread {
         }
     }
 
-    /// Drops the occurrence of a routine that still waits. A newer one takes its place.
+    /// Drops the occurrence of a routine that still waits. A newer one takes its place. Work that
+    /// another turn handed over stays: it is charged to the root of that turn, and an occurrence
+    /// is its own root.
     pub(super) fn supersede(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
         if !matches!(self.origin, Origin::Routine) {
             return Ok(Vec::new());
         }
         let queue = &mut self.open()?.queue;
-        let old = queue.extract_if(.., |queued| queued.lane == Lane::Background);
+        let old = queue.extract_if(.., |queued| {
+            queued.lane == Lane::Background && queued.root == queued.turn
+        });
         Ok(old
             .map(|queued| end(queued.turn, Ending::Superseded, now))
             .collect())

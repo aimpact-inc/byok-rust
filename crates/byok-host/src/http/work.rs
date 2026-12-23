@@ -2,9 +2,10 @@
 
 use super::App;
 use super::answer::{Stop, internal};
+use super::blobs::{Readers, UnknownBlob};
 use byok_kernel::run::{Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
-use byok_store::runs::RunError;
+use byok_store::runs::{RunError, Step, apply};
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::offer::{HomeAccess, Offer};
 use byok_wire::v9::{Checked, MessageType, Payload, PayloadError};
@@ -39,8 +40,13 @@ pub struct Work {
 }
 
 impl App {
-    /// Accepts work. Every attempt of the run offers the same content.
-    pub async fn submit(&self, tenant: &TenantId, work: Work) -> Result<Applied, RunError> {
+    /// Accepts work. Every attempt of the run offers the same content. The blobs that the offer names
+    /// are in [`App::blobs`] already, and the commit of the run lets the device read them.
+    pub async fn submit(
+        &self,
+        tenant: &TenantId,
+        work: Work,
+    ) -> Result<Applied, RunError<UnknownBlob>> {
         let Work {
             run,
             installation,
@@ -55,6 +61,8 @@ impl App {
         };
         let offer =
             with_access(offer, access).map_err(|error| StoreError::Backend(error.into()))?;
+        let readers =
+            Readers::new(self, tenant, &installation, &offer).map_err(RunError::JoinRefused)?;
         let submission = Submission {
             id: run,
             installation,
@@ -66,7 +74,8 @@ impl App {
         };
         let request = Payload::from(offer).encode();
         let now = self.environment.now();
-        self.runs().submit(tenant, submission, request, now).await
+        let step = Step::Submit(submission, request);
+        apply(&*self.store, tenant, step, now, &readers).await
     }
 
     /// What was offered as this attempt.

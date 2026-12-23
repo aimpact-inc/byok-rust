@@ -175,11 +175,7 @@ impl World {
         let reach = Reach {
             threads: &threads,
             heard: &heard,
-            active: more
-                + threads
-                    .iter()
-                    .filter(|it| !it.is_main() && it.is_active())
-                    .count(),
+            active: more + threads.iter().filter(|it| it.is_active()).count(),
             providers: &["fast".into(), "deep".into()],
             limits,
         };
@@ -621,4 +617,102 @@ fn reactions_of_one_result_to_one_turn_are_one_row() {
         panic!("{given:?}")
     };
     assert_eq!(row.to["m"], ["1", "2"]);
+}
+
+/// The main thread is done, and another one waits with a blocked turn.
+fn with_blocked(origin: Origin) -> (World, ThreadId) {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    let mut row = serde_json::to_value(&world.threads[&id]).unwrap();
+    row["origin"] = json!(origin);
+    world
+        .threads
+        .insert(id.clone(), serde_json::from_value(row).unwrap());
+    let command = Command::Block {
+        thread: &world.threads[&id],
+        turn: world.threads[&id].next().unwrap().turn.clone(),
+        reason: "The model is gone".into(),
+    };
+    let rows = commit(decide(command, NOW).unwrap());
+    (world.after(&Step::Stop, rows), id)
+}
+
+#[test]
+fn a_new_occurrence_of_a_routine_leaves_the_work_of_another_thread() {
+    let (mut world, id) = with_blocked(Origin::Routine);
+    for new in ["first", "second"] {
+        let command = Command::Trigger {
+            bot: &world.bot,
+            thread: &world.threads[&id],
+            new: turn(new),
+            request: "event".into(),
+            authority: Authority::Owner,
+        };
+        let rows = commit(decide(command, NOW).unwrap());
+        world = world.after(&Step::Event(Authority::Owner), rows);
+    }
+    let waiting = world.threads[&id].queue().iter().map(|it| it.turn.clone());
+    assert_eq!(waiting.collect::<Vec<_>>(), [turn("t1"), turn("second")]);
+    assert!(world.ended.contains(&turn("first")));
+}
+
+#[test]
+fn another_model_unblocks_every_turn_that_waits() {
+    let (world, id) = with_blocked(Origin::Routine);
+    let send = Command::Send {
+        bot: &world.bot,
+        thread: &world.threads[&id],
+        joinable: None,
+        new: turn("mine"),
+        sender: "owner".into(),
+        message: Message {
+            id: "mine".into(),
+            text: "And this".into(),
+            images: Vec::new(),
+            received_at: NOW,
+        },
+        coalesce: None,
+    };
+    let world = world.after(&Step::Say, commit(decide(send, NOW).unwrap()));
+    assert!(world.threads[&id].queue()[1].block.is_some());
+    let retarget = Deed::Retarget {
+        thread: id.clone(),
+        provider: "deep".into(),
+        reason: "The other is gone".into(),
+    };
+    let world = world.step(Step::Say).step(Step::Run(main_id()));
+    let world = world.step(Step::End(main_id(), vec![retarget]));
+    let queue = world.threads[&id].queue();
+    assert_eq!(queue.len(), 2);
+    assert!(queue.iter().all(|queued| queued.block.is_none()));
+}
+
+#[test]
+fn a_turn_goes_on_once() {
+    let world = World::asked();
+    let mut world = world.step(Step::End(main_id(), vec![world.open(0)]));
+    let id = world
+        .threads
+        .keys()
+        .find(|id| **id != main_id())
+        .unwrap()
+        .clone();
+    world = world.step(Step::Run(id.clone()));
+    let deeds = vec![world.goes_on(), world.goes_on()];
+    let rows = commit(world.end(&id, deeds, &Limits::DEFAULT).unwrap());
+    assert_eq!(World::refused(&rows), [WhyNot::LimitReached]);
+}
+
+/// It works while it opens threads, and leaves room for all of them.
+#[test]
+fn the_main_thread_does_not_count_as_active() {
+    let world = World::asked();
+    let main = &world.threads[&main_id()];
+    assert!(main.running().is_some() && !main.is_active());
 }

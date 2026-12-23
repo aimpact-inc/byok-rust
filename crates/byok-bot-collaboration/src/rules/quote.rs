@@ -46,7 +46,7 @@ pub enum Forwarded<'a> {
         thread: &'a Thread,
         turn: &'a Turn,
         end: &'a TurnEnd,
-        /// As it is stored, never as a client sends it.
+        /// As it is stored.
         text: String,
     },
 }
