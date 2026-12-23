@@ -124,4 +124,4 @@ jobs:
           cargo build --package pi-runtime --bin pi-runtime --locked
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
-      - run: cargo test --package byok-worker --test pi --locked -- --ignored --test-threads=1
+      - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1

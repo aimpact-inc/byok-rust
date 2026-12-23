@@ -23,6 +23,9 @@ pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.
 pub const LEAK: &str = "SCRIPTED_LEAK";
 
+/// The file with the frames that the fake pi has read.
+pub const HEARD: &str = "pi.heard";
+
 /// macOS can hold up a new executable for more than a minute.
 pub const LONG: Duration = Duration::from_secs(180);
 

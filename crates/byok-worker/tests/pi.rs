@@ -8,6 +8,8 @@
 //! ```
 //!
 //! One at a time, because on Linux one device cannot always tell whose tree an orphan is from.
+//!
+//! The tests of [`with_a_fake`] need no program.
 
 #![allow(clippy::unwrap_used)]
 
@@ -18,7 +20,8 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol,
-    Provider, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict,
+    open,
 };
 use serde_json::{Value, json};
 use stage::model::Model;
@@ -29,12 +32,15 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
+const FAKE: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 const ASK: &str = "mcp__host__ask";
 const LOOK: &str = "mcp__host__look";
 const UNKNOWN: &str = "its outcome is unknown";
@@ -64,6 +70,11 @@ impl Rig {
     }
 
     fn launch(&self) -> Launch {
+        let program = std::env::var_os("BYOK_TEST_PI").expect("BYOK_TEST_PI is not set");
+        self.launch_of(program.into())
+    }
+
+    fn launch_of(&self, program: PathBuf) -> Launch {
         let mut launch = self.stage.launch();
         for name in ["HOME", "USERPROFILE"] {
             launch
@@ -74,8 +85,7 @@ impl Rig {
             let value = std::env::var_os(name);
             launch.env.extend(value.map(|value| (name.into(), value)));
         }
-        let program = std::env::var_os("BYOK_TEST_PI").expect("BYOK_TEST_PI is not set");
-        launch.executable = Some(program.into());
+        launch.executable = Some(program);
         launch.provider = Some(provider(self.model.url("")));
         launch
     }
@@ -145,15 +155,44 @@ fn unmarked(value: &Value) -> Value {
     values.map_or_else(|| value.clone(), |all| all.iter().map(unmarked).collect())
 }
 
-/// Whether a request has the tools and the system prompt of the one before, and goes on where that
-/// one ended.
+const CONVERSATION: [&str; 2] = ["messages", "input"];
+
+/// The places of the marks for the cache, counted in blocks from the start of the conversation.
+fn marks(body: &Value) -> Vec<usize> {
+    let messages = CONVERSATION.iter().find_map(|name| body[name].as_array());
+    let blocks = messages.unwrap().iter().flat_map(|message| {
+        let blocks = message["content"].as_array().cloned();
+        blocks.unwrap_or_else(|| vec![message["content"].clone()])
+    });
+    let marked = blocks.enumerate().filter(|(_, block)| {
+        let mark = &block["cache_control"];
+        !mark.is_null()
+    });
+    marked.map(|(at, _)| at).collect()
+}
+
+/// Whether a request goes on where the one before ended and has everything else in common with it,
+/// and whether the service can find what it keeps from that one. Anthropic looks for it 20 blocks
+/// back from a mark.
 fn goes_on(before: &Value, after: &Value) -> bool {
-    let [before, after] = [before, after].map(unmarked);
     // As text, because the order of the keys counts.
-    let text = |part: &str| [&before, &after].map(|body| body[part].to_string());
-    let same = |part: &str| text(part)[0] == text(part)[1];
-    let [before, after] = text("messages");
-    same("tools") && same("system") && after.starts_with(before.strip_suffix(']').unwrap())
+    let rest = |body: &Value| {
+        let mut body = body.clone();
+        for name in CONVERSATION {
+            body.as_object_mut().unwrap().remove(name);
+        }
+        body.to_string()
+    };
+    let conversation = |body: &Value| {
+        let messages = CONVERSATION.iter().find(|name| body[name].is_array());
+        unmarked(&body[messages.unwrap()]).to_string()
+    };
+    let start = conversation(before);
+    let end = marks(before).pop();
+    let found = |end: usize| marks(after).iter().any(|at| (end..end + 20).contains(at));
+    rest(before) == rest(after)
+        && conversation(after).starts_with(start.strip_suffix(']').unwrap())
+        && end.map_or_else(|| marks(after).is_empty(), found)
 }
 
 fn go_on(bodies: &[Value]) {
@@ -500,7 +539,15 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     dated["system"] = "Today is Wednesday".into();
     let mut turned = bodies[1].clone();
     turned["tools"].as_array_mut().unwrap().reverse();
-    assert!(!goes_on(&bodies[0], &dated) && !goes_on(&bodies[0], &turned));
+    let mut forced = bodies[1].clone();
+    forced["tool_choice"] = json!({"type": "any"});
+    let mut thinking = bodies[1].clone();
+    thinking["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+    let mut unmarked = unmarked(&bodies[1]);
+    unmarked["tools"] = bodies[1]["tools"].clone();
+    for changed in [dated, turned, forced, thinking, unmarked] {
+        assert!(!goes_on(&bodies[0], &changed), "{changed}");
+    }
     let marked = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#;
     assert!(bodies[0].to_string().contains(marked));
     for name in ["workspace", "home"] {
@@ -627,23 +674,34 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
     let control = session.control.clone();
-    let steer = || control.steer("[[say steered]]".into());
-    assert_eq!(steer().await, Err(ControlError::NotRunning));
+    // Gives pi the time to read it, and the answer if there is one so early.
+    let steer = async || {
+        let control = control.clone();
+        let mut steer = tokio::spawn(async move { control.steer("[[say steered]]".into()).await });
+        let _ = timeout(Duration::from_secs(2), &mut steer).await;
+        steer
+    };
+    let answer = async |steer: JoinHandle<_>| timeout(LONG, steer).await.unwrap().unwrap();
+    let nothing = control.steer("[[say steered]]".into()).await;
+    assert_eq!(nothing, Err(ControlError::NotRunning));
 
     // At once, so before pi works on the prompt.
     control.prompt("[[hold]]".into()).await.unwrap();
-    steer().await.unwrap();
+    let steered = steer().await;
     rig.model.release();
     let (events, end) = turn(&mut session.events).await;
     assert_eq!(end, TurnEnd::Completed);
     assert!(text(&events).ends_with("steered"), "{events:?}");
+    assert_eq!(answer(steered).await, Ok(()));
 
+    // The model does not get to it, and the caller learns that.
     control.prompt("[[endless]]".into()).await.unwrap();
     until_text(&mut session.events).await;
-    steer().await.unwrap();
+    let steered = steer().await;
     control.interrupt().await.unwrap();
     let (_, end) = turn(&mut session.events).await;
     assert_eq!(end, TurnEnd::Interrupted);
+    assert_eq!(answer(steered).await, Err(ControlError::NotRunning));
 
     let (events, end) = ask(&mut session, "[[say hi]]").await;
     assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
@@ -653,38 +711,358 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
-async fn refuses_what_it_cannot_honor() {
+async fn refuses_servers_whose_tools_it_cannot_have() {
     let rig = Rig::new();
-    let mut launches = [(); 4].map(|()| rig.launch());
-    launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
-    launches[1].mcp_servers = vec![McpServer {
+    let nobody = McpServer {
         name: "host".into(),
         url: rig.model.url("nothing"),
-    }];
+    };
     // TODO(aimpact-inc/pi-runtime#15): it opens when pi takes such a schema.
     let dialect = "https://json-schema.org/draft/2020-12/schema";
     let host = Host::start(&rig, json!({"$schema": dialect, "type": "object"}), None);
-    launches[2].mcp_servers = vec![host.server];
-    let host = Host::start(&rig, plain(), None);
-    let mut began = rig.launch();
-    began.mcp_servers = vec![host.server];
-    let began = rig.open(began).await.unwrap();
-    began.control.close().await.unwrap();
-    let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
-    let host = Host::start(&rig, other, None);
-    launches[3].mcp_servers = vec![host.server];
-    launches[3].resume = Some(began.control.session_ref());
-    for (launch, why) in launches.into_iter().zip([
-        "no session 0198c0de",
-        "the MCP server host",
-        "$schema dialect",
-        "began with other tools",
-    ]) {
+    for (server, why) in [
+        (nobody, "the MCP server host: 404"),
+        (host.server, "$schema dialect"),
+    ] {
+        let mut launch = rig.launch();
+        launch.mcp_servers = vec![server];
         let refused = rig.open(launch).await.unwrap_err();
         assert!(
             matches!(&refused, OpenError::Failed(reason) if reason.contains(why)),
             "{why}: {refused}"
         );
+    }
+}
+
+/// What the service receives decides what the conversation costs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
+    const CLAUDE: &str = "anthropic/claude-test";
+    const MARK: &str = r#""cache_control":{"type":"ephemeral"}"#;
+    const LONG_MARK: &str = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#;
+    const KEY: &str = r#""prompt_cache_key":""#;
+    let long = Some(CacheRetention::Long);
+    for (protocol, vendor, model, retention, expected) in [
+        (Protocol::AnthropicMessages, None, "m", None, &[MARK][..]),
+        (
+            Protocol::OpenAiChat,
+            Some("openrouter"),
+            CLAUDE,
+            long,
+            &[LONG_MARK, "x-session-id: "],
+        ),
+        (Protocol::OpenAiChat, None, CLAUDE, None, &[]),
+        (Protocol::OpenAiChat, Some("openai"), "m", None, &[KEY]),
+        (
+            Protocol::OpenAiChat,
+            Some("xai"),
+            "m",
+            None,
+            &["x-grok-conv-id: "],
+        ),
+        (Protocol::OpenAiResponses, None, "m", None, &[KEY]),
+    ] {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("the host says 4711"));
+        let mut launch = rig.launch();
+        launch.mcp_servers = vec![host.server.clone()];
+        let is_anthropic = protocol == Protocol::AnthropicMessages;
+        let path = if is_anthropic { "" } else { "v1" };
+        launch.provider = Some(Provider {
+            protocol,
+            vendor: vendor.map(Into::into),
+            model: model.into(),
+            cache_retention: retention,
+            ..provider(rig.model.url(path))
+        });
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        for prompt in ["[[ask]]", "[[say two]]"] {
+            let (events, end) = ask(&mut session, prompt).await;
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        }
+        session.control.close().await.unwrap();
+        launch.resume = Some(session.control.session_ref());
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say three]]").await;
+        assert_eq!((text(&events).as_str(), end), ("three", TurnEnd::Completed));
+        session.control.close().await.unwrap();
+
+        let received = rig.model.received();
+        assert_eq!(received.len(), 4);
+        println!("{protocol:?} {vendor:?} {model}\n{}\n", received.join("\n"));
+        go_on(&rig.bodies());
+        // The way to ask, and the name of the conversation, stay the same.
+        let ways = [
+            MARK,
+            LONG_MARK,
+            KEY,
+            "x-session-id: ",
+            "x-grok-conv-id: ",
+            "x-session-affinity: ",
+        ];
+        let named = |request: &String| -> Vec<String> {
+            let found = ways.iter().filter_map(|way| {
+                let (_, rest) = request.split_once(way)?;
+                let name: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+                Some(format!("{way}{name}"))
+            });
+            found.collect()
+        };
+        let first = named(&received[0]);
+        assert_eq!(first.len(), expected.len(), "{first:?}");
+        assert!(first.iter().zip(expected).all(|(a, b)| a.starts_with(b)));
+        assert!(received.iter().all(|request| named(request) == first));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn uses_the_proxy_of_the_user_but_not_for_this_machine() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let (told, mut asked) = unbounded_channel();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+            let _ = told.send(line.trim().to_owned());
+        }
+    });
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = format!("https://{}/v1", nobody.local_addr().unwrap());
+    drop(nobody);
+    for (base_url, exempt, proxied) in [
+        ("https://model.invalid/v1", "", true),
+        ("https://model.invalid/v1", "model.invalid", false),
+        (here.as_str(), "", false),
+    ] {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(base_url.into()));
+        launch.provider_key = Some(ProviderKey::new("sk-test".into()));
+        launch
+            .env
+            .insert("HTTPS_PROXY".into(), address.clone().into());
+        launch.env.insert("NO_PROXY".into(), exempt.into());
+        let mut session = rig.open(launch).await.unwrap();
+        let (_, end) = ask(&mut session, "hello").await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        session.control.close().await.unwrap();
+        let heard = std::iter::from_fn(|| asked.try_recv().ok()).next();
+        let expected = proxied.then(|| "CONNECT model.invalid:443 HTTP/1.1".to_owned());
+        assert_eq!(heard, expected, "{base_url} {exempt}");
+        while asked.try_recv().is_ok() {}
+    }
+}
+
+/// What the driver does on its own, on every platform. See `stage/fake_pi.rs`.
+mod with_a_fake {
+    use super::*;
+    use byok_runtime::pipe::QUESTIONS;
+    use stage::HEARD;
+
+    const KEY: &str = "sk-marker-7f3a-0000000000";
+
+    fn launch(rig: &Rig, host: &Host) -> (Launch, Questions) {
+        let (gate, questions) = gate();
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch.mcp_servers = vec![host.server.clone()];
+        launch.tool_gate = Some(gate);
+        (launch, questions)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gate_is_asked_for_every_call_however_many_there_are() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+
+        // The device sees no key, and the tool gets what the model wrote.
+        session
+            .control
+            .prompt("ask with (key)".into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, ASK);
+        assert_eq!(call.arguments, r#"{"text":"with [redacted]"}"#);
+        assert_eq!(host.runs(), 0, "the tool ran before the verdict");
+        let reason = "nobody may ask".to_owned();
+        answer.send(Verdict::Deny { reason }).unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(
+            (text(&events), end),
+            ("nobody may ask".into(), TurnEnd::Completed)
+        );
+        assert_eq!(host.runs(), 0);
+        session
+            .control
+            .prompt("ask with (key)".into())
+            .await
+            .unwrap();
+        question(&questions).await.1.send(Verdict::Allow).unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!((text(&events), end), ("seen".into(), TurnEnd::Completed));
+        assert!(fs::read_to_string(&host.ran).unwrap().contains(KEY));
+
+        // An even number, because they run in pairs.
+        let calls = QUESTIONS + 8;
+        let prompt = format!("look {calls}");
+        session.control.prompt(prompt).await.unwrap();
+        let mut open = Vec::new();
+        for _ in 0..QUESTIONS {
+            open.push(question(&questions).await.1);
+        }
+        for asked in 0..calls {
+            if asked >= QUESTIONS {
+                open.push(question(&questions).await.1);
+            }
+            open.remove(0).send(Verdict::Allow).unwrap();
+        }
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&events).matches("seen").count(), calls);
+        assert_eq!(host.runs(), 1 + calls);
+
+        let (_, end) = ask(&mut session, "quote").await;
+        let TurnEnd::Failed { message, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(message, "the provider does not know [redacted]");
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_call_runs_after_an_interrupt_and_a_pi_that_hangs_ends() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+        session.control.prompt("late".into()).await.unwrap();
+        until_text(&mut session.events).await;
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        assert!(
+            questions.lock().await.try_recv().is_err(),
+            "a late question"
+        );
+        assert_eq!(host.runs(), 0);
+
+        session.control.prompt("hang".into()).await.unwrap();
+        until_text(&mut session.events).await;
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        let hung = TurnEnd::Failed {
+            message: "pi did not end the turn in time".into(),
+            evidence: Evidence::Structured,
+        };
+        assert_eq!(end, hung);
+        assert_eq!(next(&mut session.events).await, None);
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_session_runs_no_call_again_and_keeps_its_words() {
+        let rig = Rig::new();
+        let schema = json!({"type": "object", "properties": {}, "required": []});
+        let host = Host::start(&rig, schema, Some("seen"));
+        let (mut launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (_, end) = ask(&mut session, "die").await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        session.control.close().await.unwrap();
+
+        launch.resume = Some(session.control.session_ref());
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "say hi").await;
+        assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
+        session.control.close().await.unwrap();
+        assert!(
+            questions.lock().await.try_recv().is_err(),
+            "a call ran again"
+        );
+        assert_eq!(host.runs(), 0);
+
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        let frames = heard
+            .lines()
+            .map(|line| -> Value { serde_json::from_str(line).unwrap() });
+        let (mut words, mut resolved) = (Vec::new(), Vec::new());
+        for frame in frames {
+            if frame["type"] == "configure_external_tools" {
+                words.push(frame["tools"].to_string());
+            }
+            if frame["type"] == "resolve_external_tool" {
+                assert!(frame["result"].to_string().contains(UNKNOWN));
+                resolved.push(frame["operationId"].clone());
+            }
+        }
+        assert_eq!(resolved, ["first", "second"]);
+        // The server turned them round in between.
+        assert_eq!(words.first(), words.last());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_what_it_cannot_honor() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (mut launch, _questions) = launch(&rig, &host);
+        let began = rig.open(launch.clone()).await.unwrap();
+        began.control.close().await.unwrap();
+
+        let provider = provider(rig.model.url(""));
+        for (option, provider) in [
+            (
+                "vendor",
+                Provider {
+                    vendor: Some("nobody".into()),
+                    ..provider.clone()
+                },
+            ),
+            (
+                "cache_retention",
+                Provider {
+                    protocol: Protocol::OpenAiResponses,
+                    cache_retention: Some(CacheRetention::Long),
+                    ..provider.clone()
+                },
+            ),
+        ] {
+            launch.provider = Some(provider);
+            let refused = rig.open(launch.clone()).await.unwrap_err();
+            assert_eq!(refused, OpenError::Unsupported(option.into()));
+        }
+
+        launch.provider = Some(provider.clone());
+        launch.resume = Some(began.control.session_ref());
+        let mut launches = [(); 5].map(|()| launch.clone());
+        launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
+        let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
+        launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
+        let mut changed = [(); 3].map(|()| provider.clone());
+        changed[0].model = "another".into();
+        changed[1].base_url = rig.model.url("v1");
+        changed[2].vendor = Some("anthropic".into());
+        for (launch, provider) in launches[2..].iter_mut().zip(changed) {
+            launch.provider = Some(provider);
+        }
+        for (launch, why) in launches.into_iter().zip([
+            "no session 0198c0de",
+            "other tools",
+            "another `model`",
+            "another `base_url`",
+            "another `vendor`",
+        ]) {
+            let refused = rig.open(launch).await.unwrap_err();
+            assert!(
+                matches!(&refused, OpenError::NotResumable(reason) if reason.contains(why)),
+                "{why}: {refused}"
+            );
+        }
     }
 }
 
@@ -819,11 +1197,13 @@ mod on_unix {
         const MARKER: &str = "sk-marker-7f3a-0000000000";
         let rig = Rig::new();
         let mut launch = rig.launch();
-        launch.provider_key = Some(byok_runtime::ProviderKey::new(MARKER.into()));
+        launch.provider_key = Some(ProviderKey::new(MARKER.into()));
         let mut session = rig.open(launch).await.unwrap();
         let (mut events, end) = ask(&mut session, "[[say hi]]").await;
         assert_eq!(end, TurnEnd::Completed);
-        let (more, end) = ask(&mut session, "[[status 401]]").await;
+        // The provider quotes the key, and pi passes on only the status.
+        let (more, end) = ask(&mut session, "[[quote]]").await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
         events.extend(more);
         assert!(!format!("{events:?} {end:?}").contains(MARKER));
         let asked = rig.model.asked();

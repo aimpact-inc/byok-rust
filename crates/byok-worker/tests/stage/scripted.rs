@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "fake_pi.rs"]
+mod fake_pi;
 #[path = "mod.rs"]
 mod stage;
 
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
             std::thread::sleep(LONG * 4);
             return ExitCode::SUCCESS;
         }
+        Some(flag) if flag == "--mode" => return fake_pi::run(args),
         Some(_) => agent(),
         None => {}
     }

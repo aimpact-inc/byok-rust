@@ -20,6 +20,8 @@ pub const TOOL_ANSWER: &str = "the host says 4711";
 struct Shared {
     /// The key and the body of every request to the provider.
     asked: Mutex<Vec<(String, Value)>>,
+    /// The bytes of the same requests.
+    received: Mutex<Vec<String>>,
     released: Mutex<bool>,
     release: Condvar,
 }
@@ -60,6 +62,11 @@ impl Model {
     pub fn asked(&self) -> Vec<(String, Value)> {
         self.shared.asked.lock().unwrap().clone()
     }
+
+    /// The lines of the head and the body of every request so far.
+    pub fn received(&self) -> Vec<String> {
+        self.shared.received.lock().unwrap().clone()
+    }
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
@@ -67,12 +74,14 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let path = line.split([' ', '?']).nth(1).unwrap_or_default().to_owned();
+    let mut received = line.clone();
     let (mut length, mut key) = (0, String::new());
     loop {
         line.clear();
         if reader.read_line(&mut line)? <= 2 {
             break;
         }
+        received.push_str(&line);
         let (name, value) = line.split_once(':').unwrap_or_default();
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
@@ -84,11 +93,13 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
+    received.push_str(&String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
 
     let protocol = match path.as_str() {
         "/v1/responses" => Protocol::OpenAi,
         "/v1/messages" => Protocol::Anthropic,
+        "/v1/chat/completions" => Protocol::Chat,
         _ if path.ends_with(CAPABILITY) && body.is_object() => {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
@@ -100,6 +111,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let number = {
         let mut asked = shared.asked.lock().unwrap();
         asked.push((key.clone(), body.clone()));
+        shared.received.lock().unwrap().push(received);
         asked.len()
     };
     let mut reply = Reply {
@@ -169,6 +181,9 @@ fn next(body: &Value) -> Next {
     for message in messages.into_iter().flatten() {
         if message["type"] == "function_call_output" {
             next = Next::Result(text(&message["output"]));
+        }
+        if message["role"] == "tool" {
+            next = Next::Result(text(&message["content"]));
         }
         if message["role"] != "user" {
             continue;
@@ -255,7 +270,10 @@ struct ToolCall {
 
 /// Every tool that the agent offers, with its namespace.
 fn tools(body: &Value) -> Vec<(Option<String>, String)> {
-    let name = |tool: &Value| tool["name"].as_str().unwrap_or_default().to_owned();
+    let name = |tool: &Value| {
+        let name = tool["name"].as_str().or(tool["function"]["name"].as_str());
+        name.unwrap_or_default().to_owned()
+    };
     let mut tools = Vec::new();
     for tool in parts(&body["tools"]) {
         if tool["type"] == "namespace" {
@@ -309,8 +327,10 @@ fn host_tool(body: &Value) -> ToolCall {
 
 #[derive(Clone, Copy)]
 enum Protocol {
+    /// The Responses API.
     OpenAi,
     Anthropic,
+    Chat,
 }
 
 /// A streamed answer in the protocol of its request.
@@ -325,8 +345,10 @@ struct Reply {
 
 impl Reply {
     fn event(&mut self, event: Value) -> io::Result<()> {
-        let name = event["type"].as_str().unwrap().to_owned();
-        write!(self.stream, "event: {name}\ndata: {event}\n\n")?;
+        if let Some(name) = event["type"].as_str() {
+            writeln!(self.stream, "event: {name}")?;
+        }
+        write!(self.stream, "data: {event}\n\n")?;
         self.stream.flush()
     }
 
@@ -342,6 +364,7 @@ impl Reply {
                 "model": "test-model", "stop_reason": null, "stop_sequence": null,
                 "usage": {"input_tokens": 7, "output_tokens": 1},
             }}),
+            Protocol::Chat => self.chunk(&json!({"role": "assistant"}), None),
         })
     }
 
@@ -361,6 +384,7 @@ impl Reply {
                 "output_index": index, "item": self.message(index, "")}),
             Protocol::Anthropic => json!({"type": "content_block_start",
                 "index": index, "content_block": {"type": "text", "text": ""}}),
+            Protocol::Chat => self.chunk(&json!({}), None),
         })
     }
 
@@ -372,6 +396,7 @@ impl Reply {
                 "delta": delta}),
             Protocol::Anthropic => json!({"type": "content_block_delta",
                 "index": index, "delta": {"type": "text_delta", "text": delta}}),
+            Protocol::Chat => self.chunk(&json!({"content": delta}), None),
         })
     }
 
@@ -381,6 +406,7 @@ impl Reply {
             Protocol::OpenAi => json!({"type": "response.output_item.done",
                 "output_index": index, "item": self.message(index, text)}),
             Protocol::Anthropic => json!({"type": "content_block_stop", "index": index}),
+            Protocol::Chat => self.chunk(&json!({}), None),
         })
     }
 
@@ -395,6 +421,11 @@ impl Reply {
             }
             return self.event(json!({"type": "response.output_item.done",
                 "output_index": 0, "item": item}));
+        }
+        if let Protocol::Chat = self.protocol {
+            let call = json!({"index": 0, "id": id, "type": "function",
+                "function": {"name": call.name, "arguments": arguments}});
+            return self.event(self.chunk(&json!({"tool_calls": [call]}), None));
         }
         self.event(
             json!({"type": "content_block_start", "index": 0, "content_block": {
@@ -411,10 +442,27 @@ impl Reply {
                 "id": "r", "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
                     "input_tokens_details": null, "output_tokens_details": null}}}));
         }
+        if let Protocol::Chat = self.protocol {
+            let reason = if reason == "tool_use" {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            self.event(self.chunk(&json!({}), Some(reason)))?;
+            self.event(json!({"choices": [], "usage": {"prompt_tokens": 7,
+                "completion_tokens": 3, "total_tokens": 10}}))?;
+            return write!(self.stream, "data: [DONE]\n\n");
+        }
         self.event(json!({"type": "message_delta",
             "delta": {"stop_reason": reason, "stop_sequence": null},
             "usage": {"output_tokens": 3}}))?;
         self.event(json!({"type": "message_stop"}))
+    }
+
+    fn chunk(&self, delta: &Value, reason: Option<&str>) -> Value {
+        json!({"id": format!("c{}", self.number), "object": "chat.completion.chunk",
+            "created": 0, "model": "test-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
     }
 
     fn item(&self, index: u64) -> String {
