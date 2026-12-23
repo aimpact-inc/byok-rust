@@ -50,14 +50,6 @@ async fn device() {
         }
     };
     assert_eq!(*orphans.borrow(), None);
-    let old = desk::of(&stage, "killed");
-    if attempt == "next" {
-        eprintln!(
-            "PROBE recovered, old agent dead {}, old worker dead {}",
-            old.is_dead("agent"),
-            old.is_dead("worker")
-        );
-    }
     // Before the first offer.
     let left = desk::scratches(&stage);
     assert!(left.is_empty(), "{left:?}");
@@ -81,26 +73,6 @@ async fn device() {
     }
     // The report does not wait for the end of the worker.
     stage.until("no worker is left", || desk::records(&stage).is_empty());
-}
-
-/// Three at a time, so that the machine is busy.
-#[test]
-fn probe() {
-    std::thread::scope(|scope| {
-        for _ in 0..3 {
-            scope.spawn(|| {
-                for _ in 0..20 {
-                    let good = std::panic::catch_unwind(
-                        the_next_start_ends_the_agent_before_its_home_is_used_again,
-                    );
-                    eprintln!("PROBE round good {}", good.is_ok());
-                    let good =
-                        std::panic::catch_unwind(a_reboot_ends_everything_that_the_records_name);
-                    eprintln!("PROBE reboot good {}", good.is_ok());
-                }
-            });
-        }
-    });
 }
 
 fn start(stage: &Stage, attempt: &str, prompt: &str) -> Child {
