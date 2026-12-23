@@ -8,9 +8,27 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
 byok-kernel.workspace = true
 byok-store = { path = "../byok-store" }
 byok-wire = { path = "../byok-wire" }
+bytes = "1"
+ed25519-dalek.workspace = true
+http = "1"
+http-body = "1"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+byok-store = { path = "../byok-store", features = ["sqlite"] }
+getrandom = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
