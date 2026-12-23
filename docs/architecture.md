@@ -189,7 +189,7 @@ sequenceDiagram
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT 或 SIGTERM，或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer |
-| `byok unpair` | 删掉配对和密钥，不通知 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
 - 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
@@ -263,9 +263,10 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
 
-- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里如果有它，现在还不会被换掉。
+- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
 - **定义只读一次。** 工具按名字排序，schema 一字不改。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；工具变了就报 `NotResumable`，要开新会话（I12）。
+- **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，没有声明自己无害的工具会被 Codex 拒绝。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
 

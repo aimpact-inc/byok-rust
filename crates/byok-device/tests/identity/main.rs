@@ -307,6 +307,24 @@ async fn an_unfinished_pairing_goes_to_no_other_host() {
 }
 
 #[tokio::test]
+async fn a_repeat_with_the_same_code_corrects_the_product() {
+    let (host, device) = (Host::start(), Device::new());
+    let mut settings = device::settings(&host.url);
+    settings.product_id = "mistyped".to_owned();
+    let secrets = device.secrets_with(Fault::Fail(2));
+    let identity = Identity::open(&device.lock(), settings, Box::new(secrets)).unwrap();
+    let code = host.code();
+    identity.pair(&code).await.unwrap_err();
+    drop(identity);
+
+    let identity = device.open(&host.url);
+    identity.pair(&code).await.unwrap();
+    assert_eq!(host.state().registrations, 1);
+    let known = stored(&device.root(), &device.secrets()).unwrap();
+    assert_eq!(known.paired.unwrap().product_id, host::PRODUCT);
+}
+
+#[tokio::test]
 async fn after_a_mistyped_address_the_code_works_at_the_right_one() {
     let (host, wrong, device) = (Host::start(), Host::start(), Device::new());
     let identity = device.open(&host.url);
@@ -650,6 +668,8 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    forget(&device.lock(), &device.secrets()).unwrap();
+    assert!(!forget(&device.lock(), &device::Nothing).unwrap());
+    assert!(forget(&device.lock(), &device.secrets()).unwrap());
+    assert!(!forget(&device.lock(), &device.secrets()).unwrap());
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

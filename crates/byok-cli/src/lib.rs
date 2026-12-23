@@ -129,6 +129,11 @@ fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
         .map_err(|error| Failure::new(Exit::Failed, error))
 }
 
+fn has_root(root: &Path) -> Result<bool, Failure> {
+    root.try_exists()
+        .map_err(|error| Failure::new(Exit::Failed, format!("the device root: {error}")))
+}
+
 fn default_root() -> Result<PathBuf, Failure> {
     // The system may name the home directory through a link.
     let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());

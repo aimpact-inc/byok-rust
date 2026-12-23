@@ -1,7 +1,7 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
 use crate::failure::{Exit, Failure};
-use crate::{runtime, secret};
+use crate::{has_root, runtime, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
@@ -76,7 +76,7 @@ pub(crate) fn not_paired(unfinished: Option<String>) -> Failure {
     let failure = Failure::new(Exit::NotPaired, "this device is not paired");
     match unfinished {
         Some(origin) => failure.hint(finish(&origin)),
-        None => failure.hint("`byok pair` does that"),
+        None => failure.maybe_in_another_store(),
     }
 }
 
@@ -109,8 +109,8 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
-    if root.exists() {
-        forget(&DeviceRoot::open(root)?, secrets)?;
+    if !has_root(root)? || !forget(&DeviceRoot::open(root)?, secrets)? {
+        return Err(not_paired(None));
     }
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";

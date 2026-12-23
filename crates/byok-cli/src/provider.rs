@@ -1,7 +1,7 @@
 //! `byok provider`: the model services of an agent that has no configuration of its own.
 
 use crate::failure::{Exit, Failure};
-use crate::secret;
+use crate::{has_root, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
@@ -82,14 +82,18 @@ pub(crate) fn act(
 ) -> Result<String, Failure> {
     match action {
         // Without a root there is nothing, and none is made.
-        Action::List | Action::Remove { .. } if !root.exists() => Ok(String::new()),
+        Action::List if !has_root(root)? => Ok(String::new()),
         Action::List => {
             let profiles = open(root, secrets)?.list()?;
             let texts: Vec<_> = profiles.iter().map(describe).collect();
             Ok(texts.join("\n"))
         }
         Action::Remove { name } => {
-            open(root, secrets)?.remove(&profile_ref(name)?)?;
+            let name = profile_ref(name)?;
+            if !has_root(root)? || !open(root, secrets)?.remove(&name)? {
+                let why = format!("there is no profile `{}`", name.as_str());
+                return Err(Failure::new(Exit::Failed, why).maybe_in_another_store());
+            }
             Ok(String::new())
         }
         Action::Set(options) => set(*options, root, secrets),
