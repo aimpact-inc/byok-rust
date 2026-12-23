@@ -167,7 +167,8 @@ impl Sealer<'_> {
         rng: &mut impl CryptoRng,
     ) -> Result<SealedContent, SealError> {
         self.check()?;
-        if content.iter().next().is_none() {
+        // A receiver parses the content, so what it would refuse is not sealed.
+        if content.iter().next().is_none() || content.nests_too_deep() {
             return Err(SealError::Content);
         }
         let content = canonical_content(content).map_err(|_| SealError::Content)?;

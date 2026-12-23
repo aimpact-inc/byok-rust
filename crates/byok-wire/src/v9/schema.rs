@@ -202,7 +202,7 @@ pub struct FreeJson<const ABOVE: usize>(Json);
 
 impl<const ABOVE: usize> FreeJson<ABOVE> {
     pub fn new(json: Json) -> Result<Self> {
-        if deeper_than(&json, MAX_DEPTH - ABOVE) {
+        if json.deeper_than(MAX_DEPTH - ABOVE) {
             let problem = format!("nested deeper than {MAX_DEPTH} levels");
             return Err(Rule::Json(problem).into());
         }
@@ -221,15 +221,6 @@ impl<const ABOVE: usize> Wire for FreeJson<ABOVE> {
 
     fn write(&self) -> Json {
         self.0.clone()
-    }
-}
-
-pub(super) fn deeper_than(json: &Json, levels: usize) -> bool {
-    let deeper = |child: &Json| deeper_than(child, levels - 1);
-    match json {
-        Json::Array(items) => levels == 0 || items.iter().any(deeper),
-        Json::Object(object) => levels == 0 || object.iter().any(|(_, value)| deeper(value)),
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => false,
     }
 }
 

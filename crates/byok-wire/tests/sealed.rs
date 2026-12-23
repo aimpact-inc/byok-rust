@@ -464,6 +464,17 @@ fn a_long_content_travels_as_a_blob() {
     assert!(matches!(seal(over, over), Err(SealError::TooLarge)));
     let empty = sealer.seal(&Object::default(), max, &mut SeededRng(2, 0));
     assert_eq!(empty, Err(SealError::Content));
+    // The receiver parses 130 levels. The content is the first of them.
+    let nested = |levels| {
+        let value = (1..levels).fold(Json::Null, |inner, _| Json::Array(vec![inner]));
+        let content = Object::from_iter([("a".to_owned(), value)]);
+        sealer.seal(&content, max, &mut SeededRng(2, 0))
+    };
+    let SealedContent::Inline(deepest) = nested(130).unwrap() else {
+        panic!("a short content");
+    };
+    assert!(opener.open(&deepest, None, max).is_ok());
+    assert_eq!(nested(131), Err(SealError::Content));
     let blob = sealer.seal_blob("a", b"", 1, &mut SeededRng(2, 0));
     assert_eq!(blob, Err(SealError::FieldPath));
     let unlisted = Sealer {

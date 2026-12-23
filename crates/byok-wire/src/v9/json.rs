@@ -61,6 +61,13 @@ impl Object {
         }
     }
 
+    /// Whether [`Json::parse`] refuses the text of this object for its nesting.
+    pub(crate) fn nests_too_deep(&self) -> bool {
+        self.0
+            .values()
+            .any(|value| value.deeper_than(MAX_DEPTH - 1))
+    }
+
     /// Takes a field out and leaves the order of the others as it was.
     pub(super) fn take(&mut self, key: &str) -> Option<Json> {
         self.0.shift_remove(key)
@@ -101,6 +108,16 @@ impl Json {
         let value = Node { depth: 0 }.deserialize(&mut deserializer)?;
         deserializer.end()?;
         Ok(value)
+    }
+
+    /// Whether containers nest more than `levels` deep.
+    pub(super) fn deeper_than(&self, levels: usize) -> bool {
+        let deeper = |child: &Self| child.deeper_than(levels - 1);
+        match self {
+            Self::Array(items) => levels == 0 || items.iter().any(deeper),
+            Self::Object(object) => levels == 0 || object.0.values().any(deeper),
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) => false,
+        }
     }
 
     /// The bytes of `JSON.stringify`.
