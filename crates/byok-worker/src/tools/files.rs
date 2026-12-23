@@ -6,20 +6,13 @@
 
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError};
 use byok_platform::shell;
+use byok_runtime::FileRoot;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
-
-/// A directory that a task may use, with everything below it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScopeRoot {
-    pub path: PathBuf,
-    /// Without it the files can only be read.
-    pub writable: bool,
-}
 
 pub(super) struct Files {
     cwd: PathBuf,
@@ -123,13 +116,13 @@ impl Files {
     pub(super) fn new(
         cwd: PathBuf,
         env: &BTreeMap<OsString, OsString>,
-        scope: Option<&[ScopeRoot]>,
+        scope: Option<&[FileRoot]>,
     ) -> io::Result<Self> {
         let home = ["USERPROFILE", "HOME"].iter().find_map(|name| {
             let home = env.get(std::ffi::OsStr::new(name))?;
             (!home.is_empty()).then(|| home.into())
         });
-        let open = |root: &ScopeRoot| {
+        let open = |root: &FileRoot| {
             let real = root.path.canonicalize()?;
             Ok(Root {
                 directory: Directory::open(&real)?,

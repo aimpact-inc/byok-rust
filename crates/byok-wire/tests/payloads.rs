@@ -108,7 +108,7 @@ fn a_golden_http_body_has_the_bytes_of_the_typescript_codec() {
         (HTTP_OUTPUTS.lines().count(), golden.len(), unchanged),
         (46, 46, 38)
     );
-    assert_eq!(surfaces.len(), SURFACES, "a surface has no golden");
+    assert_eq!(surfaces.len(), GOLDEN_SURFACES);
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn a_batch_keeps_the_received_bytes_of_an_envelope() {
 }
 
 #[test]
-fn a_pairing_or_token_body_does_not_print_its_secrets() {
+fn a_body_does_not_print_its_secrets() {
     let pair = http::PairRequest::decode(
         r#"{"pairingCode":"sesame","deviceName":"d","devicePublicKey":"k","expectedDeviceDigest":null}"#,
     )
@@ -133,7 +133,13 @@ fn a_pairing_or_token_body_does_not_print_its_secrets() {
     let request =
         http::TokenRequest::decode(r#"{"deviceId":"d","nonce":"n","signature":"sesame"}"#).unwrap();
     let token = http::TokenResponse::decode(r#"{"accessToken":"sesame","expiresIn":1}"#).unwrap();
+    let upload =
+        http::CreateBlobResponse::decode(r#"{"blobId":"b","uploadUrl":"/b?sig=sesame"}"#).unwrap();
+    let download =
+        http::BlobDownloadUrlResponse::decode(r#"{"downloadUrl":"/b?sig=sesame"}"#).unwrap();
     for (printed, encoded) in [
+        (format!("{upload:?}"), upload.encode()),
+        (format!("{download:?}"), download.encode()),
         (format!("{pair:?}"), pair.encode()),
         (format!("{paired:?}"), paired.encode()),
         (format!("{request:?}"), request.encode()),
@@ -162,7 +168,9 @@ fn a_revoked_device_has_a_typed_401() {
     }
 }
 
-const SURFACES: usize = 13;
+/// The golden lines have no body of a blob. The counterexamples have every surface.
+const GOLDEN_SURFACES: usize = 13;
+const SURFACES: usize = GOLDEN_SURFACES + 3;
 
 fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {
     fn through<T: Body>(body: &str) -> Result<String, PayloadError> {
@@ -182,6 +190,9 @@ fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {
         "EventsPollResponse" => through::<http::EventsPollResponse>(body),
         "MessagesSendRequest" => through::<http::MessagesSendRequest>(body),
         "MessagesSendResponse" => through::<http::MessagesSendResponse>(body),
+        "CreateBlobRequest" => through::<http::CreateBlobRequest>(body),
+        "CreateBlobResponse" => through::<http::CreateBlobResponse>(body),
+        "BlobDownloadUrlResponse" => through::<http::BlobDownloadUrlResponse>(body),
         _ => panic!("an unknown surface {surface}"),
     }
 }
@@ -424,7 +435,7 @@ fn every_counterexample_has_the_typescript_verdict() {
         MessageType::ALL.len() + SURFACES,
         "a type or a surface has no base"
     );
-    assert_eq!((swept, cases), (3767, 1093));
+    assert_eq!((swept, cases), (3788, 1104));
 }
 
 fn sweep(
