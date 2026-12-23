@@ -242,7 +242,7 @@ impl Executions {
 
     /// The coordinator refused the report with `NotClaimed` or `NotStarted`.
     pub fn report_too_early(&self, attempt: &AttemptId) {
-        self.0.give(attempt, Input::Recover.into());
+        self.0.give(attempt, Input::ReportTooEarly.into());
     }
 
     async fn message(&self, attempt: &AttemptId, given: Given) -> Result<(), Unacknowledged> {
@@ -251,7 +251,6 @@ impl Executions {
             acknowledge: Some(acknowledge),
             ..given
         };
-        tokio::task::yield_now().await;
         self.0.give(attempt, given);
         acknowledged.await.map_err(|_| Unacknowledged)
     }
@@ -677,10 +676,7 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
             match started.ok().and_then(|started| started.clone()) {
                 Some(Started::Open(control, _)) => control.close().await,
                 Some(Started::Nothing) => Ok(()),
-                Some(Started::Unproven(error)) => {
-                    drop(error);
-                    Ok(())
-                }
+                Some(Started::Unproven(error)) => Err(error),
                 None => Err(StillRunning("the start broke off".into())),
             }
         }
