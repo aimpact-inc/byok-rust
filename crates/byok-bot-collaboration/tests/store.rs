@@ -481,6 +481,7 @@ fn story() -> Vec<Do> {
         retry: run_id("r5"),
         offer: Box::new(support::offer("everything", "model", "policy")),
         wait: WAIT,
+        beside: Vec::new(),
     };
     let declined = Told::Declined {
         reason: "no session".into(),

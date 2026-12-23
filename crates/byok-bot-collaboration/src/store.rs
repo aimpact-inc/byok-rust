@@ -36,11 +36,12 @@ use byok_store::runs::{
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::offer::Offer as WireOffer;
 use rows::{
-    Begin, Freeing, Outgoing, Record, Rows, Work, change, decode, room_of, room_of_home, rule_key,
-    times,
+    Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
+    room_of_home, rule_key,
 };
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Deref;
 use std::slice::from_ref;
 use std::sync::{Mutex, PoisonError};
 
@@ -348,10 +349,16 @@ pub struct Freed {
     pub(crate) unblocks: Option<BotId>,
 }
 
+impl Freed {
+    /// Whether whoever finds this full waits here.
+    pub(crate) fn is_of(&self, full: &Full) -> bool {
+        rows::is_room_of(&self.row.key, full)
+    }
+}
+
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
 /// is the business of the kernel. This adds what the kernel does not know.
 #[derive(Clone, Debug)]
-#[expect(clippy::large_enum_variant, reason = "a step has one")]
 pub enum Heard {
     Ended {
         /// It counts for a run that completed. For one that failed, only a failure counts.
@@ -372,6 +379,7 @@ pub enum Heard {
         /// It has to tell what the lost session knew.
         offer: Box<WireOffer>,
         wait: u64,
+        beside: Vec<RowChange>,
     },
 }
 
@@ -422,9 +430,31 @@ pub struct Pending {
     revision: u64,
 }
 
+/// What a tenant has stored about its Bots.
+#[derive(Clone)]
+pub struct Reader {
+    runs: Runs,
+}
+
+impl fmt::Debug for Reader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
+}
+
+/// Changes it. Nobody asks here whose command it is: that is the business of
+/// [`Turns::command`](crate::turns::Turns::command).
 #[derive(Clone)]
 pub struct Bots {
-    runs: Runs,
+    reader: Reader,
+}
+
+impl Deref for Bots {
+    type Target = Reader;
+
+    fn deref(&self) -> &Reader {
+        &self.reader
+    }
 }
 
 impl fmt::Debug for Bots {
@@ -433,12 +463,7 @@ impl fmt::Debug for Bots {
     }
 }
 
-impl Bots {
-    /// The follower of these runs has to call [`follow`].
-    pub fn new(runs: Runs) -> Self {
-        Self { runs }
-    }
-
+impl Reader {
     fn store(&self) -> &dyn RunStore {
         self.runs.store()
     }
@@ -562,6 +587,15 @@ impl Bots {
         });
         named.collect()
     }
+}
+
+impl Bots {
+    /// The follower of these runs has to call [`follow`].
+    pub fn new(runs: Runs) -> Self {
+        Self {
+            reader: Reader { runs },
+        }
+    }
 
     /// Threads of all tenants with something whose time has come, by that time. The key of a row is
     /// the id of the thread. It is one of four things: its next turn can start ([`Thread::next`], for
@@ -583,7 +617,8 @@ impl Bots {
 
     /// Looks at a thread again at `until`, because what is due cannot happen now: its Bot is
     /// stopped and takes no answer, or its [`Live`] facts keep it open. Times after `now` stay as
-    /// they are, and the next change of the thread makes all of them count again.
+    /// they are, and so does a turn that can start. The next change of the thread makes all of them
+    /// count again.
     pub async fn postpone(
         &self,
         tenant: &TenantId,
@@ -598,8 +633,8 @@ impl Bots {
         let row = row.ok_or(Error::NotFound)?;
         let thread: Thread = decode(&row.value)?;
         let mut later = change(&thread, Some(row.revision))?;
-        let times = times(&thread).map(|at| if at <= now { until } else { at });
-        later.wake = times.min();
+        let shifted = deadlines(&thread).map(|at| if at <= now { until } else { at });
+        later.wake = shifted.chain(ready(&thread)).min();
         match write_rows(self.store(), tenant, Vec::new(), vec![later]).await {
             // The thread changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
@@ -715,6 +750,7 @@ impl Bots {
         thread: &ThreadId,
         introduction: (&AgentHome, RowCheck),
         until: u64,
+        now: u64,
     ) -> Result<(), Error> {
         let (home, check) = introduction;
         let room = rows::room_of_introduction(home.installation(), home.agent());
@@ -723,7 +759,7 @@ impl Bots {
             let thread: Thread = rows.need(thread.as_str()).await?;
             let next = thread.next().ok_or(Refusal::NothingToStart)?;
             still(self.store(), tenant, from_ref(&check)).await?;
-            rows.wait(&thread, room.clone(), next.since, Some(until))?;
+            rows.wait(&thread, room.clone(), next.since, Some(until), now)?;
             if self.write(tenant, rows.finish(from_ref(&check))).await? {
                 return Ok(());
             }
@@ -905,7 +941,7 @@ impl Bots {
                         }
                         Full::Home => room_of_home(&submission),
                     };
-                    rows.wait(&thread, room, next.since, None)?;
+                    rows.wait(&thread, room, next.since, None, now)?;
                     if self.write(tenant, rows.finish(&[])).await? {
                         return Ok(Started::Waits(full));
                     }
@@ -1743,9 +1779,15 @@ fn finish(
     };
     let begin = rows.decided(changed, effects, now)?;
     let mut work = Vec::new();
-    if let (Some(begin), Some(Heard::SessionLost { offer, wait, .. }), Some(running)) =
-        (begin, heard, thread.running())
+    if let Some(Heard::SessionLost {
+        offer,
+        wait,
+        beside,
+        ..
+    }) = heard
+        && let (Some(begin), Some(running)) = (begin, thread.running())
     {
+        rows.add(beside.clone());
         rows.put(&begin.work(thread, owner))?;
         let submission = submission(thread, &running.device, &begin.run, *wait)?;
         work.push(new_run(submission, (**offer).clone()));
