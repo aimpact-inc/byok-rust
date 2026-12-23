@@ -256,7 +256,7 @@ async fn begin(
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES);
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, transport.blobs());
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;

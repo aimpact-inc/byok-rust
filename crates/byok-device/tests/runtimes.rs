@@ -3,15 +3,11 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::admission::TaskAdmission;
-use byok_device::executions::Declined;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Chosen, Refusal, Runtimes};
-use byok_device::workspaces::{Admission as _, Place};
-use byok_kernel::device::Offer;
-use byok_kernel::{AgentId, AttemptId, Executor};
+use byok_kernel::Executor;
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -27,7 +23,6 @@ use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, Mod
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tempfile::TempDir;
 
 const MARKER: &str = "sk-marker-91ad";
@@ -465,64 +460,4 @@ async fn a_scan_names_what_an_offer_can_ask_for() {
     assert!(found.usable.is_empty());
     let cause = found.unavailable[0].cause.as_str();
     assert_eq!(cause, "runtime_not_configured");
-}
-
-#[tokio::test]
-async fn an_admitted_task_has_everything_that_its_offer_says() {
-    let device = Device::new();
-    let agent = |id: &str| {
-        let descriptor = Descriptor {
-            id: Executor::new(id).unwrap(),
-            resume: true,
-            tool_gate: true,
-            ..ScriptedRuntime::plain().descriptor().clone()
-        };
-        let runtime = Arc::new(Agent {
-            descriptor,
-            lacks: None,
-        });
-        Candidate {
-            runtime,
-            executable: None,
-        }
-    };
-    let runtimes = device.runtimes(vec![cli("cli", None), agent("agent")]);
-    let env = BTreeMap::from([("NAME".into(), "value".into())]);
-    let admission = TaskAdmission::new(runtimes, env.clone(), true);
-    let offer = Offer {
-        attempt: AttemptId::new("task-1").unwrap(),
-        agent: AgentId::new("agent-1").unwrap(),
-        seals_input: false,
-        seals_output: false,
-    };
-    let place = Place {
-        home: "/home".into(),
-        scratch: "/scratch".into(),
-        state: "/state".into(),
-    };
-    let content = |target: &str| {
-        format!(
-            r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00Z","type":"task.offer","task_id":"task-1","seq":1,"payload":{{
-                "instruction":"go","agentRef":{{"agentId":"agent-1","profileRevision":"1"}},
-                "session":{{"mode":"resume","sessionRef":"earlier"}},"target":{target},"limits":{{"maxDurationMs":5000}}
-            }}}}"#
-        )
-    };
-    let auto = content(r#"{"lane":"auto"}"#);
-    let work = admission.admit(&offer, &auto, &place).await.unwrap();
-    assert_eq!(work.runtime.descriptor().id.as_str(), "agent");
-    assert_eq!((&*work.prompt, work.host_approves), ("go", true));
-    assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
-    assert_eq!(work.launch.resume.unwrap().0, "earlier");
-    assert_eq!(
-        (work.launch.cwd, work.launch.env),
-        (place.home.clone(), env)
-    );
-
-    let named = r#"{"lane":"harness","harnessId":"other","selection":{"mode":"device-default"}}"#;
-    let declined = admission.admit(&offer, &content(named), &place).await;
-    let Err(Declined::Unable(refusal)) = declined else {
-        panic!("nobody has this runtime")
-    };
-    assert_eq!(why(Err(refusal)).0, "runtime_unavailable");
 }

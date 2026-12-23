@@ -12,8 +12,9 @@
 //! The Host takes a hello alone. A 400 then means that it does not read this wire version, and that
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
+use crate::blobs::Blobs;
 use crate::home::DeviceRoot;
-use crate::http::{Answer, HttpError, Request};
+use crate::http::{Answer, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, hex};
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::runtimes::Scan;
@@ -99,12 +100,51 @@ fn remove_files(directory: &Path, ours: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Asks in the name of one installation, and of no later one of the same identity.
+#[derive(Clone, Debug)]
+pub(crate) struct Session {
+    identity: Arc<Identity>,
+    installation: Installation,
+}
+
+impl Session {
+    pub fn client(&self) -> &Client {
+        self.identity.client()
+    }
+
+    /// Any answer but a 401.
+    pub(crate) async fn ask(&self, request: Request<'_>) -> Result<Answer, Lost> {
+        for _ in 0..2 {
+            let token = self.identity.access_token().await.map_err(no_token)?;
+            // Asked after the token, so the token is one of this installation.
+            if self.identity.installation().as_ref() != Some(&self.installation) {
+                let why = "another pairing took the place of this installation";
+                return Err(Lost::Halt(Halt::Identity(why.to_owned())));
+            }
+            let request = Request {
+                token: Some(&token),
+                ..request
+            };
+            let answer = self.identity.client().send(&request).await;
+            let answer = answer.map_err(|error| match error {
+                HttpError::Answer(_) => Lost::Refused(error.to_string()),
+                HttpError::Network(_) | HttpError::ServerUrl(_) => unavailable(error, None),
+            })?;
+            if answer.status != 401 {
+                return Ok(answer);
+            }
+            self.identity.reject_token(&token);
+        }
+        // The Host has just issued it, so something between here and the Host may have answered.
+        Err(unavailable("the Host does not take its own token", None))
+    }
+}
+
 /// Speaks for one installation. A later pairing of the same identity needs a new value, because
 /// the cursor and the messages of the mailbox belong to the old one.
 #[derive(Debug)]
 pub struct HttpTransport {
-    identity: Arc<Identity>,
-    installation: Installation,
+    session: Session,
     introduction: watch::Sender<Introduction>,
     /// Has seen what the last hello said.
     introduced: Mutex<watch::Receiver<Introduction>>,
@@ -116,8 +156,10 @@ impl HttpTransport {
         let installation = identity.installation().ok_or(IdentityError::Unpaired)?;
         let (introduction, introduced) = watch::channel(introduction);
         Ok(Self {
-            identity,
-            installation,
+            session: Session {
+                identity,
+                installation,
+            },
             introduction,
             introduced: Mutex::new(introduced),
             ingress: watch::Sender::default(),
@@ -133,10 +175,15 @@ impl HttpTransport {
     /// What the messages of the tasks say about this installation, and what the Host asks of them.
     pub fn speaker(&self) -> Speaker {
         Speaker {
-            device_id: self.installation.device_id.as_str().to_owned(),
+            device_id: self.session.installation.device_id.as_str().to_owned(),
             client_version: self.introduction.borrow().client_version.clone(),
             ingress: self.ingress.subscribe(),
         }
+    }
+
+    /// The contents that the messages of this installation name.
+    pub fn blobs(&self) -> Blobs {
+        Blobs::new(self.session.clone())
     }
 
     fn introduced(&self) -> MutexGuard<'_, watch::Receiver<Introduction>> {
@@ -171,7 +218,7 @@ impl HttpTransport {
     /// Call it before a file of this installation is open, and while no other process uses the
     /// directory. It does nothing when another pairing has taken the place of this installation.
     pub fn remove_old_files(&self, directory: &Path) -> io::Result<()> {
-        if self.identity.installation().as_ref() != Some(&self.installation) {
+        if self.session.identity.installation().as_ref() != Some(&self.session.installation) {
             return Ok(());
         }
         remove_files(directory, &[self.mailbox_file(), self.journal_file()])
@@ -181,38 +228,11 @@ impl HttpTransport {
         let Installation {
             tenant_id,
             device_id,
-        } = &self.installation;
-        let origin = self.identity.client().origin();
+        } = &self.session.installation;
+        let origin = self.session.client().origin();
         let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
         let digest = Sha256::digest(name.to_string());
         format!("{kind}{}{DATABASE}", hex(&digest[..16]))
-    }
-
-    /// Any answer but a 401.
-    async fn ask(&self, request: Request<'_>) -> Result<Answer, Lost> {
-        for _ in 0..2 {
-            let token = self.identity.access_token().await.map_err(no_token)?;
-            // Asked after the token, so the token is one of this installation.
-            if self.identity.installation().as_ref() != Some(&self.installation) {
-                let why = "another pairing took the place of this installation";
-                return Err(Lost::Halt(Halt::Identity(why.to_owned())));
-            }
-            let request = Request {
-                token: Some(&token),
-                ..request
-            };
-            let answer = self.identity.client().send(&request).await;
-            let answer = answer.map_err(|error| match error {
-                HttpError::Answer(_) => Lost::Refused(error.to_string()),
-                HttpError::Network(_) | HttpError::ServerUrl(_) => unavailable(error, None),
-            })?;
-            if answer.status != 401 {
-                return Ok(answer);
-            }
-            self.identity.reject_token(&token);
-        }
-        // The Host has just issued it, so something between here and the Host may have answered.
-        Err(unavailable("the Host does not take its own token", None))
     }
 
     fn hello(&self, cursor: Count) -> Hello {
@@ -233,8 +253,8 @@ impl HttpTransport {
         Hello {
             protocol_versions,
             capabilities,
-            device_id: self.installation.device_id.as_str().to_owned(),
-            product_id: self.identity.product_id().to_owned(),
+            device_id: self.session.installation.device_id.as_str().to_owned(),
+            product_id: self.session.identity.product_id().to_owned(),
             client_version,
             harnesses,
             runtime_unavailable,
@@ -250,6 +270,7 @@ impl Transport for HttpTransport {
         let id = Uuid::new_v4().to_string();
         let hello = frame(id.clone(), None, &Payload::from(self.hello(cursor)));
         let answer = self
+            .session
             .ask(Request {
                 path: MESSAGES,
                 token: None,
@@ -308,7 +329,7 @@ impl Transport for HttpTransport {
         };
         let mut introduced = self.introduced().clone();
         let answer = tokio::select! {
-            answer = self.ask(request) => answer?,
+            answer = self.session.ask(request) => answer?,
             Ok(()) = introduced.changed() => {
                 return Err(unavailable("this device has something new to say", None));
             }
@@ -326,7 +347,10 @@ impl Transport for HttpTransport {
             deadline: DEADLINE,
             max_answer_bytes: MOST_OUTCOME_BYTES,
         };
-        read(MESSAGES, &success(MESSAGES, self.ask(request).await?)?)
+        read(
+            MESSAGES,
+            &success(MESSAGES, self.session.ask(request).await?)?,
+        )
     }
 }
 
@@ -425,7 +449,7 @@ fn success(path: &str, answer: Answer) -> Result<String, Lost> {
     let Answer {
         status,
         retry_after,
-        text,
+        body: text,
     } = answer;
     if (200..300).contains(&status) {
         return Ok(text);

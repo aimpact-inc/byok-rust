@@ -281,6 +281,9 @@ impl Asker for Nobody {
 struct Record {
     request: Request,
     begun: u64,
+    /// Why its end was not known at once, for whoever looks into a problem. No person or model
+    /// reads it otherwise.
+    unclear: Option<String>,
     state: State,
 }
 
@@ -430,6 +433,7 @@ impl Actions {
         let record = Record {
             request,
             begun,
+            unclear: None,
             state,
         };
         let change = record.change(None, rows).map_err(StoreError::Backend)?;
@@ -452,11 +456,14 @@ impl Actions {
         });
         let outcome = self.within(until, run).await;
         let mut outcome = hidden(credential.as_ref(), outcome);
-        if let Outcome::Unknown { .. } = outcome {
+        let mut unclear = None;
+        if let Outcome::Unknown { why } = &outcome {
+            unclear = Some(why.clone());
             self.log(&record.request, &outcome);
             outcome = self.look(tenant, &record.request).await;
         }
-        Ok(self.learn(tenant, &record.request, &outcome).await?)
+        let request = &record.request;
+        Ok(self.learn(tenant, request, &outcome, unclear).await?)
     }
 
     /// Looks what became of every action whose time has come, in all tenants. One that fails stops
@@ -489,13 +496,18 @@ impl Actions {
     async fn settle(&self, tenant: &TenantId, key: &str) -> Result<(), StoreError> {
         let found = self.load(tenant, key).await?;
         let Record { request, state, .. } = found.ok_or(StoreError::Conflict)?.value;
-        let outcome = match state {
-            State::Open { .. } => self.look(tenant, &request).await,
+        let (outcome, unclear) = match state {
+            // The one who carried it out would have noted another reason.
+            State::Open { .. } => {
+                let unclear = "it was interrupted".into();
+                (self.look(tenant, &request).await, Some(unclear))
+            }
             // Nobody has to look again, and nothing more is learned.
-            State::Known { .. } => Outcome::Unknown { why: String::new() },
+            State::Known { .. } => (Outcome::Unknown { why: String::new() }, None),
             State::Ended { .. } => return Ok(()),
         };
-        self.learn(tenant, &request, &outcome).await.map(drop)
+        let learned = self.learn(tenant, &request, &outcome, unclear);
+        learned.await.map(drop)
     }
 
     async fn look(&self, tenant: &TenantId, request: &Request) -> Outcome {
@@ -539,6 +551,7 @@ impl Actions {
         tenant: &TenantId,
         request: &Request,
         outcome: &Outcome,
+        unclear: Option<String>,
     ) -> Result<Progress, StoreError> {
         for conflicts in 0..2 * MAX_CONFLICTS {
             let found = self.load(tenant, &request.key).await?;
@@ -571,7 +584,11 @@ impl Actions {
                     }
                 }
             };
-            let next = Record { state, ..value };
+            let next = Record {
+                unclear: value.unclear.or_else(|| unclear.clone()),
+                state,
+                ..value
+            };
             let change = next.change(Some(revision), rows);
             let change = change.map_err(StoreError::Backend)?;
             match self.store.commit_action(tenant, change).await {
@@ -717,6 +734,7 @@ mod tests {
                 connection: None,
             },
             begun: BEGUN,
+            unclear: None,
             state,
         };
         let json = |state: &State| serde_json::to_string(state).unwrap();
