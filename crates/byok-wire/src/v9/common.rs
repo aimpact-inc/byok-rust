@@ -5,7 +5,7 @@ use super::format::{
     is_slug, is_uuid, length, matches,
 };
 use super::schema::{
-    Check, Count, List, PayloadError, Rule, UniqueList, closed, open, record, text,
+    Check, Count, Int, List, PayloadError, Rule, UniqueList, closed, open, record, text,
 };
 
 const SLUG: &str = "lowercase letters and digits joined by single separators";
@@ -53,6 +53,22 @@ fn ascii_token(text: &str) -> Result<(), Rule> {
     matches(is_ascii_token(text), "printable ASCII without spaces")
 }
 
+/// A signed 32-bit limit of the egress policy.
+pub type Limit = Int<1, 2_147_483_647>;
+
+/// The logical MCP toolsets that one device advertises.
+pub type ConfiguredToolsets = UniqueList<ToolsetId, 0, 64>;
+
+/// The TypeScript pattern has the flags `iu`, so U+017F folds to `s` and U+212A folds to `k`.
+fn is_mime(character: char) -> bool {
+    character.is_ascii_alphanumeric() || "!#$&^_.+-\u{17f}\u{212a}".contains(character)
+}
+
+fn single_line(text: &str, maximum: usize) -> Result<(), Rule> {
+    length(text, 1, maximum)?;
+    matches(!has_control(text), NO_CONTROL)
+}
+
 text! {
     /// `sha256:` and 64 lowercase hexadecimal digits.
     ContentHash = |text| matches(is_digest(text, "sha256:"), "a lowercase `sha256:` digest");
@@ -77,6 +93,24 @@ text! {
     ReasoningEffort = ascii_token;
     ServiceTier = ascii_token;
     ModelName = |text| length(text, 1, 160);
+    ClientVersion = |text| length(text, 1, 128);
+    SessionRef = |text| length(text, 1, 512);
+    PolicyRevision = |text| single_line(text, 160);
+    MessageContract = |text| {
+        length(text, 1, 160)?;
+        let valid = text.starts_with(|first: char| first.is_ascii_alphanumeric())
+            && text.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+            });
+        matches(valid, "a portable identifier")
+    };
+    MimeType = |text| {
+        length(text, 3, 255)?;
+        let valid = text.split_once('/').is_some_and(|(kind, subtype)| {
+            [kind, subtype].iter().all(|part| !part.is_empty() && part.chars().all(is_mime))
+        });
+        matches(valid, "a type/subtype value")
+    };
     /// A date-time with `Z` or an offset.
     Timestamp = |text| matches(is_date_time(text, Zone::UtcOrOffset, Fraction::Any), DATE_TIME);
     /// A date-time with `Z`.
@@ -125,6 +159,14 @@ record! {
 }
 
 record! {
+    /// The Agent of an Agent home projection, whose revision is comparable.
+    strict HomeAgentRef {
+        agent_id: AgentId = "agentId",
+        profile_revision: HomeProfileRevision = "profileRevision",
+    }
+}
+
+record! {
     /// The executor that claimed a task. Its terminal echoes it.
     strict ClaimedExecutor {
         id: HarnessId = "id",
@@ -163,6 +205,17 @@ record! {
         user_hook_context: Option<bool> = "userHookContext",
         user_mcp_servers: Option<bool> = "userMcpServers",
         session_persistence: Option<bool> = "sessionPersistence",
+    }
+}
+
+closed! {
+    MessageContentType { Plain = "text/plain", Markdown = "text/markdown", }
+}
+
+record! {
+    strict ContentReadPolicy {
+        max_bytes: Limit = "maxBytes",
+        allowed_mime_types: List<MimeType, 1, 32> = "allowedMimeTypes",
     }
 }
 

@@ -4,51 +4,24 @@
 //! `task.decline`, are not part of decoding.
 
 use super::common::{
-    AgentRef, BlobRef, HarnessId, InputImages, OpaqueId, ProviderProfileBinding, ReasoningEffort,
-    ServiceTier, SkillId, TerminalContract, ToolsetId, Uuid,
+    AgentRef, BlobRef, ContentReadPolicy, HarnessId, InputImages, Limit, MessageContentType,
+    MessageContract, OpaqueId, PolicyRevision, ProviderProfileBinding, ReasoningEffort,
+    ServiceTier, SessionRef, SkillId, TerminalContract, ToolsetId, Uuid,
 };
-use super::format::{has_control, length, matches};
+use super::format::{length, matches};
 use super::json::{Json, Object};
 use super::result_schema::ResultSchema;
 use super::schema::{
-    Check, Checked, Int, List, PayloadError, Positive, Result, Rule, SafeInteger, True, UniqueList,
-    Wire, closed, object, record, tagged, text,
+    Check, Checked, Int, PayloadError, Positive, Result, Rule, SafeInteger, True, UniqueList, Wire,
+    closed, object, record, tagged, text,
 };
 use super::sealed::{RoutineRef, SealedCategory, SealedInput, TaskSealing, error};
-
-/// A signed 32-bit limit of the egress policy.
-pub type Limit = Int<1, 2_147_483_647>;
 
 text! {
     ModelId = |text| {
         length(text, 1, 160)?;
         matches(!text.contains(['\0', '\r', '\n']), "text without NUL and line breaks")
     };
-    SessionRef = |text| length(text, 1, 512);
-    PolicyRevision = |text| {
-        length(text, 1, 160)?;
-        matches(!has_control(text), "text without control characters")
-    };
-    MessageContract = |text| {
-        length(text, 1, 160)?;
-        let valid = text.starts_with(|first: char| first.is_ascii_alphanumeric())
-            && text.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
-            });
-        matches(valid, "a portable identifier")
-    };
-    MimeType = |text| {
-        length(text, 3, 255)?;
-        let valid = text.split_once('/').is_some_and(|(kind, subtype)| {
-            [kind, subtype].iter().all(|part| !part.is_empty() && part.chars().all(is_mime))
-        });
-        matches(valid, "a type/subtype value")
-    };
-}
-
-/// The TypeScript pattern has the flags `iu`, so U+017F folds to `s` and U+212A folds to `k`.
-fn is_mime(character: char) -> bool {
-    character.is_ascii_alphanumeric() || "!#$&^_.+-\u{17f}\u{212a}".contains(character)
 }
 
 /// The instruction of a task, inline or in a blob.
@@ -190,7 +163,7 @@ impl Check for HarnessTarget {
 
 /// Which executor may take an offer.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::large_enum_variant)] // `TaskPayload` boxes it.
+#[allow(clippy::large_enum_variant)] // `Payload` boxes it.
 pub enum ExecutionTarget {
     /// The device chooses.
     Auto,
@@ -258,13 +231,6 @@ record! {
     }
 }
 
-record! {
-    strict ContentReadPolicy {
-        max_bytes: Limit = "maxBytes",
-        allowed_mime_types: List<MimeType, 1, 32> = "allowedMimeTypes",
-    }
-}
-
 /// What the Host may read of one content surface.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentRead {
@@ -311,10 +277,6 @@ record! {
 }
 
 closed! { MessageEgressMode { Required = "required", } }
-
-closed! {
-    MessageContentType { Plain = "text/plain", Markdown = "text/markdown", }
-}
 
 record! {
     /// The Agent must publish a message of its own.
@@ -373,7 +335,7 @@ record! {
         /// Absent exactly on a prepared offer, whose frozen request already has it.
         instruction: Option<Instruction> = "instruction",
         coordinator: Option<True> = "coordinator",
-        ..terms: OfferTerms,
+        terms: OfferTerms = ..,
     }
 }
 
@@ -428,7 +390,7 @@ record! {
         sealing: TaskSealing = "sealing",
         sealed: Option<SealedInput> = "sealed",
         routine_ref: Option<RoutineRef> = "routineRef",
-        ..terms: OfferTerms,
+        terms: OfferTerms = ..,
     }
 }
 
@@ -477,7 +439,7 @@ impl Check for SealedOffer {
 
 /// server -> installation: the one message that opens a task.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::large_enum_variant)] // `TaskPayload` boxes it.
+#[allow(clippy::large_enum_variant)] // `Payload` boxes it.
 pub enum Offer {
     Plain(Checked<PlainOffer>),
     Sealed(Checked<SealedOffer>),

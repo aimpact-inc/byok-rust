@@ -2,29 +2,35 @@
 //!
 //! The frame owns the version, the identity and timestamp formats, and which message carries
 //! `task_id` and `seq`. An envelope keeps its payload as the received bytes, so it can relay them.
-//! [`Envelope::task`] reads the payload of a `task.*` message. The other payloads have no types yet.
+//! [`Envelope::typed`] reads the payload as the type of its message, and [`http`] has the bodies of
+//! the HTTP surfaces.
 //! `tests/golden/README.md` lists the input that TypeScript accepts and this codec refuses.
 
+pub mod agent;
 pub mod common;
+pub mod conn;
 pub mod event;
 mod failure_reason;
 mod format;
+pub mod http;
+pub mod input_preparation;
 pub mod json;
 pub mod lifecycle;
+pub mod notice;
 pub mod offer;
+mod payload;
 mod result_schema;
 mod schema;
 pub mod sealed;
-mod task;
 pub mod terminal;
 
 pub use failure_reason::FailureReason;
+pub use payload::Payload;
 pub use result_schema::ResultSchema;
 pub use schema::{
-    Check, Checked, Count, Int, List, PayloadError, Positive, Rule, SafeInteger, True, UniqueList,
-    UnrecognizedToken,
+    Check, Checked, Count, FreeJson, Int, List, Nullable, PayloadError, Positive, Rule,
+    SafeInteger, True, UniqueList, UnrecognizedToken,
 };
-pub use task::TaskPayload;
 
 use crate::object;
 use format::{Fraction, Zone, is_date_time, is_uuid};
@@ -132,7 +138,8 @@ pub struct Envelope {
 pub struct Header {
     pub id: String,
     pub ts: String,
-    pub task_id: String,
+    /// Some message types require it and some forbid it.
+    pub task_id: Option<String>,
     pub session_ref: Option<String>,
     /// Required from the server.
     pub seq: Option<i64>,
@@ -207,7 +214,7 @@ impl Envelope {
     }
 
     /// Frames a payload. The same rules hold as for a received envelope.
-    pub fn for_task(header: Header, payload: &TaskPayload) -> Result<Self, DecodeError> {
+    pub fn new(header: Header, payload: &Payload) -> Result<Self, DecodeError> {
         let Header {
             id,
             ts,
@@ -220,7 +227,7 @@ impl Envelope {
             id,
             ts,
             message_type: payload.message_type(),
-            task_id: Some(task_id),
+            task_id,
             session_ref,
             seq,
             payload: RawValue::from_string(payload.encode())?,
@@ -253,9 +260,9 @@ impl Envelope {
         self.payload.get()
     }
 
-    /// The typed payload of a `task.*` message, or `None` for another type.
-    pub fn task(&self) -> Option<Result<TaskPayload, PayloadError>> {
-        TaskPayload::decode(self.message_type, self.payload())
+    /// The payload as the type of its message.
+    pub fn typed(&self) -> Result<Payload, PayloadError> {
+        Payload::decode(self.message_type, self.payload())
     }
 }
 
