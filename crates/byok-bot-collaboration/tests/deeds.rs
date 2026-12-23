@@ -372,6 +372,8 @@ impl World {
             assert_eq!(quote.authority, new.authority);
         }
         assert!(new.authority <= by.authority, "{step:?} {new:?}");
+        // Other people give no work.
+        assert_ne!(by.authority, Authority::Outside, "{step:?} {new:?}");
         assert_eq!(self.bot.standing(), Standing::Active);
         let main = self.threads[thread].is_main();
         // Only the main thread gives work to others, and nobody gives work to it.
@@ -868,6 +870,60 @@ fn cancel(world: &World, of: &ThreadId, id: &TurnId) -> World {
         turn: id.clone(),
     };
     world.after(&Step::Stop, commit(decide(command, NOW).unwrap()))
+}
+
+/// The position of each kind of deed. A new one needs a place here and in the test below.
+fn kind(deed: &Deed) -> usize {
+    match deed {
+        Deed::Open { .. } => 0,
+        Deed::Message { .. } => 1,
+        Deed::Forward { .. } => 2,
+        Deed::React { .. } => 3,
+        Deed::Continue { .. } => 4,
+        Deed::Rename { .. } => 5,
+        Deed::Retarget { .. } => 6,
+    }
+}
+
+#[test]
+fn content_from_outside_starts_and_changes_nothing() {
+    let (world, id) = worker();
+    let forwards = world.forwards(&id).swap_remove(0);
+    let deeds = vec![
+        world.open(0),
+        world.message(&id, 1),
+        forwards,
+        Deed::React {
+            turn: turn("t0"),
+            message: "m".into(),
+            emoji: "1".into(),
+        },
+        world.goes_on(),
+        Deed::Rename {
+            thread: id.clone(),
+            title: title("Mine"),
+        },
+        Deed::Retarget {
+            thread: id.clone(),
+            provider: "deep".into(),
+            reason: "It is hard".into(),
+        },
+    ];
+    assert!(deeds.iter().map(kind).eq(0..7));
+    let world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
+    for own in [main_id(), id] {
+        let mut outside = world.clone();
+        let running = &world.threads[&own].running().unwrap().turn;
+        outside.turns.get_mut(running).unwrap().authority = Authority::Outside;
+        let end = outside.end(&own, deeds.clone(), &Limits::DEFAULT);
+        let rows = commit(end.unwrap());
+        assert_eq!(World::refused(&rows), [WhyNot::FromOutside; 7]);
+        let written = |row: &Row| match row {
+            Row::Thread(thread) => *thread.id() != own,
+            row => matches!(row, Row::Turn(_) | Row::Reactions(_)),
+        };
+        assert!(!rows.iter().any(written), "{rows:?}");
+    }
 }
 
 #[test]

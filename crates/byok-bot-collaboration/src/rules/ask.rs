@@ -134,7 +134,7 @@ pub enum WhyNot {
     LimitReached,
     BudgetExhausted,
     QueueFull,
-    /// The turn works on content from outside, which can ask but cannot act.
+    /// The turn works on content from outside, and only the owner gives work.
     FromOutside,
     /// The owner has enough to answer in this thread.
     TooMany,

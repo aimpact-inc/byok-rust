@@ -53,7 +53,8 @@ pub enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Authority {
-    /// Content that nobody here wrote. Such work can answer and ask, but it cannot propose actions.
+    /// Content that nobody here wrote. Such work can answer, and it can ask the owner. It cannot
+    /// propose actions or do any [`Deed`](super::Deed).
     Outside,
     Bot,
     Owner,

@@ -219,11 +219,7 @@ impl World {
     }
 
     fn steps(&self, bounds: Bounds) -> Vec<Move> {
-        let mut steps = vec![
-            Move::Standing(Standing::Active),
-            Move::Close,
-            Move::Reopen,
-        ];
+        let mut steps = vec![Move::Standing(Standing::Active), Move::Close, Move::Reopen];
         // Each stop is later than the one before, so a walk with more of them has no end.
         if self.stopped_at().is_none() {
             steps.push(Move::Standing(Standing::Suspended));
@@ -802,6 +798,8 @@ fn content_from_outside_can_ask_but_not_act() {
     // The default answer, which the Bot chose itself, does not lift this.
     let world = world.after(&Move::Ask("q"), decision);
     let q = QuestionId::new("q").unwrap();
+    // The owner can see where it comes from.
+    assert_eq!(world.questions[&q].about.authority, Authority::Outside);
     let step = Move::ExpireQuestion(q, LATE);
     let world = world.after(&step, world.decide(&step).unwrap());
     let next = &world.turns[&world.thread.next().unwrap().turn];

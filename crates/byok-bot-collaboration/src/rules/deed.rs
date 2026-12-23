@@ -187,6 +187,10 @@ impl Doing<'_> {
         if let Some(why) = self.asking.stopped(own) {
             return Err(why);
         }
+        // Only the owner gives work. This stands before every deed, so a new one is refused too.
+        if turn.authority == Authority::Outside {
+            return Err(WhyNot::FromOutside);
+        }
         if !own.is_open() {
             return Err(WhyNot::ThreadClosed);
         }
