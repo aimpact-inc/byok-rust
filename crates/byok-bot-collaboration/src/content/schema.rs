@@ -4,14 +4,19 @@
 //! is the same in every turn of a role: identifiers are plain text, and the rules say whether they
 //! name something.
 
-use super::Role;
+use super::quoted;
+use super::{Proposable, Role};
 use byok_wire::v9::json::Json;
 
 /// What a model can do for each kind in one result.
 const ITEMS: usize = 4;
 
-pub(super) fn of(role: Role) -> Json {
-    let kinds = match role {
+///
+/// # Errors
+///
+/// The schema of an action is not JSON.
+pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json::Error> {
+    let mut kinds = match role {
         Role::Main => vec![
             ("ask_user", ask_user()),
             (
@@ -48,12 +53,52 @@ pub(super) fn of(role: Role) -> Json {
             ("status_note", text(120)),
         ],
     };
+    if role == Role::Worker && !actions.is_empty() {
+        kinds.extend(proposals(actions));
+    }
     let about = "Requests to the Host. Leave out what you do not request.";
     let schema = format!(
         r#"{{"type":"object","additionalProperties":false,"description":"{about}","properties":{{{}}}}}"#,
         members(&kinds)
     );
-    Json::parse(&schema).expect("the schema is JSON")
+    Json::parse(&schema)
+}
+
+/// Every action has a branch of its own, because each has its own draft.
+fn proposals(actions: &[Proposable]) -> Vec<(&'static str, String)> {
+    let account = || ("account", text(160));
+    let branches = actions.iter().map(|action| {
+        let mut fields = vec![("action", constant(&action.name))];
+        fields.extend(action.has_account.then(account));
+        fields.push(("summary", text(500)));
+        fields.push(("draft", action.input_schema.clone()));
+        let description = quoted(&action.description);
+        closed(&fields, &[]).replacen('{', &format!(r#"{{"description":{description},"#), 1)
+    });
+    let branches = branches.collect::<Vec<_>>().join(",");
+    let list = format!(
+        r#"{{"type":"array","minItems":1,"maxItems":{ITEMS},"items":{{"oneOf":[{branches}]}}}}"#
+    );
+    let mut kinds = vec![("confirmable_action", list)];
+    let repeatable = actions.iter().filter(|action| action.is_repeatable);
+    let rules = repeatable.map(|action| {
+        let mut fields = vec![("action", constant(&action.name))];
+        fields.extend(action.has_account.then(account));
+        fields.push(("reason", text(500)));
+        closed(&fields, &[])
+    });
+    let rules: Vec<_> = rules.collect();
+    if !rules.is_empty() {
+        kinds.push((
+            "propose_rule",
+            format!(r#"{{"oneOf":[{}]}}"#, rules.join(",")),
+        ));
+    }
+    kinds
+}
+
+fn constant(value: &str) -> String {
+    format!(r#"{{"const":{}}}"#, quoted(value))
 }
 
 fn members(members: &[(&str, String)]) -> String {

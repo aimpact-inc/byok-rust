@@ -8,10 +8,11 @@
 mod answer;
 mod schema;
 
-pub use answer::{Unfit, read_answer};
+pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer};
 
 use crate::rules::{
-    Authority, Mode, Plan, Question, QuestionEnd, QuestionEnding, Refused, Source, Turn,
+    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Mode, Plan, Proposal,
+    Question, QuestionEnd, QuestionEnding, Source, Turn,
 };
 use crate::{BotId, ThreadId};
 use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, TerminalContract, ToolsetId};
@@ -22,6 +23,7 @@ use byok_wire::v9::offer::{
 };
 use byok_wire::v9::{Checked, Payload, PayloadError, ResultSchema, True, UniqueList};
 use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 /// The contract that the result of every Bot turn follows.
@@ -54,6 +56,30 @@ pub struct Opening {
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
     /// Changes when the definition of a tool in one of the toolsets changes.
     pub tools_version: String,
+    /// What a thread beside the main one can propose, always in the same order.
+    pub actions: Vec<Proposable>,
+}
+
+/// An action that a Bot can propose and never carry out itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposable {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the draft.
+    pub input_schema: String,
+    /// It works with an account, which the Bot names.
+    pub has_account: bool,
+    /// The owner may allow it for good.
+    pub is_repeatable: bool,
+}
+
+/// Why nobody can make an offer.
+#[derive(Debug, thiserror::Error)]
+pub enum OfferError {
+    #[error(transparent)]
+    Offer(#[from] PayloadError),
+    #[error("the schema of an action is not JSON: {0}")]
+    Schema(#[from] serde_json::Error),
 }
 
 /// The parts of an offer that no agent reads.
@@ -65,7 +91,7 @@ pub struct Envelope {
 
 impl Opening {
     /// See [`Setup::opening`](crate::rules::Setup::opening).
-    pub fn digest(&self, envelope: &Envelope) -> Result<String, PayloadError> {
+    pub fn digest(&self, envelope: &Envelope) -> Result<String, OfferError> {
         let first = self.offer(&Plan::Fresh { reset: None }, &[], "", envelope)?;
         let encoded = Payload::from(first).encode();
         let Ok(Json::Object(offer)) = Json::parse(&encoded) else {
@@ -88,7 +114,7 @@ impl Opening {
         earlier: &[Earlier],
         message: &str,
         envelope: &Envelope,
-    ) -> Result<Offer, PayloadError> {
+    ) -> Result<Offer, OfferError> {
         let (session, instruction) = match plan {
             Plan::Fresh { .. } => {
                 let mut text = self.text();
@@ -123,7 +149,7 @@ impl Opening {
             target: self.target.clone(),
             terminal_projection: Some(TerminalProjection::ResultDocument {
                 contract: TerminalContract::new(CONTRACT)?,
-                schema: ResultSchema::new(schema::of(self.role))?,
+                schema: ResultSchema::new(schema::of(self.role, &self.actions)?)?,
             }),
             limits: None,
             egress_policy: Some(envelope.egress.clone()),
@@ -141,7 +167,12 @@ impl Opening {
             Role::Main => MAIN,
             Role::Worker => WORKER,
         };
-        let mut text = format!("{role}\n{EVERYONE}\n\nYour name is {}.", quoted(&self.name));
+        let actions = match self.role {
+            Role::Worker if !self.actions.is_empty() => ACTIONS,
+            Role::Worker | Role::Main => "",
+        };
+        let name = quoted(&self.name);
+        let mut text = format!("{role}\n{actions}{EVERYONE}\n\nYour name is {name}.");
         let instructions = self.instructions.trim();
         if !instructions.is_empty() {
             text.push_str("\n\n# Standing instructions of the owner\n");
@@ -170,6 +201,14 @@ everything that is worth remembering, so that the main thread can save it. Your 
 your report.
 When the work needs another turn, say in short what you did, and ask for the turn with \
 continue_thread. A thread can do that four times for one request.";
+
+/// Ends its line, because it can be missing.
+const ACTIONS: &str = "\
+Ask for an effect outside of this conversation with confirmable_action. The owner sees `summary` \
+and the draft, and nothing happens before he agrees. An `account` is an id from the accounts of \
+the Host. You hear in a later turn how it ended.
+Use propose_rule only after the owner agreed to the same action on the same account at least twice.
+";
 
 const EVERYONE: &str = "\
 Use submit_result only for these requests to the Host. Without it nothing is requested. The Host \
@@ -224,12 +263,27 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// What the main thread knows about the rest of the Bot. It changes, so it is part of a message.
+/// What a thread has to know of the Host. It changes, so it is part of a message.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct State {
-    pub mode: Mode,
-    pub threads: Vec<ThreadState>,
-    pub models: Vec<Model>,
+#[serde(untagged)]
+pub enum State {
+    Main {
+        mode: Mode,
+        threads: Vec<ThreadState>,
+        models: Vec<Model>,
+    },
+    Worker {
+        accounts: Vec<Account>,
+    },
+}
+
+/// The account that a Bot can name for one action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub action: String,
+    /// See [`Target::Connection`](crate::rules::Target::Connection).
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -249,11 +303,22 @@ pub struct Model {
 
 /// The message of a turn. `state` is there only when the session does not have it yet, and
 /// `refused` is what the turn before asked for and did not get.
-pub fn message(request: &str, state: Option<&State>, refused: &[Refused]) -> String {
+///
+/// `news` are requests of earlier turns that ended after the Bot had heard of them as unknown.
+pub fn message(
+    request: &str,
+    state: Option<&State>,
+    refused: &[String],
+    news: &[String],
+) -> String {
     let mut parts = Vec::new();
     if let Some(state) = state {
         let mut text = format!("# State of the Host now (data)\n{}", data(state));
-        if state.mode == Mode::Observe {
+        if let State::Main {
+            mode: Mode::Observe,
+            ..
+        } = state
+        {
             text.push_str(
                 "\nYou only observe: threads that the owner did not ask for are not opened.",
             );
@@ -261,10 +326,15 @@ pub fn message(request: &str, state: Option<&State>, refused: &[Refused]) -> Str
         parts.push(text);
     }
     if !refused.is_empty() {
-        let refused: Vec<String> = refused.iter().map(data).collect();
         parts.push(format!(
             "# What the Host did not do after your last turn (data)\n{}",
             refused.join("\n")
+        ));
+    }
+    if !news.is_empty() {
+        parts.push(format!(
+            "# What became of your earlier requests (data)\n{}",
+            news.join("\n")
         ));
     }
     parts.push(request.to_owned());
@@ -272,8 +342,8 @@ pub fn message(request: &str, state: Option<&State>, refused: &[Refused]) -> Str
 }
 
 /// What a turn is asked for, in its own words, with a mark that says whose words these are.
-/// `answered` is the question that caused the turn. `None` when this version cannot say it.
-pub fn request(turn: &Turn, answered: Option<(&Question, &QuestionEnd)>) -> Option<String> {
+/// `cause` is what the turn hears of. `None` when it does not fit.
+pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
     Some(match &turn.source {
         Source::Owner { messages, .. } => match &messages[..] {
             [message] => format!("# Message of the owner\n{}", message.text),
@@ -299,7 +369,9 @@ pub fn request(turn: &Turn, answered: Option<(&Question, &QuestionEnd)>) -> Opti
             format!("# Request of the main thread\n{request}")
         }
         Source::Answer { .. } => {
-            let (question, end) = answered?;
+            let Some(Cause::Answer(question, end)) = cause else {
+                return None;
+            };
             let QuestionEnding::Answered { answer, by } = &end.ending else {
                 return None;
             };
@@ -313,12 +385,64 @@ pub fn request(turn: &Turn, answered: Option<(&Question, &QuestionEnd)>) -> Opti
                 data(answer)
             )
         }
-        Source::Action { .. } => return None,
+        Source::Action { .. } => {
+            let Some(Cause::Card(card, end)) = cause else {
+                return None;
+            };
+            format!("# How your request ended (data)\n{}", ended(card, end)?)
+        }
     })
 }
 
+/// Something that ended and that the Bot asked for.
+#[derive(Clone, Debug)]
+pub enum Cause {
+    Answer(Question, QuestionEnd),
+    Card(Card, CardEnd),
+}
+
+/// How a card ended, in one line. `None` when nobody has to hear of it.
+pub fn ended(card: &Card, end: &CardEnd) -> Option<String> {
+    let outcome = match &end.ending {
+        CardEnding::Expired => return None,
+        CardEnding::Rejected => json!({"ended": "the owner refused it"}),
+        CardEnding::Approved { outcome, .. } => match outcome {
+            ActionOutcome::Done { result } => json!({"ended": "done", "result": result}),
+            ActionOutcome::Failed { error } => {
+                json!({"ended": "it failed and did not happen", "error": error})
+            }
+            ActionOutcome::NotRun { why } => json!({"ended": "it did not start", "why": why}),
+            ActionOutcome::Unknown { later, .. } => match later {
+                Later::Learned {
+                    report: ActionReport::Done { result },
+                    ..
+                } => json!({"ended": "done", "result": result}),
+                Later::Learned {
+                    report: ActionReport::Failed { error },
+                    ..
+                } => json!({"ended": "it failed and did not happen", "error": error}),
+                Later::Learned {
+                    report: ActionReport::NotFoundOut,
+                    ..
+                }
+                | Later::Open => json!({
+                    "ended": "unknown: it may have happened, so do not ask for it again without \
+                              a word to the owner"
+                }),
+            },
+        },
+    };
+    let asked = match &card.proposal {
+        Proposal::Action(action) => json!({
+            "action": action.kind.action, "summary": action.summary,
+        }),
+        Proposal::Rule { kind, .. } => json!({"rule_for": kind.action}),
+    };
+    Some(data(&json!({"request": asked, "outcome": outcome})))
+}
+
 /// JSON on one line, so that a text cannot look like a heading of the Host.
-fn data(value: &impl Serialize) -> String {
+pub(crate) fn data(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("a map with text keys is JSON")
 }
 

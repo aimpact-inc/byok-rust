@@ -1,12 +1,13 @@
 //! What a turn answers, as the rules take it.
 
 use super::name;
-use crate::rules::{AnswerOption, Answers, Choices, Deed, DefaultAnswer, NewAsk, Outcome, Title};
-use crate::{QuestionId, ThreadId, TurnId};
+use crate::rules::{AnswerOption, Answers, Choices, Deed, DefaultAnswer, NewAsk, Title};
+use crate::{CardId, QuestionId, ThreadId, TurnId};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::offer::{Offer, TerminalProjection};
 use byok_wire::v9::terminal::ResultDocument;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// The result breaks the contract that its offer names. The turn failed, and its text stays.
@@ -32,6 +33,50 @@ struct Requests {
     #[serde(default)]
     retarget_thread: Vec<RetargetThread>,
     continue_thread: Option<ContinueThread>,
+    #[serde(default)]
+    confirmable_action: Vec<ConfirmableAction>,
+    propose_rule: Option<ProposeRule>,
+}
+
+#[derive(Deserialize)]
+struct ConfirmableAction {
+    action: String,
+    account: Option<String>,
+    summary: String,
+    draft: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ProposeRule {
+    action: String,
+    account: Option<String>,
+    reason: String,
+}
+
+/// What a turn asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub note: Option<String>,
+    pub question: Option<NewAsk>,
+    pub proposals: Vec<Proposed>,
+    pub deeds: Vec<Deed>,
+}
+
+/// An action that the Bot wants, before the Host knows whether it fits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposed {
+    pub id: CardId,
+    pub action: String,
+    pub account: Option<String>,
+    pub what: Proposal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    /// The draft is JSON, as the owner sees it and as it is carried out.
+    Action { summary: String, draft: String },
+    /// To allow the action for good.
+    Rule { reason: String },
 }
 
 #[derive(Deserialize)]
@@ -99,13 +144,9 @@ pub fn read_answer(
     turn: &TurnId,
     offer: &Offer,
     document: Option<&ResultDocument>,
-) -> Result<Outcome, Unfit> {
+) -> Result<Asked, Unfit> {
     let Some(document) = document else {
-        return Ok(Outcome::Succeeded {
-            note: None,
-            asks: Vec::new(),
-            deeds: Vec::new(),
-        });
+        return Ok(Asked::default());
     };
     let Some(TerminalProjection::ResultDocument { contract, schema }) =
         &offer.terms().terminal_projection
@@ -118,12 +159,41 @@ pub fn read_answer(
         Unfit(found.join("; "))
     })?;
     let mut requests: Requests = serde_json::from_str(&document.json().to_text()).map_err(unfit)?;
-    let asks = requests.ask_user.take().map(|ask| question(turn, ask));
-    Ok(Outcome::Succeeded {
+    let question = requests.ask_user.take().map(|ask| question(turn, ask));
+    Ok(Asked {
         note: requests.status_note.take(),
-        asks: asks.transpose()?.into_iter().collect(),
+        question: question.transpose()?,
+        proposals: proposals(turn, &mut requests)?,
         deeds: deeds(turn, requests)?,
     })
+}
+
+fn proposals(turn: &TurnId, requests: &mut Requests) -> Result<Vec<Proposed>, Unfit> {
+    let id = |what, index| CardId::new(name(turn.as_str(), what, index)).map_err(unfit);
+    let mut proposals = Vec::new();
+    let actions = std::mem::take(&mut requests.confirmable_action);
+    for (index, item) in actions.into_iter().enumerate() {
+        proposals.push(Proposed {
+            id: id("action", index)?,
+            action: item.action,
+            account: item.account,
+            what: Proposal::Action {
+                summary: item.summary,
+                draft: item.draft.get().into(),
+            },
+        });
+    }
+    if let Some(rule) = requests.propose_rule.take() {
+        proposals.push(Proposed {
+            id: id("rule", 0)?,
+            action: rule.action,
+            account: rule.account,
+            what: Proposal::Rule {
+                reason: rule.reason,
+            },
+        });
+    }
+    Ok(proposals)
 }
 
 fn question(turn: &TurnId, ask: AskUser) -> Result<NewAsk, Unfit> {

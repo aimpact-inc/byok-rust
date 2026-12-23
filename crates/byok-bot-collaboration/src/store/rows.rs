@@ -195,7 +195,16 @@ impl Record for Thread {
 /// When something may have to happen to a thread although nobody asks for it.
 pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
     let ready = thread.next().filter(|next| next.block.is_none());
-    deadlines(thread).chain(ready.map(|next| next.since))
+    let approved = thread.asks().iter().filter_map(|ask| match ask {
+        Ask::Card {
+            step: Step::Approved { approval },
+            ..
+        } => Some(approval.at),
+        Ask::Card { .. } | Ask::Question { .. } => None,
+    });
+    deadlines(thread)
+        .chain(ready.map(|next| next.since))
+        .chain(approved)
 }
 
 /// The same without the start of the next turn.

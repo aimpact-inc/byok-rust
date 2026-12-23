@@ -24,6 +24,17 @@ fn opening(role: Role) -> Opening {
         target: sample("model", "one").terms().target.clone(),
         toolsets: None,
         tools_version: "1".into(),
+        actions: vec![proposable("mail/send")],
+    }
+}
+
+fn proposable(name: &str) -> Proposable {
+    Proposable {
+        name: name.into(),
+        description: "Sends a mail".into(),
+        input_schema: r#"{"type":"object"}"#.into(),
+        has_account: true,
+        is_repeatable: true,
     }
 }
 
@@ -97,6 +108,8 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
             opening.toolsets = Some(byok_wire::v9::UniqueList::new(toolsets).unwrap());
         }),
         change(|opening| opening.tools_version = "2".into()),
+        change(|opening| opening.actions[0].description = "Sends two".into()),
+        change(|opening| opening.actions.push(proposable("mail/delete"))),
     ] {
         assert_ne!(first, other);
     }
@@ -126,7 +139,7 @@ fn a_new_session_of_an_old_thread_reads_the_newest_turns_that_fit() {
     assert!(long.contains("request 11") && long.len() < 48 * 1024);
 }
 
-fn answer(role: Role, document: serde_json::Value) -> Result<Outcome, Unfit> {
+fn answer(role: Role, document: serde_json::Value) -> Result<Asked, Unfit> {
     let offer = opening(role).offer(&FRESH, &[], "", &envelope("1", "one"));
     let document = Json::parse(&document.to_string()).unwrap();
     let document = ResultDocument::new(document).unwrap();
@@ -148,11 +161,8 @@ fn the_host_names_what_a_result_makes() {
     let read = || answer(Role::Main, document.clone()).unwrap();
     // The device sends a result again when it lost the answer.
     assert_eq!(read(), read());
-    let Outcome::Succeeded { note, asks, deeds } = read() else {
-        panic!()
-    };
+    let Asked { note, deeds, .. } = read();
     assert_eq!(note.as_deref(), Some("busy"));
-    assert_eq!(asks, []);
     let [
         Deed::Open {
             thread, turn: one, ..
@@ -187,11 +197,9 @@ fn a_question_keeps_its_choice() {
             "recommended": recommended, "expires": {"minutes": 5, "default": "n"},
         }})
     };
-    let Outcome::Succeeded { asks, .. } = answer(Role::Worker, ask("y")).unwrap() else {
-        panic!()
-    };
-    let [NewAsk::Question { text, answers, .. }] = &asks[..] else {
-        panic!("{asks:?}")
+    let question = answer(Role::Worker, ask("y")).unwrap().question;
+    let Some(NewAsk::Question { text, answers, .. }) = question else {
+        panic!("{question:?}")
     };
     assert_eq!(text, "Go on?");
     let Answers::Choice(choices) = answers else {
@@ -240,4 +248,32 @@ fn a_request_says_whose_words_it_has() {
 
 fn request_of(turn: &Turn) -> String {
     request(turn, None).unwrap()
+}
+
+#[test]
+fn a_proposal_names_its_account_and_keeps_its_draft() {
+    // Blank text can have a meaning for the action.
+    let draft = r#"{"text":"\u00e9 ","n":1.50}"#;
+    let proposal = |account: &str, draft: &str| {
+        let text = format!(
+            r#"{{"confirmable_action":[{{"action":"mail/send",{account}"summary":"Send it","draft":{draft}}}],
+                "propose_rule":{{"action":"mail/send","account":"a","reason":"often"}}}}"#
+        );
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let asked = answer(Role::Worker, proposal(r#""account":"a","#, draft)).unwrap();
+    let [action, rule] = &asked.proposals[..] else {
+        panic!("{asked:?}")
+    };
+    assert_ne!(action.id, rule.id);
+    assert_eq!(action.account.as_deref(), Some("a"));
+    let ProposedChange::Action { draft: kept, .. } = &action.what else {
+        panic!()
+    };
+    let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    assert_eq!(value(kept), value(draft));
+    // Without the account nobody knows where it happens, and the main thread proposes nothing.
+    assert!(answer(Role::Worker, proposal("", draft)).is_err());
+    let main = proposal(r#""account":"a","#, draft);
+    assert!(answer(Role::Main, main).is_err());
 }

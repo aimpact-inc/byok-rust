@@ -7,17 +7,25 @@ mod register;
 mod support;
 
 use async_trait::async_trait;
-use byok_bot_collaboration::content::Model;
+use byok_bot_collaboration::content::{self, Model};
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{Error, Request};
-use byok_bot_collaboration::turns::{Choice, Place, Placed, Product, Profile, Said, Turns};
+use byok_bot_collaboration::store::{Call, Error, Find, Intent, Request};
+use byok_bot_collaboration::turns::{
+    Approved, Choice, Parts, Place, Placed, Product, Profile, Said, Turns,
+};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::extensions::{
+    self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
+};
+use byok_host::http::{Environment, Failure as Internal};
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::{AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
 use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
+use std::future::pending;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::NoBlobs;
 use tempfile::TempDir;
@@ -46,6 +54,8 @@ struct Settings {
     nowhere: bool,
     device_limit: usize,
     model: &'static str,
+    /// The account that the actions can use.
+    account: Option<&'static str>,
 }
 
 struct Fixed(Arc<Mutex<Settings>>);
@@ -71,6 +81,7 @@ impl Product for Fixed {
             target: offer.terms().target.clone(),
             toolsets: None,
             tools_version: "1".into(),
+            actions: vec![SEND.into()],
             egress: offer.terms().egress_policy.clone().unwrap(),
             limits: Limits::DEFAULT,
             wait: WAIT,
@@ -84,9 +95,105 @@ impl Product for Fixed {
                 id: "fast".into(),
                 note: None,
             }],
+            accounts: vec![content::Account {
+                action: SEND.into(),
+                id: "a".into(),
+                label: "Ada's mail".into(),
+            }],
             ..Choice::default()
         })
     }
+}
+
+const SEND: &str = "mail/send";
+
+/// The mails that went out.
+#[derive(Clone, Default)]
+struct Mails {
+    sent: Arc<Mutex<Vec<String>>>,
+    /// Sends and never says so.
+    is_mute: Arc<Mutex<bool>>,
+}
+
+#[async_trait]
+impl Action for Mails {
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition {
+            about: Definition {
+                name: SEND.into(),
+                description: "Sends a mail".into(),
+                input_schema: r#"{"type":"object"}"#.into(),
+            },
+            connector: Some("mail".into()),
+            repeatable: true,
+            limit_ms: 1_000,
+        }
+    }
+
+    fn check(&self, input: &str) -> Result<(), String> {
+        let has_text = input.contains("text");
+        has_text
+            .then_some(())
+            .ok_or_else(|| "a mail needs `text`".into())
+    }
+
+    async fn run(&self, call: extensions::Call<'_>) -> extensions::Outcome {
+        self.sent.lock().unwrap().push(call.input.into());
+        if *self.is_mute.lock().unwrap() {
+            pending::<()>().await;
+        }
+        self.find(call).await
+    }
+
+    async fn find(&self, call: extensions::Call<'_>) -> extensions::Outcome {
+        let sent = self.sent.lock().unwrap();
+        if sent.iter().any(|input| input == call.input) {
+            let receipt = "mail 1".into();
+            extensions::Outcome::Done { receipt }
+        } else {
+            let why = "it was not sent".into();
+            extensions::Outcome::NotDone { why }
+        }
+    }
+}
+
+struct Accounts(Arc<Mutex<Settings>>);
+
+#[async_trait]
+impl Connector for Accounts {
+    async fn credential(
+        &self,
+        _: &TenantId,
+        connection: &str,
+    ) -> Result<Option<Credential>, Unavailable> {
+        let account = self.0.lock().unwrap().account;
+        let secret = || Credential::new([("token".into(), "secret".into())]);
+        Ok(account.filter(|it| *it == connection).map(|_| secret()))
+    }
+}
+
+/// Its time does not pass while somebody sleeps.
+#[derive(Clone, Default)]
+struct Clock {
+    now: Arc<AtomicU64>,
+    drawn: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Environment for Clock {
+    fn now(&self) -> u64 {
+        self.now.load(SeqCst)
+    }
+
+    fn fill_random(&self, bytes: &mut [u8]) {
+        bytes.fill(self.drawn.fetch_add(1, SeqCst).to_le_bytes()[0]);
+    }
+
+    async fn sleep(&self, _: u64) {
+        pending().await
+    }
+
+    fn failed(&self, _: &Internal) {}
 }
 
 /// One offer, as the device reads it.
@@ -135,6 +242,8 @@ fn said(thread: ThreadId, id: &str, text: &str) -> Said {
 struct Stage {
     dir: TempDir,
     settings: Arc<Mutex<Settings>>,
+    mails: Mails,
+    clock: Clock,
     now: u64,
     messages: usize,
     /// The last delivery that the device read.
@@ -147,10 +256,13 @@ impl Stage {
             nowhere: false,
             device_limit: 16,
             model: "model",
+            account: Some("a"),
         };
         let stage = Self {
             dir: TempDir::new().unwrap(),
             settings: Arc::new(Mutex::new(settings)),
+            mails: Mails::default(),
+            clock: Clock::default(),
             now: 1,
             messages: 0,
             seen: 0,
@@ -180,8 +292,20 @@ impl Stage {
 
     /// A new process of the Host.
     fn host(&self) -> Turns {
-        let product = Arc::new(Fixed(self.settings.clone()));
-        Turns::new(self.store(), Arc::new(NoBlobs), product)
+        let mut registry = Registry::default();
+        let accounts = Arc::new(Accounts(self.settings.clone()));
+        registry.add_connector("mail", accounts).unwrap();
+        registry.add_action(Box::new(self.mails.clone())).unwrap();
+        let store = self.store();
+        self.clock.now.fetch_max(self.now, SeqCst);
+        Turns::new(Parts {
+            store: store.clone(),
+            actions: store,
+            blobs: Arc::new(NoBlobs),
+            registry: Arc::new(registry),
+            environment: Arc::new(self.clock.clone()),
+            product: Arc::new(Fixed(self.settings.clone())),
+        })
     }
 
     async fn say(&mut self, text: &str) -> TurnId {
@@ -194,16 +318,18 @@ impl Stage {
         turn
     }
 
-    /// Lets the Host do everything that waits.
-    async fn advance(&mut self) {
+    /// Lets the Host do everything that waits, and gives the cards whose actions can start.
+    async fn advance(&mut self) -> Vec<Approved> {
+        let mut approved = Vec::new();
         for _ in 0..9 {
             self.now += 1;
             let host = self.host();
-            let failed = host.advance(self.now).await.unwrap();
-            assert!(failed.is_empty(), "{failed:?}");
+            let round = host.advance(self.now).await.unwrap();
+            assert!(round.failed.is_empty(), "{:?}", round.failed);
+            approved.extend(round.approved);
             let next = host.next_wake().await.unwrap();
             if next.is_none_or(|at| at > self.now) {
-                return;
+                return approved;
             }
         }
         panic!("the Host never comes to rest");
@@ -211,7 +337,7 @@ impl Stage {
 
     /// Lets the Host do everything that waits, and reads the new offers.
     async fn offers(&mut self) -> Vec<Offered> {
-        self.advance().await;
+        assert_eq!(self.advance().await, []);
         let (host, store) = (self.host(), self.store());
         let mail = store.deliveries(&tenant(), &device(), self.seen, 99).await;
         let mut offers = Vec::new();
@@ -282,6 +408,11 @@ impl Stage {
     async fn ending(&self, turn: &TurnId) -> Option<Ending> {
         let end = self.host().bots().turn_end(&tenant(), turn).await.unwrap();
         end.map(|end| end.ending)
+    }
+
+    async fn command(&self, by: &PersonId, intent: Intent) -> Result<Reply, Error> {
+        let call = Call::of_host(intent);
+        self.host().command(&tenant(), by, &call, self.now).await
     }
 
     /// The newest first.
@@ -430,7 +561,7 @@ async fn a_turn_ends_whoever_ends_its_run() {
     let turn = stage.say("two").await;
     stage.offers().await;
     stage.now += WAIT;
-    stage.advance().await;
+    assert_eq!(stage.advance().await, []);
     let failure = Failure::Expired;
     assert_eq!(stage.ending(&turn).await, Some(Ending::Failed { failure }));
 
@@ -516,4 +647,198 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
+}
+
+const DRAFT: &str = r#"{"text":"Hello","n":1.50}"#;
+
+fn proposes(account: &str, draft: &str) -> Value {
+    let text = format!(
+        r#"{{"confirmable_action":[{{"action":"{SEND}","account":"{account}","summary":"Greet",
+            "draft":{draft}}}]}}"#
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+impl Stage {
+    /// A thread beside the main one works, and its result is this.
+    async fn worker(&mut self, document: Value) -> Offered {
+        self.say("do it").await;
+        let main = self.offer().await;
+        let open = json!({"open_thread": [{
+            "localId": "a", "title": "Work", "request": "the work", "provider": "fast",
+            "reason": "x",
+        }]});
+        self.complete(&main, "ok", "s1", Some(open)).await;
+        let work = self.offer().await;
+        self.complete(&work, "please", "s2", Some(document)).await;
+        work
+    }
+
+    /// The one card that waits for the owner.
+    async fn card(&self) -> Card {
+        let (host, bot) = (self.host(), BotId::new("bot").unwrap());
+        let open = host.bots().find(&tenant(), Find::Open(&bot), None, 9).await;
+        for (_, thread) in open.unwrap() {
+            let thread = host.bots().thread(&tenant(), &thread).await.unwrap();
+            for ask in thread.unwrap().asks() {
+                if let Ask::Card { card, .. } = ask {
+                    let card = host.bots().card(&tenant(), card).await;
+                    return card.unwrap().unwrap();
+                }
+            }
+        }
+        panic!("no card")
+    }
+
+    async fn decide(&self, by: &PersonId, card: &Card) -> Result<Reply, Error> {
+        let intent = Intent::DecideCard {
+            card: card.id.clone(),
+            new: TurnId::new("unused").unwrap(),
+            by: by.clone(),
+            shown: card.digest.clone(),
+            verdict: Verdict::Approve,
+        };
+        self.command(by, intent).await
+    }
+
+    async fn ended(&self, card: &Card) -> Option<ActionOutcome> {
+        let end = self.host().bots().card_end(&tenant(), &card.id).await;
+        end.unwrap().map(|end| match end.ending {
+            CardEnding::Approved { outcome, .. } => outcome,
+            CardEnding::Rejected | CardEnding::Expired => panic!(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_action_happens_once_as_the_owner_saw_it() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    assert_eq!(stage.advance().await, []);
+    let card = stage.card().await;
+    let Proposal::Action(action) = &card.proposal else {
+        panic!()
+    };
+    let draft = action.draft.clone();
+    let other = PersonId::new("other").unwrap();
+    let refused = stage.decide(&other, &card).await;
+    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    assert_eq!(approved.len(), 1);
+
+    let (one, two) = (stage.host(), stage.host());
+    let both = tokio::join!(one.act(&approved[0]), two.act(&approved[0]));
+    both.0.unwrap();
+    both.1.unwrap();
+    assert_eq!(*stage.mails.sent.lock().unwrap(), [draft]);
+    let done = ActionOutcome::Done {
+        result: Some("mail 1".into()),
+    };
+    assert_eq!(stage.ended(&card).await, Some(done));
+    // The thread goes on with it.
+    let next = stage.offer().await;
+    assert_eq!(next.session(), Some("s2"));
+    assert!(next.text().starts_with("# How your request ended (data)"));
+    assert!(next.text().contains("mail 1"));
+}
+
+#[tokio::test]
+async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    let card = stage.card().await;
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    *stage.mails.is_mute.lock().unwrap() = true;
+
+    // The owner stops it after it was sent, and the process ends.
+    let host = stage.host();
+    let stop = async {
+        while stage.mails.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let stop = Intent::CancelAction {
+            card: card.id.clone(),
+            new: TurnId::new("stopped").unwrap(),
+            by: owner(),
+        };
+        let call = Call::of_host(stop);
+        let stopped = host.command(&tenant(), &owner(), &call, stage.now).await;
+        stopped.unwrap();
+        assert!(host.advance(stage.now).await.unwrap().failed.is_empty());
+    };
+    let (acted, ()) = tokio::join!(host.act(&approved[0]), stop);
+    acted.unwrap();
+    let ended = stage.ended(&card).await;
+    assert!(matches!(ended, Some(ActionOutcome::Unknown { .. })));
+    let next = stage.offer().await;
+    assert!(next.text().contains("it may have happened"));
+
+    // The turn has started when the Host learns how the action ended.
+    stage.now += 60_000;
+    let host = stage.host();
+    assert!(host.actions().advance().await.unwrap().is_empty());
+    let Some(ActionOutcome::Unknown { later, .. }) = stage.ended(&card).await else {
+        panic!()
+    };
+    assert!(matches!(later, Later::Learned { .. }));
+    stage.complete(&next, "I wait", "s2", None).await;
+    assert!(stage.offers().await.is_empty());
+
+    let thread = card.about.thread.as_str();
+    for (id, is_told) in [("w1", true), ("w2", false)] {
+        let said = said(ThreadId::new(thread).unwrap(), id, "and?");
+        let reply = stage.host().say(&tenant(), &owner(), said, stage.now).await;
+        reply.unwrap();
+        let offer = stage.offer().await;
+        let news = offer
+            .text()
+            .contains("# What became of your earlier requests");
+        assert_eq!(news, is_told, "{}", offer.text());
+        assert_eq!(offer.text().contains("mail 1"), is_told);
+        stage.complete(&offer, "good", "s2", None).await;
+    }
+    assert_eq!(stage.mails.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_proposal_that_does_not_fit_is_no_card_and_the_bot_hears_why() {
+    for (account, draft, why) in [
+        ("a", "{}", "a mail needs `text`"),
+        ("b", DRAFT, "no account"),
+    ] {
+        let mut stage = Stage::new().await;
+        stage.worker(proposes(account, draft)).await;
+        assert!(stage.offers().await.is_empty());
+        let (host, bot) = (stage.host(), BotId::new("bot").unwrap());
+        let open = host.bots().find(&tenant(), Find::Open(&bot), None, 9).await;
+        let (_, id) = open.unwrap().remove(0);
+        let thread = host.bots().thread(&tenant(), &id).await.unwrap().unwrap();
+        assert_eq!(thread.asks(), []);
+        let said = said(id, "w1", "and?");
+        host.say(&tenant(), &owner(), said, stage.now)
+            .await
+            .unwrap();
+        let next = stage.offer().await;
+        assert!(next.text().contains(why), "{}", next.text());
+    }
+}
+
+#[tokio::test]
+async fn an_action_without_its_account_waits_and_starts_when_the_account_is_back() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    let card = stage.card().await;
+    stage.decide(&owner(), &card).await.unwrap();
+    stage.settings.lock().unwrap().account = None;
+    let approved = stage.advance().await;
+    let failed = stage.host().act(&approved[0]).await;
+    assert!(matches!(failed, Err(Error::Action(_))), "{failed:?}");
+    assert_eq!(stage.advance().await, []);
+    stage.settings.lock().unwrap().account = Some("a");
+    stage.now += 11 * 60_000;
+    let approved = stage.advance().await;
+    stage.host().act(&approved[0]).await.unwrap();
+    assert_eq!(stage.mails.sent.lock().unwrap().len(), 1);
 }

@@ -16,11 +16,12 @@ use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
     Decision, Deed, Effect, Failure, Full, Gone, Kind, Limits, Live, Message, Mode, NewAsk, Offer,
     OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal,
-    Reply, Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread,
+    Reply, Report, Room, Root, Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread,
     Title, Turn, TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
+use byok_host::extensions::StartError;
 use byok_host::runs::{Added, Followed, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun};
 use byok_kernel::attempt;
 use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
@@ -59,6 +60,8 @@ pub enum Error {
     #[error(transparent)]
     Blob(#[from] UnknownBlob),
     #[error(transparent)]
+    Action(#[from] StartError),
+    #[error(transparent)]
     Store(#[from] StoreError),
 }
 
@@ -72,7 +75,8 @@ impl From<Error> for StoreError {
             | Error::Outdated
             | Error::Refused(_)
             | Error::Run(_)
-            | Error::Blob(_)) => Self::Backend(error.into()),
+            | Error::Blob(_)
+            | Error::Action(_)) => Self::Backend(error.into()),
         }
     }
 }
@@ -85,7 +89,22 @@ pub struct Call {
     /// Rows of the caller that made it send this command, such as the settings that offer no model.
     /// When one of them has changed, the call fails with [`Error::Outdated`].
     pub basis: Vec<RowCheck>,
+    /// Rows of the caller that are written with those of the command. A repetition and a refusal do
+    /// not write them.
+    pub beside: Vec<RowChange>,
     pub intent: Intent,
+}
+
+impl Call {
+    /// A command of the Host itself, which repeats it until it has happened.
+    pub fn of_host(intent: Intent) -> Self {
+        Self {
+            request: None,
+            basis: Vec::new(),
+            beside: Vec::new(),
+            intent,
+        }
+    }
 }
 
 /// See [`rules::Request`].
@@ -239,6 +258,13 @@ pub struct Act {
     pub offer: Option<Offer>,
 }
 
+/// The rows that say that an action has started, for the commit that starts it.
+#[derive(Clone, Debug)]
+pub struct Claim {
+    pub rows: Vec<RowChange>,
+    pub checks: Vec<RowCheck>,
+}
+
 /// What [`Loaded`] loads rows for.
 #[derive(Clone, Copy)]
 enum What<'a> {
@@ -331,6 +357,10 @@ pub trait Listener: Send + Sync {
     /// Reads and changes nothing. `None` when the device said nothing. The rows are written in the
     /// commit of the step.
     async fn heard(&self, ended: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError>;
+
+    /// Rows for the same commit, after the turn has ended with these rows. Like the other one, it
+    /// can be called again for the same step, and an error stops the step.
+    async fn made(&self, ended: Ended<'_>, rows: &[Row]) -> Result<Vec<RowChange>, StoreError>;
 }
 
 /// What the Host lets a Bot do by itself with the result of a run. See [`Reach`].
@@ -627,33 +657,13 @@ impl Bots {
     }
 
     pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
-        let request = call.request.as_ref();
-        self.commit(
-            tenant,
+        let Call {
             request,
-            &call.basis,
-            What::Intent(&call.intent),
-            now,
-        )
-        .await
-    }
-
-    /// Claims an action. Only the caller that gets [`Reply::Act`] carries it out, and only once.
-    /// There is no request key, because a repetition must not get the same answer. After a
-    /// [`StoreError`] the claim may have been written: read the thread, and when its
-    /// [`Step::Acting`](rules::Step::Acting) has this claim, the action is this caller's.
-    pub async fn act(&self, tenant: &TenantId, act: &Act, now: u64) -> Result<Reply, Error> {
-        self.commit(tenant, None, &[], What::Act(act), now).await
-    }
-
-    async fn commit(
-        &self,
-        tenant: &TenantId,
-        request: Option<&Request>,
-        basis: &[RowCheck],
-        what: What<'_>,
-        now: u64,
-    ) -> Result<Reply, Error> {
+            basis,
+            beside,
+            intent,
+        } = call;
+        let what = What::Intent(intent);
         for _ in 0..MAX_CONFLICTS {
             let mut rows = Rows::new(self.store(), tenant);
             let loaded = Loaded::of(&mut rows, what, now).await?;
@@ -688,8 +698,46 @@ impl Bots {
                 Decision::Unchanged(reply) => return Ok(reply),
             };
             rows.decided(changed, effects, now)?;
+            rows.add(beside.clone());
             if self.write(tenant, rows.finish(basis)).await? {
                 return Ok(reply);
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Prepares the claim of an action. Whoever writes the rows of it carries the action out, and
+    /// nobody else ever does. `None` when the action cannot start: its card has ended here.
+    ///
+    /// After a [`StoreError`] of the commit the claim may have been written: read the thread, and
+    /// when its [`Step::Acting`](rules::Step::Acting) has this claim, the action is this caller's.
+    pub async fn claim(
+        &self,
+        tenant: &TenantId,
+        act: &Act,
+        now: u64,
+    ) -> Result<Option<Claim>, Error> {
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = Rows::new(self.store(), tenant);
+            let what = What::Act(act);
+            let loaded = Loaded::of(&mut rows, what, now).await?;
+            let (changed, effects, reply) = match decide(loaded.command(what)?, now)? {
+                Decision::Commit {
+                    rows,
+                    effects,
+                    reply,
+                } => (rows, effects, reply),
+                Decision::Unchanged(_) => return Ok(None),
+            };
+            rows.decided(changed, effects, now)?;
+            let Added { checks, rows, .. } = rows.finish(&[]);
+            if matches!(reply, Reply::Act { .. }) {
+                return Ok(Some(Claim { rows, checks }));
+            }
+            match write_rows(self.store(), tenant, checks, rows).await {
+                Ok(()) => return Ok(None),
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Err(StoreError::Conflict.into())
@@ -823,6 +871,50 @@ impl Bots {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The rows that change when somebody learned how the action of a card ended. `None` when there is
+/// nothing to change. `new` is the turn that tells the Bot.
+pub(crate) async fn end_of_action(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    card: &CardId,
+    new: &TurnId,
+    report: ActionReport,
+    now: u64,
+) -> Result<Option<EndOfAction>, Error> {
+    let mut rows = Rows::new(store, tenant);
+    let intent = Intent::EndAction {
+        card: card.clone(),
+        new: new.clone(),
+        report,
+    };
+    let what = What::Intent(&intent);
+    let loaded = Loaded::of(&mut rows, what, now).await?;
+    let is_late = loaded.card_end.is_some();
+    let Decision::Commit {
+        rows: changed,
+        effects,
+        ..
+    } = decide(loaded.command(what)?, now)?
+    else {
+        return Ok(None);
+    };
+    rows.decided(changed, effects, now)?;
+    let thread = loaded.thread.ok_or(Error::NotFound)?.id().clone();
+    let rows = rows.finish(&[]).rows;
+    Ok(Some(EndOfAction {
+        rows,
+        thread,
+        is_late,
+    }))
+}
+
+pub(crate) struct EndOfAction {
+    pub rows: Vec<RowChange>,
+    pub thread: ThreadId,
+    /// The card had ended before, so no new turn tells the Bot.
+    pub is_late: bool,
 }
 
 /// The rows of a caller are as it read them.
@@ -1414,17 +1506,15 @@ impl Follow<'_> {
         let turn: Turn = rows.need(running.turn.as_str()).await?;
         let workers = rows.workers(&thread).await?;
         let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
-        let (heard, said) = self
-            .listener
-            .heard(Ended {
-                step: self.step,
-                bot: &bot,
-                thread: &thread,
-                running,
-                turn: &turn,
-                conclusion,
-            })
-            .await?;
+        let ended = Ended {
+            step: self.step,
+            bot: &bot,
+            thread: &thread,
+            running,
+            turn: &turn,
+            conclusion,
+        };
+        let (heard, said) = self.listener.heard(ended).await?;
         rows.add(said);
         let heard = heard.as_ref();
         let report = report(conclusion, heard, running);
@@ -1465,6 +1555,11 @@ impl Follow<'_> {
             report,
         };
         let decision = decide(command, now)?;
+        if let Decision::Commit { rows: made, .. } = &decision
+            && made.iter().any(|row| matches!(row, Row::TurnEnd(_)))
+        {
+            rows.add(self.listener.made(ended, made).await?);
+        }
         finish(rows, heard, &thread, &work.owner, decision, now)
     }
 }

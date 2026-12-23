@@ -8,15 +8,15 @@ mod support;
 use async_trait::async_trait;
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    self, Act, Bots, Call, Ended, Error, Find, Heard, Intent, Listener, Offered, Request, Start,
-    Started,
+    self, Act, Bots, Call, Claim, Ended, Error, Find, Heard, Intent, Listener, Offered, Request,
+    Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_host::runs::{self, Added, Alone, Followed, Follower, Runs, Work as NewRun};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
 use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_store::runs::{RowChange, RowCheck, RunError, RunStore, Step};
+use byok_store::runs::{RowChange, RowCheck, RunError, RunStore, Step, write_rows};
 use byok_store::testing::{self, Meter, Work, dump};
 use byok_store::{Applied, AttemptStore, SqliteStore, StoreError};
 use std::ops::Deref;
@@ -64,6 +64,10 @@ impl Listener for Script {
     async fn heard(&self, _: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError> {
         Ok((self.0.lock().unwrap().clone(), Vec::new()))
     }
+
+    async fn made(&self, _: Ended<'_>, _: &[Row]) -> Result<Vec<RowChange>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -94,6 +98,21 @@ impl Host {
             bots: Bots::new(runs.clone()),
             runs,
             script,
+        }
+    }
+
+    /// Whether the action is the caller's now.
+    async fn act(&self, act: &Act, now: u64) -> Result<bool, Error> {
+        loop {
+            let claim = self.bots.claim(&tenant(), act, now).await?;
+            let Some(Claim { rows, checks }) = claim else {
+                return Ok(false);
+            };
+            match write_rows(self.runs.store(), &tenant(), checks, rows).await {
+                Ok(()) => return Ok(true),
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -380,8 +399,7 @@ async fn call(bots: &Host, key: Option<&str>, intent: Intent, now: u64) -> Resul
     });
     let call = Call {
         request,
-        basis: Vec::new(),
-        intent,
+        ..Call::of_host(intent)
     };
     bots.execute(&tenant(), &call, now).await
 }
@@ -404,8 +422,7 @@ async fn act(bots: &Host, what: Do, now: u64) -> Result<(), Error> {
             bots.step(step, None, now).await?;
         }
         Do::Act(act) => {
-            let reply = bots.act(&tenant(), &act, now).await?;
-            assert!(matches!(reply, Reply::Act { .. }), "{reply:?}");
+            assert!(bots.act(&act, now).await?);
         }
         Do::Done => {
             let effects = bots.effects(None, 1).await?;
@@ -1085,8 +1102,7 @@ async fn one_request_has_one_effect_and_one_answer() {
             key: "m".into(),
             digest: "other".into(),
         }),
-        basis: Vec::new(),
-        intent: send("main", "t9"),
+        ..Call::of_host(send("main", "t9"))
     };
     let reused = bots.execute(&tenant(), &other, 2).await;
     let reused = matches!(reused, Err(Error::Refused(Refusal::RequestReused)));
@@ -1123,13 +1139,12 @@ async fn a_command_fails_when_what_its_caller_read_has_changed() {
         revision: 1,
     }];
     let block = Call {
-        request: None,
         basis,
-        intent: Intent::Block {
+        ..Call::of_host(Intent::Block {
             thread: thread("main"),
             turn: turn("t1"),
             reason: "no model".into(),
-        },
+        })
     };
     write(Some(1)).await;
     let outdated = bots.execute(&tenant(), &block, 1).await;
@@ -1189,12 +1204,12 @@ async fn one_caller_carries_an_action_out_and_a_rule_holds_until_it_is_taken_bac
     for number in 0..8 {
         let (_, bots) = open(&path).await;
         let claim = starts("c1", "a1", &format!("claim-{number}"));
-        callers.spawn(async move { bots.act(&tenant(), &claim, 3).await });
+        callers.spawn(async move { bots.act(&claim, 3).await });
     }
     let mut given = 0;
     for result in callers.join_all().await {
         match result {
-            Ok(Reply::Act { .. }) => given += 1,
+            Ok(true) => given += 1,
             Err(Error::Refused(Refusal::CardNotReady)) => {}
             other => panic!("{other:?}"),
         }
@@ -1216,8 +1231,7 @@ async fn one_caller_carries_an_action_out_and_a_rule_holds_until_it_is_taken_bac
         connection: target().connection().map(str::to_owned),
     };
     call(&bots, None, revoke, 5).await.unwrap();
-    let refused = bots.act(&tenant(), &starts("c2", "a2", "late"), 6).await;
-    assert_eq!(refused.unwrap(), Reply::Done);
+    assert!(!bots.act(&starts("c2", "a2", "late"), 6).await.unwrap());
     let end = bots.card_end(&tenant(), &card("c2")).await.unwrap();
     let why = NotRun::RuleRevoked;
     let revoked = ActionOutcome::NotRun { why };
@@ -1233,9 +1247,7 @@ async fn a_card_that_ended_as_unknown_takes_the_first_late_report() {
     answer(&bots, "t1", "t1.1", vec![action("c1")]).await;
     let approve = decides("c1", "a1", Verdict::Approve);
     call(&bots, None, approve, 2).await.unwrap();
-    bots.act(&tenant(), &starts("c1", "a1", "claim"), 3)
-        .await
-        .unwrap();
+    assert!(bots.act(&starts("c1", "a1", "claim"), 3).await.unwrap());
     let expire = Intent::ExpireCard {
         card: card("c1"),
         new: turn("a1"),
