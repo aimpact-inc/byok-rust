@@ -4,7 +4,7 @@
 //! together do not get the same number, and the count has a limit.
 
 use super::Runs;
-use super::readers::{Reference, UnknownBlob, needs};
+use super::readers::{Reason, Reference, UnknownBlob, needs};
 use byok_kernel::attempt::{Attempt, Refusal};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::blobs::BlobId;
@@ -118,10 +118,12 @@ impl Runs {
             // revocation. One artifact more does no harm then.
             attempt.admits_output(device)?;
             let mut rows = Vec::new();
-            if let Some(id) = self.own(tenant, device, artifact).await?
-                && !self.needed(tenant, run, id).await?
-            {
-                rows.push(needs(run, id));
+            if let Some(id) = self.own(tenant, device, artifact).await? {
+                let needs = needs(run, id, Reason::Artifact);
+                let there = self.store.load_row(tenant, &needs.area, &needs.key).await?;
+                if there.is_none() {
+                    rows.push(needs);
+                }
             }
             let count = self.store.load_row(tenant, COUNTS, run.as_str()).await?;
             let count = count.map(|count| count.revision);

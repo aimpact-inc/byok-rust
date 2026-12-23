@@ -226,6 +226,12 @@ async fn a_device_reads_the_blobs_of_its_own_tasks_only() {
     // A second task with the same blob, which the device may read already.
     instruct(&host, "a", "again", &device, &content).await;
 
+    let (store, owner, hex) = (host.app.runs.store(), tenant("a"), id.hex());
+    let used = store.places(&owner, "blob-uses", "blob", &hex, None, 10);
+    let used = used.await.unwrap();
+    let runs = ["again", "task"].map(|run| (0, format!("{hex}/{run}/offer")));
+    assert_eq!(used, runs);
+
     let answer = fetch(&host, &address(&host, &device, id).await.unwrap()).await;
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(answer.body().size_hint().exact(), Some(LONG as u64));
@@ -542,8 +548,8 @@ async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
     );
     // A clean-up finds the blob from the run, and the run from the blob.
     let mine = BlobId::of(b"mine").hex();
-    let used = format!("{mine}/task");
-    for (index, group) in [("run", "task"), ("blob", &*mine)] {
+    let used = format!("{mine}/task/artifact");
+    for (index, group) in [("run", "task/artifact"), ("blob", &*mine)] {
         let store = runs.store();
         let found = store
             .places(&owner, "blob-uses", index, group, None, 10)
