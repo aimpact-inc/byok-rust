@@ -3,8 +3,8 @@
 
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Effect, Execution, Input, MAX_WAITING_APPROVALS, Message, Offer, Open, OpenFault,
-    Phase, Refusal, Runner, SEALED_KEY_UNAVAILABLE, Verdict, decide,
+    Decision, Effect, Execution, Input, MAX_WAITING_APPROVALS, Message, NotSteered, Offer, Open,
+    OpenFault, Phase, Refusal, Runner, SEALED_KEY_UNAVAILABLE, Verdict, decide,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor};
 use std::collections::{HashSet, VecDeque};
@@ -51,6 +51,7 @@ fn inputs() -> Vec<Input> {
             reason: "taken".into(),
         },
         Input::ReportAnswered,
+        Input::ReportTooEarly,
         Input::Admitted(runner("codex", true)),
         Input::Admitted(runner("pi", false)),
         Input::Fail {
@@ -156,6 +157,7 @@ fn is_host_message(input: &Input) -> bool {
         Input::ClaimAccepted
         | Input::ClaimRefused { .. }
         | Input::ReportAnswered
+        | Input::ReportTooEarly
         | Input::Admitted(_)
         | Input::Fail { .. }
         | Input::Unopenable(_)
@@ -194,14 +196,20 @@ fn a_change_is_persisted_before_every_other_effect() {
 }
 
 #[test]
-fn every_message_of_the_coordinator_is_acknowledged_once() {
+fn every_message_of_the_coordinator_is_acknowledged_once_and_after_what_it_causes_to_be_sent() {
     for edge in edges() {
-        let acknowledged = effects(&edge.decision)
-            .iter()
-            .filter(|effect| **effect == Effect::Acknowledge)
-            .count();
+        let mut parts = effects(&edge.decision).split(|effect| *effect == Effect::Acknowledge);
+        parts.next();
+        let after: Vec<_> = parts.collect();
+        assert!(!after.iter().copied().flatten().any(|effect| matches!(
+            effect,
+            Effect::Send(_)
+                | Effect::AskHost { .. }
+                | Effect::TellHost { .. }
+                | Effect::RefuseSteer(_)
+        )));
         assert_eq!(
-            acknowledged,
+            after.len(),
             usize::from(is_host_message(&edge.input)),
             "{:?} {:?}",
             edge.before,
@@ -261,6 +269,59 @@ fn every_state_recovers_without_a_second_start() {
                 assert_eq!(effects.contains(&Effect::StopWorker), open);
             }
         }
+    }
+}
+
+#[test]
+fn a_report_that_came_too_early_goes_out_again_and_nothing_else_happens() {
+    for edge in edges() {
+        if edge.input != Input::ReportTooEarly {
+            continue;
+        }
+        let effects = effects(&edge.decision);
+        assert!(!matches!(edge.decision, Decision::Commit { .. }));
+        assert!(effects.iter().all(|e| matches!(e, Effect::Send(_))));
+        // The report of a cancellation is sent when the worker has stopped.
+        let sent = edge.before.as_ref().is_some_and(|before| {
+            matches!(before.phase(), Phase::Ending(e) if e.open() == Open::Answer
+                || (e.open() == Open::WorkerAndAnswer
+                    && before.report() != Some(&Report::Cancelled)))
+        });
+        assert_eq!(!effects.is_empty(), sent, "{:?}", edge.before);
+        if sent {
+            let recovered = decide(edge.before.as_ref(), Input::Recover);
+            assert!(self::effects(&recovered).starts_with(effects));
+        }
+    }
+}
+
+#[test]
+fn a_steer_that_does_not_reach_the_runtime_is_refused_with_its_cause() {
+    for edge in edges() {
+        let Input::Steer { sealed } = edge.input else {
+            continue;
+        };
+        let refused = effects(&edge.decision).iter().find_map(|effect| {
+            if let Effect::RefuseSteer(cause) = effect {
+                Some(*cause)
+            } else {
+                None
+            }
+        });
+        let expected = match &edge.before {
+            // The coordinator has no code for this refusal.
+            Some(before) if before.offer().seals_input != sealed => None,
+            Some(before) => match before.phase() {
+                Phase::Running { runner, .. } => (!runner.steer).then_some(NotSteered::Unsupported),
+                Phase::Received
+                | Phase::Claiming { .. }
+                | Phase::Starting { .. }
+                | Phase::Ending(_)
+                | Phase::Ended { .. } => Some(NotSteered::NotActive),
+            },
+            None => Some(NotSteered::NotActive),
+        };
+        assert_eq!(refused, expected, "{:?}", edge.before);
     }
 }
 
@@ -383,7 +444,7 @@ fn sealed_content_never_leaves_or_enters_in_plaintext() {
                     allowed: _,
                 }
                 | Effect::Acknowledge
-                | Effect::RefuseSteer => {}
+                | Effect::RefuseSteer(_) => {}
                 // These stay on the device.
                 Effect::Persist
                 | Effect::Admit

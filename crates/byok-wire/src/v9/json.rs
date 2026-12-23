@@ -6,6 +6,7 @@
 use indexmap::IndexMap;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+use zeroize::Zeroize;
 
 /// Nesting of containers. A result schema may use 128 levels (`RESULT_JSON_MAX_DEPTH`), and it sits
 /// two levels deep in an offer. Other free-form JSON has no limit in TypeScript but the stack.
@@ -53,6 +54,20 @@ impl Object {
         self.0.iter().map(|(key, value)| (key.as_str(), value))
     }
 
+    pub(crate) fn wipe(self) {
+        for (mut key, value) in self.0 {
+            key.zeroize();
+            value.wipe();
+        }
+    }
+
+    /// Whether [`Json::parse`] refuses the text of this object for its nesting.
+    pub(crate) fn nests_too_deep(&self) -> bool {
+        self.0
+            .values()
+            .any(|value| value.deeper_than(MAX_DEPTH - 1))
+    }
+
     /// Takes a field out and leaves the order of the others as it was.
     pub(super) fn take(&mut self, key: &str) -> Option<Json> {
         self.0.shift_remove(key)
@@ -95,6 +110,16 @@ impl Json {
         Ok(value)
     }
 
+    /// Whether containers nest more than `levels` deep.
+    pub(super) fn deeper_than(&self, levels: usize) -> bool {
+        let deeper = |child: &Self| child.deeper_than(levels - 1);
+        match self {
+            Self::Array(items) => levels == 0 || items.iter().any(deeper),
+            Self::Object(object) => levels == 0 || object.0.values().any(deeper),
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) => false,
+        }
+    }
+
     /// The bytes of `JSON.stringify`.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
@@ -102,7 +127,18 @@ impl Json {
         out
     }
 
-    fn write(&self, out: &mut String) {
+    /// Drops the tree and overwrites its texts, for one that held a key or a secret. A `Drop`
+    /// would forbid callers to move a value out of a variant.
+    pub(crate) fn wipe(self) {
+        match self {
+            Self::String(mut text) => text.zeroize(),
+            Self::Array(items) => items.into_iter().for_each(Self::wipe),
+            Self::Object(object) => object.wipe(),
+            Self::Null | Self::Bool(_) | Self::Number(_) => {}
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -134,7 +170,7 @@ impl Json {
     }
 }
 
-fn write_string(text: &str, out: &mut String) {
+pub(crate) fn write_string(text: &str, out: &mut String) {
     out.push('"');
     for character in text.chars() {
         match character {
@@ -152,9 +188,10 @@ fn write_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// ECMAScript `Number::toString`. Rust and ECMAScript choose the same shortest digits and differ
-/// only in where they use an exponent.
+/// ECMAScript `Number::toString`. Rust and ECMAScript choose the same shortest digits, except in a
+/// tie, and differ in where they use an exponent.
 fn write_number(value: f64, out: &mut String) {
+    let start = out.len();
     if value == 0.0 {
         out.push('0');
         return;
@@ -180,6 +217,37 @@ fn write_number(value: f64, out: &mut String) {
     } else {
         let sign = if exponent < 0 { '-' } else { '+' };
         out.push_str(&format!("{mantissa}e{sign}{}", exponent.abs()));
+    }
+    tie_to_even(value, out, start);
+}
+
+/// Two texts can be the shortest ones for a double and lie equally far from it. ECMAScript takes
+/// the one with the even last digit. `text` has the upper one, as Rust writes it.
+fn tie_to_even(value: f64, out: &mut String, start: usize) {
+    let text = &out[start..];
+    let mantissa = text.find('e').unwrap_or(text.len());
+    let Some(last) = text[..mantissa].rfind(|digit| matches!(digit, '1'..='9')) else {
+        return;
+    };
+    let digit = text.as_bytes()[last];
+    if digit.is_multiple_of(2) {
+        return;
+    }
+    let mut lower = text.to_owned();
+    lower.replace_range(last..=last, char::from(digit - 1).encode_utf8(&mut [0; 4]));
+    // Under a power of two the doubles are closer, so the lower text can name another double.
+    if lower.parse() != Ok(value) {
+        return;
+    }
+    let digits = |scientific: String| {
+        let end = scientific.find('e').unwrap_or(scientific.len());
+        scientific[..end].replace(['-', '.'], "")
+    };
+    let count = digits(format!("{value:e}")).len();
+    // No double needs more digits than this for its exact value.
+    let exact = digits(format!("{value:.766e}"));
+    if exact[count..].trim_end_matches('0') == "5" {
+        out.replace_range(start.., &lower);
     }
 }
 

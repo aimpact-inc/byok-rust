@@ -28,8 +28,8 @@ use byok_wire::sealed::{
 use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::sealed::{
-    Ciphertext, ContentMac, PaddedLength, SealedCategory, SealedChainHead, SealedFields,
-    SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+    Ciphertext, ContentMac, PaddedLength, SealedCategories, SealedCategory, SealedChainHead,
+    SealedFields, SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
 };
 use byok_wire::v9::{Int, Positive};
 use serde_json::{Value, json};
@@ -464,6 +464,20 @@ fn a_long_content_travels_as_a_blob() {
     assert!(matches!(seal(over, over), Err(SealError::TooLarge)));
     let empty = sealer.seal(&Object::default(), max, &mut SeededRng(2, 0));
     assert_eq!(empty, Err(SealError::Content));
+    let categories = vec![SealedCategory::TaskInput, SealedCategory::TaskOutput];
+    let listed = SealedCategories::new(categories.clone()).unwrap();
+    assert_eq!(listed.as_slice(), categories);
+    // The receiver parses 130 levels. The content is the first of them.
+    let nested = |levels| {
+        let value = (1..levels).fold(Json::Null, |inner, _| Json::Array(vec![inner]));
+        let content = Object::from_iter([("a".to_owned(), value)]);
+        sealer.seal(&content, max, &mut SeededRng(2, 0))
+    };
+    let SealedContent::Inline(deepest) = nested(130).unwrap() else {
+        panic!("a short content");
+    };
+    assert!(opener.open(&deepest, None, max).is_ok());
+    assert_eq!(nested(131), Err(SealError::Content));
     let blob = sealer.seal_blob("a", b"", 1, &mut SeededRng(2, 0));
     assert_eq!(blob, Err(SealError::FieldPath));
     let unlisted = Sealer {
@@ -786,6 +800,46 @@ fn own_entries_apply_and_the_limits_hold() {
     };
     let (_, shredded) = chain.append(shred, &client).unwrap();
     assert!(shredded.scope("scope-1").is_none());
+    assert_eq!(shredded.recipients("scope-1").count(), 0);
+
+    // The entries are: two adds, the policy, a rotation, a removal and the shred.
+    let head = shredded.head().unwrap();
+    assert_eq!(shredded.hash_at(head.seq), Some(&head.hash));
+    assert_eq!(
+        shredded.hash_at(positive(5)),
+        Some(&chain.head().unwrap().hash)
+    );
+    assert!(shredded.hash_at(positive(7)).is_none());
+    assert!(shredded.scope_at("scope-1", positive(2)).is_none());
+    let at_the_shred = shredded.scope_at("scope-1", head.seq).unwrap();
+    assert_eq!(
+        (at_the_shred.seq, &at_the_shred.members),
+        (positive(3), &members)
+    );
+    assert!(shredded.scope_at("scope-1", positive(7)).is_none());
+    let narrowed = Change::ScopePolicy {
+        scope_id: &scope_id,
+        categories: &[SealedCategory::TaskOutput],
+        members: &members[..1],
+    };
+    // `members` is sorted, so the signer is its first one, whoever that is.
+    let signer = if members[0] == *client.id() {
+        &client
+    } else {
+        &device
+    };
+    let two = MemberChain::empty(non_empty("tenant-1"));
+    let (_, two) = two.append(Change::Add(&client_bundle), &client).unwrap();
+    let (_, two) = two.append(Change::Add(&device_bundle), &client).unwrap();
+    let (_, two) = two.append(policy, &client).unwrap();
+    let (_, two) = two.append(narrowed, signer).unwrap();
+    let at = |seq| {
+        two.scope_at("scope-1", positive(seq))
+            .unwrap()
+            .members
+            .len()
+    };
+    assert_eq!((at(3), at(4)), (2, 1));
     let refused = shredded.append(policy, &client).unwrap_err();
     assert_eq!(refused.failure, ChainFailure::Subject);
 

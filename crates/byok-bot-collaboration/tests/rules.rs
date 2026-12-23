@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, PersonId, RunId, ThreadId, TurnId};
-use byok_kernel::InstallationId;
+use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 

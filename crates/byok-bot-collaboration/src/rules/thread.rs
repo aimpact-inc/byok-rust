@@ -9,8 +9,8 @@ use super::turn::{Ending, Failure, Quota, TurnEnd};
 use super::{
     ASKS_MAX, Ask, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
 };
-use crate::{BotId, CardId, QuestionId, RunId, ThreadId, TurnId};
-use byok_kernel::InstallationId;
+use crate::{BotId, CardId, QuestionId, ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
 
 /// Turns that can wait in one thread, together with the open asks: the end of an ask becomes a
