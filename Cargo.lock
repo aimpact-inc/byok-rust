@@ -411,6 +411,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -464,13 +465,18 @@ dependencies = [
  "byok-store",
  "byok-wire",
  "byok-worker",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
  "image",
  "oar",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tempfile",
  "tokio",
  "unicode-normalization",
