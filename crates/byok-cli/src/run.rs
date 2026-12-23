@@ -18,7 +18,7 @@ use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
 #[cfg(unix)]
 use byok_platform::machine::ignores_hangup;
-use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, StoreError};
+use byok_store::{Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Display;
@@ -274,12 +274,19 @@ async fn begin(
     let store = Arc::new(mailbox.clone());
     let (post, connection) = Connection::open(store).await.map_err(failed)?;
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
+    let store = SqliteProfileStore::open(&path.join(transport.profiles_file())).map_err(failed)?;
+    let profiles = Arc::new(transport.profiles(Arc::new(store)));
     let uploads = Arc::new(transport.blobs());
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), Some(uploads)));
+    let outbox = Arc::new(TaskOutbox::new(
+        post,
+        transport.speaker(),
+        Some(uploads),
+        profiles.clone(),
+    ));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, transport.blobs());
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, transport.blobs(), profiles);
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;

@@ -3,6 +3,7 @@
 use crate::blobs::{BlobError, Blobs, Download as _};
 use crate::executions::{Declined, Refusal, Work};
 use crate::images::Images;
+use crate::profiles::Profiles;
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
 use crate::toolsets::{TaskTools, Toolsets, not_here};
@@ -28,6 +29,7 @@ pub struct TaskAdmission {
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
     blobs: Blobs,
+    profiles: Arc<Profiles>,
     toolsets: Option<Toolsets>,
 }
 
@@ -39,12 +41,14 @@ impl TaskAdmission {
         env: BTreeMap<OsString, OsString>,
         host_approves: bool,
         blobs: Blobs,
+        profiles: Arc<Profiles>,
     ) -> Self {
         Self {
             runtimes,
             env,
             host_approves,
             blobs,
+            profiles,
             toolsets: None,
         }
     }
@@ -132,14 +136,17 @@ impl Admission for TaskAdmission {
             images,
             result,
             toolsets,
+            message,
         } = Assignment::read(content)?;
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
-        launch.resume = resume;
+        let mut brief = self.profiles.brief(&agent).await?;
+        launch.instructions = brief.instructions.take();
+        launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
         launch.images = images.is_some();
-        if tools.is_some() || result.is_some() {
+        if tools.is_some() || result.is_some() || message.is_some() {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.
             launch.mcp_servers.push(McpServer {
@@ -170,8 +177,9 @@ impl Admission for TaskAdmission {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
         };
+        let runtime = brief.bind(&offer.attempt, chosen.runtime, resume.as_ref());
         Ok(Work {
-            runtime: chosen.runtime,
+            runtime: runtime.await?,
             prompt,
             host_approves: self.host_approves,
             time_limit,
@@ -182,6 +190,7 @@ impl Admission for TaskAdmission {
             launch: chosen.launch,
             result,
             tools,
+            message,
         })
     }
 }

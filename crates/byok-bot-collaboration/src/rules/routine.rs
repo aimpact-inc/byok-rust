@@ -326,13 +326,9 @@ impl Doing<'_> {
         Ok(())
     }
 
-    /// Words from outside must not start work again and again, and a Bot that only observes changes
-    /// no plan by itself.
+    /// A Bot that only observes changes no plan by itself.
     fn may_plan(&self) -> Result<(), WhyNot> {
         let (bot, turn) = (self.asking.bot, self.asking.turn);
-        if turn.authority == Authority::Outside {
-            return Err(WhyNot::FromOutside);
-        }
         if bot.mode() == Mode::Observe && !turn.is_asked_by_owner() {
             return Err(WhyNot::OnlyObserves);
         }

@@ -19,9 +19,9 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Phase, Report};
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, MessageId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Launch, Runtime};
+use byok_runtime::{Descriptor, Launch, Runtime, SessionRef};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Letter, Mail, Mailbox, SqliteJournal,
     SqliteMailbox, SqliteStore, StoreError, Waiting, execute, offer,
@@ -30,6 +30,7 @@ use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
 use byok_wire::v9::{Count, Envelope, MessageType, Payload};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -53,6 +54,8 @@ const HOLD: Duration = Duration::from_secs(50);
 const POISON: &str = "poison";
 /// The agent asks for a tool. The Host never answers that, and cancels the task.
 const TOOL: &str = "tool";
+/// The task owes the Host a message.
+const REPLY: &str = "reply";
 
 fn attempt() -> AttemptId {
     AttemptId::new("attempt-1").unwrap()
@@ -235,6 +238,18 @@ impl Host {
             };
             mail.insert(seq, frame(name, Some(seq), r#"{"reason":"the user"}"#));
         }
+        // The product has taken the message, so the Host says so in message 3.
+        if let Some(message) = self.stage.notes("taken").first() {
+            let id: Value = serde_json::from_str(message).unwrap();
+            let disposition = json!({
+                "agentRef": { "agentId": "agent-1", "profileRevision": "1" },
+                "sessionRef": "s", "contract": "c", "messageId": id, "cursor": 1,
+                "contentHash": format!("sha256:{}", "0".repeat(64)),
+                "outcome": "accepted", "receiptId": id,
+            });
+            let name = "agent.message.disposition";
+            mail.insert(3, frame(name, Some(3), &disposition.to_string()));
+        }
         if !self.stage.notes("steered").is_empty() {
             let steer = r#"{"text":"left"}"#;
             mail.insert(2, frame("task.steer", Some(2), steer));
@@ -248,7 +263,7 @@ impl Host {
         if cursor > 0 {
             // The device acknowledges only what it has stored.
             let entry = self.journal.load(&attempt()).await.unwrap().unwrap();
-            assert!(cursor < 3 || entry.report.is_some());
+            assert!(cursor < 3 || self.prompt == REPLY || entry.report.is_some());
             self.stage.note("acknowledged", &cursor.to_string());
         }
         let deadline = tokio::time::Instant::now() + HOLD;
@@ -294,6 +309,21 @@ impl Host {
                 self.stage.note("progress", text);
                 return accepted;
             }
+            MessageType::AgentMessagePublish => {
+                self.stage.note("reports", text);
+                let taken = self.stage.notes("taken");
+                let is_over = {
+                    let attempt = self.store.load(&tenant(), &attempt()).await;
+                    let attempt = attempt.unwrap().unwrap().value;
+                    matches!(attempt.phase(), attempt::Phase::Settled { .. })
+                };
+                if taken.is_empty() && !is_over {
+                    self.stage.note("taken", envelope.payload());
+                } else if taken != [envelope.payload()] {
+                    return r#""outcome":"rejected","reason":"state_conflict""#;
+                }
+                return accepted;
+            }
             MessageType::TaskSteerRefused => {
                 self.stage.note("refusals", text);
                 return accepted;
@@ -310,7 +340,7 @@ impl Host {
                 }
             }
         };
-        let command = coordinator::command(message, installation());
+        let command = coordinator::command(message, installation()).unwrap();
         match execute(&self.store, &tenant(), &attempt(), command).await {
             Ok(_) if envelope.message_type() == MessageType::TaskStarted => {
                 self.stage.note("steered", "");
@@ -364,6 +394,7 @@ impl Workspaces for World {
             images: None,
             runtime: Arc::new(ScriptedRuntime::new(Descriptor {
                 tool_gate: true,
+                mcp_servers: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             launch: Launch {
@@ -390,6 +421,7 @@ impl Workspaces for World {
             time_limit: None,
             result: None,
             tools: None,
+            message: (prompt == REPLY).then_some(100),
         })
     }
 
@@ -420,6 +452,19 @@ impl Outbox for World {
         Ok(frame("task.complete", None, &payload))
     }
 
+    /// As different as the reports.
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        let payload = json!(message.as_str()).to_string();
+        Some(frame("agent.message.publish", None, &payload))
+    }
+
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
         let messages = match outgoing {
             Outgoing::Execution {
@@ -435,10 +480,10 @@ impl Outbox for World {
                 frame("task.progress", None, &format!("{POISON:?}")),
             ],
             Outgoing::Execution {
-                message: Message::Settle { .. },
-                report,
+                message: Message::Say(_) | Message::Settle { .. },
+                bytes,
                 ..
-            } => vec![report.unwrap()],
+            } => vec![bytes.unwrap()],
             Outgoing::RefuseSteer { .. } => vec![frame("task.steer_refused", None, "{}")],
             Outgoing::AskHost { .. } => vec![frame("task.await_approval", None, "{}")],
             Outgoing::Event(_) => vec![],
@@ -469,6 +514,13 @@ impl Receiver for Device {
                         images: None,
                     };
                     self.executions.steer(&attempt(), steer).await
+                }
+                Payload::AgentMessageDisposition(decided) => {
+                    let message = decided.identity.message_id.as_str();
+                    let message = MessageId::new(message).unwrap();
+                    let attempt = attempt();
+                    let decided = self.executions.message_decided(&attempt, message, true);
+                    decided.await
                 }
                 other => panic!("{other:?}"),
             },
@@ -626,7 +678,7 @@ async fn kill_everywhere(prompt: &str, first: Option<&str>) {
                 let cursor = stage.mailbox().cursor().await.unwrap();
                 assert!(cursor == 0 || killed.is_some());
                 assert!(!run(&stage, prompt, None));
-                let report = check(&stage, killed.as_ref()).await;
+                let report = check(&stage, prompt, killed.as_ref()).await;
                 let phase = killed.map(|entry| entry.execution.phase().clone());
                 eprintln!("{prompt}, {first:?}, {point}: {phase:?}, {cursor} -> {report:?}");
             }
@@ -636,7 +688,7 @@ async fn kill_everywhere(prompt: &str, first: Option<&str>) {
     }
 }
 
-async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
+async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>) -> Report {
     let ended = stage.journal().load(&attempt()).await.unwrap().unwrap();
     let report = ended.execution.report().unwrap().clone();
 
@@ -645,7 +697,10 @@ async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
     if let Some(killed) = killed.and_then(|entry| entry.report.as_ref()) {
         assert_eq!(killed, &stored);
     }
-    let reports = stage.notes("reports");
+    let (messages, reports): (Vec<_>, Vec<_>) = stage
+        .notes("reports")
+        .into_iter()
+        .partition(|sent| sent.contains("agent.message.publish"));
     assert!(!reports.is_empty());
     assert!(reports.iter().all(|sent| *sent == stored), "{reports:?}");
     let store = SqliteStore::open(&stage.path("store")).unwrap();
@@ -660,6 +715,21 @@ async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
             assert_eq!(closed_by, &Closing::Report(expected))
         }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
+    }
+
+    // What the agent said reached the product, always as the same bytes.
+    if let Some(killed) = killed.and_then(|entry| entry.message.as_ref()) {
+        assert_eq!(Some(killed), ended.message.as_ref());
+    }
+    assert!(
+        messages
+            .iter()
+            .all(|sent| Some(sent) == ended.message.as_ref())
+    );
+    let taken = stage.notes("taken").len();
+    assert_eq!(taken, usize::from(ended.message.is_some()), "{report:?}");
+    if prompt == REPLY && report == Report::Completed {
+        assert_eq!(taken, 1);
     }
 
     // Neither the acknowledged messages nor the answers to them are lost.
@@ -685,6 +755,11 @@ async fn a_device_that_is_killed_anywhere_loses_no_message_and_no_end() {
 #[tokio::test]
 async fn a_device_that_is_killed_anywhere_in_a_cancelled_task_loses_no_message_and_no_end() {
     kill_everywhere(TOOL, None).await;
+}
+
+#[tokio::test]
+async fn a_device_that_is_killed_anywhere_gives_the_host_the_message_of_its_agent_once() {
+    kill_everywhere(REPLY, None).await;
 }
 
 #[tokio::test]

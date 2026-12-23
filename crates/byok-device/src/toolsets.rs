@@ -5,8 +5,9 @@
 //! whose answer got lost, because the service does the work of one request id once.
 
 use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
+use crate::executions::SendMessage;
 use crate::gateway::{Grant, GrantHolder, Listed, Permission, SubmitResult, Tools};
-use crate::http::{HttpError, Request};
+use crate::http::{Ask, HttpError, Request};
 use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
@@ -74,8 +75,8 @@ fn server_name(name: &str) -> String {
 
 impl Toolsets {
     pub fn new(assertions: Assertions, toolsets: Vec<Toolset>) -> Result<Self, BadToolset> {
-        let own = SubmitResult::NAME.split("__").nth(1);
-        let mut servers: HashSet<_> = own.map(server_name).into_iter().collect();
+        let own = [SubmitResult::NAME, SendMessage::NAME].map(|name| name.split("__").nth(1));
+        let mut servers: HashSet<_> = own.into_iter().flatten().map(server_name).collect();
         let ids: Vec<_> = toolsets.iter().map(|toolset| toolset.id.clone()).collect();
         let mut all = BTreeMap::new();
         for toolset in toolsets {
@@ -228,7 +229,7 @@ impl HostTools {
             path: &self.toolset.path,
             token: None,
             idempotency_key: None,
-            body: Some(&body),
+            ask: Ask::Post(&body),
             deadline: DEADLINE,
             max_answer_bytes: MOST_ANSWER_BYTES,
         };

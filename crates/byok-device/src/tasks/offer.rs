@@ -35,6 +35,8 @@ pub struct Assignment {
     pub result: Option<ResultContract>,
     /// Whoever admits the task must have every one, or decline.
     pub toolsets: Vec<ToolsetId>,
+    /// For [`Work::message`](crate::executions::Work::message).
+    pub message: Option<usize>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -49,6 +51,7 @@ impl fmt::Debug for Assignment {
             .field("coordinator", &self.coordinator)
             .field("has_result", &self.result.is_some())
             .field("toolsets", &self.toolsets)
+            .field("message", &self.message)
             .finish_non_exhaustive()
     }
 }
@@ -138,13 +141,8 @@ impl Assignment {
                 Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
         };
-        for (is_asked, what) in [
-            (required_skills.is_some(), "skills"),
-            (message_egress.is_some(), "messages of an agent"),
-        ] {
-            if is_asked {
-                return Err(missing(what));
-            }
+        if required_skills.is_some() {
+            return Err(missing("skills"));
         }
         let Some(instruction) = instruction else {
             unreachable!("only a prepared offer has no instruction")
@@ -165,6 +163,8 @@ impl Assignment {
             coordinator: coordinator.is_some(),
             images,
             result,
+            message: message_egress
+                .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
             toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
         })
     }

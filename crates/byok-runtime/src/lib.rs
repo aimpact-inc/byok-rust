@@ -37,7 +37,8 @@ pub struct Descriptor {
     pub instructions: bool,
     /// The runtime keeps its file tools inside [`Launch::file_scope`].
     pub file_scope: bool,
-    /// The runtime can keep its agent from every change, see [`Launch::read_only`].
+    /// The runtime can keep its agent from every change, see [`Launch::read_only`]. Such an agent may
+    /// be unable to read files too: Codex loses its shell, and has nothing else that reads.
     pub read_only: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
@@ -285,12 +286,14 @@ pub enum Event {
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
     Usage {
-        /// Everything that the model read, with the parts that a cache gave or took.
+        /// What the model read, as wire v9 counts it for this runtime: Claude Code leaves out the parts
+        /// that a cache gave or took, and Codex and pi have them in it. A product adds them up by the
+        /// runtime, so every driver brings its numbers into that form.
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
-        /// The part of the input that came from the cache of the service.
+        /// What came from the cache of the service.
         cache_read_tokens: Option<u64>,
-        /// The part of the input that the service put into its cache.
+        /// What the service put into its cache.
         cache_write_tokens: Option<u64>,
     },
     /// Sent exactly once for every accepted prompt.

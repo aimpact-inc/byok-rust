@@ -499,6 +499,9 @@ fn observe(before: Option<&Execution>, decision: &Decision) -> Observed {
                 Some(Act::Answer(approval.to_string(), allows(verdict)))
             }
             Effect::Steer => Some(Act::Steer),
+            Effect::Send(Message::Say(_)) | Effect::MessageDecided { .. } => {
+                panic!("no agent said anything")
+            }
             Effect::Persist
             | Effect::Acknowledge
             | Effect::Admit

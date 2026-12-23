@@ -393,6 +393,10 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
         Source::Bot { request, .. } => {
             format!("# Request of the main thread\n{request}")
         }
+        // The state of the Host names these threads, says where they stand and quotes their last words.
+        Source::Reports { .. } => "# Work that you handed out has ended\n\
+             Tell the owner in a few words what is new, with the state of each thread."
+            .to_owned(),
         Source::Forward { quote, note } => {
             let mut text = match &quote.said {
                 Said::Message { message } => {

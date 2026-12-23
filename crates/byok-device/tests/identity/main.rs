@@ -12,7 +12,7 @@ mod toolsets;
 mod ts;
 
 use byok_device::home::{DeviceRoot, HomeError};
-use byok_device::http::{Client, HttpError, Request};
+use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
     Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
 };
@@ -580,11 +580,11 @@ async fn no_secret_is_logged_or_shown() {
     // The mailbox sends a token with each request.
     host.state().forced = vec![(200, "secret-answer".to_owned()); 2];
     let client = Client::new(&host.url).unwrap();
-    for body in [None, Some("{}")] {
+    for ask in [Ask::Get, Ask::Post(r#"{"a":"secret-body"}"#)] {
         let request = Request {
             path: "/byok/events?cursor=1",
             token: Some(&token),
-            body,
+            ask,
             deadline: Duration::from_secs(5),
             idempotency_key: None,
             max_answer_bytes: 100,

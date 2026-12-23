@@ -593,6 +593,47 @@ async fn starts_again(said: Value) {
 }
 
 #[tokio::test]
+async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    stage.complete(&first, "answer one", "s1", None).await;
+    let clear = || Intent::ClearContext {
+        thread: main_thread(),
+    };
+    stage.say("two").await;
+    let resumed = stage.offer().await;
+    assert_eq!(resumed.session(), Some("s1"));
+    // The device lost the session of the turn that the owner's clear did not stop.
+    stage.command(&owner(), clear()).await.unwrap();
+    let said = json!({
+        "reason": "gone", "code": "reader_session_unavailable", "retryable": false,
+    });
+    let report = Report::Declined {
+        reason: "gone".into(),
+        retryable: false,
+    };
+    let kind = MessageType::TaskDecline;
+    stage.settle(&resumed, report, kind, said).await;
+    let again = stage.offer().await;
+    assert_eq!(again.session(), None);
+    assert!(again.text().contains("two") && !again.text().contains("answer one"));
+    stage.complete(&again, "answer two", "s2", None).await;
+
+    stage.say("three").await;
+    let third = stage.offer().await;
+    assert_eq!(third.session(), Some("s2"));
+    stage.complete(&third, "answer three", "s2", None).await;
+    stage.command(&owner(), clear()).await.unwrap();
+    stage.say("four").await;
+    let fourth = stage.offer().await;
+    assert_eq!(fourth.session(), None);
+    for old in ["answer two", "answer three"] {
+        assert!(!fourth.text().contains(old), "{old}");
+    }
+}
+
+#[tokio::test]
 async fn a_turn_after_an_unclear_failure_does_not_go_on_with_the_session() {
     let mut stage = Stage::new().await;
     stage.say("one").await;
@@ -663,6 +704,32 @@ async fn a_turn_ends_whoever_ends_its_run() {
     let retired = host.runs().retire(&tenant, &device(), "x", stage.now).await;
     retired.unwrap();
     assert!(stage.ending(&turn).await.is_some());
+}
+
+#[tokio::test]
+async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
+    let mut stage = Stage::new().await;
+    let turn = stage.say("one").await;
+    let offer = stage.offer().await;
+    stage.claim(&offer).await;
+    let thread = main_thread();
+    let cancel = Intent::CancelTurn {
+        thread,
+        turn: turn.clone(),
+    };
+    stage.command(&owner(), cancel).await.unwrap();
+    assert_eq!(stage.advance().await, []);
+    assert_eq!(stage.ending(&turn).await, None);
+    let request = json!({"scope": "root", "inputTokens": 10, "outputTokens": 1});
+    let said = json!({"executor": {"id": "codex"}, "usage": {
+        "runtime": "codex", "promptTokens": 10, "completionTokens": 1,
+        "steps": [request, request], "clientVersion": "1", "reportedAt": "2026-01-01T00:00:00.000Z",
+    }});
+    let kind = MessageType::TaskCancelled;
+    stage.settle(&offer, Report::Cancelled, kind, said).await;
+    assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let root = stage.host().bots().root(&tenant(), &turn).await;
+    assert_eq!(root.unwrap().unwrap().spent(stage.now).tokens, 22);
 }
 
 #[tokio::test]

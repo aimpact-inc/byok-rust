@@ -24,6 +24,9 @@ pub(super) struct Turns {
     /// The agent says which inputs a turn took. Another agent puts every input into the turn that
     /// runs, and runs no turn on its own.
     names_inputs: bool,
+    /// Wire v9 counts the input of this agent without its cache. `oar` puts the cache into the input of
+    /// every agent.
+    counts_cache_apart: bool,
 }
 
 /// Counts the prompts, and the turns that the agent has used for them.
@@ -72,7 +75,11 @@ struct Out {
 impl Turns {
     /// `oar` reads on whether or not anybody takes the events, and it must, because the answer to
     /// an interrupt comes behind them. A full channel therefore ends the session.
-    pub(super) fn new(names_inputs: bool, places: usize) -> (Self, mpsc::Receiver<Event>) {
+    pub(super) fn new(
+        names_inputs: bool,
+        counts_cache_apart: bool,
+        places: usize,
+    ) -> (Self, mpsc::Receiver<Event>) {
         let (events, received) = mpsc::channel(places + 1);
         let Ok(last) = events.clone().try_reserve_owned() else {
             unreachable!("the channel is new")
@@ -90,6 +97,7 @@ impl Turns {
             state: Mutex::new(state),
             changed: Notify::new(),
             names_inputs,
+            counts_cache_apart,
         };
         (turns, received)
     }
@@ -390,9 +398,11 @@ impl Turns {
                 if let Some(total) = usage.total.or(usage.tokens) {
                     let new = total - state.used;
                     state.used = total;
+                    let cache = new.cache_read.unwrap_or(0) + new.cache_write.unwrap_or(0);
+                    let apart = if self.counts_cache_apart { cache } else { 0 };
                     let count = |tokens: Option<i64>| tokens?.try_into().ok();
                     let event = Event::Usage {
-                        input_tokens: count(Some(new.input)),
+                        input_tokens: count(Some(new.input - apart)),
                         output_tokens: count(Some(new.output)),
                         cache_read_tokens: count(new.cache_read),
                         cache_write_tokens: count(new.cache_write),
@@ -447,7 +457,7 @@ fn class(failure: oar::FailureClass, resets_at: Option<String>) -> FailureClass 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oar::{EventBody as E, FrameBody, RecordEnvelope};
+    use oar::{EventBody as E, FrameBody, RecordEnvelope, UsageReport};
     use serde_json::json;
 
     const ROOT: &str = "root";
@@ -512,7 +522,7 @@ mod tests {
 
     #[test]
     fn only_the_turn_of_an_input_counts() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         let of_nobody = vec![ACTIVE, E::text("a task is done"), ended(&[])];
         frame(&turns, Value::Null, of_nobody);
@@ -524,9 +534,40 @@ mod tests {
         assert_eq!(sent(&mut events), [told("yes"), end]);
     }
 
+    /// `oar` tells the sums of the session, with the cache in the input.
+    #[test]
+    fn only_some_agents_count_the_cache_in_their_input() {
+        for (counts_cache_apart, input) in [(false, 107), (true, 7)] {
+            let (turns, mut events) = Turns::new(true, counts_cache_apart, 8);
+            turns.begin("a").unwrap();
+            becomes(&turns, "a", "started");
+            for turn in 1..=2 {
+                let total = TokenTotals {
+                    input: 107 * turn,
+                    output: 3 * turn,
+                    reasoning: None,
+                    cache_read: Some(90 * turn),
+                    cache_write: Some(10 * turn),
+                };
+                let usage = UsageReport {
+                    total: Some(total),
+                    ..UsageReport::default()
+                };
+                frame(&turns, Value::Null, vec![E::Usage { usage }]);
+                let used = Event::Usage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(3),
+                    cache_read_tokens: Some(90),
+                    cache_write_tokens: Some(10),
+                };
+                assert_eq!(sent(&mut events), [used]);
+            }
+        }
+    }
+
     #[test]
     fn a_child_of_the_agent_ends_no_turn() {
-        let (turns, mut events) = Turns::new(false, 8);
+        let (turns, mut events) = Turns::new(false, false, 8);
         turns.begin("a").unwrap();
         frame(&turns, Value::Null, vec![ACTIVE]);
         let body = FrameBody::new("frame", Value::Null, vec![E::text("child"), ended(&["a"])]);
@@ -538,7 +579,7 @@ mod tests {
     #[test]
     fn an_input_that_never_got_a_turn_still_ends() {
         let interrupted = Event::TurnEnded(TurnEnd::Interrupted);
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "cancelled");
         assert_eq!(sent(&mut events), [interrupted]);
@@ -548,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_steer_gives_back_the_end_of_the_turn() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
         steer(&turns, "b").await;
@@ -562,7 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_prompt_stays_interrupted_when_a_steer_is_answered() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
         steer(&turns, "b").await;
@@ -576,7 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_prompt_stays_interrupted_when_the_session_breaks_off() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
         steer(&turns, "b").await;
@@ -590,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_with_a_cancelled_steer_is_interrupted() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
         steer(&turns, "b").await;
@@ -602,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_turn_without_the_name_of_its_input_ends_the_session() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "started");
         let nameless = E::TurnEnded {
@@ -618,7 +659,7 @@ mod tests {
 
     #[test]
     fn an_answer_to_an_input_that_never_started_ends_the_session() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         frame(&turns, Value::Null, vec![E::text("lost"), ended(&["a"])]);
         let reason = "a turn completed for an input that never started";
@@ -627,7 +668,7 @@ mod tests {
 
     #[test]
     fn an_unknown_state_of_an_input_ends_the_session() {
-        let (turns, mut events) = Turns::new(true, 8);
+        let (turns, mut events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "of nobody", "paused");
         becomes(&turns, "a", "paused");
@@ -637,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_wait_for_a_turn_has_a_limit() {
-        let (turns, _events) = Turns::new(true, 8);
+        let (turns, _events) = Turns::new(true, false, 8);
         turns.begin("a").unwrap();
         becomes(&turns, "a", "completed");
         let running = turns.active(None, Instant::now(), None).await;
@@ -646,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_declined_call_has_failed() {
-        let (turns, mut events) = Turns::new(false, 8);
+        let (turns, mut events) = Turns::new(false, false, 8);
         turns.begin("a").unwrap();
         let native = json!({"item": {"status": "declined"}});
         frame(&turns, native, vec![ACTIVE, E::tool_end("1", None, None)]);
@@ -660,7 +701,7 @@ mod tests {
 
     #[test]
     fn a_call_starts_with_its_input() {
-        let (turns, mut events) = Turns::new(false, 8);
+        let (turns, mut events) = Turns::new(false, false, 8);
         turns.begin("a").unwrap();
         let named = |call: &str| E::tool_start(call, "Bash", None);
         frame(&turns, Value::Null, vec![ACTIVE, named("1"), named("2")]);
@@ -689,7 +730,7 @@ mod tests {
     fn events_that_nobody_takes_end_the_session() {
         let broken = failed("nobody takes the events".into(), FailureClass::Unknown);
         for (last, end) in [(E::text("3"), broken), (ended(&[]), TurnEnd::Completed)] {
-            let (turns, mut events) = Turns::new(false, 2);
+            let (turns, mut events) = Turns::new(false, false, 2);
             turns.begin("a").unwrap();
             let all = vec![ACTIVE, E::text("1"), E::text("2"), last];
             frame(&turns, Value::Null, all);

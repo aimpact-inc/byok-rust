@@ -83,6 +83,8 @@ struct Agent {
     without_proxy: WithoutProxy,
     /// See [`Turns`].
     names_inputs: bool,
+    /// See [`Turns`].
+    counts_cache_apart: bool,
     account: Account,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
@@ -141,6 +143,7 @@ const CODEX: Agent = Agent {
         settings: None,
     },
     names_inputs: false,
+    counts_cache_apart: false,
     account: Account::AppServer,
     reports_mcp: true,
     read_only: ReadOnly::WithoutShell,
@@ -164,6 +167,7 @@ const CLAUDE: Agent = Agent {
         settings: Some("--settings"),
     },
     names_inputs: true,
+    counts_cache_apart: true,
     account: Account::AuthStatus,
     reports_mcp: false,
     read_only: ReadOnly::Tools("Read,Glob,Grep,WebFetch,WebSearch,TodoWrite,ToolSearch"),
@@ -365,7 +369,11 @@ impl Runtime for Cli {
         }
         started(&session, servers).await?;
 
-        let (turns, events) = Turns::new(self.agent.names_inputs, EVENTS);
+        let (turns, events) = Turns::new(
+            self.agent.names_inputs,
+            self.agent.counts_cache_apart,
+            EVENTS,
+        );
         let turns = Arc::new(turns);
         let subscription = {
             let (turns, root) = (turns.clone(), session.id().to_owned());

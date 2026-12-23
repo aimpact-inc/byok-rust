@@ -4,7 +4,7 @@
 //! An address carries its own credential, so it gets no token, and no error names it.
 
 use crate::connection::Session;
-use crate::http::{Answer, HttpError, Request};
+use crate::http::{Answer, Ask, HttpError, Request};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_wire::v9::Count;
@@ -48,16 +48,11 @@ impl Blobs {
     }
 
     /// Asks the Host in the name of this device. The answer is a success.
-    async fn ask(
-        &self,
-        path: &str,
-        body: Option<&str>,
-        key: Option<&str>,
-    ) -> Result<String, BlobError> {
+    async fn ask(&self, path: &str, ask: Ask<'_>, key: Option<&str>) -> Result<String, BlobError> {
         let request = Request {
             path,
             token: None,
-            body,
+            ask,
             idempotency_key: key,
             deadline: ADDRESS_DEADLINE,
             max_answer_bytes: MOST_ADDRESS_BYTES,
@@ -91,7 +86,7 @@ impl Download for Blobs {
             return Err(BlobError::TooLong(most));
         }
         let path = format!("/byok/blobs/{}/url", segment(&blob.blob_id));
-        let answer = self.ask(&path, None, None).await?;
+        let answer = self.ask(&path, Ask::Get, None).await?;
         let address = BlobDownloadUrlResponse::decode(&answer);
         let Ok(BlobDownloadUrlResponse { download_url }) = address else {
             return Err(unavailable("the Host gave no address"));
@@ -135,7 +130,9 @@ impl Upload for Blobs {
         // The Host finds the declaration of an upload by this, so both requests have the same one.
         let key = format!("blob_{}", Uuid::new_v4());
         let request = request.encode();
-        let created = self.ask("/byok/blobs", Some(&request), Some(&key)).await?;
+        let created = self
+            .ask("/byok/blobs", Ask::Post(&request), Some(&key))
+            .await?;
         let Ok(CreateBlobResponse {
             blob_id,
             upload_url,
@@ -148,7 +145,7 @@ impl Upload for Blobs {
         let status = status.await;
         check(status.map_err(|error| BlobError::Unavailable(error.to_string()))?)?;
         let path = format!("/byok/blobs/{}/finalize", segment(&blob_id));
-        self.ask(&path, Some(""), Some(&key)).await?;
+        self.ask(&path, Ask::Post(""), Some(&key)).await?;
         Ok(BlobRef {
             blob_id,
             content_hash,
