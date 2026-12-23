@@ -33,8 +33,10 @@ use byok_host::runs::Runs;
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Offer, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_runtime::{Launch, Runtime as _};
+use byok_kernel::{
+    AgentId, ApprovalId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId,
+};
+use byok_runtime::{Launch, Runtime as _, ToolCall};
 use byok_store::runs::{RunError, RunStore};
 use byok_store::{
     Applied, AttemptStore, Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
@@ -430,6 +432,20 @@ impl Outbox for Stopping {
         refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         self.outbox.encode(execution, offer, turn, refusal)
+    }
+
+    fn encode_closed(&self, execution: &Execution, offer: &str) -> String {
+        self.outbox.encode_closed(execution, offer)
+    }
+
+    fn ask(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        approval: ApprovalId,
+        call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        self.outbox.ask(attempt, offer, approval, call)
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
