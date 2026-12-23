@@ -248,6 +248,14 @@ impl Doing<'_> {
                 }
                 let quote = turn.quote(message).ok_or(WhyNot::NoMessage)?;
                 let mut target = self.target(thread)?;
+                // Saying it twice in one result is a slip and not a second request.
+                let said = |turn: &Turn| {
+                    turn.thread == *thread
+                        && matches!(&turn.source, Source::Forward { quote: it, .. } if *it == quote)
+                };
+                if self.turns.iter().any(said) {
+                    return Ok(());
+                }
                 self.affordable(true)?;
                 let note = note.clone();
                 let new = New {

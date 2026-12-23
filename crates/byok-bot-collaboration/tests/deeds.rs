@@ -105,6 +105,17 @@ impl World {
         }
     }
 
+    /// Passes on what the owner said to a turn of this thread, twice.
+    fn forwards(&self, thread: &ThreadId) -> Vec<Deed> {
+        let forward = |more| Deed::Forward {
+            thread: thread.clone(),
+            turn: self.new_turn(more),
+            message: "m".into(),
+            note: None,
+        };
+        vec![forward(0), forward(1)]
+    }
+
     fn goes_on(&self) -> Deed {
         Deed::Continue {
             turn: self.new_turn(0),
@@ -134,6 +145,7 @@ impl World {
                     reason: "It is hard".into(),
                 };
                 ends.push(vec![self.message(other, 0), retarget]);
+                ends.push(self.forwards(other));
             }
             steps.extend(ends.into_iter().map(|deeds| Step::End(id.clone(), deeds)));
         }
@@ -156,8 +168,13 @@ impl World {
         let running = thread.running().unwrap();
         let [workers, device] = slots(&[id]);
         let threads: Vec<Thread> = self.threads.values().cloned().collect();
+        let heard = [Heard {
+            turn: self.turns[&running.turn].clone(),
+            reactions: None,
+        }];
         let reach = Reach {
             threads: &threads,
+            heard: &heard,
             active: more
                 + threads
                     .iter()
@@ -295,17 +312,26 @@ impl World {
 
     /// What another turn hands on.
     fn check_new(&self, step: &Step, new: &Turn) {
-        let Source::Bot { thread, turn, .. } = &new.source else {
+        let (Source::Bot { turn, .. }
+        | Source::Forward {
+            quote: Quote { turn, .. },
+            ..
+        }) = &new.source
+        else {
             return;
         };
-        let Step::End(at, _) = step else {
+        let Step::End(thread, _) = step else {
             panic!("{step:?}")
         };
         let by = &self.turns[turn];
-        assert_eq!((at, &by.thread, &by.root), (thread, thread, &new.root));
+        assert_eq!((&by.thread, &by.root), (thread, &new.root));
+        if let Source::Forward { quote, .. } = &new.source {
+            assert!(matches!(by.source, Source::Owner { .. }), "{step:?}");
+            assert_eq!(quote.authority, new.authority);
+        }
         assert!(new.authority <= by.authority, "{step:?} {new:?}");
         assert_eq!(self.bot.standing(), Standing::Active);
-        let main = self.threads[at].is_main();
+        let main = self.threads[thread].is_main();
         // Only the main thread gives work to others, and nobody gives work to it.
         assert_eq!(main, new.thread != *thread, "{step:?}");
         assert_ne!(new.thread, main_id());
@@ -521,4 +547,78 @@ fn a_thread_that_a_message_wakes_counts_as_active() {
         let rows = commit(ended.unwrap());
         assert_eq!(World::refused(&rows), refused);
     }
+}
+
+#[test]
+fn a_forward_keeps_the_words_and_the_authority_of_who_said_them() {
+    let world = World::asked();
+    let main = &world.threads[&main_id()];
+    let own = world.turns[&turn("t0")].clone();
+    let end = |ending| TurnEnd {
+        turn: own.id.clone(),
+        at: NOW,
+        ending,
+        refused: Vec::new(),
+    };
+    let done = end(Ending::Succeeded { note: None });
+    let reply = |end| Forwarded::Reply {
+        thread: main,
+        turn: &own,
+        end,
+        text: "Done".into(),
+    };
+    let forward = |what| {
+        let command = Command::Forward {
+            bot: &world.bot,
+            thread: main,
+            new: turn("f"),
+            what,
+            note: None,
+        };
+        let rows = commit(decide(command, NOW)?);
+        let turn = rows.into_iter().find_map(|row| match row {
+            Row::Turn(turn) => Some(turn),
+            _ => None,
+        });
+        Ok(turn.unwrap())
+    };
+    // The owner passes on the reply, and then the turn that quotes it.
+    let first = forward(reply(&done)).unwrap();
+    assert_eq!((&first.root, first.authority), (&turn("f"), Authority::Bot));
+    let again = forward(Forwarded::Quote { turn: &first }).unwrap();
+    assert_eq!(again.source, first.source);
+    let nothing = [
+        reply(&end(Ending::Cancelled)),
+        Forwarded::Quote { turn: &own },
+        Forwarded::Message {
+            turn: &own,
+            id: "other",
+        },
+    ]
+    .map(|what| forward(what));
+    assert_eq!(nothing, [(); 3].map(|()| Err(Refusal::NoMessage)));
+}
+
+#[test]
+fn reactions_of_one_result_to_one_turn_are_one_row() {
+    let world = World::asked();
+    let own = &world.turns[&turn("t0")];
+    let react = |emoji: &str| Deed::React {
+        turn: own.id.clone(),
+        message: "m".into(),
+        emoji: emoji.into(),
+    };
+    let deeds = vec![react("1"), react("2"), react("1")];
+    let rows = commit(world.end(&main_id(), deeds, &Limits::DEFAULT).unwrap());
+    let given: Vec<&Reactions> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Reactions(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    let [row] = given.as_slice() else {
+        panic!("{given:?}")
+    };
+    assert_eq!(row.to["m"], ["1", "2"]);
 }
