@@ -100,6 +100,7 @@ impl ScriptedRuntime {
             provider_key: false,
             effort: false,
             instructions: false,
+            file_scope: false,
             provider: false,
         })
     }
