@@ -17,7 +17,7 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    TurnEnd, open,
+    ToolText, TurnEnd, open,
 };
 use serde_json::{Value, json};
 use stage::Stage;
@@ -335,17 +335,19 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     let (events, end) = ask(&mut session, "[[ask]]").await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
     let started = events.iter().find_map(|event| {
-        if let Event::ToolStarted { call, name } = event {
-            Some((call, name.as_str()))
+        if let Event::ToolStarted { call, name, input } = event {
+            Some((call, name.as_str(), input.clone()))
         } else {
             None
         }
     });
-    let (call, name) = started.unwrap();
-    assert_eq!(name, "mcp__host__ask");
+    let (call, name, input) = started.unwrap();
+    let whole = |text: &str| Some(ToolText::Whole(text.into()));
+    assert_eq!((name, input), ("mcp__host__ask", whole("{}")));
     let ended = Event::ToolEnded {
         call: call.clone(),
         failed: false,
+        output: whole(TOOL_ANSWER),
     };
     assert!(events.contains(&ended), "{events:?}");
     assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
