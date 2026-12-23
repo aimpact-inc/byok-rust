@@ -40,7 +40,7 @@ pub(super) fn hash(secret: &str) -> SecretHash {
 }
 
 /// The text of a content hash in wire v9.
-pub(super) fn content_hash(content: &str) -> String {
+pub(crate) fn content_hash(content: &str) -> String {
     let digest: [u8; 32] = Sha256::digest(content).into();
     digest.iter().fold("sha256:".to_owned(), |text, byte| {
         format!("{text}{byte:02x}")
