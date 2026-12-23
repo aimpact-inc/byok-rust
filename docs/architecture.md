@@ -255,7 +255,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 设备和产品的工具经 `byok_device::gateway` 交给 agent。它在回环地址上开一个端口，每个会话的每组工具是一个 MCP 服务，有自己的地址，放进 `Launch::mcp_servers`。Codex、Claude Code 和内置 Pi 用的是同一个服务。
 
-- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。
+- **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
 - **定义只读一次。** 工具按名字排序，schema 一字不改。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；工具变了就报 `NotResumable`，要开新会话（I12）。
 - **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
@@ -408,5 +408,5 @@ stateDiagram-v2
 - 一个 id 永远是同一个账号，换账号登录就是新的 id。动作记下确认时的连接，之后查结果也只用它，不会换成另一个账号。
 - 不需要 connector 的工具集和动作如果收到连接，直接拒绝，不会悄悄忽略。
 - 每次调用前都向 `Connector` 要一次凭据，动作最多等 30 秒。连接收回后，下一次工具调用被拒绝，新的动作不会开始；已经发出的动作不中断，等连接恢复再查，最多等 24 小时。
-- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。认得 `Credential::new` 列出的原文，它在 JSON、Rust 的 `{:?}` 和 URL 里转义后的样子，以及它在 base64 里的样子（7 个字节以上）。算过摘要或拆成几段的认不出来，扩展自己不要写进文字。
+- 工具的答复、动作的回执和两者的错误里如果出现凭据，都换成 `[redacted]` 再交给模型、日志或库。认得 `Credential::new` 列出的原文，它在 JSON、Rust 的 `{:?}` 和 URL 里转义后的样子，以及它在 base64 里的样子（7 个字节以上，这段 base64 再转义过也认得）。算过摘要或拆成几段的认不出来，扩展自己不要写进文字。
 - 读不到凭据时只说读不到（`Unavailable`），原因由 `Connector` 自己记，因为那段文字里可能有 Host 不认识的密钥。
