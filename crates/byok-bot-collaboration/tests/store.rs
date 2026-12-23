@@ -16,9 +16,9 @@ use byok_store::runs::{RowCheck, RunStore, Step};
 use byok_store::testing::{self, Meter, Work, dump};
 use byok_store::{AttemptStore, SqliteStore};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
@@ -594,47 +594,86 @@ async fn the_main_thread_waits_in_its_thread_while_another_run_writes_in_the_hom
     assert_eq!(begin(&bots, &first, 4).await.unwrap(), Started::Run);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_main_thread_that_races_another_writer_never_waits_as_a_run() {
+/// Starts a turn while another connection does something between the reads and the commit: the
+/// content of the run is asked for exactly there.
+async fn outrun(
+    path: &Path,
+    start: &Start,
+    other: impl Fn(Bots) -> Pin<Box<dyn Future<Output = ()>>> + Send + Sync,
+) -> Result<Started, Error> {
+    let (_, bots) = open(path).await;
+    let asked = AtomicUsize::new(0);
+    let request = |_: &Plan| {
+        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread().build();
+                    runtime.unwrap().block_on(async {
+                        let (_, bots) = open(path).await;
+                        other(bots).await;
+                    });
+                });
+                other.join().unwrap();
+            });
+        }
+        String::new()
+    };
+    let result = bots.start(&tenant(), start, &request, 1).await;
+    assert_eq!(asked.into_inner(), 1);
+    result
+}
+
+#[tokio::test]
+async fn a_main_thread_that_another_writer_outruns_never_waits_as_a_run() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);
     let (store, bots) = open(&path).await;
-    let (_, others) = open(&path).await;
-    act(&bots, create(), 0).await.unwrap();
-    let mut won = 0;
-    for round in 0..40 {
-        let (mine, other) = (format!("r{round}"), format!("other-{round}"));
-        let next = format!("t{round}");
-        call(&bots, None, send("main", &next), 1).await.unwrap();
-        let start = start("main", &next, &mine);
-        let tenant = tenant();
-        let submit = async {
-            // The writer comes at another moment of the start in each round.
-            tokio::time::sleep(Duration::from_micros(round % 10 * 300)).await;
-            others.step(&tenant, writer(&other), None, 1).await
-        };
-        let (started, submitted) = tokio::join!(begin(&bots, &start, 1), submit);
-        submitted.unwrap();
-        let run = store.load_run(&tenant, &run_id(&mine)).await.unwrap();
-        match started {
-            Ok(Started::Run) => {
-                won += 1;
-                assert_eq!(run.unwrap().queued_at(), None);
-                bots.step(&tenant, cancelled(&mine), None, 1).await.unwrap();
-            }
-            Err(Error::Refused(Refusal::NoSlot(Full::Home))) => {
-                assert_eq!(run, None);
-                let (thread, turn) = (thread("main"), turn(&next));
-                let cancel = Intent::CancelTurn { thread, turn };
-                call(&bots, None, cancel, 1).await.unwrap();
-            }
-            other => panic!("{other:?}"),
-        }
-        bots.step(&tenant, cancelled(&other), None, 1)
-            .await
-            .unwrap();
+    for what in [create(), Do::Call(None, send("main", "t1"))] {
+        act(&bots, what, 0).await.unwrap();
     }
-    eprintln!("the main thread won {won} of 40 races");
+    let first = start("main", "t1", "r1");
+    let lost = outrun(&path, &first, |bots| {
+        Box::pin(async move {
+            bots.step(&tenant(), writer("other"), None, 1)
+                .await
+                .unwrap();
+        })
+    });
+    let lost = lost.await;
+    let no_home = matches!(lost, Err(Error::Refused(Refusal::NoSlot(Full::Home))));
+    assert!(no_home, "{lost:?}");
+    let run = store.load_run(&tenant(), &run_id("r1")).await;
+    assert_eq!(run.unwrap(), None);
+    let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
+    assert_eq!(main.unwrap().queue().len(), 1);
+}
+
+#[tokio::test]
+async fn a_bot_that_stops_during_a_start_starts_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let (store, bots) = open(&path).await;
+    let what = [
+        create(),
+        Do::Call(None, opens("work")),
+        Do::Call(None, send("work", "t1")),
+    ];
+    for what in what {
+        act(&bots, what, 0).await.unwrap();
+    }
+    let first = start("work", "t1", "r1");
+    let outrun = outrun(&path, &first, |bots| {
+        Box::pin(async move {
+            act(&bots, standing("stop", Standing::Suspended), 1)
+                .await
+                .unwrap();
+        })
+    });
+    assert_eq!(outrun.await.unwrap(), Started::Nothing);
+    let run = store.load_run(&tenant(), &run_id("r1")).await;
+    assert_eq!(run.unwrap(), None);
+    let end = bots.turn_end(&tenant(), &turn("t1")).await.unwrap();
+    assert_eq!(end.unwrap().ending, Ending::Cancelled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -668,51 +707,6 @@ async fn concurrent_starts_share_the_slots_of_a_device() {
     let bot = bot();
     let ready = Find::Ready(&bot, Lane::Foreground);
     assert_eq!(bots.find(&tenant(), ready, None, 9).await.unwrap().len(), 5);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bot_that_stops_leaves_no_run_that_waits_for_its_device() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join(FILE);
-    let (_, bots) = open(&path).await;
-    let (_, others) = open(&path).await;
-    act(&bots, create(), 0).await.unwrap();
-    call(&bots, None, opens("work"), 0).await.unwrap();
-    for round in 0..40 {
-        let id = format!("t{round}");
-        call(&bots, None, send("work", &id), 1).await.unwrap();
-        let start = start("work", &id, &id);
-        let stop = async {
-            let standing = Standing::Suspended;
-            let stop = Intent::SetStanding {
-                bot: bot(),
-                standing,
-            };
-            call(&others, None, stop, 1).await.unwrap();
-            // As the Host carries out the effect: only the threads that have work now.
-            let bot = bot();
-            let work = others.find(&tenant(), Find::WithWork(&bot), None, 9).await;
-            for (_, thread) in work.unwrap() {
-                let withdraw = Intent::Withdraw { thread };
-                call(&others, None, withdraw, 1).await.unwrap();
-            }
-        };
-        let (started, ()) = tokio::join!(begin(&bots, &start, 1), stop);
-        let work = bots.thread(&tenant(), &thread("work")).await.unwrap();
-        let work = work.unwrap();
-        if let Some(running) = work.running() {
-            assert!(running.cancelling, "round {round}: {started:?}");
-            bots.step(&tenant(), cancelled(&id), None, 1).await.unwrap();
-        }
-        let end = bots.turn_end(&tenant(), &turn(&id)).await.unwrap();
-        assert_eq!(end.unwrap().ending, Ending::Cancelled);
-        let standing = Standing::Active;
-        let resume = Intent::SetStanding {
-            bot: bot(),
-            standing,
-        };
-        call(&bots, None, resume, 1).await.unwrap();
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
