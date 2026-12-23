@@ -24,7 +24,9 @@ use crate::rules::{
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::StartError;
-use byok_host::runs::{Added, Followed, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun};
+use byok_host::runs::{
+    Added, Followed, Home as AgentHome, Join, Refused, Runs, Step, UnknownBlob, Work as NewRun,
+};
 use byok_kernel::attempt;
 use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
@@ -39,6 +41,7 @@ use rows::{
 };
 use std::collections::BTreeSet;
 use std::fmt;
+use std::slice::from_ref;
 use std::sync::{Mutex, PoisonError};
 
 /// Races that one call can lose. After that the caller repeats it.
@@ -352,6 +355,8 @@ pub enum Started {
 pub struct Freed {
     pub row: WakingRow,
     revision: u64,
+    /// See [`Freeing::unblocks`].
+    pub(crate) unblocks: Option<BotId>,
 }
 
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
@@ -699,7 +704,7 @@ impl Bots {
         }
     }
 
-    /// Slots of all tenants that came free while threads waited for them.
+    /// What came free in all tenants while threads could wait for it.
     pub async fn rooms(
         &self,
         after: Option<&WakingRow>,
@@ -713,15 +718,17 @@ impl Bots {
             .await?
         {
             let found = self.store().load_row(&row.tenant, area, &row.key).await?;
-            rooms.extend(found.map(|found| Freed {
+            let Some(found) = found else { continue };
+            rooms.push(Freed {
                 row,
                 revision: found.revision,
-            }));
+                unblocks: decode::<Freeing>(&found.value)?.unblocks,
+            });
         }
         Ok(rooms)
     }
 
-    /// Threads that wait for a slot. The one that waits longest is first.
+    /// Threads that wait for this. The one that waits longest is first.
     pub async fn waiting(
         &self,
         freed: &Freed,
@@ -738,12 +745,37 @@ impl Bots {
         let room = Freeing {
             key: freed.row.key.clone(),
             freed_at: None,
+            unblocks: None,
         };
         let row = change(&room, Some(freed.revision))?;
         match write_rows(self.store(), &freed.row.tenant, Vec::new(), vec![row]).await {
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Lets the next turn of a thread wait until a device has the introduction of its Bot, and at
+    /// most until `until`. [`Error::Outdated`] when the device answered in the meantime.
+    pub async fn wait_for(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        introduction: (&AgentHome, RowCheck),
+        until: u64,
+    ) -> Result<(), Error> {
+        let (home, check) = introduction;
+        let room = rows::room_of_introduction(home.installation(), home.agent());
+        for _ in 0..MAX_CONFLICTS {
+            let mut rows = Rows::new(self.store(), tenant);
+            let thread: Thread = rows.need(thread.as_str()).await?;
+            let next = thread.next().ok_or(Refusal::NothingToStart)?;
+            still(self.store(), tenant, from_ref(&check)).await?;
+            rows.wait(&thread, room.clone(), next.since, Some(until))?;
+            if self.write(tenant, rows.finish(from_ref(&check))).await? {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Conflict.into())
     }
 
     pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
@@ -920,7 +952,7 @@ impl Bots {
                         }
                         Full::Home => room_of_home(&submission),
                     };
-                    rows.wait(&thread, room, next.since)?;
+                    rows.wait(&thread, room, next.since, None)?;
                     if self.write(tenant, rows.finish(&[])).await? {
                         return Ok(Started::Waits(full));
                     }
@@ -961,6 +993,27 @@ impl Bots {
             Err(error) => Err(error),
         }
     }
+}
+
+/// The row that wakes whoever waits for the introduction, for the commit of the answer of the device.
+/// It is there also when nobody waits, because somebody can start to wait just now.
+pub(crate) async fn introduced(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    home: &AgentHome,
+    now: u64,
+) -> Result<Vec<RowChange>, StoreError> {
+    let bot =
+        BotId::new(home.agent().as_str()).map_err(|error| StoreError::Backend(error.into()))?;
+    let mut rows = Rows::new(store, tenant);
+    let key = rows::room_of_introduction(home.installation(), home.agent());
+    rows.read::<Freeing>(&key).await?;
+    rows.replace(&Freeing {
+        key,
+        freed_at: Some(now),
+        unblocks: home.is_there().then_some(bot),
+    })?;
+    Ok(rows.finish(&[]).rows)
 }
 
 /// The rows that change when somebody learned how the action of a card ended. `None` when there is
@@ -1504,7 +1557,7 @@ impl Loaded {
     }
 }
 
-fn agent(bot: &BotId) -> Result<AgentId, Error> {
+pub(crate) fn agent(bot: &BotId) -> Result<AgentId, Error> {
     AgentId::new(bot.as_str()).map_err(|_| Error::InvalidId)
 }
 

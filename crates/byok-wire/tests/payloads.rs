@@ -168,6 +168,31 @@ fn a_revoked_device_has_a_typed_401() {
     }
 }
 
+/// The golden lines have no such body. The schemas are `AgentHomeProjectionCompletionRequestSchema`
+/// and `AgentHomeProjectionReadbackSchema`.
+#[test]
+fn a_device_answers_a_home_projection() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let hash = format!("sha256:{}", "1".repeat(64));
+    let same = format!(
+        r#""requestId":"{id}","agentRef":{{"agentId":"a","profileRevision":"2"}},"projectionHash":"{hash}""#
+    );
+    let sent = format!(r#"{{{same},"outcome":"applied"}}"#);
+    let completion = http::HomeProjectionCompletion::decode(&sent).unwrap();
+    assert_eq!(completion.encode(), sent);
+    let path = format!("/byok/agent-home-projections/{id}/completion");
+    assert_eq!(completion.path(), path);
+    let more = sent.replace(r#","outcome""#, r#","more":1,"outcome""#);
+    assert!(http::HomeProjectionCompletion::decode(&more).is_err());
+
+    let at = r#","completedAt":"2026-01-01T00:00:00.000Z""#;
+    for (status, at) in [("pending", ""), ("conflict", at)] {
+        let stored = format!(r#"{{"tenantId":"t","deviceId":"d",{same},"status":"{status}"{at}}}"#);
+        let readback = http::HomeProjectionReadback::decode(&stored).unwrap();
+        assert_eq!(readback.encode(), stored);
+    }
+}
+
 /// The golden lines have no body of a blob. The counterexamples have every surface.
 const GOLDEN_SURFACES: usize = 13;
 const SURFACES: usize = GOLDEN_SURFACES + 3;

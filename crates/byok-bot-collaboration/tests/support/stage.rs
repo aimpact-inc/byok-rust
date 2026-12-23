@@ -12,14 +12,18 @@ use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
 };
 use byok_bot_collaboration::store::Request;
-use byok_bot_collaboration::turns::{Choice, Parts, Place, Placed, Product, Profile, Said, Turns};
+use byok_bot_collaboration::turns::{
+    Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
+};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::Registry;
 use byok_host::http::{Environment, Failure as Internal};
+use byok_host::runs::Home;
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
-use byok_kernel::{AttemptId, Digest, Executor, InstallationId, TenantId};
-use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
+use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
+use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -56,7 +60,7 @@ impl Product for Fixed {
         let offer = offer("", "model", "policy");
         Ok(Placed::At(Box::new(Place {
             device: device(),
-            device_limit: 16,
+            device_limit: DeviceLimit::new(16).unwrap(),
             provider: "fast".into(),
             runtime: "codex".into(),
             account: Account::Default,
@@ -259,15 +263,30 @@ impl Stage {
         assert!(done.failed.is_empty(), "{:?}", done.failed);
     }
 
-    /// What the device was offered since it asked last.
+    /// What the device was offered since it asked last. It takes every introduction of the Bot.
     pub async fn work(&mut self) -> Vec<Work> {
-        self.advance().await;
+        let mut work = Vec::new();
+        loop {
+            self.advance().await;
+            let (new, was_introduced) = self.read().await;
+            work.extend(new);
+            if !was_introduced {
+                return work;
+            }
+        }
+    }
+
+    async fn read(&mut self) -> (Vec<Work>, bool) {
+        let mut was_introduced = false;
         let store = self.store();
         let mail = store.deliveries(&tenant(), &device(), self.seen, 99).await;
         let mut work = Vec::new();
         for mail in mail.unwrap() {
             self.seen = mail.seq;
-            if let attempt::Message::Offer { attempt, .. } = mail.message {
+            if matches!(mail.mail, Mail::Row { .. }) {
+                self.take_introduction().await;
+                was_introduced = true;
+            } else if let Mail::Attempt(attempt::Message::Offer { attempt, .. }) = mail.mail {
                 let offer = self.host().runs().offer(&tenant(), &attempt).await;
                 let Some(Offer::Plain(offer)) = offer.unwrap() else {
                     panic!()
@@ -279,7 +298,22 @@ impl Stage {
                 work.push(Work { attempt, text });
             }
         }
-        work
+        (work, was_introduced)
+    }
+
+    async fn take_introduction(&self) {
+        let (host, tenant, agent) = (self.host(), tenant(), AgentId::new("bot").unwrap());
+        let home = Home::load(&*self.store(), &tenant, &device(), &agent).await;
+        let (home, _) = home.unwrap().unwrap();
+        let asked = home.message(&tenant).unwrap();
+        let said = HomeProjectionCompletion {
+            request_id: asked.request_id,
+            agent_ref: asked.agent_ref,
+            projection_hash: asked.projection_hash,
+            outcome: HomeProjectionOutcome::Applied,
+        };
+        let taken = host.runs().take_home(&tenant, &device(), &said, self.now());
+        taken.await.unwrap().unwrap();
     }
 
     async fn report(&self, of: &Work, command: Command, said: Option<Payload>) {

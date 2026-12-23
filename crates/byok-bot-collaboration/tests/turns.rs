@@ -11,17 +11,19 @@ use byok_bot_collaboration::content::{self, Model};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{Call, Error, Find, Intent, PassOn, Request};
 use byok_bot_collaboration::turns::{
-    Approved, Choice, Parts, Place, Placed, Product, Profile, Said, Turns,
+    Approved, Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::{
     self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
 };
 use byok_host::http::{Environment, Failure as Internal};
+use byok_host::runs::Home;
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
-use byok_kernel::{AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
+use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
+use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -87,7 +89,7 @@ impl Product for Fixed {
         let offer = support::offer("", settings.model, "policy");
         Ok(Placed::At(Box::new(Place {
             device: device(),
-            device_limit: settings.device_limit,
+            device_limit: DeviceLimit::new(settings.device_limit).unwrap(),
             provider: "fast".into(),
             runtime: "codex".into(),
             account: Account::Default,
@@ -217,6 +219,7 @@ struct Offered {
 }
 
 impl Offered {
+    /// Without the role.
     fn text(&self) -> &str {
         let Offer::Plain(offer) = &self.offer else {
             panic!()
@@ -224,6 +227,9 @@ impl Offered {
         let Some(Instruction::Text(text)) = &offer.instruction else {
             panic!()
         };
+        let (role, text) = text.split_once("\n\n").unwrap();
+        let is_main = matches!(offer.coordinator, Some(byok_wire::v9::True));
+        assert_eq!(role == "You are the main thread.", is_main);
         text
     }
 
@@ -264,6 +270,8 @@ struct Stage {
     messages: usize,
     /// The last delivery that the device read.
     seen: u64,
+    /// What the device does with the introduction of a Bot. `None` when it never answers.
+    takes: Option<HomeProjectionOutcome>,
 }
 
 impl Stage {
@@ -284,6 +292,7 @@ impl Stage {
             now: 1,
             messages: 0,
             seen: 0,
+            takes: Some(HomeProjectionOutcome::Applied),
         };
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
@@ -356,19 +365,54 @@ impl Stage {
 
     /// Lets the Host do everything that waits, and reads the new offers.
     async fn offers(&mut self) -> Vec<Offered> {
-        assert_eq!(self.advance().await, []);
+        let mut offers = Vec::new();
+        loop {
+            assert_eq!(self.advance().await, []);
+            let (new, answered) = self.read().await;
+            offers.extend(new);
+            if !answered {
+                return offers;
+            }
+        }
+    }
+
+    /// What came for the device, and whether it answered an introduction.
+    async fn read(&mut self) -> (Vec<Offered>, bool) {
+        let mut answered = false;
         let (host, store) = (self.host(), self.store());
         let mail = store.deliveries(&tenant(), &device(), self.seen, 99).await;
         let mut offers = Vec::new();
-        for mail in mail.unwrap() {
-            self.seen = mail.seq;
-            if let attempt::Message::Offer { attempt, .. } = mail.message {
+        for delivery in mail.unwrap() {
+            self.seen = delivery.seq;
+            if let Mail::Attempt(attempt::Message::Offer { attempt, .. }) = delivery.mail {
                 let offer = host.runs().offer(&tenant(), &attempt).await;
                 let offer = offer.unwrap().unwrap();
                 offers.push(Offered { attempt, offer });
+            } else if let (Mail::Row { .. }, Some(outcome)) = (delivery.mail, self.takes) {
+                self.answer(outcome).await;
+                answered = true;
             }
         }
-        offers
+        (offers, answered)
+    }
+
+    async fn introduction(&self) -> Home {
+        let agent = AgentId::new("bot").unwrap();
+        let home = Home::load(&*self.store(), &tenant(), &device(), &agent).await;
+        home.unwrap().unwrap().0
+    }
+
+    async fn answer(&self, outcome: HomeProjectionOutcome) {
+        let asked = self.introduction().await.message(&tenant()).unwrap();
+        let said = HomeProjectionCompletion {
+            request_id: asked.request_id,
+            agent_ref: asked.agent_ref,
+            projection_hash: asked.projection_hash,
+            outcome,
+        };
+        let (host, tenant, device) = (self.host(), tenant(), device());
+        let taken = host.runs().take_home(&tenant, &device, &said, self.now);
+        taken.await.unwrap().unwrap();
     }
 
     async fn offer(&mut self) -> Offered {
@@ -459,7 +503,7 @@ async fn three_turns_of_a_thread_share_one_session_and_send_only_what_is_new() {
         if number == 0 {
             assert_eq!(offer.session(), None);
             assert!(offer.text().ends_with(&asked), "{}", offer.text());
-            assert!(offer.text().contains("Be short."));
+            assert!(stage.introduction().await.text().contains("Be short."));
         } else {
             assert_eq!(offer.session(), Some("session"));
             // Nothing else changed, so there is nothing else to say.
@@ -513,7 +557,6 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
     assert!(second.text().contains("\"last\":\"all of it\""));
-    assert!(!second.text().contains("Be short."));
 }
 
 #[tokio::test]
@@ -556,6 +599,7 @@ async fn a_lost_session_starts_again_with_what_it_knew() {
             "reason": "gone", "code": "runtime_unavailable", "runtimeUnavailable": unavailable,
             "retryable": false,
         }),
+        json!({"reason": "gone", "retryable": false}),
     ] {
         starts_again(said).await;
     }
@@ -579,7 +623,6 @@ async fn starts_again(said: Value) {
     assert_eq!(again.session(), None);
     // The state of the Host too, which the lost session had from its first turn.
     let parts = [
-        "Be short.",
         "answer one",
         "# State of the Host",
         "# Message of the owner\ntwo",
@@ -631,6 +674,59 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     for old in ["answer two", "answer three"] {
         assert!(!fourth.text().contains(old), "{old}");
     }
+}
+
+#[tokio::test]
+async fn a_bot_works_only_where_its_newest_instructions_are() {
+    let mut stage = Stage::new().await;
+    stage.takes = None;
+    let turn = stage.say("one").await;
+    assert!(stage.offers().await.is_empty());
+    let old = stage.introduction().await;
+    // The owner hears of it when the device is silent for too long.
+    stage.now += WAIT;
+    assert!(stage.offers().await.is_empty());
+    let is_blocked = async |stage: &Stage| {
+        let thread = stage.host().bots().thread(&tenant(), &main_thread()).await;
+        let thread = thread.unwrap().unwrap();
+        thread.next().is_some_and(|next| next.block.is_some())
+    };
+    assert!(is_blocked(&stage).await);
+    // An answer that comes late still starts the turn.
+    stage.answer(HomeProjectionOutcome::Applied).await;
+    let first = stage.offer().await;
+    let named = |offer: &Offered| {
+        let agent = &offer.offer.terms().agent_ref;
+        agent.profile_revision.as_str().to_owned()
+    };
+    assert_eq!(named(&first), old.revision().to_string());
+    stage.complete(&first, "answer one", "s1", None).await;
+    assert!(is_success(stage.ending(&turn).await));
+
+    let profile = Profile {
+        bot: BotId::new("bot").unwrap(),
+        owner: owner(),
+        name: "Ada".into(),
+        instructions: "Be long.".into(),
+    };
+    let described = stage.host().describe(&tenant(), &profile).await;
+    described.unwrap();
+    stage.takes = Some(HomeProjectionOutcome::Stale);
+    stage.say("two").await;
+    assert!(stage.offers().await.is_empty());
+    assert!(is_blocked(&stage).await);
+    // After a pause the owner can try again.
+    stage.takes = Some(HomeProjectionOutcome::Idempotent);
+    stage.now += 60_000;
+    let retried = stage.host().retry(&tenant(), &profile.bot, stage.now).await;
+    retried.unwrap();
+    let second = stage.offer().await;
+    let new = stage.introduction().await;
+    assert!(new.text().contains("Be long.") && new.revision() > old.revision());
+    assert_eq!(named(&second), new.revision().to_string());
+    // The old session read the old instructions.
+    assert_eq!(second.session(), None);
+    assert!(second.text().contains("answer one"));
 }
 
 #[tokio::test]
@@ -754,6 +850,7 @@ async fn a_turn_without_a_place_waits_for_the_owner_and_one_without_a_slot_for_t
     retried.unwrap();
     let main = stage.offer().await;
 
+    assert!(DeviceLimit::new(1).is_err());
     // Three threads for the two slots that are not for a main thread.
     stage.settings.lock().unwrap().device_limit = 3;
     let open = |id: &str| json!({"localId": id, "title": id, "request": id, "provider": "fast", "reason": "x"});
