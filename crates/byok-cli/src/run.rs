@@ -8,9 +8,7 @@ use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
 use byok_device::executions::Executions;
 use byok_device::home::{DeviceRoot, Homes};
-use byok_device::identity::{
-    DeviceName, Identity, IdentityError, Secrets, Settings, StoredPairing, stored,
-};
+use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, stored};
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
@@ -38,7 +36,7 @@ use tokio::time::{sleep, timeout};
 /// The program that runs an agent. It is installed beside this one, see ADR-0004.
 const WORKER: &str = "byok-worker";
 /// The agents of a machine that somebody set up for a Host run by their own rules.
-const HOST_APPROVES: bool = false;
+pub(crate) const HOST_APPROVES: bool = false;
 /// Longer than a worker may take to end its agent and the device to prove it.
 const STOP_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last reports may take to the Host. What is left goes out after the next start.
@@ -73,22 +71,12 @@ pub(crate) fn run(
     let Some(pairing) = known.paired else {
         return Err(pairing::not_paired(known.unfinished));
     };
-    let StoredPairing {
-        origin, product_id, ..
-    } = pairing.clone();
-    config.check(&origin, &product_id)?;
+    config.check(&pairing.origin, &pairing.product_id)?;
     let agents = match &options.agents[..] {
         [] => config.agents.as_deref().unwrap_or_default(),
         named => named,
     };
-    let device_name = DeviceName::new("byok")
-        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
-    let settings = Settings {
-        server_url: origin,
-        product_id,
-        // Only a new pairing sends it.
-        device_name,
-    };
+    let settings = pairing::settings_of(&pairing)?;
     let root = DeviceRoot::open(path)?;
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
@@ -337,7 +325,10 @@ fn id(candidate: &Candidate) -> &str {
 }
 
 /// The `known` runtimes, or those that `named` says, in its order.
-fn candidates(known: Vec<WorkerRuntime>, named: &[Agent]) -> Result<Vec<Candidate>, Failure> {
+pub(crate) fn candidates(
+    known: Vec<WorkerRuntime>,
+    named: &[Agent],
+) -> Result<Vec<Candidate>, Failure> {
     let known = known.into_iter().map(|runtime| Candidate {
         runtime: Arc::new(runtime),
         executable: None,
