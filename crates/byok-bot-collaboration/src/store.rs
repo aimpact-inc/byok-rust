@@ -8,6 +8,7 @@
 //! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
 //! a turn ends together with its run.
 
+pub(crate) mod news;
 mod retention;
 pub(crate) mod rows;
 
@@ -36,6 +37,7 @@ use byok_store::runs::{
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::PayloadError;
 use byok_wire::v9::offer::Offer as WireOffer;
+use news::News;
 use rows::{
     Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
     room_of_home, rule_key,
@@ -856,6 +858,7 @@ impl Bots {
                 } => (rows, effects, reply),
                 Decision::Unchanged(reply) => return Ok(reply),
             };
+            rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
             rows.decided(changed, effects, now)?;
             rows.add(beside.clone());
             if self.write(tenant, rows.finish(basis).await?).await? {
@@ -888,6 +891,7 @@ impl Bots {
                 } => (rows, effects, reply),
                 Decision::Unchanged(_) => return Ok(None),
             };
+            rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
             rows.decided(changed, effects, now)?;
             let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
@@ -1054,7 +1058,8 @@ pub(crate) async fn introduced(
 }
 
 /// The rows that change when somebody learned how the action of a card ended. `None` when there is
-/// nothing to change. `new` is the turn that tells the Bot.
+/// nothing to change. `new` is the turn that tells the Bot, unless the card had ended before or the
+/// Bot was stopped. Then the next message of the thread does.
 pub(crate) async fn end_of_action(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -1062,7 +1067,7 @@ pub(crate) async fn end_of_action(
     new: &TurnId,
     report: ActionReport,
     now: u64,
-) -> Result<Option<EndOfAction>, Error> {
+) -> Result<Option<Vec<RowChange>>, Error> {
     let mut rows = Rows::new(store, tenant);
     let intent = Intent::EndAction {
         card: card.clone(),
@@ -1071,7 +1076,6 @@ pub(crate) async fn end_of_action(
     };
     let what = What::Intent(&intent);
     let loaded = Loaded::of(&mut rows, what, now).await?;
-    let is_late = loaded.card_end.is_some();
     let Decision::Commit {
         rows: changed,
         effects,
@@ -1080,21 +1084,23 @@ pub(crate) async fn end_of_action(
     else {
         return Ok(None);
     };
+    rows.add(untold(store, tenant, &loaded, &changed).await?);
     rows.decided(changed, effects, now)?;
-    let thread = loaded.thread.ok_or(Error::NotFound)?.id().clone();
-    let rows = rows.finish(&[]).await?.rows;
-    Ok(Some(EndOfAction {
-        rows,
-        thread,
-        is_late,
-    }))
+    Ok(Some(rows.finish(&[]).await?.rows))
 }
 
-pub(crate) struct EndOfAction {
-    pub rows: Vec<RowChange>,
-    pub thread: ThreadId,
-    /// The card had ended before, so no new turn tells the Bot.
-    pub is_late: bool,
+/// Keeps what a decision ends without a word to the Bot for the next message of the thread.
+async fn untold(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    loaded: &Loaded,
+    made: &[rules::Row],
+) -> Result<Vec<RowChange>, StoreError> {
+    let Some(thread) = &loaded.thread else {
+        return Ok(Vec::new());
+    };
+    let kept = News::after(store, tenant, thread.id(), &[], news::untold(made));
+    Ok(kept.await?.into_iter().collect())
 }
 
 /// The rows of a caller are as it read them.

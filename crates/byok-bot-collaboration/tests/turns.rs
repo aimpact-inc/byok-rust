@@ -572,9 +572,20 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert_eq!(work.text(), "# Go on with your work\nthe rest");
     stage.complete(&work, "all of it", "s2", None).await;
 
-    stage.say("and?").await;
+    // Nobody has to ask for it.
+    assert!(stage.offers().await.is_empty());
+    stage.now += REPORT_MS;
     let second = stage.offer().await;
     assert_eq!(second.session(), Some("s1"));
+    let (_, news) = second
+        .text()
+        .split_once("# News of your threads (data)\n")
+        .unwrap();
+    assert!(news.starts_with("Thread \"Work\" ("), "{news}");
+    assert!(
+        news.ends_with("): done, the owner has not seen it."),
+        "{news}"
+    );
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
     assert!(second.text().contains("\"last\":\"all of it\""));
@@ -682,6 +693,98 @@ async fn a_device_that_lost_the_introduction_gets_it_again() {
         stage.has_lost = !says_it;
         stage.complete(&next, "good", "s2", None).await;
     }
+}
+
+impl Stage {
+    async fn stand(&self, standing: Standing) {
+        let bot = BotId::new("bot").unwrap();
+        let stand = Intent::SetStanding { bot, standing };
+        self.command(&owner(), stand).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_bot_reaches_all_its_runs_at_once() {
+    let mut stage = Stage::new().await;
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    let open = |id: &str| json!({"localId": id, "title": id, "request": id, "provider": "fast", "reason": "x"});
+    let open = json!({"open_thread": [open("a"), open("b")]});
+    stage.complete(&main, "ok", "s", Some(open)).await;
+    let mut runs = stage.offers().await;
+    let turn = stage.say("two").await;
+    runs.push(stage.offer().await);
+    assert_eq!(runs.len(), 3);
+    stage.claim(&runs[0]).await;
+
+    stage.stand(Standing::Suspended).await;
+    let (host, other, tenant, now) = (stage.host(), stage.host(), tenant(), stage.now);
+    let claim = Command::Claim {
+        by: device(),
+        executor: Executor::new("codex").unwrap(),
+    };
+    // The device claims one of them at this moment.
+    let claimed = other
+        .runs()
+        .report(&tenant, &runs[1].attempt, claim, None, now);
+    let (done, _) = tokio::join!(host.advance(now), claimed);
+    assert!(done.unwrap().failed.is_empty());
+    let (store, device) = (stage.store(), device());
+    let mail = store.deliveries(&tenant, &device, stage.seen, 99).await;
+    let cancelled = mail.unwrap().into_iter().filter_map(|it| match it.mail {
+        Mail::Attempt(attempt::Message::Cancel { attempt, .. }) => Some(attempt),
+        Mail::Attempt(_) | Mail::Row { .. } => None,
+    });
+    let cancelled: Vec<_> = cancelled.collect();
+    for run in &runs {
+        assert!(cancelled.contains(&run.attempt), "{cancelled:?}");
+    }
+    assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let said = json!({"executor": {"id": "codex"}});
+    let kind = MessageType::TaskCancelled;
+    stage.settle(&runs[0], Report::Cancelled, kind, said).await;
+    stage.stand(Standing::Active).await;
+    stage.now += REPORT_MS;
+    assert!(stage.offers().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_action_that_ends_after_a_stop_is_told_in_the_next_message() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    let card = stage.card().await;
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    *stage.mails.is_mute.lock().unwrap() = true;
+    let host = stage.host();
+    let stop = async {
+        while stage.mails.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        stage.stand(Standing::Suspended).await;
+    };
+    // The process ends too.
+    tokio::select! {
+        acted = host.act(&approved[0]) => panic!("{acted:?}"),
+        () = stop => {}
+    }
+    stage.now += 60_000;
+    assert!(stage.offers().await.is_empty());
+    let host = stage.host();
+    assert!(host.actions().advance().await.unwrap().is_empty());
+    let ended = stage.ended(&card).await;
+    assert!(
+        matches!(ended, Some(ActionOutcome::Done { .. })),
+        "{ended:?}"
+    );
+    stage.stand(Standing::Active).await;
+    assert!(stage.offers().await.is_empty());
+
+    let said = said(card.about.thread.clone(), "w", "and?");
+    let reply = stage.host().say(&tenant(), &owner(), said, stage.now).await;
+    reply.unwrap();
+    let offer = stage.offer().await;
+    assert!(offer.text().contains("mail 1"), "{}", offer.text());
 }
 
 #[tokio::test]
@@ -855,7 +958,9 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     stage.say("three").await;
     let third = stage.offer().await;
     assert_eq!(third.session(), Some("s2"));
-    stage.complete(&third, "answer three", "s2", None).await;
+    let unfit = json!({"message_thread": [{"threadId": "nothing", "text": "x"}]});
+    let answer = stage.complete(&third, "answer three", "s2", Some(unfit));
+    answer.await;
     stage.command(&owner(), clear()).await.unwrap();
     stage.say("four").await;
     let fourth = stage.offer().await;
@@ -863,6 +968,7 @@ async fn after_a_clear_a_turn_knows_nothing_from_before_it() {
     for old in ["answer two", "answer three"] {
         assert!(!fourth.text().contains(old), "{old}");
     }
+    assert!(!fourth.text().contains("# What the Host did not do"));
 }
 
 #[tokio::test]
@@ -1319,6 +1425,10 @@ async fn an_end_that_is_learned_late_is_told_once_in_the_next_message() {
     assert!(matches!(later, Later::Learned { .. }));
     assert_eq!(unclear(stage.now).await, []);
     stage.complete(&next, "I wait", "s2", None).await;
+    // The main thread hears of the end of the work.
+    let main = stage.offer().await;
+    assert!(main.text().contains("# News of your threads"));
+    stage.complete(&main, "it is done", "s1", None).await;
     assert!(stage.offers().await.is_empty());
 
     let thread = card.about.thread.as_str();

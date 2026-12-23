@@ -5,7 +5,6 @@
 //! same holds for the end. So no crash leaves a card that knows less than the other side, and the id
 //! of the card is the key that keeps the action from happening twice.
 
-use super::ear::{Item, News};
 use super::{Turns, backend, new_turn};
 use crate::channel;
 use crate::content::name;
@@ -234,17 +233,11 @@ impl Asker for Cards {
         let new = new_turn(card.as_str())?;
         let now = self.environment.now();
         let end = end_of_action(&*self.store, tenant, &card, &new, report, now).await;
-        let end = match end {
-            Ok(Some(end)) => end,
+        match end {
+            Ok(rows) => Ok(rows.unwrap_or_default()),
             // It came too late to change something.
-            Ok(None) | Err(Error::Refused(_)) => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut rows = end.rows;
-        if end.is_late {
-            let new = Some(Item::Card(card));
-            rows.extend(News::after(&*self.store, tenant, &end.thread, &[], new).await?);
+            Err(Error::Refused(_)) => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
         }
-        Ok(rows)
     }
 }

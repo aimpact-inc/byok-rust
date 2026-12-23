@@ -11,7 +11,7 @@ mod support;
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::*;
 use byok_bot_collaboration::routine::New;
-use byok_bot_collaboration::rules::{Authority, Coalesce, Prompt, Source};
+use byok_bot_collaboration::rules::{Authority, Coalesce, Prompt, REPORT_MS, Source};
 use byok_bot_collaboration::views::Views;
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
@@ -805,6 +805,11 @@ async fn questions_go_out_too_and_other_threads_only_say_that_they_need_the_owne
     let document = json!({"ask_user": ask("Where?")});
     stage.complete_with(&work, "Nothing yet", document).await;
     stage.run().await;
+    // The main thread hears that the work waits for him.
+    stage.pass(REPORT_MS);
+    let work = stage.work_on().await;
+    stage.complete(&work, "It waits for you").await;
+    stage.run().await;
     // The turn of a routine says nothing here either.
     let routine = New {
         id: ThreadId::new("r").unwrap(),
@@ -824,7 +829,7 @@ async fn questions_go_out_too_and_other_threads_only_say_that_they_need_the_owne
     let calls = fake.calls();
     let to: Vec<_> = calls.iter().map(|call| &*call.to).collect();
     // The work belongs to the message that asked for it.
-    assert_eq!(to, ["in1 secret-in1"; 3]);
+    assert_eq!(to, ["in1 secret-in1"; 4]);
     let texts = calls.iter().map(|call| match &call.content {
         Content::Answer { text } | Content::Question { text, .. } => text.clone(),
         Content::NeedsYou { title, why, .. } => format!("{title}: {why:?}"),
@@ -832,7 +837,8 @@ async fn questions_go_out_too_and_other_threads_only_say_that_they_need_the_owne
     });
     let mut texts: Vec<_> = texts.collect();
     texts[..2].sort();
-    assert_eq!(texts, ["I search", "Which?", "Search: Question"]);
+    let shown = ["I search", "Which?", "Search: Question", "It waits for you"];
+    assert_eq!(texts, shown);
 }
 
 #[tokio::test]
