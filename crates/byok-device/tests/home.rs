@@ -227,6 +227,7 @@ impl Admission for Anybody {
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),
             host_approves: false,
+            result: None,
             time_limit: None,
         })
     }
