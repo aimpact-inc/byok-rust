@@ -796,6 +796,7 @@ mod tests {
                 provider_key: Some(ProviderKey::new(KEY.into())),
                 mcp_servers: Vec::new(),
                 tool_gate: None,
+                file_scope: None,
             };
             let (link, lines, events) =
                 Link::new(places, 200, launch, HostTools::default(), json!([]));
