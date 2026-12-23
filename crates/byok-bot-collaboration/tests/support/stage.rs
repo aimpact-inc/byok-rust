@@ -5,6 +5,7 @@
 use crate::register;
 use crate::support::{NoBlobs, offer};
 use async_trait::async_trait;
+use byok_bot_collaboration::channel::{Channel, Channels, send_action};
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::*;
@@ -103,6 +104,7 @@ impl Environment for Clock {
 pub struct Stage {
     dir: TempDir,
     pub clock: Clock,
+    channel: Arc<dyn Channel>,
     /// The last delivery that the device read.
     seen: u64,
 }
@@ -113,10 +115,11 @@ pub struct Work {
 }
 
 impl Stage {
-    pub async fn new(now: u64) -> Self {
+    pub async fn new(channel: Arc<dyn Channel>, now: u64) -> Self {
         let stage = Self {
             dir: TempDir::new().unwrap(),
             clock: Clock(Arc::new(AtomicU64::new(now))),
+            channel,
             seen: 0,
         };
         register::register(&*stage.store(), &tenant(), &device()).await;
@@ -137,6 +140,10 @@ impl Stage {
         self.clock.now()
     }
 
+    pub fn pass(&self, ms: u64) {
+        self.clock.0.fetch_add(ms, SeqCst);
+    }
+
     pub fn set(&self, now: u64) {
         self.clock.0.store(now, SeqCst);
     }
@@ -147,25 +154,41 @@ impl Stage {
         Arc::new(store)
     }
 
+    /// All bytes that the store holds.
+    pub fn stored(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        for file in std::fs::read_dir(self.dir.path()).unwrap() {
+            all.extend(std::fs::read(file.unwrap().path()).unwrap());
+        }
+        all
+    }
+
     /// A new process of the Host.
     pub fn host(&self) -> Turns {
         let store = self.store();
+        let mut registry = Registry::default();
+        let send = send_action(store.clone(), self.channel.clone());
+        registry.add_action(send).unwrap();
         Turns::new(Parts {
             store: store.clone(),
             actions: store,
             blobs: Arc::new(NoBlobs),
-            registry: Arc::new(Registry::default()),
+            registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
             product: Arc::new(Fixed),
             keep: Keep::DEFAULT,
         })
     }
 
+    pub fn channels(&self) -> Channels {
+        Channels::new(self.store(), self.host().actions().clone())
+    }
+
     pub fn routines(&self) -> Routines {
         Routines::new(self.host().bots().clone())
     }
 
-    /// Lets the Host do everything that waits, except for the routines.
+    /// Lets the Host do everything that waits, except for the channel and the routines.
     pub async fn advance(&self) {
         let done = self.host().advance(self.now()).await.unwrap();
         assert!(done.failed.is_empty(), "{:?}", done.failed);

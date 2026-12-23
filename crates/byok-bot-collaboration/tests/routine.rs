@@ -8,13 +8,17 @@ mod register;
 mod stage;
 mod support;
 
+use async_trait::async_trait;
+use byok_bot_collaboration::channel::{Channel, Found, Outgoing, Sent};
 use byok_bot_collaboration::routine::{Became, Edit, Error, Lifecycle, New, Routine};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{self, Call, Intent};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
+use byok_kernel::TenantId;
 use serde_json::{Value, json};
 use stage::{Stage, bot, main_thread, owner, tenant};
+use std::sync::Arc;
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -22,6 +26,19 @@ const HOUR: u64 = 60 * 60 * 1000;
 const NOW: u64 = 1_767_225_600_000;
 /// The first start of [`daily`].
 const FIRST: u64 = NOW + 12 * HOUR;
+
+struct NoChannel;
+
+#[async_trait]
+impl Channel for NoChannel {
+    async fn send(&self, _: Outgoing<'_>) -> Sent {
+        unreachable!()
+    }
+
+    async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
+        unreachable!()
+    }
+}
 
 fn schedule(fields: Value) -> Schedule {
     serde_json::from_value(fields).unwrap()
@@ -46,7 +63,7 @@ fn new(name: &str) -> New {
 
 /// A Host with one routine.
 async fn stage() -> Stage {
-    let stage = Stage::new(NOW).await;
+    let stage = Stage::new(Arc::new(NoChannel), NOW).await;
     let routines = stage.routines();
     let (tenant, new) = (tenant(), new("r"));
     let made = routines.create(&tenant, &owner(), &new, NOW).await;

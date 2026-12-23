@@ -2,6 +2,7 @@
 
 use super::acts::kind;
 use super::{Choice, Product, backend};
+use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
     ProposedChange, Role, State, ThreadState, cut, message, name, read_answer,
@@ -304,6 +305,10 @@ pub(super) fn proposable(
 ) -> Result<Vec<Proposable>, NotOffered> {
     let names: BTreeSet<_> = actions.iter().collect();
     let proposable = names.into_iter().map(|name| {
+        // It is a tool of the Host, and what it sends has no card.
+        if name == channel::SEND {
+            return Err(NotOffered(name.clone()));
+        }
         let definition = registry.action(name)?.definition();
         Ok(Proposable {
             name: name.clone(),
@@ -411,6 +416,12 @@ impl Listener for Ear {
         if made.iter().any(succeeded) {
             rows.extend(has_read(&ended).await?);
         }
+        let text = match heard {
+            Some(Heard::Ended { text, .. }) => text.as_deref(),
+            Some(Heard::SessionLost { .. }) | None => None,
+        };
+        let (thread, turn, now) = (ended.thread, ended.turn, ended.step.now);
+        rows.extend(channel::queue(store, tenant, thread, turn, text, made, now).await?);
         Ok(rows)
     }
 }
