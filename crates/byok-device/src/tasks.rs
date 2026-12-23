@@ -44,11 +44,14 @@ use byok_kernel::attempt::Report;
 use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
-use byok_runtime::{FailureClass, ToolCall};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
+use byok_runtime::{FailureClass, SessionRef, ToolCall};
+use byok_wire::v9::agent::{
+    Disposition, MessageBody, MessageIdentity, MessagePublish, PlainMessage,
+};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
-    UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, ContentHash, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable,
+    SessionRef as WireSessionRef, Timestamp, UtcMilliseconds, UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
@@ -62,9 +65,10 @@ use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
     PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
 };
-use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
+use byok_wire::v9::{Checked, Envelope, FailureReason, Int, MessageType, Payload, Positive};
 use offer::Stored;
 use progress::Streams;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -74,11 +78,12 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 5] = [
     "agent-home-contract",
     "agent-egress-policy",
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
+    "agent-message-egress",
 ];
 
 /// The reason of the report that takes the place of one that the Host refused for ever.
@@ -282,6 +287,38 @@ impl Outbox for TaskOutbox {
         Ok(message)
     }
 
+    fn encode_message(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        session: &SessionRef,
+        message: &MessageId,
+        body: &str,
+    ) -> Option<String> {
+        let stored = Stored::read(offer);
+        let terms = stored.offer.terms();
+        let asked = terms.message_egress.as_ref()?;
+        let said = PlainMessage {
+            identity: MessageIdentity {
+                agent_ref: terms.agent_ref.clone(),
+                session_ref: WireSessionRef::new(&*session.0).ok()?,
+                contract: asked.contract.clone(),
+                message_id: Uuid::new(message.as_str()).ok()?,
+                // A task has one message, and the Host only repeats this.
+                cursor: Positive::new(1).ok()?,
+            },
+            content_type: asked.content_type,
+            body: MessageBody::new(body).ok()?,
+            content_hash: ContentHash::new(digest(body)).ok()?,
+            byte_count: Int::new(body.len().try_into().ok()?).ok()?,
+        };
+        let said = MessagePublish::Plain(Checked::new(said).ok()?);
+        // The envelope has the id of the message, so that its answer names the message.
+        let id = message.as_str().to_owned();
+        let task = attempt.as_str().to_owned();
+        Some(frame(id, Some(task), &said.into()))
+    }
+
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
         let task = attempt.as_str();
         match outgoing {
@@ -289,7 +326,7 @@ impl Outbox for TaskOutbox {
             Outgoing::Execution {
                 message,
                 offer,
-                report,
+                bytes,
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
@@ -300,9 +337,15 @@ impl Outbox for TaskOutbox {
                     self.post(task, Started {});
                     self.streams.start(attempt);
                 }
+                Message::Say(_) => {
+                    self.streams.flush(attempt);
+                    if !matches!(bytes.map(|said| self.post.send(said)), Some(Ok(()))) {
+                        self.say(format!("the stored message of task {task} cannot be sent"));
+                    }
+                }
                 Message::Settle { .. } => {
                     self.streams.close(attempt);
-                    let sent = report.map(|report| self.post.send(report));
+                    let sent = bytes.map(|report| self.post.send(report));
                     if !matches!(sent, Some(Ok(()))) {
                         // Written by another version of this device. The execution keeps it.
                         self.say(format!("the stored report of task {task} cannot be sent"));
@@ -461,6 +504,12 @@ fn cancelled(
         usage,
         evidence: evidence(agent_ref),
     })
+}
+
+fn digest(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{digest}")
 }
 
 fn summary(call: &ToolCall) -> String {
@@ -639,8 +688,18 @@ impl Tasks {
                 self.decided(&attempt(), approval, Verdict::Deny { reason })
                     .await
             }
+            Payload::AgentMessageDisposition(decided) => {
+                let accepted = match decided.outcome {
+                    Disposition::Accepted => true,
+                    Disposition::Refused => false,
+                    // The Host has the message, and settles the task when it has made up its mind.
+                    Disposition::Held => return Ok(()),
+                };
+                let message = decided.identity.message_id;
+                self.message_decided(&attempt(), &message, accepted).await
+            }
             // About messages that this device never sent.
-            Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => Ok(()),
+            Payload::AgentEgressAck(_) => Ok(()),
             // A device without keys has no use for a package of them, and never has the capability
             // that lets a Host ask for content.
             Payload::E2eeKeyPackageAvailable(_) | Payload::AgentContentRead(_) => {
@@ -675,6 +734,19 @@ impl Tasks {
                 unreachable!("the mailbox gives only what a Host sends")
             }
         }
+    }
+
+    async fn message_decided(
+        &self,
+        attempt: &AttemptId,
+        message: &Uuid,
+        accepted: bool,
+    ) -> Result<(), Unacknowledged> {
+        let Ok(message) = MessageId::new(message.as_str()) else {
+            unreachable!("a UUID is not empty")
+        };
+        let decided = self.executions.message_decided(attempt, message, accepted);
+        decided.await
     }
 
     async fn decided(
@@ -884,6 +956,20 @@ impl Receiver for Tasks {
                 | MessageType::TaskCancelled,
                 answer,
             ) => self.report_answered(attempt, message, answer),
+            // An accepted one gets its disposition as a message.
+            (MessageType::AgentMessagePublish, Answer::Rejected(refusal)) => {
+                let (task, refusal) = (attempt.as_str(), refusal.as_str());
+                self.outbox.say(format!(
+                    "the Host refused the message of task {task}: {refusal}"
+                ));
+                let executions = self.executions.clone();
+                let Ok(message) = MessageId::new(message.id()) else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = executions.message_decided(&attempt, message, false).await;
+                });
+            }
             (MessageType::TaskProgress, Answer::Rejected(RefusalReason::TypeUnsupported)) => {
                 self.outbox.streams.refused();
             }

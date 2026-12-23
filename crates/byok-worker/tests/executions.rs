@@ -207,6 +207,7 @@ impl Workspaces for Seams {
             time_limit: self.0.plan.time_limit,
             result: None,
             tools: None,
+            message: None,
         })
     }
 
@@ -348,6 +349,7 @@ impl Device {
                 execution,
                 offer: String::new(),
                 report: None,
+                message: None,
             };
             journal.commit(&entry).await.unwrap();
         }

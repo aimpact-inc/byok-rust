@@ -11,6 +11,8 @@ pub struct Entry {
     pub offer: String,
     /// The report as it is sent, since it was fixed. Every delivery repeats these bytes.
     pub report: Option<String>,
+    /// What the agent said to the Host, as it is sent. Every delivery repeats these bytes.
+    pub message: Option<String>,
 }
 
 /// The executions of one installation. It has one writer and holds no rules: only

@@ -28,6 +28,8 @@ pub struct Assignment {
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
     pub toolsets: Vec<ToolsetId>,
+    /// For [`Work::message`](crate::executions::Work::message).
+    pub message: Option<usize>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -40,6 +42,7 @@ impl fmt::Debug for Assignment {
             .field("time_limit", &self.time_limit)
             .field("has_result", &self.result.is_some())
             .field("toolsets", &self.toolsets)
+            .field("message", &self.message)
             .finish_non_exhaustive()
     }
 }
@@ -137,7 +140,6 @@ impl Assignment {
             (images.is_some(), "input images"),
             (home_access.is_some(), "readers of an agent home"),
             (required_skills.is_some(), "skills"),
-            (message_egress.is_some(), "messages of an agent"),
         ] {
             if is_asked {
                 return Err(missing(what));
@@ -159,6 +161,8 @@ impl Assignment {
             target,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             result,
+            message: message_egress
+                .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
             toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
         })
     }

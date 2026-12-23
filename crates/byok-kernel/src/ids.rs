@@ -74,6 +74,8 @@ id! {
     Digest;
     /// One question of a runtime to the Host, unique within its attempt.
     ApprovalId;
+    /// What an agent said to the Host. No two messages share one.
+    MessageId;
 }
 
 impl AttemptId {

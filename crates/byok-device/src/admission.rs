@@ -116,12 +116,13 @@ impl Admission for TaskAdmission {
             time_limit,
             result,
             toolsets,
+            message,
         } = Assignment::read(content)?;
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
-        if tools.is_some() || result.is_some() {
+        if tools.is_some() || result.is_some() || message.is_some() {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.
             launch.mcp_servers.push(McpServer {
@@ -144,6 +145,7 @@ impl Admission for TaskAdmission {
             time_limit,
             result,
             tools,
+            message,
         })
     }
 }

@@ -6,13 +6,17 @@ use byok_kernel::device::{
     Decision, Effect, Execution, Input, MAX_WAITING_APPROVALS, Message, NotSteered, Offer, Open,
     OpenFault, Phase, Refusal, Runner, SEALED_KEY_UNAVAILABLE, Verdict, decide,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, Executor, MessageId};
 use std::collections::{HashSet, VecDeque};
 
 type State = Option<Execution>;
 
 fn approval(id: &str) -> ApprovalId {
     ApprovalId::new(id).unwrap()
+}
+
+fn message(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
 }
 
 fn offer(seals_input: bool, seals_output: bool) -> Input {
@@ -74,6 +78,15 @@ fn inputs() -> Vec<Input> {
         Input::StopFailed,
         Input::Recover,
     ];
+    for id in ["a", "b"] {
+        all.push(Input::Say(message(id)));
+        for accepted in [true, false] {
+            all.push(Input::MessageDecided {
+                message: message(id),
+                accepted,
+            });
+        }
+    }
     for id in ["a", "b", "c"] {
         all.push(Input::ApprovalRequested(approval(id)));
         for verdict in [Verdict::Allow, deny()] {
@@ -153,7 +166,11 @@ fn rank(state: &State) -> u8 {
 
 fn is_host_message(input: &Input) -> bool {
     match input {
-        Input::Offer(_) | Input::Cancel | Input::Steer { .. } | Input::HostDecided { .. } => true,
+        Input::Offer(_)
+        | Input::Cancel
+        | Input::Steer { .. }
+        | Input::HostDecided { .. }
+        | Input::MessageDecided { .. } => true,
         Input::ClaimAccepted
         | Input::ClaimRefused { .. }
         | Input::ReportAnswered
@@ -163,6 +180,7 @@ fn is_host_message(input: &Input) -> bool {
         | Input::Unopenable(_)
         | Input::Unsealable
         | Input::WorkerStarted
+        | Input::Say(_)
         | Input::Completed { .. }
         | Input::WorkerStopped
         | Input::StopFailed
@@ -370,6 +388,54 @@ fn a_report_is_fixed_once_and_sent_unchanged() {
             }
         }
     }
+}
+
+#[test]
+fn what_the_agent_said_is_sent_until_the_host_decides_and_a_completion_needs_its_consent() {
+    let mut decided = HashSet::new();
+    for edge in edges() {
+        let said = |effect: &Effect| match effect {
+            Effect::Send(Message::Say(message)) => Some(message.clone()),
+            _ => None,
+        };
+        let effects = effects(&edge.decision);
+        let sent: Vec<_> = effects.iter().filter_map(said).collect();
+        // Only the first message is ever sent, and before the report.
+        assert!(sent.len() <= 1);
+        if let Some(sent) = sent.first() {
+            let open = decide(
+                edge.after.as_ref(),
+                Input::MessageDecided {
+                    message: sent.clone(),
+                    accepted: true,
+                },
+            );
+            assert!(matches!(open, Decision::Commit { .. }), "it was decided");
+            let settle = |e: &Effect| matches!(e, Effect::Send(Message::Settle { .. }));
+            let last = effects.iter().position(settle);
+            assert!(last.is_none_or(|last| said(&effects[last - 1]).is_some()));
+        }
+        match &edge.input {
+            Input::Say(message) => {
+                let is_new = matches!(edge.decision, Decision::Commit { .. });
+                assert_eq!(sent, Vec::from_iter(is_new.then(|| message.clone())));
+            }
+            Input::Recover | Input::ReportTooEarly => {}
+            input => assert!(sent.is_empty(), "{input:?}"),
+        }
+        if let (Input::MessageDecided { accepted, .. }, Decision::Commit { next, .. }) =
+            (&edge.input, &edge.decision)
+            && matches!(next.phase(), Phase::Running { .. })
+        {
+            let result = Digest::new("sha256:a").unwrap();
+            let completed = decide(Some(next), Input::Completed { result });
+            assert_eq!(matches!(completed, Decision::Commit { .. }), *accepted);
+            let recovered = decide(Some(next), Input::Recover);
+            assert!(self::effects(&recovered).iter().all(|e| said(e).is_none()));
+            decided.insert(*accepted);
+        }
+    }
+    assert_eq!(decided.len(), 2);
 }
 
 #[test]
@@ -626,6 +692,19 @@ fn the_journal_format_is_fixed() {
             result: Digest::new("sha256:a").unwrap(),
         },
         r#"{"phase":"ending","executor":"codex","report":{"kind":"completed","result":"sha256:a"},"sealed":false,"open":"worker_and_answer"}"#,
+    );
+    let state = step(
+        &running,
+        Input::Say(message("a")),
+        r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]},"said":{"message":"a","accepted":null}"#,
+    );
+    step(
+        &state,
+        Input::MessageDecided {
+            message: message("a"),
+            accepted: true,
+        },
+        r#"{"phase":"running","runner":{"executor":"codex","steer":true},"approvals":[]},"said":{"message":"a","accepted":true}"#,
     );
     let waiting = step(
         &running,

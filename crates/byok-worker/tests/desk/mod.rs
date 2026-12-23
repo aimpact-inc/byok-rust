@@ -106,6 +106,7 @@ impl Admission for Admit {
             time_limit: None,
             result: None,
             tools: None,
+            message: None,
         })
     }
 }

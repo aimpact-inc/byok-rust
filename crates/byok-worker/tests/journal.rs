@@ -95,6 +95,7 @@ impl Admission for World {
             time_limit: None,
             result: None,
             tools: None,
+            message: None,
         })
     }
 }
