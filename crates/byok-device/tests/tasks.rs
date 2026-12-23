@@ -16,8 +16,8 @@ use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -42,6 +42,8 @@ use tokio::time::{Instant, sleep, timeout};
 const ASK: &str = "ask";
 /// The begin of a prompt whose rest the agent submits as its result.
 const SUBMIT: &str = "submit ";
+/// The provider key of every task. JSON writes it in another way.
+const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
@@ -112,6 +114,7 @@ impl Control for Playing {
         }
         *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
+            let result = &result.replace("<address>", &self.servers[0].url);
             let call = ToolCall {
                 name: SubmitResult::NAME.into(),
                 arguments: result.into(),
@@ -192,9 +195,12 @@ impl Admission for Admit {
                 retryable: true,
             }));
         }
+        let mut launch = place.launch(BTreeMap::new());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch.resume = assignment.resume;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
-            launch: place.launch(BTreeMap::new()),
+            launch,
             host_approves: prompt == ASK || prompt.starts_with(SUBMIT),
             prompt,
             time_limit: assignment.time_limit,
@@ -234,6 +240,10 @@ struct Host {
 
 impl Host {
     fn send(&self, name: &str, payload: &Value) {
+        self.send_for("task-1", name, payload);
+    }
+
+    fn send_for(&self, task: &str, name: &str, payload: &Value) {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
@@ -245,7 +255,7 @@ impl Host {
             "payload": payload,
         });
         if name.starts_with("task.") {
-            message["task_id"] = json!("task-1");
+            message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
         self.changed.notify_one();
@@ -389,6 +399,8 @@ impl Device {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
+                provider_key: true,
+                resume: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -507,7 +519,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
-            "steer": true, "resume": false, "approvalInteractive": false,
+            "steer": true, "resume": true, "approvalInteractive": false,
             "images": false, "mcpToolsets": false,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
@@ -766,7 +778,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "egressPolicy": policy, "messageEgress": message }),
             missing,
         ),
-        (json!({ "coordinator": true }), "coordinator_unsupported"),
         (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
         (
             json!({ "agentMemoryCommit": "on-success" }),
@@ -827,13 +838,22 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
 /// but nobody asks it about this one.
 #[tokio::test]
 async fn a_task_returns_the_document_that_its_offer_asks_for() {
-    for (result, is_right) in [(r#"{"done":true}"#, true), (r#"{"done":7}"#, false)] {
+    for (result, is_right) in [
+        (r#"{"done":true}"#, true),
+        (r#"{"done":7}"#, false),
+        (r#"{"done":true,"note":"it is \u0073k-\"1"}"#, false),
+        (r#"{"done":true,"note":"GET <address>"}"#, false),
+    ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
+        offer["session"] = json!({ "mode": "fresh" });
+        offer["egressPolicy"] = policy();
         offer["terminalProjection"] = json!({
             "mode": "result-document", "contract": "c",
             "schema": {
-                "type": "object", "properties": { "done": { "type": "boolean" } },
+                "type": "object", "properties": {
+                    "done": { "type": "boolean" }, "note": { "type": "string" },
+                },
                 "required": ["done"], "additionalProperties": false,
             },
         });
@@ -855,6 +875,53 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
             "{names:?}"
         );
     }
+}
+
+/// The home of the agent is free after each refusal, or the next offer would hear that it is busy.
+#[tokio::test(start_paused = true)]
+async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
+    let document =
+        |schema: Value| json!({ "mode": "result-document", "contract": "c", "schema": schema });
+    let (any, other) = (
+        document(json!({ "type": "object" })),
+        document(json!({ "type": "object", "properties": { "a": { "type": "string" } } })),
+    );
+    let none = json!({ "mode": "none" });
+    let (fresh, resume) = (
+        json!({ "mode": "fresh" }),
+        json!({ "mode": "resume", "sessionRef": "session-1" }),
+    );
+    let device = Device::start(vec![end()]).await;
+    let (mut completed, mut declined) = (0, 0);
+    for (number, (session, projection, goes_on)) in [
+        (&fresh, &any, true),
+        (&resume, &any, true),
+        (&resume, &other, false),
+        (&resume, &none, false),
+        (&fresh, &other, true),
+        (&resume, &other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut offer = offer("go");
+        offer["session"] = session.clone();
+        offer["egressPolicy"] = policy();
+        offer["terminalProjection"] = projection.clone();
+        let task = format!("task-{number}");
+        device.host.send_for(&task, "task.offer", &offer);
+        if goes_on {
+            completed += 1;
+            device.host.until("task.complete", completed).await;
+        } else {
+            declined += 1;
+            let decline = device.host.until("task.decline", declined).await;
+            let decline = decline.last().unwrap();
+            assert_eq!(decline["code"], "reader_session_unavailable", "{number}");
+            assert_eq!(decline["retryable"], false);
+        }
+    }
+    assert_eq!(device.host.received("task.claim").len(), completed);
 }
 
 #[tokio::test(start_paused = true)]

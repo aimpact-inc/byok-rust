@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod admission;
+mod assertions;
 mod connection;
 mod device;
 mod host;
@@ -12,7 +13,7 @@ mod ts;
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Client, HttpError, Request};
 use byok_device::identity::{
-    Identity, IdentityError, Settings, Stored, StoredPairing, forget, stored,
+    Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
 };
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
@@ -473,17 +474,20 @@ async fn a_token_is_renewed_before_it_expires_and_after_a_refusal() {
 }
 
 fn sign(identity: &Identity) -> Result<(), IdentityError> {
-    let claims = DeviceAssertionClaims {
-        version: 1,
-        issuer: "issuer".to_owned(),
-        product_id: host::PRODUCT.to_owned(),
-        device_id: device_id(identity),
-        audience: "audience".to_owned(),
-        jti: "a".repeat(22),
-        issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
-        expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+    let claims = |pairing: &StoredPairing| {
+        Valid::new(DeviceAssertionClaims {
+            version: 1,
+            issuer: pairing.origin.clone(),
+            product_id: pairing.product_id.clone(),
+            device_id: pairing.installation.device_id.as_str().to_owned(),
+            audience: "audience".to_owned(),
+            jti: "a".repeat(22),
+            issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
+            expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+        })
+        .map_err(IdentityError::from)
     };
-    identity.sign(Valid::new(claims).unwrap()).map(|_| ())
+    identity.sign(claims).map(|_| ())
 }
 
 #[tokio::test]
@@ -675,8 +679,10 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    assert!(!forget(&device.lock(), &device::Nothing).unwrap());
-    assert!(forget(&device.lock(), &device.secrets()).unwrap());
-    assert!(!forget(&device.lock(), &device.secrets()).unwrap());
+    let secrets = device.secrets();
+    let forgotten = |secrets: &dyn Secrets| forget(&device.lock(), secrets).unwrap();
+    assert_eq!(forgotten(&device::Nothing), None);
+    assert_eq!(forgotten(&secrets), Some(nothing.clone()));
+    assert_eq!(forgotten(&secrets), None);
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

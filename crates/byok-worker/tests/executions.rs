@@ -12,9 +12,8 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
@@ -204,6 +203,7 @@ impl Workspaces for Seams {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
                 file_scope: None,
+                read_only: false,
             },
             prompt: prompt.into(),
             host_approves: false,
@@ -324,7 +324,7 @@ impl Outbox for Seams {
                 Report::Cancelled => "cancelled",
                 Report::Interrupted => "interrupted",
                 Report::Failed { .. } => "failed",
-                Report::Completed { .. } => "completed",
+                Report::Completed => "completed",
                 Report::Declined { .. } => "declined",
             });
         }

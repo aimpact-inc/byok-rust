@@ -37,6 +37,8 @@ pub struct Descriptor {
     pub instructions: bool,
     /// The runtime keeps its file tools inside [`Launch::file_scope`].
     pub file_scope: bool,
+    /// The runtime can keep its agent from every change, see [`Launch::read_only`].
+    pub read_only: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -82,6 +84,11 @@ pub struct Launch {
     /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
     /// is named.
     pub file_scope: Option<Vec<FileRoot>>,
+    /// The agent only reads and coordinates. It cannot change a file or run a command that does, and it
+    /// gets no MCP server of its user, because nobody here knows what those do. It can call every tool
+    /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
+    /// not look. A launch that resumes a session names the same value.
+    pub read_only: bool,
 }
 
 /// A directory that a task may use, with everything below it.
@@ -464,6 +471,7 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             "instructions",
         ),
         (launch.file_scope.is_some(), can.file_scope, "file_scope"),
+        (launch.read_only, can.read_only, "read_only"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),

@@ -22,6 +22,7 @@ fn launch() -> Launch {
         mcp_servers: Vec::new(),
         tool_gate: None,
         file_scope: None,
+        read_only: false,
     }
 }
 
@@ -52,7 +53,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 9] = [
+    let cases: [(&str, Launch); 10] = [
         (
             "resume",
             Launch {
@@ -96,6 +97,13 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             },
         ),
         ("file_scope", with_file_scope(None)),
+        (
+            "read_only",
+            Launch {
+                read_only: true,
+                ..launch()
+            },
+        ),
         ("provider", with_provider(None)),
         (
             "subscription",
@@ -135,6 +143,7 @@ async fn a_file_scope_needs_a_tool_gate() {
         tool_gate: true,
         file_scope: true,
         usage_per_request: false,
+        read_only: false,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
     let gated = with_file_scope(Some(Arc::new(DenyAll)));

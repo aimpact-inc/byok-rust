@@ -72,6 +72,12 @@ pub trait Tools: Send + Sync {
         false
     }
 
+    /// Whether an agent that only reads gets this tool, although its definition does not say that it
+    /// only reads. For what changes nothing outside of the task.
+    fn is_for_read_only(&self, _tool: &str) -> bool {
+        false
+    }
+
     /// A call has arrived, or a request that nobody can read and that may be one. It can still be
     /// refused before it runs.
     fn attempted(&self) {}
@@ -183,29 +189,29 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session.
+    /// Opens a server for one session. An agent that only reads neither sees nor calls a tool that
+    /// changes something. This is the one place that decides it, because the agents do not agree about
+    /// the hints of a tool. `read_only` is that of the launch, see [`byok_runtime::Launch::read_only`].
     ///
-    /// `began_with` is the [`Serving::digest`] of the first launch of the session, and `None` only
-    /// for a new one. With other tools, or other words about them, the session cannot go on: its whole
-    /// history would cost the full price again.
+    /// The caller compares [`Serving::digest`] with that of the first launch before it resumes a
+    /// session.
     pub fn serve(
         &self,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
-        began_with: Option<&Digest>,
+        read_only: bool,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let listed = tools.listed();
+        let mut listed = tools.listed();
+        if read_only {
+            listed = listed.for_read_only(|tool| tools.is_for_read_only(tool))?;
+        }
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
             server: name,
             digest,
             ..
         } = listed;
-        if began_with.is_some_and(|first| *first != digest) {
-            let reason = format!("the tools of {name} or their definitions have changed");
-            return Err(OpenError::NotResumable(reason));
-        }
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| OpenError::Failed(error.to_string()))?;
         let secret = URL_SAFE_NO_PAD.encode(secret);
@@ -250,13 +256,17 @@ impl Drop for Serving {
 }
 
 impl Serving {
+    /// What the address has that nobody else may know.
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
+    }
+
     /// For [`byok_runtime::Launch::mcp_servers`].
     pub fn address(&self) -> &McpServer {
         &self.address
     }
 
-    /// Of everything that the model reads about the tools. Keep it with the session, for
-    /// [`Gateway::serve`].
+    /// Of everything that the model reads about the tools. Keep it with the session, for a later launch.
     pub fn digest(&self) -> &Digest {
         &self.digest
     }

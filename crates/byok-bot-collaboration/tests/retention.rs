@@ -4,6 +4,7 @@
 
 #[path = "../../byok-store/tests/contract/register.rs"]
 mod register;
+mod support;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{Bots, Call, Error, Intent, Request, Start, Started};
@@ -42,7 +43,7 @@ async fn open(path: &Path) -> (Arc<SqliteStore>, Bots) {
     let store = Arc::new(SqliteStore::open(path).unwrap());
     testing::relax(&store);
     register::register(&*store, &tenant(), &device()).await;
-    let bots = Bots::new(store.clone());
+    let bots = support::bots(store.clone());
     let create = Intent::CreateBot {
         bot: BotId::new("bot").unwrap(),
         main: main_thread(),
@@ -58,8 +59,7 @@ async fn request(bots: &Bots, key: &str, intent: Intent, now: u64) -> Result<Rep
             key: key.into(),
             digest: key.into(),
         }),
-        basis: Vec::new(),
-        intent,
+        ..Call::of_host(intent)
     };
     bots.execute(&tenant(), &call, now).await
 }
@@ -72,6 +72,7 @@ fn send(new: &str) -> Intent {
         message: Message {
             id: new.into(),
             text: new.into(),
+            quoted: Vec::new(),
             images: Vec::new(),
             received_at: 0,
         },
@@ -107,9 +108,15 @@ async fn work(bots: &Bots) {
         limits: Limits::DEFAULT,
         wait: WEEK,
         basis: Vec::new(),
+        beside: Vec::new(),
     };
     let started = bots
-        .start(&tenant(), &start, &|_| "request".into(), 0)
+        .start(
+            &tenant(),
+            &start,
+            &|_| Ok(support::offer("request", "model", "policy")),
+            0,
+        )
         .await;
     assert_eq!(started.unwrap(), Started::Run);
 }
@@ -230,7 +237,7 @@ async fn a_kill_at_any_write_of_a_clean_up_loses_nothing_that_was_not_due() {
     if let Some(point) = testing::point() {
         let store = SqliteStore::open(Path::new(FILE)).unwrap();
         testing::stop_at_write(&store, point);
-        return clean(&Bots::new(Arc::new(store)), Keep::DEFAULT, NOW).await;
+        return clean(&support::bots(Arc::new(store)), Keep::DEFAULT, NOW).await;
     }
     let prepared = TempDir::new().unwrap();
     let path = prepared.path().join(FILE);
@@ -247,7 +254,7 @@ async fn a_kill_at_any_write_of_a_clean_up_loses_nothing_that_was_not_due() {
         dir
     };
     let again = async |path: &Path| {
-        let bots = Bots::new(Arc::new(SqliteStore::open(path).unwrap()));
+        let bots = support::bots(Arc::new(SqliteStore::open(path).unwrap()));
         clean(&bots, Keep::DEFAULT, NOW).await;
     };
     let whole = copy();
@@ -285,7 +292,7 @@ async fn costs(count: usize) -> [Work; 2] {
     past(&bots, count).await;
     drop((store, bots));
     let meter = Meter::new(SqliteStore::open(&path).unwrap());
-    let bots = Bots::new(Arc::new(meter.store().clone()));
+    let bots = support::bots(Arc::new(meter.store().clone()));
     let page = bots.clean(Keep::DEFAULT, 1 + WEEK, None, 5);
     let (page, cleaned) = meter.measure(page).await;
     assert!(cleaned.unwrap().next.is_some());

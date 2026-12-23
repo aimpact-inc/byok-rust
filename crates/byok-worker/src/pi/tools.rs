@@ -1,7 +1,7 @@
 //! The tools that pi gets: those of [`crate::tools`], and those of the MCP servers of the Host, over
 //! HTTP.
 
-use crate::tools::{Answer, Tools, definitions};
+use crate::tools::{Answer, Definition, Tools, definitions};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use byok_runtime::McpServer;
@@ -23,19 +23,29 @@ const ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
 /// The built-in tools come first. No name is in both, because those of the Host begin with `mcp__`.
 pub(super) struct PiTools {
+    /// Without the built-in tools that can change something.
+    pub(super) read_only: bool,
     pub(super) built_in: Tools,
     pub(super) host: HostTools,
 }
 
 impl PiTools {
+    fn definitions_of_built_in(&self) -> impl Iterator<Item = &'static Definition> {
+        let read_only = self.read_only;
+        let all = definitions().iter();
+        all.filter(move |tool| tool.reads_only || !read_only)
+    }
+
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        let built_in = definitions().iter().map(|tool| tool.name.as_str());
+        let built_in = self
+            .definitions_of_built_in()
+            .map(|tool| tool.name.as_str());
         built_in.chain(self.host.0.keys().map(String::as_str))
     }
 
     /// What the model reads about them, always in the same order.
     pub(super) fn definitions(&self) -> Value {
-        let built_in = definitions().iter().map(|tool| {
+        let built_in = self.definitions_of_built_in().map(|tool| {
             json!({"name": tool.name, "description": tool.description,
                 "inputSchema": tool.input_schema})
         });
@@ -57,7 +67,7 @@ impl PiTools {
         arguments: Value,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<Value, String> {
-        if definitions().iter().any(|tool| tool.name == name) {
+        if self.definitions_of_built_in().any(|tool| tool.name == name) {
             return Ok(result(self.built_in.call(name, arguments, cancelled).await));
         }
         tokio::select! {
