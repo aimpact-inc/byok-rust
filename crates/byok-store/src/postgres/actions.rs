@@ -2,6 +2,7 @@ use super::devices::to_tenant;
 use super::runs::put_rows;
 use super::{PostgresStore, Values, begin, commit, one, signed, to_body, unsigned};
 use crate::actions::{ActionChange, ActionStore, DueAction};
+use crate::adapter::check_action;
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
@@ -23,6 +24,7 @@ impl ActionStore for PostgresStore {
         tenant: &TenantId,
         change: ActionChange,
     ) -> Result<(), StoreError> {
+        check_action(&change)?;
         let ActionChange {
             key,
             expected,

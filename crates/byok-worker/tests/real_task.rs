@@ -204,7 +204,8 @@ async fn play(
     let mailbox = SqliteMailbox::open(&stage.path(&transport.mailbox_file())).unwrap();
     let journal = journal(stage);
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let blobs = Arc::new(transport.blobs());
+    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker(), Some(blobs)));
     let providers = Arc::new(Providers::open(&root, secrets(stage)).unwrap());
 
     let homes = root.recover().await;

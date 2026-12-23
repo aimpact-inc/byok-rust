@@ -486,6 +486,7 @@ fn sign(identity: &Identity) -> Result<(), IdentityError> {
             issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
             expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
         })
+        .map_err(IdentityError::from)
     };
     identity.sign(claims).map(|_| ())
 }
@@ -585,6 +586,7 @@ async fn no_secret_is_logged_or_shown() {
             token: Some(&token),
             body,
             deadline: Duration::from_secs(5),
+            idempotency_key: None,
             max_answer_bytes: 100,
         };
         let answer = client.send(&request).await.unwrap();

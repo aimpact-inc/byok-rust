@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_device::blobs::{BlobError, Upload};
 use byok_device::connection::Speaker;
 use byok_device::executions::{Declined, Executions, RESULT_NOT_SUBMITTED, Refusal, Work};
 use byok_device::gateway::SubmitResult;
@@ -19,7 +20,7 @@ use byok_runtime::{
     Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
-use byok_wire::v9::common::{ClientVersion, RuntimeUnavailableCause};
+use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse,
@@ -48,6 +49,7 @@ const ABSENT: &str = "absent";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
+const ADMISSION: Duration = Duration::from_millis(40);
 const HOLD: Duration = Duration::from_secs(50);
 const MOST_BATCH: usize = 100_000;
 
@@ -159,6 +161,7 @@ struct Admit(Agent);
 #[async_trait]
 impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
         let Instruction::Text(prompt) = assignment.instruction else {
             panic!("the instructions here are short")
@@ -349,6 +352,10 @@ struct Device {
 impl Device {
     /// An agent that plays `events`, connected with its Host.
     async fn start(events: Vec<Event>) -> Self {
+        Self::storing(events, None).await
+    }
+
+    async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
         let place = tempfile::tempdir().unwrap();
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -362,7 +369,7 @@ impl Device {
             client_version: Some(ClientVersion::new("1.2.3").unwrap()),
             ingress: watch::channel(Some(ingress)).1,
         };
-        let outbox = Arc::new(TaskOutbox::new(post, speaker));
+        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads));
         let homes = DeviceRoot::open(&path.join("root"))
             .unwrap()
             .recover()
@@ -476,6 +483,11 @@ async fn a_task_goes_from_its_offer_to_its_report() {
 
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
+        "capabilities": {
+            "steer": true, "resume": false, "approvalInteractive": false,
+            "images": false, "mcpToolsets": false,
+        },
+        "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
     assert_eq!(host.received("task.claim"), [claim]);
     let mut expected = json!({
@@ -533,7 +545,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
 
     let spilled = [
         (&events[3], "input", deep.len(), "nests"),
-        (&events[4], "output", long.len(), "long"),
+        (&events[4], "output", json!(long).to_string().len(), "long"),
         (&events[5], "input", deepest.len(), "nests"),
         (&events[6], "output", 3_000_000, "long"),
     ];
@@ -557,6 +569,86 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             .unwrap()
             .ends_with('t')
     );
+}
+
+/// Has each content after as many seconds as its first number says.
+#[derive(Default)]
+struct Shelf(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Upload for Shelf {
+    async fn upload(&self, content: Vec<u8>, content_type: &str) -> Result<BlobRef, BlobError> {
+        let content = String::from_utf8(content).unwrap();
+        let seconds = content.split('"').nth(1).unwrap().split(' ').next();
+        let seconds = seconds.unwrap().parse().unwrap();
+        sleep(Duration::from_secs(seconds)).await;
+        if seconds == 2 {
+            return Err(BlobError::Unavailable("full".into()));
+        }
+        let size = Count::new(content.len() as i64).unwrap();
+        self.0.lock().unwrap().push(content);
+        Ok(BlobRef {
+            blob_id: format!("blob-{seconds}"),
+            content_hash: ContentHash::new(format!("sha256:{:064}", seconds)).unwrap(),
+            size,
+            content_type: content_type.to_owned(),
+            url: None,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_value_of_a_tool_lies_at_the_host() {
+    let long = |seconds: u32| format!("{seconds} {}", "a".repeat(100_000));
+    let listed = json!([long(3)]).to_string();
+    let ended = |output: String| Event::ToolEnded {
+        call: "1".into(),
+        failed: false,
+        output: Some(ToolText::Whole(output)),
+    };
+    let events = vec![
+        ended(listed.clone()),
+        ended(long(1)),
+        ended(long(2)),
+        ended("short".into()),
+        ended(long(1000)),
+        say("Done."),
+        end(),
+    ];
+    let shelf = Arc::<Shelf>::default();
+    let device = Device::storing(events, Some(shelf.clone())).await;
+    device.host.send("task.offer", &offer(SLOW));
+    device.host.until("task.complete", 1).await;
+
+    let batches = device.host.received("task.progress");
+    let events = batches
+        .iter()
+        .flat_map(|batch| batch["events"].as_array().unwrap());
+    let events: Vec<_> = events.collect();
+    // The slow one holds back the others, and the order stays.
+    let blobs: Vec<_> = events
+        .iter()
+        .map(|event| &event["spill"]["blob"]["blobId"])
+        .collect();
+    let expected = [json!("blob-3"), json!("blob-1")];
+    assert_eq!(blobs[..2], expected.each_ref());
+    assert_eq!(events[0]["spill"]["totalBytes"], listed.len());
+    let contents = shelf.0.lock().unwrap().clone();
+    assert_eq!(contents, [json!(long(1)).to_string(), listed]);
+
+    let why = |event: &Value| {
+        event["spill"]["unstoredReason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(why(events[2]), "it could not be stored: full");
+    assert_eq!(events[3]["output"], "short");
+    // The report does not wait for it.
+    assert_eq!(why(events[4]), "it could not be stored: it took too long");
+    assert_eq!(events[5]["text"], "Done.");
+    assert_eq!(events[6], &json!({ "type": "turn_end" }));
+    assert_eq!(events.len(), 7);
 }
 
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).

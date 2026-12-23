@@ -282,6 +282,7 @@ impl Transport for HttpTransport {
                 token: None,
                 body: Some(&batch(&hello).encode()),
                 deadline: HELLO_DEADLINE,
+                idempotency_key: None,
                 max_answer_bytes: MOST_OUTCOME_BYTES,
             })
             .await?;
@@ -331,6 +332,7 @@ impl Transport for HttpTransport {
             token: None,
             body: None,
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_PAGE_BYTES,
         };
         let mut introduced = self.introduced().clone();
@@ -351,6 +353,7 @@ impl Transport for HttpTransport {
             token: None,
             body: Some(&request.encode()),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_OUTCOME_BYTES,
         };
         read(

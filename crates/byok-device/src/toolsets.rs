@@ -119,6 +119,12 @@ impl Toolsets {
             profile_revision: agent.profile_revision.as_str().to_owned(),
         };
         let assertions = self.assertions.for_task(task, agent);
+        let assertions = assertions.map_err(|error| Refusal {
+            reason: error.to_string(),
+            code: None,
+            cause: None,
+            retryable: true,
+        })?;
         let (holder, grant) = Grant::new();
         // The order of the offer says nothing, and a session must begin and go on with the same one.
         let ids: BTreeSet<_> = ids.iter().map(ToolsetId::as_str).collect();
@@ -221,6 +227,7 @@ impl HostTools {
         let request = Request {
             path: &self.toolset.path,
             token: None,
+            idempotency_key: None,
             body: Some(&body),
             deadline: DEADLINE,
             max_answer_bytes: MOST_ANSWER_BYTES,

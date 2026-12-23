@@ -20,8 +20,9 @@ use byok_kernel::device::{
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, Evidence, FailureClass, Launch, OpenError, ProviderKey, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
+    ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
@@ -36,7 +37,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
 /// find its execution, or its work is done twice.
@@ -95,6 +96,16 @@ impl fmt::Debug for Work {
     }
 }
 
+/// What a claim can say of its admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub runtime: Descriptor,
+    /// See [`Work::host_approves`].
+    pub host_approves: bool,
+    /// From the start of the admission to its end, with the wait for the home of the agent.
+    pub took: Duration,
+}
+
 /// Why this device does not run an offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Declined {
@@ -118,6 +129,14 @@ pub enum Unsealable {
     #[error("the report is too long")]
     TooLong,
 }
+
+/// An execution whose events have more bytes than this fails. Somebody pays for an agent that never
+/// stops talking, and the device holds all of its text until the end. The same as in the TypeScript
+/// SDK (`task-runner/constants.ts:10`).
+pub const MOST_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// No more than this of a tool value counts, because the Host sees no more of it.
+const MOST_COUNTED_BYTES: usize = 64 * 1024;
 
 /// The reason of the failure that takes the place of an [`Unsealable::Report`].
 pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
@@ -194,6 +213,9 @@ pub enum Outgoing {
         offer: String,
         /// The stored bytes of a [`Message::Settle`].
         report: Option<String>,
+        /// With a [`Message::Claim`], unless it goes out again after the start of the work or of
+        /// the device.
+        admitted: Option<Admitted>,
     },
     /// What the agent does. The first one can come before the [`Message::Start`], and the last one
     /// after the report. It may be lost.
@@ -389,8 +411,8 @@ struct Given {
     content: String,
     /// With [`Input::Steer`].
     steer: Option<Steer>,
-    /// With [`Input::Admitted`].
-    work: Option<Work>,
+    /// With [`Input::Admitted`], and how long that took.
+    work: Option<(Work, Duration)>,
     /// With an [`Input::Fail`] of the admission.
     refusal: Option<Refusal>,
     /// Dropped when the message has to come again.
@@ -634,7 +656,7 @@ struct Task {
     /// What the journal holds.
     entry: Option<Entry>,
     /// Between the admission and the start.
-    work: Option<Work>,
+    work: Option<(Work, Duration)>,
     /// Between the start and the proof that it ended.
     worker: Option<Worker>,
 }
@@ -719,15 +741,25 @@ impl Task {
                         Message::Settle { .. } => stored.report.clone(),
                         Message::Claim { .. } | Message::Start => None,
                     };
+                    let admitted = match &message {
+                        Message::Claim { .. } => self.work.as_ref(),
+                        Message::Settle { .. } | Message::Start => None,
+                    };
+                    let admitted = admitted.map(|(work, took)| Admitted {
+                        runtime: work.runtime.descriptor().clone(),
+                        host_approves: work.host_approves,
+                        took: *took,
+                    });
                     let outgoing = Outgoing::Execution {
                         message,
                         offer: stored.offer.clone(),
                         report,
+                        admitted,
                     };
                     shared.outbox.send(&at.attempt, outgoing);
                 }
                 Effect::StartWorker => {
-                    let Some(mut work) = self.work.take() else {
+                    let Some((mut work, _)) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(&work);
@@ -882,6 +914,7 @@ impl Task {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
+    let start = Instant::now();
     let admitted = match at.shared.workspaces.admit(&offer, &content).await {
         // An error releases what the admission holds, because it ends the execution.
         Ok(work) => at.shared.same_tools(&work).await.map(|()| work),
@@ -895,7 +928,7 @@ async fn admit(at: At, offer: Offer, content: String) {
                 steer: runtime.steer,
             };
             Given {
-                work: Some(work),
+                work: Some((work, start.elapsed())),
                 ..Input::Admitted(runner).into()
             }
         }
@@ -1010,10 +1043,17 @@ async fn run_worker(
     }
     at.spawn(steer_in_order(at.clone(), control, steers));
 
+    let mut output = 0;
     let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
         };
+        output += weight(&event);
+        if output > MOST_OUTPUT_BYTES {
+            let reason =
+                format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
+            return at.give(fail(reason, false));
+        }
         match &event {
             Event::Text { delta } => {
                 let mut turn = lock(&turn);
@@ -1099,6 +1139,27 @@ async fn run_worker(
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
     });
+}
+
+/// About as many bytes as the Host gets for the event.
+fn weight(event: &Event) -> usize {
+    /// For the names of its fields.
+    const AROUND: usize = 64;
+    let tool = |text: &Option<ToolText>| {
+        let bytes = match text {
+            Some(ToolText::Whole(text)) => text.len(),
+            Some(ToolText::Cut { head, tail, .. }) => head.len() + tail.len(),
+            None => 0,
+        };
+        bytes.min(MOST_COUNTED_BYTES)
+    };
+    AROUND
+        + match event {
+            Event::Text { delta } => delta.len(),
+            Event::ToolStarted { input, .. } => tool(input),
+            Event::ToolEnded { output, .. } => tool(output),
+            Event::Usage { .. } | Event::TurnEnded(_) => 0,
+        }
 }
 
 /// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
