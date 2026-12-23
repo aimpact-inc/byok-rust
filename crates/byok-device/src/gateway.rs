@@ -43,6 +43,9 @@ pub struct Definition {
     pub input_schema: Box<RawValue>,
     /// Agents may run such a tool side by side with others.
     pub only_reads: bool,
+    /// It destroys nothing, and it reaches nothing outside this device and its product. When the user of
+    /// Codex wants to be asked, Codex refuses a tool that neither says this nor only reads.
+    pub is_harmless: bool,
 }
 
 /// The tools of one MCP server. A device or a product implements it.

@@ -16,13 +16,15 @@ mod gateway_stage;
 mod real;
 mod stage;
 
-use byok_device::gateway::{Gateway, Limits};
+use byok_device::gateway::{Gateway, Limits, SubmitResult};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open, probe,
 };
+use byok_wire::v9::ResultSchema;
+use byok_wire::v9::json::Json;
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
@@ -146,6 +148,7 @@ tests! {
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
     calls_a_tool_of_the_gateway_while_it_has_the_grant
+    submits_a_result
     remembers_after_a_resume
     keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
@@ -251,6 +254,26 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
         let received = rig.model.received();
         assert!(!received.iter().any(|request| request.contains(secret)));
     }
+}
+
+/// Codex too, whose user wants to be asked about every tool that can do harm.
+async fn submits_a_result(rig: Rig) {
+    let mut launch = rig.launch();
+    let config = rig.stage.path("home/.codex/config.toml");
+    if let Ok(text) = fs::read_to_string(&config) {
+        fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+    }
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
+    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
+    let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
+    launch.mcp_servers = vec![serving.address().clone()];
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    let answer = "the outcome is accepted";
+    assert!(text(&events).contains(answer), "{events:?}");
+    session.control.close().await.unwrap();
 }
 
 async fn remembers_after_a_resume(rig: Rig) {
