@@ -8,7 +8,9 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Work, Workspaces};
+use byok_device::executions::{
+    Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+};
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
@@ -59,6 +61,7 @@ fn tenant() -> TenantId {
 fn note(stage: &Stage, file: &str, line: &str) {
     let path = stage.path(file);
     let mut file = OpenOptions::new().create(true).append(true).open(path);
+    // In one write: a kill between the line and its end would join it to the next one.
     let line = format!("{line}\n");
     file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
 }
@@ -146,10 +149,15 @@ impl Workspaces for Checked {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        _offer: &str,
+        turn: Option<&Turn>,
+    ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        format!("{now} {:?} {text:?}", execution.report().unwrap())
+        Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
