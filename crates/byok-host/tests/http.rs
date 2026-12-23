@@ -760,7 +760,11 @@ async fn no_secret_is_stored_or_printed() {
     let printed = printed + &failures;
     let mut files = Vec::new();
     for file in std::fs::read_dir(host.dir.path()).unwrap() {
-        files.extend(std::fs::read(file.unwrap().path()).unwrap());
+        let path = file.unwrap().path();
+        // The directory of the blobs is empty here.
+        if path.is_file() {
+            files.extend(std::fs::read(path).unwrap());
+        }
     }
     for secret in [&issued.code, &device.token] {
         assert!(!printed.contains(secret.as_str()));

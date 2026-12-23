@@ -5,26 +5,35 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{
-    Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
+    AddressKey, Answer, App, Environment, Failure, IssuedCode, Login, Owner, Results, Settings,
+    SubmitError,
 };
 use byok_kernel::attempt::Outcome;
 use byok_kernel::run::{Phase, Retry};
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
-use byok_store::SqliteStore;
+use byok_store::blobs::Limits;
+use byok_store::{Applied, FileBlobs, SqliteStore};
+use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode, header};
+use http_body::Body as _;
 use serde_json::{Value, json};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use tempfile::TempDir;
 
 pub const PRODUCT: &str = "product";
 pub const START: u64 = 1_800_000_000_000;
 /// How long a run may wait for its claim.
 const WAIT: u64 = 24 * 60 * 60_000;
+pub const BLOBS: Limits = Limits {
+    blob: 1024 * 1024,
+    tenant: 3 * 1024 * 1024,
+};
 const FILE: &str = "byok.sqlite";
 
 pub type Later = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -125,22 +134,39 @@ pub fn run_id(id: &str) -> RunId {
     RunId::new(id).unwrap()
 }
 
-pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
-    let offer = offer_payload("agent").to_string();
-    let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, &offer).unwrap() else {
+pub fn offer(payload: &Value) -> Offer {
+    let payload = Payload::decode(MessageType::TaskOffer, &payload.to_string());
+    let Payload::TaskOffer(offer) = payload.unwrap() else {
         unreachable!()
     };
+    *offer
+}
+
+pub async fn submit(app: &App, owner: &str, run: &str, installation: &str, retry: Retry) {
+    let payload = offer_payload("agent");
+    submit_offer(app, owner, run, installation, &payload, retry)
+        .await
+        .unwrap();
+}
+
+pub async fn submit_offer(
+    app: &App,
+    owner: &str,
+    run: &str,
+    installation: &str,
+    payload: &Value,
+    retry: Retry,
+) -> Result<Applied, SubmitError> {
     let installation = InstallationId::new(installation).unwrap();
     app.submit(
         &tenant(owner),
         run_id(run),
         installation,
-        *offer,
+        offer(payload),
         WAIT,
         retry,
     )
     .await
-    .unwrap();
 }
 
 pub struct Host {
@@ -197,6 +223,8 @@ impl Host {
         let app = App {
             store: Arc::new(SqliteStore::open(&dir.path().join(FILE)).unwrap()),
             results: contents.clone(),
+            blobs: Arc::new(FileBlobs::open(&dir.path().join("blobs"), BLOBS).unwrap()),
+            address_key: AddressKey::new([7; 32]),
             login: Arc::new(Sessions),
             environment,
             settings,
@@ -299,8 +327,15 @@ impl Host {
 }
 
 pub fn text(answer: Response<Answer>) -> (StatusCode, String) {
-    let (parts, body) = answer.into_parts();
-    let body = String::from_utf8(body.into_bytes().to_vec()).unwrap();
+    let (parts, mut body) = answer.into_parts();
+    // JSON comes at once and in one piece.
+    let frame = Pin::new(&mut body).poll_frame(&mut Context::from_waker(Waker::noop()));
+    let body = match frame {
+        Poll::Ready(Some(frame)) => frame.unwrap().into_data().unwrap().to_vec(),
+        Poll::Ready(None) => Vec::new(),
+        Poll::Pending => panic!("not JSON"),
+    };
+    let body = String::from_utf8(body).unwrap();
     (parts.status, body)
 }
 
