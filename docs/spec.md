@@ -33,7 +33,7 @@
 | I4 | 状态和它产生的消息一起提交，或者都不提交 | store，已测 |
 | I5 | 一个租户读不到、也改不了另一个租户的 Attempt | store，已测；从主体取租户在 M3 |
 | I6 | 设备只在持久提交之后才确认收到 | M2 |
-| I7 | 设备重启后，可能已经开始的执行不会再次开始 | M2 |
+| I7 | 设备重启后，可能已经开始的执行不会再次开始 | 内核和本地账本，已测 |
 | I8 | 确认进程树已经全部结束，才释放 workspace | `byok-platform`：Windows 由内核的 Job 保证整棵树结束。Linux 和 macOS 只保证观察到过或仍有关联的进程已结束：macOS 上瞬间脱离的守护进程，以及 owner 和它的上级都被强杀前最后一次记录之后脱离的进程，可能漏掉。其余情况（`hidepid`、系统服务）见 `process_tree` 的模块文档 |
 | I9 | provider key 不进环境变量、命令行、文件、日志和协议消息 | 设备到 worker 的管道，已测；worker 到 Codex 走它的标准输入，已测；worker 发给设备的文字里，key 换成 `[redacted]`，已测；Claude Code 只能从环境变量拿 key，所以不接受 byok 的 key，用自己的登录；pi-runtime 在 M1-4 |
 | I10 | 加密任务失败就是失败，不退回明文 | M2 |

@@ -277,9 +277,12 @@ name = "byok-device"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "byok-kernel",
  "byok-platform",
  "byok-runtime",
+ "byok-store",
  "byok-wire",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -362,8 +365,10 @@ dependencies = [
  "byok-kernel",
  "byok-platform",
  "byok-runtime",
+ "byok-store",
  "byok-worker",
  "oar",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
