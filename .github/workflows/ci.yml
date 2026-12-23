@@ -9,7 +9,7 @@ on:
         description: The only job to run
         type: choice
         default: all
-        options: [all, check, secret-service, lint-windows, platform, interop, agents, pi]
+        options: [all, check, secret-service, service, postgres, lint-windows, platform, interop, agents, pi]
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.job }}
@@ -34,7 +34,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo xtask arch
       - name: Check the exported rules without Rust
         run: node crates/byok-kernel/rules/check.mjs
@@ -62,6 +62,58 @@ jobs:
           sudo apt-get install --yes --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
           dpkg-query --show dbus-daemon gnome-keyring libsecret-tools
       - run: cargo test --package byok-platform --test key_store --locked -- --include-ignored
+
+  # systemd runs the real program as a service of the user of this machine, which ends with the job.
+  service:
+    if: contains(fromJSON('["all", "service"]'), inputs.job)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Start the systemd of the user
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - run: cargo build --package byok-worker --locked
+      - run: cargo test --package byok-cli --test service --locked -- --ignored
+
+  # The coordinator on Postgres, with the oldest version that this checks and the newest.
+  postgres:
+    if: contains(fromJSON('["all", "postgres"]'), inputs.job)
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [16, 18]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BYOK_POSTGRES_URL: postgresql://postgres@127.0.0.1:5432/postgres
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --package byok-store --test postgres --locked -- --ignored
+      - run: cargo test --package byok-host --test two_hosts --locked -- --ignored
 
   # The check job covers Linux. Windows compiles other code, so it lints that too. A branch that touches
   # such code can run this job alone, see the input above.
@@ -146,7 +198,8 @@ jobs:
           echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
-      - run: cargo test --package byok-worker --test byok --locked -- --ignored
+      - if: runner.os == 'Linux'
+        run: cargo test --package byok-worker --test real_task --locked -- --ignored
 
   # The same for pi-runtime, which has no release yet, so this builds one commit of it.
   # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
@@ -180,4 +233,24 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
-      - run: cargo test --package byok-worker --test byok --locked -- --ignored
+      - if: runner.os == 'Linux'
+        run: cargo test --package byok-worker --test real_task --locked -- --ignored
+      # M2-6 of docs/plan.md: `byok run` needs no Node. npm only fetches the program of Codex here, whose
+      # digest is in the lock file, and it stays outside. The container has the C library of the runner
+      # and no network but its own loopback.
+      - name: Run a task of Codex and one of pi-runtime on a machine without Node
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --prefix .github/agents
+          package="$PWD/.github/agents/node_modules/@openai/codex-linux-x64"
+          codex=$(find "$package" -type f -name codex -perm -u+x)
+          check=$(cargo test --package byok-worker --test real_task --locked --no-run --message-format json |
+            jq --raw-output 'select(.executable and .target.name == "real_task") | .executable')
+          docker run --rm --init --network none \
+            --volume "$PWD/target:$PWD/target:ro" --volume "$package:$package:ro" --volume "$BYOK_TEST_PI:$BYOK_TEST_PI:ro" \
+            --env "BYOK_TEST_CODEX=$codex" --env BYOK_TEST_PI \
+            ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 sh -euc '
+              if command -v node || command -v npm; then exit 1; fi
+              "$0" --ignored codex::a_task_comes_back
+              "$0" --ignored pi::a_task_comes_back
+            ' "$check"

@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../byok-kernel/tests/coordinator/mod.rs"]
+mod coordinator;
 mod stage;
 
 use async_trait::async_trait;
@@ -14,9 +16,9 @@ use byok_device::executions::{
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
-use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
-use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
+use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
+use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
+use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
 use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
@@ -295,7 +297,7 @@ impl Device {
                         note(&self.world.stage, "reports", &report.unwrap());
                     }
                 }
-                let command = message.clone().command(installation());
+                let command = coordinator::command(message.clone(), installation());
                 let answer = execute(&self.store, &tenant(), &attempt(), command).await;
                 assert!(matches!(
                     answer,
@@ -386,6 +388,14 @@ impl Journal for Stopping {
     async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
         self.journal.remove(attempts).await
     }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.journal.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.journal.keep_session_tools(session, tools).await
+    }
 }
 
 /// Not a test. This is where the started device enters the executable.
@@ -440,8 +450,10 @@ fn run(stage: &Stage, prompt: &str, point: Option<&str>) -> Option<Option<Execut
     if stopped.exists() {
         let second = DeviceRoot::open(&stage.path("root"));
         assert!(matches!(second, Err(HomeError::Busy)), "{second:?}");
-        if stage.is_up("worker") && !stage.is_dead("worker") {
-            stage.kill_worker();
+        let lives = stage.is_up("worker") && !stage.is_dead("worker");
+        // It may just have ended by itself.
+        if lives && !stage::try_kill(&stage.pid("worker")) {
+            stage.until("the worker has ended", || stage.is_dead("worker"));
         }
     }
     // Nothing happens to one that has exited.
@@ -508,7 +520,7 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
             assert_eq!(killed.execution.report(), Some(report));
         }
     }
-    if let Report::Completed { .. } = report {
+    if let Report::Completed = report {
         let bytes = ended.report.as_ref().unwrap();
         assert!(bytes.ends_with(r#" "not today""#), "{bytes}");
     }
@@ -531,10 +543,11 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
     let attempt::Phase::Settled { settlement } = attempt.value.phase() else {
         panic!("{attempt:?}")
     };
+    let expected = coordinator::report(report.clone());
     match settlement {
-        Settlement::Installation { report: got, .. } => assert_eq!(got, report),
+        Settlement::Installation { report: got, .. } => assert_eq!(*got, expected),
         Settlement::Host { closed_by, .. } => {
-            assert_eq!(closed_by, &Closing::Report(report.clone()))
+            assert_eq!(closed_by, &Closing::Report(expected))
         }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }

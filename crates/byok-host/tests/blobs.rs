@@ -531,11 +531,14 @@ async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
     small["payload"] = json!({ "name": "b", "contentType": "text/plain", "inline": "Yg==" });
     let mut changed = small.clone();
     changed["payload"]["name"] = json!("c");
+    let mut large = made(9, "task.1", b"mine");
+    large["payload"]["name"] = json!("n".repeat(512 * 1024));
     for (sent, expected) in [
         (made(2, "task.1", b"mine"), "accepted -"),
         (made(2, "task.1", b"mine"), "duplicate -"),
         (small.clone(), "accepted -"),
         (changed, "rejected state_conflict"),
+        (large, "rejected limit_exceeded"),
         (
             made(4, "task.1", b"nobody has it"),
             "rejected not_permitted",

@@ -7,6 +7,9 @@
 
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
+#[path = "../../byok-kernel/tests/coordinator/mod.rs"]
+mod coordinator;
+
 use async_trait::async_trait;
 use byok_device::executions::{
     self, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
@@ -14,9 +17,9 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
-use byok_kernel::attempt::{self, Closing, Refusal, Report, Settlement};
-use byok_kernel::device::{Execution, Message, Offer, Phase};
-use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, TenantId};
+use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
+use byok_kernel::device::{Execution, Message, Offer, Phase, Report};
+use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Launch, Runtime};
 use byok_store::{
@@ -164,6 +167,14 @@ impl Journal for Stored<SqliteJournal> {
     async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
         self.store.remove(attempts).await
     }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.store.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.store.keep_session_tools(session, tools).await
+    }
 }
 
 #[async_trait]
@@ -272,13 +283,11 @@ impl Host {
 
     async fn apply(&self, envelope: &Envelope, text: &str) -> &'static str {
         let accepted = r#""outcome":"accepted""#;
-        let by = installation();
-        let command = match envelope.message_type() {
-            MessageType::TaskClaim => attempt::Command::Claim {
-                by,
+        let message = match envelope.message_type() {
+            MessageType::TaskClaim => Message::Claim {
                 executor: executor(),
             },
-            MessageType::TaskStarted => attempt::Command::Start { by },
+            MessageType::TaskStarted => Message::Start,
             MessageType::TaskAwaitApproval => return accepted,
             MessageType::TaskProgress => {
                 self.stage.note("progress", text);
@@ -293,13 +302,14 @@ impl Host {
                 self.stage.note("reports", text);
                 let (executor, report) = serde_json::from_str(envelope.payload()).unwrap();
                 let executor: Option<Executor> = executor;
-                attempt::Command::Settle {
-                    by,
+                Message::Settle {
                     executor,
                     report,
+                    sealed: false,
                 }
             }
         };
+        let command = coordinator::command(message, installation());
         match execute(&self.store, &tenant(), &attempt(), command).await {
             Ok(_) if envelope.message_type() == MessageType::TaskStarted => {
                 self.stage.note("steered", "");
@@ -370,6 +380,7 @@ impl Workspaces for World {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
                 file_scope: None,
+                read_only: false,
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
@@ -636,10 +647,11 @@ async fn check(stage: &Stage, killed: Option<&Entry>) -> Report {
     let attempt::Phase::Settled { settlement } = attempt.value.phase() else {
         panic!("{attempt:?}")
     };
+    let expected = coordinator::report(report.clone());
     match settlement {
-        Settlement::Installation { report: got, .. } => assert_eq!(*got, report),
+        Settlement::Installation { report: got, .. } => assert_eq!(*got, expected),
         Settlement::Host { closed_by, .. } => {
-            assert_eq!(closed_by, &Closing::Report(report.clone()))
+            assert_eq!(closed_by, &Closing::Report(expected))
         }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }

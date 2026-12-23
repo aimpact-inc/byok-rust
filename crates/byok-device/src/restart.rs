@@ -33,6 +33,11 @@ impl Restart {
         self.0.send_modify(|causes| causes.push(cause));
     }
 
+    pub(crate) fn is_stuck(&self, execution: &AttemptId) -> bool {
+        let is_it = |cause: &RestartNeeded| matches!(cause, RestartNeeded::ExecutionStuck { attempt, .. } if attempt == execution);
+        self.0.borrow().iter().any(is_it)
+    }
+
     pub(crate) fn needed(&self) -> watch::Receiver<Vec<RestartNeeded>> {
         self.0.subscribe()
     }

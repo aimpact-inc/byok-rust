@@ -100,6 +100,7 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        read_only: false,
         provider: true,
         provider_key: true,
         ..ScriptedRuntime::plain().descriptor().clone()
@@ -172,6 +173,7 @@ fn launch() -> Launch {
         mcp_servers: Vec::new(),
         tool_gate: None,
         file_scope: None,
+        read_only: false,
     }
 }
 
@@ -343,6 +345,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     };
     let refused = runtimes.choose(&target, scoped, false).await;
     assert_eq!(why(refused), lasting("file_scope_unsupported"));
+    let read_only = Launch {
+        read_only: true,
+        ..launch()
+    };
+    let refused = runtimes.choose(&target, read_only, false).await;
+    assert_eq!(why(refused), lasting("coordinator_unsupported"));
 }
 
 fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
@@ -412,10 +420,69 @@ async fn the_device_chooses_the_first_runtime_that_can() {
     let chosen = auto(candidates, false).await.unwrap();
     assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
 
+    // A session belongs to one of them, and the Host can begin another.
+    let gone = || {
+        cli(
+            "gone",
+            Some(OpenError::NotResumable("/home/somebody".into())),
+        )
+    };
+    let chosen = auto(vec![gone(), cli("one", None)], false).await.unwrap();
+    assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
+    let refused = auto(vec![built_in(), gone()], false).await;
+    assert!(!format!("{refused:?}").contains("somebody"));
+    let lost = ("reader_session_unavailable".into(), None, false);
+    assert_eq!(why(refused), lost);
+    // The session can be of the one that is absent for now.
+    let refused = why(auto(vec![gone(), absent()], false).await);
+    assert_eq!(refused.0, "runtime_unavailable");
+
     let none = Some("none_available".into());
     let refused = why(auto(vec![built_in(), absent()], false).await);
     assert_eq!(refused, ("runtime_unavailable".into(), none, true));
     // All are there, but none asks before it calls a tool.
     let refused = why(auto(vec![cli("one", None)], true).await);
     assert_eq!(refused, ("offer_capability_missing".into(), None, true));
+}
+
+#[tokio::test]
+async fn a_scan_names_what_an_offer_can_ask_for() {
+    let device = Device::new();
+    let homes = tempfile::tempdir().unwrap();
+    let root = homes.path().canonicalize().unwrap().join("root");
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let scan = async |candidates| {
+        let runtimes = device.runtimes(candidates);
+        let scan = runtimes.scan(&homes, BTreeMap::new(), false).await;
+        scan.unwrap()
+    };
+    let old = cli("old", unavailable(UnavailableCause::TooOld));
+    let found = scan(vec![cli("cli", None), old, built_in()]).await;
+    let usable = found.usable.iter().map(|agent| {
+        let modes = &agent.capabilities.selection.selection_modes;
+        let modes = modes.iter().map(|mode| mode.as_str());
+        (agent.id.as_str(), modes.collect::<Vec<_>>())
+    });
+    let expected = [
+        ("cli", vec!["device-default", "subscription"]),
+        ("built-in", vec!["byok-profile"]),
+    ];
+    assert_eq!(usable.collect::<Vec<_>>(), expected);
+    let [blocked] = &found.unavailable[..] else {
+        panic!("{found:?}")
+    };
+    let blocked = (
+        blocked.id.as_str(),
+        blocked.cause.as_str(),
+        blocked.retryable,
+    );
+    assert_eq!(blocked, ("old", "version_blocked", false));
+
+    // The profile that is left has no key.
+    let main = ProviderProfileRef::new("main").unwrap();
+    device.providers.remove(&main).unwrap();
+    let found = scan(vec![built_in()]).await;
+    assert!(found.usable.is_empty());
+    let cause = found.unavailable[0].cause.as_str();
+    assert_eq!(cause, "runtime_not_configured");
 }

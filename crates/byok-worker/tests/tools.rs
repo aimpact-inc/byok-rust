@@ -72,13 +72,15 @@ impl Scene {
     }
 
     /// Runs the command of an actor in the background, until its child is up.
-    fn start(
+    async fn start(
         &self,
         cancelled: impl Future<Output = ()> + Send + 'static,
     ) -> tokio::task::JoinHandle<Answer> {
         let tools = self.tools.clone();
         let arguments = json!({ "command": run_actor("parent") });
         let call = tokio::spawn(async move { tools.call("bash", arguments, cancelled).await });
+        // The wait below blocks the thread, which may be the only one.
+        tokio::task::yield_now().await;
         self.stage
             .until("the child is up", || self.stage.is_up("child"));
         assert!(!self.stage.is_dead("parent") && !self.stage.is_dead("child"));
@@ -580,9 +582,10 @@ async fn a_server_that_a_command_leaves_behind_answers_the_next_one_until_the_en
     scene.ok("bash", json!({ "command": server })).await;
     // Cancelling another call does not touch it.
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
-    let call = scene.start(async {
+    let cancelled = async {
         let _ = cancelled.await;
-    });
+    };
+    let call = scene.start(cancelled).await;
     cancel.send(()).unwrap();
     call.await.unwrap();
     scene.assert_gone(&["parent", "child"]);
@@ -680,7 +683,7 @@ async fn a_cancelled_command_ends_with_its_tree() {
     let cancelled = async {
         let _ = cancelled.await;
     };
-    let call = scene.start(cancelled);
+    let call = scene.start(cancelled).await;
     cancel.send(()).unwrap();
     let answer = call.await.unwrap();
     scene.assert_gone(&["parent", "child"]);
@@ -695,7 +698,7 @@ async fn a_cancelled_command_ends_with_its_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     let scene = scene();
-    let call = scene.start(pending());
+    let call = scene.start(pending()).await;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     // Nobody can get an answer, but the end of the session waits for it.
@@ -703,12 +706,14 @@ async fn a_command_whose_caller_is_gone_ends_with_its_tree() {
     scene.assert_gone(&["parent", "child"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn closing_ends_every_command_and_refuses_the_next_call() {
     let scene = scene();
-    let call = scene.start(pending());
-    // Without the time for it there is no proof, but the end goes on.
+    let call = scene.start(pending()).await;
+    // Without the time for it there is no proof, but the end goes on. The call cannot come to its end
+    // before this answers: there is one thread, and the clock stands still.
     scene.tools.close(Duration::ZERO).await.unwrap_err();
+    tokio::time::resume();
     let start = Instant::now();
     scene.tools.close(stage::LONG).await.unwrap();
     scene.assert_gone(&["parent", "child"]);

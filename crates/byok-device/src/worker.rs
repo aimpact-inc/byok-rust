@@ -368,6 +368,7 @@ impl WorkerRuntime {
             mcp_servers,
             tool_gate,
             file_scope,
+            read_only,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -389,6 +390,7 @@ impl WorkerRuntime {
             mcp_servers,
             tool_gate: tool_gate.is_some(),
             file_scope,
+            read_only,
             provider_key: provider_key.is_some(),
         };
         Parts {
