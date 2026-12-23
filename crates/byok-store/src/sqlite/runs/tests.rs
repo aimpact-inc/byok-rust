@@ -139,14 +139,19 @@ impl Meter {
             }
         };
         let mask = TraceEventCodes::SQLITE_TRACE_ROW | TraceEventCodes::SQLITE_TRACE_PROFILE;
-        let mut connection = store.connection.lock().unwrap();
+        let mut connection = store.database.connection.lock().unwrap();
         connection.trace_v2(mask, Some(count)).unwrap();
         drop(connection);
         Self { store, work }
     }
 
     fn written(&self) -> u64 {
-        self.store.connection.lock().unwrap().total_changes()
+        self.store
+            .database
+            .connection
+            .lock()
+            .unwrap()
+            .total_changes()
     }
 
     async fn measure<T>(&self, call: impl Future<Output = T>) -> (Work, T) {
@@ -164,7 +169,7 @@ async fn past(path: &Path, ended: usize, queued: usize) {
     let store = SqliteStore::open(path).unwrap();
     // Only this preparation does without the disk.
     let relaxed = "PRAGMA synchronous = OFF";
-    let connection = store.connection.clone();
+    let connection = store.database.connection.clone();
     connection.lock().unwrap().execute_batch(relaxed).unwrap();
     for number in 0..ended {
         let (first, second) = (format!("old-{number}.1"), format!("old-{number}.2"));
@@ -288,7 +293,7 @@ fn story() -> Vec<(Step, u64)> {
 /// Every row of the store.
 fn dump(path: &Path) -> Vec<String> {
     let store = SqliteStore::open(path).unwrap();
-    let connection = store.connection.lock().unwrap();
+    let connection = store.database.connection.lock().unwrap();
     let mut rows = Vec::new();
     for table in [
         "attempts", "runs", "requests", "queues", "streams", "mailbox",
@@ -327,7 +332,7 @@ async fn victim(path: &Path, point: usize) {
         passed += 1;
     };
     let mask = TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE;
-    let connection = store.connection.clone();
+    let connection = store.database.connection.clone();
     let traced = connection.lock().unwrap().trace_v2(mask, Some(stop));
     traced.unwrap();
     for (step, now) in story() {

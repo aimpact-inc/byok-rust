@@ -242,19 +242,21 @@ fn read_due(
 impl RunStore for SqliteStore {
     async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError> {
         let (tenant, id) = (tenant.clone(), id.clone());
-        self.run(move |connection| load_run(connection, &tenant, &id))
+        self.database
+            .run(move |connection| load_run(connection, &tenant, &id))
             .await
     }
 
     async fn request(&self, tenant: &TenantId, id: &RunId) -> Result<Option<String>, StoreError> {
         let (tenant, id) = (tenant.clone(), id.clone());
-        self.run(move |connection| {
-            let sql = "SELECT body FROM requests WHERE tenant = ?1 AND run = ?2";
-            let mut statement = connection.prepare_cached(sql)?;
-            let body = statement.query_row([tenant.as_str(), id.as_str()], |row| row.get(0));
-            Ok(body.optional()?)
-        })
-        .await
+        self.database
+            .run(move |connection| {
+                let sql = "SELECT body FROM requests WHERE tenant = ?1 AND run = ?2";
+                let mut statement = connection.prepare_cached(sql)?;
+                let body = statement.query_row([tenant.as_str(), id.as_str()], |row| row.get(0));
+                Ok(body.optional()?)
+            })
+            .await
     }
 
     async fn queue(
@@ -264,7 +266,8 @@ impl RunStore for SqliteStore {
         agent: &AgentId,
     ) -> Result<Option<Versioned<Queue>>, StoreError> {
         let (tenant, installation, agent) = (tenant.clone(), installation.clone(), agent.clone());
-        self.run(move |connection| read_queue(connection, &tenant, &installation, &agent))
+        self.database
+            .run(move |connection| read_queue(connection, &tenant, &installation, &agent))
             .await
     }
 
@@ -275,17 +278,19 @@ impl RunStore for SqliteStore {
         attempt: Option<&AttemptId>,
     ) -> Result<Option<Scope>, StoreError> {
         let (tenant, run, attempt) = (tenant.clone(), run.clone(), attempt.cloned());
-        self.run(move |connection| {
-            // Another connection may write between two reads. The transaction keeps one snapshot.
-            let transaction = connection.transaction()?;
-            read_scope(&transaction, &tenant, &run, attempt.as_ref())
-        })
-        .await
+        self.database
+            .run(move |connection| {
+                // Another connection may write between two reads. The transaction keeps one snapshot.
+                let transaction = connection.transaction()?;
+                read_scope(&transaction, &tenant, &run, attempt.as_ref())
+            })
+            .await
     }
 
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
         let tenant = tenant.clone();
-        self.run(move |connection| write(connection, tenant.as_str(), &commit))
+        self.database
+            .run(move |connection| write(connection, tenant.as_str(), &commit))
             .await
     }
 
@@ -296,35 +301,38 @@ impl RunStore for SqliteStore {
         key: &str,
     ) -> Result<Option<Versioned<String>>, StoreError> {
         let (tenant, area, key) = (tenant.clone(), area.to_owned(), key.to_owned());
-        self.run(move |connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT revision, body FROM extension_rows
+        self.database
+            .run(move |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT revision, body FROM extension_rows
                  WHERE tenant = ?1 AND area = ?2 AND key = ?3",
-            )?;
-            let row = statement.query_row(params![tenant.as_str(), area, key], |row| {
-                Ok(Versioned {
-                    revision: row.get(0)?,
-                    value: row.get(1)?,
-                })
-            });
-            Ok(row.optional()?)
-        })
-        .await
+                )?;
+                let row = statement.query_row(params![tenant.as_str(), area, key], |row| {
+                    Ok(Versioned {
+                        revision: row.get(0)?,
+                        value: row.get(1)?,
+                    })
+                });
+                Ok(row.optional()?)
+            })
+            .await
     }
 
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError> {
         let after = after.cloned();
-        self.run(move |connection| read_due(connection, now, after.as_ref(), limit))
+        self.database
+            .run(move |connection| read_due(connection, now, after.as_ref(), limit))
             .await
     }
 
     async fn next_wake(&self, after: u64) -> Result<Option<u64>, StoreError> {
-        self.run(move |connection| {
-            let sql = "SELECT wake FROM runs WHERE wake > ?1 ORDER BY wake LIMIT 1";
-            let mut statement = connection.prepare_cached(sql)?;
-            Ok(statement.query_row([after], |row| row.get(0)).optional()?)
-        })
-        .await
+        self.database
+            .run(move |connection| {
+                let sql = "SELECT wake FROM runs WHERE wake > ?1 ORDER BY wake LIMIT 1";
+                let mut statement = connection.prepare_cached(sql)?;
+                Ok(statement.query_row([after], |row| row.get(0)).optional()?)
+            })
+            .await
     }
 
     async fn open_run(
@@ -333,27 +341,28 @@ impl RunStore for SqliteStore {
         installation: &InstallationId,
     ) -> Result<Option<RunId>, StoreError> {
         let (tenant, installation) = (tenant.clone(), installation.clone());
-        self.run(move |connection| {
-            let first = |sql| {
-                let mut statement = connection.prepare_cached(sql)?;
-                let key = [tenant.as_str(), installation.as_str()];
-                statement
-                    .query_row(key, |row| row.get::<_, String>(0))
-                    .optional()
-            };
-            let queued = first(
-                "SELECT id FROM runs
+        self.database
+            .run(move |connection| {
+                let first = |sql| {
+                    let mut statement = connection.prepare_cached(sql)?;
+                    let key = [tenant.as_str(), installation.as_str()];
+                    statement
+                        .query_row(key, |row| row.get::<_, String>(0))
+                        .optional()
+                };
+                let queued = first(
+                    "SELECT id FROM runs
                  WHERE tenant = ?1 AND installation = ?2 AND queued_at IS NOT NULL LIMIT 1",
-            )?;
-            let id = match queued {
-                Some(id) => Some(id),
-                None => first(
-                    "SELECT holder FROM queues
+                )?;
+                let id = match queued {
+                    Some(id) => Some(id),
+                    None => first(
+                        "SELECT holder FROM queues
                      WHERE tenant = ?1 AND installation = ?2 AND holder IS NOT NULL LIMIT 1",
-                )?,
-            };
-            id.map(RunId::new).transpose().map_err(backend)
-        })
-        .await
+                    )?,
+                };
+                id.map(RunId::new).transpose().map_err(backend)
+            })
+            .await
     }
 }

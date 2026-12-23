@@ -9,9 +9,12 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+byok-kernel.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+byok-store.workspace = true
 byok-wire = { path = "../byok-wire" }
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 

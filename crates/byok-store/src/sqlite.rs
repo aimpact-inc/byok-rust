@@ -9,11 +9,21 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// "byok" in ASCII. SQLite stores it in the file header.
-const APPLICATION_ID: i64 = 0x6279_6f6b;
-const FORMAT: i64 = 2;
+/// What a file of this crate holds. Every kind of file has an owner id of its own.
+pub(crate) struct Format {
+    /// SQLite stores it in the file header, as `application_id`.
+    pub owner: i64,
+    pub version: i64,
+    pub schema: &'static str,
+}
 
-const SCHEMA: &str = "
+/// The file of the coordinator. This schema lists all its tables, also those that other modules read
+/// and write. A change of it raises the version.
+const STORE: Format = Format {
+    // "byok" in ASCII.
+    owner: 0x6279_6f6b,
+    version: 2,
+    schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
     id       TEXT    NOT NULL,
@@ -70,11 +80,12 @@ CREATE TABLE streams (
     last_seq     INTEGER NOT NULL,
     PRIMARY KEY (tenant, installation)
 ) STRICT, WITHOUT ROWID;
-";
+",
+};
 
-/// The embedded store. One file, one writer connection.
+/// One file, one writer connection.
 #[derive(Clone, Debug)]
-pub struct SqliteStore {
+pub(crate) struct Database {
     connection: Arc<Mutex<Connection>>,
 }
 
@@ -94,10 +105,15 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
-impl SqliteStore {
-    /// Opens or creates a store. A file with another format or another owner is refused before
-    /// anything is written to it.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
+impl Database {
+    /// Opens or creates a file. One with another format or another owner is refused before anything
+    /// is written to it.
+    pub fn open(path: &Path, format: &Format) -> Result<Self, StoreError> {
+        let &Format {
+            owner,
+            version,
+            schema,
+        } = format;
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         // On macOS a plain fsync leaves data in the drive cache. These two settings belong to the
@@ -112,15 +128,15 @@ impl SqliteStore {
             transaction.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
         match (tables, pragma("application_id")?, pragma("user_version")?) {
             (0, 0, 0) => {
-                transaction.execute_batch(SCHEMA)?;
-                transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-                transaction.pragma_update(None, "user_version", FORMAT)?;
+                transaction.execute_batch(schema)?;
+                transaction.pragma_update(None, "application_id", owner)?;
+                transaction.pragma_update(None, "user_version", version)?;
             }
-            (_, APPLICATION_ID, FORMAT) => {}
-            (_, APPLICATION_ID, found) => {
+            (_, by, found) if by == owner && found == version => {}
+            (_, by, found) if by == owner => {
                 return Err(StoreError::Format {
                     found,
-                    expected: FORMAT,
+                    expected: version,
                 });
             }
             _ => return Err(StoreError::Foreign),
@@ -133,7 +149,7 @@ impl SqliteStore {
         })
     }
 
-    async fn run<T: Send + 'static>(
+    pub async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
@@ -145,6 +161,22 @@ impl SqliteStore {
         })
         .await
         .map_err(backend)?
+    }
+}
+
+/// The embedded store.
+#[derive(Clone, Debug)]
+pub struct SqliteStore {
+    database: Database,
+}
+
+impl SqliteStore {
+    /// Opens or creates a store. A file with another format or another owner is refused before
+    /// anything is written to it.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            database: Database::open(path, &STORE)?,
+        })
     }
 }
 
@@ -234,13 +266,15 @@ impl AttemptStore for SqliteStore {
         id: &AttemptId,
     ) -> Result<Option<Versioned<Attempt>>, StoreError> {
         let (tenant, id) = (tenant.clone(), id.clone());
-        self.run(move |connection| read_attempt(connection, &tenant, &id))
+        self.database
+            .run(move |connection| read_attempt(connection, &tenant, &id))
             .await
     }
 
     async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError> {
         let tenant = tenant.clone();
-        self.run(move |connection| write(connection, tenant.as_str(), &change))
+        self.database
+            .run(move |connection| write(connection, tenant.as_str(), &change))
             .await
     }
 
@@ -252,24 +286,25 @@ impl AttemptStore for SqliteStore {
         limit: u32,
     ) -> Result<Vec<Delivery>, StoreError> {
         let (tenant, installation) = (tenant.clone(), installation.clone());
-        self.run(move |connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT seq, body FROM mailbox
+        self.database
+            .run(move |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT seq, body FROM mailbox
                  WHERE tenant = ?1 AND installation = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
-            )?;
-            let rows = statement.query_map(
-                params![tenant.as_str(), installation.as_str(), after, limit],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
-            )?;
-            rows.map(|row| {
-                let (seq, body) = row?;
-                Ok(Delivery {
-                    seq,
-                    message: serde_json::from_str(&body)?,
+                )?;
+                let rows = statement.query_map(
+                    params![tenant.as_str(), installation.as_str(), after, limit],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+                )?;
+                rows.map(|row| {
+                    let (seq, body) = row?;
+                    Ok(Delivery {
+                        seq,
+                        message: serde_json::from_str(&body)?,
+                    })
                 })
+                .collect()
             })
-            .collect()
-        })
-        .await
+            .await
     }
 }
