@@ -225,6 +225,9 @@ impl Device {
     }
 
     async fn play(mut self, prompt: &str) {
+        let before = self.world.journal.load(&attempt()).await.unwrap();
+        // Then the last device had it, and its locks died with it.
+        let nothing_held = before.is_some_and(|entry| entry.execution.has_ended());
         self.submit(prompt).await;
         loop {
             tokio::select! {
@@ -234,7 +237,8 @@ impl Device {
                         self.world.stored().await.execution.phase(),
                         Phase::Ended { .. }
                     );
-                    if ended && !notes(&self.world.stage, "released").is_empty() {
+                    let released = !notes(&self.world.stage, "released").is_empty();
+                    if ended && (released || nothing_held) {
                         return;
                     }
                 }
@@ -378,6 +382,10 @@ impl Journal for Stopping {
         self.journal.commit(entry).await?;
         self.stop.at(&format!("{write} after"), writing).await;
         Ok(())
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.journal.remove(attempts).await
     }
 }
 
