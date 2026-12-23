@@ -351,6 +351,7 @@ async fn a_url_must_choose_and_stays_secret() {
 }
 
 /// A certificate for `localhost`: a server with it, and a client that trusts only it.
+#[expect(deprecated, reason = "the workspace has no other provider yet")]
 fn certificate() -> (ServerConfig, MakeRustlsConnect) {
     let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let certificate = made.cert.der().clone();
