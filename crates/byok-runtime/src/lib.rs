@@ -192,7 +192,37 @@ pub enum Event {
 pub enum TurnEnd {
     Completed,
     Interrupted,
-    Failed { message: String, evidence: Evidence },
+    Failed {
+        /// For people. No decision may depend on it.
+        message: String,
+        evidence: Evidence,
+        class: FailureClass,
+    },
+}
+
+/// Why a turn failed, as far as the agent says it outside of its text. These are the classes that a
+/// Host can be told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureClass {
+    Auth,
+    /// `resets_at` is in the words of the agent, and nobody has checked it.
+    Quota {
+        resets_at: Option<String>,
+    },
+    RateLimited,
+    Billing,
+    ModelUnavailable,
+    InputTooLarge,
+    InvalidRequest,
+    Overloaded,
+    /// The model service failed.
+    Provider,
+    /// The agent or its worker ended inside the turn.
+    RuntimeExited,
+    LimitReached,
+    OutputSchema,
+    /// The agent gave no cause, or one that has no class here.
+    Unknown,
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
