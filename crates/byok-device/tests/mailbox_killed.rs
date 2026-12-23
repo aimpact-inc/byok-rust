@@ -159,6 +159,10 @@ impl Journal for Stored<SqliteJournal> {
         let commit = self.store.commit(entry);
         self.stopping.around("journal", commit).await
     }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        self.store.remove(attempts).await
+    }
 }
 
 #[async_trait]
