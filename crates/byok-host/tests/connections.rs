@@ -263,11 +263,17 @@ async fn an_approval_names_the_connector() {
     let host = host(Some("crm"));
     let other = self::host(Some("erp"));
     let request = other.request("1", "[1]", Some("acme"));
-    let changed = host.actions.start(&tenant("a"), request, vec![]).await;
+    let changed = host
+        .actions
+        .start(&tenant("a"), request, vec![], vec![])
+        .await;
     assert!(matches!(changed, Err(StartError::ContractChanged)));
     let plain = self::host(None);
     let request = plain.request("1", "[1]", Some("acme"));
-    let needless = plain.actions.start(&tenant("a"), request, vec![]).await;
+    let needless = plain
+        .actions
+        .start(&tenant("a"), request, vec![], vec![])
+        .await;
     assert!(matches!(needless, Err(StartError::NeedlessConnection(_))));
     assert_eq!(plain.posted.load(SeqCst), 0);
 }
@@ -278,11 +284,14 @@ async fn a_repeated_start_tells_what_a_faster_one_did() {
     let request = host.request("1", "[1]", Some("acme"));
     let (actions, same) = (host.actions.clone(), request.clone());
     let faster: Later = Box::pin(async move {
-        let started = actions.start(&tenant("a"), same, vec![]).await;
+        let started = actions.start(&tenant("a"), same, vec![], vec![]).await;
         assert!(matches!(started, Ok(Progress::Ended(_))));
     });
     *host.custody.meanwhile.lock().unwrap() = Some(faster);
-    let slower = host.actions.start(&tenant("a"), request, vec![]).await;
+    let slower = host
+        .actions
+        .start(&tenant("a"), request, vec![], vec![])
+        .await;
     assert!(matches!(slower, Ok(Progress::Ended(Ending::Done { .. }))));
     assert_eq!(host.posted.load(SeqCst), 1);
 }
@@ -292,7 +301,10 @@ async fn a_connector_that_hangs_stops_nobody_else() {
     let host = host(Some("crm"));
     let request = host.request("0", "[1]", Some("hanging"));
     let tenant_a = tenant("a");
-    let started = host.actions.start(&tenant_a, request.clone(), vec![]).await;
+    let started = host
+        .actions
+        .start(&tenant_a, request.clone(), vec![], vec![])
+        .await;
     assert!(matches!(started, Err(StartError::Unavailable(_))));
     // Both are open since before a restart, and the one that hangs comes first.
     for request in [request, host.request("1", "[1]", Some("acme"))] {
@@ -307,6 +319,7 @@ async fn a_connector_that_hangs_stops_nobody_else() {
             body: body.to_string(),
             wake: Some(START),
             rows: vec![],
+            checks: vec![],
         };
         host.store.commit_action(&tenant("a"), open).await.unwrap();
     }
@@ -340,7 +353,7 @@ async fn an_action_works_with_the_connection_that_was_confirmed() {
             input: input.into(),
             connection: connection.map(Into::into),
         };
-        actions.start(&tenant("a"), request, vec![]).await
+        actions.start(&tenant("a"), request, vec![], vec![]).await
     };
     for connection in [None, Some("other")] {
         let refused = start("1", "[1]", connection).await;
