@@ -11,10 +11,10 @@ use byok_store::StoreError;
 use byok_store::devices::{AccessToken, Device, Enrolled, Enrollment, Revocation};
 use byok_store::runs::RunError;
 use byok_wire::v9::http::{
-    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, InvalidCodeCode,
-    InvalidCodeError, PairRequest, PairResponse, PairSupersededResponse,
-    PairingCodeInvalidResponse, SupersededCode, SupersededError, TenantId as WireTenantId,
-    TokenRequest, TokenResponse,
+    Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredCode,
+    DeviceNotRegisteredResponse, InvalidCodeCode, InvalidCodeError, PairRequest, PairResponse,
+    PairSupersededResponse, PairingCodeInvalidResponse, SecretText, SupersededCode,
+    SupersededError, TenantId as WireTenantId, TokenRequest, TokenResponse,
 };
 use byok_wire::v9::{Nullable, Positive};
 use http::request::Parts;
@@ -24,11 +24,11 @@ const NONCE_MS: u64 = 5 * 60_000;
 
 /// The client gives up at once on this code. Without it, it renews and tries again.
 fn not_registered() -> Response<Answer> {
-    let body = serde_json::json!({
-        "error": "unknown or revoked device",
-        "code": "device_not_registered",
-    });
-    json(StatusCode::UNAUTHORIZED, body.to_string())
+    let body = DeviceNotRegisteredResponse {
+        error: "unknown or revoked device".into(),
+        code: DeviceNotRegisteredCode::NotRegistered,
+    };
+    json(StatusCode::UNAUTHORIZED, body.encode())
 }
 
 fn malformed() -> Stop {
@@ -50,14 +50,14 @@ impl App {
         if secret::public_key(&request.device_public_key).is_none() {
             return Err(malformed());
         }
-        let Some(code) = secret::code_id(&request.pairing_code) else {
+        let Some(code) = secret::code_id(request.pairing_code.expose()) else {
             return Ok(code_refused());
         };
         let id = format!("dev_{}", secret::random_uuid(&*self.environment));
         let (access_token, token) = self.new_token();
         let enrollment = Enrollment {
             code: code.to_owned(),
-            secret: secret::hash(&request.pairing_code),
+            secret: secret::hash(request.pairing_code.expose()),
             installation: InstallationId::new(id).map_err(internal)?,
             name: request.device_name.as_str().to_owned(),
             public_key: request.device_public_key,
@@ -121,7 +121,11 @@ impl App {
             return Ok(not_registered());
         };
         // The signature comes first, so nobody else can use up the nonce of a device.
-        if !secret::signed_nonce(&device.public_key, &request.nonce, &request.signature) {
+        if !secret::signed_nonce(
+            &device.public_key,
+            &request.nonce,
+            request.signature.expose(),
+        ) {
             return Ok(unauthorized());
         }
         let (access_token, token) = self.new_token();
@@ -152,11 +156,11 @@ impl App {
         self.store.device(&id).await.map_err(internal)
     }
 
-    fn new_token(&self) -> (String, AccessToken) {
-        let token = secret::random_text(&*self.environment);
+    fn new_token(&self) -> (SecretText, AccessToken) {
+        let token = SecretText::new(secret::random_text(&*self.environment));
         let lifetime = u64::from(self.settings.access_token_seconds) * 1000;
         let stored = AccessToken {
-            hash: secret::hash(&token),
+            hash: secret::hash(token.expose()),
             expires_at: self.environment.now() + lifetime,
         };
         (token, stored)
