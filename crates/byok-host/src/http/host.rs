@@ -87,7 +87,7 @@ impl App {
         }
     }
 
-    async fn owner(&self, parts: &Parts) -> Result<Owner, Stop> {
+    pub(super) async fn owner(&self, parts: &Parts) -> Result<Owner, Stop> {
         Ok(self.login.owner(parts).await?.ok_or_else(unauthorized)?)
     }
 }
