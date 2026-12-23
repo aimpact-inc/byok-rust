@@ -564,6 +564,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use members::{Lineage, Mark, Seen};
+    use records::{Record, Unseen};
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -751,6 +752,34 @@ mod tests {
         assert_eq!(look(&mut members, &[root, stranger, strangers_child]), [10]);
         // The stranger ends and leaves its child in the session.
         assert_eq!(look(&mut members, &[root, strangers_child]), [10]);
+    }
+
+    #[test]
+    fn a_member_that_a_record_names_late_is_looked_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let records = Records::new(directory.path(), "boot".into());
+        let root = entry(10, 1, 2, 10);
+        let mut known = Members::new(&root);
+        look(&mut known, &[root, entry(11, 2, 10, 11)]);
+        let record = |seen| Record {
+            owner: entry(9, 1, 1, 9).id,
+            root: root.id,
+            seen,
+        };
+        let unread = record(Err(Unseen::Unread("busy".into())));
+        let mut tree = Tracked::orphan(records, &unread);
+        // Without the record nothing leads to the member.
+        let table = Table::new(vec![entry(11, 2, 1, 11)]);
+        let mut gone = |record: &Record| {
+            let found = tree.members.find(&table);
+            tree.keep(&table, found);
+            let gone = tree.is_gone(&table, &Ok(vec![record.clone()]));
+            (gone.unwrap(), tree.members.running.len())
+        };
+        assert_eq!(gone(&unread), (false, 0));
+        let read = record(Ok(known.seen));
+        assert_eq!(gone(&read), (false, 0));
+        assert_eq!(gone(&read), (false, 1));
     }
 
     /// Where the system does not adopt, it tells the creator.

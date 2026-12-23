@@ -204,7 +204,7 @@ sequenceDiagram
 
 第 2 步没完成时，设备不连 Host，任务和结果都留在原处等。用户从 `DeviceRoot::orphans` 看到“上次的 agent 可能还在运行”和原因。重启电脑一定能解决，因为记录里带着开机编号。
 
-先开 `DeviceRoot`，再把它借给 `Identity::open`：身份和 `Homes` 共用同一把锁。
+先开 `DeviceRoot`，再把它借给 `Identity::open` 和 `Providers::open`，它们和 `Homes` 共用同一把锁。
 
 Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
 

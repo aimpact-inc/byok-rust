@@ -111,9 +111,10 @@ impl Tracked {
         recorded: &io::Result<Vec<Record>>,
     ) -> Result<bool, NotProven> {
         self.unread = None;
+        let mut learned = false;
         match recorded {
             Ok(recorded) => {
-                self.read_again(recorded);
+                learned = self.read_again(recorded);
                 let mut roots = vec![self.root()];
                 roots.extend(self.nested.iter().map(|members| members.root));
                 for record in below(&roots, recorded) {
@@ -133,7 +134,8 @@ impl Tracked {
             return Err(NotProven("this process belongs to the tree".into()));
         }
         let doubtful = self.contested || self.all().any(|members| !members.doubtful.is_empty());
-        if running.is_empty() && !doubtful {
+        // Nobody has looked yet for what was just learned.
+        if running.is_empty() && !doubtful && !learned {
             self.quiet += 1;
         } else {
             self.quiet = 0;
@@ -257,8 +259,9 @@ impl Tracked {
     }
 
     /// Takes in what could not be read before. A record that is gone counts as read, because its
-    /// owner removes it only after its tree was proven ended.
-    fn read_again(&mut self, recorded: &[Record]) {
+    /// owner removes it only after its tree was proven ended. Returns whether it learned something.
+    fn read_again(&mut self, recorded: &[Record]) -> bool {
+        let mut learned = false;
         self.unseen.retain(|root, unseen| {
             let Some(record) = recorded.iter().find(|record| record.root == *root) else {
                 return false;
@@ -269,9 +272,11 @@ impl Tracked {
             let known = std::iter::once(&mut self.members).chain(&mut self.nested);
             for members in known.filter(|members| members.root == *root) {
                 members.learn(seen);
+                learned = true;
             }
             false
         });
+        learned
     }
 }
 
