@@ -188,6 +188,7 @@ pub enum Full {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "row", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "a decision holds one thread")]
 pub enum Row {
     Bot(Bot),
     Thread(Thread),
