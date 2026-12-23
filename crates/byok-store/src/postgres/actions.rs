@@ -1,6 +1,6 @@
 use super::devices::to_tenant;
 use super::runs::put_rows;
-use super::{PostgresStore, Values, begin, one, signed, to_body, unsigned};
+use super::{PostgresStore, Values, begin, commit, one, signed, to_body, unsigned};
 use crate::actions::{ActionChange, ActionStore, DueAction};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
@@ -47,7 +47,7 @@ impl ActionStore for PostgresStore {
             }
         }
         put_rows(&transaction, tenant, &[], rows).await?;
-        Ok(transaction.commit().await?)
+        commit(transaction).await
     }
 
     async fn due_actions(

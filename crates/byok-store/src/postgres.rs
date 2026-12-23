@@ -8,16 +8,50 @@ use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
+use bytes::BytesMut;
 use deadpool_postgres::{
-    ClientWrapper, Hook, HookError, Manager, Object, Pool, PoolError, Transaction,
+    ClientWrapper, GenericClient, Hook, HookError, Manager, Object, Pool, PoolError, Transaction,
 };
+use std::error::Error;
 use std::fmt;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::{DbError, Severity, SqlState};
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Config, IsolationLevel, Row, Socket};
 
 type Values<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+/// A parameter. `tokio-postgres` prints all of them at the log level "debug", and they hold what
+/// users wrote and the hashes of secrets.
+struct Hidden<'a>(&'a (dyn ToSql + Sync));
+
+impl fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("_")
+    }
+}
+
+impl ToSql for Hidden<'_> {
+    fn to_sql(
+        &self,
+        kind: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        self.0.to_sql_checked(kind, out)
+    }
+
+    /// The value itself checks its type.
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, kind: &Type) -> Format {
+        self.0.encode_format(kind)
+    }
+
+    to_sql_checked!();
+}
 
 /// What every connection sets. Each query has an index, but a connection keeps the plan that it made
 /// while a table was small, and reads the table as a whole when it has grown. A server may be set up to forget the last commits in a
@@ -92,7 +126,20 @@ async fn execute(
     values: Values<'_>,
 ) -> Result<u64, StoreError> {
     let statement = transaction.prepare_cached(sql).await?;
-    Ok(transaction.execute(&statement, values).await?)
+    let hidden: Vec<_> = values.iter().map(|value| Hidden(*value)).collect();
+    let values: Vec<_> = hidden.iter().map(|value| value as _).collect();
+    Ok(transaction.execute(&statement, &values).await?)
+}
+
+async fn query(
+    client: &impl GenericClient,
+    sql: &str,
+    values: Values<'_>,
+) -> Result<Vec<Row>, StoreError> {
+    let statement = client.prepare_cached(sql).await?;
+    let hidden: Vec<_> = values.iter().map(|value| Hidden(*value)).collect();
+    let values: Vec<_> = hidden.iter().map(|value| value as _).collect();
+    Ok(client.query(&statement, &values).await?)
 }
 
 async fn first(
@@ -100,8 +147,19 @@ async fn first(
     sql: &str,
     values: Values<'_>,
 ) -> Result<Option<Row>, StoreError> {
-    let statement = transaction.prepare_cached(sql).await?;
-    Ok(transaction.query_opt(&statement, values).await?)
+    Ok(query(transaction, sql, values).await?.into_iter().next())
+}
+
+/// Only an answer of the server tells that nothing was written.
+async fn commit(transaction: Transaction<'_>) -> Result<(), StoreError> {
+    transaction.commit().await.map_err(|error| {
+        let answer = error.as_db_error().and_then(DbError::parsed_severity);
+        if answer == Some(Severity::Error) {
+            error.into()
+        } else {
+            StoreError::Uncertain(Box::new(error))
+        }
+    })
 }
 
 async fn begin(client: &mut ClientWrapper) -> Result<Transaction<'_>, StoreError> {
@@ -115,10 +173,13 @@ impl PostgresStore {
     /// Connects to the database of `url`, and creates the schema `byok` when it is missing. A
     /// schema with another format or another owner is refused and stays unchanged.
     ///
-    /// The store keeps at most `connections` open. A server on another machine needs a `tls` that
-    /// checks its certificate, and `sslmode=require` in the URL: without it, a server that offers
-    /// no TLS gets the password and the data in the clear. The connections cannot go through a
-    /// proxy that gives each transaction another session.
+    /// The URL must say `sslmode=require` or `sslmode=disable`. With `require`, `tls` has to check
+    /// the certificate of the server. `disable` is for a server on the same machine. The mode
+    /// `prefer` is refused, also when it is only the default: a server that says that it has no TLS
+    /// would get the password and the data in the clear.
+    ///
+    /// The store keeps at most `connections` open. They cannot go through a proxy that gives each
+    /// transaction another session.
     pub async fn connect<T>(url: &str, tls: T, connections: usize) -> Result<Self, StoreError>
     where
         T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
@@ -126,7 +187,14 @@ impl PostgresStore {
         T::TlsConnect: Send + Sync,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let config: Config = url.parse()?;
+        // The error of the parser can hold parts of the URL, and so the password.
+        let config: Config = url
+            .parse()
+            .map_err(|_| StoreError::Backend("the URL of the database is not valid".into()))?;
+        if !matches!(config.get_ssl_mode(), SslMode::Require | SslMode::Disable) {
+            let why = "the URL of the database must say sslmode=require or sslmode=disable";
+            return Err(StoreError::Backend(why.into()));
+        }
         let setup = Hook::async_fn(|client: &mut ClientWrapper, _| {
             Box::pin(async move {
                 let done = client.batch_execute(SESSION).await;
@@ -152,9 +220,7 @@ impl PostgresStore {
     }
 
     async fn rows(&self, sql: &str, values: Values<'_>) -> Result<Vec<Row>, StoreError> {
-        let client = self.client().await?;
-        let statement = client.prepare_cached(sql).await?;
-        Ok(client.query(&statement, values).await?)
+        query(&self.client().await?, sql, values).await
     }
 
     async fn row(&self, sql: &str, values: Values<'_>) -> Result<Option<Row>, StoreError> {
@@ -242,7 +308,7 @@ impl AttemptStore for PostgresStore {
         put_attempt(&transaction, tenant.as_str(), attempt, change.expected()).await?;
         let installation = attempt.installation();
         deliver(&transaction, tenant.as_str(), installation, messages).await?;
-        transaction.commit().await?;
+        commit(transaction).await?;
         if !messages.is_empty() {
             self.news.tell(tenant, installation);
         }

@@ -1,4 +1,4 @@
-use super::begin;
+use super::{begin, commit};
 use crate::StoreError;
 use deadpool_postgres::ClientWrapper;
 
@@ -165,5 +165,5 @@ pub(super) async fn prepare(client: &mut ClientWrapper) -> Result<(), StoreError
     transaction
         .execute("INSERT INTO byok.format (version) VALUES ($1)", &[&VERSION])
         .await?;
-    Ok(transaction.commit().await?)
+    commit(transaction).await
 }

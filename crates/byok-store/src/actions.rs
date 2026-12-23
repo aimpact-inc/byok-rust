@@ -38,7 +38,8 @@ pub trait ActionStore: Send + Sync {
         key: &str,
     ) -> Result<Option<Versioned<String>>, StoreError>;
 
-    /// Writes the action and the rows in one durable transaction, or fails and writes nothing.
+    /// Writes the action and the rows in one durable transaction. After any error but
+    /// [`StoreError::Uncertain`] nothing is written.
     /// Returns [`StoreError::Conflict`] when a stored revision differs from the expected one, or
     /// when the action or a row that it creates exists.
     async fn commit_action(

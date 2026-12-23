@@ -93,6 +93,9 @@ pub enum StoreError {
     Foreign,
     #[error("the tenant has no such installation, or it was revoked")]
     NotRegistered,
+    /// The answer to the commit got lost. Repeating the same command tells what became of it.
+    #[error("the commit may have happened")]
+    Uncertain(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -105,7 +108,8 @@ pub trait AttemptStore: Send + Sync {
         id: &AttemptId,
     ) -> Result<Option<Versioned<Attempt>>, StoreError>;
 
-    /// Writes the state and its messages in one durable transaction, or fails and writes nothing.
+    /// Writes the state and its messages in one durable transaction. After any error but
+    /// [`StoreError::Uncertain`] nothing is written.
     /// Returns [`StoreError::Conflict`] when the stored revision differs from the expected one.
     async fn commit(&self, tenant: &TenantId, change: Change) -> Result<(), StoreError>;
 
