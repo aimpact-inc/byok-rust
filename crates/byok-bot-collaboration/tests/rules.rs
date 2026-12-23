@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
+    reacted: &[],
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -948,6 +949,22 @@ fn a_blocked_turn_waits_for_a_slot_once_its_budget_is_raised() {
     assert_eq!(world.thread.next().unwrap().block, None);
     let again = start(&world, &Limits::DEFAULT, 1);
     assert_eq!(again, Err(Refusal::NoSlot(Full::Device)));
+}
+
+/// Its budget can be raised while the other turn has the first place, and nobody tells it again.
+#[test]
+fn a_blocked_turn_is_tried_when_it_is_next_again() {
+    let overtaken = [Step::Trigger, Step::Block, Step::Send(false)];
+    let block = |steps: &[Step]| {
+        let world = played(&[&overtaken, steps].concat());
+        let next = world.thread.next().unwrap().clone();
+        assert_eq!(next.turn, turn("t0"));
+        next.block
+    };
+    assert_eq!(block(&[Step::Start("1", 1), Step::Succeed(false)]), None);
+    assert_eq!(block(&[Step::Cancel(turn("t1"))]), None);
+    let world = played(&[&overtaken[..], &[Step::Cancel(turn("t0"))]].concat());
+    assert_eq!(world.thread.next().unwrap().turn, turn("t1"));
 }
 
 #[test]

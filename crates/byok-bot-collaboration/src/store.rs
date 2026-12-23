@@ -16,10 +16,10 @@ pub use rows::Find;
 
 use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
-    Decision, Deed, Effect, Failure, Gone, Kind, Limits, Live, Message, Mode, NewAsk, Offer,
-    OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Receipt, Refusal,
-    Reply, Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread,
-    Title, Turn, TurnEnd, Usage, Verdict, decide, decide_once,
+    Decision, Deed, Effect, Failure, Forwarded, Gone, Kind, Limits, Live, Message, Mode, NewAsk,
+    Offer, OnCard, OnQuestion, Outcome, Plan, Proposal, Question, QuestionEnd, Reach, Reacted,
+    Reactions, Receipt, Refusal, Reply, Report, Room, Root, Rule, Running, Scope, Setup, SlotsOf,
+    Standing, Target, Thread, Title, Turn, TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -125,6 +125,12 @@ pub enum Intent {
         request: String,
         authority: Authority,
     },
+    Forward {
+        thread: ThreadId,
+        new: TurnId,
+        what: PassOn,
+        note: Option<String>,
+    },
     Withdraw {
         thread: ThreadId,
     },
@@ -217,6 +223,23 @@ pub enum Intent {
         scope: Scope,
         action: String,
         connection: Option<String>,
+    },
+}
+
+/// What the owner passes on, by the turn that said it. See [`Forwarded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PassOn {
+    Message {
+        turn: TurnId,
+        id: String,
+    },
+    Quote {
+        turn: TurnId,
+    },
+    Reply {
+        turn: TurnId,
+        /// As the Host stored it.
+        text: String,
     },
 }
 
@@ -348,6 +371,15 @@ impl Bots {
     }
 
     pub async fn turn(&self, tenant: &TenantId, id: &TurnId) -> Result<Option<Turn>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// How the Bot reacted to the messages of this turn.
+    pub async fn reactions(
+        &self,
+        tenant: &TenantId,
+        id: &TurnId,
+    ) -> Result<Option<Reactions>, StoreError> {
         self.get(tenant, id.as_str()).await
     }
 
@@ -736,6 +768,10 @@ struct Loaded {
     bot: Option<Bot>,
     thread: Option<Thread>,
     joinable: Option<Turn>,
+    /// The turn that a forward names, and for its reply the end and the thread.
+    said: Option<Turn>,
+    said_end: Option<TurnEnd>,
+    said_in: Option<Thread>,
     root: Option<Root>,
     card: Option<Card>,
     card_end: Option<CardEnd>,
@@ -786,6 +822,23 @@ impl Loaded {
             Intent::Trigger { thread, new, .. } => {
                 loaded.with_bot(rows, thread).await?;
                 rows.new_row::<Turn>(new.as_str()).await?;
+            }
+            Intent::Forward {
+                thread, new, what, ..
+            } => {
+                loaded.with_bot(rows, thread).await?;
+                rows.new_row::<Turn>(new.as_str()).await?;
+                match what {
+                    PassOn::Message { turn, .. } | PassOn::Quote { turn } => {
+                        loaded.said = Some(rows.need(turn.as_str()).await?);
+                    }
+                    PassOn::Reply { turn, .. } => {
+                        let said: Turn = rows.need(turn.as_str()).await?;
+                        loaded.said_end = Some(rows.need(turn.as_str()).await?);
+                        loaded.said_in = Some(rows.need(said.thread.as_str()).await?);
+                        loaded.said = Some(said);
+                    }
+                }
             }
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
@@ -1028,6 +1081,28 @@ impl Loaded {
                 request: request.clone(),
                 authority: *authority,
             },
+            Intent::Forward {
+                new, what, note, ..
+            } => {
+                let turn = self.said.as_ref().ok_or(Error::NotFound)?;
+                let what = match what {
+                    PassOn::Message { id, .. } => Forwarded::Message { turn, id },
+                    PassOn::Quote { .. } => Forwarded::Quote { turn },
+                    PassOn::Reply { text, .. } => Forwarded::Reply {
+                        thread: self.said_in.as_ref().ok_or(Error::NotFound)?,
+                        turn,
+                        end: self.said_end.as_ref().ok_or(Error::NotFound)?,
+                        text: text.clone(),
+                    },
+                };
+                Command::Forward {
+                    bot: the_bot()?,
+                    thread: the_thread()?,
+                    new: new.clone(),
+                    what,
+                    note: note.clone(),
+                }
+            }
             Intent::Withdraw { .. } => Command::Withdraw {
                 bot: the_bot()?,
                 thread: the_thread()?,
@@ -1269,6 +1344,7 @@ impl Follow<'_> {
         };
         let reach = Reach {
             threads: &touched.threads,
+            reacted: &touched.reacted,
             active: touched.active,
             providers: &offered.providers,
             limits: &offered.limits,
@@ -1326,6 +1402,7 @@ impl Follow<'_> {
 struct Touched {
     nothing: bool,
     threads: Vec<Thread>,
+    reacted: Vec<Reacted>,
     /// No more than [`ACTIVE_THREADS_MAX`](rules::ACTIVE_THREADS_MAX) are counted.
     active: usize,
 }
@@ -1339,7 +1416,7 @@ impl Touched {
             } => &deeds[..],
             Report::Ended { .. } | Report::SessionLost { .. } => &[],
         };
-        let (mut named, mut opens) = (BTreeSet::new(), false);
+        let (mut named, mut to, mut opens) = (BTreeSet::new(), BTreeSet::new(), false);
         for deed in deeds {
             match deed {
                 Deed::Open { thread, turn, .. } => {
@@ -1348,10 +1425,11 @@ impl Touched {
                     rows.new_row::<Turn>(turn.as_str()).await?;
                     opens = true;
                 }
-                Deed::Message { thread, turn, .. } => {
+                Deed::Message { thread, turn, .. } | Deed::Forward { thread, turn, .. } => {
                     rows.new_row::<Turn>(turn.as_str()).await?;
                     named.insert(thread);
                 }
+                Deed::React { turn, .. } => _ = to.insert(turn),
                 Deed::Continue { turn, .. } => rows.new_row::<Turn>(turn.as_str()).await?,
                 Deed::Rename { thread, .. } | Deed::Retarget { thread, .. } => {
                     named.insert(thread);
@@ -1366,6 +1444,13 @@ impl Touched {
                 threads.extend(rows.read(id.as_str()).await?);
             }
         }
+        let mut reacted = Vec::new();
+        for id in to {
+            if let Some(turn) = rows.read(id.as_str()).await? {
+                let reactions = rows.read(id.as_str()).await?;
+                reacted.push(Reacted { turn, reactions });
+            }
+        }
         let active = if opens {
             rows.count_active(own.bot()).await?
         } else {
@@ -1374,6 +1459,7 @@ impl Touched {
         Ok(Self {
             nothing: deeds.is_empty(),
             threads,
+            reacted,
             active,
         })
     }
