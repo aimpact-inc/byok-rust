@@ -412,13 +412,23 @@ impl Thread {
         }
     }
 
-    /// When the first open ask ends by itself.
-    pub fn expires_at(&self) -> Option<u64> {
-        let ends = self.asks().iter().filter_map(|ask| match ask {
+    /// When the first open question takes its default answer. While the Bot is stopped it does
+    /// not, however late it is.
+    pub fn question_due_at(&self) -> Option<u64> {
+        let due = self.asks().iter().filter_map(|ask| match ask {
             Ask::Question { expires_at, .. } => *expires_at,
-            Ask::Card { step, .. } => Some(step.ends_at()),
+            Ask::Card { .. } => None,
         });
-        ends.min()
+        due.min()
+    }
+
+    /// When the first [`Step`] of an open card is over.
+    pub fn card_due_at(&self) -> Option<u64> {
+        let due = self.asks().iter().filter_map(|ask| match ask {
+            Ask::Card { step, .. } => Some(step.ends_at()),
+            Ask::Question { .. } => None,
+        });
+        due.min()
     }
 
     /// The turn that starts next, when nothing runs. A store that has room for one more run takes

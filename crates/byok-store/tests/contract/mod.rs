@@ -1,6 +1,7 @@
 //! Checks shared by all backends. Each check gets an empty database. Every call to
 //! `open` must return an independent connection to that same database.
 
+pub mod actions;
 pub mod devices;
 pub mod register;
 pub mod runs;

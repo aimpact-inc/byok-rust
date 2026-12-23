@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// What a runtime can do. The device reads this; it never compares runtime names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,9 +34,13 @@ pub struct Descriptor {
     /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
     /// the user from `cwd` by itself.
     pub instructions: bool,
+    /// The runtime keeps its file tools inside [`Launch::file_scope`].
+    pub file_scope: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
+    pub subscription: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -63,11 +67,27 @@ pub struct Launch {
     /// names the same text. Whatever changes, such as the date, belongs into a prompt.
     pub instructions: Option<String>,
     pub provider: Option<Provider>,
+    /// The agent must be signed in with a subscription of its user. Otherwise it does not start, so
+    /// that nothing goes to an account that pays by use.
+    pub subscription: bool,
     pub resume: Option<SessionRef>,
     pub provider_key: Option<ProviderKey>,
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
+    /// The only directories that the file tools may use. `None` means every path of the user. It does
+    /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
+    /// is named.
+    pub file_scope: Option<Vec<FileRoot>>,
+}
+
+/// A directory that a task may use, with everything below it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRoot {
+    #[serde(with = "pipe::path")]
+    pub path: PathBuf,
+    /// Without it the files can only be read.
+    pub writable: bool,
 }
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
@@ -281,6 +301,7 @@ pub enum Evidence {
 pub enum OpenError {
     #[error("the runtime cannot honor `{0}`")]
     Unsupported(String),
+    /// The launch does not name it, or the agent does not have it.
     #[error("the runtime needs `{0}`")]
     Missing(String),
     /// Another try cannot help. The session began with something that this launch does not have, such
@@ -288,12 +309,42 @@ pub enum OpenError {
     #[error("the session cannot be resumed: {0}")]
     NotResumable(String),
     #[error("the runtime is not available: {0}")]
-    Unavailable(String),
+    Unavailable(Unavailable),
     #[error("the runtime did not start: {0}")]
     Failed(String),
     /// The start failed, and what it had started may still run.
     #[error(transparent)]
     StillRunning(#[from] StillRunning),
+}
+
+/// Why the agent cannot run on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{reason}")]
+pub struct Unavailable {
+    pub cause: UnavailableCause,
+    /// May name a path of the user, so only the cause may leave the device.
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnavailableCause {
+    NotInstalled,
+    /// The system does not start it, or it fails at once.
+    NotExecutable,
+    TooOld,
+    /// It did not answer in time. Another try can help.
+    TimedOut,
+    /// It gave another answer than the agent does.
+    Unrecognized,
+}
+
+/// The agent that a launch would start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    /// Absolute. It belongs into [`Launch::executable`].
+    #[serde(with = "pipe::path")]
+    pub executable: PathBuf,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -319,11 +370,27 @@ pub struct StillRunning(pub String);
 pub trait Runtime: Send + Sync {
     fn descriptor(&self) -> &Descriptor;
 
+    /// Looks for the agent without starting a session or changing anything. Call [`probe`], which
+    /// first checks the launch against the descriptor.
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError>;
+
     /// Starts a session. Call [`open`], which first checks the launch against the descriptor.
     ///
     /// A caller that drops it gets no proof that everything has ended, so the workspace must stay
     /// locked. Limit the time inside, as the client of a worker process does.
     async fn start(&self, launch: Launch) -> Result<Session, OpenError>;
+
+    /// A start that its caller can give up: once `ended` is `true` or its sender is gone, this
+    /// returns soon, with the proof of any failed start. A driver may ignore `ended`, because the
+    /// device ends its whole worker.
+    async fn start_unless(
+        &self,
+        launch: Launch,
+        ended: watch::Receiver<bool>,
+    ) -> Result<Session, OpenError> {
+        drop(ended);
+        self.start(launch).await
+    }
 }
 
 /// No call waits until somebody takes an event, so a caller that does not read can still interrupt
@@ -349,7 +416,28 @@ pub struct Session {
 
 /// Starts a session, and refuses an option that the runtime would ignore or that it misses.
 pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, OpenError> {
-    let can = runtime.descriptor();
+    let (_never, ended) = watch::channel(false);
+    open_unless(runtime, launch, ended).await
+}
+
+/// [`open`] with [`Runtime::start_unless`].
+pub async fn open_unless(
+    runtime: &dyn Runtime,
+    launch: Launch,
+    ended: watch::Receiver<bool>,
+) -> Result<Session, OpenError> {
+    check(runtime.descriptor(), &launch)?;
+    runtime.start_unless(launch, ended).await
+}
+
+/// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without
+/// [`Launch::executable`] it searches where the user could have installed the agent.
+pub async fn probe(runtime: &dyn Runtime, launch: Launch) -> Result<Found, OpenError> {
+    check(runtime.descriptor(), &launch)?;
+    runtime.probe(launch).await
+}
+
+fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     for (requested, supported, option) in [
         (launch.resume.is_some(), can.resume, "resume"),
         (
@@ -369,11 +457,17 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             can.instructions,
             "instructions",
         ),
+        (launch.file_scope.is_some(), can.file_scope, "file_scope"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
             false,
             "model",
+        ),
+        (
+            launch.subscription,
+            can.subscription && launch.provider_key.is_none(),
+            "subscription",
         ),
     ] {
         if requested && !supported {
@@ -383,5 +477,8 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
     }
-    runtime.start(launch).await
+    if launch.file_scope.is_some() && launch.tool_gate.is_none() {
+        return Err(OpenError::Missing("tool_gate".into()));
+    }
+    Ok(())
 }

@@ -4,13 +4,20 @@
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
 //! [`execute`] are the only ways to change an attempt that stands alone, and the functions of
 //! [`runs`] the only ways to change a run and its attempts, so every backend gets the same rules.
+//! What the Host does elsewhere is kept in [`actions`].
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
 //! in a [`Mailbox`].
+//!
+//! Contents that are too large for a row are [`blobs`].
 
+pub mod actions;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod adapter;
+pub mod blobs;
 pub mod devices;
+#[cfg(feature = "files")]
+mod file_blobs;
 mod journal;
 mod mailbox;
 #[cfg(feature = "postgres")]
@@ -23,6 +30,8 @@ mod sqlite_journal;
 #[cfg(feature = "sqlite")]
 mod sqlite_mailbox;
 
+#[cfg(feature = "files")]
+pub use file_blobs::FileBlobs;
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
 #[cfg(feature = "postgres")]

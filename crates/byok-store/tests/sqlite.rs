@@ -144,6 +144,18 @@ async fn due_runs_come_in_order_and_page_by_page() {
     contract::runs::due_in_order(async || open(&dir)).await;
 }
 
+#[tokio::test]
+async fn an_action_and_the_rows_of_its_asker_commit_together() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::one_commit_with_rows(async || open(&dir)).await;
+}
+
+#[tokio::test]
+async fn due_actions_come_in_order_and_page_by_page() {
+    let dir = TempDir::new().unwrap();
+    contract::actions::due_in_order(async || open(&dir)).await;
+}
+
 #[test]
 fn an_unknown_file_is_refused_and_stays_unchanged() {
     let dir = TempDir::new().unwrap();

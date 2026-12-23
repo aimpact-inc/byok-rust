@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+files = ["dep:tokio"]
 postgres = ["dep:deadpool-postgres", "dep:serde_json", "dep:tokio", "dep:tokio-postgres"]
 sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
 
@@ -17,12 +18,13 @@ byok-kernel.workspace = true
 deadpool-postgres = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
-byok-store = { path = ".", features = ["postgres", "sqlite"] }
+byok-store = { path = ".", features = ["files", "postgres", "sqlite"] }
 rusqlite = { workspace = true, features = ["trace"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -7,7 +7,7 @@ use super::ask::{About, follow};
 use super::{
     Bot, Decision, Effect, Kind, Refusal, Reply, Row, Rule, Scope, Source, Thread, commit,
 };
-use crate::{CardId, PersonId, TurnId};
+use crate::{CardId, ClaimId, PersonId, TurnId};
 use serde::{Deserialize, Serialize};
 
 /// How long the owner can decide about a card.
@@ -57,8 +57,12 @@ pub enum Step {
     Pending { expires_at: u64 },
     /// Approved. The action has not started.
     Approved { approval: Approval },
-    /// Somebody carries the action out. Nobody else ever does.
-    Acting { approval: Approval, until: u64 },
+    /// The holder of the claim carries the action out. Nobody else ever does.
+    Acting {
+        approval: Approval,
+        claim: ClaimId,
+        until: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,7 +75,7 @@ pub struct Approval {
 #[serde(rename_all = "snake_case")]
 pub enum Approver {
     Owner,
-    /// The rule of this scope for the action of the card.
+    /// The owner's rule of this scope for the action of the card.
     Rule(Scope),
 }
 
@@ -128,7 +132,7 @@ pub enum NotRun {
 pub enum Lost {
     Cancelled,
     Deadline,
-    /// The process that carried it out is gone.
+    /// The process that held the claim is gone.
     HostRestarted,
     /// Whoever carries it out did not take it over in time.
     StartTimeout,
@@ -191,18 +195,22 @@ pub enum OnCard<'a> {
     /// Claims the action. Only [`Reply::Act`] allows the caller to carry it out.
     Start {
         bot: &'a Bot,
+        claim: ClaimId,
         /// The action as the Host offers it now.
         offer: Option<&'a Offer>,
         /// The row of the rule that approved the card, when a rule did.
         rule: Option<&'a Rule>,
     },
     End {
+        /// Of the [`Step::Acting`] that ends. A process that starts again ends only the claims of
+        /// the process that it replaces.
+        claim: ClaimId,
         report: ActionReport,
     },
     Cancel {
         by: PersonId,
     },
-    /// Ends the step whose time is over: see [`Thread::expires_at`].
+    /// Ends the step whose time is over: see [`Step::ends_at`].
     Expire,
 }
 
@@ -221,7 +229,8 @@ impl Step {
         }
     }
 
-    pub(super) fn ends_at(&self) -> u64 {
+    /// When the step is over, if nothing happens before.
+    pub fn ends_at(&self) -> u64 {
         match self {
             Self::Pending { expires_at } => *expires_at,
             Self::Approved { approval } => approval.at.saturating_add(APPROVAL_MS),
@@ -292,7 +301,7 @@ pub(super) fn decide(
                 by: Approver::Owner,
                 at: now,
             };
-            let allow = |kind| Rule::allow(rule, Scope::Bot(bot.id().clone()), kind, now);
+            let allow = |kind| Rule::allow(rule, &by, Scope::Bot(bot.id().clone()), kind, now);
             let written = match (verdict, &card.proposal) {
                 (Verdict::Reject, _) => return end_with(CardEnding::Rejected, Vec::new()),
                 (Verdict::ApproveAlways, Proposal::Rule { .. }) => return Err(Refusal::AlwaysAsk),
@@ -310,7 +319,12 @@ pub(super) fn decide(
             rows.extend(written);
             Ok(commit(rows, Reply::Done))
         }
-        OnCard::Start { bot, offer, rule } => {
+        OnCard::Start {
+            bot,
+            claim,
+            offer,
+            rule,
+        } => {
             thread.belongs_to(bot.id())?;
             let (Some(Step::Approved { approval }), Proposal::Action(action)) =
                 (at, &card.proposal)
@@ -320,10 +334,11 @@ pub(super) fn decide(
             let revoked = match &approval.by {
                 Approver::Owner => false,
                 Approver::Rule(scope) => {
-                    let rule = rule.filter(|rule| rule.scope() == scope);
+                    let owner = &card.about.owner;
+                    let rule = rule.filter(|rule| rule.scope() == scope && rule.owner() == owner);
                     !rule
                         .ok_or(Refusal::WrongRow)?
-                        .covers(bot.id(), &action.kind)
+                        .covers(owner, bot.id(), &action.kind)
                 }
             };
             let ready = match offer {
@@ -348,7 +363,14 @@ pub(super) fn decide(
             match ready {
                 Ok(until) => {
                     let mut next = thread.clone();
-                    next.set_card(&card.id, Step::Acting { approval, until });
+                    next.set_card(
+                        &card.id,
+                        Step::Acting {
+                            approval,
+                            claim,
+                            until,
+                        },
+                    );
                     let card = card.id.clone();
                     Ok(commit(vec![Row::Thread(next)], Reply::Act { card, until }))
                 }
@@ -358,10 +380,18 @@ pub(super) fn decide(
                 }
             }
         }
-        OnCard::End { report } => {
-            let Some(Step::Acting { approval, .. }) = at else {
+        OnCard::End { claim, report } => {
+            let Some(Step::Acting {
+                approval,
+                claim: held,
+                ..
+            }) = at
+            else {
                 return Err(Refusal::CardNotReady);
             };
+            if held != claim {
+                return Err(Refusal::ClaimedByAnother);
+            }
             let lost = |why| ActionOutcome::Unknown { why };
             let outcome = match report {
                 _ if late => lost(Lost::Deadline),

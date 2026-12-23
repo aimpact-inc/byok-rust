@@ -1,7 +1,7 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
-    Descriptor, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime, SessionRef,
-    ToolCall, ToolGate, Verdict, open,
+    Descriptor, FileRoot, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime,
+    SessionRef, ToolCall, ToolGate, Verdict, open, probe,
 };
 use std::sync::Arc;
 
@@ -16,10 +16,12 @@ fn launch() -> Launch {
         effort: None,
         instructions: None,
         provider: None,
+        subscription: false,
         resume: None,
         provider_key: None,
         mcp_servers: Vec::new(),
         tool_gate: None,
+        file_scope: None,
     }
 }
 
@@ -50,7 +52,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 7] = [
+    let cases: [(&str, Launch); 9] = [
         (
             "resume",
             Launch {
@@ -93,14 +95,54 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
                 ..launch()
             },
         ),
+        ("file_scope", with_file_scope(None)),
         ("provider", with_provider(None)),
+        (
+            "subscription",
+            Launch {
+                subscription: true,
+                ..launch()
+            },
+        ),
     ];
     for (option, launch) in cases {
         let printed = format!("{launch:?}");
         assert!(!printed.contains("secret"), "{printed}");
-        let refused = open(&ScriptedRuntime::plain(), launch).await.map(drop);
-        assert_eq!(refused, Err(OpenError::Unsupported(option.into())));
+        let unsupported = OpenError::Unsupported(option.into());
+        // Before a claim the answer is the same.
+        let refused = probe(&ScriptedRuntime::plain(), launch.clone()).await;
+        assert_eq!(refused.map(drop), Err(unsupported.clone()));
+        let refused = open(&ScriptedRuntime::plain(), launch).await;
+        assert_eq!(refused.map(drop), Err(unsupported));
     }
+}
+
+fn with_file_scope(tool_gate: Option<Arc<dyn ToolGate>>) -> Launch {
+    Launch {
+        tool_gate,
+        file_scope: Some(vec![FileRoot {
+            path: "/workspace".into(),
+            writable: true,
+        }]),
+        ..launch()
+    }
+}
+
+/// It does not hold for commands, so the Host has to decide about them.
+#[tokio::test]
+async fn a_file_scope_needs_a_tool_gate() {
+    let runtime = ScriptedRuntime::new(Descriptor {
+        tool_gate: true,
+        file_scope: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    });
+    let gated = with_file_scope(Some(Arc::new(DenyAll)));
+    assert!(open(&runtime, gated).await.is_ok());
+    let refused = open(&runtime, with_file_scope(None)).await;
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Missing("tool_gate".into()))
+    );
 }
 
 fn with_provider(model: Option<String>) -> Launch {
