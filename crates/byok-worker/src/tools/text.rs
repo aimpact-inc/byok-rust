@@ -100,7 +100,7 @@ fn a_cut_keeps_whole_characters() {
     for at in 0..=text.len() {
         let (start, end) = (whole_end(&text[..at]), whole_start(&text[at..]));
         assert!(std::str::from_utf8(start).is_ok() && std::str::from_utf8(end).is_ok());
-        assert!(text.len() - start.len() - end.len() < 4);
+        assert!(text.len() - start.len() - end.len() <= 4);
     }
     // What is no character stays, so that it can be told.
     assert_eq!(whole_end(b"a\xff"), b"a\xff");
