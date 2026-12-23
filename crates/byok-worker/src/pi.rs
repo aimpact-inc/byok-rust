@@ -216,7 +216,13 @@ impl Runtime for Pi {
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
         configured(&launch)?;
-        let program = spawn_blocking(move || program(&launch));
+        let program = spawn_blocking(move || {
+            // Before anybody claims the task.
+            if launch.resume.is_some() {
+                directory(&launch)?;
+            }
+            program(&launch)
+        });
         Ok(Found {
             executable: program.await.map_err(failed)??,
             version: None,

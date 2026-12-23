@@ -276,7 +276,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 - **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
-- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；列表变了就报 `NotResumable`，要开新会话（I12）。
+- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。会话开始时，设备把 `Serving::digest` 按 sessionRef 记进账本。要重开的会话如果现在有别的工具，设备在认领之前就以 `reader_session_unavailable` 拒绝，Host 听到后自己开新会话（I12）。没有记录就是当时没有工具。
 - **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
@@ -297,7 +297,7 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 
 合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。违反一条，Host 就拒绝整份结果，而回合已经付了钱。所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
-一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。
+一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。结果从 agent 直接到网关，不经过 worker 的替换，所以里面有 provider key 或网关地址的结果不收，理由里不重复它们。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
 
@@ -364,6 +364,41 @@ sequenceDiagram
 **动作只发生一次。** 卡片的 id 就是动作的 key。卡片进入“执行中”和动作开始在同一次提交里，结束也是。`advance` 交出已批准的卡片，产品给每张卡片开一个任务去调用 `Turns::act`；没人接手，一分钟后再交一次。主人停止时，同一个进程里的动作马上中断，之后由 `Actions` 去查结果。查得晚了，不新开回合，写进这个线程的下一条消息。
 
 **只有主人说了算。** `Turns::command` 是人下命令的唯一入口，先认 Bot 的主人。模型给不了任何 id：新线程、回合、提问和卡片的 id 都由 Host 从回合算出来，重读同一份结果得到同样的 id。
+
+### 定时任务
+
+`byok_bot_collaboration::routine::Routines` 到点就给 Bot 一个回合。每个定时任务有自己的线程，id 相同。它的行写着下一次的时间，开始回合的那次提交同时把这个时间往后移，所以一个时间最多开始一次。
+
+- Host 停过之后只补一次：最近错过的那个时间，不超过 7 天，并在请求里写明本来是几点。
+- 新的一次到了，还在等的上一次作废，在跑的继续。
+- 主人的修改对下一次开始生效，在跑的那次不变。暂停期间错过的不补。到了点还没开始就被改掉的，留下一条记录。
+- Bot 暂停时到点不开始，行里留下原因；Bot 归档了，定时任务也就结束。
+- 一个 Bot 最多 8 个没结束的定时任务。没结束的任务让它的线程保持打开。
+- Bot 自己也能建、改和结束定时任务，规则在 `rules/routine.rs`：只有主线程可以，外面来的内容不可以，只观察的 Bot 要主人开口才能建、改或结束。建它的回合有多大权限，每次开始就有多大权限；Bot 改了主人的任务，权限降到 Bot 的。
+
+### 渠道
+
+`byok_bot_collaboration::channel` 让主人在聊天平台上和 Bot 说话。产品为平台实现 `Channel`，它只验证和翻译，Host 作决定，规则在 `rules/channel.rs`。
+
+```mermaid
+stateDiagram-v2
+  [*] --> Waiting: 回合结束的同一次提交
+  Waiting --> Sending: 一次尝试是一个动作
+  Sending --> Arrived: 平台收下，或平台回显
+  Sending --> Waiting: 确定没收下，可以再试
+  Sending --> Refused: 不能再试，或已试 3 次
+  Waiting --> Refused: 没有路可走
+  Waiting --> Arrived: 平台回显
+```
+
+- **不重复发。** 一次尝试就是 `Actions` 的一个动作，key 带着第几次。没有答复就去查，24 小时内间隔越来越长；查不清就停在 `Sending`，主人看到“可能没送达”，可以自己再发一条。平台确定没收到，才有下一次尝试。平台每次拿到的投递 id 都一样。
+- **路。** 先用主人那条消息的回复凭据；过期了，走主人允许过的地址；都没有就不发，主人在应用里看。回合结束时回复凭据已经过期，也留下一条“太晚了”的记录，主人允许地址以后可以再发。撤回允许，等着的消息立刻作废。
+- **凭据。** 回复凭据只在收到的那条消息的行里，发送时才读出来；过期或没有东西再需要它，就删掉。动作的记录和 `Channels::received` 的列表里都没有它。
+- **发什么。** 主线程的答案、提问和卡片。别的线程只发一条“需要你”，内容在应用里看。
+- **谁能说话。** 只有适配器验证过、并且是 Bot 主人的人能开始回合。别人、别的 Bot、群里的消息什么都不会开始。没验证的人和不是主人的人，每个对话只留最近 50 条记录，最多 30 天，和主人的消息不在同一行。
+- **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则。
+
+`Channels::due` 列出该发的，产品给每条开一个任务去调用 `Channels::send`，因为它要等平台。
 
 ## HTTP 应用
 
