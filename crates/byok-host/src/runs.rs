@@ -24,9 +24,10 @@ use byok_kernel::attempt;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Command, Run};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
-use byok_store::blobs::BlobStore;
+use byok_store::blob_rows;
+use byok_store::blobs::{BlobError, BlobId, BlobStore};
 use byok_store::runs::{
-    self, Cleaned, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore,
+    self, Cleaned, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore, WakingRow,
 };
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::Payload;
@@ -38,6 +39,8 @@ use std::sync::Arc;
 use work::Ready;
 
 const PAGE: u32 = 64;
+/// How long a blob of the product stays that nothing names yet.
+const PUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// What goes into the commit of a step beside its run.
 #[derive(Clone, Debug, Default)]
@@ -169,6 +172,9 @@ impl<J: Join> runs::Join for Together<'_, J> {
             let admitted = readers.admit(self.runs, self.tenant, submission, offer);
             admitted.await.map_err(blob(true))?;
         }
+        if let (Some(attempt), Some(said)) = (&change.attempt, self.said) {
+            readers.keep(self.runs, self.tenant, attempt, said).await?;
+        }
         let added = self.join.join(change).await.map_err(|error| match error {
             JoinError::Refused(refusal) => JoinError::Refused(Refused::Join(refusal)),
             JoinError::Store(error) => JoinError::Store(error),
@@ -195,7 +201,7 @@ impl<J: Join> runs::Join for Together<'_, J> {
                 joined.submissions.push((ready.submission, ready.request));
             }
         }
-        joined.rows.extend(readers.into_rows());
+        readers.finish(&mut joined);
         Ok(joined)
     }
 }
@@ -235,9 +241,20 @@ impl Runs {
         &*self.store
     }
 
-    /// The product puts here what an offer names, before it submits the offer.
+    /// The product reads contents here. It stores them with [`Runs::put`].
     pub fn blobs(&self) -> &dyn BlobStore {
         &*self.blobs
+    }
+
+    /// Stores what an offer or a message to a Bot names, before the product submits it. Something
+    /// has to name it within a day. After an error, a repetition continues.
+    pub async fn put(
+        &self,
+        tenant: &TenantId,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<BlobId, BlobError> {
+        blob_rows::put(&*self.store, &*self.blobs, tenant, bytes, now + PUT_MS).await
     }
 
     /// Accepts work. Every attempt of the run offers the same content. The commit of the run lets
@@ -408,6 +425,17 @@ impl Runs {
             }
         }
         Ok(Cleaned { next, failed })
+    }
+
+    /// Removes the contents that nothing names any more, see [`blob_rows::clean`]. After
+    /// [`Runs::clean`] it also finds those of the runs that were just forgotten.
+    pub async fn clean_blobs(
+        &self,
+        now: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Cleaned<WakingRow>, StoreError> {
+        blob_rows::clean(&*self.store, &*self.blobs, now, after, limit).await
     }
 
     /// The first time at which [`Runs::advance`] has something to do. It can lie in the past.

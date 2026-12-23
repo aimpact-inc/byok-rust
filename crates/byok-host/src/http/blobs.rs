@@ -12,7 +12,9 @@ use super::limits::Open;
 use super::{App, SMALL_BODY};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, TenantId};
+use byok_store::blob_rows;
 use byok_store::blobs::{BlobError, BlobId, Reader, Upload};
 use byok_store::devices::Device;
 use byok_wire::v9::http::{
@@ -37,6 +39,9 @@ const ADDRESS_MS: u64 = 15 * 60_000;
 const UPLOAD_MS: u64 = 15 * 60_000;
 /// How long an upload may send nothing.
 const IDLE_MS: u64 = 30_000;
+/// How long an upload stays that nothing names yet. A device can sleep over a weekend before it
+/// sends the message that names it.
+const UPLOADED: Keep = Keep::DEFAULT;
 const DOMAIN: &str = "byok-blob-address-v1";
 const SIGNATURE: &str = "&sig=";
 
@@ -202,8 +207,8 @@ impl App {
     /// every blob of the tenant: a device that knows a digest can ask whether the content exists.
     async fn finalize_blob(&self, parts: &Parts, name: &str) -> Result<Response<Answer>, Stop> {
         let device = self.authenticate(parts).await?;
-        let size = self.runs.blobs.size(&device.tenant, blob_id(name)?).await?;
-        size.ok_or_else(missing)?;
+        let found = blob_rows::find(&*self.runs.store, &device.tenant, blob_id(name)?).await;
+        found.map_err(internal)?.ok_or_else(missing)?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
@@ -253,9 +258,12 @@ impl App {
         if still.map_err(internal)?.map(|still| still.tenant) != Some(device.tenant.clone()) {
             return Err(unauthorized().into());
         }
-        upload.finish().await?;
         let (tenant, device) = (&device.tenant, &device.installation);
-        let uploaded = self.runs.uploaded(tenant, device, id).await;
+        let until = UPLOADED.after(self.environment.now());
+        let expected = blob_rows::expect(&*self.runs.store, tenant, id, until).await;
+        expected.map_err(internal)?;
+        upload.finish().await?;
+        let uploaded = self.runs.uploaded(tenant, device, id, size, until).await;
         uploaded.map_err(internal)?;
         Ok(empty(StatusCode::NO_CONTENT))
     }

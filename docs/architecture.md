@@ -274,11 +274,11 @@ sequenceDiagram
 
 Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放开。home 正在用时，新任务以可重试的原因拒绝；只有前一个任务已经有结果、worker 正在收尾时才等它。
 
-`homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。
+`homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。接着跑读者的会话要回到原来的目录，设备在 `<root>/readers/<agent>/` 里记着哪个会话在哪个目录；目录清掉以后，这个会话就用 `reader_session_unavailable` 拒绝。写者和读者不能接对方的会话。
 
-**没有哪个 runtime 能完全挡住读者写记忆。** 设备在开始和结束时比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。读者看到的是正在用的文件，没有快照。
+**没有哪个 runtime 能完全挡住读者写记忆。** 设备在开始时和 agent 的进程都结束后比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。取消和超时的报告不等进程结束，写 `unmeasured`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。读者看到的是正在用的文件，没有快照。
 
-有些事当前进程再也证明不了：没有释放就丢掉的 `HomeWriter`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
+有些事当前进程再也证明不了：没有释放就丢掉的 `HomeLease`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
 
 ## 给 agent 的工具
 
@@ -437,7 +437,7 @@ stateDiagram-v2
 长的指令、图片和设备的产物作为 blob 单独传。
 
 - blob 的 id 就是内容的 SHA-256，每个租户各存各的。读取方拿到的每个字节都比对过摘要：`byok_store::blobs` 的类型不让没比对过的内容出去，流式读取也一样。内容被换掉时，设备得到错误或中断的应答，产品再放一次同一份内容就修好；设备不一定会重传，因为它能读到的 blob，TS 设备端可能直接引用。
-- 产品先把 blob 放进 `Runs::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
+- 产品先用 `Runs::put` 存 blob，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
 - 地址只允许一种操作：读这个 blob，或写入它。签名绑定方法、租户、设备、blob、大小和到期时间。租户每次都从设备的登记行来，所以吊销后没到期的地址也失效。
 - 上传 30 秒没有新数据就中断，最长 15 分钟。写完时再查一次设备，已吊销的不算数。
 - 设备问 `finalize` 时，本租户有这个摘要就答“有”，不管是谁传的。
@@ -446,9 +446,24 @@ stateDiagram-v2
 
 - 每条消息一行，记着 Run、Attempt 和设备给的名字、类型、内容或 blob。重复发来的同一条得到同样的答复，不会多一行。
 - 设备只能引用自己上传过、或本来就能读的 blob。只知道摘要不够。
-- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
+- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 到期后清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
 - 加密任务的产物原样保存，Host 打不开。
-- offer 或产物引用了 blob，同一次提交就在 `blob-uses` 记下这个 Run 需要它，两种原因各记一行。清理时从 Run 和从 blob 两边都查得到，可以只结束其中一种。
+
+没人引用的 blob 由 `Runs::clean_blobs` 清理，产品每天在 `Runs::clean` 之后调用一次。规则在 `byok_store::blob_rows`：
+
+| 谁引用 | 留到什么时候 |
+| --- | --- |
+| offer | Run 结束七天后忘掉内容，引用在同一次提交里结束 |
+| 产物，和终态报告里的 `artifactRefs` 或密文 | 一直留着 |
+| Bot 消息里的图片 | 和消息一样久 |
+| 还没人引用，产品存的 | 24 小时 |
+| 还没人引用，设备上传的 | 七天：设备可能睡过一个周末才发引用它的消息 |
+
+- 引用和它所属的行在同一次提交里写下。这次提交还要求 blob 的行没变，所以清理和引用不会错过对方：要么引用留住 blob，要么引用的一方得知 blob 没了。
+- 每次上传写两次库：内容落盘之前和之后各一次。中间被强杀，留下的行会到期，清理接着做完。
+- 清理只删它看过的那一份。同时传完的另一份留着。
+- `task.progress` 里的长输出只在它的上传期限内留着。Host 不存进度，要长期保存进度的产品得自己另存一份。
+- 终态报告引用了 Host 没有的 blob，报告照样算数，这个引用不留住任何东西。TS 版也这样。
 
 产品用 `App::watch`，或者同样内容的 server-sent events 地址，看一个 Run 正在做什么：
 

@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Work, Workspaces as _};
+use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
 use byok_device::restart::RestartNeeded;
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
@@ -182,13 +182,13 @@ fn readers_work_beside_the_writer_in_directories_of_their_own() {
 
     let mut writer = device.acquire("a", Access::Writer).unwrap();
     let mut readers: Vec<_> = (1..=8)
-        .map(|index| device.read("a", &format!("task.{index}")).unwrap())
+        .map(|index| device.read("a", &format!("task.{index}"), None).unwrap())
         .collect();
     assert_eq!(readers[0].run_path(), Some(runs.join("task.1")));
     assert_eq!(readers[0].path(), writer.path());
-    let busy = |run| matches!(device.read("a", run), Err(HomeError::Busy));
+    let busy = |run| matches!(device.read("a", run, None), Err(HomeError::Busy));
     assert!(busy("task.9"));
-    device.read("b", "task.1").unwrap().release();
+    device.read("b", "task.1", None).unwrap().release();
 
     if cfg!(unix) {
         // Windows does not let this test change the times.
@@ -200,28 +200,81 @@ fn readers_work_beside_the_writer_in_directories_of_their_own() {
     readers[0].release();
     // The directory stays for the next session.
     assert!(runs.join("task.1").exists());
-    readers.push(device.read("a", "task.9").unwrap());
+    readers.push(device.read("a", "task.9", None).unwrap());
     assert!(busy("task.10") && busy("task.9"));
     writer.release();
     for reader in &mut readers {
         reader.release();
     }
     for run in ["", ".", "..", "a/b", r"a\b", ".hidden", "C:x", "a.", "é"] {
-        let refused = device.read("a", run);
+        let refused = device.read("a", run, None);
         assert!(matches!(refused, Err(HomeError::InvalidRun)), "{run}");
     }
 }
 
-/// Admits every offer. Whoever has a content is a reader.
+#[test]
+fn a_reader_goes_on_where_its_session_was() {
+    let (_temp, root) = storage();
+    let device = homes(&root);
+    let runs = root.join("agents/a/.byok/runs");
+    let mut first = device.read("a", "first", None).unwrap();
+    first.remember("session").unwrap()().unwrap();
+    assert!(matches!(
+        device.read("a", "second", Some("session")),
+        Err(HomeError::Busy)
+    ));
+    first.release();
+
+    // Also after a restart.
+    drop(device);
+    let device = homes(&root);
+    let mut second = device.read("a", "second", Some("session")).unwrap();
+    assert_eq!(second.run_path(), Some(runs.join("first")));
+    assert!(!runs.join("second").exists());
+    // A runtime may give the session another name.
+    second.remember("renamed").unwrap()().unwrap();
+    second.release();
+    let gone = |agent, session| {
+        let refused = device.read(agent, "new", Some(session));
+        matches!(refused, Err(HomeError::NoSession))
+    };
+    assert!(gone("a", "session") && gone("b", "renamed") && gone("a", ""));
+    assert!(device.is_of_reader("a", "renamed") && !device.is_of_reader("a", "session"));
+
+    fs::remove_dir_all(runs.join("first")).unwrap();
+    assert!(gone("a", "renamed") && !device.is_of_reader("a", "renamed"));
+    device.read("a", "third", None).unwrap().release();
+    assert!(!root.join("readers/a/first").exists());
+}
+
+/// Whoever "reads" is a reader. Declines what cannot be read, and what is "refused".
 struct Anybody;
+
+fn refusal(reason: &str) -> Declined {
+    Declined::Unable(Refusal {
+        reason: reason.to_owned(),
+        code: None,
+        cause: None,
+        retryable: false,
+    })
+}
 
 #[async_trait]
 impl Admission for Anybody {
-    fn is_reader(&self, content: &str) -> bool {
-        !content.is_empty()
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        if content == "unreadable" {
+            return Err(refusal(content));
+        }
+        Ok(HomeUse {
+            is_reader: content == "reads",
+            resume: None,
+        })
     }
 
-    async fn admit(&self, _: &Offer, _: &str, place: &Place) -> Result<Work, Declined> {
+    async fn admit(&self, _: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        if content == "refused" {
+            return Err(refusal(content));
+        }
         Ok(Work {
             runtime: Arc::new(ScriptedRuntime::plain()),
             launch: place.launch(BTreeMap::new()),
@@ -247,6 +300,9 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     let (writer, first, second) = (offer("w"), offer("r1"), offer("r2"));
     let home = root.join("agents/a");
     workspaces.admit(&writer, "").await.unwrap();
+    // Its own refusal, and not that the home has a writer.
+    let refused = workspaces.admit(&first, "unreadable").await;
+    assert!(format!("{refused:?}").contains("unreadable"), "{refused:?}");
     let work = workspaces.admit(&first, "reads").await.unwrap();
     assert_eq!(work.launch.cwd, home.join(".byok/runs/r1"));
     assert_eq!(workspaces.memory_change(&writer.attempt).await, None);
@@ -267,6 +323,8 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     );
 
     workspaces.admit(&second, "reads").await.unwrap();
+    // A writer that never worked is no source.
+    workspaces.admit(&writer, "refused").await.unwrap_err();
     assert_eq!(change(&second).await, "Unchanged");
     fs::remove_file(home.join("notes/old/a.md")).unwrap();
     let changed = change(&second).await;
