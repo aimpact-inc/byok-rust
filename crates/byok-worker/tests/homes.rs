@@ -116,14 +116,21 @@ async fn nobody_waits_for_a_home_whose_worker_does_not_end() {
         device.workspaces.expect_release(&first.attempt, false);
     };
     let (declined, ()) = tokio::join!(device.workspaces.admit(&second, ""), not_ending);
-    assert!(matches!(
-        declined.unwrap_err(),
-        Declined::Unable(Refusal {
-            code: Some(DeclineCode::AgentHomeWriterBusy),
-            retryable: true,
-            ..
-        })
-    ));
+    let is_busy = |declined| {
+        matches!(
+            declined,
+            Declined::Unable(Refusal {
+                code: Some(DeclineCode::AgentHomeWriterBusy),
+                retryable: true,
+                ..
+            })
+        )
+    };
+    assert!(is_busy(declined.unwrap_err()));
+    // A start that panicked is cancelled later, and gets its report then.
+    device.workspaces.expect_release(&first.attempt, true);
+    let declined = timeout(LONG, device.workspaces.admit(&second, "")).await;
+    assert!(is_busy(declined.unwrap().unwrap_err()));
     device.workspaces.release(&first).await;
     device.workspaces.admit(&second, "").await.unwrap();
     device.workspaces.release(&second).await;
