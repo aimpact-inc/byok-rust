@@ -286,7 +286,6 @@ fn every_reachable_state_keeps_the_rules() {
         "Attempt(Cancelled)",
         "Attempt(ExecutorMismatch)",
         "Attempt(NotClaimed)",
-        "Attempt(NotStarted)",
         "Attempt(WrongInstallation)",
         "AttemptMissing",
         "Ended",
