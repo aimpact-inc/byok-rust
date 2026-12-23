@@ -111,6 +111,7 @@ impl Agent {
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
             effort: true,
+            instructions: false,
             provider: false,
         }
     }
