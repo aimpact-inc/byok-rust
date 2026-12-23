@@ -33,7 +33,7 @@ pub enum KeyStoreError {
     /// A write may have happened all the same.
     #[error("the key store did not answer in time")]
     TimedOut,
-    /// It could give a wrong secret, or give the right one to somebody else. Nothing was changed.
+    /// It could give a wrong secret, or give the right one to somebody else.
     #[error("the key store is refused: {0}")]
     Refused(&'static str),
     #[error("a secret has 1 to {MAX_SECRET_BYTES} bytes")]
@@ -70,7 +70,8 @@ impl KeyStore {
     ///
     /// It has mode 0600, and its directory exists and has mode 0700. Both belong to this user, and
     /// no part of the path is a link. Several processes may use the file at once. One that is killed
-    /// during a write can leave a copy named `.byok-*.tmp` with the same mode beside it.
+    /// during a write can leave `.<name of the file>.tmp` with all secrets and the same mode beside
+    /// it. The next write or delete removes that.
     #[cfg(target_os = "linux")]
     pub fn open_file(path: &std::path::Path) -> Result<Self, KeyStoreError> {
         sys::Store::open_file(path).map(Self)

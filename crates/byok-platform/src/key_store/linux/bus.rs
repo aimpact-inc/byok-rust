@@ -5,8 +5,10 @@
 
 use super::{Result, receive};
 use crate::key_store::KeyStoreError;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::time::Instant;
 
@@ -36,8 +38,9 @@ const MAX_MESSAGE: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) struct Bus {
-    socket: SocketAddr,
-    /// The same socket, for another program.
+    /// In the order in which they are to be tried.
+    sockets: Vec<SocketAddr>,
+    /// The same sockets, for another program, which takes the first that answers too.
     pub address: String,
 }
 
@@ -49,28 +52,25 @@ impl Bus {
             variable("XDG_RUNTIME_DIR").map(|directory| format!("unix:path={directory}/bus"))
         });
         address
-            .and_then(|addresses| addresses.split(';').find_map(Self::at))
+            .and_then(|addresses| Self::at(&addresses))
             .ok_or(NO_BUS)
     }
 
-    pub fn at(address: &str) -> Option<Self> {
-        let socket = address
-            .strip_prefix("unix:")?
-            .split(',')
-            .filter_map(|option| option.split_once('='))
-            .find_map(|(key, value)| match key {
-                "path" => SocketAddr::from_pathname(value).ok(),
-                "abstract" => SocketAddr::from_abstract_name(value).ok(),
-                _ => None,
-            })?;
-        Some(Self {
-            socket,
-            address: address.to_owned(),
+    pub fn at(addresses: &str) -> Option<Self> {
+        let (sockets, addresses): (Vec<_>, Vec<_>) = addresses
+            .split(';')
+            .filter_map(|address| Some((socket(address)?, address)))
+            .unzip();
+        (!sockets.is_empty()).then(|| Self {
+            sockets,
+            address: addresses.join(";"),
         })
     }
 
     pub fn default_keyring_is_locked(&self, deadline: Instant) -> Result<bool> {
-        let stream = UnixStream::connect_addr(&self.socket).map_err(|_| NO_BUS)?;
+        let mut sockets = self.sockets.iter();
+        let stream = sockets.find_map(|socket| UnixStream::connect_addr(socket).ok());
+        let stream = stream.ok_or(NO_BUS)?;
         let mut bus = Connection { stream, deadline };
         bus.authenticate()?;
         bus.call([BUS, "/org/freedesktop/DBus", BUS, "Hello"], &[])?;
@@ -92,6 +92,30 @@ impl Bus {
             _ => Err(UNKNOWN_ANSWER),
         }
     }
+}
+
+fn socket(address: &str) -> Option<SocketAddr> {
+    let mut options = address.strip_prefix("unix:")?.split(',');
+    options.find_map(|option| match option.split_once('=')? {
+        ("path", value) => SocketAddr::from_pathname(OsStr::from_bytes(&unescaped(value)?)).ok(),
+        ("abstract", value) => SocketAddr::from_abstract_name(unescaped(value)?).ok(),
+        _ => None,
+    })
+}
+
+/// An address holds most characters as `%` and two hexadecimal digits.
+fn unescaped(value: &str) -> Option<Vec<u8>> {
+    let mut bytes = value.bytes();
+    let mut plain = Vec::new();
+    while let Some(byte) = bytes.next() {
+        plain.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            byte
+        });
+    }
+    Some(plain)
 }
 
 struct Connection {
@@ -120,7 +144,7 @@ impl Connection {
         // SAFETY: the call takes nothing and cannot fail.
         let user = unsafe { libc::geteuid() }.to_string();
         let user = super::hex(user.as_bytes());
-        self.send(format!("\0AUTH EXTERNAL {user}\r\n").as_bytes())?;
+        self.send(format!("\0AUTH EXTERNAL {}\r\n", *user).as_bytes())?;
         let mut answer = Vec::new();
         while answer.last() != Some(&b'\n') && answer.len() < MAX_MESSAGE {
             let mut byte = [0];

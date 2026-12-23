@@ -226,6 +226,18 @@ impl Directory {
         bytes: &[u8],
         seen: Option<FileVersion>,
     ) -> Result<(), ReplaceError> {
+        self.replace_file_through(None, path, bytes, seen)
+    }
+
+    /// The same through a new private file with this name, so that the caller can find what a
+    /// process that dies in here leaves.
+    pub(crate) fn replace_file_through(
+        &self,
+        temporary: Option<&OsStr>,
+        path: &Path,
+        bytes: &[u8],
+        seen: Option<FileVersion>,
+    ) -> Result<(), ReplaceError> {
         let (parent, leaf) = self.parent(path)?;
         // Open it for writing, because the rename would not mind that a file is read-only.
         let old = parent.current(leaf)?;
@@ -237,7 +249,10 @@ impl Directory {
         if old.as_ref().map(FileVersion::of).transpose()? != seen {
             return Err(ReplaceError::Changed);
         }
-        let (mut file, temporary) = parent.temporary(old.is_none())?;
+        let (mut file, temporary) = match temporary {
+            Some(name) => (sys::open(&parent.0, name, Open::New)?, name.to_owned()),
+            None => parent.temporary(old.is_none())?,
+        };
         let replaced = (|| {
             if let Some(old) = &old {
                 sys::copy_mode(old, &file)?;
@@ -255,6 +270,12 @@ impl Directory {
             let _ = sys::remove(&parent.0, &temporary);
         }
         replaced
+    }
+
+    /// Removes a name that is no directory. A link goes itself, and not what it leads to.
+    pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let (parent, leaf) = self.parent(path)?;
+        sys::remove(&parent.0, leaf)
     }
 
     fn current(&self, leaf: &OsStr) -> io::Result<Option<File>> {

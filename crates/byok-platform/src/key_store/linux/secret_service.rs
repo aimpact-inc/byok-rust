@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// Every distribution that packs it puts it here. A search path could name another program, and this
 /// one gets the secrets.
@@ -25,6 +26,12 @@ const NOT_INSTALLED: KeyStoreError = KeyStoreError::Unavailable(
 );
 /// Its message could quote anything, so nobody gets to see it.
 const FAILED: KeyStoreError = KeyStoreError::Unavailable("secret-tool reported an error");
+const SEVERAL: KeyStoreError = KeyStoreError::Refused(
+    "several entries have this name, as after a change of the default keyring: remove them with \
+     `secret-tool clear service <name> account byok`",
+);
+/// Room for several entries of the greatest length.
+const MAX_OUTPUT: usize = 64 * 1024;
 /// A killed process ends at once unless the kernel holds it.
 const END_WITHIN: Duration = Duration::from_secs(2);
 
@@ -51,7 +58,7 @@ impl SecretService {
         Ok(service)
     }
 
-    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let deadline = self.unlocked()?;
         self.lookup(name, deadline)
     }
@@ -75,26 +82,35 @@ impl SecretService {
         Ok(deadline)
     }
 
-    fn lookup(&self, name: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
-        match self.search(name, deadline)?.as_slice() {
+    fn lookup(&self, name: &str, deadline: Instant) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let output = self.search(name, deadline)?;
+        match items(&output).as_slice() {
             [] => Ok(None),
             [Item::Secret(text)] => unhex(text).map(Some).ok_or(KeyStoreError::Refused(
                 "the entry is not one that this program wrote",
             )),
             [Item::Locked] => Err(KeyStoreError::NeedsUser),
-            _ => Err(KeyStoreError::Refused("several entries have the same name")),
+            _ => Err(SEVERAL),
         }
     }
 
+    /// It replaces an entry of the default keyring only. If an older one is in another keyring, there
+    /// are two now, and the caller has to learn it before the next start does.
     fn store(&self, name: &str, secret: &[u8], deadline: Instant) -> Result<()> {
         let secret = hex(secret);
         self.run(&["store", "--label=byok"], name, &secret, deadline)?;
-        Ok(())
+        let output = self.search(name, deadline)?;
+        match items(&output).as_slice() {
+            [Item::Secret(stored)] if *stored == secret.as_bytes() => Ok(()),
+            [] | [_] => Err(FAILED),
+            _ => Err(SEVERAL),
+        }
     }
 
     /// Removes all of them if there are several.
     fn clear(&self, name: &str, deadline: Instant) -> Result<()> {
-        let items = self.search(name, deadline)?;
+        let output = self.search(name, deadline)?;
+        let items = items(&output);
         if items.iter().any(|item| matches!(item, Item::Locked)) {
             return Err(KeyStoreError::NeedsUser);
         }
@@ -104,31 +120,19 @@ impl SecretService {
         Ok(())
     }
 
-    /// Every entry with this name, in every keyring. `lookup` would pick one of them.
-    fn search(&self, name: &str, deadline: Instant) -> Result<Vec<Item>> {
-        let output = self.run(&["search", "--all"], name, "", deadline)?;
-        let output = String::from_utf8_lossy(&output);
-        let mut lines = output.lines().peekable();
-        let mut items = Vec::new();
-        while let Some(line) = lines.next() {
-            if line.starts_with("label = ") {
-                items.push(Item::Locked);
-            } else if let Some(secret) = line.strip_prefix("secret = ")
-                && let Some(last) = items.last_mut()
-            {
-                let mut secret = secret.to_owned();
-                // Another program may have written a secret of several lines.
-                while let Some(more) = lines.next_if(|line| !line.starts_with("created = ")) {
-                    secret = format!("{secret}\n{more}");
-                }
-                *last = Item::Secret(secret);
-            }
-        }
-        Ok(items)
+    /// Every entry with this name, in every keyring, for [`items`]. `lookup` would pick one of them.
+    fn search(&self, name: &str, deadline: Instant) -> Result<Zeroizing<Vec<u8>>> {
+        self.run(&["search", "--all"], name, "", deadline)
     }
 
     /// The output of a run that succeeded.
-    fn run(&self, action: &[&str], name: &str, input: &str, deadline: Instant) -> Result<Vec<u8>> {
+    fn run(
+        &self,
+        action: &[&str],
+        name: &str,
+        input: &str,
+        deadline: Instant,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let (mut ours, theirs) = UnixStream::pair().map_err(system)?;
         // All of the input is there before the program is. If it could end early because this
         // process dies, `store` would keep the part that it got.
@@ -195,24 +199,51 @@ impl SecretService {
     }
 }
 
-enum Item {
+enum Item<'a> {
     Locked,
-    Secret(String),
+    Secret(&'a [u8]),
+}
+
+/// What `secret-tool search` prints. It leaves out the secret of a locked entry.
+fn items(mut output: &[u8]) -> Vec<Item<'_>> {
+    let end = |text: &[u8], mark: &[u8]| {
+        let found = text.windows(mark.len()).position(|part| part == mark);
+        found.unwrap_or(text.len())
+    };
+    let mut items = Vec::new();
+    while !output.is_empty() {
+        if output.starts_with(b"label = ") {
+            items.push(Item::Locked);
+        } else if let Some(secret) = output.strip_prefix(b"secret = ")
+            && let Some(last) = items.last_mut()
+        {
+            // Another program may have written a secret of several lines.
+            let (secret, rest) = secret.split_at(end(secret, b"\ncreated = "));
+            *last = Item::Secret(secret);
+            output = rest;
+        }
+        output = output.get(end(output, b"\n") + 1..).unwrap_or_default();
+    }
+    items
 }
 
 fn finish(
     ours: &UnixStream,
     child: &mut Child,
     deadline: Instant,
-) -> Result<(ExitStatus, Vec<u8>)> {
-    let mut output = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match receive(ours, &mut buffer, deadline)? {
-            0 => return Ok((wait(child, deadline)?, output)),
-            length => output.extend_from_slice(&buffer[..length]),
+) -> Result<(ExitStatus, Zeroizing<Vec<u8>>)> {
+    let mut output = Zeroizing::new(vec![0; MAX_OUTPUT]);
+    let mut filled = 0;
+    while filled < MAX_OUTPUT {
+        match receive(ours, &mut output[filled..], deadline)? {
+            0 => {
+                output.truncate(filled);
+                return Ok((wait(child, deadline)?, output));
+            }
+            length => filled += length,
         }
     }
+    Err(KeyStoreError::Refused("secret-tool prints too much"))
 }
 
 fn wait(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
@@ -248,7 +279,10 @@ mod tests {
         assert!(written.unwrap().success());
         let service = SecretService {
             program,
-            bus: Bus::at(&format!("unix:path={place}/bus,guid=0")).unwrap(),
+            bus: Bus::at(&format!(
+                "tcp:host=x;unix:path={place}/gone;unix:path={place}/%62us,guid=0"
+            ))
+            .unwrap(),
             limit: Duration::from_millis(500),
         };
         (directory, service)
@@ -276,7 +310,7 @@ mod tests {
         assert_eq!(service.read("name"), Err(super::super::bus::NO_BUS));
         let _silent = UnixListener::bind(directory.path().join("bus")).unwrap();
         assert_eq!(service.write("name", b"x"), Err(KeyStoreError::TimedOut));
-        for address in ["", "autolaunch:", "unixexec:path=/bin/sh", "tcp:host=x"] {
+        for address in ["", "autolaunch:", "unixexec:path=/bin/sh", "unix:path=%6"] {
             assert!(Bus::at(address).is_none(), "{address}");
         }
     }
@@ -286,7 +320,7 @@ mod tests {
         let (locked, mine) = (entry(""), entry("secret = 6869\\n"));
         for (output, expected) in [
             (String::new(), Ok(None)),
-            (mine.clone(), Ok(Some(b"hi".to_vec()))),
+            (mine.clone(), Ok(Some(Zeroizing::new(b"hi".to_vec())))),
             (locked.clone(), Err(KeyStoreError::NeedsUser)),
         ] {
             let (_directory, service) = with(&format!("printf '{output}'"));
@@ -311,19 +345,41 @@ mod tests {
 
     #[test]
     fn a_secret_goes_in_by_standard_input_only() {
-        let script = "printf '%s\\n' \"$@\" > $DIR/seen; env >> $DIR/seen; cat > $DIR/input";
-        let (directory, service) = with(script);
+        let found = entry("secret = $(cat $DIR/input)\\n");
+        let script = format!(
+            "printf '%s\\n' \"$@\" >> $DIR/seen; env >> $DIR/seen
+             if [ $1 = store ]; then cat > $DIR/input; else printf \"{found}\"; fi"
+        );
+        let (directory, service) = with(&script);
         service.store("--a name", b"\0secret\n", soon()).unwrap();
         let read = |name| fs::read_to_string(directory.path().join(name)).unwrap();
         let secret = hex(b"\0secret\n");
-        assert_eq!(read("input"), secret);
+        assert_eq!(read("input"), *secret);
         let seen = read("seen");
-        assert!(seen.contains("--\nservice\n--a name\n") && !seen.contains(&secret));
+        assert!(seen.contains("--\nservice\n--a name\n") && !seen.contains(secret.as_str()));
         // The shell adds PWD and the like, but nothing comes from this process.
         assert!(!seen.contains("CARGO"), "{seen}");
 
         let (_directory, service) = with("cat; echo secret >&2; exit 1");
         assert_eq!(service.store("name", b"secret", soon()), Err(FAILED));
+        let (_directory, service) = with("exec yes");
+        let endless = service.store("name", b"secret", soon());
+        assert!(matches!(endless, Err(KeyStoreError::Refused(_))));
+    }
+
+    #[test]
+    fn a_store_that_doubles_the_entry_or_keeps_none_is_an_error() {
+        let mine = entry(&format!("secret = {}\\n", *hex(b"mine")));
+        let older = entry("secret = 6869\\n");
+        for (found, expected) in [
+            (mine.clone(), Ok(())),
+            (format!("{mine}{older}"), Err(SEVERAL)),
+            (older, Err(FAILED)),
+            (String::new(), Err(FAILED)),
+        ] {
+            let (_directory, service) = with(&format!("printf '{found}'"));
+            assert_eq!(service.store("name", b"mine", soon()), expected);
+        }
     }
 
     #[test]

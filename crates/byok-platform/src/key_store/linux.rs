@@ -11,6 +11,7 @@ use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 type Result<T, E = KeyStoreError> = std::result::Result<T, E>;
 
@@ -34,10 +35,11 @@ impl Store {
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        match self {
-            Self::Service(service) => service.read(name),
-            Self::File(file) => file.read(name),
-        }
+        let secret = match self {
+            Self::Service(service) => service.read(name)?,
+            Self::File(file) => file.read(name)?,
+        };
+        Ok(secret.map(|mut secret| std::mem::take(&mut *secret)))
     }
 
     pub fn write(&self, name: &str, secret: &[u8]) -> Result<()> {
@@ -84,24 +86,31 @@ fn receive(mut from: &UnixStream, buffer: &mut [u8], deadline: Instant) -> Resul
 }
 
 /// Both stores hold text: `secret-tool` takes no other bytes, and shows where a value ends only by a
-/// line break.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+/// line break. Nothing here grows, because that would leave a copy behind.
+fn hex(bytes: &[u8]) -> Zeroizing<String> {
+    let mut text = Zeroizing::new(String::with_capacity(2 * bytes.len()));
+    for byte in bytes {
+        for digit in [byte >> 4, byte & 15] {
+            text.push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+        }
+    }
+    text
 }
 
 /// `None` for anything that [`hex`] does not write for at least one byte.
-fn unhex(text: &str) -> Option<Vec<u8>> {
+fn unhex(text: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let digit = |byte: u8| match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     };
-    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    let (pairs, rest) = text.as_chunks::<2>();
     if pairs.is_empty() || !rest.is_empty() {
         return None;
     }
-    pairs
-        .iter()
-        .map(|&[high, low]| Some((digit(high)? << 4) | digit(low)?))
-        .collect()
+    let mut bytes = Zeroizing::new(Vec::with_capacity(pairs.len()));
+    for &[high, low] in pairs {
+        bytes.push((digit(high)? << 4) | digit(low)?);
+    }
+    Some(bytes)
 }

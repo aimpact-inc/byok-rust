@@ -252,6 +252,23 @@ fn a_key_file_that_somebody_else_could_use_is_refused() {
 }
 
 #[test]
+fn what_a_killed_writer_left_goes_with_the_next_change() {
+    let directory = private_directory();
+    let base = directory.path().canonicalize().unwrap();
+    let (keys, left) = (base.join("keys"), base.join(".keys.tmp"));
+    let store = KeyStore::open_file(&keys).unwrap();
+    let delete = || store.delete("absent").unwrap();
+    let write = || store.write("name", b"secret").unwrap();
+    // The first one finds no key file.
+    for change in [&delete as &dyn Fn(), &write, &delete, &write] {
+        fs::write(&left, "secrets").unwrap();
+        change();
+        assert!(!left.exists());
+    }
+    assert_eq!(store.read("name").unwrap().unwrap(), b"secret");
+}
+
+#[test]
 fn two_writers_of_one_key_file_lose_nothing() {
     let directory = private_directory();
     let keys = directory.path().canonicalize().unwrap().join("keys");
