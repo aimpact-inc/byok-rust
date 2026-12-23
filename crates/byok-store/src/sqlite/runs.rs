@@ -155,7 +155,11 @@ fn check_row(
     }
 }
 
-fn put_row(transaction: &Transaction<'_>, tenant: &str, row: &RowChange) -> Result<(), StoreError> {
+pub(super) fn put_row(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    row: &RowChange,
+) -> Result<(), StoreError> {
     let RowChange {
         area,
         key,
@@ -258,7 +262,7 @@ fn put_run(
     }
 }
 
-fn one(changed: usize) -> Result<(), StoreError> {
+pub(super) fn one(changed: usize) -> Result<(), StoreError> {
     if changed == 1 {
         Ok(())
     } else {

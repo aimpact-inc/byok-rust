@@ -27,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 5,
+    version: 6,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
