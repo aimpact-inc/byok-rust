@@ -67,3 +67,66 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: interop/run.sh
+
+  # The real programs of the agents against a model on the loopback interface, with a key that is
+  # worth nothing.
+  agents:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Install the oldest versions that the drivers accept
+        working-directory: .github/agents
+        run: |
+          npm ci
+          bin="$PWD/node_modules/.bin/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=$(cygpath --windows "$bin")
+            suffix=.cmd
+          fi
+          echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
+          echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
+      - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
+
+  # The same for pi-runtime, which has no release yet, so this builds one commit of it.
+  # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
+  pi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: aimpact-inc/pi-runtime
+          ref: 8aa3b18b2e7a61176f4249619721bde9a8077670
+          path: pi-runtime
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Build pi-runtime
+        working-directory: pi-runtime
+        run: |
+          cargo build --package pi-runtime --bin pi-runtime --locked
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
+      - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output

@@ -25,9 +25,12 @@ hpke = { version = "0.15", default-features = false, features = ["aes", "alloc",
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 indexmap = "2"
 libc = "0.2"
+oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["sdk"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 percent-encoding = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+# Only for addresses on this machine, so without TLS. `oar` brings the same version.
+reqwest = { version = "0.12", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,6 +41,7 @@ tokio = "1"
 toml = "1"
 unicode-normalization = "0.1"
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 windows-sys = "0.61"
 zeroize = "1"
 

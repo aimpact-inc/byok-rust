@@ -1,0 +1,584 @@
+//! Which input a turn answers, and what the device hears of it.
+
+use byok_runtime::{ControlError, Event, Evidence, TurnEnd};
+use oar::{EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolResult, TurnOutcome};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{self, OwnedPermit};
+use tokio::time::{Instant, timeout_at};
+
+/// The turn that belongs to the last prompt.
+///
+/// An agent can answer an accepted steer in a turn of its own, and it can run turns that nobody
+/// asked for. So a prompt ends when no input is left, and only a turn that took one of the inputs
+/// counts.
+#[derive(Debug)]
+pub(super) struct Turns {
+    state: Mutex<State>,
+    changed: Notify,
+    /// The agent says which inputs a turn took. Another agent puts every input into the turn that
+    /// runs, and runs no turn on its own.
+    names_inputs: bool,
+}
+
+/// Counts the prompts, and the turns that the agent has used for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Running {
+    pub(super) prompt: u64,
+    turn: u64,
+}
+
+#[derive(Debug)]
+struct State {
+    /// `None` after the end of the session.
+    out: Option<Out>,
+    /// Accepted by the agent, or on their way to it, and in no turn that has ended. `true` when the
+    /// agent has begun to work on the input.
+    inputs: BTreeMap<String, bool>,
+    now: Running,
+    /// How the last turn ended while inputs were left.
+    end: Option<TurnEnd>,
+    used: TokenTotals,
+    closing: bool,
+}
+
+impl State {
+    fn is_active(&self) -> bool {
+        self.inputs.values().any(|started| *started)
+    }
+
+    /// The agent can still answer a steer after an interrupt, and the prompt stays interrupted.
+    fn note(&mut self, end: TurnEnd) {
+        if self.end != Some(TurnEnd::Interrupted) {
+            self.end = Some(end);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Out {
+    events: mpsc::Sender<Event>,
+    /// The place for the end of a turn that nothing else can end any more.
+    last: OwnedPermit<Event>,
+}
+
+impl Turns {
+    /// `oar` reads on whether or not anybody takes the events, and it must, because the answer to
+    /// an interrupt comes behind them. A full channel therefore ends the session.
+    pub(super) fn new(names_inputs: bool, places: usize) -> (Self, mpsc::Receiver<Event>) {
+        let (events, received) = mpsc::channel(places + 1);
+        let Ok(last) = events.clone().try_reserve_owned() else {
+            unreachable!("the channel is new")
+        };
+        let state = State {
+            out: Some(Out { events, last }),
+            inputs: BTreeMap::new(),
+            now: Running::default(),
+            end: None,
+            used: TokenTotals::default(),
+            closing: false,
+        };
+        let turns = Self {
+            state: Mutex::new(state),
+            changed: Notify::new(),
+            names_inputs,
+        };
+        (turns, received)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called before the agent gets the prompt, because its end can overtake the answer.
+    pub(super) fn begin(&self, input: &str) -> Result<(), ControlError> {
+        let mut state = self.state();
+        if state.out.is_none() || state.closing {
+            return Err(ControlError::Closed);
+        }
+        if !state.inputs.is_empty() {
+            return Err(ControlError::Busy);
+        }
+        state.inputs.insert(input.into(), false);
+        state.now.prompt += 1;
+        Ok(())
+    }
+
+    async fn wait<T>(&self, mut ready: impl FnMut(&mut State) -> Option<T>) -> T {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(value) = ready(&mut self.state()) {
+                return value;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits until the agent works on `prompt`, or on any prompt. `steer` then belongs to it. `None`
+    /// when the agent has not begun in time.
+    pub(super) async fn active(
+        &self,
+        prompt: Option<u64>,
+        until: Instant,
+        steer: Option<&str>,
+    ) -> Result<Option<Running>, ControlError> {
+        let begun = self.wait(|state| {
+            if state.out.is_none() || state.closing {
+                return Some(Err(ControlError::Closed));
+            }
+            let is_other = prompt.is_some_and(|prompt| prompt != state.now.prompt);
+            if state.inputs.is_empty() || is_other {
+                return Some(Err(ControlError::NotRunning));
+            }
+            state.is_active().then(|| {
+                let steer = steer.map(|input| (input.to_owned(), false));
+                state.inputs.extend(steer);
+                Ok(state.now)
+            })
+        });
+        let begun = timeout_at(until, begun).await;
+        begun.map_or(Ok(None), |running| running.map(Some))
+    }
+
+    pub(super) async fn ended(&self, turn: Running) {
+        let ended = |state: &mut State| state.out.is_none() || state.now != turn;
+        self.wait(|state| ended(state).then_some(())).await;
+    }
+
+    /// The agent will not work on the input. `false` when the input has already ended.
+    pub(super) fn drop_input(&self, input: &str, end: Option<TurnEnd>) -> bool {
+        self.take_out(&mut self.state(), input, end)
+    }
+
+    fn take_out(&self, state: &mut State, input: &str, end: Option<TurnEnd>) -> bool {
+        let taken = state.inputs.remove(input).is_some();
+        if taken {
+            if let Some(end) = end {
+                state.note(end);
+            }
+            self.settle(state);
+        }
+        taken
+    }
+
+    pub(super) fn close(&self) {
+        self.state().closing = true;
+        self.changed.notify_waiters();
+    }
+
+    /// Ends the session.
+    pub(super) fn finish(&self, reason: &str) {
+        self.break_off(&mut self.state(), reason);
+    }
+
+    fn break_off(&self, state: &mut State, reason: &str) {
+        let Some(out) = state.out.take() else { return };
+        if !std::mem::take(&mut state.inputs).is_empty() {
+            out.last.send(Event::TurnEnded(if state.closing {
+                TurnEnd::Interrupted
+            } else {
+                failed(reason.into())
+            }));
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn send(&self, state: &mut State, event: Event) {
+        let sent = match &state.out {
+            Some(out) => out.events.try_send(event),
+            None => return,
+        };
+        match sent {
+            Ok(()) => {}
+            Err(TrySendError::Full(end @ Event::TurnEnded(_))) => {
+                if let Some(out) = state.out.take() {
+                    out.last.send(end);
+                }
+            }
+            Err(TrySendError::Full(_)) => self.break_off(state, "nobody takes the events"),
+            Err(TrySendError::Closed(_)) => self.break_off(state, "nobody listens"),
+        }
+    }
+
+    /// Ends the turn when no input is left.
+    fn settle(&self, state: &mut State) {
+        if !state.inputs.is_empty() {
+            return;
+        }
+        state.now.turn += 1;
+        if let Some(end) = state.end.take() {
+            self.send(state, Event::TurnEnded(end));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Called for every record of the session with the id `root`, in order.
+    pub(super) fn record(&self, root: &str, record: &RawEvent) {
+        // A child of the agent has a turn and tools of its own.
+        if !record.is_root(root) {
+            return;
+        }
+        let mut state = self.state();
+        match &record.record {
+            // The reason can quote the stderr of the agent, and so its secrets.
+            Record::Response {
+                body: ResponseBody::Exited { code, .. },
+                ..
+            } => {
+                let code = code.map_or("without a code".into(), |code| format!("with code {code}"));
+                self.break_off(&mut state, &format!("the agent exited {code}"));
+            }
+            Record::Frame { body } => {
+                if body.ty == "command_lifecycle" {
+                    self.lifecycle(&mut state, &body.native);
+                }
+                // `oar` leaves the result of such a call open.
+                let declined = body.native["item"]["status"] == "declined";
+                for event in &body.events {
+                    self.event(&mut state, event, declined);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Claude Code tells what becomes of each input. `oar` passes that on for a prompt, but not for
+    /// a steer.
+    fn lifecycle(&self, state: &mut State, native: &Value) {
+        let input = native["command_uuid"].as_str().unwrap_or_default();
+        let Some(started) = state.inputs.get_mut(input) else {
+            return;
+        };
+        match native["state"].as_str() {
+            Some("started") => {
+                *started = true;
+                self.changed.notify_waiters();
+            }
+            Some("cancelled") => {
+                let has_failed = matches!(state.end, Some(TurnEnd::Failed { .. }));
+                let end = (!has_failed).then_some(TurnEnd::Interrupted);
+                self.take_out(state, input, end);
+            }
+            // Not the end, because the result of the turn can come later.
+            Some("queued" | "completed") => {}
+            _ => self.break_off(state, "the agent reported an unknown state of an input"),
+        }
+    }
+
+    fn event(&self, state: &mut State, event: &EventBody, declined: bool) {
+        match event {
+            EventBody::TurnActive { .. } if !self.names_inputs => {
+                for started in state.inputs.values_mut() {
+                    *started = true;
+                }
+                self.changed.notify_waiters();
+            }
+            EventBody::TurnEnded {
+                outcome, input_ids, ..
+            } => {
+                if self.names_inputs {
+                    let named = || input_ids.iter().flatten();
+                    let mut ours = named()
+                        .filter_map(|input| state.inputs.get(input))
+                        .peekable();
+                    if ours.peek().is_none() {
+                        // Nobody asked for this turn, or the agent does not name inputs any more.
+                        if state.is_active() {
+                            self.break_off(state, "a turn ended without the name of its input");
+                        }
+                        return;
+                    }
+                    let completed = matches!(outcome, TurnOutcome::Completed { .. });
+                    if completed && !ours.all(|started| *started) {
+                        self.break_off(state, "a turn completed for an input that never started");
+                        return;
+                    }
+                    for input in named() {
+                        state.inputs.remove(input);
+                    }
+                    state.inputs.retain(|_, started| !*started);
+                } else if state.inputs.is_empty() {
+                    return;
+                } else {
+                    state.inputs.clear();
+                }
+                state.now.turn += 1;
+                self.changed.notify_waiters();
+                state.note(match outcome {
+                    TurnOutcome::Completed { .. } => TurnEnd::Completed,
+                    TurnOutcome::Aborted => TurnEnd::Interrupted,
+                    TurnOutcome::Failed { reason, .. } => failed(reason.clone()),
+                });
+                self.settle(state);
+            }
+            _ if !state.is_active() => {}
+            EventBody::TextDelta { text, .. } if !text.is_empty() => {
+                let delta = text.clone();
+                self.send(state, Event::Text { delta });
+            }
+            EventBody::ToolCallStarted {
+                call_id,
+                tool,
+                server,
+                tool_name,
+                ..
+            } => {
+                let name = match (server, tool_name) {
+                    (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
+                    _ => tool.clone(),
+                };
+                let call = call_id.clone();
+                self.send(state, Event::ToolStarted { call, name });
+            }
+            EventBody::ToolCallEnded {
+                call_id, result, ..
+            } => {
+                let call = call_id.clone();
+                let failed = declined || *result == Some(ToolResult::Failed);
+                self.send(state, Event::ToolEnded { call, failed });
+            }
+            EventBody::Usage { usage } => {
+                // `oar` counts from the start of the session.
+                if let Some(total) = usage.total.or(usage.tokens) {
+                    let new = total - state.used;
+                    state.used = total;
+                    let count = |tokens: Option<i64>| tokens?.try_into().ok();
+                    let event = Event::Usage {
+                        input_tokens: count(Some(new.input)),
+                        output_tokens: count(Some(new.output)),
+                        cache_read_tokens: count(new.cache_read),
+                        cache_write_tokens: count(new.cache_write),
+                    };
+                    self.send(state, event);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `oar` takes a failure from the protocol of the agent, never from what the model wrote.
+pub(super) fn failed(message: String) -> TurnEnd {
+    TurnEnd::Failed {
+        message,
+        evidence: Evidence::Structured,
+    }
+}
+
+/// What the real agents do only by chance. The tests with the real programs show the rest.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oar::{EventBody as E, FrameBody, RecordEnvelope};
+    use serde_json::json;
+
+    const ROOT: &str = "root";
+
+    fn frame(turns: &Turns, native: Value, events: Vec<E>) {
+        let body = FrameBody::new("frame", native, events);
+        let (record, envelope) = (Record::Frame { body }, envelope(&[]));
+        turns.record(ROOT, &RawEvent { record, envelope });
+    }
+
+    fn envelope(agent_path: &[&str]) -> RecordEnvelope {
+        RecordEnvelope {
+            session_id: ROOT.into(),
+            agent_path: agent_path.iter().map(ToString::to_string).collect(),
+            ..RecordEnvelope::default()
+        }
+    }
+
+    fn becomes(turns: &Turns, input: &str, state: &str) {
+        let native = json!({"command_uuid": input, "state": state});
+        let body = FrameBody::new("command_lifecycle", native, Vec::new());
+        let (record, envelope) = (Record::Frame { body }, envelope(&[]));
+        turns.record(ROOT, &RawEvent { record, envelope });
+    }
+
+    async fn steer(turns: &Turns, input: &str) {
+        let running = turns.active(None, Instant::now(), Some(input)).await;
+        assert!(running.unwrap().is_some());
+    }
+
+    /// The end that a session gets when it is broken off in the prompt "a".
+    fn assert_broken_off(turns: &Turns, events: &mut mpsc::Receiver<Event>, reason: &str) {
+        let end = Event::TurnEnded(failed(reason.into()));
+        assert_eq!(sent(events), [end]);
+        assert!(events.is_closed());
+        assert_eq!(turns.begin("b"), Err(ControlError::Closed));
+    }
+
+    const ACTIVE: E = E::TurnActive { input_id: None };
+
+    fn ended(inputs: &[&str]) -> E {
+        ended_as(TurnOutcome::completed(), inputs)
+    }
+
+    fn ended_as(outcome: TurnOutcome, inputs: &[&str]) -> E {
+        E::TurnEnded {
+            outcome,
+            input_id: None,
+            input_ids: Some(inputs.iter().map(ToString::to_string).collect()),
+            fork_anchor: None,
+        }
+    }
+
+    fn sent(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    fn told(text: &str) -> Event {
+        let delta = text.into();
+        Event::Text { delta }
+    }
+
+    #[test]
+    fn only_the_turn_of_an_input_counts() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        let of_nobody = vec![ACTIVE, E::text("a task is done"), ended(&[])];
+        frame(&turns, Value::Null, of_nobody);
+        assert_eq!(sent(&mut events), []);
+
+        becomes(&turns, "a", "started");
+        frame(&turns, Value::Null, vec![E::text("yes"), ended(&["a"])]);
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(sent(&mut events), [told("yes"), end]);
+    }
+
+    #[test]
+    fn a_child_of_the_agent_ends_no_turn() {
+        let (turns, mut events) = Turns::new(false, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![ACTIVE]);
+        let body = FrameBody::new("frame", Value::Null, vec![E::text("child"), ended(&["a"])]);
+        let (record, envelope) = (Record::Frame { body }, envelope(&["call"]));
+        turns.record(ROOT, &RawEvent { record, envelope });
+        assert_eq!(sent(&mut events), []);
+    }
+
+    #[test]
+    fn an_input_that_never_got_a_turn_still_ends() {
+        let interrupted = Event::TurnEnded(TurnEnd::Interrupted);
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "cancelled");
+        assert_eq!(sent(&mut events), [interrupted]);
+        assert!(!turns.drop_input("a", None), "the prompt was accepted");
+        turns.begin("b").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_steer_gives_back_the_end_of_the_turn() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        steer(&turns, "b").await;
+        frame(&turns, Value::Null, vec![ended(&["a"])]);
+        assert_eq!(turns.begin("c"), Err(ControlError::Busy));
+        assert_eq!(sent(&mut events), []);
+        turns.drop_input("b", None);
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_prompt_stays_interrupted_when_a_steer_is_answered() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        steer(&turns, "b").await;
+        let aborted = ended_as(TurnOutcome::Aborted, &["a"]);
+        frame(&turns, Value::Null, vec![aborted]);
+        becomes(&turns, "b", "started");
+        frame(&turns, Value::Null, vec![ended(&["b"])]);
+        let end = Event::TurnEnded(TurnEnd::Interrupted);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_with_a_cancelled_steer_is_interrupted() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        steer(&turns, "b").await;
+        frame(&turns, Value::Null, vec![ended(&["a"])]);
+        becomes(&turns, "b", "cancelled");
+        let end = Event::TurnEnded(TurnEnd::Interrupted);
+        assert_eq!(sent(&mut events), [end]);
+    }
+
+    #[test]
+    fn a_turn_without_the_name_of_its_input_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "started");
+        let nameless = E::TurnEnded {
+            outcome: TurnOutcome::completed(),
+            input_id: None,
+            input_ids: None,
+            fork_anchor: None,
+        };
+        frame(&turns, Value::Null, vec![nameless]);
+        let reason = "a turn ended without the name of its input";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[test]
+    fn an_answer_to_an_input_that_never_started_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![E::text("lost"), ended(&["a"])]);
+        let reason = "a turn completed for an input that never started";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[test]
+    fn an_unknown_state_of_an_input_ends_the_session() {
+        let (turns, mut events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "of nobody", "paused");
+        becomes(&turns, "a", "paused");
+        let reason = "the agent reported an unknown state of an input";
+        assert_broken_off(&turns, &mut events, reason);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_turn_has_a_limit() {
+        let (turns, _events) = Turns::new(true, 8);
+        turns.begin("a").unwrap();
+        becomes(&turns, "a", "completed");
+        let running = turns.active(None, Instant::now(), None).await;
+        assert_eq!(running, Ok(None));
+    }
+
+    #[test]
+    fn a_declined_call_has_failed() {
+        let (turns, mut events) = Turns::new(false, 8);
+        turns.begin("a").unwrap();
+        let native = json!({"item": {"status": "declined"}});
+        frame(&turns, native, vec![ACTIVE, E::tool_end("1", None, None)]);
+        let call = "1".into();
+        assert_eq!(sent(&mut events), [Event::ToolEnded { call, failed: true }]);
+    }
+
+    #[test]
+    fn events_that_nobody_takes_end_the_session() {
+        let broken = failed("nobody takes the events".into());
+        for (last, end) in [(E::text("3"), broken), (ended(&[]), TurnEnd::Completed)] {
+            let (turns, mut events) = Turns::new(false, 2);
+            turns.begin("a").unwrap();
+            let all = vec![ACTIVE, E::text("1"), E::text("2"), last];
+            frame(&turns, Value::Null, all);
+            let end = Event::TurnEnded(end);
+            assert_eq!(sent(&mut events), [told("1"), told("2"), end]);
+            assert!(events.is_closed());
+            assert_eq!(turns.begin("b"), Err(ControlError::Closed));
+        }
+    }
+}
