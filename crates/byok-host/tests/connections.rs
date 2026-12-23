@@ -331,7 +331,8 @@ async fn a_connector_that_hangs_stops_nobody_else() {
         stored.unwrap().unwrap().value
     };
     assert!(state("0").await.contains(r#""state":"open","looks":1"#));
-    assert!(state("1").await.contains("found with"));
+    let found = state("1").await;
+    assert!(found.contains("found with") && found.contains("interrupted"));
 }
 
 #[tokio::test]
@@ -386,6 +387,9 @@ async fn an_action_works_with_the_connection_that_was_confirmed() {
     assert!(!logged.contains(TOKEN), "{logged}");
     for key in ["1", "2"] {
         let stored = store.load_action(&tenant("a"), key).await;
-        assert!(!stored.unwrap().unwrap().value.contains(TOKEN));
+        let stored = stored.unwrap().unwrap().value;
+        assert!(!stored.contains(TOKEN));
+        // Why it was unclear, also after somebody found out.
+        assert!(stored.contains("lost with [redacted]"), "{stored}");
     }
 }
