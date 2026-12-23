@@ -22,7 +22,7 @@ use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
     SessionRef, StillRunning, TurnEnd, UserInput,
 };
-use byok_store::SqliteJournal;
+use byok_store::{SqliteJournal, SqliteProfileStore};
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
 use byok_wire::v9::common::ToolsetId;
 use serde_json::value::RawValue;
@@ -187,10 +187,18 @@ impl Stage {
         };
         let candidates = vec![agent("plain", false), agent("able", true)];
         let runtimes = Runtimes::new(candidates, Arc::new(providers));
-        let blobs = transport(&identity).blobs();
+        let transport = transport(&identity);
+        let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
+        let profiles = Arc::new(transport.profiles(Arc::new(store)));
         let assertions = Assertions::new(identity.clone(), [AUDIENCE.to_owned()]).unwrap();
         let toolsets = Toolsets::new(assertions, vec![toolset(TOOLSET, "orders")]).unwrap();
-        let admission = TaskAdmission::new(runtimes, BTreeMap::new(), false, blobs);
+        let admission = TaskAdmission::new(
+            runtimes,
+            BTreeMap::new(),
+            false,
+            transport.blobs(),
+            profiles,
+        );
         Self {
             host,
             identity,

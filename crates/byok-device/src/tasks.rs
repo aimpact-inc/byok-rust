@@ -17,7 +17,8 @@
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
 //! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
-//! | `agent.home.projection`, `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
+//! | `agent.home.projection` | An HTTP request of its own, see [`Profiles`]. One that cannot be used is not acknowledged, because wire v9 has no refusal for it. |
+//! | `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
 //!
 //! What the Host says about a report:
 //!
@@ -41,6 +42,7 @@ use crate::executions::{
     Admitted, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
+use crate::profiles::{Profiles, ProjectionError};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
@@ -76,8 +78,10 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 6] = [
     "agent-home-contract",
+    "agent-home-projection",
+    "agent-home-projection-host-revision",
     "agent-egress-policy",
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
@@ -123,6 +127,7 @@ pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabil
 pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
+    profiles: Arc<Profiles>,
     streams: Streams,
     trouble: watch::Sender<String>,
 }
@@ -135,12 +140,18 @@ impl fmt::Debug for TaskOutbox {
 
 impl TaskOutbox {
     /// Without `uploads`, the Host gets only the start and the end of a long input or output of a
-    /// tool.
-    pub fn new(post: Post, speaker: Speaker, uploads: Option<Arc<dyn Upload>>) -> Self {
+    /// tool. `profiles` are those of the [`TaskAdmission`](crate::admission::TaskAdmission).
+    pub fn new(
+        post: Post,
+        speaker: Speaker,
+        uploads: Option<Arc<dyn Upload>>,
+        profiles: Arc<Profiles>,
+    ) -> Self {
         Self {
             streams: Streams::new(post.clone(), speaker.clone(), uploads),
             post,
             speaker,
+            profiles,
             trouble: watch::Sender::default(),
         }
     }
@@ -185,7 +196,10 @@ impl TaskOutbox {
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
         let terms = stored.offer.terms();
-        let mut evidence = evidence(Some(terms.agent_ref.clone()));
+        let mut evidence = AgentEvidence {
+            home_projection: self.profiles.of(&execution.offer().attempt),
+            ..evidence(Some(terms.agent_ref.clone()))
+        };
         if terms.home_access.is_some() {
             let change = turn.and_then(|turn| turn.memory_change.clone());
             evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
@@ -368,6 +382,7 @@ impl Outbox for TaskOutbox {
                 }
                 Message::Settle { .. } => {
                     self.streams.close(attempt);
+                    self.profiles.forget(attempt);
                     let sent = report.map(|report| self.post.send(report));
                     if !matches!(sent, Some(Ok(()))) {
                         // Written by another version of this device. The execution keeps it.
@@ -715,8 +730,20 @@ impl Tasks {
                     .say(format!("this device does not support `{name}`"));
                 Ok(())
             }
-            Payload::AgentHomeProjection(_)
-            | Payload::AgentInputPreparation(_)
+            Payload::AgentHomeProjection(push) => {
+                let taken = self.outbox.profiles.take(*push).await;
+                taken.or_else(|error| {
+                    self.outbox.say(error.to_string());
+                    match error {
+                        ProjectionError::Refused(_) => Ok(()),
+                        ProjectionError::Unavailable(_)
+                        | ProjectionError::Content(_)
+                        | ProjectionError::Store(_)
+                        | ProjectionError::Record => Err(Unacknowledged),
+                    }
+                })
+            }
+            Payload::AgentInputPreparation(_)
             | Payload::ProviderProvisioningAvailable(_)
             | Payload::AgentMemoryIntentAvailable(_) => {
                 let trouble = format!("`{name}` waits for a device that supports it");

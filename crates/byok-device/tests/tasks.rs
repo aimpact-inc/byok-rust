@@ -10,6 +10,7 @@ use byok_device::executions::{Declined, Executions, RESULT_NOT_SUBMITTED, Refusa
 use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::Executor;
@@ -20,11 +21,11 @@ use byok_runtime::{
     Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
     Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
 use byok_wire::v9::http::{
-    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
-    MessagesSendResponse,
+    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
+    HomeProjectionOutcome, MessagesSendRequest, MessagesSendResponse,
 };
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
@@ -36,7 +37,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 /// A prompt of the agent that waits for the Host before it uses a tool.
@@ -230,6 +232,8 @@ struct State {
     received: Vec<(Instant, Value)>,
     /// The next answers to a type of message. `None` accepts it, and so does everything after them.
     refusals: HashMap<&'static str, VecDeque<&'static str>>,
+    /// What the device answered to projections.
+    completions: Vec<HomeProjectionCompletion>,
     /// The time from the arrival of a message to its answer.
     delay: Duration,
 }
@@ -365,10 +369,36 @@ impl Transport for Host {
     }
 }
 
+/// It takes no answer about the agent `unknown`.
+#[async_trait]
+impl Receipts for Host {
+    async fn complete(&self, completion: &HomeProjectionCompletion) -> Result<(), ProjectionError> {
+        let mut state = self.state.lock().unwrap();
+        state.completions.push(completion.clone());
+        if completion.agent_ref.agent_id.as_str() == "unknown" {
+            return Err(ProjectionError::Refused("not found".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
+    exchange: AbortHandle,
     _place: TempDir,
+    _running: SemaphorePermit<'static>,
+}
+
+/// macOS allows 256 open files, and a device has more than ten. So a test drops one before it starts
+/// another.
+static RUNNING: Semaphore = Semaphore::const_new(8);
+
+/// Its files are closed too.
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.exchange.abort();
+    }
 }
 
 impl Device {
@@ -378,6 +408,7 @@ impl Device {
     }
 
     async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
+        let running = RUNNING.acquire().await.unwrap();
         let place = tempfile::tempdir().unwrap();
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -391,7 +422,10 @@ impl Device {
             client_version: Some(ClientVersion::new("1.2.3").unwrap()),
             ingress: watch::channel(Some(ingress)).1,
         };
-        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads));
+        let host = Arc::new(Host::default());
+        let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
+        let profiles = Arc::new(Profiles::new(Arc::new(store), host.clone()));
+        let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads, profiles));
         let homes = DeviceRoot::open(&path.join("root"))
             .unwrap()
             .recover()
@@ -417,12 +451,13 @@ impl Device {
             outbox.clone(),
         );
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
-        let host = Arc::new(Host::default());
         let transport = host.clone();
-        tokio::spawn(async move { connection.run(&*transport, tasks).await });
+        let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
             host,
+            exchange: exchange.abort_handle(),
             _place: place,
+            _running: running,
         }
     }
 
@@ -971,8 +1006,26 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     host.send("task.cancel", &json!({}));
     host.until("task.cancelled", 1).await;
     sleep(Duration::from_secs(300)).await;
-    // The projection is message 4. A later version of the device gets it.
+    // The projection is message 4, and its content is not the one of its hash.
     assert_eq!(host.state.lock().unwrap().cursor, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_is_acknowledged_after_its_answer() {
+    let device = Device::start(vec![end()]).await;
+    for agent in ["agent-1", "unknown"] {
+        device.host.send("agent.home.projection", &json!({
+            "requestId": id(9),
+            "agentRef": { "agentId": agent, "profileRevision": "2" },
+            "projectionHash": "sha256:34db3e6ff9e07f59dc69927a0534134b4c7bcd71dfe27e739b004d8314f3d609",
+            "projection": { "persona": "Be brief.", "schemaVersion": "bot-profile.v1" },
+        }));
+    }
+    sleep(Duration::from_secs(300)).await;
+    let state = device.host.state.lock().unwrap();
+    assert_eq!(state.cursor, 2);
+    let outcomes: Vec<_> = state.completions.iter().map(|it| it.outcome).collect();
+    assert_eq!(outcomes, [HomeProjectionOutcome::Applied; 2]);
 }
 
 // --- Refusals of the Host -----------------------------------------------------------------------
@@ -1103,6 +1156,7 @@ async fn a_question_reaches_the_host_and_one_that_it_does_not_take_is_answered_n
     let complete = device.host.until("task.complete", 1).await.remove(0);
     assert_eq!(complete["summary"], format!("{:?}", Verdict::Allow));
 
+    drop(device);
     let device = Device::start(vec![]).await;
     device
         .host
@@ -1121,6 +1175,7 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 4);
 
+    drop(device);
     let device = Device::start(events).await;
     device.host.refuse("task.progress", &["type_unsupported"]);
     device.host.send("task.offer", &offer(SLOW));

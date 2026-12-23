@@ -124,6 +124,10 @@ fn real_agents() -> Checks {
             format!("{}::a_result_document_comes_back", agent.id),
             Box::new(|| Box::pin(a_result_document_comes_back(Rig::new(agent)))),
         ));
+        checks.push((
+            format!("{}::the_instructions_of_the_host_stay", agent.id),
+            Box::new(|| Box::pin(the_instructions_of_the_host_stay(Rig::new(agent)))),
+        ));
         checks
     });
     checks.flatten().collect()
@@ -271,6 +275,12 @@ impl Device {
             name.starts_with(start)
         };
         paths.filter(is_it).collect()
+    }
+
+    fn database(&self, start: &str) -> PathBuf {
+        let mut files = self.files(start).into_iter();
+        let is_database = |path: &PathBuf| path.extension() == Some("sqlite".as_ref());
+        files.find(is_database).unwrap()
     }
 }
 
@@ -527,6 +537,52 @@ impl Scene {
     }
 }
 
+/// The instructions of an agent, as they come from the Host.
+#[cfg(unix)]
+mod projection {
+    use super::*;
+    use async_trait::async_trait;
+    use byok_device::profiles::{Profiles, ProjectionError, Receipts};
+    use byok_store::SqliteProfileStore;
+    use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+    use std::sync::Arc;
+
+    pub const PERSONA: &str = "You keep the lighthouse at the end of the pier.";
+    /// Of the canonical content.
+    const HASH: &str = "sha256:9d293c2504301b50db783550827f363893c45c02d16d2cbe29accad979492edc";
+
+    /// The Host has every answer.
+    struct Heard;
+
+    #[async_trait]
+    impl Receipts for Heard {
+        async fn complete(
+            &self,
+            completion: &HomeProjectionCompletion,
+        ) -> Result<(), ProjectionError> {
+            assert_eq!(completion.outcome, HomeProjectionOutcome::Applied);
+            Ok(())
+        }
+    }
+
+    /// Takes it as a device does, while none runs.
+    pub async fn take(file: &Path) {
+        let push = json!({
+            "requestId": "00000000-0000-4000-8000-000000000001",
+            "agentRef": {"agentId": "agent-1", "profileRevision": "1"},
+            "projectionHash": HASH,
+            "projection": {"persona": PERSONA, "schemaVersion": "bot-profile.v1"},
+        });
+        let push = Payload::decode(MessageType::AgentHomeProjection, &push.to_string());
+        let Payload::AgentHomeProjection(push) = push.unwrap() else {
+            unreachable!()
+        };
+        let store = SqliteProfileStore::open(file).unwrap();
+        let profiles = Profiles::new(Arc::new(store), Arc::new(Heard));
+        profiles.take(*push).await.unwrap();
+    }
+}
+
 // --- The checks ---------------------------------------------------------------------------------
 
 async fn a_task_comes_back(agent: Agent) {
@@ -568,6 +624,53 @@ async fn a_result_document_comes_back(rig: Rig) {
     assert!(log.contains("the outcome is accepted"), "{log}");
 }
 
+/// In the first turn, after a resume, and in the resume after a kill of the device.
+#[cfg(unix)]
+async fn the_instructions_of_the_host_stay(rig: Rig) {
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let device = &scene.device;
+    let asked = || {
+        let Agent::Real(rig) = &scene.agent else {
+            unreachable!()
+        };
+        rig.model.asked()
+    };
+    // The first start makes the file for them.
+    let running = scene.start();
+    let is_ready = async || device.log().contains(RUNS);
+    device.until("the device runs", is_ready).await;
+    device.stop(running).await;
+    projection::take(&device.database("profiles-")).await;
+
+    scene.submit("run-1", "[[say one]]").await;
+    let running = scene.start();
+    scene.assert_completed("run-1").await;
+    device.stop(running).await;
+    let session = scene.completes().pop().unwrap().session_ref;
+    let resumed = || json!({ "session": { "mode": "resume", "sessionRef": session } });
+
+    scene.submit_with("run-2", "[[endless]]", resumed()).await;
+    let running = scene.start();
+    let is_at_work = async || asked().len() == 2;
+    device.until("the agent is at work", is_at_work).await;
+    device.kill(running);
+
+    let running = scene.start();
+    let killed = scene.outcome("run-2").await;
+    assert!(killed.contains("\"interrupted\""), "{killed}");
+    scene.submit_with("run-3", "[[say three]]", resumed()).await;
+    scene.assert_completed("run-3").await;
+    device.stop(running).await;
+    let asked = asked();
+    assert_eq!(asked.len(), 3);
+    for (_, body) in asked {
+        let body = body.to_string();
+        // The later ones are the same session.
+        assert!(body.contains("say one"), "{body}");
+        assert!(body.contains(projection::PERSONA), "{body}");
+    }
+}
+
 async fn a_kill_at_work_is_reported(agent: Agent) {
     let scene = Scene::new(agent).await;
     let [short, endless] = scene.agent.prompts();
@@ -601,9 +704,7 @@ async fn a_stored_end_arrives_once_after_a_kill(agent: Agent) {
     let is_lost = async || scene.coordinator.logged("task.complete lost");
     scene.device.until("the end is lost", is_lost).await;
     scene.device.kill(running);
-    let mut journals = scene.device.files("journal-");
-    journals.retain(|path| path.extension() == Some("sqlite".as_ref()));
-    let journal = SqliteJournal::open(&journals[0]).unwrap();
+    let journal = SqliteJournal::open(&scene.device.database("journal-")).unwrap();
     let stored = journal.load(&attempt("run-1.1")).await.unwrap();
     drop(journal);
     let Some(Entry {
@@ -693,6 +794,7 @@ async fn a_device_stops_and_goes_on() {
     assert_eq!(device.exit(unpair).await, 0, "{}", device.log());
     assert_eq!(device.files("mailbox-"), Vec::<PathBuf>::new());
     assert_eq!(device.files("journal-"), Vec::<PathBuf>::new());
+    assert_eq!(device.files("profiles-"), Vec::<PathBuf>::new());
     assert_eq!(device.exit(scene.start()).await, 3);
     let unpaired = ["not paired", "pair <HOST URL>", "scripted can take tasks"];
     scene.assert_doctor_says(true, &unpaired).await;

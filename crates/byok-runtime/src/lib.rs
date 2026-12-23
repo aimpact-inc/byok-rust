@@ -37,7 +37,8 @@ pub struct Descriptor {
     pub instructions: bool,
     /// The runtime keeps its file tools inside [`Launch::file_scope`].
     pub file_scope: bool,
-    /// The runtime can keep its agent from every change, see [`Launch::read_only`].
+    /// The runtime can keep its agent from every change, see [`Launch::read_only`]. Such an agent may
+    /// be unable to read files too: Codex loses its shell, and has nothing else that reads.
     pub read_only: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.

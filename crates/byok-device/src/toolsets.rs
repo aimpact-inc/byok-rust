@@ -6,7 +6,7 @@
 
 use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
 use crate::gateway::{Grant, GrantHolder, Listed, Permission, SubmitResult, Tools};
-use crate::http::{HttpError, Request};
+use crate::http::{Ask, HttpError, Request};
 use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
@@ -228,7 +228,7 @@ impl HostTools {
             path: &self.toolset.path,
             token: None,
             idempotency_key: None,
-            body: Some(&body),
+            ask: Ask::Post(&body),
             deadline: DEADLINE,
             max_answer_bytes: MOST_ANSWER_BYTES,
         };

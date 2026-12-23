@@ -2,6 +2,7 @@
 
 use crate::blobs::{BlobError, Blobs};
 use crate::executions::{Declined, Refusal, Work};
+use crate::profiles::Profiles;
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
 use crate::toolsets::{TaskTools, Toolsets, not_here};
@@ -16,6 +17,7 @@ use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::Arc;
 
 /// A worker takes no longer prompt.
 const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
@@ -26,6 +28,7 @@ pub struct TaskAdmission {
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
     blobs: Blobs,
+    profiles: Arc<Profiles>,
     toolsets: Option<Toolsets>,
 }
 
@@ -37,12 +40,14 @@ impl TaskAdmission {
         env: BTreeMap<OsString, OsString>,
         host_approves: bool,
         blobs: Blobs,
+        profiles: Arc<Profiles>,
     ) -> Self {
         Self {
             runtimes,
             env,
             host_approves,
             blobs,
+            profiles,
             toolsets: None,
         }
     }
@@ -133,7 +138,9 @@ impl Admission for TaskAdmission {
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
-        launch.resume = resume;
+        let mut brief = self.profiles.brief(&agent).await?;
+        launch.instructions = brief.instructions.take();
+        launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
         if tools.is_some() || result.is_some() {
             // Stands for the servers that the execution opens after the claim, so that an agent that
@@ -166,8 +173,9 @@ impl Admission for TaskAdmission {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
         };
+        let runtime = brief.bind(&offer.attempt, chosen.runtime, resume.as_ref());
         Ok(Work {
-            runtime: chosen.runtime,
+            runtime: runtime.await?,
             launch: chosen.launch,
             prompt,
             host_approves: self.host_approves,
