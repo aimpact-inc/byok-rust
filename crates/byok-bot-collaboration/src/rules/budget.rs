@@ -14,8 +14,8 @@ use std::num::NonZeroU64;
 pub struct Root {
     id: TurnId,
     spent: Spent,
-    /// When each run that has not ended started. A run counts while it works, and an end that
-    /// arrives twice finds nothing to charge.
+    /// When a device took each run that has not ended. A run counts from then on, not while it
+    /// waits for its device.
     running: BTreeMap<RunId, u64>,
     /// The owner's own limits for this root.
     limits: Limits,
@@ -46,7 +46,8 @@ impl Limits {
 /// What a run used. The Host reports it only for a run that worked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Usage {
-    /// Absent when the runtime does not measure it. The time since the start counts then.
+    /// Absent when the runtime does not measure it. The time since the device took the
+    /// run counts then.
     pub ms: Option<u64>,
     pub tokens: u64,
 }
@@ -101,7 +102,7 @@ impl Root {
         }
     }
 
-    pub(super) fn start(&self, run: RunId, now: u64) -> Self {
+    pub(super) fn claimed(&self, run: RunId, now: u64) -> Self {
         let mut next = self.clone();
         next.running.insert(run, now);
         next
@@ -109,8 +110,10 @@ impl Root {
 
     pub(super) fn settle(&self, run: &RunId, usage: Option<Usage>, now: u64) -> Self {
         let mut next = self.clone();
-        if let (Some(start), Some(usage)) = (next.running.remove(run), usage) {
-            let ms = usage.ms.unwrap_or(now.saturating_sub(start));
+        let claimed = next.running.remove(run);
+        if let Some(usage) = usage {
+            let measured = claimed.map(|at| now.saturating_sub(at));
+            let ms = usage.ms.or(measured).unwrap_or(0);
             next.spent.ms = next.spent.ms.saturating_add(ms);
             next.spent.tokens = next.spent.tokens.saturating_add(usage.tokens);
         }

@@ -293,11 +293,8 @@ impl World {
             owner: &owner(),
             rules: &rules,
             report: Report::Ended {
-                outcome: Outcome::Succeeded {
-                    note: None,
-                    session: None,
-                    asks,
-                },
+                outcome: Outcome::Succeeded { note: None, asks },
+                session: None,
                 used: None,
                 memory_changed: Vec::new(),
             },
@@ -318,17 +315,21 @@ impl World {
                     bot,
                     thread,
                     root: &root(&thread.next().unwrap().root),
+                    turn: thread.next().unwrap().turn.clone(),
                     run: RunId::new(format!("r{}", self.ended.len())).unwrap(),
                     setup: Setup {
                         provider: "provider".into(),
                         runtime: "runtime".into(),
-                        account: None,
+                        account: Account::Default,
                         opening: "1".into(),
                         can_resume: true,
                     },
-                    workers: &workers,
-                    device: &device,
-                    device_limit: 16,
+                    room: Room {
+                        workers: &workers,
+                        device: &device,
+                        device_limit: 16,
+                        home_taken: false,
+                    },
                     limits: &Limits::DEFAULT,
                 };
                 decide(command, NOW)
@@ -568,7 +569,7 @@ fn slots(taken: bool) -> [Slots; 2] {
     [SlotsOf::Bot(BotId::new("bot").unwrap()), device].map(|of| {
         let mut row = serde_json::to_value(Slots::new(of)).unwrap();
         if taken {
-            row["threads"] = json!(["thread"]);
+            row["holders"] = json!([{ "by": "thread", "id": "thread" }]);
         }
         serde_json::from_value(row).unwrap()
     })

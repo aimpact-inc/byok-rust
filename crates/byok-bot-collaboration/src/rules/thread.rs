@@ -32,7 +32,11 @@ pub struct Thread {
     /// Turns that were ever queued here. Retention removes turns, so they cannot be counted.
     turns: u64,
     /// The key of the model that the thread works with. The first run sets it when it is absent.
+    /// The main thread has none: it uses the model that the owner chose for coordinating.
     provider: Option<String>,
+    /// The account of the last run. The Host stays with it while it can take work, because another
+    /// one cannot continue the session or use the cache of the vendor.
+    account: Option<Account>,
     pub(super) state: State,
     running: Option<Running>,
     last: Option<Last>,
@@ -57,6 +61,7 @@ pub enum Origin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "a decision holds one thread")]
 pub enum State {
     Open(Open),
     Closed { at: u64 },
@@ -110,6 +115,8 @@ pub struct Running {
     pub root: TurnId,
     pub run: RunId,
     pub since: u64,
+    /// When the device took the run. Until then the run only waits for the device.
+    pub claimed_at: Option<u64>,
     pub device: InstallationId,
     pub setup: Setup,
     pub session: Plan,
@@ -123,8 +130,7 @@ pub struct Running {
 pub struct Setup {
     pub provider: String,
     pub runtime: String,
-    /// Absent for the default sign-in of the runtime.
-    pub account: Option<String>,
+    pub account: Account,
     /// Digest of everything that stands before the first message: the persona, the standing
     /// instructions, the tools with their schemas, and options that a vendor's cache depends on.
     /// What changes from turn to turn has no place there. It goes into the new message.
@@ -132,6 +138,15 @@ pub struct Setup {
     /// The runtime can continue a session in the mode that this thread needs. The main thread
     /// needs a mode that not every runtime can continue.
     pub can_resume: bool,
+}
+
+/// Which sign-in of the runtime pays.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Account {
+    /// The one that the runtime uses by itself.
+    Default,
+    Named(String),
 }
 
 /// How a run gets its session.
@@ -151,6 +166,8 @@ pub enum Plan {
 #[serde(rename_all = "snake_case")]
 pub enum Reset {
     Retarget,
+    /// The session is on another device.
+    DeviceChanged,
     Reopen,
     ResumeFailed,
     RuntimeChanged,
@@ -167,6 +184,7 @@ enum SessionSlot {
         reset: Option<Reset>,
     },
     Idle {
+        device: InstallationId,
         setup: Setup,
         session: String,
     },
@@ -323,6 +341,7 @@ impl Thread {
             created_at: now,
             turns: 0,
             provider,
+            account: None,
             state: State::Open(Open {
                 queue: Vec::new(),
                 asks: Vec::new(),
@@ -353,6 +372,10 @@ impl Thread {
 
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        self.account.as_ref()
     }
 
     pub fn created_at(&self) -> u64 {
@@ -502,7 +525,17 @@ impl Thread {
         self.is_main() && self.last.as_ref().is_some_and(Last::is_unseen_result)
     }
 
-    /// When the thread closes by itself. Without live facts it is the earliest possible time.
+    /// When the thread can close by itself, whatever the live facts are. A store finds idle
+    /// threads by this time and then asks [`Self::closes_at`].
+    pub fn may_close_at(&self) -> Option<u64> {
+        // A quota that is available again ends the need of a thread that failed for it.
+        self.closes_at(&Live {
+            quota: QuotaNow::Available,
+            ..Live::default()
+        })
+    }
+
+    /// When the thread closes by itself.
     pub fn closes_at(&self, live: &Live) -> Option<u64> {
         let State::Open(open) = &self.state else {
             return None;
@@ -693,6 +726,18 @@ impl Thread {
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
 
+    /// Ends everything that no device works on, because the Bot stopped.
+    pub(super) fn withdraw(&mut self, now: u64) -> (Vec<Row>, Vec<Effect>) {
+        let ended = self.drain(now).unwrap_or_default();
+        let offered = self
+            .running
+            .as_ref()
+            .filter(|running| running.claimed_at.is_none())
+            .map(|running| running.turn.clone());
+        let cancelled = offered.and_then(|turn| self.cancel_running(&turn));
+        (ended, cancelled.into_iter().collect())
+    }
+
     /// Asks the Host to stop the running turn. `None` when it does not run or the Host knows.
     pub(super) fn cancel_running(&mut self, turn: &TurnId) -> Option<Effect> {
         let running = self.running.as_mut()?;
@@ -718,6 +763,25 @@ impl Thread {
         Ok(changed)
     }
 
+    /// Takes the block from the next turn, which now waits for something else.
+    pub(super) fn unblock(&mut self) {
+        if let State::Open(open) = &mut self.state
+            && let Some(next) = open.queue.first_mut()
+        {
+            next.block = None;
+        }
+    }
+
+    /// Notes that the device took the run. `None` when it is not the one that waits for it.
+    pub(super) fn claim(&mut self, run: &RunId, now: u64) -> Option<TurnId> {
+        let running = self.running.as_mut()?;
+        if running.run != *run || running.claimed_at.is_some() {
+            return None;
+        }
+        running.claimed_at = Some(now);
+        Some(running.root.clone())
+    }
+
     /// Messages join a turn only while it waits for other work. Without any, it starts at once.
     fn stop_joining_when_idle(&mut self) {
         let State::Open(open) = &mut self.state else {
@@ -740,6 +804,7 @@ impl Thread {
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
         let keeps_session = self.keeps_session() && setup.can_resume;
+        let is_main = self.is_main();
         let open = self.open()?;
         if open.queue.is_empty() {
             return Err(Refusal::NothingToStart);
@@ -749,15 +814,22 @@ impl Thread {
         let free = SessionSlot::None { reset: None };
         let session = match std::mem::replace(&mut open.session, free) {
             SessionSlot::Idle {
+                device: holder,
                 setup: before,
                 session,
-            } => match before.reset_by(&setup) {
-                None => Plan::Resume { session },
-                Some(reset) => {
-                    effects.push(Effect::Release { session });
-                    Plan::Fresh { reset: Some(reset) }
+            } => {
+                let moved = (holder != device).then_some(Reset::DeviceChanged);
+                match before.reset_by(&setup).or(moved) {
+                    None => Plan::Resume { session },
+                    Some(reset) => {
+                        effects.push(Effect::Release {
+                            device: holder,
+                            session,
+                        });
+                        Plan::Fresh { reset: Some(reset) }
+                    }
                 }
-            },
+            }
             SessionSlot::None { reset } => Plan::Fresh { reset },
             // Nothing runs, so no turn has the session.
             SessionSlot::Lent => Plan::Fresh { reset: None },
@@ -765,7 +837,10 @@ impl Thread {
         if keeps_session {
             open.session = SessionSlot::Lent;
         }
-        self.provider.get_or_insert_with(|| setup.provider.clone());
+        if !is_main {
+            self.provider.get_or_insert_with(|| setup.provider.clone());
+        }
+        self.account = Some(setup.account.clone());
         effects.push(Effect::StartRun {
             run: run.clone(),
             turn: next.turn.clone(),
@@ -776,6 +851,7 @@ impl Thread {
             root: next.root,
             run,
             since: now,
+            claimed_at: None,
             device,
             setup,
             session,
@@ -796,6 +872,7 @@ impl Thread {
             return None;
         }
         let release = Effect::Release {
+            device: running.device.clone(),
             session: session.clone(),
         };
         running.session = Plan::Fresh {
@@ -803,6 +880,7 @@ impl Thread {
         };
         running.run = retry.clone();
         running.since = now;
+        running.claimed_at = None;
         let start = Effect::StartRun {
             run: retry,
             turn: running.turn.clone(),
@@ -811,36 +889,63 @@ impl Thread {
         Some(vec![release, start])
     }
 
+    /// Drops the session that the device of the running turn does not have any more, so that no
+    /// later turn asks for it.
+    pub(super) fn forget_session(&mut self) -> Option<Effect> {
+        let running = self.running.as_mut()?;
+        let fresh = Plan::Fresh { reset: None };
+        let Plan::Resume { session } = std::mem::replace(&mut running.session, fresh) else {
+            return None;
+        };
+        if let State::Open(open) = &mut self.state
+            && open.session == SessionSlot::Lent
+        {
+            let reset = Some(Reset::ResumeFailed);
+            open.session = SessionSlot::None { reset };
+        }
+        let device = running.device.clone();
+        Some(Effect::Release { device, session })
+    }
+
     /// Ends the running turn.
     pub(super) fn end(
         &mut self,
         outcome: Outcome,
         refused: Vec<Refused>,
+        session: Option<String>,
         memory_changed: Vec<String>,
         now: u64,
     ) -> (Vec<Row>, Vec<Effect>) {
         let Some(running) = self.running.take() else {
             return (Vec::new(), Vec::new());
         };
-        let (ending, session) = match outcome {
-            Outcome::Succeeded { note, session, .. } => (Ending::Succeeded { note }, session),
-            Outcome::Failed(failure) => (Ending::Failed { failure }, None),
-            Outcome::Cancelled => (Ending::Cancelled, None),
+        let ending = match outcome {
+            Outcome::Succeeded { note, .. } => Ending::Succeeded { note },
+            Outcome::Failed(failure) => Ending::Failed { failure },
+            Outcome::Cancelled => Ending::Cancelled,
         };
         let mut effects = Vec::new();
+        let release = |session| Effect::Release {
+            device: running.device.clone(),
+            session,
+        };
         let (reset, resumed) = match running.session {
             Plan::Fresh { reset } => (reset, None),
             Plan::Resume { session } => (None, Some(session)),
         };
-        let replaced = session.is_some() && session != resumed;
-        let held = session.or_else(|| resumed.clone());
-        if replaced && let Some(session) = resumed {
-            effects.push(Effect::Release { session });
-        }
+        // Only a turn that succeeded leaves a session that the next one can continue. After any
+        // other end the thread keeps what it had before.
+        let succeeded = matches!(ending, Ending::Succeeded { .. });
+        let (held, dropped) = match (session, resumed) {
+            (Some(new), old) if succeeded => (Some(new), old),
+            (new, old) => (old, new),
+        };
+        effects.extend(dropped.filter(|it| Some(it) != held.as_ref()).map(release));
         match &mut self.state {
             State::Open(open) if open.session == SessionSlot::Lent => {
                 open.session = match held {
                     Some(session) => SessionSlot::Idle {
+                        device: running.device,
                         setup: running.setup,
                         session,
                     },
@@ -848,7 +953,7 @@ impl Thread {
                 };
             }
             State::Open(_) | State::Closed { .. } => {
-                effects.extend(held.map(|session| Effect::Release { session }));
+                effects.extend(held.map(release));
             }
         }
         self.stop_joining_when_idle();
@@ -893,8 +998,11 @@ impl Thread {
                 }
             }
         }
-        if let SessionSlot::Idle { session, .. } = open.session {
-            effects.push(Effect::Release { session });
+        if let SessionSlot::Idle {
+            device, session, ..
+        } = open.session
+        {
+            effects.push(Effect::Release { device, session });
         }
         Ok((ended, effects))
     }
