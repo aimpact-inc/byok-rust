@@ -2,9 +2,10 @@
 //!
 //! The commit that creates a run writes two rows for each blob that its offer names. One lets the
 //! device read the blob, and its body is the content type that the offer gives. The other, in the
-//! area `blob-uses`, says that the run needs the blob. A clean-up finds it from both sides: in the
-//! index `run` by the id of the run, and in the index `blob` by the digest. An artifact that names
-//! a blob writes that row too.
+//! area `blob-uses`, says that the run needs the blob. An artifact that names a blob writes such a
+//! row too, under another reason, because a clean-up can end the one and keep the other. It finds
+//! them from both sides: in the index `run` by the run and the reason, and in the index `blob` by
+//! the digest.
 
 use super::Runs;
 use byok_kernel::run::Submission;
@@ -82,8 +83,18 @@ fn named(offer: &Offer) -> Vec<Reference<'_>> {
     named
 }
 
-/// The run needs the blob.
-pub(super) fn needs(run: &RunId, id: BlobId) -> RowChange {
+/// Why a run needs a blob.
+#[derive(Clone, Copy)]
+pub(super) enum Reason {
+    Offer,
+    Artifact,
+}
+
+pub(super) fn needs(run: &RunId, id: BlobId, reason: Reason) -> RowChange {
+    let reason = match reason {
+        Reason::Offer => "offer",
+        Reason::Artifact => "artifact",
+    };
     let place = |index: &str, group: String| Place {
         index: index.into(),
         group,
@@ -91,10 +102,13 @@ pub(super) fn needs(run: &RunId, id: BlobId) -> RowChange {
     };
     RowChange {
         area: USES.into(),
-        key: format!("{}/{run}", id.hex()),
+        key: format!("{}/{run}/{reason}", id.hex()),
         expected: None,
         body: String::new(),
-        places: vec![place("run", run.to_string()), place("blob", id.hex())],
+        places: vec![
+            place("run", format!("{run}/{reason}")),
+            place("blob", id.hex()),
+        ],
         wake: None,
     }
 }
@@ -114,7 +128,7 @@ impl Readers {
     ) -> Result<(), JoinError<UnknownBlob>> {
         for blob in named(offer) {
             let id = runs.known(tenant, &blob).await?;
-            self.add(needs(&submission.id, id));
+            self.add(needs(&submission.id, id, Reason::Offer));
             let key = key(&submission.installation, id);
             let row = runs.store.load_row(tenant, AREA, &key).await?;
             if row.as_ref().map(|row| &*row.value) != Some(blob.content_type) {
@@ -157,16 +171,6 @@ impl Runs {
         } else {
             Err(unknown())
         }
-    }
-
-    pub(super) async fn needed(
-        &self,
-        tenant: &TenantId,
-        run: &RunId,
-        id: BlobId,
-    ) -> Result<bool, StoreError> {
-        let row = self.store.load_row(tenant, USES, &needs(run, id).key).await;
-        Ok(row?.is_some())
     }
 
     /// The content type of a blob that the device may read.
