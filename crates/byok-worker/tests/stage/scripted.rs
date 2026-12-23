@@ -99,6 +99,9 @@ impl Runtime for Scripted {
             }
             args.push(leak);
         }
+        // Or the agent of an earlier session counts as this one, and `close` kills this one while it
+        // still writes about itself.
+        let _ = fs::remove_file(stage.path("agent.pid"));
         let (tree, mut pipes) = self
             .trees
             .spawn(Root {

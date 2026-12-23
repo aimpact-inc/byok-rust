@@ -317,3 +317,36 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     let identity = Arc::new(device.open(&host.url));
     assert_eq!(transport(&identity).mailbox_file(), file);
 }
+
+#[tokio::test]
+async fn the_tools_of_the_product_are_announced_only_to_a_host_that_declares_them() {
+    let (host, device) = (Host::start(), Device::new());
+    let names = |names: &[&str]| List::new(names.iter().map(|&name| name.into()).collect());
+    let introduction = Introduction {
+        capabilities: names(&["agent-home-contract", "host-mcp-task-context"]).unwrap(),
+        ..introduction()
+    };
+    let identity = paired(&host, &device).await;
+    let transport = HttpTransport::new(identity, introduction).unwrap();
+    let declares = |schema: &str, name: &str| {
+        let declaration = json!({
+            "schema": schema, "version": 1, "capabilities": ["events.longpoll", name],
+        });
+        (200, declaration.to_string())
+    };
+    let known = "byok-capabilities-v1";
+    for (declaration, is_announced) in [
+        (declares(known, "host-mcp-task-context"), true),
+        (declares(known, "blobs.presigned"), false),
+        (declares("another", "host-mcp-task-context"), false),
+        ((404, String::new()), false),
+    ] {
+        // The second answer is for the hello, which goes out in each case.
+        host.state().forced = vec![declaration.clone(), (200, String::new())];
+        transport.connect(count(0)).await.unwrap_err();
+        let hello = host.state().body["messages"][0].clone();
+        assert_eq!(hello["type"], "conn.hello");
+        let said = hello["payload"]["capabilities"].as_array().unwrap().len();
+        assert_eq!(said, 1 + usize::from(is_announced), "{declaration:?}");
+    }
+}

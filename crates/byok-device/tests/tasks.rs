@@ -152,19 +152,18 @@ impl Runtime for Agent {
 
 impl Playing {
     /// Uses the tool of the only server. Nobody asks the Host about it.
-    async fn call(&self, full_name: &str, name: &str, arguments: Value) -> Value {
+    async fn call(&self, full_name: &str, name: &str, arguments: &str) -> Value {
         let call = ToolCall {
             name: full_name.into(),
-            arguments: arguments.to_string(),
+            arguments: arguments.into(),
         };
         let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
         assert_eq!(verdict, Verdict::Allow);
-        let body = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
-        });
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let request = client.post(&self.servers[0].url).body(body.to_string());
+        let request = client.post(&self.servers[0].url).body(body);
         let answer = request.send().await.unwrap();
         assert!(answer.status().is_success());
         serde_json::from_str(&answer.text().await.unwrap()).unwrap()
@@ -190,7 +189,6 @@ impl Control for Playing {
         *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
             let result = &result.replace("<address>", &self.servers[0].url);
-            let result: Value = serde_json::from_str(result).unwrap();
             self.call(SubmitResult::NAME, "submit_result", result).await;
         }
         if let Some(body) = text.strip_prefix(SEND) {
@@ -203,13 +201,15 @@ impl Control for Playing {
                 (body, false),
                 ("other", true),
             ] {
-                let answer = self.call(&name, SEND_TOOL, json!({ "body": body })).await;
+                let arguments = json!({ "body": body }).to_string();
+                let answer = self.call(&name, SEND_TOOL, &arguments).await;
                 assert_eq!(answer["result"]["isError"] == true, is_wrong, "{answer}");
             }
         }
         if let Some(body) = text.strip_prefix(INSIST) {
             let name = format!("mcp__byokagentmessage__{SEND_TOOL}");
-            let send = || self.call(&name, SEND_TOOL, json!({ "body": body }));
+            let arguments = json!({ "body": body }).to_string();
+            let send = || self.call(&name, SEND_TOOL, &arguments);
             let is_full = &self.agent.disk.is_full;
             is_full.store(true, SeqCst);
             // A client gives up and asks again, and still nothing is stored.
@@ -1059,6 +1059,8 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
         (r#"{"done":7}"#, false),
         (r#"{"done":true,"note":"it is \u0073k-\"1"}"#, false),
         (r#"{"done":true,"note":"GET <address>"}"#, false),
+        // The text of a call goes on as it is, with both notes.
+        (r#"{"done":true,"note":"sk-\"1","note":"nothing"}"#, false),
     ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
@@ -1396,6 +1398,8 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
             "unreadable",
             MESSAGE_REFUSED,
         ),
+        // It names no message, and the task has only one.
+        ("go", done(), 20, "Look. Done.", "nameless", MESSAGE_REFUSED),
         ("go", done(), 20, "Look. Done.", "held", "task.cancelled"),
         ("insist hi", done(), 20, "hi", "accepted", "task.complete"),
         // The message arrives while the agent works, and a refusal ends its work.
@@ -1441,6 +1445,9 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
                 other["messageId"] = json!(id(8));
                 other["outcome"] = json!("refused");
                 host.send("agent.message.disposition", &other);
+                if decision == "nameless" {
+                    disposition.as_object_mut().unwrap().remove("messageId");
+                }
                 host.send("agent.message.disposition", &disposition);
             }
         }

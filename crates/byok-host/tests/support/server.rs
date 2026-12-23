@@ -119,6 +119,12 @@ fn answered(status: http::StatusCode, body: String) -> http::Response<Reply> {
 
 /// The answer of the application, and its text for the messages of a device. A blob passes through.
 async fn handle(app: &App, request: http::Request<String>) -> (http::Response<Reply>, String) {
+    if request.uri().path() == super::TOOLS {
+        let host = request.headers()[http::header::HOST].to_str().unwrap();
+        let tools = super::tool_calls(app, &format!("http://{host}"));
+        let answer = tools.handle(request).await;
+        return (answer.map(Reply::App), String::new());
+    }
     let messages = request.uri().path() == "/byok/messages";
     let answer = app.handle(request).await;
     if messages {

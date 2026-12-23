@@ -292,6 +292,27 @@ impl DeviceStore for PostgresStore {
         Ok(removed)
     }
 
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let transaction = begin(&mut client).await?;
+        if lock_device(&transaction, id.as_str()).await?.is_none() {
+            return Ok(false);
+        }
+        remove_expired(&transaction, "nonces", "installation, nonce", signed(now)?).await?;
+        let sql = "INSERT INTO byok.nonces (installation, nonce, expires_at) VALUES ($1, $2, $3)
+                   ON CONFLICT DO NOTHING";
+        let expires_at = signed(expires_at)?;
+        let added = execute(&transaction, sql, &[&id.as_str(), &word, &expires_at]).await? == 1;
+        commit(transaction).await?;
+        Ok(added)
+    }
+
     async fn token_holder(
         &self,
         token: &SecretHash,

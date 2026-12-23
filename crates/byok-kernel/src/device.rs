@@ -124,9 +124,10 @@ pub enum Input {
         approval: ApprovalId,
         verdict: Verdict,
     },
-    /// The Host took the message of the agent, or refused it for ever.
+    /// The Host took the message of the agent, or refused it for ever. Without an id it is about the
+    /// only message that the attempt has.
     MessageDecided {
-        message: MessageId,
+        message: Option<MessageId>,
         accepted: bool,
     },
 
@@ -490,11 +491,11 @@ impl Execution {
         self.commit_said(message, None, [send])
     }
 
-    fn message_decided(&self, message: MessageId, accepted: bool) -> Decision {
+    fn message_decided(&self, message: Option<&MessageId>, accepted: bool) -> Decision {
         match &self.said {
-            Some(said) if said.message == message => match said.accepted {
+            Some(said) if message.is_none_or(|it| *it == said.message) => match said.accepted {
                 None => self.commit_said(
-                    message,
+                    said.message.clone(),
                     Some(accepted),
                     [Effect::MessageDecided { accepted }, Effect::Acknowledge],
                 ),
@@ -867,7 +868,9 @@ pub fn decide(current: Option<&Execution>, input: Input) -> Decision {
         Input::Cancel => execution.cancel(),
         Input::Steer { sealed } => execution.steer(sealed),
         Input::HostDecided { approval, verdict } => execution.host_decided(&approval, verdict),
-        Input::MessageDecided { message, accepted } => execution.message_decided(message, accepted),
+        Input::MessageDecided { message, accepted } => {
+            execution.message_decided(message.as_ref(), accepted)
+        }
         Input::ClaimAccepted => execution.claim_accepted(),
         Input::ClaimRefused { reason } => execution.claim_refused(reason),
         Input::ReportAnswered => execution.report_answered(),

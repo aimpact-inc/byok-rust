@@ -40,9 +40,12 @@ use std::{fs, io};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+const CAPABILITIES_OF_HOST: &str = "/byok/capabilities";
 const EVENTS: &str = "/byok/events";
 const MESSAGES: &str = "/byok/messages";
 
+/// The hello waits for it, and can do without.
+const DECLARATION_DEADLINE: Duration = Duration::from_secs(5);
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 /// The Host holds a poll for 50 seconds. The rest is for a full batch or page on a slow line: one
 /// that needs longer would be repeated for ever.
@@ -53,12 +56,16 @@ const MOST_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// The outcomes of a full batch need less than 64 KiB.
 const MOST_OUTCOME_BYTES: usize = 256 * 1024;
 
+/// Far more than all the names that there are.
+const MOST_DECLARATION_BYTES: usize = 64 * 1024;
+
 const MAILBOX: &str = "mailbox-";
 const JOURNAL: &str = "journal-";
 const PROFILES: &str = "profiles-";
 const DATABASE: &str = ".sqlite";
 
-/// What this device can do, as every hello says it.
+/// What this device can do, as every hello says it. A hello leaves out the tools of the product
+/// when the Host does not declare them, see [`Introduction::with_toolsets`].
 #[derive(Clone, Debug)]
 pub struct Introduction {
     pub capabilities: List<String, 0, 64>,
@@ -132,7 +139,8 @@ fn file(kind: &str, origin: &str, installation: &Installation) -> String {
 }
 
 impl Introduction {
-    /// The Host sends a task that needs a toolset only to a device that names it.
+    /// The Host sends a task that needs a toolset only to a device that names it. The hello has the
+    /// capability only when the Host declares it too, because these tools need a service there.
     pub fn with_toolsets(self, toolsets: &Toolsets) -> Result<Self, PayloadError> {
         let mut capabilities = self.capabilities.to_vec();
         capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
@@ -278,14 +286,50 @@ impl HttpTransport {
         )
     }
 
-    fn hello(&self, cursor: Count) -> Hello {
+    /// Whether the Host says that it has this. No answer, or one that cannot be read, is a no until
+    /// the next connection. Anybody may ask, so there is no token.
+    async fn declares(&self, capability: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Declaration {
+            schema: String,
+            capabilities: Vec<String>,
+        }
+
+        let request = Request {
+            path: CAPABILITIES_OF_HOST,
+            token: None,
+            ask: Ask::Get,
+            deadline: DECLARATION_DEADLINE,
+            idempotency_key: None,
+            max_answer_bytes: MOST_DECLARATION_BYTES,
+        };
+        let Ok(answer) = self.session.client().send(&request).await else {
+            return false;
+        };
+        let declaration = serde_json::from_str::<Declaration>(&answer.body);
+        answer.status == 200
+            && declaration.is_ok_and(|it| {
+                it.schema == "byok-capabilities-v1"
+                    && it.capabilities.iter().any(|name| name == capability)
+            })
+    }
+
+    async fn hello(&self, cursor: Count) -> Hello {
         let Introduction {
-            capabilities,
+            mut capabilities,
             client_version,
             harnesses,
             runtime_unavailable,
             configured_toolsets,
         } = self.introduced().borrow_and_update().clone();
+        let is_ours = |name: &String| name == TASK_CONTEXT_CAPABILITY;
+        if capabilities.iter().any(is_ours) && !self.declares(TASK_CONTEXT_CAPABILITY).await {
+            let others = capabilities.iter().filter(|name| !is_ours(name)).cloned();
+            let Ok(others) = List::new(others.collect()) else {
+                unreachable!("a shorter list is not too long")
+            };
+            capabilities = others;
+        }
         let version = ProtocolVersion::new(VERSION as i64).and_then(|version| {
             let versions = List::new(vec![version])?;
             Ok((versions, SafeInteger::new(cursor.get())?))
@@ -311,7 +355,7 @@ impl HttpTransport {
 impl Transport for HttpTransport {
     async fn connect(&self, cursor: Count) -> Result<(), Lost> {
         let id = Uuid::new_v4().to_string();
-        let hello = frame(id.clone(), None, &Payload::from(self.hello(cursor)));
+        let hello = frame(id.clone(), None, &Payload::from(self.hello(cursor).await));
         let answer = self
             .session
             .ask(Request {

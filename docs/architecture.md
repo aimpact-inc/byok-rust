@@ -324,7 +324,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 
 - **先存后发。** 设备把信封的字节和执行的状态写进同一行 journal，工具才答复“已发出”。之后每次发送都是这些字节，消息 id 也是信封 id。
 - **到 Host 正好一次。** 设备至少发一次，Host 按消息 id 只收一次。设备被杀掉，重启后先补发消息，再发报告，因为任务结束后 Host 不再收消息。取消的任务不补发。
-- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；`held` 就一直等，直到 Host 取消或时限到了。
+- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；读不懂的答复也算拒绝，没写是哪条消息也一样，因为一个任务只有一条；`held` 就一直等，直到 Host 取消或时限到了。
 - 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
 - 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
 
@@ -334,7 +334,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 
 offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定义是产品程序里的静态数据：`byok_device::toolsets::Toolset` 有名字、工具列表、audience 和一个路径。设备自己不运行这些工具，它把每次调用发给产品的服务，地址是已配对的 Host 加这个路径，并附上一份任务断言。agent 只看到网关里的一个 MCP 服务。
 
-程序启动时检查静态数据：名字不重复，server 名字不能只差 `-`、`_` 或大小写，audience 要在断言的列表里。有工具集的设备在 hello 里报出名字（`configuredToolsets`）和能力 `host-mcp-task-context`。offer 点了设备没有的工具集，设备在认领之前拒绝，不带代码，可以重试，和 TS 一样；不支持 MCP 的 agent 也在认领之前拒绝。
+程序启动时检查静态数据：名字不重复，server 名字不能只差 `-`、`_` 或大小写，audience 要在断言的列表里。有工具集的设备在 hello 里报出名字（`configuredToolsets`）。能力 `host-mcp-task-context` 要两边都有才报：设备每次连接先读一次 Host 的 `GET /byok/capabilities`，Host 没有声明它、五秒内没有回答，或者回答读不懂，这次连接就不报，别的照常。offer 点了设备没有的工具集，设备在认领之前拒绝，不带代码，可以重试，和 TS 一样；不支持 MCP 的 agent 也在认领之前拒绝。
 
 **设备和服务之间的合约。** 它属于产品，不是 wire v9 的一部分。设备发 `POST <路径>`，正文是 JSON：
 
@@ -362,7 +362,16 @@ offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定
 - 按断言的规则验签，确认任务还在跑，而且任务的 offer 点了这个工具集。`toolset` 要和断言里的一样。每个 `jti` 只收一次。
 - **同一个任务的同一个 `requestId` 只做一次。** 有副作用的工具靠这一条才能重发。服务把回答和副作用在同一次提交里存下，至少存到任务结束，重发时原样再给一次。第一次还没做完，就等它，或者回 503。同一个 `requestId` 换了内容，回 409。
 
-参数里有 provider key 或本会话某个 server 的地址时，设备不发，模型读到原因。
+`byok_host::http::ToolCalls` 是这个服务的现成实现，工具来自 Host 的[登记表](#扩展)。路径由产品的服务器决定，收到后把请求交给 `ToolCalls::handle`。
+
+- 它查断言的签名、issuer、产品、audience 和时间，设备没有被吊销，任务由这台设备认领、没有被取消也没有结束，offer 里的 agent 和工具集都对得上。哪一条不对都答同一个 403，不说是哪一条。
+- `jti` 在工具运行之前用掉，和设备是否已吊销在同一次提交里检查。用掉以后再读一次任务，在这之前提交的取消或结束都会拦住这次调用。别的被拒绝的调用不占用它。
+- offer 点了、登记表里却没有的工具集答 404，设备不重发，`Environment::failed` 会听到，因为这是产品配错了。
+- 正文最多 5 MiB，断言在正文里，所以要先读完才知道是谁发的。`ToolCalls` 自己不限流：产品的服务器要限制读正文的时间，和同一个来源同时有多少个请求。
+- 登记表里的工具什么都不改，所以重发时再跑一次，不按 `requestId` 存回答。会改变东西的事在 Host 上是动作，由人确认后执行。自己写服务、工具又有副作用的产品，仍然要按上面的规则存回答。
+- 要用账号的工具集，由产品的 `Accounts` 说明这个任务用哪个连接。
+
+参数里有 provider key 或本会话某个 server 的地址时，设备不发，模型读到原因。这条规则只有一处（`executions/servers.rs` 的 `Discreet`），设备自己的 `submit_result` 和 `send_agent_message` 也走它。
 
 任务被取消，或者报告已经定下，正在等的调用马上结束，也签不出新的断言。已经到服务的请求收不回来，所以服务自己也要查任务的状态。
 
@@ -565,7 +574,7 @@ agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把�
 **工具**（`Tool`）什么都不改，agent 不用问人就能调用，也可以并行调用或重跑。会改变东西的不能登记成工具。
 
 - 一个工具集对 agent 来说是一个 MCP server，定义就是 `tools/list` 答复里的那段 JSON。这段字节由登记表在登记时生成一次，`Tools::definitions` 连同摘要一起给出（`ListedToolset`），agent 读到的必须和它一字不差。工具按名字排序，和登记的先后无关。
-- wire v9 的 offer 只带工具集的名字（`requiredToolsets`），不带定义。设备一侧见[产品自己的工具](#产品自己的工具)。`byok-host` 还没有收这些调用的接口，所以登记表里的工具现在只能给 Host 和设备在同一个进程里的产品用，由组合两者的程序把登记表接到网关。
+- wire v9 的 offer 只带工具集的名字（`requiredToolsets`），不带定义。设备一侧见[产品自己的工具](#产品自己的工具)。Host 一侧由 `byok_host::http::ToolCalls` 收这些调用，交给登记表里的工具。Host 和设备在同一个进程里的产品也可以把登记表直接接到网关。
 - `Tools::digest` 是这个会话全部定义的摘要。会话要存下它。产品升级后摘要变了，就得开新会话，因为厂商只对没变过的开头按缓存价计费（I12）。
 - 工具从 `Caller` 知道谁在调用：租户、Agent、Run 和 Attempt。这些来自会话，不来自模型写的参数。Run 的 id 是产品自己起的，Bot 协作用它找到自己的回合和线程。
 - 工具出错时，模型只看到“the tool failed”，原因留给日志。
