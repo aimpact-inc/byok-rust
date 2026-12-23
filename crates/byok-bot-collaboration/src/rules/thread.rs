@@ -792,6 +792,9 @@ impl Thread {
         let queue = &mut self.open().ok()?.queue;
         let place = queue.iter().position(|queued| queued.turn == *turn)?;
         queue.remove(place);
+        if place == 0 {
+            self.unblock();
+        }
         self.stop_joining_when_idle();
         self.rest(now);
         Some(end(turn.clone(), Ending::Cancelled, now))
@@ -834,7 +837,8 @@ impl Thread {
         Ok(changed)
     }
 
-    /// Takes the block from the next turn, which now waits for something else.
+    /// Takes the block from the next turn, so that it is tried again. A turn that got the first
+    /// place back needs this too: what blocked it can be over since another one went ahead of it.
     pub(super) fn unblock(&mut self) {
         if let State::Open(open) = &mut self.state
             && let Some(next) = open.queue.first_mut()
@@ -1027,6 +1031,7 @@ impl Thread {
                 effects.extend(held.map(release));
             }
         }
+        self.unblock();
         self.stop_joining_when_idle();
         self.finish(running.turn.clone(), ending.clone(), now);
         if let Some(last) = &mut self.last {

@@ -213,7 +213,7 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
         |providers| put(providers, "second", service(THERE), set("new")).map(|_| ());
     let replace: Change =
         |providers| put(providers, "first", service(THERE), set("new")).map(|_| ());
-    let remove: Change = |providers| providers.remove(&name("first"));
+    let remove: Change = |providers| providers.remove(&name("first")).map(drop);
     let changes = [
         (
             "create",
