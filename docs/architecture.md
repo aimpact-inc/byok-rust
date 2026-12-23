@@ -349,7 +349,7 @@ stateDiagram-v2
 
 - 每条消息一行，记着 Run、Attempt 和设备给的名字、类型、内容或 blob。重复发来的同一条得到同样的答复，不会多一行。
 - 设备只能引用自己上传过、或本来就能读的 blob。只知道摘要不够。
-- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件。
+- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
 - 加密任务的产物原样保存，Host 打不开。
 - offer 或产物引用了 blob，同一次提交就在 `blob-uses` 记下这个 Run 需要它，两种原因各记一行。清理时从 Run 和从 blob 两边都查得到，可以只结束其中一种。
 
