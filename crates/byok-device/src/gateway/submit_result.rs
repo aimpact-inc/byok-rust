@@ -15,6 +15,8 @@ const DESCRIPTION: &str = "Submit the structured outcome of this execution, at m
     schema accepts an empty outcome, not calling it records an empty outcome. An accepted outcome \
     does not mean that the execution succeeded.";
 
+const ACCEPTED: &str = "the outcome is accepted";
+
 /// Takes one result that follows the schema of the offer. It lives as long as the task and is lost
 /// with it: only the terminal of the task is a durable result.
 #[derive(Debug)]
@@ -93,12 +95,14 @@ impl Tools for SubmitResult {
         });
         let mut state = self.state();
         match (&*state, result) {
-            (State::Accepted(first), Ok(result)) if *first != result => {
+            // Equal, but perhaps in another order: the bytes of the first one stay.
+            (State::Accepted(first), Ok(result)) if *first == result => Ok(ACCEPTED.into()),
+            (State::Accepted(_), Ok(_)) => {
                 Err("an outcome was accepted already, and it cannot change".into())
             }
             (_, Ok(result)) => {
                 *state = State::Accepted(result);
-                Ok("the outcome is accepted".into())
+                Ok(ACCEPTED.into())
             }
             (before, Err(problems)) => {
                 if !matches!(before, State::Accepted(_)) {

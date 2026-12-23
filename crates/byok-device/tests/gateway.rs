@@ -488,6 +488,12 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
 
     let optional = SubmitResult::new(schema(r#"{"type":"object","additionalProperties":false}"#));
     assert_eq!(optional.result().unwrap().json().to_text(), "{}");
+    let open = SubmitResult::new(schema(r#"{"type":"object"}"#));
+    for same in [r#"{"b":2,"a":1}"#, r#"{"a":1,"b":2}"#] {
+        assert!(open.call("submit_result", same).await.is_ok());
+    }
+    let first = open.result().unwrap();
+    assert_eq!(first.json().to_text(), r#"{"b":2,"a":1}"#);
     let refused = optional.call("submit_result", r#"{"a":1}"#).await;
     assert!(refused.is_err());
     assert_eq!(optional.result(), None, "the agent had something to say");
