@@ -21,6 +21,7 @@ use crate::scalar::{content_hash, has_control, is_base64url, is_slug, is_trimmed
 use crate::typed::{Version, positive, public_jwk, text};
 use crate::v9::Positive;
 use crate::v9::common::{ContentHash, UtcMilliseconds};
+use crate::v9::common::{ProviderProfileRef, ProviderProfileRevision};
 
 /// The longest secret, in UTF-8 bytes.
 pub const MAX_SECRET_BYTES: usize = MAX_PADDED_BYTES - LENGTH_BYTES;
@@ -356,8 +357,8 @@ impl ProvisioningRequest {
         ids.into_iter().all(|id| is_name(id, 200))
             && revisions.into_iter().all(|text| is_revision(text))
             && header.expected_profile.as_ref().is_none_or(|profile| {
-                is_short_slug(&profile.profile_ref, &['-', '_'])
-                    && is_profile_revision(&profile.profile_revision)
+                ProviderProfileRef::new(&profile.profile_ref).is_ok()
+                    && ProviderProfileRevision::new(&profile.profile_revision).is_ok()
             })
             && self.config.is_valid()
             && canonical_json(&self.config.to_value("")).is_ok()
@@ -504,11 +505,4 @@ fn is_revision(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
-/// A decimal number without leading zeros.
-fn is_profile_revision(text: &str) -> bool {
-    (1..=20).contains(&text.len())
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && (text == "0" || !text.starts_with('0'))
 }

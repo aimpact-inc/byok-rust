@@ -77,8 +77,12 @@ pub enum Ending {
 pub enum Failure {
     /// The account of the provider has no quota left.
     Quota(Quota),
-    /// No device took the run, or not in time.
-    NotRun,
+    /// The device refused the run.
+    Declined,
+    /// No device took the run in time.
+    Expired,
+    /// The Host has no result of the run any more.
+    NoResult,
     /// The run worked and failed.
     Run {
         class: String,

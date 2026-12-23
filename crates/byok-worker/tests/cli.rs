@@ -16,7 +16,8 @@ mod stage;
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, McpServer, OpenError, Runtime, Session, TurnEnd, open,
+    ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
+    TurnEnd, open,
 };
 use serde_json::{Value, json};
 use stage::Stage;
@@ -487,10 +488,19 @@ async fn stops_at_once_after_a_prompt(rig: Rig) {
 
 async fn fails_only_when_the_provider_does(rig: Rig) {
     let mut session = rig.session().await;
-    for status in [401, 500] {
+    for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
         let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
-        let structured = |end: &TurnEnd| matches!(end, TurnEnd::Failed { evidence, .. } if *evidence == Evidence::Structured);
-        assert!(structured(&end), "{status}: {end:?}");
+        let TurnEnd::Failed {
+            evidence, class, ..
+        } = end
+        else {
+            panic!("{status}: {end:?}");
+        };
+        assert_eq!(
+            (evidence, class),
+            (Evidence::Structured, expected),
+            "{status}"
+        );
     }
     let words = "API Error: 401 unauthorized";
     let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
@@ -612,10 +622,18 @@ async fn dies_in_a_turn(rig: Rig) {
     while text(&[next(&mut session.events).await.unwrap()]).is_empty() {}
     processes::kill(&rig.agent_process());
     let (_, end) = turn(&mut session.events).await;
-    let TurnEnd::Failed { message, evidence } = end else {
+    let TurnEnd::Failed {
+        message,
+        evidence,
+        class,
+    } = end
+    else {
         panic!("{end:?}");
     };
-    assert_eq!(evidence, Evidence::Structured);
+    assert_eq!(
+        (evidence, class),
+        (Evidence::Structured, FailureClass::RuntimeExited)
+    );
     assert!(message.contains("the agent exited"), "{message}");
     assert_eq!(next(&mut session.events).await, None);
     let again = session.control.prompt("[[say hi]]".into()).await;
