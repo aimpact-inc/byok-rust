@@ -2,12 +2,13 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
-use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
+use byok_kernel::{AttemptId, TenantId};
 use byok_store::Delivery;
 use byok_store::devices::Device;
 use byok_wire::v9::http::{ActivityIngress, Body, Entry, EventsPollResponse};
 use byok_wire::v9::lifecycle::Cancel;
+use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{Envelope, Header, Int, Payload, Positive, SafeInteger, date_time};
 use http::request::Parts;
 use http::{Response, StatusCode};
@@ -19,7 +20,7 @@ const PAGE: usize = 50;
 const MAX_AHEAD: u64 = 4096;
 const MAX_SEQ: u64 = (1 << 53) - 1;
 
-/// The limits for activity, which no route takes yet. The client needs them in every page.
+/// How large the client makes one `task.progress`. It needs these in every page.
 pub(super) fn ingress() -> Result<ActivityIngress, Stop> {
     Ok(ActivityIngress {
         activity_max_events: Positive::new(50).map_err(internal)?,
@@ -74,10 +75,11 @@ impl App {
         let until = self.environment.now() + self.settings.hold_ms;
         loop {
             // The order matters: news between any of the reads and the wait ends the wait.
-            let news = self.store.listen(&device.tenant, &device.installation);
+            let news = self.runs.store.listen(&device.tenant, &device.installation);
             let mut news = news.await.map_err(internal)?;
             self.authenticate(parts).await?;
             let page = self
+                .runs
                 .store
                 .deliveries(&device.tenant, &device.installation, after, PAGE as u32)
                 .await
@@ -114,6 +116,7 @@ impl App {
     /// No message is ever removed, so the last one that a client saw is still there.
     async fn has_message(&self, device: &Device, seq: u64) -> Result<bool, Stop> {
         let found = self
+            .runs
             .store
             .deliveries(&device.tenant, &device.installation, seq - 1, 1)
             .await
@@ -121,10 +124,25 @@ impl App {
         Ok(found.first().is_some_and(|delivery| delivery.seq == seq))
     }
 
+    /// What was offered as this attempt.
+    pub(super) async fn offer(
+        &self,
+        tenant: &TenantId,
+        attempt: &AttemptId,
+    ) -> Result<Offer, Stop> {
+        let offer = self.runs.offer(tenant, attempt).await.map_err(internal)?;
+        offer.ok_or_else(|| internal("an attempt has no stored offer"))
+    }
+
     async fn render(&self, device: &Device, delivery: &Delivery) -> Result<Option<Entry>, Stop> {
         let tenant = &device.tenant;
         let (Message::Offer { attempt, .. } | Message::Cancel { attempt, .. }) = &delivery.message;
-        let state = self.store.load(tenant, attempt).await.map_err(internal)?;
+        let state = self
+            .runs
+            .store
+            .load(tenant, attempt)
+            .await
+            .map_err(internal)?;
         let state = state.ok_or_else(|| internal("a stored message has no attempt"))?;
         let (id, payload) = match &delivery.message {
             Message::Offer { .. } => {
@@ -142,7 +160,12 @@ impl App {
             }
         };
         let run = match state.value.run() {
-            Some(run) => self.store.load_run(tenant, run).await.map_err(internal)?,
+            Some(run) => self
+                .runs
+                .store
+                .load_run(tenant, run)
+                .await
+                .map_err(internal)?,
             None => None,
         };
         let run = run.ok_or_else(|| internal("a stored message has no run"))?;
