@@ -1,9 +1,9 @@
 use super::{Answer, Lost, Post, Receiver, Transport, Trouble, pause};
 use byok_store::{Mailbox, Waiting};
-use byok_wire::v9::Envelope;
 use byok_wire::v9::http::{
     Entry, MessagesSendRequest, MessagesSendResponse, RefusalReason, SendOutcome,
 };
+use byok_wire::v9::{Envelope, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -111,7 +111,9 @@ impl Outbox {
             for (Waiting { letter, .. }, answer) in waiting.iter().zip(answers) {
                 match Envelope::decode(&letter.body) {
                     Ok(envelope) => {
-                        if let Answer::Rejected(reason) = answer {
+                        if let Answer::Rejected(reason) = answer
+                            && !is_late_start(&envelope, *reason)
+                        {
                             let name = envelope.message_type().as_str();
                             let reason = reason.as_str();
                             self.trouble
@@ -143,6 +145,12 @@ impl Outbox {
             self.post.remove(waiting, || ()).await;
         }
     }
+}
+
+/// The Host cancelled or ended the task while the message was on its way. It says that itself, and the
+/// report of the task follows.
+fn is_late_start(message: &Envelope, reason: RefusalReason) -> bool {
+    message.message_type() == MessageType::TaskStarted && reason == RefusalReason::StateConflict
 }
 
 fn request(waiting: &[Waiting]) -> MessagesSendRequest {

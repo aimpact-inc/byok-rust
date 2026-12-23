@@ -516,6 +516,7 @@ impl Receipts for Host {
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
+    trouble: watch::Receiver<String>,
     exchange: AbortHandle,
     _place: TempDir,
     _running: SemaphorePermit<'static>,
@@ -544,6 +545,7 @@ impl Device {
         let path = place.path().canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
         let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
+        let trouble = connection.trouble();
         let ingress = ActivityIngress {
             activity_max_events: Positive::new(50).unwrap(),
             activity_max_bytes: Int::new(MOST_BATCH as i64).unwrap(),
@@ -587,6 +589,7 @@ impl Device {
         let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
             host,
+            trouble,
             exchange: exchange.abort_handle(),
             _place: place,
             _running: running,
@@ -1303,6 +1306,23 @@ async fn a_claim_that_the_host_refuses_starts_no_work() {
     let reason = "the Host refused the claim: state_conflict";
     assert_eq!(decline["reason"], reason);
     assert_eq!(device.host.names(), ["task.claim", "task.decline"]);
+}
+
+/// A start that the Host cancelled on its way is the usual end of a task that nobody wants any more.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_comes_too_late_is_no_trouble() {
+    for (reason, is_trouble) in [("state_conflict", false), ("payload_invalid", true)] {
+        let device = Device::start(vec![end()]).await;
+        device.host.refuse("task.started", &[reason]);
+        device.host.send("task.offer", &offer("go"));
+        device.host.until("task.complete", 1).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            device.trouble.has_changed().unwrap(),
+            is_trouble,
+            "{reason}"
+        );
+    }
 }
 
 /// The claim was on its way when the Host cancelled the offer.
