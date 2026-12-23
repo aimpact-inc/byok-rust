@@ -773,7 +773,7 @@ async fn no_secret_is_stored_or_printed() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body, r#"{"error":"internal error"}"#);
     let failures = host.clock.failures.lock().unwrap().join("\n");
-    assert!(failures.contains("no stored request"), "{failures}");
+    assert!(failures.contains("no stored offer"), "{failures}");
 
     let printed = printed + &failures;
     let mut files = Vec::new();
