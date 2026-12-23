@@ -15,7 +15,7 @@ use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
 use byok_kernel::{AgentId, AttemptId, InstallationId, TenantId};
-use byok_runtime::{Descriptor, Launch, OpenError, Runtime, Session};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
     offer,
@@ -168,6 +168,10 @@ struct Counted {
 impl Runtime for Counted {
     fn descriptor(&self) -> &Descriptor {
         self.runtime.descriptor()
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        self.runtime.probe(launch).await
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 /// The capability in the address of the MCP server.
 pub const CAPABILITY: &str = "capability-51c8";
+const ACCOUNTS: &str = "/wham/accounts/check";
 /// How long an MCP server with `slow` in its path takes to list its tools.
 pub const SLOW: Duration = Duration::from_secs(3);
 /// What the MCP tool answers.
@@ -105,6 +106,12 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 std::thread::sleep(SLOW);
             }
             return mcp(stream, &body);
+        }
+        // Codex asks its service where the account is before it says that there is one.
+        _ if path.ends_with(ACCOUNTS) => {
+            let account = json!({"id": "nobody", "workspace_backend_origin": "https://localhost:1",
+                "account_routing_override": "NO_CONSTRAINT"});
+            return answer(&mut stream, 200, &json!({"accounts": [account]}));
         }
         _ => return answer(&mut stream, 404, &json!({"error": {"message": "not here"}})),
     };

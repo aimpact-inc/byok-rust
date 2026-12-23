@@ -16,8 +16,8 @@ use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError, Runtime,
-    Session, SessionRef, StillRunning, TurnEnd,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
+    Runtime, Session, SessionRef, StillRunning, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use std::fmt;
@@ -165,6 +165,7 @@ impl Workspaces for Seams {
                 effort: None,
                 instructions: None,
                 provider: None,
+                subscription: false,
                 resume: None,
                 provider_key: None,
                 mcp_servers: Vec::new(),
@@ -187,6 +188,10 @@ impl Workspaces for Seams {
 impl Runtime for Seams {
     fn descriptor(&self) -> &Descriptor {
         &self.1
+    }
+
+    async fn probe(&self, _launch: Launch) -> Result<Found, OpenError> {
+        unreachable!("the offer is admitted")
     }
 
     async fn start(&self, _launch: Launch) -> Result<Session, OpenError> {
