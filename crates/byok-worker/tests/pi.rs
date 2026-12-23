@@ -919,6 +919,9 @@ mod with_a_fake {
         for _ in 0..QUESTIONS {
             open.push(question(&questions).await.1);
         }
+        // The device would end a session that asks for more now.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(questions.lock().await.try_recv().is_err());
         for asked in 0..calls {
             if asked >= QUESTIONS {
                 open.push(question(&questions).await.1);
