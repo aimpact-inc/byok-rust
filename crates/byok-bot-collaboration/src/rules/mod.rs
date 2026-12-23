@@ -26,6 +26,7 @@ pub use turn::{
 };
 
 use crate::{BotId, RunId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
 use serde::{Deserialize, Serialize};
 
 /// How long "later" puts a result off.
@@ -85,6 +86,13 @@ pub enum Command<'a> {
         device_limit: usize,
         limits: &'a Limits,
     },
+    /// A device took the run. Its time counts from now on.
+    Claimed {
+        thread: &'a Thread,
+        /// Of [`Running::root`].
+        root: &'a Root,
+        run: RunId,
+    },
     /// The Host cannot make an offer for [`Thread::next`].
     Block {
         thread: &'a Thread,
@@ -135,7 +143,7 @@ pub enum Command<'a> {
         result: TurnId,
         choice: Choice,
     },
-    /// Sets the owner's limits for one root. The Host then tries its blocked turns again.
+    /// Sets the owner's limits for one root.
     SetLimits {
         root: &'a Root,
         limits: Limits,
@@ -209,7 +217,13 @@ pub enum Effect {
     },
     /// No turn will use this session again. The device can remove it with its working directory.
     Release {
+        device: InstallationId,
         session: String,
+    },
+    /// The root may have room again. The Host starts the turns that [`Block::BudgetExhausted`]
+    /// keeps back.
+    RetryBlocked {
+        root: TurnId,
     },
 }
 
@@ -434,7 +448,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             if thread.running().is_some() {
                 return Err(Refusal::ThreadBusy);
             }
-            root.is(&thread.next().ok_or(Refusal::NothingToStart)?.root)?;
+            let head = thread.next().ok_or(Refusal::NothingToStart)?;
+            root.is(&head.root)?;
             let mut next = thread.clone();
             if bot.takes_work().is_err() {
                 let mut rows = next.drain(now)?;
@@ -442,19 +457,21 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 return Ok(commit(rows, Reply::Done));
             }
             let main = thread.is_main();
-            if let Some(full) = full(main, workers, device, device_limit) {
+            let full = full(main, workers, device, device_limit);
+            if let (Some(full), None) = (full, &head.block) {
                 return Err(Refusal::NoSlot(full));
             }
             if root.exhausted(limits, now) {
                 return block(next, Block::BudgetExhausted);
             }
-            let root = root.start(run.clone(), now);
+            if full.is_some() {
+                next.unblock();
+                // What blocked the turn is over. Now it waits for a slot like any other, and so
+                // whoever frees one finds it.
+                return Ok(commit(vec![Row::Thread(next)], Reply::Done));
+            }
             let effects = next.start(run, setup, installation.clone(), now)?;
-            let mut rows = vec![
-                Row::Thread(next),
-                Row::Root(root),
-                Row::Slots(device.with(&thread.id)),
-            ];
+            let mut rows = vec![Row::Thread(next), Row::Slots(device.with(&thread.id))];
             if !main {
                 rows.push(Row::Slots(workers.with(&thread.id)));
             }
@@ -463,6 +480,15 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 effects,
                 reply: Reply::Done,
             })
+        }
+        Command::Claimed { thread, root, run } => {
+            let mut next = thread.clone();
+            let Some(charged) = next.claim(&run, now) else {
+                return Ok(Decision::Unchanged(Reply::Done));
+            };
+            root.is(&charged)?;
+            let rows = vec![Row::Thread(next), Row::Root(root.claimed(run, now))];
+            Ok(commit(rows, Reply::Done))
         }
         Command::Block {
             thread,
@@ -578,10 +604,13 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             next.shelve(shelf, now)?;
             Ok(commit(vec![Row::Thread(next)], Reply::Done))
         }
-        Command::SetLimits { root, limits } => Ok(commit(
-            vec![Row::Root(root.with_limits(limits))],
-            Reply::Done,
-        )),
+        Command::SetLimits { root, limits } => Ok(Decision::Commit {
+            rows: vec![Row::Root(root.with_limits(limits))],
+            effects: vec![Effect::RetryBlocked {
+                root: root.id().clone(),
+            }],
+            reply: Reply::Done,
+        }),
     }
 }
 
@@ -627,6 +656,7 @@ fn end(
     report: Report,
     now: u64,
 ) -> Result<Decision, Refusal> {
+    let mut effects = Vec::new();
     let (outcome, used, memory_changed) = match report {
         Report::SessionLost { retry } => {
             let running = thread.running().ok_or(Refusal::NoSession)?;
@@ -639,15 +669,18 @@ fn end(
                 Outcome::Failed(Failure::NotRun)
             };
             if bot.takes_work().is_ok()
-                && let Some(effects) = thread.restart(retry.clone(), now)
+                && let Some(restarted) = thread.restart(retry, now)
             {
-                let root = root.settle(run, None, now).start(retry, now);
+                effects.extend(restarted);
+                let settled = root.settle(run, None, now);
+                effects.extend(retry_blocked(root, &settled, now));
                 return Ok(Decision::Commit {
-                    rows: vec![Row::Thread(thread), Row::Root(root)],
+                    rows: vec![Row::Thread(thread), Row::Root(settled)],
                     effects,
                     reply: Reply::Done,
                 });
             }
+            effects.extend(thread.forget_session());
             (outcome, None, Vec::new())
         }
         Report::Ended {
@@ -656,14 +689,23 @@ fn end(
             memory_changed,
         } => (outcome, used, memory_changed),
     };
-    let (mut rows, effects) = thread.end(outcome, memory_changed, now);
-    rows.extend([Row::Thread(thread), Row::Root(root.settle(run, used, now))]);
+    let (mut rows, more) = thread.end(outcome, memory_changed, now);
+    effects.extend(more);
+    let settled = root.settle(run, used, now);
+    effects.extend(retry_blocked(root, &settled, now));
+    rows.extend([Row::Thread(thread), Row::Root(settled)]);
     rows.extend(free);
     Ok(Decision::Commit {
         rows,
         effects,
         reply: Reply::Done,
     })
+}
+
+/// A run that ended can count for less than the time that passed since its device took it.
+fn retry_blocked(before: &Root, after: &Root, now: u64) -> Option<Effect> {
+    let root = after.id().clone();
+    (after.spent(now).ms < before.spent(now).ms).then_some(Effect::RetryBlocked { root })
 }
 
 fn close(thread: &Thread, now: u64) -> Result<Decision, Refusal> {

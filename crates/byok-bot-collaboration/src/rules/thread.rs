@@ -103,6 +103,8 @@ pub struct Running {
     pub root: TurnId,
     pub run: RunId,
     pub since: u64,
+    /// When the device took the run. Until then the run only waits for the device.
+    pub claimed_at: Option<u64>,
     pub device: InstallationId,
     pub setup: Setup,
     pub session: Plan,
@@ -141,6 +143,8 @@ pub enum Plan {
 #[serde(rename_all = "snake_case")]
 pub enum Reset {
     Retarget,
+    /// The session is on another device.
+    DeviceChanged,
     Reopen,
     ResumeFailed,
     RuntimeChanged,
@@ -157,6 +161,7 @@ enum SessionSlot {
         reset: Option<Reset>,
     },
     Idle {
+        device: InstallationId,
         setup: Setup,
         session: String,
     },
@@ -602,6 +607,25 @@ impl Thread {
         Ok(changed)
     }
 
+    /// Takes the block from the next turn, which now waits for something else.
+    pub(super) fn unblock(&mut self) {
+        if let State::Open(open) = &mut self.state
+            && let Some(next) = open.queue.first_mut()
+        {
+            next.block = None;
+        }
+    }
+
+    /// Notes that the device took the run. `None` when it is not the one that waits for it.
+    pub(super) fn claim(&mut self, run: &RunId, now: u64) -> Option<TurnId> {
+        let running = self.running.as_mut()?;
+        if running.run != *run || running.claimed_at.is_some() {
+            return None;
+        }
+        running.claimed_at = Some(now);
+        Some(running.root.clone())
+    }
+
     /// Messages join a turn only while it waits for other work. Without any, it starts at once.
     fn stop_joining_when_idle(&mut self) {
         let State::Open(open) = &mut self.state else {
@@ -633,15 +657,22 @@ impl Thread {
         let free = SessionSlot::None { reset: None };
         let session = match std::mem::replace(&mut open.session, free) {
             SessionSlot::Idle {
+                device: holder,
                 setup: before,
                 session,
-            } => match before.reset_by(&setup) {
-                None => Plan::Resume { session },
-                Some(reset) => {
-                    effects.push(Effect::Release { session });
-                    Plan::Fresh { reset: Some(reset) }
+            } => {
+                let moved = (holder != device).then_some(Reset::DeviceChanged);
+                match before.reset_by(&setup).or(moved) {
+                    None => Plan::Resume { session },
+                    Some(reset) => {
+                        effects.push(Effect::Release {
+                            device: holder,
+                            session,
+                        });
+                        Plan::Fresh { reset: Some(reset) }
+                    }
                 }
-            },
+            }
             SessionSlot::None { reset } => Plan::Fresh { reset },
             // Nothing runs, so no turn has the session.
             SessionSlot::Lent => Plan::Fresh { reset: None },
@@ -660,6 +691,7 @@ impl Thread {
             root: next.root,
             run,
             since: now,
+            claimed_at: None,
             device,
             setup,
             session,
@@ -680,6 +712,7 @@ impl Thread {
             return None;
         }
         let release = Effect::Release {
+            device: running.device.clone(),
             session: session.clone(),
         };
         running.session = Plan::Fresh {
@@ -687,12 +720,31 @@ impl Thread {
         };
         running.run = retry.clone();
         running.since = now;
+        running.claimed_at = None;
         let start = Effect::StartRun {
             run: retry,
             turn: running.turn.clone(),
             session: running.session.clone(),
         };
         Some(vec![release, start])
+    }
+
+    /// Drops the session that the device of the running turn does not have any more, so that no
+    /// later turn asks for it.
+    pub(super) fn forget_session(&mut self) -> Option<Effect> {
+        let running = self.running.as_mut()?;
+        let fresh = Plan::Fresh { reset: None };
+        let Plan::Resume { session } = std::mem::replace(&mut running.session, fresh) else {
+            return None;
+        };
+        if let State::Open(open) = &mut self.state
+            && open.session == SessionSlot::Lent
+        {
+            let reset = Some(Reset::ResumeFailed);
+            open.session = SessionSlot::None { reset };
+        }
+        let device = running.device.clone();
+        Some(Effect::Release { device, session })
     }
 
     /// Ends the running turn.
@@ -711,6 +763,10 @@ impl Thread {
             Outcome::Cancelled => (Ending::Cancelled, None),
         };
         let mut effects = Vec::new();
+        let release = |session| Effect::Release {
+            device: running.device.clone(),
+            session,
+        };
         let (reset, resumed) = match running.session {
             Plan::Fresh { reset } => (reset, None),
             Plan::Resume { session } => (None, Some(session)),
@@ -718,12 +774,13 @@ impl Thread {
         let replaced = session.is_some() && session != resumed;
         let held = session.or_else(|| resumed.clone());
         if replaced && let Some(session) = resumed {
-            effects.push(Effect::Release { session });
+            effects.push(release(session));
         }
         match &mut self.state {
             State::Open(open) if open.session == SessionSlot::Lent => {
                 open.session = match held {
                     Some(session) => SessionSlot::Idle {
+                        device: running.device,
                         setup: running.setup,
                         session,
                     },
@@ -731,7 +788,7 @@ impl Thread {
                 };
             }
             State::Open(_) | State::Closed { .. } => {
-                effects.extend(held.map(|session| Effect::Release { session }));
+                effects.extend(held.map(release));
             }
         }
         self.stop_joining_when_idle();
@@ -749,9 +806,12 @@ impl Thread {
         let open = std::mem::replace(&mut self.state, State::Closed { at: now });
         let effects = match open {
             State::Open(Open {
-                session: SessionSlot::Idle { session, .. },
+                session:
+                    SessionSlot::Idle {
+                        device, session, ..
+                    },
                 ..
-            }) => vec![Effect::Release { session }],
+            }) => vec![Effect::Release { device, session }],
             State::Open(_) | State::Closed { .. } => Vec::new(),
         };
         Ok((ended, effects))
