@@ -125,6 +125,12 @@ async fn a_decision_reads_one_moment() {
 }
 
 #[tokio::test]
+async fn a_forgotten_run_still_knows_a_repetition_and_a_late_report() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::forgotten_runs(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_run_needs_an_installation_until_its_commit() {
     let dir = TempDir::new().unwrap();
     contract::runs::registered_until_the_commit(async || open(&dir)).await;

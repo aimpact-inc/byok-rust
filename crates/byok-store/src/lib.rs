@@ -84,7 +84,8 @@ impl Change {
     }
 }
 
-/// A stored message. Sequence numbers of one installation start at 1 and have no gaps.
+/// A stored message. Sequence numbers of one installation start at 1 and grow by 1. The messages about
+/// a run go with its content, see [`runs::forget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub seq: u64,
@@ -129,6 +130,13 @@ pub trait AttemptStore: Send + Sync {
         after: u64,
         limit: u32,
     ) -> Result<Vec<Delivery>, StoreError>;
+
+    /// The highest sequence number that a message of this installation ever had, or 0.
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
