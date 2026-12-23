@@ -370,6 +370,7 @@ dependencies = [
  "http-body",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
