@@ -6,7 +6,7 @@ use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 struct Files(PathBuf);
@@ -27,6 +27,10 @@ impl Secrets for Files {
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         let _ = fs::remove_file(self.0.join(name));
         Ok(())
+    }
+
+    fn file(&self) -> Option<&Path> {
+        Some(&self.0)
     }
 }
 
