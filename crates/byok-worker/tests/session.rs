@@ -10,8 +10,8 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, OpenError, ProviderKey, Runtime, Session, ToolCall,
-    ToolGate, TurnEnd, Verdict, open,
+    ControlError, Event, Evidence, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
+    Session, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
@@ -114,26 +114,37 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.env.insert(name.into(), stage.path("tmp").into());
     }
     let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
-    assert_eq!(runtimes.len(), 2);
+    assert_eq!(runtimes.len(), 3);
     for runtime in &runtimes {
+        let descriptor = runtime.descriptor();
+        launch.provider = descriptor.provider.then(|| Provider {
+            protocol: Protocol::AnthropicMessages,
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+            context_tokens: 2,
+            output_tokens: 1,
+            cache_retention: None,
+        });
         for (executable, reason) in [
             (None, "names no absolute executable"),
             (Some(stage.path("nothing")), "does not exist"),
             // Some other program.
-            (
-                std::env::current_exe().ok(),
-                runtime.descriptor().id.as_str(),
-            ),
+            (std::env::current_exe().ok(), descriptor.id.as_str()),
         ] {
             let launch = Launch {
                 executable,
                 ..launch.clone()
             };
+            // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
+            // also be a pi that does not like its configuration.
+            let unknown = descriptor.provider && reason == descriptor.id.as_str();
             let refused = open(runtime, launch).await.unwrap_err();
-            assert!(
-                matches!(&refused, OpenError::Unavailable(why) if why.contains(reason)),
-                "{refused}"
-            );
+            let (OpenError::Unavailable(why) | OpenError::Failed(why)) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains(reason), "{refused}");
+            let failed = matches!(&refused, OpenError::Failed(_));
+            assert_eq!(failed, unknown, "{refused}");
         }
     }
 }

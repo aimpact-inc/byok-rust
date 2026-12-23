@@ -154,6 +154,12 @@ fn root(launch: &Launch, id: &str, directory: &Path) -> Result<Root, OpenError> 
     let program = program.ok_or_else(|| {
         OpenError::Unavailable("pi: the launch names no absolute executable".into())
     })?;
+    if !program.is_file() {
+        let program = program.display();
+        return Err(OpenError::Unavailable(format!(
+            "pi: {program} does not exist"
+        )));
+    }
     let file = launch.scratch.join("pi.json");
     fs::write(&file, config(launch, id, directory)?.to_string()).map_err(failed)?;
     let mut args = vec![
