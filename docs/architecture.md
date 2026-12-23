@@ -324,7 +324,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 
 - **先存后发。** 设备把信封的字节和执行的状态写进同一行 journal，工具才答复“已发出”。之后每次发送都是这些字节，消息 id 也是信封 id。
 - **到 Host 正好一次。** 设备至少发一次，Host 按消息 id 只收一次。设备被杀掉，重启后先补发消息，再发报告，因为任务结束后 Host 不再收消息。取消的任务不补发。
-- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；`held` 就一直等，直到 Host 取消或时限到了。
+- **完成要等 Host 决定。** Host 用 `agent.message.disposition` 答复。`accepted` 之后任务才能 `complete`；`refused`，或者 Host 直接拒绝了信封，任务失败，不重试；读不懂的答复也算拒绝，没写是哪条消息也一样，因为一个任务只有一条；`held` 就一直等，直到 Host 取消或时限到了。
 - 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
 - 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
 
@@ -334,7 +334,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 
 offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定义是产品程序里的静态数据：`byok_device::toolsets::Toolset` 有名字、工具列表、audience 和一个路径。设备自己不运行这些工具，它把每次调用发给产品的服务，地址是已配对的 Host 加这个路径，并附上一份任务断言。agent 只看到网关里的一个 MCP 服务。
 
-程序启动时检查静态数据：名字不重复，server 名字不能只差 `-`、`_` 或大小写，audience 要在断言的列表里。有工具集的设备在 hello 里报出名字（`configuredToolsets`）和能力 `host-mcp-task-context`。offer 点了设备没有的工具集，设备在认领之前拒绝，不带代码，可以重试，和 TS 一样；不支持 MCP 的 agent 也在认领之前拒绝。
+程序启动时检查静态数据：名字不重复，server 名字不能只差 `-`、`_` 或大小写，audience 要在断言的列表里。有工具集的设备在 hello 里报出名字（`configuredToolsets`）。能力 `host-mcp-task-context` 要两边都有才报：设备每次连接先读一次 Host 的 `GET /byok/capabilities`，Host 没有声明它、五秒内没有回答，或者回答读不懂，这次连接就不报，别的照常。offer 点了设备没有的工具集，设备在认领之前拒绝，不带代码，可以重试，和 TS 一样；不支持 MCP 的 agent 也在认领之前拒绝。
 
 **设备和服务之间的合约。** 它属于产品，不是 wire v9 的一部分。设备发 `POST <路径>`，正文是 JSON：
 
@@ -369,7 +369,7 @@ offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定
 - 登记表里的工具什么都不改，所以重发时再跑一次，不按 `requestId` 存回答。会改变东西的事在 Host 上是动作，由人确认后执行。自己写服务、工具又有副作用的产品，仍然要按上面的规则存回答。
 - 要用账号的工具集，由产品的 `Accounts` 说明这个任务用哪个连接。
 
-参数里有 provider key 或本会话某个 server 的地址时，设备不发，模型读到原因。
+参数里有 provider key 或本会话某个 server 的地址时，设备不发，模型读到原因。这条规则只有一处（`executions/servers.rs` 的 `Discreet`），设备自己的 `submit_result` 和 `send_agent_message` 也走它。
 
 任务被取消，或者报告已经定下，正在等的调用马上结束，也签不出新的断言。已经到服务的请求收不回来，所以服务自己也要查任务的状态。
 
