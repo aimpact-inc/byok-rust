@@ -19,7 +19,8 @@ use crate::rules::{
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
-use byok_kernel::run::{self, Change, Conclusion, Home, Phase, Retry, Run, Submission};
+use byok_kernel::attempt;
+use byok_kernel::run::{self, Change, Conclusion, Home, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
 use byok_store::runs::{
     Join, JoinError, Joined, RowCheck, RunError, RunStore, Step, WakingRow, apply, write_rows,
@@ -489,6 +490,7 @@ impl Bots {
         let join = Follow {
             store: &*self.store,
             tenant,
+            claims: matches!(step, Step::Report(_, attempt::Command::Claim { .. })),
             heard,
             now,
         };
@@ -747,6 +749,8 @@ impl Join for Prepared {
 struct Follow<'a> {
     store: &'a dyn RunStore,
     tenant: &'a TenantId,
+    /// The step is the claim of an attempt. The kernel accepted it, or this would not be asked.
+    claims: bool,
     heard: Option<Heard>,
     now: u64,
 }
@@ -762,8 +766,7 @@ impl Join for Follow<'_> {
 
 impl Follow<'_> {
     async fn follow(&self, change: &Change) -> Result<Joined, Error> {
-        let claimed = |run: &Run| matches!(run.phase(), Phase::Working);
-        let told = |run: &&Run| claimed(run) || run.conclusion().is_some();
+        let told = |run: &&Run| self.claims || run.conclusion().is_some();
         // The other run of a change can only be the next one in the queue, which just starts.
         let Some(run) = change.runs.iter().find(told) else {
             return Ok(Joined::default());
