@@ -3,12 +3,12 @@
 use super::{Definition, Grant, GrantHolder, Permission, Tools};
 use async_trait::async_trait;
 use byok_runtime::ToolCall;
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::ResultContract;
 use byok_wire::v9::json::Json;
 use byok_wire::v9::terminal::ResultDocument;
 use serde_json::value::RawValue;
-use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::task::spawn_blocking;
 
 const TOOL: &str = "submit_result";
 const DESCRIPTION: &str = "Submit the structured outcome of this execution, at most once. When the \
@@ -17,11 +17,11 @@ const DESCRIPTION: &str = "Submit the structured outcome of this execution, at m
 
 const ACCEPTED: &str = "the outcome is accepted";
 
-/// Takes one result that follows the schema of the offer. It lives as long as the task and is lost
+/// Takes one result that follows the contract and the schema of the offer. It lives as long as the task and is lost
 /// with it: only the terminal of the task is a durable result.
 #[derive(Debug)]
 pub struct SubmitResult {
-    schema: ResultSchema,
+    contract: Arc<ResultContract>,
     state: Mutex<State>,
     grant: (GrantHolder, Grant),
 }
@@ -38,9 +38,9 @@ impl SubmitResult {
     /// The name for [`super::Gateway::serve`].
     pub const SERVER: &str = "byokagentresult";
 
-    pub fn new(schema: ResultSchema) -> Self {
+    pub fn new(contract: ResultContract) -> Self {
         Self {
-            schema,
+            contract: Arc::new(contract),
             state: Mutex::new(State::NotCalled),
             grant: Grant::new(),
         }
@@ -55,7 +55,7 @@ impl SubmitResult {
     pub fn result(&self) -> Option<ResultDocument> {
         match &*self.state() {
             State::NotCalled => self
-                .schema
+                .contract
                 .admit(Json::Object([].into_iter().collect()))
                 .ok(),
             State::Refused => None,
@@ -71,7 +71,8 @@ impl SubmitResult {
 #[async_trait]
 impl Tools for SubmitResult {
     fn definitions(&self) -> Vec<Definition> {
-        let Ok(input_schema) = RawValue::from_string(self.schema.json().to_text()) else {
+        let Ok(input_schema) = RawValue::from_string(self.contract.schema().json().to_text())
+        else {
             unreachable!("the text of JSON is JSON")
         };
         vec![Definition {
@@ -79,20 +80,15 @@ impl Tools for SubmitResult {
             description: DESCRIPTION.into(),
             input_schema,
             only_reads: false,
+            is_harmless: true,
         }]
     }
 
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
-        let result = Json::parse(arguments).map_err(|error| error.to_string());
-        let result = result.and_then(|result| {
-            self.schema.admit(result).map_err(|mismatches| {
-                let mut text = String::new();
-                for mismatch in mismatches {
-                    let _ = write!(text, "\n{:?}: {}", mismatch.pointer, mismatch.problem);
-                }
-                text
-            })
-        });
+        let (contract, arguments) = (self.contract.clone(), arguments.to_owned());
+        // It can take long.
+        let result = spawn_blocking(move || admit(&contract, &arguments)).await;
+        let result = result.unwrap_or_else(|error| Err(error.to_string()));
         let mut state = self.state();
         match (&*state, result) {
             // Equal, but perhaps in another order: the bytes of the first one stay.
@@ -109,11 +105,19 @@ impl Tools for SubmitResult {
                     *state = State::Refused;
                 }
                 Err(format!(
-                    "the outcome is not accepted, because it does not follow the schema: {problems}"
+                    "the outcome is not accepted, because it breaks its schema or a rule: {problems}"
                 ))
             }
         }
     }
+}
+
+fn admit(contract: &ResultContract, arguments: &str) -> Result<ResultDocument, String> {
+    let result = Json::parse(arguments).map_err(|error| error.to_string())?;
+    contract.admit(result).map_err(|mismatches| {
+        let lines = mismatches.iter().map(|mismatch| format!("\n{mismatch}"));
+        lines.collect()
+    })
 }
 
 /// The result goes to whoever sent the offer, so nobody else has to allow it.

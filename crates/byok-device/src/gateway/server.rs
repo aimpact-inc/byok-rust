@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::collections::VecDeque;
 use std::collections::hash_map::{Entry, HashMap};
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,8 @@ const PROTOCOLS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const VERSION: &str = "mcp-protocol-version";
 const CLIENT: &str = "mcp-session-id";
 const NAME_LENGTH: usize = 64;
+/// How many cancellations wait for a call that is still on its way.
+const EARLY: usize = 64;
 
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
@@ -44,8 +47,15 @@ pub(super) struct Server {
     names: Vec<String>,
     session: Grant,
     places: Semaphore,
-    running: Mutex<HashMap<CallId, Arc<Notify>>>,
+    calls: Mutex<Calls>,
     clients: AtomicU64,
+}
+
+#[derive(Default)]
+struct Calls {
+    running: HashMap<CallId, Arc<Notify>>,
+    /// Requests come over several connections, so a call can arrive after its cancellation.
+    cancelled_early: VecDeque<CallId>,
 }
 
 /// An agent can connect more than once, and each connection counts its requests from the start.
@@ -64,6 +74,10 @@ struct Listed<'a> {
 #[serde(rename_all = "camelCase")]
 struct Hints {
     read_only_hint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_world_hint: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +146,9 @@ impl Server {
             input_schema: &tool.input_schema,
             annotations: Hints {
                 read_only_hint: tool.only_reads,
+                // Without them a client takes the worst for granted.
+                destructive_hint: tool.is_harmless.then_some(false),
+                open_world_hint: tool.is_harmless.then_some(false),
             },
         });
         let list = serde_json::to_string(&listed.collect::<Vec<_>>());
@@ -145,7 +162,7 @@ impl Server {
             names,
             session,
             places: Semaphore::new(limits.calls as usize),
-            running: Mutex::default(),
+            calls: Mutex::default(),
             clients: AtomicU64::default(),
         })
     }
@@ -166,8 +183,22 @@ impl Server {
         let _ = self.places.acquire_many(self.limits.calls).await;
     }
 
-    fn running(&self) -> MutexGuard<'_, HashMap<CallId, Arc<Notify>>> {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    fn calls(&self) -> MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel(&self, call: CallId) {
+        let mut calls = self.calls();
+        if let Some(running) = calls.running.get(&call) {
+            running.notify_one();
+        } else if call.0.is_some() {
+            // A client never uses an id again, so this ends no other call. Without a name it could be
+            // another client.
+            if calls.cancelled_early.len() == EARLY {
+                calls.cancelled_early.pop_front();
+            }
+            calls.cancelled_early.push_back(call);
+        }
     }
 
     async fn hear(&self, client: Option<HeaderValue>, message: Message) -> Response<Full<Bytes>> {
@@ -175,10 +206,7 @@ impl Server {
             let cancelled = message.params::<Cancelled>();
             let cancelled = cancelled.filter(|_| message.method == "notifications/cancelled");
             if let Some(Cancelled { request_id }) = cancelled {
-                let call = (client, request_id.to_string());
-                if let Some(running) = self.running().get(&call) {
-                    running.notify_one();
-                }
+                self.cancel((client, request_id.to_string()));
             }
             return empty(StatusCode::ACCEPTED);
         };
@@ -215,10 +243,11 @@ impl Server {
         if !self.names.contains(&call.name) {
             return refusal(id, INVALID_PARAMS, "there is no such tool");
         }
-        let arguments = call.arguments.as_ref().map_or("{}", |object| object.get());
-        if !arguments.starts_with('{') {
-            return refusal(id, INVALID_PARAMS, "the arguments are not an object");
-        }
+        // An agent that lost them must not look like one that has nothing to say.
+        let arguments = call.arguments.as_ref().map(|arguments| arguments.get());
+        let Some(arguments) = arguments.filter(|arguments| arguments.starts_with('{')) else {
+            return refusal(id, INVALID_PARAMS, "the call has no object of arguments");
+        };
         // Declared first, so given back last.
         let Ok(_place) = self.places.try_acquire() else {
             let calls = self.limits.calls;
@@ -284,10 +313,20 @@ struct Running<'a> {
 
 impl<'a> Running<'a> {
     fn start(server: &'a Server, call: CallId) -> Option<Self> {
-        let cancelled = match server.running().entry(call.clone()) {
+        let mut calls = server.calls();
+        let cancelled = match calls.running.entry(call.clone()) {
             Entry::Occupied(_) => return None,
-            Entry::Vacant(free) => free.insert(Arc::default()).clone(),
+            Entry::Vacant(free) => free.insert(Arc::<Notify>::default()).clone(),
         };
+        if let Some(early) = calls
+            .cancelled_early
+            .iter()
+            .position(|early| *early == call)
+        {
+            calls.cancelled_early.remove(early);
+            cancelled.notify_one();
+        }
+        drop(calls);
         Some(Self {
             server,
             call,
@@ -298,7 +337,7 @@ impl<'a> Running<'a> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.server.running().remove(&self.call);
+        self.server.calls().running.remove(&self.call);
     }
 }
 

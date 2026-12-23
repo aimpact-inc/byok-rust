@@ -318,16 +318,22 @@ fn host_tool(body: &Value) -> ToolCall {
     let tools = tools(body);
     let of_host = |(namespace, name): &&(Option<String>, String)| {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
-        full.starts_with("mcp__host") && full.ends_with("ask")
+        full.starts_with("mcp__host")
     };
     // An agent can name a tool in the conversation first and describe it later.
-    let named = (None, "mcp__host__ask".to_owned());
-    let is_named = body["messages"].to_string().contains(&named.1);
-    let found = tools.iter().find(of_host).or(is_named.then_some(&named));
+    let messages = body["messages"].to_string();
+    let named = messages.find("mcp__host__").map(|at| {
+        let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let name = messages[at..]
+            .chars()
+            .take_while(|character| is_part(*character));
+        (None, name.collect())
+    });
+    let found = tools.iter().find(of_host).cloned().or(named);
     let (namespace, name) = found.unwrap_or_else(|| panic!("no tool of the host in {tools:?}"));
     ToolCall {
-        name: name.clone(),
-        namespace: namespace.clone(),
+        name,
+        namespace,
         arguments: json!({}),
     }
 }
