@@ -5,6 +5,9 @@
 #[path = "../../byok-host/tests/support/mod.rs"]
 mod support;
 
+use byok_device::connection::files;
+use byok_device::identity::{Installation, StoredPairing};
+use byok_wire::v9::http::{DeviceId, TenantId};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -126,7 +129,33 @@ async fn a_device_pairs_shows_it_and_forgets_it() {
     assert_eq!(machine.with_another_store(&["unpair"], "").await.exit, 3);
     assert_eq!(machine.byok(&["status"], "").await.exit, 0);
 
-    assert_eq!(machine.byok(&["unpair"], "").await.exit, 0);
+    // A pairing of another key store ends without the files of this one: its agents would do their
+    // tasks again.
+    let id = |name: &str| enrollment[name].as_str().unwrap().to_owned();
+    let pairing = StoredPairing {
+        origin: id("origin"),
+        product_id: PRODUCT.to_owned(),
+        installation: Installation {
+            tenant_id: TenantId::new(id("tenantId")).unwrap(),
+            device_id: DeviceId::new(id("deviceId")).unwrap(),
+        },
+    };
+    let files = files(&pairing).map(|name| machine.path("root").join(name));
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let elsewhere = ["pair", &nobody().await, "--product", PRODUCT];
+    let begun = machine.with_another_store(&elsewhere, "CODE").await;
+    assert_eq!(begun.exit, 5, "{}", begun.text);
+    let given_up = machine.with_another_store(&["unpair"], "").await;
+    assert_eq!(given_up.exit, 0, "{}", given_up.text);
+    assert!(given_up.text.contains("journal-*"), "{}", given_up.text);
+    assert!(files.iter().all(|file| file.exists()));
+
+    let unpaired = machine.byok(&["unpair"], "").await;
+    assert_eq!(unpaired.exit, 0, "{}", unpaired.text);
+    assert!(!unpaired.text.contains("journal-*"), "{}", unpaired.text);
+    assert!(!files.iter().any(|file| file.exists()));
     assert_eq!(machine.stored(), Vec::<String>::new());
     assert_eq!(machine.byok(&["status"], "").await.exit, 3);
 }
