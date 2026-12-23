@@ -26,6 +26,7 @@ use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet, spawn_blocking};
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 /// How many events wait for whoever reads them. After that the worker, and then the agent, waits.
 const EVENTS: usize = 32;
@@ -421,7 +422,7 @@ impl WorkerControl {
             mut stdin,
             stdout,
         } = worker;
-        let (out, mut frames) = mpsc::channel::<Vec<u8>>(FRAMES);
+        let (out, mut frames) = mpsc::channel::<Zeroizing<Vec<u8>>>(FRAMES);
         // One place more than the worker knows of, for the end of a turn that the worker cannot send.
         let (sender, events) = mpsc::channel(EVENTS + 1);
         let Ok(last) = sender.clone().try_reserve_owned() else {
@@ -464,7 +465,7 @@ impl WorkerControl {
 
 /// What the control and the tasks of a session share.
 struct Link {
-    out: mpsc::Sender<Vec<u8>>,
+    out: mpsc::Sender<Zeroizing<Vec<u8>>>,
     state: Mutex<State>,
 }
 
