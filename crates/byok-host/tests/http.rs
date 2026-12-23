@@ -798,3 +798,26 @@ async fn no_secret_is_stored_or_printed() {
             .any(|part| part == Sha256::digest(&device.token).as_slice())
     );
 }
+
+/// Whatever the wire takes, the kernel takes, and nothing longer.
+#[test]
+fn ids_have_the_lengths_of_the_wire() {
+    use byok_kernel::{AgentId, Digest, Executor, TenantId};
+    use byok_wire::v9::{common, http};
+    macro_rules! same {
+        ($kernel:ty, $wire:ty, $longest:expr) => {
+            for (text, fits) in [($longest, true), (format!("{}a", $longest), false)] {
+                assert_eq!(<$wire>::new(text.clone()).is_ok(), fits, "{text}");
+                assert_eq!(<$kernel>::new(text.clone()).is_ok(), fits, "{text}");
+            }
+        };
+    }
+    // The clef is two code units of UTF-16 and four bytes, and `é` is one unit and two bytes.
+    same!(TenantId, http::TenantId, "\u{1d11e}".repeat(100));
+    same!(TenantId, http::TenantId, "é".repeat(200));
+    same!(InstallationId, http::DeviceId, "é".repeat(64));
+    same!(AgentId, common::AgentId, "é".repeat(80));
+    same!(Executor, common::HarnessId, "a".repeat(128));
+    let hash = format!("sha256:{}", "0".repeat(64));
+    same!(Digest, common::ContentHash, hash.clone());
+}
