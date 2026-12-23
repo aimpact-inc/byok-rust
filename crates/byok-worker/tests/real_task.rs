@@ -558,6 +558,9 @@ async fn a_stored_end_arrives_once_after_a_kill(agent: Agent) {
 async fn a_device_stops_and_goes_on() {
     let scene = Scene::new(Agent::scripted()).await;
     let (device, stage) = (&scene.device, scene.agent.stage());
+    let twice = ["run", "--agent", "scripted", "--agent", "scripted"];
+    let twice = device.start(&scene.env, &twice);
+    assert_eq!(device.exit(twice).await, 2, "{}", device.log());
     let running = scene.start();
     scene.submit("short", PROMPTS.short).await;
     scene.assert_completed("short").await;
