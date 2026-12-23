@@ -293,6 +293,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-cli"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "byok-cli",
+ "byok-device",
+ "byok-host",
+ "byok-kernel",
+ "byok-platform",
+ "byok-store",
+ "byok-wire",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "rpassword",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "byok-device"
 version = "0.0.0"
 dependencies = [

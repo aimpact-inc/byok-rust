@@ -66,6 +66,12 @@ pub trait Tools: Send + Sync {
     /// Read once for each session.
     fn listed(&self) -> Listed;
 
+    /// Whether a call without arguments is refused. Any other tool gets `{}`, because Codex leaves
+    /// them out when the model writes an empty text.
+    fn needs_arguments(&self) -> bool {
+        false
+    }
+
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
     /// compared it with the schema. The model reads both texts, `Err` as a failure.
     ///

@@ -73,28 +73,38 @@ impl Secrets for Files {
     }
 }
 
-fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
-    let settings = Settings {
+pub fn settings(url: &str) -> Settings {
+    Settings {
         server_url: url.to_owned(),
         product_id: PRODUCT.to_owned(),
         device_name: DeviceName::new("test \"device\"").unwrap(),
-    };
-    let secrets = Files {
-        directory: place.join("secrets"),
-        fault,
-        passed: AtomicUsize::new(0),
-    };
-    // A task of the identity before can hold the lock for a moment after its answer.
+    }
+}
+
+fn open(place: &Path, url: &str, fault: Option<Fault>) -> Result<Identity, IdentityError> {
+    let settings = settings(url);
+    Identity::open(&lock(place), settings, Box::new(files(place, fault)))
+}
+
+/// A task of the identity before can hold the lock for a moment after its answer.
+fn lock(place: &Path) -> DeviceRoot {
     let start = Instant::now();
-    let root = loop {
+    loop {
         match DeviceRoot::open(&place.join("root")) {
             Err(HomeError::Busy) if start.elapsed() < Duration::from_secs(60) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             root => break root.unwrap(),
         }
-    };
-    Identity::open(&root, settings, Box::new(secrets))
+    }
+}
+
+fn files(place: &Path, fault: Option<Fault>) -> Files {
+    Files {
+        directory: place.join("secrets"),
+        fault,
+        passed: AtomicUsize::new(0),
+    }
 }
 
 pub struct Device(TempDir);
@@ -113,6 +123,18 @@ impl Device {
 
     pub fn root(&self) -> PathBuf {
         self.place().join("root")
+    }
+
+    pub fn lock(&self) -> DeviceRoot {
+        lock(&self.place())
+    }
+
+    pub fn secrets(&self) -> Files {
+        files(&self.place(), None)
+    }
+
+    pub fn secrets_with(&self, fault: Fault) -> Files {
+        files(&self.place(), Some(fault))
     }
 
     pub fn open(&self, url: &str) -> Identity {

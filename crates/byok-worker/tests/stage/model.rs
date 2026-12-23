@@ -261,7 +261,11 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             return reply.close("tool_use");
         }
         "ask" => {
-            reply.call(&host_tool(body))?;
+            let mut call = host_tool(body);
+            if rest == "nothing" {
+                call.arguments.clear();
+            }
+            reply.call(&call)?;
             return reply.close("tool_use");
         }
         _ => panic!("unknown order {order}"),
@@ -272,7 +276,8 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
 struct ToolCall {
     name: String,
     namespace: Option<String>,
-    arguments: Value,
+    /// Text of a model, so it can be empty.
+    arguments: String,
 }
 
 /// Every tool that the agent offers, with its namespace.
@@ -310,7 +315,7 @@ fn shell(body: &Value, command: &str) -> ToolCall {
     ToolCall {
         name: (*name).into(),
         namespace: None,
-        arguments: json!({argument: command}),
+        arguments: json!({argument: command}).to_string(),
     }
 }
 
@@ -338,7 +343,7 @@ fn host_tool(body: &Value) -> ToolCall {
     ToolCall {
         name,
         namespace,
-        arguments: json!({}),
+        arguments: "{}".into(),
     }
 }
 
@@ -428,7 +433,7 @@ impl Reply {
     }
 
     fn call(&mut self, call: &ToolCall) -> io::Result<()> {
-        let arguments = call.arguments.to_string();
+        let arguments = &call.arguments;
         let id = format!("call-{}", self.number);
         if let Protocol::OpenAi = self.protocol {
             let mut item = json!({"type": "function_call", "id": format!("f{id}"), "call_id": id,
