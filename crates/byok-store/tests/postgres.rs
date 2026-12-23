@@ -277,7 +277,7 @@ async fn a_revocation_waits_for_a_run_that_is_being_submitted() {
 async fn concurrent_pairings_follow_each_other() {
     let database = Database::new("pairings").await;
     let store = database.open().await;
-    let pair = async |code: &str, id: &str, machine: Option<&str>, expected: Option<&str>| {
+    let pairing = async |code: &str, id: &str, machine: Option<&str>, expected: Option<&str>| {
         let code = PairingCode {
             id: code.into(),
             secret: SecretHash([1; 32]),
@@ -289,7 +289,7 @@ async fn concurrent_pairings_follow_each_other() {
         store.issue_code(code.clone(), 0).await.unwrap();
         let mut hash = [0; 32];
         hash[..id.len()].copy_from_slice(id.as_bytes());
-        let enrollment = Enrollment {
+        Enrollment {
             code: code.id,
             secret: code.secret,
             installation: InstallationId::new(id).unwrap(),
@@ -302,23 +302,29 @@ async fn concurrent_pairings_follow_each_other() {
                 hash: SecretHash(hash),
                 expires_at: 9,
             },
-        };
+        }
+    };
+    let enroll = |enrollment| {
         let store = store.clone();
         async move { store.enroll(enrollment, 0).await.unwrap() }
     };
     let machine = Some("machine");
     // Nobody has the machine yet, then both want to replace the same device.
     for (expected, ids) in [(None, ["a", "b"]), (Some("a"), ["c", "d"])] {
-        let first = pair(ids[0], ids[0], machine, expected).await;
-        let second = pair(ids[1], ids[1], machine, expected).await;
-        let (first, second) = database.overlap("tokens", first, second).await;
+        let first = pairing(ids[0], ids[0], machine, expected).await;
+        let second = pairing(ids[1], ids[1], machine, expected).await;
+        let (first, second) = database
+            .overlap("tokens", enroll(first), enroll(second))
+            .await;
         assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
         let current = Some(ids[0].to_owned());
         assert_eq!(second, Enrolled::Outdated { current });
     }
-    let first = pair("code", "e", None, None).await;
-    let second = pair("code", "f", None, None).await;
-    let (first, second) = database.overlap("tokens", first, second).await;
+    let first = pairing("code", "e", None, None).await;
+    let second = pairing("code", "f", None, None).await;
+    let (first, second) = database
+        .overlap("tokens", enroll(first), enroll(second))
+        .await;
     assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
     assert_eq!(second, Enrolled::CodeRefused);
 }
