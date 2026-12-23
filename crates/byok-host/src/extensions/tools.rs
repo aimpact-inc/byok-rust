@@ -1,11 +1,11 @@
 //! Tools that an agent calls without asking anybody, because they change nothing.
 
-use super::{Unfit, unfit};
+use super::{Definition, Unfit, object_schema, unfit};
 use crate::http::Failure;
 use crate::http::secret::content_hash;
 use async_trait::async_trait;
 use byok_kernel::{Digest, TenantId};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,16 +13,6 @@ use std::sync::Arc;
 
 /// The longest name of a tool that every vendor takes.
 const NAME_MAX: usize = 64;
-
-/// What a model reads about a tool. It must not hold what changes, such as a date or the name of
-/// an account.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Definition {
-    pub name: String,
-    pub description: String,
-    /// JSON Schema of an object. The model gets these bytes.
-    pub input_schema: String,
-}
 
 /// A tool that changes nothing, here or elsewhere. An agent may call it side by side with others,
 /// and again when an answer was lost. What changes something is no tool.
@@ -83,17 +73,6 @@ fn is_tool_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(is_part)
 }
 
-/// The schema, when it is one of an object. A vendor refuses the whole request for any other.
-fn object_schema(text: String) -> Option<Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Schema {
-        r#type: String,
-    }
-    let schema: Schema = serde_json::from_str(&text).ok()?;
-    let is_object = schema.r#type == "object";
-    is_object.then(|| RawValue::from_string(text).ok())?
-}
-
 impl Toolset {
     pub(super) fn new(name: &str, tools: Vec<Box<dyn Tool>>) -> Result<Self, Unfit> {
         if !is_toolset_name(name) {
@@ -110,7 +89,7 @@ impl Toolset {
                 let why = "its full name is not 1 to 64 letters, digits, _ and -";
                 return Err(unfit(&full, why));
             }
-            let Some(input_schema) = object_schema(definition.input_schema) else {
+            let Some(input_schema) = object_schema(&definition.input_schema) else {
                 return Err(unfit(&full, "its input schema is not one of an object"));
             };
             let listed = Listed {

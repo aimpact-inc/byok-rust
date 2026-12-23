@@ -4,10 +4,12 @@
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
 //! [`execute`] are the only ways to change an attempt that stands alone, and the functions of
 //! [`runs`] the only ways to change a run and its attempts, so every backend gets the same rules.
+//! What the Host does elsewhere is kept in [`actions`].
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
 //! in a [`Mailbox`].
 
+pub mod actions;
 pub mod devices;
 mod journal;
 mod mailbox;

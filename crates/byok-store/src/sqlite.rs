@@ -1,3 +1,4 @@
+mod actions;
 mod devices;
 mod runs;
 
@@ -123,6 +124,15 @@ CREATE TABLE nonces (
     PRIMARY KEY (installation, nonce)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX expiring_nonces ON nonces (expires_at);
+CREATE TABLE actions (
+    tenant   TEXT    NOT NULL,
+    key      TEXT    NOT NULL,
+    revision INTEGER NOT NULL,
+    wake     INTEGER,
+    body     TEXT    NOT NULL,
+    PRIMARY KEY (tenant, key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX waking_actions ON actions (wake, tenant, key) WHERE wake IS NOT NULL;
 ",
 };
 
