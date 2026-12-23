@@ -978,14 +978,14 @@ async fn nobody_but_the_owner_talks_with_a_bot() {
     let other = PersonId::new("other").unwrap();
     let said = said(main_thread(), "m", "text");
     let refused = stage.host().say(&tenant(), &other, said, 1).await;
-    let refused = matches!(refused, Err(Error::Refused(Refusal::NotTheOwner)));
+    let refused = matches!(refused, Err(Error::NotFound));
     assert!(refused);
     let turn = TurnId::new("m").unwrap();
     let turn = stage.host().bots().turn(&tenant(), &turn).await;
     assert_eq!(turn.unwrap(), None);
     let host = stage.host();
     let read = host.answers(&tenant(), &other, &main_thread(), 9).await;
-    assert!(matches!(read, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(read, Err(Error::NotFound)));
 }
 
 impl Stage {
@@ -1102,7 +1102,7 @@ async fn a_forwarded_reply_has_the_words_that_the_host_stored() {
     };
     let other = PersonId::new("other").unwrap();
     let refused = stage.command(&other, forward("other")).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.command(&owner(), forward("owner")).await.unwrap();
     let next = stage.offer().await;
     assert!(next.text().contains("what the Bot said"));
@@ -1182,7 +1182,7 @@ async fn an_action_happens_once_as_the_owner_saw_it() {
     let draft = action.draft.clone();
     let other = PersonId::new("other").unwrap();
     let refused = stage.decide(&other, &card).await;
-    assert!(matches!(refused, Err(Error::Refused(Refusal::NotTheOwner))));
+    assert!(matches!(refused, Err(Error::NotFound)));
     stage.decide(&owner(), &card).await.unwrap();
     let approved = stage.advance().await;
     assert_eq!(approved.len(), 1);

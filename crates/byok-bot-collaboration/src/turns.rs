@@ -285,7 +285,10 @@ impl Turns {
     ) -> Result<(), Error> {
         let store = self.runs.store();
         let (found, revision) = ear::load::<Profile>(store, tenant, profile.bot.as_str()).await?;
-        if [&found.ok_or(Error::NotFound)?.owner, &profile.owner] != [by; 2] {
+        if found.is_none_or(|found| found.owner != *by) {
+            return Err(Error::NotFound);
+        }
+        if profile.owner != *by {
             return Err(Refusal::NotTheOwner.into());
         }
         fits(&introduction(profile))?;
@@ -346,8 +349,11 @@ impl Turns {
             }
             Of::Bot(bot) => self.owner(tenant, &bot).await?,
         };
-        if owner.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+        match owner {
+            Some(owner) if owner == *by => {}
+            // Nobody else learns that it exists.
+            Some(_) => return Err(Error::NotFound),
+            None => return Err(Refusal::NotTheOwner.into()),
         }
         let mut call = call.clone();
         if let Some(request) = &mut call.request {
@@ -380,7 +386,7 @@ impl Turns {
         let thread = self.bots.thread(tenant, &said.thread).await?;
         let bot = thread.ok_or(Error::NotFound)?.bot().clone();
         if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+            return Err(Error::NotFound);
         }
         if !matches!(what, PassOn::Reply { .. }) {
             return Ok(what.clone());
@@ -471,7 +477,7 @@ impl Turns {
         let found = self.bots.thread(tenant, thread).await?;
         let bot = found.ok_or(Error::NotFound)?.bot().clone();
         if self.owner(tenant, &bot).await?.as_ref() != Some(by) {
-            return Err(Refusal::NotTheOwner.into());
+            return Err(Error::NotFound);
         }
         Ok(ear::answers(self.runs.store(), tenant, thread, limit).await?)
     }
