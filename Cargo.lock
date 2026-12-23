@@ -282,10 +282,42 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 name = "byok-bot-collaboration"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "byok-kernel",
+ "byok-store",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "byok-cli"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "byok-cli",
+ "byok-device",
+ "byok-host",
+ "byok-kernel",
+ "byok-platform",
+ "byok-store",
+ "byok-wire",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "rpassword",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -327,6 +359,7 @@ dependencies = [
  "byok-device",
  "byok-kernel",
  "byok-platform",
+ "byok-runtime",
  "byok-store",
  "byok-wire",
  "bytes",
@@ -379,6 +412,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

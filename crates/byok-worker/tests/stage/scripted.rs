@@ -211,12 +211,14 @@ async fn break_protocol(way: &str) {
             let bytes = match way {
                 "long" => u32::MAX.to_le_bytes().to_vec(),
                 "malformed" => [&5_u32.to_le_bytes()[..], b"hello"].concat(),
-                "unexpected" => pipe::encode(&ToDevice::Runtimes(Vec::new())).unwrap(),
+                "unexpected" => pipe::encode(&ToDevice::Runtimes(Vec::new()))
+                    .unwrap()
+                    .to_vec(),
                 "questions" => (0..100)
                     .flat_map(|id| {
                         let (name, arguments) = ("write".into(), "{}".into());
                         let call = ToolCall { name, arguments };
-                        pipe::encode(&ToDevice::Ask { id, call }).unwrap()
+                        pipe::encode(&ToDevice::Ask { id, call }).unwrap().to_vec()
                     })
                     .collect(),
                 _ => panic!("unknown way"),

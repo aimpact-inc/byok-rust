@@ -10,7 +10,7 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::testing::check_runtime;
 use byok_runtime::{
-    ControlError, Event, Evidence, FailureClass, Found, Launch, OpenError, Protocol, Provider,
+    ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
     ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, UnavailableCause, Verdict, open,
     probe,
 };
@@ -174,7 +174,7 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
     let workers = Workers::open(program, &stage.path("records")).unwrap();
     let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
 
-    let unknown = |found: Result<Found, OpenError>| match found {
+    let unknown = |found: Result<byok_runtime::Found, OpenError>| match found {
         Err(OpenError::Unavailable(why)) => why.cause == UnavailableCause::Unrecognized,
         _ => false,
     };
@@ -727,7 +727,9 @@ async fn a_bad_frame_of_the_device_ends_the_session() {
         (u32::MAX.to_le_bytes().to_vec(), "longer than"),
         (key, "malformed"),
         (
-            pipe::encode(&ToWorker::Key(ProviderKey::new(MARKER.into()))).unwrap(),
+            pipe::encode(&ToWorker::Key(ProviderKey::new(MARKER.into())))
+                .unwrap()
+                .to_vec(),
             "unexpected frame",
         ),
     ] {

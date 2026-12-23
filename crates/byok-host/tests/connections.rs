@@ -6,15 +6,17 @@ mod support;
 use async_trait::async_trait;
 use byok_host::extensions::{
     Action, ActionDefinition, Actions, Call, Caller, Connector, Credential, Definition, Ending,
-    Nobody, Outcome, Progress, Registry, Request, StartError, Tool, ToolError, Unavailable,
+    Nobody, Outcome, Progress, Registry, Request, SelectError, StartError, Tool, ToolError,
+    Unavailable,
 };
 use byok_kernel::{AgentId, AttemptId, RunId, TenantId};
 use byok_store::SqliteStore;
-use byok_store::actions::ActionStore;
+use byok_store::actions::{ActionChange, ActionStore};
 use std::error::Error;
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use support::{START, TestClock};
+use support::{Later, START, TestClock};
 use tempfile::TempDir;
 
 const TOKEN: &str = "token-of-acme";
@@ -29,6 +31,8 @@ fn tenant(id: &str) -> TenantId {
 #[derive(Default)]
 struct Custody {
     is_revoked: AtomicBool,
+    /// Somebody else is faster than the next answer, which then is a no.
+    meanwhile: Mutex<Option<Later>>,
 }
 
 #[async_trait]
@@ -38,8 +42,17 @@ impl Connector for Custody {
         tenant: &TenantId,
         connection: &str,
     ) -> Result<Option<Credential>, Unavailable> {
-        if connection == "locked" {
-            return Err(Unavailable);
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            // The clock of the test would jump while this waits.
+            let elsewhere = || tokio::runtime::Runtime::new().unwrap().block_on(meanwhile);
+            std::thread::spawn(elsewhere).join().unwrap();
+            return Ok(None);
+        }
+        match connection {
+            "locked" => return Err(Unavailable),
+            "hanging" => pending().await,
+            _ => {}
         }
         let is_there = tenant.as_str() == "a" && connection == "acme";
         let secrets = [("access", TOKEN), ("refresh", REFRESH), ("unused", "")];
@@ -139,15 +152,30 @@ async fn no_answer_of_a_tool_holds_its_credential() {
     assert!(refused.to_string().contains("no connection"), "{refused}");
 }
 
+#[test]
+fn a_connection_that_does_not_fit_is_refused() {
+    let mut registry = Registry::default();
+    let custody = Arc::new(Custody::default());
+    registry.add_connector("crm", custody).unwrap();
+    let leaky = || -> Vec<Box<dyn Tool>> { vec![Box::new(Leaky)] };
+    registry.add_toolset("crm", Some("crm"), leaky()).unwrap();
+    registry.add_toolset("news", None, leaky()).unwrap();
+    let needless = registry.tools(&[("news", Some("acme"))]).unwrap_err();
+    assert!(matches!(needless, SelectError::NeedlessConnection(_)));
+    let two = [("crm", Some("acme")), ("crm", Some("other"))];
+    let two = registry.tools(&two).unwrap_err();
+    assert!(matches!(two, SelectError::TwoConnections(_)));
+}
+
 /// Its answer gets lost, and every text holds the token.
-struct Post(Arc<AtomicUsize>);
+struct Post(Arc<AtomicUsize>, Option<&'static str>);
 
 #[async_trait]
 impl Action for Post {
     fn definition(&self) -> ActionDefinition {
         ActionDefinition {
             about: definition("crm/post"),
-            connector: Some("crm".into()),
+            connector: self.1.map(Into::into),
             repeatable: false,
             limit_ms: 1_000,
         }
@@ -177,14 +205,23 @@ impl Action for Post {
     }
 }
 
-#[tokio::test]
-async fn an_action_works_with_the_connection_that_was_confirmed() {
+struct Host {
+    custody: Arc<Custody>,
+    posted: Arc<AtomicUsize>,
+    actions: Actions,
+    store: SqliteStore,
+    clock: Arc<TestClock>,
+    _dir: TempDir,
+}
+
+fn host(connector: Option<&'static str>) -> Host {
     let custody = Arc::new(Custody::default());
     let posted = Arc::new(AtomicUsize::new(0));
     let mut registry = Registry::default();
     registry.add_connector("crm", custody.clone()).unwrap();
-    registry.add_action(Box::new(Post(posted.clone()))).unwrap();
-    let contract = registry.action("crm/post").unwrap().contract().clone();
+    registry.add_connector("erp", custody.clone()).unwrap();
+    let post = Post(posted.clone(), connector);
+    registry.add_action(Box::new(post)).unwrap();
     let dir = TempDir::new().unwrap();
     let store = SqliteStore::open(&dir.path().join("store")).unwrap();
     let clock = Arc::new(TestClock {
@@ -198,6 +235,103 @@ async fn an_action_works_with_the_connection_that_was_confirmed() {
         environment: clock.clone(),
         asker: Arc::new(Nobody),
     };
+    Host {
+        custody,
+        posted,
+        actions,
+        store,
+        clock,
+        _dir: dir,
+    }
+}
+
+impl Host {
+    fn request(&self, key: &str, input: &str, connection: Option<&str>) -> Request {
+        let offered = self.actions.registry.action("crm/post").unwrap();
+        Request {
+            key: key.into(),
+            action: "crm/post".into(),
+            contract: offered.contract().clone(),
+            input: input.into(),
+            connection: connection.map(Into::into),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_approval_names_the_connector() {
+    let host = host(Some("crm"));
+    let other = self::host(Some("erp"));
+    let request = other.request("1", "[1]", Some("acme"));
+    let changed = host.actions.start(&tenant("a"), request, vec![]).await;
+    assert!(matches!(changed, Err(StartError::ContractChanged)));
+    let plain = self::host(None);
+    let request = plain.request("1", "[1]", Some("acme"));
+    let needless = plain.actions.start(&tenant("a"), request, vec![]).await;
+    assert!(matches!(needless, Err(StartError::NeedlessConnection(_))));
+    assert_eq!(plain.posted.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_repeated_start_tells_what_a_faster_one_did() {
+    let host = host(Some("crm"));
+    let request = host.request("1", "[1]", Some("acme"));
+    let (actions, same) = (host.actions.clone(), request.clone());
+    let faster: Later = Box::pin(async move {
+        let started = actions.start(&tenant("a"), same, vec![]).await;
+        assert!(matches!(started, Ok(Progress::Ended(_))));
+    });
+    *host.custody.meanwhile.lock().unwrap() = Some(faster);
+    let slower = host.actions.start(&tenant("a"), request, vec![]).await;
+    assert!(matches!(slower, Ok(Progress::Ended(Ending::Done { .. }))));
+    assert_eq!(host.posted.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_connector_that_hangs_stops_nobody_else() {
+    let host = host(Some("crm"));
+    let request = host.request("0", "[1]", Some("hanging"));
+    let tenant_a = tenant("a");
+    let started = host.actions.start(&tenant_a, request.clone(), vec![]).await;
+    assert!(matches!(started, Err(StartError::Unavailable(_))));
+    // Both are open since before a restart, and the one that hangs comes first.
+    for request in [request, host.request("1", "[1]", Some("acme"))] {
+        let body = serde_json::json!({
+            "request": request,
+            "begun": START,
+            "state": {"state": "open", "looks": 0, "all_looks": 0, "wake": START},
+        });
+        let open = ActionChange {
+            key: request.key,
+            expected: None,
+            body: body.to_string(),
+            wake: Some(START),
+            rows: vec![],
+        };
+        host.store.commit_action(&tenant("a"), open).await.unwrap();
+    }
+    let actions = host.actions.clone();
+    let advanced = tokio::spawn(async move { actions.advance().await });
+    assert!(advanced.await.unwrap().unwrap().is_empty());
+    let state = async |key| {
+        let stored = host.store.load_action(&tenant("a"), key).await;
+        stored.unwrap().unwrap().value
+    };
+    assert!(state("0").await.contains(r#""state":"open","looks":1"#));
+    assert!(state("1").await.contains("found with"));
+}
+
+#[tokio::test]
+async fn an_action_works_with_the_connection_that_was_confirmed() {
+    let Host {
+        custody,
+        posted,
+        actions,
+        store,
+        clock,
+        ..
+    } = &host(Some("crm"));
+    let contract = actions.registry.action("crm/post").unwrap().contract();
     let start = async |key: &str, input: &str, connection: Option<&str>| {
         let request = Request {
             key: key.into(),

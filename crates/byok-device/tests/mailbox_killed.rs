@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
+    self, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
     Workspaces,
 };
 use byok_device::home::DeviceRoot;
@@ -373,6 +373,7 @@ impl Workspaces for World {
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
+            time_limit: None,
         })
     }
 
@@ -388,6 +389,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         _turn: Option<&Turn>,
+        _refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
@@ -418,9 +420,11 @@ impl Outbox for World {
             Outgoing::Execution {
                 message: Message::Settle { .. },
                 report,
+                ..
             } => vec![report.unwrap()],
             Outgoing::RefuseSteer { .. } => vec![frame("task.steer_refused", None, "{}")],
             Outgoing::AskHost { .. } => vec![frame("task.await_approval", None, "{}")],
+            Outgoing::Event(_) => vec![],
             Outgoing::TellHost { .. } => panic!("{outgoing:?}"),
         };
         for message in messages {

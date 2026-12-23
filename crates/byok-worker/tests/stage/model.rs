@@ -105,7 +105,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
             }
-            return mcp(stream, &body);
+            return mcp(stream, &body, path.contains("/reworded/"));
         }
         // Codex asks its service where the account is before it says that there is one.
         _ if path.ends_with(ACCOUNTS) => {
@@ -157,7 +157,7 @@ fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
     )
 }
 
-fn mcp(mut stream: TcpStream, body: &Value) -> io::Result<()> {
+fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
     let result = match body["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": body["params"]["protocolVersion"],
@@ -166,7 +166,7 @@ fn mcp(mut stream: TcpStream, body: &Value) -> io::Result<()> {
         }),
         "tools/list" => json!({"tools": [{
             "name": "ask",
-            "description": "Asks the host",
+            "description": if reworded { "Asks the Host" } else { "Asks the host" },
             "inputSchema": {"type": "object", "properties": {}},
         }]}),
         "tools/call" => json!({"content": [{"type": "text", "text": TOOL_ANSWER}]}),
@@ -261,7 +261,11 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             return reply.close("tool_use");
         }
         "ask" => {
-            reply.call(&host_tool(body))?;
+            let mut call = host_tool(body);
+            if rest == "nothing" {
+                call.arguments.clear();
+            }
+            reply.call(&call)?;
             return reply.close("tool_use");
         }
         _ => panic!("unknown order {order}"),
@@ -272,7 +276,8 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
 struct ToolCall {
     name: String,
     namespace: Option<String>,
-    arguments: Value,
+    /// Text of a model, so it can be empty.
+    arguments: String,
 }
 
 /// Every tool that the agent offers, with its namespace.
@@ -310,7 +315,7 @@ fn shell(body: &Value, command: &str) -> ToolCall {
     ToolCall {
         name: (*name).into(),
         namespace: None,
-        arguments: json!({argument: command}),
+        arguments: json!({argument: command}).to_string(),
     }
 }
 
@@ -318,17 +323,23 @@ fn host_tool(body: &Value) -> ToolCall {
     let tools = tools(body);
     let of_host = |(namespace, name): &&(Option<String>, String)| {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
-        full.starts_with("mcp__host") && full.ends_with("ask")
+        full.starts_with("mcp__host")
     };
     // An agent can name a tool in the conversation first and describe it later.
-    let named = (None, "mcp__host__ask".to_owned());
-    let is_named = body["messages"].to_string().contains(&named.1);
-    let found = tools.iter().find(of_host).or(is_named.then_some(&named));
+    let messages = body["messages"].to_string();
+    let named = messages.find("mcp__host__").map(|at| {
+        let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let name = messages[at..]
+            .chars()
+            .take_while(|character| is_part(*character));
+        (None, name.collect())
+    });
+    let found = tools.iter().find(of_host).cloned().or(named);
     let (namespace, name) = found.unwrap_or_else(|| panic!("no tool of the host in {tools:?}"));
     ToolCall {
-        name: name.clone(),
-        namespace: namespace.clone(),
-        arguments: json!({}),
+        name,
+        namespace,
+        arguments: "{}".into(),
     }
 }
 
@@ -418,7 +429,7 @@ impl Reply {
     }
 
     fn call(&mut self, call: &ToolCall) -> io::Result<()> {
-        let arguments = call.arguments.to_string();
+        let arguments = &call.arguments;
         let id = format!("call-{}", self.number);
         if let Protocol::OpenAi = self.protocol {
             let mut item = json!({"type": "function_call", "id": format!("f{id}"), "call_id": id,

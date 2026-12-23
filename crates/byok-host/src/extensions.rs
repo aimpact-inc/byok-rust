@@ -57,6 +57,23 @@ fn unfit(name: &str, why: &'static str) -> Unfit {
 #[error("nothing is registered as {0:?}")]
 pub struct NotOffered(pub String);
 
+/// A connection was given to something that works with no account. Whoever chose it expects
+/// something else, so it is not left out in silence.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} works with no connection")]
+pub struct NeedlessConnection(pub String);
+
+/// Why a session cannot have the toolsets that it asks for.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SelectError {
+    #[error(transparent)]
+    NotOffered(#[from] NotOffered),
+    #[error(transparent)]
+    NeedlessConnection(#[from] NeedlessConnection),
+    #[error("{0:?} is asked for twice, with different connections")]
+    TwoConnections(String),
+}
+
 #[derive(Default)]
 pub struct Registry {
     connectors: BTreeMap<String, Arc<dyn Connector>>,
@@ -128,14 +145,23 @@ impl Registry {
 
     /// The tools of one session: the name of each toolset, with its connection if it needs one.
     /// Neither the order of the names nor that of the registration matters.
-    pub fn tools(&self, toolsets: &[(&str, Option<&str>)]) -> Result<Tools, NotOffered> {
-        let found = toolsets.iter().map(|(name, connection)| {
-            let toolset = self.toolsets.get(*name);
-            let toolset = toolset.ok_or_else(|| NotOffered((*name).to_owned()))?;
+    pub fn tools(&self, toolsets: &[(&str, Option<&str>)]) -> Result<Tools, SelectError> {
+        let mut found = BTreeMap::new();
+        for (name, connection) in toolsets {
+            let name = (*name).to_owned();
+            let Some(toolset) = self.toolsets.get(&name) else {
+                return Err(NotOffered(name).into());
+            };
+            if connection.is_some() && !toolset.has_connector() {
+                return Err(NeedlessConnection(name).into());
+            }
             let connection = connection.map(str::to_owned);
-            Ok(((*name).to_owned(), (toolset.clone(), connection)))
-        });
-        Ok(Tools::new(found.collect::<Result<_, _>>()?))
+            let first = found.insert(name.clone(), (toolset.clone(), connection.clone()));
+            if first.is_some_and(|(_, first)| first != connection) {
+                return Err(SelectError::TwoConnections(name));
+            }
+        }
+        Ok(Tools::new(found))
     }
 
     /// Adds an action that changes something. No agent can call it: it can only be proposed, and

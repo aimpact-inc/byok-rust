@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pairs, renews and revokes against the published TypeScript server, on this machine only.
+# Pairs, renews, works and revokes against the published TypeScript server, on this machine only.
 # Needs Node 24.22.3 or newer and the npm registry. Leaves nothing in the repository.
 set -eu
 
@@ -14,4 +14,4 @@ npm install --prefix "$place" --ignore-scripts --no-audit --no-fund --save-exact
 
 cd "$here/../.."
 BYOK_TS_SERVER="$place/server.mjs" \
-  cargo test --locked --test identity -- --ignored --exact ts::the_typescript_server_agrees
+  cargo test --locked --test identity -- --ignored ts::
