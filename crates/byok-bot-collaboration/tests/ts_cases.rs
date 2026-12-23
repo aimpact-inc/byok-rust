@@ -17,6 +17,8 @@ const CASES: &str = include_str!("ts/rule-cases.ndjson");
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
     reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -500,7 +502,13 @@ fn apply(decision: Decision) -> Applied {
             Row::QuestionEnd(end) => outcome.question_ends.push(end),
             Row::Card(card) => outcome.cards.push(card),
             Row::CardEnd(end) => outcome.card_ends.push(end),
-            Row::Bot(_) | Row::Slots(_) | Row::Rule(_) | Row::Reactions(_) | Row::Receipt(_) => {}
+            Row::Bot(_)
+            | Row::Slots(_)
+            | Row::Rule(_)
+            | Row::Reactions(_)
+            | Row::Routine(_)
+            | Row::OpenRoutines(_)
+            | Row::Receipt(_) => {}
         }
     }
     outcome
@@ -2410,6 +2418,8 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     let reach = Reach {
         threads: &threads,
         reacted: &reacted,
+        routines: &[],
+        open_routines: None,
         active: number(&args["active"]) as usize,
         providers: &providers,
         limits: &limits,

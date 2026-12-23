@@ -2,9 +2,11 @@
 
 use super::{data, name};
 use crate::rules::{
-    AnswerOption, Answers, Choices, Deed, DefaultAnswer, Message, NewAsk, Source, Title, Turn,
+    AnswerOption, Answers, Choices, Deed, DefaultAnswer, Edit, Message, NewAsk, Prompt, Source,
+    Title, Turn,
 };
 use crate::{CardId, QuestionId, ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::offer::{Offer, TerminalProjection};
 use byok_wire::v9::terminal::ResultDocument;
@@ -39,6 +41,12 @@ struct Requests {
     forward_to_thread: Vec<ForwardToThread>,
     #[serde(default)]
     react: Vec<React>,
+    #[serde(default)]
+    create_routine: Vec<CreateRoutine>,
+    #[serde(default)]
+    update_routine: Vec<UpdateRoutine>,
+    #[serde(default)]
+    cancel_routine: Vec<CancelRoutine>,
     continue_thread: Option<ContinueThread>,
     #[serde(default)]
     confirmable_action: Vec<ConfirmableAction>,
@@ -117,6 +125,28 @@ struct OpenThread {
     request: String,
     provider: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRoutine {
+    local_id: String,
+    schedule: Schedule,
+    prompt: Prompt,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateRoutine {
+    routine_id: String,
+    schedule: Option<Schedule>,
+    prompt: Option<Prompt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelRoutine {
+    routine_id: String,
 }
 
 #[derive(Deserialize)]
@@ -263,16 +293,38 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
             request: open.request,
         });
     }
+    let mut planned = Vec::new();
+    for (index, item) in requests.create_routine.into_iter().enumerate() {
+        let thread = ThreadId::new(name(turn.as_str(), "routine", index)).map_err(unfit)?;
+        opened.insert(item.local_id, thread.clone());
+        planned.push(Deed::Plan {
+            thread,
+            schedule: item.schedule,
+            prompt: item.prompt,
+        });
+    }
+    let updated = requests.update_routine.into_iter().map(|item| {
+        let (schedule, prompt) = (item.schedule, item.prompt);
+        (item.routine_id, Edit::Change { schedule, prompt })
+    });
+    let ended = requests.cancel_routine.into_iter();
+    let ended = ended.map(|item| (item.routine_id, Edit::End));
     let named = |id: String| {
         if let Some(thread) = opened.get(&id) {
             return Ok(thread.clone());
         }
         // It becomes the key of a row, and not every database takes every character.
         if !id.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(Unfit("a `threadId` is not one of `threads`".into()));
+            return Err(Unfit("an id is not one of the state of the Host".into()));
         }
         ThreadId::new(id).map_err(unfit)
     };
+    // One that ends makes room for a new one.
+    for (id, edit) in ended.chain(updated) {
+        let thread = named(id)?;
+        deeds.push(Deed::EditRoutine { thread, edit });
+    }
+    deeds.extend(planned);
     for item in requests.retitle_thread {
         deeds.push(Deed::Rename {
             thread: named(item.thread_id)?,

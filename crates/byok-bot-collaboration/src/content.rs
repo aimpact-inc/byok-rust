@@ -11,10 +11,11 @@ mod schema;
 pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer};
 
 use crate::rules::{
-    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Mode, Plan, Proposal,
-    Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
+    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Mode,
+    Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
 };
 use crate::{BotId, ThreadId};
+use byok_host::schedule::Schedule;
 use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, TerminalContract, ToolsetId};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::offer::{
@@ -196,7 +197,11 @@ Give more work or information to an open thread with message_thread. Its `thread
 Pass a message of the owner on in his own words with forward_to_thread, and add a `note` only for \
 what the thread cannot know.
 Use retitle_thread when the topic of a thread becomes clearer, and retarget_thread to give its \
-next turns to another model.";
+next turns to another model.
+For work that repeats, use create_routine: at each time its `prompt` is asked in a thread of its \
+own. The times are local times in `tz`, the IANA name of a time zone; ask the owner for his when \
+you do not know it. Change a routine with update_routine and end it with cancel_routine. Their \
+`routineId` is an id from `routines` in the state of the Host.";
 
 const WORKER: &str = "\
 You are a thread of a Bot and work on one task. Do the work and report the result clearly, with \
@@ -276,6 +281,8 @@ pub enum State {
         mode: Mode,
         threads: Vec<ThreadState>,
         models: Vec<Model>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        routines: Vec<RoutineState>,
     },
     Worker {
         accounts: Vec<Account>,
@@ -299,6 +306,15 @@ pub struct ThreadState {
     pub model: Option<String>,
     /// How its last turn ended: the start of its answer, or why there is none.
     pub last: Option<String>,
+}
+
+/// Its next time is left out, because it follows from the schedule and changes with every start.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RoutineState {
+    pub id: ThreadId,
+    pub schedule: Schedule,
+    pub prompt: Prompt,
+    pub status: Lifecycle,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
