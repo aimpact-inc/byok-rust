@@ -12,7 +12,14 @@ const NOW: u64 = 1_000;
 /// The time of every card, approval, action and question of the walk is over.
 const LATE: u64 = NOW + CARD_MS;
 const RUN_MS: u64 = 30_000;
-const TURNS: usize = 4;
+
+/// How far a walk goes.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    turns: usize,
+    cards: usize,
+    questions: usize,
+}
 
 fn owner() -> PersonId {
     PersonId::new("owner").unwrap()
@@ -152,7 +159,7 @@ impl World {
         world.after(&Move::Run, decision)
     }
 
-    fn steps(&self) -> Vec<Move> {
+    fn steps(&self, bounds: Bounds) -> Vec<Move> {
         let mut steps = vec![
             Move::Standing(Standing::Active),
             Move::Standing(Standing::Suspended),
@@ -167,13 +174,15 @@ impl World {
         }
         if self.thread.running().is_some() {
             steps.push(Move::Ask(""));
-            if self.questions.is_empty() && self.cards.len() < 2 {
+            let question = self.questions.len() < bounds.questions;
+            let card = self.cards.len() < bounds.cards;
+            if question {
                 steps.push(Move::Ask("q"));
             }
-            if self.cards.len() < 2 {
+            if card {
                 steps.extend([Move::Ask("a"), Move::Ask("r")]);
             }
-            if self.cards.is_empty() {
+            if question && card {
                 steps.push(Move::Ask("qa"));
             }
         }
@@ -393,8 +402,8 @@ impl World {
         else {
             return next;
         };
-        let bound = self.thread.queue().len() + self.thread.asks().len() + 8;
-        assert!(rows.len() <= bound, "{step:?} {rows:?}");
+        let asks = self.thread.asks().len() + ASKS_MAX;
+        assert!(rows.len() <= self.thread.queue().len() + asks + 5);
         if let Move::Decide(card, Verdict::Approve | Verdict::ApproveAlways) = step {
             next.allowed.insert(card.clone());
         }
@@ -558,12 +567,12 @@ fn slots(taken: bool) -> [Slots; 2] {
     })
 }
 
-fn walk(start: World) -> usize {
+fn walk(start: World, bounds: Bounds) -> usize {
     let mut seen = HashSet::from([start.clone()]);
     let mut open = vec![start];
     while let Some(world) = open.pop() {
         world.check();
-        for step in world.steps() {
+        for step in world.steps(bounds) {
             let decision = world.decide(&step);
             // What the wrong person says, or what the owner says about something else or too late,
             // changes nothing in any state.
@@ -583,8 +592,7 @@ fn walk(start: World) -> usize {
                 continue;
             }
             let next = world.after(&step, decision);
-            // No bound on what follows from an ask: each has one turn.
-            if next.turns.len() <= TURNS && seen.insert(next.clone()) {
+            if next.turns.len() <= bounds.turns && seen.insert(next.clone()) {
                 open.push(next);
             }
         }
@@ -594,8 +602,21 @@ fn walk(start: World) -> usize {
 
 #[test]
 fn an_action_happens_once_and_only_as_the_owner_approved_it() {
-    let states = walk(World::new(Authority::Bot));
-    assert!(states > 10_000, "{states}");
+    let mut out = String::new();
+    for (turns, cards, questions) in [(2, 1, 0), (3, 1, 0), (3, 1, 1), (3, 2, 0), (4, 1, 1)] {
+        let bounds = Bounds {
+            turns,
+            cards,
+            questions,
+        };
+        let start = std::time::Instant::now();
+        let states = walk(World::new(Authority::Bot), bounds);
+        out += &format!("{bounds:?} {states} {:?}\n", start.elapsed());
+        if start.elapsed().as_secs() > 25 {
+            break;
+        }
+    }
+    panic!("{out}");
 }
 
 #[test]
