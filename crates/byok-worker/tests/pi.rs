@@ -13,9 +13,11 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod gateway_stage;
 mod stage;
 
 use async_trait::async_trait;
+use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
@@ -23,6 +25,7 @@ use byok_runtime::{
     Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate, ToolText,
     TurnEnd, Verdict, open,
 };
+use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
 use stage::model::Model;
 use stage::{LONG, Stage};
@@ -979,6 +982,36 @@ mod with_a_fake {
             panic!("{end:?}");
         };
         assert_eq!(message, "the provider does not know [redacted]");
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_of_the_gateway_runs_while_it_has_the_grant() {
+        let rig = Rig::new();
+        let gateway = Gateway::open(Limits::default()).await.unwrap();
+        let grants = Arc::new(OneGrant::new());
+        let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+        let first = first.unwrap();
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.mcp_servers = vec![first.address().clone()];
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        for told in [ANSWER, REFUSAL] {
+            let (events, end) = ask(&mut session, "ask").await;
+            assert_eq!((&*text(&events), end), (told, TurnEnd::Completed));
+            grants.revoke();
+        }
+        session.control.close().await.unwrap();
+
+        // The driver compares the definitions too.
+        let grants = Arc::new(OneGrant::new());
+        let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+        let second = second.unwrap();
+        first.close().await;
+        launch.mcp_servers = vec![second.address().clone()];
+        launch.resume = Some(session.control.session_ref());
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, _) = ask(&mut session, "ask").await;
+        assert_eq!(text(&events), ANSWER);
         session.control.close().await.unwrap();
     }
 
