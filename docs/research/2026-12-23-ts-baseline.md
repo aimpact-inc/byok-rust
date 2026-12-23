@@ -73,6 +73,12 @@
 | 48 | 同一台机器的注册同时用事务级 advisory lock 和唯一索引守着 | `cloud-dataplane/src/stores/devices.ts:190-203` | 只靠唯一索引，撞上的一方重来。一条约束只有一处 | 去掉锁，遇到唯一冲突时重试 |
 | 49 | 连接没有设置 `synchronous_commit`，跟着服务器的配置走 | `cloud-dataplane/src` | 服务器设成 `off` 时，每条连接改回 `on`，更强的设置保留。已经确认过的消息在崩溃后还在 | 建连接时设置 |
 | 50 | 连接没有设置 `enable_seqscan`，表还小时定下的全表扫描计划会一直用到表变大 | `cloud-dataplane/src` | 每条连接关掉顺序扫描，每个查询都有索引 | 同样在建连接时设置 |
+| 51 | 成员链的移除和 KEM 轮换历史在 keyring 里又存了一份 | `client/src/daemon/e2ee-keyring.ts:167-171`、`:861` | 按序号直接问成员链（`hash_at`、`scope_at`），只有一处来源 | 给成员链加 `hashAt` 和 `scopeAt` |
+| 52 | 成员钥匙、配对验证和公开状态是密钥存储里的三个条目，分几次写 | `client/src/daemon/device-member-custody.ts:57-59`、`:129`、`:286` | 钥匙留在密钥存储；公开状态是数据库里的一条记录，一次提交写完，各部分总是配套的 | 公开状态搬到设备的数据库 |
+| 53 | 封不住的终态到发送时才换成失败 | `client/src/daemon/sealed-task.ts:316-327`、`:465-467` | 写账本之前就决定，账本和 Host 看到同一个结局 | 写 journal 之前决定 |
+| 54 | 封不住的审批问题只写日志 | `client/src/daemon/sealed-task.ts:496-498` | 问题发不出去就当作拒绝，agent 马上得到回答 | 同样当作拒绝 |
+| 55 | 结果的合约名和 schema 是两个值，每个校验处重新拼在一起 | `client/src/daemon/task-runner/terminal-evidence.ts:105`、`agent-message.ts:94`；`protocol/src/result-schema.ts:356` | `ResultContract` 一个类型装两样，读 offer 时建好，之后只传它 | 解析 offer 时建一个对象，校验都收这个对象 |
+| 56 | 取消中的吊销分在两个可选字段里，读结果时把取消原因当作 `terminalCause` 返回 | `cloud/src/stores/in-memory/task-retirement.ts:29`；`cloud/src/api/task-reads.ts:107-117` | `Settlement::Host.closed_by` 一个值说清取消是怎么结束的：设备的回报，或吊销和它的原因 | 改成带标签的字段，`terminalCause` 从它读 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 
