@@ -9,7 +9,7 @@ use byok_platform::process_tree::{Pipes, SpawnError};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn lines(stream: impl Read + Send + 'static) -> impl Iterator<Item = String> {
     BufReader::new(stream)
@@ -128,7 +128,7 @@ fn a_tree_that_starts_many_processes_does_not_hold_up_the_others() {
     let (_directory, stage) = stage();
     let (mut busy, _pipes) = stage.trees().spawn(stage.root("busy", false)).unwrap();
     stage.until_up(&["busy"]);
-    let begin = Instant::now();
+    let begin = std::time::Instant::now();
     for number in 0..20 {
         let root = stage.root(&format!("idle-{number}"), false);
         let (mut idle, _pipes) = stage.trees().spawn(root).unwrap();
