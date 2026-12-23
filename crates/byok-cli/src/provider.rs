@@ -1,0 +1,174 @@
+//! `byok provider`: the model services of an agent that has no configuration of its own.
+
+use crate::failure::{Exit, Failure};
+use crate::secret;
+use byok_device::home::DeviceRoot;
+use byok_device::identity::Secrets;
+use byok_device::providers::{
+    CacheRetention, Capabilities, KeyChange, KeyState, Profile, Protocol, Provider, ProviderKey,
+    ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
+};
+use clap::ValueEnum;
+use std::path::Path;
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum Action {
+    /// Creates or replaces a profile. Asks for the key of the service, or reads it from the standard
+    /// input. Prints what a Host has to name to use the profile
+    Set(Box<Set>),
+    /// Shows every profile without its key
+    List,
+    /// Deletes a profile and its key
+    Remove {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Set {
+    /// What you and the Host call the profile
+    name: String,
+    /// How the service is spoken to
+    #[arg(long)]
+    protocol: Speaks,
+    /// The address of the service, such as https://api.openai.com/v1 or https://api.anthropic.com
+    #[arg(long)]
+    url: String,
+    #[arg(long)]
+    model: String,
+    /// How many tokens a request and its answer may have together
+    #[arg(long, value_name = "NUMBER")]
+    context_tokens: u64,
+    /// How many tokens an answer may have
+    #[arg(long, value_name = "NUMBER")]
+    output_tokens: u64,
+    /// Who runs the service, by the name that the agent has for it, such as openrouter
+    #[arg(long, value_name = "NAME")]
+    vendor: Option<String>,
+    /// How long the service is asked to keep the start of a request
+    #[arg(long)]
+    cache: Option<Cache>,
+    /// The model takes images
+    #[arg(long)]
+    images: bool,
+    /// Keeps the key that the profile has. Only for the same address and protocol
+    #[arg(long, conflicts_with = "no_key")]
+    keep_key: bool,
+    /// The service asks for no key
+    #[arg(long)]
+    no_key: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Speaks {
+    OpenaiChat,
+    OpenaiResponses,
+    AnthropicMessages,
+    GoogleGenerativeAi,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Cache {
+    Short,
+    Long,
+    Off,
+}
+
+pub(crate) fn act(
+    action: Action,
+    root: &Path,
+    secrets: Box<dyn Secrets>,
+) -> Result<String, Failure> {
+    match action {
+        // Without a root there is nothing, and none is made.
+        Action::List | Action::Remove { .. } if !root.exists() => Ok(String::new()),
+        Action::List => {
+            let profiles = open(root, secrets)?.list()?;
+            let texts: Vec<_> = profiles.iter().map(describe).collect();
+            Ok(texts.join("\n"))
+        }
+        Action::Remove { name } => {
+            open(root, secrets)?.remove(&profile_ref(name)?)?;
+            Ok(String::new())
+        }
+        Action::Set(options) => set(*options, root, secrets),
+    }
+}
+
+fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, Failure> {
+    let name = profile_ref(options.name)?;
+    let images = options
+        .images
+        .then_some(ProviderModelCapability::ImageInput);
+    let capabilities = Capabilities::new(images.into_iter().collect())
+        .map_err(|error| Failure::new(Exit::Usage, error))?;
+    let provider = Provider {
+        protocol: match options.protocol {
+            Speaks::OpenaiChat => Protocol::OpenAiChat,
+            Speaks::OpenaiResponses => Protocol::OpenAiResponses,
+            Speaks::AnthropicMessages => Protocol::AnthropicMessages,
+            Speaks::GoogleGenerativeAi => Protocol::GoogleGenerativeAi,
+        },
+        vendor: options.vendor,
+        base_url: options.url,
+        model: options.model,
+        context_tokens: options.context_tokens,
+        output_tokens: options.output_tokens,
+        cache_retention: options.cache.map(|cache| match cache {
+            Cache::Short => CacheRetention::Short,
+            Cache::Long => CacheRetention::Long,
+            Cache::Off => CacheRetention::Off,
+        }),
+    };
+    // Before the question, so that nobody types a key for nothing.
+    let providers = open(root, secrets)?;
+    let key = if options.no_key {
+        KeyChange::NotNeeded
+    } else if options.keep_key {
+        KeyChange::Keep
+    } else {
+        KeyChange::Set(ProviderKey::new(
+            secret::read("key of the service")?.to_string(),
+        ))
+    };
+    let profile = providers.put(&name, provider, &capabilities, key)?;
+    Ok(describe(&profile))
+}
+
+fn open(root: &Path, secrets: Box<dyn Secrets>) -> Result<Providers, Failure> {
+    Ok(Providers::open(&DeviceRoot::open(root)?, secrets)?)
+}
+
+fn profile_ref(name: String) -> Result<ProviderProfileRef, Failure> {
+    ProviderProfileRef::new(name)
+        .map_err(|error| Failure::new(Exit::Usage, format!("the name of the profile: {error}")))
+}
+
+fn describe(profile: &Profile) -> String {
+    let Provider {
+        base_url, model, ..
+    } = &profile.provider;
+    let key = match profile.key {
+        KeyState::Stored => "stored",
+        KeyState::Missing => "missing",
+        KeyState::NotNeeded => "not needed",
+    };
+    let ProviderProfileBinding {
+        profile_ref,
+        profile_revision,
+        profile_hash,
+        required_capabilities,
+    } = &profile.binding;
+    let can: Vec<_> = required_capabilities
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect();
+    format!(
+        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\nService:  {base_url}\nModel:    {model}\nKey:      {key}\n",
+        profile_ref.as_str(),
+        profile_revision.as_str(),
+        profile_hash.as_str(),
+        can.join(", "),
+    )
+}

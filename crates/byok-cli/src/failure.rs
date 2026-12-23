@@ -3,6 +3,7 @@
 use byok_device::home::HomeError;
 use byok_device::http::HttpError;
 use byok_device::identity::IdentityError;
+use byok_device::providers::ProviderError;
 use byok_platform::key_store::KeyStoreError;
 use std::fmt::Display;
 use std::process::ExitCode;
@@ -81,6 +82,29 @@ impl From<HomeError> for Failure {
             | HomeError::Unsupported(_)
             | HomeError::Io(_) => Self::new(Exit::Failed, format!("the device root: {error}")),
         }
+    }
+}
+
+impl From<ProviderError> for Failure {
+    fn from(error: ProviderError) -> Self {
+        let exit = match error {
+            ProviderError::KeyStore(error) => return error.into(),
+            ProviderError::Entry(ref name) => {
+                let hint = format!(
+                    "`byok provider set {name}` replaces it, and `byok provider remove {name}` removes it"
+                );
+                return Self::new(Exit::Failed, error).hint(hint);
+            }
+            ProviderError::BaseUrl(_)
+            | ProviderError::Tokens
+            | ProviderError::Key
+            | ProviderError::NothingToKeep
+            | ProviderError::TooLong => Exit::Usage,
+            ProviderError::Refused(_) | ProviderError::Index(_) | ProviderError::Random => {
+                Exit::Failed
+            }
+        };
+        Self::new(exit, error)
     }
 }
 
