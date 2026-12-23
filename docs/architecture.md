@@ -8,9 +8,10 @@ crate 清单、职责和依赖方向以 [architecture.toml](../architecture.toml
 flowchart TB
   subgraph bins[可执行程序]
     cli[byok-cli]
-    worker[byok-worker<br/>唯一认识 oar 和 pi-rust RPC 的 crate]
+    worker[byok-worker<br/>唯一认识 oar 和 pi-runtime RPC 的 crate]
   end
   subgraph apps[组合]
+    bots[byok-bot-collaboration]
     host[byok-host]
     device[byok-device]
   end
@@ -24,6 +25,7 @@ flowchart TB
     wire[byok-wire]
   end
   cli --> host & device
+  bots --> host & store
   host --> store & wire
   device --> store & wire & runtime & platform
   worker --> runtime & platform
@@ -34,7 +36,11 @@ flowchart TB
 
 `byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。两边说的帧和编解码在 `byok_runtime::pipe`，因为它就是合约跨进程的形式。对设备来说，worker 只是一个普通的 `Runtime`。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
 
-worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行文件 pi-rust，worker 经标准输入输出驱动它，并替它执行工具。
+worker 直接链接 `oar` 来驱动外部 CLI。内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
+
+`byok-bot-collaboration` 建在 `byok-host` 上面，Host 不认识它，不用 Bot 的产品不链接它，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。
+
+`byok-bot-collaboration` 建在 `byok-host` 上面，Host 不认识它，不用 Bot 的产品不链接它，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 

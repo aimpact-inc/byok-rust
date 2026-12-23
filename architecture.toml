@@ -37,7 +37,7 @@ external = ["libc", "thiserror", "windows-sys"]
 
 [crates.byok-worker]
 status = "active"
-owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-rust RPC"
+owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-runtime RPC"
 internal = ["byok-kernel", "byok-platform", "byok-runtime"]
 
 [crates.byok-device]
@@ -55,4 +55,11 @@ internal = ["byok-device", "byok-host", "byok-kernel", "byok-platform", "byok-st
 status = "active"
 owns = "Runs and their retries, the HTTP application, and the extension registry"
 internal = ["byok-kernel", "byok-store", "byok-wire"]
+wasm = true
+
+[crates.byok-bot-collaboration]
+status = "planned"
+milestone = "Bot"
+owns = "Bots, their threads and turns: the rules, the context of an agent, and the cards a person confirms"
+internal = ["byok-host", "byok-kernel", "byok-store", "byok-wire"]
 wasm = true

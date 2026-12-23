@@ -19,7 +19,7 @@
 
 ## 不移植的结构
 
-“已完成”指骨架里已有代码和测试。
+“已完成”指骨架里已有代码和测试。重写时新发现的问题接着往下加行，每行写清问题在哪、Rust 版怎么做、TS 版怎样照用。
 
 | # | TS 版的问题 | 证据 | Rust 版怎么做 | 带回 TS 版 |
 | --- | --- | --- | --- | --- |
@@ -60,6 +60,8 @@ jiti 预热、undici 版本顺序、Bun 的 SQLite 句柄、SEA 打包、koffi�
 `api-surface/*.d.ts` 列出 3,661 个（入口，名字）对。AiphaBee 和 Salesko 的产品代码用到 482 个，约 13%。Salesko 的检出停在 9 月，用的是 0.22.0，所以它的需求要在 M2 开工前重新核对。
 
 ## pi-rust 的 RPC 实测
+
+内置 Pi 后来改用 [pi-runtime](https://github.com/aimpact-inc/pi-runtime)，协议不同，见 [ADR-0004](../adr/0004-runtime-contract-and-worker.md)。下表只说明 pi-rust 当时的行为。
 
 2026-12-23 在 macOS 上，用 `ca87e46` 的 debug 构建和本机模拟厂商跑的。
 
