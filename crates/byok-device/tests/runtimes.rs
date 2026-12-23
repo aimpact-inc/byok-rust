@@ -106,6 +106,7 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        usage_per_request: false,
         read_only: false,
         provider: true,
         provider_key: true,
@@ -183,6 +184,7 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        images: false,
     }
 }
 

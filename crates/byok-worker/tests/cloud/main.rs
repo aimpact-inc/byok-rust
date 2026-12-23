@@ -231,14 +231,15 @@ fn plain(value: &mut Value, device: &Device) {
             if members.contains_key("outcome") {
                 members.remove("id");
             }
-            // This device does not yet tell the steps of a usage and how long the task took.
-            for name in ["steps", "stepGranularity", "durationMs"] {
-                members.remove(name);
-            }
             for (name, value) in members.iter_mut() {
-                let is_new =
-                    ["clientVersion", "offerId", "revision", "admission"].contains(&name.as_str());
-                if is_new || name.ends_with("At") {
+                let own = [
+                    "clientVersion",
+                    "offerId",
+                    "revision",
+                    "admission",
+                    "durationMs",
+                ];
+                if own.contains(&name.as_str()) || name.ends_with("At") {
                     *value = json!("...");
                 } else if name == "capabilities" {
                     *value = json!({ "steer": value["steer"] });
@@ -471,12 +472,7 @@ fn is_cancelled(host: &mut Host, device: Device) -> Value {
     host.until(&device, &task, "task.progress");
     host.ask(json!(["cancel", task]));
     host.until(&device, &task, "task.cancelled");
-    let mut read = host.read(&device, &task);
-    for message in read["messages"].as_array_mut().unwrap() {
-        // This device does not yet repeat the reason that the Host gave with the cancel.
-        message["payload"].as_object_mut().unwrap().remove("reason");
-    }
-    read
+    host.read(&device, &task)
 }
 
 fn is_steered(host: &mut Host, device: Device) -> Value {

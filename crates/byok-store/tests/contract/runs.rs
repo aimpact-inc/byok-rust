@@ -8,7 +8,7 @@ use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
 use byok_store::actions::{ActionChange, ActionStore};
-use byok_store::blob_rows::{Namer, arrived, names};
+use byok_store::blob_rows::{Namer, arrived, expect, names};
 use byok_store::blobs::BlobId;
 use byok_store::devices::Revocation;
 use byok_store::runs::{
@@ -382,7 +382,8 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
     // The offer of the run names a blob, and so does something that the run made.
     let (blob, r) = (BlobId::of(b"content"), run_id("r"));
     for tenant in [&a, &b] {
-        let mut rows = vec![arrived(store, tenant, blob, 7, 0).await.unwrap()];
+        let upload = expect(store, tenant, blob, 0).await.unwrap();
+        let mut rows = vec![arrived(store, tenant, &upload, 7).await.unwrap().unwrap()];
         rows.extend([Namer::Offer(&r), Namer::Artifact(&r)].map(|namer| names(blob, namer)));
         write_rows(store, tenant, Vec::new(), rows).await.unwrap();
     }

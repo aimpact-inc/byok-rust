@@ -506,11 +506,17 @@ async fn an_upload_stays_for_a_week_and_what_a_run_made_for_ever() {
     let (_, body) = declare(&host, &device, &declaration(b"result")).await;
     let to = body["uploadUrl"].as_str().unwrap();
     assert_eq!(upload(&host, to, b"result").await, StatusCode::NO_CONTENT);
-    // The device never sent the last one. The work counts, as in TypeScript.
+    // The device never sent the last one. The work counts, as in TypeScript, and the log says so.
     let refs = [&content[..], b"result", b"nobody has it"].map(reference);
     let done = json!({ "summary": "done", "sessionRef": "session-1", "artifactRefs": refs });
     let done = message(3, "task.complete", "task.1", done);
     assert_eq!(host.outcome_of(&device, done).await, "accepted -");
+    {
+        let failures = host.clock.failures.lock().unwrap();
+        let lost = BlobId::of(b"nobody has it").to_string();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("task.1") && failures[0].contains(&lost));
+    }
     host.advance(2 * WEEK);
     clean(&host.app, now()).await;
     let (owner, task) = (tenant("a"), support::run_id("task"));

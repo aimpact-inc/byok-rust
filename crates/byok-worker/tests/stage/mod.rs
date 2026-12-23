@@ -9,7 +9,7 @@
 pub mod model;
 
 use byok_runtime::testing::{Prompts, ScriptedRuntime};
-use byok_runtime::{Descriptor, Launch, Runtime};
+use byok_runtime::{Descriptor, Launch, Runtime, UserInput};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -75,6 +75,7 @@ impl Stage {
             tool_gate: None,
             file_scope: None,
             read_only: false,
+            images: false,
         }
     }
 
@@ -85,6 +86,18 @@ impl Stage {
             env.insert(name.into(), self.path("tmp").into());
         }
         env
+    }
+
+    /// An input with an image of `side` pixels.
+    pub fn picture(&self, text: &str, side: u32) -> UserInput {
+        let path = self.path("picture.png");
+        image::RgbImage::from_fn(side, side, |x, y| image::Rgb([x as u8, y as u8, 7]))
+            .save(&path)
+            .unwrap();
+        UserInput {
+            text: text.into(),
+            images: vec![path],
+        }
     }
 
     /// Called by the actor itself.
@@ -232,6 +245,7 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         tool_gate: true,
         provider_key: true,
+        images: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }

@@ -159,6 +159,9 @@ pub const REPORT_TOO_LONG: &str = "terminal_result_too_large";
 /// How the reason begins when a turn ends without the result that [`Work::result`] asks for.
 pub const RESULT_NOT_SUBMITTED: &str = "result_not_submitted";
 
+/// How many steps of its usage a report has room for.
+pub const MOST_USAGES: usize = 256;
+
 /// What the agent did for an execution until its report was fixed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
@@ -167,8 +170,16 @@ pub struct Turn {
     pub text: String,
     /// The part of it after the last tool call, which is the answer without the talk on the way.
     pub reply: String,
-    /// `None` when the runtime has reported nothing.
-    pub usage: Option<Usage>,
+    /// Each [`Event::Usage`] in its order, up to [`MOST_USAGES`].
+    pub usages: Vec<Usage>,
+    /// The last one of all, which the list may no longer hold.
+    pub last_usage: Option<Usage>,
+    /// The list has not all of them.
+    pub more_usages: bool,
+    /// See [`Descriptor::usage_per_request`].
+    pub usage_per_request: bool,
+    /// When the device began to start the agent.
+    pub began: Instant,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
     /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
@@ -178,7 +189,7 @@ pub struct Turn {
     pub document: Option<ResultDocument>,
 }
 
-/// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
+/// An [`Event::Usage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
@@ -187,24 +198,13 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
 }
 
-impl Usage {
-    fn plus(self, more: Self) -> Self {
-        let sum = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
-        Self {
-            input_tokens: sum(self.input_tokens, more.input_tokens),
-            output_tokens: sum(self.output_tokens, more.output_tokens),
-            cache_read_tokens: sum(self.cache_read_tokens, more.cache_read_tokens),
-            cache_write_tokens: sum(self.cache_write_tokens, more.cache_write_tokens),
-        }
-    }
-}
-
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
     /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
-    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`].
+    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`],
+    /// and `cancel_reason` that of the cancellation that fixed the report.
     ///
     /// A closed code without content always has bytes.
     fn encode(
@@ -213,6 +213,7 @@ pub trait Outbox: Send + Sync {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable>;
 
     /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
@@ -355,8 +356,17 @@ impl Executions {
     }
 
     /// Queued by its first poll, see [`Executions`].
-    pub async fn cancel(&self, attempt: &AttemptId) -> Result<(), Unacknowledged> {
-        self.message(attempt, Input::Cancel.into()).await
+    /// The report repeats the reason.
+    pub async fn cancel(
+        &self,
+        attempt: &AttemptId,
+        reason: Option<String>,
+    ) -> Result<(), Unacknowledged> {
+        let given = Given {
+            cancel_reason: reason,
+            ..Input::Cancel.into()
+        };
+        self.message(attempt, given).await
     }
 
     /// A steer that the runtime takes or refuses is acknowledged then, not at the end of the turn.
@@ -431,6 +441,8 @@ struct Given {
     work: Option<(Work, Duration)>,
     /// With an [`Input::Fail`] of the admission.
     refusal: Option<Refusal>,
+    /// With [`Input::Cancel`].
+    cancel_reason: Option<String>,
     /// Dropped when the message has to come again.
     acknowledge: Option<oneshot::Sender<()>>,
 }
@@ -443,6 +455,7 @@ impl From<Input> for Given {
             steer: None,
             work: None,
             refusal: None,
+            cancel_reason: None,
             acknowledge: None,
         }
     }
@@ -717,9 +730,11 @@ impl Task {
             mut steer,
             work,
             refusal,
+            cancel_reason,
             mut acknowledge,
         } = given;
-        let (decision, report) = self.decide(input, &content, refusal.as_ref());
+        let (decision, report) =
+            self.decide(input, &content, refusal.as_ref(), cancel_reason.as_deref());
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 self.persist(next, content, report).await;
@@ -864,6 +879,7 @@ impl Task {
         input: Input,
         content: &str,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
@@ -873,7 +889,7 @@ impl Task {
             Decision::Commit { next, .. } if !is_fixed && next.report().is_some() => {
                 let turn = turn.as_deref().map(lock);
                 let outbox = &self.at.shared.outbox;
-                let report = outbox.encode(next, offer, turn.as_deref(), refusal);
+                let report = outbox.encode(next, offer, turn.as_deref(), refusal, cancel_reason);
                 report.map(Some)
             }
             Decision::Commit { .. } | Decision::Keep { .. } | Decision::Refuse { .. } => Ok(None),
@@ -995,6 +1011,8 @@ async fn run_worker(
         result: _,
         tools: _,
     } = work;
+    let began = Instant::now();
+    let usage_per_request = runtime.descriptor().usage_per_request;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
@@ -1044,7 +1062,11 @@ async fn run_worker(
         session,
         text: String::new(),
         reply: String::new(),
-        usage: None,
+        usages: Vec::new(),
+        last_usage: None,
+        more_usages: false,
+        usage_per_request,
+        began,
         failure: None,
         memory_change: None,
         document: None,
@@ -1068,7 +1090,7 @@ async fn run_worker(
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
-    if let Err(error) = control.prompt(prompt).await {
+    if let Err(error) = control.prompt(prompt.into()).await {
         return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
     at.spawn(steer_in_order(at.clone(), control.clone(), steers));
@@ -1103,7 +1125,12 @@ async fn run_worker(
                     cache_write_tokens: *cache_write_tokens,
                 };
                 let mut turn = lock(&turn);
-                turn.usage = Some(turn.usage.map_or(more, |usage| usage.plus(more)));
+                turn.last_usage = Some(more);
+                if turn.usages.len() < MOST_USAGES {
+                    turn.usages.push(more);
+                } else {
+                    turn.more_usages = true;
+                }
             }
             Event::ToolStarted { .. } | Event::ToolEnded { .. } => lock(&turn).reply.clear(),
             Event::TurnEnded(_) => {}
@@ -1215,7 +1242,7 @@ async fn steer_in_order(
     mut steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
     while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
-        if let Err(error) = control.steer(text).await {
+        if let Err(error) = control.steer(text.into()).await {
             let cause = match error {
                 ControlError::Unsupported => NotSteered::Unsupported,
                 ControlError::TooLong => NotSteered::TooLong,

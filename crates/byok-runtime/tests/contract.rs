@@ -23,6 +23,7 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        images: false,
     }
 }
 
@@ -53,7 +54,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 10] = [
+    let cases: [(&str, Launch); 11] = [
         (
             "resume",
             Launch {
@@ -112,6 +113,13 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
                 ..launch()
             },
         ),
+        (
+            "images",
+            Launch {
+                images: true,
+                ..launch()
+            },
+        ),
     ];
     for (option, launch) in cases {
         let printed = format!("{launch:?}");
@@ -142,6 +150,7 @@ async fn a_file_scope_needs_a_tool_gate() {
     let runtime = ScriptedRuntime::new(Descriptor {
         tool_gate: true,
         file_scope: true,
+        usage_per_request: false,
         read_only: false,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
