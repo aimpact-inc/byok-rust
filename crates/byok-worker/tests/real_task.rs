@@ -655,8 +655,10 @@ async fn the_instructions_of_the_host_stay(rig: Rig) {
     device.until("the agent is at work", is_at_work).await;
     device.kill(running);
 
-    scene.submit_with("run-3", "[[say three]]", resumed()).await;
     let running = scene.start();
+    let killed = scene.outcome("run-2").await;
+    assert!(killed.contains("\"interrupted\""), "{killed}");
+    scene.submit_with("run-3", "[[say three]]", resumed()).await;
     scene.assert_completed("run-3").await;
     device.stop(running).await;
     let asked = asked();

@@ -49,9 +49,9 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 **Agent 的长期指令。** Host 用 `agent.home.projection` 把 Bot 的人设交给设备，`byok_device::profiles` 存进自己的数据库，每次开始和恢复会话都放进 `Launch::instructions`。文件不放在 home 里，所以 agent 改不到自己的指令；任务正在跑也能收下，下一个会话生效。
 
 - 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
-- 内容读不懂或者和哈希对不上，就不确认，游标停在那里。
+- 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
 - offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
-- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，不可重试。Codex 和 Claude Code 自己发现不了指令换过。
+- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，不可重试。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会被拒绝一次，Host 随后换新会话。
 
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 

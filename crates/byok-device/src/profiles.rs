@@ -3,9 +3,7 @@
 //!
 //! The Host sends them as `agent.home.projection` and gets its answer by a request of its own. Their
 //! place is a file of this device. The home has no copy, because an agent can write there.
-//!
-//! TypeScript writes them into the home as `AGENTS.md`, and so a projection waits there until the
-//! agent has stopped. Here it is taken at once, and holds for the next session.
+//! A projection is taken at once, also while the agent works, and holds for the next session.
 
 use crate::connection::Session;
 use crate::executions::{Declined, Refusal};
@@ -106,9 +104,7 @@ impl Profiles {
 
     /// Takes `agent.home.projection`. Returns when the projection is stored and the Host has the answer.
     ///
-    /// The answer to the same request is always the same. TypeScript says `idempotent` when an
-    /// `applied` was lost on its way back, the Host refuses that, and the projection stays in the
-    /// mailbox for ever.
+    /// The answer to the same request is always the same.
     pub async fn take(&self, push: HomeProjectionPush) -> Result<(), ProjectionError> {
         persona(&push)?;
         let outcome = {
@@ -159,9 +155,7 @@ impl Profiles {
 
     /// What an offer runs with, or why it cannot run. An agent that never got a projection has no
     /// instructions.
-    ///
-    /// TypeScript runs a fresh session with any projection, and leaves it to the Host to wait for the
-    /// answer. Here an agent never works with the instructions of another revision.
+    /// An agent never works with the instructions of another revision.
     pub(crate) async fn brief(&self, agent_ref: &AgentRef) -> Result<Brief<'_>, Declined> {
         let agent = agent(agent_ref.agent_id.as_str());
         let revision = agent_ref.profile_revision.as_str().to_owned();

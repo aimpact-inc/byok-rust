@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 /// A prompt of the agent that waits for the Host before it uses a tool.
@@ -382,7 +383,15 @@ impl Receipts for Host {
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
+    exchange: AbortHandle,
     _place: TempDir,
+}
+
+/// Its files are closed too. A test can have many devices, and macOS allows few open files.
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.exchange.abort();
+    }
 }
 
 impl Device {
@@ -435,9 +444,10 @@ impl Device {
         );
         let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
         let transport = host.clone();
-        tokio::spawn(async move { connection.run(&*transport, tasks).await });
+        let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
             host,
+            exchange: exchange.abort_handle(),
             _place: place,
         }
     }
