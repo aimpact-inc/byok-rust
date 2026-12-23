@@ -6,8 +6,8 @@
 
 use super::thread::New;
 use super::{
-    Authority, Bot, Decision, Lane, Limits, Refusal, Reply, Root, Row, Source, Standing, Status,
-    Thread, Turn, commit,
+    Authority, Bot, Decision, Lane, Limits, Refusal, Reply, Root, Row, Source, Status, Thread,
+    Turn, commit,
 };
 use crate::{BotId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,15 @@ pub struct Reports {
     pub turns: Vec<TurnId>,
     /// The lowest of the turns.
     pub authority: Authority,
-    pub due_at: u64,
+    /// When the first of them ended.
+    pub since: u64,
+}
+
+impl Reports {
+    /// When the main thread gets a turn.
+    pub fn due_at(&self) -> u64 {
+        self.since.saturating_add(REPORT_MS)
+    }
 }
 
 impl Thread {
@@ -46,11 +54,14 @@ impl Thread {
 
 impl Root {
     pub(super) fn note(&mut self, bot: &Bot, turn: &Turn, now: u64) {
+        // What came before a stop of the Bot does not go on by itself.
+        self.reports
+            .take_if(|reports| bot.has_stopped_since(reports.since));
         let reports = self.reports.get_or_insert_with(|| Reports {
             bot: bot.id().clone(),
             turns: Vec::new(),
             authority: turn.authority,
-            due_at: now.saturating_add(REPORT_MS),
+            since: now,
         });
         reports.turns.push(turn.id.clone());
         reports.authority = reports.authority.min(turn.authority);
@@ -72,19 +83,22 @@ pub(super) fn report(
     if !main.is_main() || reports.bot != *bot.id() {
         return Err(Refusal::WrongRow);
     }
-    if now < reports.due_at {
+    if now < reports.due_at() {
         return Err(Refusal::NotDue);
     }
     let mut root = root.clone();
     root.reports = None;
-    if bot.standing() == Standing::Archived {
+    // The threads still show what they did.
+    if bot.has_stopped_since(reports.since) {
         return Ok(commit(vec![Row::Root(root)], Reply::Done));
     }
-    bot.takes_work()?;
     if root.exhausted(limits, now) {
         return Err(Refusal::BudgetExhausted);
     }
-    let waits = |id: &&TurnId| main.queue().iter().any(|queued| queued.turn == **id);
+    let waits = |id: &&TurnId| {
+        let mut queue = main.queue().iter();
+        queue.any(|queued| queued.turn == **id && !bot.has_stopped_since(queued.since))
+    };
     if let Some(id) = root.told_in.as_ref().filter(waits) {
         let mut turn = waiting.ok_or(Refusal::WrongRow)?.clone();
         turn.is(id)?;

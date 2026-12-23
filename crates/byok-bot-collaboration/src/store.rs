@@ -515,8 +515,8 @@ impl Bots {
             .await
     }
 
-    /// Looks at a root again at `until`, because its Bot is suspended, its budget is used up or the
-    /// queue of the main thread is full. The next change of the root, for example new limits, makes
+    /// Looks at a root again at `until`, because its budget is used up or the queue of the main
+    /// thread is full. The next change of the root, for example new limits, makes
     /// it due again.
     pub async fn postpone_reports(
         &self,

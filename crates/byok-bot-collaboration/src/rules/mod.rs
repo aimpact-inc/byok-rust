@@ -117,7 +117,7 @@ pub enum Command<'a> {
         /// from outside.
         authority: Authority,
     },
-    /// Tells the main thread what other threads did for this root, at [`Reports::due_at`]. A turn
+    /// Tells the main thread what other threads did for this root, from [`Reports::due_at`] on. A turn
     /// that waits to tell about the same root takes the news too.
     Report {
         bot: &'a Bot,
@@ -130,7 +130,8 @@ pub enum Command<'a> {
         limits: &'a Limits,
     },
     /// Ends what no device works on, after the Bot stopped: the turns that wait, and a run that
-    /// its device has not taken. The Host asks once for each thread of [`Effect::WithdrawWork`].
+    /// its device has not taken. The Host asks once for each thread of [`Effect::WithdrawWork`]. A
+    /// Bot that already works again keeps only what came after the stop.
     Withdraw {
         bot: &'a Bot,
         thread: &'a Thread,
@@ -492,6 +493,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 main: thread.id.clone(),
                 standing: Standing::Active,
                 mode: Mode::Auto,
+                stopped_at: None,
             };
             Ok(commit(vec![Row::Bot(bot), Row::Thread(thread)], reply))
         }
@@ -506,6 +508,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             next.standing = standing;
             let bot = next.id.clone();
             let stops = next.takes_work().is_err();
+            if stops {
+                next.stopped_at = Some(now);
+            }
             Ok(Decision::Commit {
                 rows: vec![Row::Bot(next)],
                 effects: stops
@@ -555,7 +560,12 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             bot.takes_work()?;
             let mut next = thread.clone();
             next.unshelve()?;
-            if let (Some(coalesce), Some(id)) = (coalesce, thread.joinable(now)) {
+            let old = |id: &&TurnId| {
+                let mut queue = thread.queue().iter();
+                queue.any(|it| it.turn == **id && bot.has_stopped_since(it.since))
+            };
+            let waiting = thread.joinable(now).filter(|id| !old(id));
+            if let (Some(coalesce), Some(id)) = (coalesce, waiting) {
                 let turn = joinable.ok_or(Refusal::WrongRow)?;
                 turn.is(id)?;
                 if let Some(joined) = turn.join(&sender, &message, coalesce) {
@@ -613,10 +623,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
         }
         Command::Withdraw { bot, thread } => {
             thread.belongs_to(&bot.id)?;
-            if bot.takes_work().is_ok() {
-                return Ok(Decision::Unchanged(Reply::Done));
-            }
-            Ok(withdraw(thread.clone(), now))
+            Ok(withdraw(bot, thread.clone(), now))
         }
         Command::Start {
             bot,
@@ -643,8 +650,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let head = head.ok_or(Refusal::NothingToStart)?;
             root.is(&head.root)?;
             let mut next = thread.clone();
-            if bot.takes_work().is_err() {
-                return Ok(withdraw(next, now));
+            if bot.has_stopped_since(head.since) {
+                return Ok(withdraw(bot, next, now));
             }
             let main = thread.is_main();
             let full = room.full(main);
@@ -750,6 +757,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
         Command::Revoke { rule, by } => Ok(commit_or_nothing(rule.revoke(&by, now)?)),
         Command::CancelTurn { thread, turn } => {
             let mut next = thread.clone();
+            // The turn can end while the owner stops it. Then its continuation is what he means.
+            let ended = thread.last().filter(|last| last.turn == turn);
+            let turn = ended.and_then(|last| last.next.clone()).unwrap_or(turn);
             let mut rows: Vec<Row> = next.cancel_queued(&turn, now).into_iter().collect();
             let effects: Vec<Effect> = next.cancel_running(&turn).into_iter().collect();
             if rows.is_empty() && effects.is_empty() {
@@ -857,8 +867,8 @@ fn new_root(
     Ok(commit(rows, Reply::Turn(id)))
 }
 
-fn withdraw(mut thread: Thread, now: u64) -> Decision {
-    let (mut rows, effects) = thread.withdraw(now);
+fn withdraw(bot: &Bot, mut thread: Thread, now: u64) -> Decision {
+    let (mut rows, effects) = thread.withdraw(bot, now);
     if rows.is_empty() && effects.is_empty() {
         return Decision::Unchanged(Reply::Done);
     }
@@ -899,7 +909,7 @@ fn end(
             } else {
                 Outcome::Failed(Failure::Declined)
             };
-            if asking.bot.takes_work().is_ok()
+            if !asking.bot.has_stopped_since(running.since)
                 && let Some(restarted) = thread.restart(retry, now)
             {
                 effects.extend(restarted);
@@ -927,12 +937,23 @@ fn end(
         Outcome::Succeeded { asks, deeds, .. } => (std::mem::take(asks), std::mem::take(deeds)),
         Outcome::Failed(_) | Outcome::Cancelled => (Vec::new(), Vec::new()),
     };
+    let stopped = asking.stopped(&thread) == Some(WhyNot::BotStopped);
     let (asked, mut refused) = asking.open(&mut thread, asks, now);
     let (done, not_done) = asking.carry_out(&mut thread, &mut settled, deeds, now);
     refused.extend(not_done);
+    let next = done.iter().find_map(|row| {
+        if let Row::Turn(turn) = row
+            && turn.thread == thread.id
+        {
+            Some(turn.id.clone())
+        } else {
+            None
+        }
+    });
     let (mut rows, more) = thread.end(outcome, refused, session, memory_changed, now);
+    thread.goes_on_in(next);
     effects.extend(more);
-    if thread.has_news() && asking.bot.standing() != Standing::Archived {
+    if thread.has_news() && !stopped {
         settled.note(asking.bot, asking.turn, now);
     }
     rows.extend(asked);

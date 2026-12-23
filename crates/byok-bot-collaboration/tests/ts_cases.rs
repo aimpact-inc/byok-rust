@@ -2600,7 +2600,7 @@ fn told_root(state: &Value, id: &str) -> (Root, Option<Turn>) {
         row["reports"] = json!({ "bot": "bot",
             "turns": news.waits.iter().map(|row| &row["turnId"]).collect::<Vec<_>>(),
             "authority": news.waits.iter().map(authority).min(),
-            "due_at": number(&first["createdAt"]) + REPORT_MS });
+            "since": number(&first["createdAt"]) });
     }
     let turn = news.told_in.map(|(id, turn)| {
         let of = each(&state["reports"]).filter(|row| row["consumedBy"] == id);
@@ -2737,8 +2737,7 @@ fn tell(case: &Value) -> (String, String) {
 fn told(case: &Value, main: &Thread) -> (String, String) {
     let turn = &case["args"];
     let mut root = serde_json::to_value(root(&Value::Null, text(&turn["root"]))).unwrap();
-    root["reports"] =
-        json!({ "bot": "bot", "turns": ["ended"], "authority": "owner", "due_at": 0 });
+    root["reports"] = json!({ "bot": "bot", "turns": ["ended"], "authority": "owner", "since": 0 });
     let command = Command::Report {
         bot: &bot(Standing::Active),
         main,
@@ -2747,7 +2746,7 @@ fn told(case: &Value, main: &Thread) -> (String, String) {
         new: turn_id(text(&turn["id"])),
         limits: &Limits::DEFAULT,
     };
-    let new = apply(decide(command, 0).unwrap()).turn.unwrap();
+    let new = apply(decide(command, REPORT_MS).unwrap()).turn.unwrap();
     let added = &case["after"]["turns"][new.id.as_str()];
     (
         format!("{} {}", added["ordinal"], text(&added["root"])),

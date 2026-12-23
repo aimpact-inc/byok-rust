@@ -184,8 +184,8 @@ impl Doing<'_> {
         let Asking {
             bot, turn, reach, ..
         } = self.asking;
-        if bot.takes_work().is_err() {
-            return Err(WhyNot::BotStopped);
+        if let Some(why) = self.asking.stopped(own) {
+            return Err(why);
         }
         if !own.is_open() {
             return Err(WhyNot::ThreadClosed);
