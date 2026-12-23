@@ -28,7 +28,11 @@ pub struct Thread {
     /// Turns that were ever queued here. Retention removes turns, so they cannot be counted.
     turns: u64,
     /// The key of the model that the thread works with. The first run sets it when it is absent.
+    /// The main thread has none: it uses the model that the owner chose for coordinating.
     provider: Option<String>,
+    /// The account of the last run. The Host stays with it while it can take work, because another
+    /// one cannot continue the session or use the cache of the vendor.
+    account: Option<Account>,
     pub(super) state: State,
     running: Option<Running>,
     last: Option<Last>,
@@ -118,12 +122,20 @@ pub struct Running {
 pub struct Setup {
     pub provider: String,
     pub runtime: String,
-    /// Absent for the default sign-in of the runtime.
-    pub account: Option<String>,
+    pub account: Account,
     /// Digest of everything that stands before the first message: the persona, the standing
     /// instructions, the tools with their schemas, and options that a vendor's cache depends on.
     /// What changes from turn to turn has no place there. It goes into the new message.
     pub opening: String,
+}
+
+/// Which sign-in of the runtime pays.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Account {
+    /// The one that the runtime uses by itself.
+    Default,
+    Named(String),
 }
 
 /// How a run gets its session.
@@ -312,6 +324,7 @@ impl Thread {
             created_at: now,
             turns: 0,
             provider,
+            account: None,
             state: State::Open(Open {
                 queue: Vec::new(),
                 session: SessionSlot::None { reset: None },
@@ -341,6 +354,10 @@ impl Thread {
 
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        self.account.as_ref()
     }
 
     pub fn created_at(&self) -> u64 {
@@ -453,7 +470,17 @@ impl Thread {
         self.is_main() && self.last.as_ref().is_some_and(Last::is_unseen_result)
     }
 
-    /// When the thread closes by itself. Without live facts it is the earliest possible time.
+    /// When the thread can close by itself, whatever the live facts are. A store finds idle
+    /// threads by this time and then asks [`Self::closes_at`].
+    pub fn may_close_at(&self) -> Option<u64> {
+        // A quota that is available again ends the need of a thread that failed for it.
+        self.closes_at(&Live {
+            quota: QuotaNow::Available,
+            ..Live::default()
+        })
+    }
+
+    /// When the thread closes by itself.
     pub fn closes_at(&self, live: &Live) -> Option<u64> {
         let State::Open(open) = &self.state else {
             return None;
@@ -582,6 +609,18 @@ impl Thread {
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
 
+    /// Ends everything that no device works on, because the Bot stopped.
+    pub(super) fn withdraw(&mut self, now: u64) -> (Vec<Row>, Vec<Effect>) {
+        let ended = self.drain(now).unwrap_or_default();
+        let offered = self
+            .running
+            .as_ref()
+            .filter(|running| running.claimed_at.is_none())
+            .map(|running| running.turn.clone());
+        let cancelled = offered.and_then(|turn| self.cancel_running(&turn));
+        (ended, cancelled.into_iter().collect())
+    }
+
     /// Asks the Host to stop the running turn. `None` when it does not run or the Host knows.
     pub(super) fn cancel_running(&mut self, turn: &TurnId) -> Option<Effect> {
         let running = self.running.as_mut()?;
@@ -648,6 +687,7 @@ impl Thread {
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
         let keeps_session = self.keeps_session();
+        let is_main = self.is_main();
         let open = self.open()?;
         if open.queue.is_empty() {
             return Err(Refusal::NothingToStart);
@@ -680,7 +720,10 @@ impl Thread {
         if keeps_session {
             open.session = SessionSlot::Lent;
         }
-        self.provider.get_or_insert_with(|| setup.provider.clone());
+        if !is_main {
+            self.provider.get_or_insert_with(|| setup.provider.clone());
+        }
+        self.account = Some(setup.account.clone());
         effects.push(Effect::StartRun {
             run: run.clone(),
             turn: next.turn.clone(),
@@ -751,16 +794,17 @@ impl Thread {
     pub(super) fn end(
         &mut self,
         outcome: Outcome,
+        session: Option<String>,
         memory_changed: Vec<String>,
         now: u64,
     ) -> (Vec<Row>, Vec<Effect>) {
         let Some(running) = self.running.take() else {
             return (Vec::new(), Vec::new());
         };
-        let (ending, session) = match outcome {
-            Outcome::Succeeded { note, session } => (Ending::Succeeded { note }, session),
-            Outcome::Failed(failure) => (Ending::Failed { failure }, None),
-            Outcome::Cancelled => (Ending::Cancelled, None),
+        let ending = match outcome {
+            Outcome::Succeeded { note } => Ending::Succeeded { note },
+            Outcome::Failed(failure) => Ending::Failed { failure },
+            Outcome::Cancelled => Ending::Cancelled,
         };
         let mut effects = Vec::new();
         let release = |session| Effect::Release {
@@ -771,11 +815,14 @@ impl Thread {
             Plan::Fresh { reset } => (reset, None),
             Plan::Resume { session } => (None, Some(session)),
         };
-        let replaced = session.is_some() && session != resumed;
-        let held = session.or_else(|| resumed.clone());
-        if replaced && let Some(session) = resumed {
-            effects.push(release(session));
-        }
+        // Only a turn that succeeded leaves a session that the next one can continue. After any
+        // other end the thread keeps what it had before.
+        let succeeded = matches!(ending, Ending::Succeeded { .. });
+        let (held, dropped) = match (session, resumed) {
+            (Some(new), old) if succeeded => (Some(new), old),
+            (new, old) => (old, new),
+        };
+        effects.extend(dropped.filter(|it| Some(it) != held.as_ref()).map(release));
         match &mut self.state {
             State::Open(open) if open.session == SessionSlot::Lent => {
                 open.session = match held {

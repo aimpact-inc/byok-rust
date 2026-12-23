@@ -204,7 +204,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     }));
     let setup = &row["session"]["provider"];
     let setup = json!({ "provider": if setup.is_null() { &row["provider"] } else { setup },
-        "runtime": "runtime", "account": null, "opening": "1" });
+        "runtime": "runtime", "account": "default", "opening": "1" });
     let session = &row["session"]["sessionRef"];
     let running = running.first().map(|turn| {
         let mut setup = setup.clone();
@@ -273,12 +273,15 @@ fn ended(turn: &Value, viewed: u64) -> Value {
 fn ending(turn: &Value) -> Ending {
     let string = |value: &Value| value.as_str().map(str::to_owned);
     let failure = &turn["failure"];
-    let cancelled = matches!(turn["cancelReason"].as_str(), None | Some("cancelled"));
+    let late = turn["cancelReason"] == "expired";
     match text(&turn["conclusion"]) {
         "succeeded" => Ending::Succeeded {
             note: string(&turn["statusNote"]),
         },
-        "cancelled" if cancelled => Ending::Cancelled,
+        "cancelled" if !late => Ending::Cancelled,
+        "cancelled" | "expired" => Ending::Failed {
+            failure: Failure::Expired,
+        },
         "failed" if failure["class"] == "quota" => Ending::Failed {
             failure: Failure::Quota(Quota {
                 resets_at: string(&failure["resetsAt"]),
@@ -291,9 +294,10 @@ fn ending(turn: &Value) -> Ending {
                 reason: string(&failure["reason"]),
             },
         },
-        _ => Ending::Failed {
-            failure: Failure::NotRun,
+        "failed" => Ending::Failed {
+            failure: Failure::NoResult,
         },
+        other => panic!("{other}"),
     }
 }
 
@@ -378,7 +382,10 @@ fn refused(refusal: Refusal) -> String {
 fn released(effects: &[Effect]) -> Vec<&str> {
     let released = effects.iter().filter_map(|effect| match effect {
         Effect::Release { session, .. } => Some(session.as_str()),
-        Effect::StartRun { .. } | Effect::CancelRun { .. } | Effect::RetryBlocked { .. } => None,
+        Effect::StartRun { .. }
+        | Effect::CancelRun { .. }
+        | Effect::WithdrawWork { .. }
+        | Effect::RetryBlocked { .. } => None,
     });
     released.collect()
 }
@@ -700,10 +707,8 @@ fn late_session(case: &Value) -> (String, String) {
         device: &slots(&["t"])[1],
         run: run.run.clone(),
         report: Report::Ended {
-            outcome: Outcome::Succeeded {
-                note: None,
-                session: session.as_str().map(str::to_owned),
-            },
+            outcome: Outcome::Succeeded { note: None },
+            session: session.as_str().map(str::to_owned),
             used: None,
             memory_changed: Vec::new(),
         },
@@ -838,6 +843,7 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
             run: row.running().unwrap().run.clone(),
             report: Report::Ended {
                 outcome,
+                session: None,
                 used: None,
                 memory_changed: Vec::new(),
             },
@@ -867,7 +873,10 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
 fn slots(device: &[&str]) -> [Slots; 2] {
     let installation = InstallationId::new("device").unwrap();
     let mut row = serde_json::to_value(Slots::new(SlotsOf::Device(installation))).unwrap();
-    row["threads"] = json!(device);
+    row["holders"] = device
+        .iter()
+        .map(|id| json!({ "by": "thread", "id": id }))
+        .collect();
     let workers = Slots::new(SlotsOf::Bot(bot(Standing::Active).id().clone()));
     [workers, serde_json::from_value(row).unwrap()]
 }
@@ -882,16 +891,20 @@ fn start<'a>(
         bot,
         thread,
         root,
+        turn: thread.next().unwrap().turn.clone(),
         run: RunId::new("run").unwrap(),
         setup: Setup {
             provider: "provider".into(),
             runtime: "runtime".into(),
-            account: None,
+            account: Account::Default,
             opening: "1".into(),
         },
-        workers: &slots[0],
-        device: &slots[1],
-        device_limit: 16,
+        room: Room {
+            workers: &slots[0],
+            device: &slots[1],
+            device_limit: 16,
+            home_taken: false,
+        },
         limits: &Limits::DEFAULT,
     }
 }
@@ -978,8 +991,13 @@ fn slot(case: &Value) -> Result<(String, String), &'static str> {
         None => case["result"].to_string(),
     };
     let main = intent["main"] == true;
-    let full = full(main, &workers, &device, limit as usize);
-    Ok((ts, full.is_none().to_string()))
+    let room = Room {
+        workers: &workers,
+        device: &device,
+        device_limit: limit as usize,
+        home_taken: false,
+    };
+    Ok((ts, room.full(main).is_none().to_string()))
 }
 
 // Coalescing.
@@ -1062,7 +1080,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     let queue = row["state"]["queue"].as_array_mut().unwrap();
     queue.retain(|queued| !queued["joins_until"].is_null());
     row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0, "claimed_at": 0,
-        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1" },
+        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": "default", "opening": "1" },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false });
     let row: Thread = serde_json::from_value(row).unwrap();
     if busy {
@@ -1077,6 +1095,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
         run: RunId::new("busy").unwrap(),
         report: Report::Ended {
             outcome: Outcome::Cancelled,
+            session: None,
             used: None,
             memory_changed: Vec::new(),
         },
@@ -1342,6 +1361,7 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
                 run: RunId::new(run).unwrap(),
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
+                    session: None,
                     used,
                     memory_changed: Vec::new(),
                 },
