@@ -1,0 +1,136 @@
+//! The headless device: it puts the parts of `byok-device` together and has no rules of its own.
+//!
+//! No output holds a key, a pairing code or a token. A code never comes from the arguments, because
+//! every user of the machine can read those.
+
+mod failure;
+pub mod keys;
+mod pairing;
+
+use byok_device::identity::Secrets;
+use byok_platform::key_store::KeyStoreError;
+use clap::error::ErrorKind;
+use clap::{Args, Parser, Subcommand};
+use failure::{EXIT_CODES, Exit, Failure};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// In the home directory of the user. The TypeScript SDK uses `.byok`, and the two share nothing.
+const DEFAULT_ROOT: &str = ".byok-device";
+
+/// Runs agents on this machine for a Host.
+#[derive(Debug, Parser)]
+#[command(name = "byok", version, after_help = EXIT_CODES)]
+struct Command {
+    #[command(flatten)]
+    place: Place,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Debug, Args)]
+struct Place {
+    /// The directory of the device, without a symbolic link in its path. The default is
+    /// .byok-device in your home directory. Every pairing needs its own
+    #[arg(long, global = true, value_name = "DIRECTORY")]
+    root: Option<PathBuf>,
+    /// Keeps the keys in this file instead of the key store of the desktop. The path is absolute,
+    /// and only you may read the directory. Whoever reads the disk or a backup of it gets the keys
+    #[arg(long, global = true, value_name = "FILE", hide = !cfg!(target_os = "linux"))]
+    key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Pairs this device with a Host. Asks for the pairing code, or reads it from the standard input
+    Pair(pairing::Pair),
+    /// Shows the pairing that this device has. Does not ask the Host
+    Status,
+    /// Forgets the pairing and its key. Does not tell the Host
+    Unpair,
+}
+
+/// How to get at the secrets, with the file that the operator named.
+pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>;
+
+/// The whole program. Call it before the process has a second thread, see
+/// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
+pub fn run(open_keys: OpenKeys) -> ExitCode {
+    let command = match Command::try_parse() {
+        Ok(command) => command,
+        Err(error) => return usage(&error),
+    };
+    match act(command, open_keys) {
+        Ok(text) => {
+            // Nobody may be reading any more, and the exit code says enough.
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(Failure { exit, text }) => {
+            let _ = writeln!(std::io::stderr(), "byok: {text}.");
+            exit.into()
+        }
+    }
+}
+
+fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
+    let Place { root, key_file } = command.place;
+    let root = match root {
+        Some(root) => std::path::absolute(root)
+            .map_err(|error| Failure::new(Exit::Usage, format!("--root: {error}")))?,
+        None => default_root()?,
+    };
+    let secrets = open_keys(key_file.as_deref()).map_err(|error| {
+        let needs_file = cfg!(target_os = "linux")
+            && key_file.is_none()
+            && matches!(error, KeyStoreError::Unavailable(_));
+        let failure = Failure::from(error);
+        if needs_file {
+            failure.hint("On a machine without a desktop, name a file for the keys with --key-file")
+        } else {
+            failure
+        }
+    })?;
+    match command.action {
+        Action::Pair(options) => pairing::pair(options, &root, secrets),
+        Action::Status => pairing::status(&root, &*secrets),
+        Action::Unpair => pairing::unpair(&root, &*secrets),
+    }
+}
+
+fn default_root() -> Result<PathBuf, Failure> {
+    // The system may name the home directory through a link.
+    let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+    let home = home.ok_or_else(|| {
+        let why = "there is no home directory, so name a directory with --root";
+        Failure::new(Exit::Usage, why)
+    })?;
+    Ok(home.join(DEFAULT_ROOT))
+}
+
+/// `clap` quotes an argument that it does not expect, and that may be a pairing code. So only the
+/// kinds that quote nothing are shown as they are.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn usage(error: &clap::Error) -> ExitCode {
+    match error.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        ErrorKind::MissingRequiredArgument
+        | ErrorKind::MissingSubcommand
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            let _ = error.print();
+        }
+        kind => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "byok: {}. See `byok --help`. A pairing code is no argument: every user of this \
+                 machine could read it. `byok pair` asks for it.",
+                kind.as_str().unwrap_or("wrong arguments"),
+            );
+        }
+    }
+    Exit::Usage.into()
+}

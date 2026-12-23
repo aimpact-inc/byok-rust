@@ -16,9 +16,42 @@ const commands = {
   url: () => url,
   code: async () => (await server.pairing.createPairingCode({ productId })).code,
   devices: async () => (await server.machines.list()).map((machine) => machine.deviceId),
+  harnesses: async () =>
+    (await server.machines.list()).flatMap((machine) => (machine.harnesses ?? []).map(({ id }) => id)),
   revoke: async (deviceId) => {
     await server.devices.revoke(deviceId);
     return true;
+  },
+  // A task for the device, with the id `task-1`.
+  submit: async (deviceId) => {
+    await server.executions.submit({
+      taskId: 'task-1',
+      deviceId,
+      payload: {
+        instruction: 'hello',
+        agentRef: { agentId: 'agent', profileRevision: '1' },
+        session: { mode: 'fresh' },
+        target: { lane: 'harness', harnessId: 'pi', selection: { mode: 'device-default' } },
+        egressPolicy: {
+          policyRevision: 'default-v1',
+          activity: { delivery: 'latest-value', maxCoalesceMs: 250, maxEventBytes: 262144 },
+          reliable: {
+            maxPendingEventsPerAgent: 256,
+            maxPendingBytesPerAgent: 4194304,
+            maxPendingBytesPerTenant: 16777216,
+          },
+          transfers: { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' },
+        },
+        terminalProjection: { mode: 'none' },
+      },
+    });
+    return true;
+  },
+  // The last message of the device about the task, and what the Host shows of its progress.
+  ended: async () => {
+    const terminal = await server.tasks.deviceTerminal('task-1');
+    const timeline = await server.tasks.timeline('task-1');
+    return [terminal?.envelope ?? null, timeline?.items ?? null];
   },
 };
 
