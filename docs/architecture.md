@@ -94,6 +94,23 @@ stateDiagram-v2
 
 Installation 被吊销时，还没结束的 Attempt 直接进入 `Settled`。
 
+## HTTP 应用
+
+`byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。TLS、限速和请求超时由它前面的服务器负责。
+
+| 路径 | 谁调用 | 凭证 |
+| --- | --- | --- |
+| `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
+| `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
+| `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
+
+- 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
+- 别的租户的任务和不存在的任务得到同一个应答。
+- 配对码和 token 在库里只有 SHA-256。
+- 吊销立即生效，等待中的 poll 也会结束。先删除凭证，再关闭没结束的 Attempt，最后删除登记行。中途失败的，启动时由 `finish_revocations` 做完。
+- 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
+
 ## 扩展
 
 第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。用户和第三方用进程外的 MCP server 加一份声明。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
