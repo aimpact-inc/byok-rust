@@ -1068,7 +1068,7 @@ async fn run_worker(
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
-    if let Err(error) = control.prompt(prompt).await {
+    if let Err(error) = control.prompt(prompt.into()).await {
         return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
     at.spawn(steer_in_order(at.clone(), control.clone(), steers));
@@ -1215,7 +1215,7 @@ async fn steer_in_order(
     mut steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
     while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
-        if let Err(error) = control.steer(text).await {
+        if let Err(error) = control.steer(text.into()).await {
             let cause = match error {
                 ControlError::Unsupported => NotSteered::Unsupported,
                 ControlError::TooLong => NotSteered::TooLong,

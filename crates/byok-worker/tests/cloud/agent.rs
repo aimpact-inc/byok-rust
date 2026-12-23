@@ -6,7 +6,7 @@ use byok_kernel::Executor;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolText, TurnEnd,
+    Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
 };
 use byok_worker::Driver;
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ impl Control for Play {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         let events = self.events.lock().unwrap().clone();
         let events = events.ok_or(ControlError::Closed)?;
         let (turn, words) = mpsc::channel(4);
@@ -102,7 +102,7 @@ impl Control for Play {
         Ok(())
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
+    async fn steer(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         self.tell(Word::Steer(text)).await
     }
 

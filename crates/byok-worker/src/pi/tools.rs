@@ -1,7 +1,7 @@
 //! The tools that pi gets: those of [`crate::tools`], and those of the MCP servers of the Host, over
 //! HTTP.
 
-use crate::tools::{Answer, Definition, Tools, definitions};
+use crate::tools::{Answer, Definition, Image, Tools, definitions};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use byok_runtime::McpServer;
@@ -78,12 +78,17 @@ impl PiTools {
     }
 }
 
+impl Image {
+    /// In the form of MCP, which is also that of pi.
+    pub(super) fn content(&self) -> Value {
+        json!({"type": "image", "mimeType": self.mime_type, "data": BASE64.encode(&self.bytes)})
+    }
+}
+
 /// In the form of MCP, which is also that of pi.
 fn result(answer: Answer) -> Value {
     let mut content = vec![json!({"type": "text", "text": answer.text})];
-    content.extend(answer.image.map(|image| {
-        json!({"type": "image", "mimeType": image.mime_type, "data": BASE64.encode(image.bytes)})
-    }));
+    content.extend(answer.image.as_ref().map(Image::content));
     json!({"content": content, "isError": answer.failed})
 }
 

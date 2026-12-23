@@ -20,7 +20,7 @@ use byok_kernel::{AgentId, AttemptId, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, TurnEnd,
+    SessionRef, StillRunning, TurnEnd, UserInput,
 };
 use byok_store::SqliteJournal;
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
@@ -94,9 +94,9 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, prompt: UserInput) -> Result<(), ControlError> {
         let events = self.events.lock().unwrap().clone().unwrap();
-        let input: Value = serde_json::from_str(&text).unwrap();
+        let input: Value = serde_json::from_str(&prompt.text).unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let server = self.server.clone();
         let call = async move |input: Value| {
@@ -119,7 +119,7 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _: String) -> Result<(), ControlError> {
+    async fn steer(&self, _: UserInput) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
 

@@ -17,7 +17,8 @@ use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+    Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -106,7 +107,7 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
         let mut events = self.agent.events.clone();
         if text == WAIT {
@@ -151,7 +152,7 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
         Ok(())
     }
 
