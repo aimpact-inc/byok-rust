@@ -129,7 +129,14 @@ async fn handle(app: &App, request: http::Request<String>) -> (http::Response<Re
     }
 }
 
-async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Turns, hello: Hello) {
+pub async fn serve(
+    listener: TcpListener,
+    app: App,
+    log: Log,
+    lost: Lost,
+    turns: Turns,
+    hello: Hello,
+) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let (app, log, lost, turns) = (app.clone(), log.clone(), lost.clone(), turns.clone());

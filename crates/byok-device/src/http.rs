@@ -22,12 +22,16 @@ pub enum HttpError {
 }
 
 /// A POST with a JSON body, or a GET without one.
+///
+/// An address that the Host gives for a content is no part of this. See [`Client::download`].
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// From the root of the origin, with the query string when there is one.
     pub path: &'a str,
     pub token: Option<&'a SecretText>,
     pub body: Option<&'a str>,
+    /// The Host does the same thing once, however often it is asked with one key.
+    pub idempotency_key: Option<&'a str>,
     /// From the name lookup to the last byte of the answer.
     pub deadline: Duration,
     pub max_answer_bytes: usize,
@@ -120,17 +124,38 @@ impl Client {
         deadline: Duration,
         max_answer_bytes: usize,
     ) -> Result<Answer<Vec<u8>>, HttpError> {
-        let refused = HttpError::ServerUrl("of a content must be of the server or use https");
-        let url = self.origin.join(address.expose()).ok();
-        // The content must not cross a network in the clear, and no other service of this machine
-        // is for the Host.
-        let allowed = |url: &Url| url.origin() == self.origin.origin() || url.scheme() == "https";
-        let url = url.filter(allowed).ok_or(refused)?;
+        let url = self.address(address)?;
         let conversation = async {
             let response = self.client.get(url).send().await.map_err(network)?;
             read(response, max_answer_bytes, Ok).await
         };
         within(deadline, conversation).await
+    }
+
+    /// Writes to such an address. The answer is only its status.
+    pub async fn upload(
+        &self,
+        address: &SecretText,
+        content_type: &str,
+        content: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<u16, HttpError> {
+        let request = self.client.put(self.address(address)?);
+        let request = request.header("content-type", content_type).body(content);
+        let conversation = async {
+            let response = request.send().await.map_err(network)?;
+            Ok(response.status().as_u16())
+        };
+        within(deadline, conversation).await
+    }
+
+    fn address(&self, address: &SecretText) -> Result<Url, HttpError> {
+        let url = self.origin.join(address.expose()).ok();
+        // The content must not cross a network in the clear, and no other service of this machine
+        // is for the Host.
+        let allowed = |url: &Url| url.origin() == self.origin.origin() || url.scheme() == "https";
+        let refused = "of a content must be of the server or use https";
+        url.filter(allowed).ok_or(HttpError::ServerUrl(refused))
     }
 
     async fn start(&self, request: &Request<'_>) -> reqwest::Result<Response> {
@@ -151,6 +176,9 @@ impl Client {
         };
         if let Some(token) = request.token {
             builder = builder.bearer_auth(token.expose());
+        }
+        if let Some(key) = request.idempotency_key {
+            builder = builder.header("idempotency-key", key);
         }
         builder.send().await
     }
