@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{RunId, ThreadId, TurnId};
-use byok_kernel::InstallationId;
+use byok_bot_collaboration::{ThreadId, TurnId};
+use byok_kernel::{InstallationId, RunId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -214,12 +214,14 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
             session => json!({ "plan": "resume", "session": session }),
         };
         json!({ "turn": turn["id"], "root": turn["root"], "run": turn["id"], "since": 0,
-            "device": "device", "setup": setup, "session": plan, "cancelling": false })
+            "claimed_at": 0, "device": "device", "setup": setup, "session": plan, "cancelling": false })
     });
     let slot = match (&running, session) {
         (Some(_), _) if row["reopened"] != true => json!({ "held": "lent" }),
         (_, Value::Null) => json!({ "held": "none", "reset": null }),
-        (_, session) => json!({ "held": "idle", "setup": setup, "session": session }),
+        (_, session) => {
+            json!({ "held": "idle", "device": "device", "setup": setup, "session": session })
+        }
     };
     let last = turns.iter().filter(|turn| !turn["conclusion"].is_null());
     let last = last.max_by_key(|turn| turn["endSeq"].as_u64()).copied();
@@ -375,8 +377,8 @@ fn refused(refusal: Refusal) -> String {
 
 fn released(effects: &[Effect]) -> Vec<&str> {
     let released = effects.iter().filter_map(|effect| match effect {
-        Effect::Release { session } => Some(session.as_str()),
-        Effect::StartRun { .. } | Effect::CancelRun { .. } => None,
+        Effect::Release { session, .. } => Some(session.as_str()),
+        Effect::StartRun { .. } | Effect::CancelRun { .. } | Effect::RetryBlocked { .. } => None,
     });
     released.collect()
 }
@@ -1059,7 +1061,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     // TS tells the rule that the Bot is busy. Here a turn runs, and the others wait behind it.
     let queue = row["state"]["queue"].as_array_mut().unwrap();
     queue.retain(|queued| !queued["joins_until"].is_null());
-    row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0,
+    row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0, "claimed_at": 0,
         "device": "device", "setup": { "provider": "p", "runtime": "r", "account": null, "opening": "1" },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false });
     let row: Thread = serde_json::from_value(row).unwrap();
@@ -1297,15 +1299,16 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
                 return Err("a run that starts twice");
             }
             let state = json!({ "threads": { "t": { "title": "T", "origin": "owner",
-                "createdAt": 0, "lastTurnOrdinal": 1 } },
-                "turns": { "u": { "id": "u", "threadId": "t", "root": id, "ordinal": 1,
-                "source": "user" } } });
-            let thread = thread(&state, "t", &Value::Null);
-            let (active, free) = (bot(Standing::Active), slots(&[]));
-            let mut command = start(&active, &thread, &row, &free);
-            if let Command::Start { run, .. } = &mut command {
-                *run = RunId::new(text(&rest[0])).unwrap();
-            }
+                "createdAt": 0, "lastTurnOrdinal": 1 } } });
+            let mut thread = serde_json::to_value(thread_with(&state, "t", true)).unwrap();
+            thread["running"]["run"] = rest[0].clone();
+            thread["running"]["root"] = json!(id);
+            thread["running"]["claimed_at"] = Value::Null;
+            let command = Command::Claimed {
+                thread: &serde_json::from_value(thread).unwrap(),
+                root: &row,
+                run: RunId::new(text(&rest[0])).unwrap(),
+            };
             let here = apply(decide(command, number(&rest[1])).unwrap()).root;
             Ok((format!("{:?}", after()), format!("{:?}", here.unwrap())))
         }
