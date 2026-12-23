@@ -103,6 +103,8 @@ dependencies = [
  "byok-runtime",
  "byok-store",
  "byok-wire",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
