@@ -28,7 +28,7 @@ use byok_runtime::{
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
-use stage::model::Model;
+use stage::model::{Model, provider};
 use stage::{LONG, Stage};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -128,18 +128,6 @@ impl Rig {
     async fn open(&self, launch: Launch) -> Result<Session, OpenError> {
         let runtime = self.runtime(&launch).await;
         timeout(LONG, open(&runtime, launch)).await.unwrap()
-    }
-}
-
-fn provider(base_url: String) -> Provider {
-    Provider {
-        protocol: Protocol::AnthropicMessages,
-        vendor: None,
-        base_url,
-        model: "test-model".into(),
-        context_tokens: 100_000,
-        output_tokens: 1_000,
-        cache_retention: None,
     }
 }
 

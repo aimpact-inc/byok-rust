@@ -338,6 +338,9 @@ async fn remembers_after_a_resume(rig: Rig) {
 /// What a provider has cached, it charges less for, but only while the start of a request stays the
 /// same (I12). The resumed session gets another temporary directory and another address of the MCP
 /// server, as from a device, and that server is slow.
+///
+/// A change that the agent does send must be seen here, or the check looks at the wrong place. Codex
+/// sends the description of a tool. Claude Code does so only without its tool search.
 async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
@@ -363,13 +366,24 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     let (_, end) = ask(&mut second, "[[say three]]").await;
     assert_eq!(end, TurnEnd::Completed);
     second.control.close().await.unwrap();
+    let requests = || -> Vec<Value> {
+        let asked = rig.model.asked().into_iter();
+        asked.map(|(_, body)| body).collect()
+    };
+    let asked = requests();
 
-    let asked: Vec<_> = rig
-        .model
-        .asked()
-        .into_iter()
-        .map(|(_, body)| body)
-        .collect();
+    let mut reworded = launch("reworded");
+    reworded.resume = Some(first.control.session_ref());
+    let without_search = ("ENABLE_TOOL_SEARCH".into(), "false".into());
+    reworded.env.extend([without_search]);
+    let mut third = rig.open(reworded).await.unwrap();
+    let (_, end) = ask(&mut third, "[[say four]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    third.control.close().await.unwrap();
+    let after = requests().swap_remove(asked.len());
+    let seen = request_changes(asked.last().unwrap(), &after);
+    assert!(!seen.is_empty(), "the check misses a change");
+
     let mut changes = Vec::new();
     for (at, pair) in asked.windows(2).enumerate() {
         for change in request_changes(&pair[0], &pair[1]) {

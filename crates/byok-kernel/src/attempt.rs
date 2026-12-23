@@ -228,6 +228,21 @@ impl Attempt {
         }
     }
 
+    /// Whether the installation may send what the claimed work makes. A cancellation does not end
+    /// this, because the work goes on until the installation confirms that it stopped.
+    pub fn admits_output(&self, by: &InstallationId) -> Result<(), Refusal> {
+        self.addressed_to(by)?;
+        match &self.phase {
+            Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Cancelling {
+                executor: Some(_), ..
+            } => Ok(()),
+            Phase::Offered | Phase::Cancelling { executor: None, .. } => Err(Refusal::NotClaimed),
+            Phase::Settled { .. } => Err(Refusal::AlreadySettled),
+        }
+    }
+
     /// Decides one command. This is the only transition function for attempts.
     pub fn decide(&self, command: Command) -> Result<Decision, Refusal> {
         match command {

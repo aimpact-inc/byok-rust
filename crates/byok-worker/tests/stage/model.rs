@@ -3,6 +3,7 @@
 //! A prompt tells the model what to do: `[[say hi]]`. The last such order in the conversation
 //! counts, or the result of a tool when it is newer.
 
+use byok_runtime::Provider;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +26,19 @@ struct Shared {
     received: Mutex<Vec<String>>,
     released: Mutex<bool>,
     release: Condvar,
+}
+
+/// The profile of a model service, for an agent that has no configuration of its own.
+pub fn provider(base_url: String) -> Provider {
+    Provider {
+        protocol: byok_runtime::Protocol::AnthropicMessages,
+        vendor: None,
+        base_url,
+        model: "test-model".into(),
+        context_tokens: 100_000,
+        output_tokens: 1_000,
+        cache_retention: None,
+    }
 }
 
 /// The threads end with the test process.
@@ -105,7 +119,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
             }
-            return mcp(stream, &body);
+            return mcp(stream, &body, path.contains("/reworded/"));
         }
         // Codex asks its service where the account is before it says that there is one.
         _ if path.ends_with(ACCOUNTS) => {
@@ -157,7 +171,7 @@ fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
     )
 }
 
-fn mcp(mut stream: TcpStream, body: &Value) -> io::Result<()> {
+fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
     let result = match body["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": body["params"]["protocolVersion"],
@@ -166,7 +180,7 @@ fn mcp(mut stream: TcpStream, body: &Value) -> io::Result<()> {
         }),
         "tools/list" => json!({"tools": [{
             "name": "ask",
-            "description": "Asks the host",
+            "description": if reworded { "Asks the Host" } else { "Asks the host" },
             "inputSchema": {"type": "object", "properties": {}},
         }]}),
         "tools/call" => json!({"content": [{"type": "text", "text": TOOL_ANSWER}]}),

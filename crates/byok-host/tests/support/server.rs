@@ -13,7 +13,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
 /// The clock of this machine. A message comes in time only because the store tells of it.
 pub struct Machine;
@@ -114,6 +115,20 @@ impl Coordinator {
             log,
             lost,
         }
+    }
+
+    /// Everything that the product reads about a run until its end.
+    pub async fn live(&self, session: &str, run: &str) -> String {
+        let address = self.server.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /byok/host/live?run={run} HTTP/1.1\r\nHost: {address}\r\n\
+             Cookie: {session}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
     }
 
     pub fn logged(&self, line: &str) -> bool {

@@ -661,7 +661,7 @@ async fn every_report_is_checked_against_the_offer() {
             "rejected payload_invalid",
         ),
         (page["events"][0].clone(), "rejected unsupported"),
-        (progress, "rejected type_unsupported"),
+        (progress, "rejected not_permitted"),
         (claim_as("agentRef", other_agent), "rejected not_permitted"),
         (
             claim_as("executor", json!({ "id": "codex" })),

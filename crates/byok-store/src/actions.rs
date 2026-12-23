@@ -5,7 +5,7 @@
 //! action together with the rows of whoever asked for it, so that neither can say something that
 //! the other does not know.
 
-use crate::runs::RowChange;
+use crate::runs::{RowChange, RowCheck};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
@@ -19,6 +19,7 @@ pub struct ActionChange {
     /// When somebody has to look what became of the action. `None` when its end is known.
     pub wake: Option<u64>,
     pub rows: Vec<RowChange>,
+    pub checks: Vec<RowCheck>,
 }
 
 /// An action whose [`ActionChange::wake`] has come.
@@ -40,7 +41,8 @@ pub trait ActionStore: Send + Sync {
 
     /// Writes the action and the rows in one durable transaction, or fails and writes nothing.
     /// Returns [`StoreError::Conflict`] when a stored revision differs from the expected one, or
-    /// when the action or a row that it creates exists.
+    /// when the action or a row that it creates exists. A row of [`ActionChange::checks`] keeps
+    /// its revision until the end of the transaction.
     async fn commit_action(
         &self,
         tenant: &TenantId,
