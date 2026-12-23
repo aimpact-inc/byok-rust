@@ -2,19 +2,23 @@
 
 use byok_runtime::McpServer;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PROTOCOL: &str = "2025-11-25";
+/// The versions of MCP with this transport, the preferred one first.
+const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+/// pi takes no more tools, and no longer line.
+const TOOLS: usize = 128;
+const ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
 /// The tools by the name that the model sees, which is the same one that other agents make.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct HostTools(BTreeMap<String, Tool>);
 
-#[derive(Debug)]
 struct Tool {
     server: Arc<Server>,
     /// As the server knows it.
@@ -42,6 +46,9 @@ impl HostTools {
                 };
                 if all.insert(full.clone(), tool).is_some() {
                     return Err(format!("two tools have the name {full}"));
+                }
+                if all.len() > TOOLS {
+                    return Err(format!("there are more than {TOOLS} tools"));
                 }
             }
         }
@@ -72,12 +79,12 @@ impl HostTools {
     }
 }
 
-/// One session with an MCP server.
-#[derive(Clone, Debug)]
+/// One session with an MCP server. Without `Debug`, because the address holds a capability.
+#[derive(Clone)]
 struct Server {
     http: Client,
     name: String,
-    /// Holds a capability, so no message may quote it.
+    /// No message may quote it.
     url: String,
     session: Option<HeaderValue>,
     version: Option<HeaderValue>,
@@ -87,7 +94,10 @@ struct Server {
 impl Server {
     async fn connect(server: &McpServer) -> Result<Self, String> {
         // The address is on this machine, and a proxy would learn the capability.
-        let http = Client::builder().no_proxy().build();
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build();
         let mut this = Self {
             http: http.map_err(|error| error.to_string())?,
             name: server.name.clone(),
@@ -96,14 +106,16 @@ impl Server {
             version: None,
             requests: Arc::default(),
         };
-        let hello = json!({"protocolVersion": PROTOCOL, "capabilities": {},
+        let hello = json!({"protocolVersion": PROTOCOLS[0], "capabilities": {},
             "clientInfo": {"name": "byok", "version": env!("CARGO_PKG_VERSION")}});
         let (id, body) = this.frame("initialize", hello);
         let response = this.post(&body).await?;
         this.session = response.headers().get("mcp-session-id").cloned();
         let hello = this.result(id, response).await?;
         let version = hello["protocolVersion"].as_str().unwrap_or_default();
-        this.version = HeaderValue::from_str(version).ok();
+        let version = PROTOCOLS.into_iter().find(|known| *known == version);
+        let version = version.ok_or_else(|| this.error("it speaks another version of MCP"))?;
+        this.version = Some(HeaderValue::from_static(version));
         this.post(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await?;
         Ok(this)
@@ -111,17 +123,22 @@ impl Server {
 
     async fn tools(&self) -> Result<Vec<Value>, String> {
         let (mut tools, mut params) = (Vec::new(), json!({}));
-        loop {
+        // A page can be empty, so the pages count too.
+        for _ in 0..=TOOLS {
             let mut page = self.request("tools/list", params).await?;
             let Value::Array(some) = page["tools"].take() else {
                 return Err(self.error("it did not list its tools"));
             };
             tools.extend(some);
+            if tools.len() > TOOLS {
+                break;
+            }
             let Value::String(cursor) = page["nextCursor"].take() else {
                 return Ok(tools);
             };
             params = json!({"cursor": cursor});
         }
+        Err(self.error(format_args!("it has more than {TOOLS} tools or pages")))
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -156,8 +173,13 @@ impl Server {
             }
         }
         let response = request.send().await;
-        let response = response.and_then(Response::error_for_status);
-        response.map_err(|error| self.error(error.without_url()))
+        let response = response.map_err(|error| self.error(error.without_url()))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(response)
+        } else {
+            Err(self.error(status))
+        }
     }
 
     /// The answer is the body, or one event of a stream.
@@ -169,6 +191,10 @@ impl Server {
             let chunk = response.chunk().await;
             let chunk = chunk.map_err(|error| self.error(error.without_url()))?;
             bytes.extend_from_slice(chunk.as_deref().unwrap_or_default());
+            if bytes.len() > ANSWER_BYTES {
+                let reason = format_args!("an answer has more than {ANSWER_BYTES} bytes");
+                return Err(self.error(reason));
+            }
             let mut answers = if stream {
                 events(&mut bytes)
             } else if chunk.is_none() {
@@ -179,9 +205,14 @@ impl Server {
             .into_iter()
             .filter_map(|answer| serde_json::from_slice::<Value>(&answer).ok());
             if let Some(mut answer) = answers.find(|answer| answer["id"] == id) {
-                return match answer["error"]["message"].as_str() {
-                    Some(message) => Err(self.error(message)),
-                    None => Ok(answer["result"].take()),
+                let error = answer["error"].take();
+                return match (&error, answer["result"].take()) {
+                    (Value::Null, result @ Value::Object(_)) => Ok(result),
+                    (Value::Null, _) => Err(self.error("its answer has no result")),
+                    _ => {
+                        let message = error["message"].as_str();
+                        Err(self.error(message.unwrap_or("it refused without a message")))
+                    }
                 };
             }
             if chunk.is_none() {
@@ -237,6 +268,118 @@ impl Drop for Waiting<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// Answers every request with what `body` makes of it, and with a redirect to itself when that is
+    /// nothing. Also gives how many requests came.
+    fn server(body: fn(&Value) -> Option<Value>) -> (McpServer, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/capability", listener.local_addr().unwrap());
+        let count = Arc::<AtomicU64>::default();
+        let (counted, address) = (count.clone(), url.clone());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut request = vec![0; length];
+                if reader.read_exact(&mut request).is_err() {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                let (status, reply) = match body(&request) {
+                    Some(mut reply) => {
+                        reply["id"] = request["id"].clone();
+                        ("200 OK".to_owned(), reply.to_string())
+                    }
+                    None => (
+                        format!("307 Elsewhere\r\nlocation: {address}"),
+                        String::new(),
+                    ),
+                };
+                // The client may have gone away.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     connection: close\r\ncontent-length: {}\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        let name = "host".into();
+        (McpServer { name, url }, count)
+    }
+
+    fn hello(version: &str) -> Value {
+        json!({"result": {"protocolVersion": version}})
+    }
+
+    #[tokio::test]
+    async fn a_server_that_goes_wrong_is_refused() {
+        type Case = (fn(&Value) -> Option<Value>, &'static str, u64);
+        let cases: [Case; 7] = [
+            (|_| None, "307 Temporary Redirect", 1),
+            (|_| Some(hello("2024-11-05")), "another version of MCP", 1),
+            (
+                |_| Some(json!({"error": {"code": 1}})),
+                "without a message",
+                1,
+            ),
+            (|_| Some(json!({})), "has no result", 1),
+            (
+                |_| Some(json!({"result": {"text": "a".repeat(ANSWER_BYTES)}})),
+                "more than 4194304 bytes",
+                1,
+            ),
+            // The first two are the greeting.
+            (
+                |request| {
+                    Some(match request["method"].as_str() {
+                        Some("tools/list") => json!({"result": {"tools": [], "nextCursor": "a"}}),
+                        _ => hello(PROTOCOLS[1]),
+                    })
+                },
+                "more than 128 tools",
+                2 + 129,
+            ),
+            (
+                |request| {
+                    let tool = |at: usize| json!({"name": at.to_string(), "inputSchema": {}});
+                    let tools: Value = (0..=TOOLS).map(tool).collect();
+                    Some(match request["method"].as_str() {
+                        Some("tools/list") => json!({"result": {"tools": tools}}),
+                        _ => hello(PROTOCOLS[0]),
+                    })
+                },
+                "more than 128 tools",
+                3,
+            ),
+        ];
+        for (body, why, requests) in cases {
+            let (server, count) = server(body);
+            let servers = [server];
+            let connecting = HostTools::connect(&servers);
+            let connected = timeout(Duration::from_secs(60), connecting).await;
+            let Err(reason) = connected.expect("it goes on for ever") else {
+                panic!("{why}: it was taken");
+            };
+            assert!(
+                reason.contains(why) && !reason.contains("capability"),
+                "{reason}"
+            );
+            assert_eq!(count.load(Ordering::Relaxed), requests, "{why}");
+        }
+    }
 
     #[test]
     fn an_event_can_arrive_in_pieces() {
