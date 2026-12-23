@@ -78,9 +78,10 @@ struct Place {
 /// Says what the Host got from the device.
 type Scene = fn(&mut Host, Device) -> Value;
 
-const SCENES: [(&str, Scene); 8] = [
+const SCENES: [(&str, Scene); 9] = [
     ("works, renews its access and is revoked", works),
     ("shows a tool", shows_a_tool),
+    ("returns a document", returns_a_document),
     ("sends a long output", sends_a_long_output),
     ("takes an instruction from a blob", takes_a_blob),
     ("is cancelled", is_cancelled),
@@ -407,6 +408,19 @@ fn works(host: &mut Host, mut device: Device) -> Value {
 
 fn shows_a_tool(host: &mut Host, device: Device) -> Value {
     let task = host.submit(&device, "tool", json!("[tool]"));
+    host.until(&device, &task, "task.complete");
+    host.read(&device, &task)
+}
+
+fn returns_a_document(host: &mut Host, device: Device) -> Value {
+    let schema = json!({
+        "type": "object", "properties": { "answer": { "type": "string" } }, "required": ["answer"],
+    });
+    let asked = json!({ "mode": "result-document", "contract": "interop.v1", "schema": schema });
+    let task = format!("{}-document", device.id);
+    host.ask(json!([
+        "submit", device.id, task, "agent", "[submit]", asked
+    ]));
     host.until(&device, &task, "task.complete");
     host.read(&device, &task)
 }

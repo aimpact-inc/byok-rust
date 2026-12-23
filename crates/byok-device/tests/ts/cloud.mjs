@@ -198,7 +198,7 @@ const commands = {
   },
   revoke: (deviceId) => cloud.revokeDevice(tenant, deviceId),
   put,
-  submit: async (deviceId, taskId, agentId, instruction) => {
+  submit: async (deviceId, taskId, agentId, instruction, terminalProjection = { mode: 'none' }) => {
     const transfers = { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' };
     await cloud.submitAgentExecution(tenant, {
       taskId,
@@ -216,7 +216,7 @@ const commands = {
           },
           transfers,
         },
-        terminalProjection: { mode: 'none' },
+        terminalProjection,
       },
     });
   },

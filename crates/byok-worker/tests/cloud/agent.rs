@@ -5,10 +5,11 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolText, TurnEnd,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
+    Session, SessionRef, StillRunning, ToolText, TurnEnd,
 };
 use byok_worker::Driver;
+use serde_json::{Value, json};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,7 @@ fn descriptor() -> Descriptor {
     Descriptor {
         id: Executor::new("pi").unwrap(),
         steer: true,
+        mcp_servers: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }
@@ -49,11 +51,12 @@ impl Runtime for Agent {
         })
     }
 
-    async fn start(&self, _: Launch) -> Result<Session, OpenError> {
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (sender, events) = mpsc::channel(16);
         let control = Arc::new(Play {
             events: Mutex::new(Some(sender)),
             turn: Mutex::default(),
+            servers: launch.mcp_servers,
         });
         Ok(Session { control, events })
     }
@@ -69,6 +72,7 @@ enum Word {
 struct Play {
     events: Mutex<Option<mpsc::Sender<Event>>>,
     turn: Mutex<Option<mpsc::Sender<Word>>>,
+    servers: Vec<McpServer>,
 }
 
 impl Play {
@@ -90,8 +94,9 @@ impl Control for Play {
         let events = events.ok_or(ControlError::Closed)?;
         let (turn, words) = mpsc::channel(4);
         *self.turn.lock().unwrap() = Some(turn);
+        let servers = self.servers.clone();
         tokio::spawn(async move {
-            let end = play(&text, &events, words).await;
+            let end = play(&text, &events, words, &servers).await;
             let _ = events.send(Event::TurnEnded(end)).await;
         });
         Ok(())
@@ -115,12 +120,22 @@ async fn play(
     text: &str,
     events: &mpsc::Sender<Event>,
     mut words: mpsc::Receiver<Word>,
+    servers: &[McpServer],
 ) -> TurnEnd {
     let say = async |event| {
         let _ = events.send(event).await;
         sleep(STEP).await;
     };
     let speak = |text: &str| Event::Text { delta: text.into() };
+    if text.contains("[submit]") {
+        let taken = submit(
+            &servers[0],
+            [json!({"answer": 1}), json!({"answer": "yes"})],
+        )
+        .await;
+        say(speak(&format!("Taken: {}", taken.join(", ")))).await;
+        return TurnEnd::Completed;
+    }
     if text.contains("[wait]") {
         say(speak("Working.")).await;
         return match words.recv().await {
@@ -166,4 +181,25 @@ async fn play(
     .await;
     say(speak("Done.")).await;
     TurnEnd::Completed
+}
+
+/// Gives the documents to `submit_result`, and tells which of them it took.
+async fn submit(server: &McpServer, documents: [Value; 2]) -> Vec<String> {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |method: &str, params: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        client.post(&server.url).body(body.to_string())
+    };
+    let hello = post("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let hello = hello.send().await.unwrap();
+    let session = &hello.headers()["mcp-session-id"];
+    let mut taken = Vec::new();
+    for document in documents {
+        let params = json!({"name": "submit_result", "arguments": document});
+        let call = post("tools/call", params).header("mcp-session-id", session);
+        let answer = call.send().await.unwrap().text().await.unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        taken.push((answer["result"]["isError"] != true).to_string());
+    }
+    taken
 }
