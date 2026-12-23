@@ -154,6 +154,7 @@ async fn a_sealed_step_passes_unopened() {
     sealed["task_id"] = json!("task.1");
     let payload = sealed["payload"].clone();
     assert_eq!(host.outcome_of(&device, sealed).await, "accepted -");
+    assert_eq!(next(&mut watch).await.unwrap(), "Working");
     let step: Value = serde_json::from_str(&next(&mut watch).await.unwrap()).unwrap();
     assert_eq!(step, payload);
 }
@@ -163,8 +164,20 @@ async fn open(host: &Host, session: &str, query: &str) -> Response<byok_host::ht
     host.app.handle(request.body(String::new()).unwrap()).await
 }
 
-/// The next piece of a stream.
+/// What a quiet stream sends.
+const BEAT: &str = ":\n\n";
+
+/// The next message of a stream. The clock of the tests runs ahead while a store works.
 async fn piece(answer: &mut Response<byok_host::http::Answer>) -> Option<String> {
+    loop {
+        let frame = frame(answer).await;
+        if frame.as_deref() != Some(BEAT) {
+            return frame;
+        }
+    }
+}
+
+async fn frame(answer: &mut Response<byok_host::http::Answer>) -> Option<String> {
     let body = answer.body_mut();
     let frame = poll_fn(|context| Pin::new(&mut *body).poll_frame(context)).await?;
     let bytes = frame.unwrap().into_data().unwrap();
@@ -209,7 +222,7 @@ async fn a_stream_ends_when_its_login_does() {
     let mut answer = open(&host, "a", "run=task").await;
     assert!(piece(&mut answer).await.is_some());
     // Nothing happens, and the connection stays in use.
-    assert_eq!(piece(&mut answer).await.unwrap(), ":\n\n");
+    assert_eq!(frame(&mut answer).await.unwrap(), BEAT);
     login.left.store(true, std::sync::atomic::Ordering::SeqCst);
     host.advance(30_000);
     assert_eq!(piece(&mut answer).await, None);
