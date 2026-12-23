@@ -2,9 +2,9 @@
 //!
 //! [`App::handle`] takes a request and returns an answer. It opens no socket, starts no task and
 //! reads no clock, so the same code runs behind hyper and in a Cloudflare Worker. The server in
-//! front of it terminates TLS, limits the time and the rate of requests, and writes logs. It must
-//! limit `/byok/pair` for each source address: a wrong guess counts against the pairing code that
-//! it hits, so without a limit anybody can use up the codes of others.
+//! front of it terminates TLS, limits the time and the rate of requests, and writes logs. It gives
+//! each request its [`Source`], or limits `/byok/pair` itself: a wrong guess counts against the
+//! pairing code that it hits, so without a limit anybody can use up the codes of others.
 //!
 //! The server also owns the timer. When it starts and then every few seconds, it calls
 //! [`App::finish_revocations`] and [`Runs::advance`].
@@ -18,7 +18,9 @@ mod answer;
 mod auth;
 mod blobs;
 mod events;
+mod homes;
 mod host;
+mod limits;
 mod live;
 mod messages;
 pub(crate) mod secret;
@@ -26,9 +28,11 @@ pub(crate) mod secret;
 pub use answer::Answer;
 pub use blobs::AddressKey;
 pub use host::IssuedCode;
+pub use limits::{Source, Usage};
 pub use live::{Live, Seen, Step, Watch};
 
 use crate::http::answer::{Stop, read, refuse};
+use crate::http::limits::Attempt;
 use crate::runs::Runs;
 use ::http::{Method, Request, Response, StatusCode, header, request::Parts};
 use async_trait::async_trait;
@@ -94,6 +98,15 @@ pub struct Settings {
     /// How long an empty poll stays open. The TypeScript client has no limit for it, but a proxy
     /// in front of the application can have one.
     pub hold_ms: u64,
+    /// Of one [`Source`], with right and wrong codes.
+    pub pairings_per_minute: u32,
+    /// Of one [`Source`]. Devices behind one address share them, and each needs one per access
+    /// token.
+    pub logins_per_minute: u32,
+    /// At once. The TypeScript device does not repeat an upload that is refused.
+    pub uploads_per_device: u32,
+    /// At once, over HTTP.
+    pub watches_per_tenant: u32,
 }
 
 impl Default for Settings {
@@ -101,6 +114,10 @@ impl Default for Settings {
         Self {
             access_token_seconds: 60 * 60,
             hold_ms: 50_000,
+            pairings_per_minute: 10,
+            logins_per_minute: 60,
+            uploads_per_device: 32,
+            watches_per_tenant: 100,
         }
     }
 }
@@ -112,6 +129,7 @@ pub struct App {
     pub results: Arc<dyn Results>,
     pub address_key: AddressKey,
     pub live: Live,
+    pub usage: Usage,
     pub login: Arc<dyn Login>,
     pub environment: Arc<dyn Environment>,
     pub settings: Settings,
@@ -147,19 +165,29 @@ impl App {
     }
 
     async fn route<B: Body>(&self, parts: &Parts, body: B) -> Result<Response<Answer>, Stop> {
-        // Only the paths of a blob have a part that changes. `blob` answers every other one.
+        // Only a few paths have a part that changes. `blob` answers every other one.
         match (&parts.method, parts.uri.path()) {
-            (&Method::POST, "/byok/pair") => self.pair(&read(body, SMALL_BODY).await?).await,
+            (&Method::POST, "/byok/pair") => {
+                self.attempt(parts, Attempt::Pairing)?;
+                self.pair(&read(body, SMALL_BODY).await?).await
+            }
             (&Method::POST, "/byok/challenge") => {
+                self.attempt(parts, Attempt::Login)?;
                 self.challenge(&read(body, SMALL_BODY).await?).await
             }
-            (&Method::POST, "/byok/token") => self.token(&read(body, SMALL_BODY).await?).await,
+            (&Method::POST, "/byok/token") => {
+                self.attempt(parts, Attempt::Login)?;
+                self.token(&read(body, SMALL_BODY).await?).await
+            }
             (&Method::GET, "/byok/events") => self.events(parts).await,
             (&Method::POST, "/byok/messages") => self.messages(parts, body).await,
             (&Method::POST, "/byok/host/pairing-codes") => self.issue_code(parts).await,
             (&Method::POST, "/byok/host/revocations") => self.revoke_device(parts, body).await,
             (&Method::GET, "/byok/host/live") => self.live(parts).await,
             (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
+            (&Method::PUT, path) if path.starts_with(homes::PATH) => {
+                self.home_taken(parts, body).await
+            }
             _ => self.blob(parts, body).await,
         }
     }

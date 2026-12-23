@@ -1,6 +1,6 @@
 use super::devices::{lock_registered, to_tenant};
 use super::{
-    ATTEMPT, PostgresStore, Values, begin, deliver, execute, first, one, put_attempt, signed,
+    ATTEMPT, PostgresStore, Values, begin, deliver, execute, first, one, post, put_attempt, signed,
     to_attempt, to_body, unsigned,
 };
 use crate::adapter::{backend, lane};
@@ -131,9 +131,11 @@ async fn put_run(
     let wake = run.wake().map(signed).transpose()?;
     let body = serde_json::to_string(run)?;
     let Some(request) = request else {
-        let sql = "UPDATE byok.runs SET queued_at = $3, wake = $4, body = $5
+        let sql = "UPDATE byok.runs SET queued_at = $3, wake = $4, ended = $5, body = $6
                    WHERE tenant = $1 AND id = $2";
-        return one(transaction, sql, &[&tenant, &id, &queued_at, &wake, &body]).await;
+        let ended = run.ended().map(signed).transpose()?;
+        let values: Values<'_> = &[&tenant, &id, &queued_at, &wake, &ended, &body];
+        return one(transaction, sql, values).await;
     };
     let key = run.submission().queue_key();
     let [installation, agent, lane] = columns(&key);
@@ -153,6 +155,15 @@ async fn put_run(
     one(transaction, sql, values).await?;
     let sql = "INSERT INTO byok.requests (tenant, run, body) VALUES ($1, $2, $3)";
     one(transaction, sql, &[&tenant, &id, &request]).await?;
+    registered(transaction, tenant, installation).await
+}
+
+/// It stays registered until the commit.
+async fn registered(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &str,
+) -> Result<(), StoreError> {
     if lock_registered(transaction, tenant, installation).await? {
         Ok(())
     } else {
@@ -236,6 +247,35 @@ async fn put_row(
     Ok(())
 }
 
+impl PostgresStore {
+    /// Runs in the order of the time that the statement names `at`.
+    async fn in_time(
+        &self,
+        sql: &str,
+        until: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Vec<Due>, StoreError> {
+        let (at, tenant, run) = match after {
+            Some(due) => (signed(due.at)?, due.tenant.as_str(), due.run.as_str()),
+            None => (-1, "", ""),
+        };
+        let (until, limit) = (signed(until)?, i64::from(limit));
+        let rows = self
+            .rows(sql, &[&until, &at, &tenant, &run, &limit])
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Due {
+                    at: unsigned(row, "at")?,
+                    tenant: to_tenant(row)?,
+                    run: RunId::new(row.try_get::<_, String>("id")?).map_err(backend)?,
+                })
+            })
+            .collect()
+    }
+}
+
 #[async_trait]
 impl RunStore for PostgresStore {
     async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError> {
@@ -302,6 +342,9 @@ impl RunStore for PostgresStore {
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
+        if let Some((installation, _)) = commit.mail() {
+            registered(&transaction, tenant.as_str(), installation.as_str()).await?;
+        }
         write_queues(&transaction, tenant.as_str(), commit.runs()).await?;
         for change in commit.runs() {
             write_runs(&transaction, tenant.as_str(), change).await?;
@@ -323,7 +366,13 @@ impl RunStore for PostgresStore {
             )
             .await?;
         }
+        if let Some((installation, mail)) = commit.mail() {
+            post(&transaction, tenant.as_str(), installation, mail).await?;
+        }
         super::commit(transaction).await?;
+        if let Some((installation, _)) = commit.mail() {
+            self.news.tell(tenant, installation);
+        }
         for change in commit.runs() {
             if !change.change().messages.is_empty() {
                 self.news.tell(tenant, change.installation());
@@ -399,24 +448,39 @@ impl RunStore for PostgresStore {
     }
 
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError> {
-        let (at, tenant, run) = match after {
-            Some(due) => (signed(due.at)?, due.tenant.as_str(), due.run.as_str()),
-            None => (-1, "", ""),
-        };
-        let sql = "SELECT wake, tenant, id FROM byok.runs
+        let sql = "SELECT wake AS at, tenant, id FROM byok.runs
                    WHERE wake <= $1 AND (wake, tenant, id) > ($2, $3, $4)
                    ORDER BY wake, tenant, id LIMIT $5";
-        let (now, limit) = (signed(now)?, i64::from(limit));
-        let rows = self.rows(sql, &[&now, &at, &tenant, &run, &limit]).await?;
-        rows.iter()
-            .map(|row| {
-                Ok(Due {
-                    at: unsigned(row, "wake")?,
-                    tenant: to_tenant(row)?,
-                    run: RunId::new(row.try_get::<_, String>("id")?).map_err(backend)?,
-                })
-            })
-            .collect()
+        self.in_time(sql, now, after, limit).await
+    }
+
+    async fn ended(
+        &self,
+        until: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Vec<Due>, StoreError> {
+        let sql = "SELECT ended AS at, tenant, id FROM byok.runs
+                   WHERE ended <= $1 AND (ended, tenant, id) > ($2, $3, $4)
+                   ORDER BY ended, tenant, id LIMIT $5";
+        self.in_time(sql, until, after, limit).await
+    }
+
+    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError> {
+        let (tenant, id) = (tenant.as_str(), run.id().as_str());
+        let body = serde_json::to_string(run)?;
+        let mut client = self.client().await?;
+        let transaction = begin(&mut client).await?;
+        let sql = "UPDATE byok.runs SET ended = NULL, body = $3
+                   WHERE tenant = $1 AND id = $2 AND ended IS NOT NULL";
+        one(&transaction, sql, &[&tenant, &id, &body]).await?;
+        let sql = "DELETE FROM byok.requests WHERE tenant = $1 AND run = $2";
+        execute(&transaction, sql, &[&tenant, &id]).await?;
+        for attempt in run.attempts() {
+            let sql = "DELETE FROM byok.mailbox WHERE tenant = $1 AND attempt = $2";
+            execute(&transaction, sql, &[&tenant, &attempt.as_str()]).await?;
+        }
+        super::commit(transaction).await
     }
 
     async fn next_wake(&self) -> Result<Option<u64>, StoreError> {

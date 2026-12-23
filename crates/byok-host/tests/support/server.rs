@@ -243,6 +243,7 @@ impl Coordinator {
         let settings = Settings {
             access_token_seconds,
             hold_ms: 1_000,
+            ..Settings::default()
         };
         let clock = Host::new().clock;
         let host = Host::with(Arc::new(Machine), clock, settings);

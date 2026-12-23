@@ -6,7 +6,8 @@
 mod contract;
 
 use async_trait::async_trait;
-use byok_kernel::run::{Change, Submission};
+use byok_kernel::retention::Keep;
+use byok_kernel::run::{Change, Command, Submission};
 use byok_kernel::{AgentId, InstallationId};
 use byok_store::actions::ActionStore;
 use byok_store::devices::{
@@ -14,14 +15,14 @@ use byok_store::devices::{
 };
 use byok_store::runs::{
     Join, JoinError, Joined, News, Place, RowChange, RowCheck, RunError, RunStore, Step, apply,
-    submit, write_rows,
+    execute, forget, submit, write_rows,
 };
 use byok_store::{Applied, AttemptStore, PostgresStore, StoreError};
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -147,11 +148,13 @@ contract! {
     a_decision_reads_one_moment: runs::one_moment;
     a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
+    a_row_is_told_in_its_commit: runs::a_row_with_its_message;
     a_row_that_was_only_read_is_checked: runs::checked_rows;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
     an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
     due_actions_come_in_order_and_page_by_page: actions::due_in_order;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
+    a_forgotten_run_still_knows_a_repetition_and_a_late_report: runs::forgotten_runs;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
     a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
 }
@@ -412,6 +415,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     let store = database.open().await;
     let control = database.control().await;
     let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
     let reads = async || {
         store.open_run(&tenant, &id).await.unwrap();
         store.due(9, None, 10).await.unwrap();
@@ -424,6 +428,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         store.waking_rows("area", 9, None, 9).await.unwrap();
         store.due_actions(9, None, 9).await.unwrap();
         store.next_action().await.unwrap();
+        forget_one(&store).await;
         let run = contract::runs::submission("none").id;
         assert!(store.load_run(&tenant, &run).await.unwrap().is_none());
     };
@@ -432,7 +437,8 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         reads().await;
     }
     let sql = format!(
-        "INSERT INTO byok.runs SELECT 'a', 'old-' || n, 'installation-1', 'agent-1', '', NULL, NULL, ''
+        "INSERT INTO byok.runs SELECT 'a', 'old-' || n, 'installation-1', 'agent-1', '', NULL, NULL,
+                 1000 + n, ''
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.queues SELECT 'a', 'installation-1', 'agent-1', 'old-' || n, 1, 1, NULL
              FROM generate_series(1, {old}) n;
@@ -443,7 +449,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.actions SELECT 'a', 'old-' || n, 1, NULL, ''
              FROM generate_series(1, {old}) n;
-         INSERT INTO byok.mailbox SELECT 'a', 'old', n, '' FROM generate_series(1, {old}) n;
+         INSERT INTO byok.mailbox SELECT 'a', 'old', n, 'old-' || n, '' FROM generate_series(1, {old}) n;
          INSERT INTO byok.devices SELECT 'old-' || n, 'a', 'product', '', '', NULL, NULL
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.tokens SELECT sha256(n::text::bytea), 'old-' || n, 9
@@ -462,6 +468,29 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     let sql = "SELECT ((SELECT sum(seq_tup_read) FROM pg_stat_user_tables)
                      + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes))::BIGINT";
     control.query_one(sql, &[]).await.unwrap().get(0)
+}
+
+/// A run that is submitted, ends and is forgotten.
+async fn forget_one(store: &PostgresStore) {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let tenant = contract::tenant("a");
+    let id = format!("forgotten-{}", NUMBER.fetch_add(1, Relaxed));
+    let submission = contract::runs::submission(&id);
+    let run = submission.id.clone();
+    submit(store, &tenant, submission, "content".into(), 0)
+        .await
+        .unwrap();
+    let reason = "x".into();
+    execute(store, &tenant, &run, Command::Cancel { reason }, 0)
+        .await
+        .unwrap();
+    let ended = store.ended(9, None, 9).await.unwrap();
+    assert_eq!(ended.len(), 1);
+    let now = Keep::DEFAULT.after(0);
+    forget(store, &tenant, &run, Keep::DEFAULT, now)
+        .await
+        .unwrap();
+    assert_eq!(store.request(&tenant, &run).await.unwrap(), None);
 }
 
 #[tokio::test]

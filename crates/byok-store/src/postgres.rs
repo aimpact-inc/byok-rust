@@ -5,7 +5,7 @@ mod runs;
 mod schema;
 
 use crate::adapter::{Listeners, backend};
-use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use crate::{AttemptStore, Change, Delivery, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
@@ -277,22 +277,34 @@ async fn deliver(
     installation: &InstallationId,
     messages: &[Message],
 ) -> Result<(), StoreError> {
-    let installation = installation.as_str();
     for message in messages {
-        let sql = "WITH stream AS (
-                       INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
-                       VALUES ($1, $2, 1)
-                       ON CONFLICT (tenant, installation)
-                       DO UPDATE SET last_seq = stream.last_seq + 1
-                       RETURNING last_seq
-                   )
-                   INSERT INTO byok.mailbox (tenant, installation, seq, body)
-                   SELECT $1, $2, last_seq, $3 FROM stream
-                   RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
-        let body = serde_json::to_string(message)?;
-        one(transaction, sql, &[&tenant, &installation, &body]).await?;
+        let mail = Mail::Attempt(message.clone());
+        post(transaction, tenant, installation, &mail).await?;
     }
     Ok(())
+}
+
+/// See [`deliver`].
+async fn post(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    mail: &Mail,
+) -> Result<(), StoreError> {
+    let sql = "WITH stream AS (
+                   INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
+                   VALUES ($1, $2, 1)
+                   ON CONFLICT (tenant, installation)
+                   DO UPDATE SET last_seq = stream.last_seq + 1
+                   RETURNING last_seq
+               )
+               INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
+               SELECT $1, $2, last_seq, $3, $4 FROM stream
+               RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
+    let attempt = mail.attempt().map(AttemptId::as_str);
+    let (installation, body) = (installation.as_str(), serde_json::to_string(mail)?);
+    let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
+    one(transaction, sql, values).await
 }
 
 #[async_trait]
@@ -340,9 +352,20 @@ impl AttemptStore for PostgresStore {
             .map(|row| {
                 Ok(Delivery {
                     seq: unsigned(row, "seq")?,
-                    message: serde_json::from_str(row.try_get("body")?)?,
+                    mail: serde_json::from_str(row.try_get("body")?)?,
                 })
             })
             .collect()
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let sql = "SELECT last_seq FROM byok.streams WHERE tenant = $1 AND installation = $2";
+        let names: Values<'_> = &[&tenant.as_str(), &installation.as_str()];
+        let row = self.row(sql, names).await?;
+        row.map_or(Ok(0), |row| unsigned(&row, "last_seq"))
     }
 }

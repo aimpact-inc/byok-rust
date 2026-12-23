@@ -6,12 +6,14 @@
 //! revision. A [`Join`] puts the rows of another aggregate into the same commit, and [`write_rows`]
 //! writes them when no run changes.
 
+use crate::blobs::BlobId;
 use crate::devices::DeviceStore;
-use crate::{Applied, AttemptStore, StoreError, Versioned};
+use crate::{Applied, AttemptStore, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Attempt};
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Change, Command, Decision, Queue, QueueKey, Run, State, Submission};
-use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use std::convert::Infallible;
 use std::pin::Pin;
 
@@ -109,6 +111,7 @@ pub struct Commit {
     runs: Vec<RunChange>,
     checks: Vec<RowCheck>,
     rows: Vec<RowChange>,
+    mail: Option<(InstallationId, Mail)>,
 }
 
 impl Commit {
@@ -123,6 +126,11 @@ impl Commit {
 
     pub fn rows(&self) -> &[RowChange] {
         &self.rows
+    }
+
+    /// A message beside those of the runs.
+    pub fn mail(&self) -> Option<&(InstallationId, Mail)> {
+        self.mail.as_ref()
     }
 }
 
@@ -168,7 +176,7 @@ impl Join for Alone {
     }
 }
 
-/// A run whose [`Run::wake`] has come.
+/// A run whose [`Run::wake`] has come, or that ended at this time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Due {
     pub at: u64,
@@ -184,6 +192,15 @@ pub struct WakingRow {
     pub key: String,
 }
 
+/// One page of a clean-up.
+#[derive(Debug)]
+pub struct Cleaned<T> {
+    /// Where the next page begins. `None` when nothing else is due.
+    pub next: Option<T>,
+    /// What stays as it is, for example because nobody can read it. It comes again.
+    pub failed: Vec<(T, StoreError)>,
+}
+
 /// Ends when an installation may have news. See [`RunStore::listen`].
 pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -193,7 +210,7 @@ pub type News = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub trait RunStore: AttemptStore + DeviceStore {
     async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError>;
 
-    /// The content of the run, as it was submitted.
+    /// The content of the run, as it was submitted. `None` also after [`forget`].
     async fn request(&self, tenant: &TenantId, id: &RunId) -> Result<Option<String>, StoreError>;
 
     async fn queue(
@@ -215,8 +232,9 @@ pub trait RunStore: AttemptStore + DeviceStore {
     /// [`StoreError::Conflict`] when a stored revision differs from the expected one, or when a
     /// run, an attempt or a row that it creates exists. A row of [`Commit::checks`] keeps its
     /// revision until the transaction ends. A later change of a queue expects the revision that an
-    /// earlier one of the same commit makes. A new run for an installation that
-    /// [`DeviceStore::device`] does not find in this tenant is [`StoreError::NotRegistered`].
+    /// earlier one of the same commit makes. A new run or a message of [`tell`] for an installation
+    /// that [`DeviceStore::device`] does not find in this tenant is
+    /// [`StoreError::NotRegistered`].
     async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError>;
 
     /// The row of another aggregate.
@@ -250,6 +268,20 @@ pub trait RunStore: AttemptStore + DeviceStore {
 
     /// Runs of all tenants whose time is not after `now`, in order, without those up to `after`.
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError>;
+
+    /// Runs of all tenants that still have their content and ended not after `until`, in the order of
+    /// their end, without those up to `after`.
+    async fn ended(
+        &self,
+        until: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Vec<Due>, StoreError>;
+
+    /// Stores a run that [`Run::forget`] made, and removes its content and the messages about its
+    /// attempts, all in one durable transaction. [`StoreError::Conflict`] when the stored run has
+    /// not ended or has no content any more.
+    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError>;
 
     /// The smallest [`Run::wake`] over all tenants. It can lie in the past.
     async fn next_wake(&self) -> Result<Option<u64>, StoreError>;
@@ -350,8 +382,79 @@ pub async fn write_rows(
         runs: Vec::new(),
         checks,
         rows,
+        mail: None,
     };
     store.commit_runs(tenant, commit).await
+}
+
+/// Writes a row and tells an installation about it. See [`Mail::Row`]. The errors are those of
+/// [`RunStore::commit_runs`].
+pub async fn tell(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    installation: &InstallationId,
+    row: RowChange,
+    version: String,
+) -> Result<(), StoreError> {
+    let mail = Mail::Row {
+        area: row.area.clone(),
+        key: row.key.clone(),
+        version,
+    };
+    let commit = Commit {
+        runs: Vec::new(),
+        checks: Vec::new(),
+        rows: vec![row],
+        mail: Some((installation.clone(), mail)),
+    };
+    store.commit_runs(tenant, commit).await
+}
+
+/// Removes what [`Run::forget`] lets go. Without a change when it is too early or was done before.
+pub async fn forget(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    run: &RunId,
+    keep: Keep,
+    now: u64,
+) -> Result<(), StoreError> {
+    let Some(stored) = store.load_run(tenant, run).await? else {
+        return Ok(());
+    };
+    let Some(content) = store.request(tenant, run).await? else {
+        return Ok(());
+    };
+    let Some(next) = stored.forget(digest(&content)?, keep, now) else {
+        return Ok(());
+    };
+    match store.forget_run(tenant, &next).await {
+        // Nothing but another clean-up changes a run that ended.
+        Ok(()) | Err(StoreError::Conflict) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn digest(content: &str) -> Result<Digest, StoreError> {
+    let digest = BlobId::of(content.as_bytes()).to_string();
+    Digest::new(digest).map_err(|error| StoreError::Backend(error.into()))
+}
+
+/// Whether the run was submitted with this content.
+async fn has_content(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    run: &Run,
+    content: &str,
+) -> Result<bool, StoreError> {
+    if run.forgotten().is_none()
+        && let Some(stored) = store.request(tenant, run.id()).await?
+    {
+        return Ok(stored == content);
+    }
+    // It may have been forgotten since it was read.
+    let run = store.load_run(tenant, run.id()).await?;
+    let forgotten = run.as_ref().and_then(Run::forgotten);
+    Ok(forgotten == Some(&digest(content)?))
 }
 
 /// Takes one step, together with what `join` adds. A lost race reads and decides again.
@@ -386,6 +489,7 @@ pub async fn apply<J: Join + ?Sized>(
             runs,
             checks: joined.checks,
             rows: joined.rows,
+            mail: None,
         };
         match store.commit_runs(tenant, commit).await {
             Ok(()) => return Ok(Applied::Committed),
@@ -410,7 +514,7 @@ async fn decide<R>(
                 return Ok(Some(change));
             };
             let same = existing.submission() == submission
-                && store.request(tenant, &submission.id).await?.as_ref() == Some(request);
+                && has_content(store, tenant, &existing, request).await?;
             return if same {
                 Ok(None)
             } else {

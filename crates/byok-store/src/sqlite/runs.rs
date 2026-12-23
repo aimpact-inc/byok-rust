@@ -2,7 +2,7 @@
 mod tests;
 
 use super::devices::is_registered;
-use super::{SqliteStore, deliver, put_attempt, read_attempt};
+use super::{SqliteStore, deliver, post, put_attempt, read_attempt};
 use crate::adapter::{backend, lane};
 use crate::runs::{Commit, Due, News, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow};
 use crate::{StoreError, Versioned};
@@ -111,6 +111,10 @@ fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(
     }
     for row in commit.rows() {
         put_row(&transaction, tenant, row)?;
+    }
+    if let Some((installation, mail)) = commit.mail() {
+        registered(&transaction, tenant, installation.as_str())?;
+        post(&transaction, tenant, installation, mail)?;
     }
     transaction.commit()?;
     Ok(())
@@ -238,8 +242,9 @@ fn put_run(
     let body = serde_json::to_string(run)?;
     let Some(request) = request else {
         return one(transaction.execute(
-            "UPDATE runs SET queued_at = ?3, wake = ?4, body = ?5 WHERE tenant = ?1 AND id = ?2",
-            params![tenant, id, queued_at, wake, body],
+            "UPDATE runs SET queued_at = ?3, wake = ?4, ended = ?5, body = ?6
+             WHERE tenant = ?1 AND id = ?2",
+            params![tenant, id, queued_at, wake, run.ended(), body],
         )?);
     };
     let key = run.submission().queue_key();
@@ -253,6 +258,14 @@ fn put_run(
         "INSERT INTO requests (tenant, run, body) VALUES (?1, ?2, ?3)",
         params![tenant, id, request],
     )?;
+    registered(transaction, tenant, installation)
+}
+
+fn registered(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &str,
+) -> Result<(), StoreError> {
     if is_registered(transaction, tenant, installation)? {
         Ok(())
     } else {
@@ -268,9 +281,35 @@ pub(super) fn one(changed: usize) -> Result<(), StoreError> {
     }
 }
 
+fn forget(connection: &mut Connection, tenant: &str, run: &Run) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = run.id().as_str();
+    one(transaction.execute(
+        "UPDATE runs SET ended = NULL, body = ?3
+         WHERE tenant = ?1 AND id = ?2 AND ended IS NOT NULL",
+        params![tenant, id, serde_json::to_string(run)?],
+    )?)?;
+    transaction.execute(
+        "DELETE FROM requests WHERE tenant = ?1 AND run = ?2",
+        params![tenant, id],
+    )?;
+    for attempt in run.attempts() {
+        // Left to itself, SQLite takes the primary key and reads every message of the tenant.
+        transaction.execute(
+            "DELETE FROM mailbox INDEXED BY messages_of_attempts
+             WHERE tenant = ?1 AND attempt = ?2",
+            params![tenant, attempt.as_str()],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Runs in the order of a time that has an index.
 fn read_due(
     connection: &Connection,
-    now: u64,
+    time: &str,
+    until: u64,
     after: Option<&Due>,
     limit: u32,
 ) -> Result<Vec<Due>, StoreError> {
@@ -282,12 +321,12 @@ fn read_due(
         ),
         None => (-1, "", ""),
     };
-    let mut statement = connection.prepare_cached(
-        "SELECT wake, tenant, id FROM runs
-         WHERE wake <= ?1 AND (wake, tenant, id) > (?2, ?3, ?4)
-         ORDER BY wake, tenant, id LIMIT ?5",
-    )?;
-    let rows = statement.query_map(params![now, at, tenant, run, limit], |row| {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT {time}, tenant, id FROM runs
+         WHERE {time} <= ?1 AND ({time}, tenant, id) > (?2, ?3, ?4)
+         ORDER BY {time}, tenant, id LIMIT ?5",
+    ))?;
+    let rows = statement.query_map(params![until, at, tenant, run, limit], |row| {
         Ok((
             row.get(0)?,
             row.get::<_, String>(1)?,
@@ -362,6 +401,9 @@ impl RunStore for SqliteStore {
                     if !change.change().messages.is_empty() {
                         news.tell(&tenant, change.installation());
                     }
+                }
+                if let Some((installation, _)) = commit.mail() {
+                    news.tell(&tenant, installation);
                 }
                 Ok(())
             })
@@ -463,7 +505,26 @@ impl RunStore for SqliteStore {
     async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError> {
         let after = after.cloned();
         self.database
-            .run(move |connection| read_due(connection, now, after.as_ref(), limit))
+            .run(move |connection| read_due(connection, "wake", now, after.as_ref(), limit))
+            .await
+    }
+
+    async fn ended(
+        &self,
+        until: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Vec<Due>, StoreError> {
+        let after = after.cloned();
+        self.database
+            .run(move |connection| read_due(connection, "ended", until, after.as_ref(), limit))
+            .await
+    }
+
+    async fn forget_run(&self, tenant: &TenantId, run: &Run) -> Result<(), StoreError> {
+        let (tenant, run) = (tenant.clone(), run.clone());
+        self.database
+            .run(move |connection| forget(connection, tenant.as_str(), &run))
             .await
     }
 

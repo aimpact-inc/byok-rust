@@ -11,20 +11,25 @@
 //! each new run passes the check of its blobs.
 
 mod artifacts;
+pub(crate) mod homes;
 mod readers;
 mod work;
 
 pub use artifacts::Made;
 pub(crate) use artifacts::NotKept;
+pub use homes::{Home, HomeError};
 pub use readers::UnknownBlob;
 pub use work::Work;
 
 use async_trait::async_trait;
 use byok_kernel::attempt;
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Command, Run};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::blobs::BlobStore;
-use byok_store::runs::{self, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore};
+use byok_store::runs::{
+    self, Cleaned, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore,
+};
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::Payload;
 use byok_wire::v9::offer::Offer;
@@ -64,6 +69,17 @@ pub trait Follower: Send + Sync {
     /// step repeats it. So a follower that fails at the same step every time keeps this report,
     /// wake or revocation from ever being written: it returns an error only for what can pass.
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
+
+    /// Rows for the commit that stores what a device did with the text of [`Runs::give_home`].
+    async fn home(
+        &self,
+        _store: &dyn RunStore,
+        _tenant: &TenantId,
+        _home: &Home,
+        _now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// A step that is about to be written.
@@ -380,6 +396,31 @@ impl Runs {
                 return Ok(failed);
             }
         }
+    }
+
+    /// Forgets the content of the runs that ended before the period `keep`, in all tenants, `limit`
+    /// at a time. Each run has a short commit of its own, so others never wait for a page. After a
+    /// crash, start again from the beginning. Once a day is enough.
+    ///
+    /// No [`Follower`] is asked: it wrote what it needs of a run in the step that ended it.
+    pub async fn clean(
+        &self,
+        keep: Keep,
+        now: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Cleaned<Due>, StoreError> {
+        let ended = self.store.ended(keep.before(now), after, limit).await?;
+        let is_full = ended.len() == limit as usize;
+        let next = ended.last().filter(|_| is_full).cloned();
+        let mut failed = Vec::new();
+        for due in ended {
+            let done = runs::forget(&*self.store, &due.tenant, &due.run, keep, now).await;
+            if let Err(error) = done {
+                failed.push((due, error));
+            }
+        }
+        Ok(Cleaned { next, failed })
     }
 
     /// The first time at which [`Runs::advance`] has something to do. It can lie in the past.

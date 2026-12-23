@@ -125,6 +125,12 @@ async fn a_decision_reads_one_moment() {
 }
 
 #[tokio::test]
+async fn a_forgotten_run_still_knows_a_repetition_and_a_late_report() {
+    let dir = TempDir::new().unwrap();
+    contract::runs::forgotten_runs(async || open(&dir)).await;
+}
+
+#[tokio::test]
 async fn a_run_needs_an_installation_until_its_commit() {
     let dir = TempDir::new().unwrap();
     contract::runs::registered_until_the_commit(async || open(&dir)).await;
@@ -148,6 +154,13 @@ async fn a_reader_misses_no_message_of_concurrent_writers() {
     // Several connections to one file can wait for its lock until they give up.
     let store = open(&dir);
     contract::runs::one_stream(async || store.clone()).await;
+}
+
+#[tokio::test]
+async fn a_row_is_told_in_its_commit() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    contract::runs::a_row_with_its_message(async || store.clone()).await;
 }
 
 #[tokio::test]
