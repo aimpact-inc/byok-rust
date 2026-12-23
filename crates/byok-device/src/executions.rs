@@ -8,11 +8,13 @@
 //! that wait. While an execution has neither, it lives in the journal alone.
 
 use async_trait::async_trait;
-use byok_kernel::device::{self, Decision, Effect, Execution, Input, Message, Offer, decide};
+use byok_kernel::device::{
+    self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, decide,
+};
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, Event, Launch, OpenError, Runtime, Session, StillRunning, ToolCall, ToolGate, TurnEnd,
-    Verdict, open,
+    Control, ControlError, Event, Launch, OpenError, Runtime, Session, SessionRef, StillRunning,
+    ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use byok_store::{Entry, Journal, StoreError};
 use sha2::{Digest as _, Sha256};
@@ -46,6 +48,7 @@ pub trait Workspaces: Send + Sync {
 
 /// What admission decided to run.
 pub struct Work {
+    /// A cancellation waits for its start, so a start must come to an end by itself.
     pub runtime: Arc<dyn Runtime>,
     pub launch: Launch,
     pub prompt: String,
@@ -68,13 +71,46 @@ pub struct Declined {
     pub retryable: bool,
 }
 
+/// What the agent did for an execution until its report was fixed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub session: SessionRef,
+    /// Everything that the agent said. Only a completed execution has a whole answer here.
+    pub text: String,
+    /// `None` when the runtime has reported nothing.
+    pub usage: Option<Usage>,
+}
+
+/// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn plus(self, more: Self) -> Self {
+        let sum = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
+        Self {
+            input_tokens: sum(self.input_tokens, more.input_tokens),
+            output_tokens: sum(self.output_tokens, more.output_tokens),
+            cache_read_tokens: sum(self.cache_read_tokens, more.cache_read_tokens),
+            cache_write_tokens: sum(self.cache_write_tokens, more.cache_write_tokens),
+        }
+    }
+}
+
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
-    /// once. `result` is what the agent said, and empty unless the execution completed.
-    fn encode(&self, execution: &Execution, result: &str) -> String;
+    /// once. `turn` is `None` when no session was opened since the device started. A completed
+    /// execution always has one.
+    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String;
 
-    /// Delivers in order, and repeats until the coordinator answers.
+    /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
+    /// coordinator causes to be sent comes here before that message is acknowledged.
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing);
 }
 
@@ -94,7 +130,20 @@ pub enum Outgoing {
         approval: ApprovalId,
         allowed: bool,
     },
-    RefuseSteer,
+    RefuseSteer {
+        /// [`Steer::message`].
+        message: String,
+        cause: NotSteered,
+    },
+}
+
+/// Text for a running turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Steer {
+    /// The id of the message that brought it.
+    pub message: String,
+    pub sealed: bool,
+    pub text: String,
 }
 
 /// The message has not taken effect, or nobody knows. The coordinator must send it again.
@@ -103,6 +152,11 @@ pub enum Outgoing {
 pub struct Unacknowledged;
 
 /// The executions of one installation. The methods take what the coordinator says.
+///
+/// [`Self::offer`], [`Self::cancel`], [`Self::steer`] and [`Self::host_decided`] put the message
+/// into the queue of its execution when they are polled for the first time, before they wait for
+/// anything. So the messages keep the order of these first polls, and a call that is dropped after
+/// its first poll still takes effect.
 #[derive(Clone)]
 pub struct Executions(Arc<Shared>);
 
@@ -138,31 +192,46 @@ impl Executions {
         Ok(Self(shared))
     }
 
-    /// The latest reason why a write or a stop has to be repeated. Every failure is a change.
+    /// The latest reason why a write or a stop has to be repeated, or a panic. Every failure is a
+    /// change.
+    ///
+    /// An execution with a panic stays as it is until the device restarts: what the panic cut off is
+    /// not tried again, and nothing is acknowledged or released in its place.
     pub fn trouble(&self) -> watch::Receiver<String> {
         self.0.trouble.subscribe()
     }
 
     /// `content` is stored for [`Workspaces::admit`]. Nothing that must not be in a file may be in
     /// it.
+    ///
+    /// Queued by its first poll, see [`Executions`].
     pub async fn offer(&self, offer: Offer, content: String) -> Result<(), Unacknowledged> {
         let attempt = offer.attempt.clone();
-        self.message(&attempt, Input::Offer(offer), content).await
+        let given = Given {
+            content,
+            ..Input::Offer(offer).into()
+        };
+        self.message(&attempt, given).await
     }
 
+    /// Queued by its first poll, see [`Executions`].
     pub async fn cancel(&self, attempt: &AttemptId) -> Result<(), Unacknowledged> {
-        self.message(attempt, Input::Cancel, String::new()).await
+        self.message(attempt, Input::Cancel.into()).await
     }
 
-    pub async fn steer(
-        &self,
-        attempt: &AttemptId,
-        sealed: bool,
-        text: String,
-    ) -> Result<(), Unacknowledged> {
-        self.message(attempt, Input::Steer { sealed }, text).await
+    /// A steer that the runtime takes or refuses is acknowledged then, not at the end of the turn.
+    ///
+    /// Queued by its first poll, see [`Executions`].
+    pub async fn steer(&self, attempt: &AttemptId, steer: Steer) -> Result<(), Unacknowledged> {
+        let sealed = steer.sealed;
+        let given = Given {
+            steer: Some(steer),
+            ..Input::Steer { sealed }.into()
+        };
+        self.message(attempt, given).await
     }
 
+    /// Queued by its first poll, see [`Executions`].
     pub async fn host_decided(
         &self,
         attempt: &AttemptId,
@@ -170,7 +239,7 @@ impl Executions {
         verdict: device::Verdict,
     ) -> Result<(), Unacknowledged> {
         let input = Input::HostDecided { approval, verdict };
-        self.message(attempt, input, String::new()).await
+        self.message(attempt, input.into()).await
     }
 
     pub fn claim_accepted(&self, attempt: &AttemptId) {
@@ -186,17 +255,16 @@ impl Executions {
         self.0.give(attempt, Input::ReportAnswered.into());
     }
 
-    async fn message(
-        &self,
-        attempt: &AttemptId,
-        input: Input,
-        content: String,
-    ) -> Result<(), Unacknowledged> {
+    /// See [`Input::ReportTooEarly`].
+    pub fn report_too_early(&self, attempt: &AttemptId) {
+        self.0.give(attempt, Input::ReportTooEarly.into());
+    }
+
+    async fn message(&self, attempt: &AttemptId, given: Given) -> Result<(), Unacknowledged> {
         let (acknowledge, acknowledged) = oneshot::channel();
         let given = Given {
-            content,
             acknowledge: Some(acknowledge),
-            ..input.into()
+            ..given
         };
         self.0.give(attempt, given);
         acknowledged.await.map_err(|_| Unacknowledged)
@@ -206,8 +274,10 @@ impl Executions {
 /// An input, and what the rules do not see of it.
 struct Given {
     input: Input,
-    /// The content of an offer, a steer or a result.
+    /// With [`Input::Offer`].
     content: String,
+    /// With [`Input::Steer`].
+    steer: Option<Steer>,
     /// With [`Input::Admitted`].
     work: Option<Work>,
     /// Dropped when the message has to come again.
@@ -219,6 +289,7 @@ impl From<Input> for Given {
         Self {
             input,
             content: String::new(),
+            steer: None,
             work: None,
             acknowledge: None,
         }
@@ -254,7 +325,7 @@ impl Shared {
                 shared: self.clone(),
                 attempt: attempt.clone(),
             };
-            tokio::spawn(at.run(inputs));
+            at.spawn(at.clone().run(inputs));
             task
         });
         // This fails only after a panic of the task, and then nothing is acknowledged.
@@ -283,6 +354,23 @@ impl fmt::Debug for At {
 impl At {
     fn give(&self, given: Given) {
         self.shared.give(&self.attempt, given);
+    }
+
+    /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
+    fn spawn(&self, part: impl Future<Output = ()> + Send + 'static) {
+        let part = tokio::spawn(part);
+        let at = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = part.await {
+                let trouble = format!("execution {}: {error}", at.attempt);
+                at.shared.trouble.send_replace(trouble);
+            }
+        });
+    }
+
+    fn refuse_steer(&self, message: String, cause: NotSteered) {
+        let refusal = Outgoing::RefuseSteer { message, cause };
+        self.shared.outbox.send(&self.attempt, refusal);
     }
 
     async fn run(self, mut inputs: mpsc::UnboundedReceiver<Given>) {
@@ -324,21 +412,28 @@ struct Task {
 struct Worker {
     tools: Arc<Tools>,
     started: watch::Receiver<Option<Started>>,
-    steers: mpsc::UnboundedSender<Steer>,
+    steers: mpsc::UnboundedSender<Waiting>,
 }
 
-struct Steer {
-    text: String,
-    acknowledge: Option<oneshot::Sender<()>>,
-}
+/// A steer, and how to acknowledge it.
+type Waiting = (Steer, Option<oneshot::Sender<()>>);
 
 #[derive(Clone)]
 enum Started {
-    Open(Arc<dyn Control>),
+    Open(Arc<dyn Control>, Arc<Mutex<Turn>>),
     /// The start failed, and nothing of it runs.
     Nothing,
     /// The start failed, and nothing in this process can prove that it left nothing behind.
     Unproven(StillRunning),
+}
+
+impl Worker {
+    fn turn(&self) -> Option<Arc<Mutex<Turn>>> {
+        match &*self.started.borrow() {
+            Some(Started::Open(_, turn)) => Some(turn.clone()),
+            Some(Started::Nothing | Started::Unproven(_)) | None => None,
+        }
+    }
 }
 
 impl Task {
@@ -346,13 +441,14 @@ impl Task {
         let Given {
             input,
             content,
+            mut steer,
             work,
             mut acknowledge,
         } = given;
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let effects = match decide(current, input) {
             Decision::Commit { next, effects } => {
-                self.persist(next, &content).await;
+                self.persist(next, content).await;
                 if work.is_some() {
                     self.work = work;
                 }
@@ -375,7 +471,7 @@ impl Task {
                     let Entry {
                         execution, offer, ..
                     } = self.stored();
-                    tokio::spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
+                    at.spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
                 }
                 Effect::Send(message) => {
                     let report = match &message {
@@ -395,7 +491,7 @@ impl Task {
                     });
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
-                    tokio::spawn(run_worker(at.clone(), work, tools.clone(), sender, queue));
+                    at.spawn(run_worker(at.clone(), work, tools.clone(), sender, queue));
                     self.worker = Some(Worker {
                         tools,
                         started,
@@ -409,7 +505,7 @@ impl Task {
                 }
                 Effect::StopWorker => {
                     let started = self.worker.as_ref().map(|worker| worker.started.clone());
-                    tokio::spawn(stop_worker(at.clone(), started));
+                    at.spawn(stop_worker(at.clone(), started));
                 }
                 Effect::ReleaseWorkspace => {
                     self.work = None;
@@ -440,29 +536,32 @@ impl Task {
                 Effect::Steer => {
                     // The runtime may take long to answer, and a cancellation must not wait for it.
                     // So whoever hands the steer over also acknowledges it.
-                    if let Some(worker) = &self.worker {
-                        let _ = worker.steers.send(Steer {
-                            text: content.clone(),
-                            acknowledge: acknowledge.take(),
-                        });
+                    if let (Some(worker), Some(steer)) = (&self.worker, steer.take()) {
+                        let _ = worker.steers.send((steer, acknowledge.take()));
                     }
                 }
-                Effect::RefuseSteer => shared.outbox.send(&at.attempt, Outgoing::RefuseSteer),
+                Effect::RefuseSteer(cause) => {
+                    if let Some(Steer { message, .. }) = steer.take() {
+                        at.refuse_steer(message, cause);
+                    }
+                }
             }
         }
     }
 
     /// Returns when the next state is stored. Until then the input has not happened.
-    async fn persist(&mut self, execution: Execution, content: &str) {
+    async fn persist(&mut self, execution: Execution, content: String) {
         let shared = &self.at.shared;
         let (offer, report) = match self.entry.take() {
             Some(entry) => (entry.offer, entry.report),
-            None => (content.to_owned(), None),
+            None => (content, None),
         };
         // Encoded once: a write that failed may have reached the disk.
         let report = report.or_else(|| {
             execution.report()?;
-            Some(shared.outbox.encode(&execution, content))
+            let turn = self.worker.as_ref().and_then(Worker::turn);
+            let turn = turn.as_deref().map(lock);
+            Some(shared.outbox.encode(&execution, turn.as_deref()))
         });
         let entry = Entry {
             execution,
@@ -506,7 +605,7 @@ async fn run_worker(
     work: Work,
     tools: Arc<Tools>,
     started: watch::Sender<Option<Started>>,
-    steers: mpsc::UnboundedReceiver<Steer>,
+    steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
     let Work {
         runtime,
@@ -538,35 +637,51 @@ async fn run_worker(
             return;
         }
     };
-    started.send_replace(Some(Started::Open(control.clone())));
+    let turn = Arc::new(Mutex::new(Turn {
+        session: control.session_ref(),
+        text: String::new(),
+        usage: None,
+    }));
+    started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
         return at.give(fail(error.to_string(), false));
     }
-    tokio::spawn(steer_in_order(control, steers));
+    at.spawn(steer_in_order(at.clone(), control, steers));
 
-    let mut result = String::new();
     let end = loop {
         match events.recv().await {
-            Some(Event::Text { delta }) => result.push_str(&delta),
+            Some(Event::Text { delta }) => lock(&turn).text.push_str(&delta),
+            Some(Event::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            }) => {
+                let more = Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                };
+                let mut turn = lock(&turn);
+                turn.usage = Some(turn.usage.map_or(more, |usage| usage.plus(more)));
+            }
             Some(Event::TurnEnded(end)) => break Some(end),
-            Some(Event::ToolStarted { .. } | Event::ToolEnded { .. } | Event::Usage { .. }) => {}
+            Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {}
             None => break None,
         }
     };
     at.give(match end {
         Some(TurnEnd::Completed) => {
-            let digest = Sha256::digest(&result);
+            let digest = Sha256::digest(&lock(&turn).text);
             let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
             let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
                 unreachable!("the digest is not empty")
             };
-            Given {
-                content: result,
-                ..Input::Completed { result: digest }.into()
-            }
+            Input::Completed { result: digest }.into()
         }
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
@@ -582,7 +697,7 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
         Some(mut started) => {
             let started = started.wait_for(Option::is_some).await;
             match started.ok().and_then(|started| started.clone()) {
-                Some(Started::Open(control)) => control.close().await,
+                Some(Started::Open(control, _)) => control.close().await,
                 Some(Started::Nothing) => Ok(()),
                 Some(Started::Unproven(error)) => Err(error),
                 None => Err(StillRunning("the start broke off".into())),
@@ -599,11 +714,23 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
 }
 
 /// Hands one steer after the other to the runtime, until the worker is gone.
-async fn steer_in_order(control: Arc<dyn Control>, mut steers: mpsc::UnboundedReceiver<Steer>) {
-    while let Some(Steer { text, acknowledge }) = steers.recv().await {
-        if control.steer(text).await.is_ok()
-            && let Some(acknowledge) = acknowledge
-        {
+async fn steer_in_order(
+    at: At,
+    control: Arc<dyn Control>,
+    mut steers: mpsc::UnboundedReceiver<Waiting>,
+) {
+    while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
+        if let Err(error) = control.steer(text).await {
+            let cause = match error {
+                ControlError::Unsupported => NotSteered::Unsupported,
+                ControlError::TooLong => NotSteered::TooLong,
+                ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
+                    NotSteered::NotActive
+                }
+            };
+            at.refuse_steer(message, cause);
+        }
+        if let Some(acknowledge) = acknowledge {
             let _ = acknowledge.send(());
         }
     }

@@ -173,8 +173,8 @@ pub enum Event {
         call: String,
         failed: bool,
     },
-    /// What the requests to the model used. `None` is a number that the agent does not know, which is
-    /// not the same as zero.
+    /// What the requests to the model used since the last event of this kind. `None` is a number that
+    /// the agent does not know, which is not the same as zero.
     Usage {
         /// Everything that the model read, with the parts that a cache gave or took.
         input_tokens: Option<u64>,
@@ -246,8 +246,8 @@ pub trait Runtime: Send + Sync {
 
     /// Starts a session. Call [`open`], which first checks the launch against the descriptor.
     ///
-    /// A start has no time limit of its own. A caller that drops it gets no proof that everything
-    /// has ended, so the workspace must stay locked.
+    /// A caller that drops it gets no proof that everything has ended, so the workspace must stay
+    /// locked. Limit the time inside, as the client of a worker process does.
     async fn start(&self, launch: Launch) -> Result<Session, OpenError>;
 }
 
