@@ -1,25 +1,26 @@
 //! Which device may read which blob, and which run names it.
 //!
 //! The commit that creates a run writes two rows for each blob that its offer names. One lets the
-//! device read the blob, and its body is the content type that the offer gives. The other, in the
-//! area `blob-uses`, says that the run needs the blob. An artifact that names a blob writes such a
-//! row too, under another reason, because a clean-up can end the one and keep the other. It finds
-//! them from both sides: in the index `run` by the run and the reason, and in the index `blob` by
-//! the digest.
+//! device read the blob, and its body is the content type that the offer gives. The other keeps the
+//! blob, see [`byok_store::blob_rows`]. The commit that ends an attempt keeps what its report names.
 
 use super::Runs;
+use byok_kernel::attempt::Attempt;
 use byok_kernel::run::Submission;
-use byok_kernel::{InstallationId, RunId, TenantId};
+use byok_kernel::{InstallationId, TenantId};
 use byok_store::StoreError;
+use byok_store::blob_rows::{self, Namer, names};
 use byok_store::blobs::BlobId;
-use byok_store::runs::{JoinError, Place, RowChange};
+use byok_store::runs::{JoinError, Joined, RowChange, RowCheck};
+use byok_wire::v9::Payload;
 use byok_wire::v9::common::{BlobRef, InputImage};
+use byok_wire::v9::lifecycle::Decline;
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::sealed::{Ciphertext, CiphertextRef};
+use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
 use std::collections::BTreeMap;
 
 const AREA: &str = "blob-readers";
-const USES: &str = "blob-uses";
 
 fn key(device: &InstallationId, id: BlobId) -> String {
     format!("{device}/{}", id.hex())
@@ -83,39 +84,45 @@ fn named(offer: &Offer) -> Vec<Reference<'_>> {
     named
 }
 
-/// Why a run needs a blob.
-#[derive(Clone, Copy)]
-pub(super) enum Reason {
-    Offer,
-    Artifact,
-}
-
-pub(super) fn needs(run: &RunId, id: BlobId, reason: Reason) -> RowChange {
-    let reason = match reason {
-        Reason::Offer => "offer",
-        Reason::Artifact => "artifact",
+/// The blobs that the last report of an attempt names. Whoever keeps the report needs them.
+fn reported(said: &Payload) -> Vec<Reference<'_>> {
+    if let Payload::TaskComplete(complete) = said
+        && let Complete::Plain(plain) = &**complete
+    {
+        let refs = plain.artifact_refs.iter().flatten();
+        return refs.map(Reference::from).collect();
+    }
+    let sealed = if let Payload::TaskComplete(complete) = said
+        && let Complete::Sealed(complete) = &**complete
+    {
+        &complete.sealed
+    } else if let Payload::TaskFail(fail) = said
+        && let Fail::Sealed(fail) = &**fail
+    {
+        &fail.sealed
+    } else if let Payload::TaskCancelled(cancelled) = said
+        && let Cancelled::Sealed(cancelled) = &**cancelled
+    {
+        &cancelled.sealed
+    } else if let Payload::TaskDecline(decline) = said
+        && let Decline::Sealed(decline) = &**decline
+    {
+        &decline.sealed
+    } else {
+        return Vec::new();
     };
-    let place = |index: &str, group: String| Place {
-        index: index.into(),
-        group,
-        at: 0,
-    };
-    RowChange {
-        area: USES.into(),
-        key: format!("{}/{run}/{reason}", id.hex()),
-        expected: None,
-        body: String::new(),
-        places: vec![
-            place("run", format!("{run}/{reason}")),
-            place("blob", id.hex()),
-        ],
-        wake: None,
+    match &sealed.ciphertext {
+        Ciphertext::Blob(blob) => vec![blob.into()],
+        Ciphertext::Inline(_) => Vec::new(),
     }
 }
 
-/// The rows that a commit needs for its new runs, by area and key.
+/// What a commit needs for the blobs that it names, by area and key.
 #[derive(Default)]
-pub(super) struct Readers(BTreeMap<(String, String), RowChange>);
+pub(super) struct Readers {
+    rows: BTreeMap<(String, String), RowChange>,
+    checks: BTreeMap<BlobId, RowCheck>,
+}
 
 impl Readers {
     /// Fails when the tenant does not have a blob that the offer names.
@@ -127,8 +134,10 @@ impl Readers {
         offer: &Offer,
     ) -> Result<(), JoinError<UnknownBlob>> {
         for blob in named(offer) {
-            let id = runs.known(tenant, &blob).await?;
-            self.add(needs(&submission.id, id, Reason::Offer));
+            let (id, check) = runs.known(tenant, &blob).await?;
+            // The first check holds, so a blob that changes between two offers is a lost race.
+            self.checks.entry(id).or_insert(check);
+            self.add(names(id, Namer::Offer(&submission.id)));
             let key = key(&submission.installation, id);
             let row = runs.store.load_row(tenant, AREA, &key).await?;
             if row.as_ref().map(|row| &*row.value) != Some(blob.content_type) {
@@ -145,32 +154,58 @@ impl Readers {
         Ok(())
     }
 
-    fn add(&mut self, row: RowChange) {
-        self.0.insert((row.area.clone(), row.key.clone()), row);
+    /// Keeps the blobs of a report. One that the device does not have here was never its result, and
+    /// the work counts without it.
+    pub async fn keep(
+        &mut self,
+        runs: &Runs,
+        tenant: &TenantId,
+        attempt: &Attempt,
+        said: &Payload,
+    ) -> Result<(), StoreError> {
+        let Some(run) = attempt.run() else {
+            return Ok(());
+        };
+        for blob in reported(said) {
+            let (id, check) = match runs.own(tenant, attempt.installation(), &blob).await {
+                Ok(own) => own,
+                Err(JoinError::Refused(_)) => continue,
+                Err(JoinError::Store(error)) => return Err(error),
+            };
+            let name = names(id, Namer::Artifact(run));
+            let there = runs.store.load_row(tenant, &name.area, &name.key).await?;
+            if there.is_none() {
+                self.checks.entry(id).or_insert(check);
+                self.add(name);
+            }
+        }
+        Ok(())
     }
 
-    pub fn into_rows(self) -> impl Iterator<Item = RowChange> {
-        self.0.into_values()
+    fn add(&mut self, row: RowChange) {
+        self.rows.insert((row.area.clone(), row.key.clone()), row);
+    }
+
+    pub fn finish(self, joined: &mut Joined) {
+        joined.checks.extend(self.checks.into_values());
+        joined.rows.extend(self.rows.into_values());
     }
 }
 
 impl Runs {
-    /// The id of a blob that the tenant has as this reference says.
+    /// The id of a blob that the tenant has as this reference says, and what has to be unchanged
+    /// when a commit names it.
     pub(super) async fn known(
         &self,
         tenant: &TenantId,
         blob: &Reference<'_>,
-    ) -> Result<BlobId, JoinError<UnknownBlob>> {
+    ) -> Result<(BlobId, RowCheck), JoinError<UnknownBlob>> {
         let unknown = || JoinError::Refused(UnknownBlob(blob.blob.to_owned()));
         let id = BlobId::parse(blob.blob).filter(|_| blob.blob == blob.hash);
         let id = id.ok_or_else(unknown)?;
-        let stored = self.blobs.size(tenant, id).await;
-        let stored = stored.map_err(|error| StoreError::Backend(error.into()))?;
-        if stored.is_some_and(|size| i64::try_from(size) == Ok(blob.size)) {
-            Ok(id)
-        } else {
-            Err(unknown())
-        }
+        let found = blob_rows::find(&*self.store, tenant, id).await?;
+        let found = found.filter(|found| i64::try_from(found.size) == Ok(blob.size));
+        Ok((id, found.ok_or_else(unknown)?.check))
     }
 
     /// The content type of a blob that the device may read.
