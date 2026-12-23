@@ -7,7 +7,7 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
-use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
+use crate::gateway::{Gateway, Limits, Serving, SubmitResult, Tools as _};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
@@ -23,6 +23,7 @@ use byok_runtime::{
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
+use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::ResultDocument;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -421,6 +422,31 @@ impl Shared {
         let _ = task.send(given);
     }
 
+    /// Refuses to resume a session whose tools have changed: its whole history would cost the full
+    /// price again. The Host hears it before the claim and can begin another session.
+    async fn same_tools(&self, work: &Work) -> Result<(), Declined> {
+        let Some(session) = &work.launch.resume else {
+            return Ok(());
+        };
+        let began_with = loop {
+            match self.journal.session_tools(&session.0).await {
+                Ok(tools) => break tools,
+                Err(error) => self.again(error).await,
+            }
+        };
+        let submit = work.result.clone().map(SubmitResult::new);
+        let tools = submit.map(|submit| submit.listed().digest);
+        if began_with == tools {
+            return Ok(());
+        }
+        Err(Declined::Unable(Refusal {
+            reason: "the session began with other tools".into(),
+            code: Some(DeclineCode::ReaderSessionUnavailable),
+            cause: None,
+            retryable: false,
+        }))
+    }
+
     async fn serve(
         &self,
         contract: Option<ResultContract>,
@@ -755,7 +781,12 @@ impl Task {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
-    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+    let admitted = match at.shared.workspaces.admit(&offer, &content).await {
+        // An error releases what the admission holds, because it ends the execution.
+        Ok(work) => at.shared.same_tools(&work).await.map(|()| work),
+        Err(declined) => Err(declined),
+    };
+    at.give(match admitted {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
             let runner = device::Runner {
@@ -854,6 +885,20 @@ async fn run_worker(
     // The session opened too late. The agent must not begin, because that costs money.
     if *ended.borrow() {
         return;
+    }
+    // Before the agent reads the tools: later nobody knows what the session began with.
+    if let Some((_, serving)) = &served {
+        let session = control.session_ref();
+        let journal = &at.shared.journal;
+        while let Err(error) = journal
+            .keep_session_tools(&session.0, serving.digest())
+            .await
+        {
+            at.shared.again(error).await;
+            if *ended.borrow() {
+                return;
+            }
+        }
     }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());

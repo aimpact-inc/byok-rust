@@ -41,10 +41,10 @@ fn a_journal_of_another_format_and_the_store_of_a_host_are_refused() {
     drop(SqliteJournal::open(&path).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 2)
+        .pragma_update(None, "user_version", 3)
         .unwrap();
     let refused = SqliteJournal::open(&path).unwrap_err();
-    assert!(matches!(refused, StoreError::Format { found: 2, .. }));
+    assert!(matches!(refused, StoreError::Format { found: 3, .. }));
 
     let path = dir.path().join("store");
     drop(SqliteStore::open(&path).unwrap());
