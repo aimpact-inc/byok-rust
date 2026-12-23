@@ -10,7 +10,7 @@ mod support;
 
 use byok_bot_collaboration::routine::{Error, New};
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::store::{self, Call, Intent};
+use byok_bot_collaboration::store::{self, Bots, Call, Intent};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
 use serde_json::{Value, json};
@@ -291,7 +291,7 @@ async fn a_bot_that_is_paused_starts_nothing_and_one_that_is_archived_never_agai
             standing,
         });
         let host = stage.host();
-        host.bots()
+        Bots::new(host.runs().clone())
             .execute(&tenant(), &call, stage.now())
             .await
             .unwrap();

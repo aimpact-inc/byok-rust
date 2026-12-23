@@ -3,8 +3,8 @@
 use super::Error;
 use crate::rules::{
     ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
-    Lane, Later, Live, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope,
-    Slots, SlotsOf, Status, Step, Thread, Turn, TurnEnd, WhyNot,
+    Full, Lane, Later, Live, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row, Rule,
+    Scope, Slots, SlotsOf, Status, Step, Thread, Turn, TurnEnd, WhyNot,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, UnknownBlob};
@@ -221,7 +221,17 @@ impl Record for Thread {
 
 /// When something may have to happen to a thread although nobody asks for it.
 pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
-    let ready = thread.next().filter(|next| next.block.is_none());
+    deadlines(thread).chain(ready(thread))
+}
+
+/// Since when the next turn can start.
+pub(super) fn ready(thread: &Thread) -> Option<u64> {
+    let next = thread.next().filter(|next| next.block.is_none());
+    next.map(|next| next.since)
+}
+
+/// The same without the start of the next turn.
+pub(super) fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
     let approved = thread.asks().iter().filter_map(|ask| match ask {
         Ask::Card {
             step: Step::Approved { approval },
@@ -229,24 +239,18 @@ pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
         } => Some(approval.at),
         Ask::Card { .. } | Ask::Question { .. } => None,
     });
-    deadlines(thread)
-        .chain(ready.map(|next| next.since))
-        .chain(approved)
-}
-
-/// The same without the start of the next turn.
-fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
     let times = [
         thread.may_close_at(),
         thread.card_due_at(),
         thread.question_due_at(),
     ];
-    times.into_iter().flatten()
+    times.into_iter().flatten().chain(approved)
 }
 
 /// Threads that wait for a slot, by what they wait for. It stands beside [`Record::places`] until
 /// the thread changes.
 pub(super) const WAITS: &str = "waits";
+const PAUSE_MS: u64 = 60 * 1000;
 
 /// Something came free that threads can wait for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +276,15 @@ impl Record for Freeing {
 
 pub(super) fn room_of(slots: &SlotsOf) -> String {
     slots_key(slots)
+}
+
+/// Whether whoever finds this full waits in this room.
+pub(super) fn is_room_of(room: &str, full: &Full) -> bool {
+    room.starts_with(match full {
+        Full::Device => "device/",
+        Full::Bot => "bot/",
+        Full::Home => "home/",
+    })
 }
 
 /// The home that this run writes in.
@@ -645,17 +658,20 @@ impl<'a> Rows<'a> {
     }
 
     /// Lets a thread wait for a slot, without a time at which to try again.
-    /// It is due again at `until` when nothing comes free.
+    /// It is due again at `until` when nothing comes free. What is due now cannot happen now, or it
+    /// would have happened before a start, so it is tried again after a pause.
     pub fn wait(
         &mut self,
         thread: &Thread,
         room: String,
         since: u64,
         until: Option<u64>,
+        now: u64,
     ) -> Result<(), StoreError> {
         self.replace(thread)?;
         if let Some(row) = self.written.last_mut() {
-            row.wake = deadlines(thread).chain(until).min();
+            let later = |at| if at <= now { now + PAUSE_MS } else { at };
+            row.wake = deadlines(thread).map(later).chain(until).min();
             row.places.push(Place {
                 index: WAITS.into(),
                 group: room,
