@@ -6,7 +6,7 @@ mod register;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    Act, Bots, Call, Error, Find, Heard, Intent, Offered, Request, Start, Started,
+    Act, Bots, Call, Error, Find, Heard, Intent, Offered, PassOn, Request, Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
@@ -158,12 +158,20 @@ fn kind() -> Kind {
     }
 }
 
+fn target() -> Target {
+    Target::Connection {
+        id: "mailbox".into(),
+        label: "me@example.org".into(),
+    }
+}
+
 fn action(id: &str) -> NewAsk {
     NewAsk::Action {
         id: card(id),
         digest: id.into(),
         action: Action {
             kind: kind(),
+            target: target(),
             summary: "summary".into(),
             draft: "{}".into(),
         },
@@ -210,11 +218,10 @@ fn starts(id: &str, new: &str, claim: &str) -> Act {
     }
 }
 
-fn acted(id: &str, new: &str, claim: &str) -> Intent {
+fn acted(id: &str, new: &str) -> Intent {
     Intent::EndAction {
         card: card(id),
         new: turn(new),
-        claim: ClaimId::new(claim).unwrap(),
         report: ActionReport::Done { result: None },
     }
 }
@@ -263,6 +270,37 @@ fn hands_out(to: &str, new: &str) -> Deed {
 fn tells(to: &str, new: &str) -> Deed {
     let (thread, turn, text) = (thread(to), turn(new), "text".into());
     Deed::Message { thread, turn, text }
+}
+
+fn forwards(to: &str, new: &str, message: &str) -> Deed {
+    Deed::Forward {
+        thread: thread(to),
+        turn: turn(new),
+        message: message.into(),
+        note: None,
+    }
+}
+
+/// A message has the id of its turn here.
+fn reacts(to: &str, emoji: &str) -> Deed {
+    Deed::React {
+        turn: turn(to),
+        message: to.into(),
+        emoji: emoji.into(),
+    }
+}
+
+/// The owner sends the reply of this turn to the main thread.
+fn passes_on(said: &str, new: &str) -> Intent {
+    Intent::Forward {
+        thread: thread("main"),
+        new: turn(new),
+        what: PassOn::Reply {
+            turn: turn(said),
+            text: "Done".into(),
+        },
+        note: Some("Look".into()),
+    }
 }
 
 fn standing(key: &'static str, standing: Standing) -> Do {
@@ -389,7 +427,7 @@ fn story() -> Vec<Do> {
         ask("r7.1", "s2", vec![action("c1"), question("q1")]),
         Do::Call(Some("approve"), decides("c1", "a1", Verdict::ApproveAlways)),
         Do::Act(starts("c1", "a1", "claim")),
-        Do::Call(Some("acted"), acted("c1", "a1", "claim")),
+        Do::Call(Some("acted"), acted("c1", "a1")),
         Do::Call(
             Some("answer"),
             Intent::Answer {
@@ -509,7 +547,9 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
     let done = ActionOutcome::Done { result: None };
     assert!(matches!(end.unwrap().ending, CardEnding::Approved { outcome, .. } if outcome == done));
     let scope = Scope::Bot(bot());
-    let rule = bots.rule(&tenant(), &owner(), &scope, &kind().action).await;
+    let account = target();
+    let (action, on) = (&kind().action, account.connection());
+    let rule = bots.rule(&tenant(), &owner(), &scope, action, on).await;
     assert!(rule.unwrap().unwrap().is_allowed());
     assert_eq!(bots.turn(&tenant(), &turn("unused")).await.unwrap(), None);
     let mail = store.deliveries(&tenant(), &device(), 0, 100).await;
@@ -584,7 +624,14 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         let mut kind = kind();
         kind.action = format!("action-{number:03}");
         let (by, scope) = (owner(), Scope::All);
-        say(Intent::Allow { by, scope, kind }).await;
+        let target = target();
+        say(Intent::Allow {
+            by,
+            scope,
+            kind,
+            target,
+        })
+        .await;
         act(&bots, Do::Done, 1).await.unwrap();
     }
     drop((store, bots));
@@ -611,13 +658,18 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             10,
         ),
         (Do::Act(starts("c1", "a1", "claim")), 10),
-        (Do::Call(None, acted("c1", "a1", "claim")), 10),
+        (Do::Call(None, acted("c1", "a1")), 10),
         (Do::Call(None, send("main", "t0")), 10),
         (Do::Start(start("main", "t0", "r0")), 10),
         (claim("r0.1"), 10),
         (
             result("r0.1", "s0", Vec::new(), {
-                vec![hands_out("side", "b1"), tells("idle-001", "b2")]
+                vec![
+                    hands_out("side", "b1"),
+                    tells("idle-001", "b2"),
+                    forwards("ready-000", "b3", "t0"),
+                    reacts("t0", "1"),
+                ]
             }),
             10,
         ),
@@ -637,6 +689,7 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
             Do::Execute("r3", run::Command::Cancel { reason: "x".into() }),
             10,
         ),
+        (Do::Call(None, passes_on("t0", "f1")), 10),
         (
             Do::Call(
                 None,
@@ -1056,7 +1109,12 @@ async fn one_caller_carries_an_action_out_and_a_rule_holds_until_it_is_taken_bac
     let ready = bots.find(&tenant(), Find::Approved, None, 9).await;
     assert_eq!(ready.unwrap().len(), 1);
     let (by, scope, action) = (owner(), Scope::Bot(bot()), kind().action);
-    let revoke = Intent::Revoke { by, scope, action };
+    let revoke = Intent::Revoke {
+        by,
+        scope,
+        action,
+        connection: target().connection().map(str::to_owned),
+    };
     call(&bots, None, revoke, 5).await.unwrap();
     let refused = bots.act(&tenant(), &starts("c2", "a2", "late"), 6).await;
     assert_eq!(refused.unwrap(), Reply::Done);
@@ -1066,6 +1124,42 @@ async fn one_caller_carries_an_action_out_and_a_rule_holds_until_it_is_taken_bac
     assert!(
         matches!(end.unwrap().ending, CardEnding::Approved { outcome, .. } if outcome == revoked)
     );
+}
+
+#[tokio::test]
+async fn a_card_that_ended_as_unknown_takes_the_first_late_report() {
+    let dir = TempDir::new().unwrap();
+    let bots = working(&dir.path().join(FILE)).await;
+    answer(&bots, "t1", "t1.1", vec![action("c1")]).await;
+    let approve = decides("c1", "a1", Verdict::Approve);
+    call(&bots, None, approve, 2).await.unwrap();
+    bots.act(&tenant(), &starts("c1", "a1", "claim"), 3)
+        .await
+        .unwrap();
+    let expire = Intent::ExpireCard {
+        card: card("c1"),
+        new: turn("a1"),
+    };
+    call(&bots, None, expire, 60_003).await.unwrap();
+    let waiting = bots.thread(&tenant(), &thread("work")).await.unwrap();
+    let not_found_out = Intent::EndAction {
+        card: card("c1"),
+        new: turn("a3"),
+        report: ActionReport::NotFoundOut,
+    };
+    for (report, at) in [(acted("c1", "a2"), 70_000), (not_found_out, 80_000)] {
+        call(&bots, None, report, at).await.unwrap();
+        let end = bots.card_end(&tenant(), &card("c1")).await.unwrap();
+        let CardEnding::Approved { outcome, .. } = end.unwrap().ending else {
+            panic!()
+        };
+        let report = ActionReport::Done { result: None };
+        let later = Later::Learned { at: 70_000, report };
+        let why = Lost::Deadline;
+        assert_eq!(outcome, ActionOutcome::Unknown { why, later });
+    }
+    let after = bots.thread(&tenant(), &thread("work")).await.unwrap();
+    assert_eq!(after, waiting);
 }
 
 #[tokio::test]
@@ -1168,6 +1262,99 @@ async fn the_main_thread_hands_out_work_while_few_threads_are_active() {
     assert_eq!(late.unwrap().queue().len(), 2);
     let idle = bots.thread(&tenant(), &thread("idle")).await.unwrap();
     assert_eq!(idle.unwrap().title().as_str(), "Later");
+}
+
+/// The stop and the result read the same rows. Whichever comes second sees the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_beside_a_result_leaves_no_work_that_starts_later() {
+    let mut came_first = 0;
+    for turn_only in [true, false].repeat(12) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        let bots = working(&path).await;
+        act(&bots, Do::Start(start("work", "t1", "r1")), 1)
+            .await
+            .unwrap();
+        act(&bots, claim("r1.1"), 1).await.unwrap();
+        let goes_on = Deed::Continue {
+            turn: turn("t2"),
+            request: "next".into(),
+        };
+        let stop = if turn_only {
+            Do::Call(
+                None,
+                Intent::CancelTurn {
+                    thread: thread("work"),
+                    turn: turn("t1"),
+                },
+            )
+        } else {
+            standing("stop", Standing::Suspended)
+        };
+        let mut both = JoinSet::new();
+        for what in [result("r1.1", "s1", Vec::new(), vec![goes_on]), stop] {
+            let (_, bots) = open(&path).await;
+            both.spawn(async move { act(&bots, what, 2).await.unwrap() });
+        }
+        both.join_all().await;
+        if !turn_only {
+            // The Bot works again before anybody ended its work.
+            act(&bots, standing("go", Standing::Active), 3)
+                .await
+                .unwrap();
+            let withdraw = Intent::Withdraw {
+                thread: thread("work"),
+            };
+            call(&bots, None, withdraw, 3).await.unwrap();
+        }
+        let end = async |id| bots.turn_end(&tenant(), &turn(id)).await.unwrap();
+        let first = end("t1").await.unwrap();
+        assert_eq!(first.ending, Ending::Succeeded { note: None });
+        let why = if turn_only {
+            WhyNot::TurnStopped
+        } else {
+            WhyNot::BotStopped
+        };
+        match (first.refused.as_slice(), end("t2").await) {
+            ([refused], None) => {
+                assert_eq!(refused.why, why);
+                came_first += 1;
+            }
+            ([], Some(next)) => assert_eq!(next.ending, Ending::Cancelled),
+            other => panic!("{other:?}"),
+        }
+        let row = bots.thread(&tenant(), &thread("work")).await.unwrap();
+        assert!(row.unwrap().queue().is_empty());
+    }
+    eprintln!("the stop came first {came_first} times of 24");
+}
+
+#[tokio::test]
+async fn what_was_said_goes_on_in_its_words_and_gets_reactions() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    call(&bots, None, opens("work"), 0).await.unwrap();
+    let deeds = vec![
+        forwards("work", "b1", "m1"),
+        forwards("work", "b2", "other"),
+        reacts("m1", "1"),
+        reacts("nobody", "1"),
+    ];
+    let refused = directs(&bots, "m1", "m1.1", deeds).await;
+    assert_eq!(refused, [WhyNot::NoMessage; 2]);
+    let deeds = vec![reacts("m1", "2"), reacts("m2", "1")];
+    assert_eq!(directs(&bots, "m2", "m2.1", deeds).await, []);
+    let given = bots.reactions(&tenant(), &turn("m1")).await.unwrap();
+    assert_eq!(given.unwrap().to["m1"], ["1", "2"]);
+
+    call(&bots, None, passes_on("m1", "f1"), 1).await.unwrap();
+    let turn_of = async |id| bots.turn(&tenant(), &turn(id)).await.unwrap().unwrap();
+    let (by_bot, by_owner) = (turn_of("b1").await, turn_of("f1").await);
+    assert_eq!((&by_bot.root, &by_owner.root), (&turn("m1"), &turn("f1")));
+    assert_eq!(by_owner.authority, Authority::Bot);
+    let missing = call(&bots, None, passes_on("f1", "f2"), 1).await;
+    assert!(matches!(missing, Err(Error::NotFound)), "{missing:?}");
 }
 
 #[tokio::test]
