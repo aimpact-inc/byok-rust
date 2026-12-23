@@ -2,7 +2,8 @@
 
 use super::Error;
 use crate::rules::{
-    Block, Bot, Effect, Lane, Live, Plan, Receipt, Root, Row, Slots, SlotsOf, Thread, Turn, TurnEnd,
+    Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question, QuestionEnd, Receipt, Root,
+    Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
@@ -10,7 +11,7 @@ use byok_store::StoreError;
 use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) trait Record: Serialize + DeserializeOwned {
     const AREA: &'static str;
@@ -61,6 +62,11 @@ pub enum Find<'a> {
     WithWork(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
+    /// Threads with an approved action that has not started, by the time of the approval.
+    Approved,
+    /// Threads with an action that somebody carries out, by its deadline. A process that starts
+    /// again finds the claims of the process that it replaces here.
+    Acting,
 }
 
 impl Find<'_> {
@@ -73,6 +79,8 @@ impl Find<'_> {
             Self::BlockedBy(root) => ("blocked_by", root.as_str()),
             Self::WithWork(bot) => ("with_work", bot.as_str()),
             Self::Review => ("review", ""),
+            Self::Approved => ("approved", ""),
+            Self::Acting => ("acting", ""),
         }
     }
 
@@ -121,11 +129,85 @@ impl Record for Thread {
         if let Some(due) = review.and_then(|review| review.due) {
             places.push(Find::Review.at(due));
         }
+        let steps = || {
+            self.asks().iter().filter_map(|ask| match ask {
+                Ask::Card { step, .. } => Some(step),
+                Ask::Question { .. } => None,
+            })
+        };
+        let approved = steps().filter_map(|step| match step {
+            Step::Approved { approval } => Some(approval.at),
+            Step::Pending { .. } | Step::Acting { .. } => None,
+        });
+        places.extend(approved.min().map(|at| Find::Approved.at(at)));
+        let acting = steps().filter_map(|step| match step {
+            Step::Acting { until, .. } => Some(*until),
+            Step::Pending { .. } | Step::Approved { .. } => None,
+        });
+        places.extend(acting.min().map(|at| Find::Acting.at(at)));
         places
     }
 
     fn wake(&self) -> Option<u64> {
-        self.may_close_at()
+        times(self).min()
+    }
+}
+
+/// When something may have to happen to a thread although nobody asks for it.
+pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
+    let times = [
+        thread.may_close_at(),
+        thread.card_due_at(),
+        thread.question_due_at(),
+    ];
+    times.into_iter().flatten()
+}
+
+impl Record for Card {
+    const AREA: &'static str = "bot.card";
+
+    fn key(&self) -> String {
+        self.id.to_string()
+    }
+}
+
+impl Record for CardEnd {
+    const AREA: &'static str = "bot.card_end";
+
+    fn key(&self) -> String {
+        self.card.to_string()
+    }
+}
+
+impl Record for Question {
+    const AREA: &'static str = "bot.question";
+
+    fn key(&self) -> String {
+        self.id.to_string()
+    }
+}
+
+impl Record for QuestionEnd {
+    const AREA: &'static str = "bot.question_end";
+
+    fn key(&self) -> String {
+        self.question.to_string()
+    }
+}
+
+impl Record for Rule {
+    const AREA: &'static str = "bot.rule";
+
+    fn key(&self) -> String {
+        rule_key(self.owner(), self.scope(), self.action())
+    }
+}
+
+/// The parts can hold any character, so each is quoted.
+pub(super) fn rule_key(owner: &PersonId, scope: &Scope, action: &str) -> String {
+    match scope {
+        Scope::Bot(bot) => format!("{:?}/{:?}/{action:?}", owner.as_str(), bot.as_str()),
+        Scope::All => format!("{:?}/*/{action:?}", owner.as_str()),
     }
 }
 
@@ -220,12 +302,15 @@ pub(super) struct Begin {
 
 /// The rows of one command, from the first read to the commit. Every row that it read must still
 /// be the same then, written or not, so a command acts as if nothing else ran at the same time.
-/// A row that was missing is not checked. The command creates it, or it is one of [`Slots`] and the
-/// command starts nothing.
+/// A row that was missing is not checked. The command creates it, or it takes effect before whoever
+/// creates it at the same time: a turn that found no rule asks the owner, and one that found no
+/// [`Slots`] starts nothing.
 pub(super) struct Rows<'a> {
     store: &'a dyn RunStore,
     tenant: &'a TenantId,
     seen: BTreeMap<(&'static str, String), Option<u64>>,
+    /// Names of new rows that exist already.
+    taken: BTreeSet<(&'static str, String)>,
     written: Vec<RowChange>,
 }
 
@@ -235,6 +320,7 @@ impl<'a> Rows<'a> {
             store,
             tenant,
             seen: BTreeMap::new(),
+            taken: BTreeSet::new(),
             written: Vec::new(),
         }
     }
@@ -265,9 +351,20 @@ impl<'a> Rows<'a> {
         self.slots(of).await
     }
 
-    pub fn put<T: Record>(&mut self, value: &T) -> Result<(), StoreError> {
-        let seen = self.seen.get(&(T::AREA, value.key()));
-        let change = change(value, seen.copied().flatten())?;
+    /// The command may create this row, so another one must not have the name.
+    pub async fn new_row<T: Record>(&mut self, key: &str) -> Result<(), StoreError> {
+        if self.read::<T>(key).await?.is_some() {
+            self.taken.insert((T::AREA, key.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn put<T: Record>(&mut self, value: &T) -> Result<(), Error> {
+        let name = (T::AREA, value.key());
+        if self.taken.contains(&name) {
+            return Err(Error::IdTaken);
+        }
+        let change = change(value, self.seen.get(&name).copied().flatten())?;
         self.written.push(change);
         Ok(())
     }
@@ -278,7 +375,7 @@ impl<'a> Rows<'a> {
         rows: Vec<Row>,
         effects: Vec<Effect>,
         now: u64,
-    ) -> Result<Option<Begin>, StoreError> {
+    ) -> Result<Option<Begin>, Error> {
         for row in &rows {
             match row {
                 Row::Bot(it) => self.put(it)?,
@@ -288,15 +385,11 @@ impl<'a> Rows<'a> {
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
                 Row::Receipt(it) => self.put(it)?,
-                // Fails rather than losing what the Bot asked.
-                Row::Question(_)
-                | Row::QuestionEnd(_)
-                | Row::Card(_)
-                | Row::CardEnd(_)
-                | Row::Rule(_) => {
-                    let missing = "cards, questions and rules have no rows yet";
-                    return Err(StoreError::Backend(missing.into()));
-                }
+                Row::Question(it) => self.put(it)?,
+                Row::QuestionEnd(it) => self.put(it)?,
+                Row::Card(it) => self.put(it)?,
+                Row::CardEnd(it) => self.put(it)?,
+                Row::Rule(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.
@@ -311,7 +404,7 @@ impl<'a> Rows<'a> {
                 continue;
             }
             let Some((revision, row)) = &cause else {
-                return Err(StoreError::Backend("an effect without a row".into()));
+                return Err(StoreError::Backend("an effect without a row".into()).into());
             };
             self.put(&Outgoing {
                 key: format!("{revision}/{number}/{row}"),

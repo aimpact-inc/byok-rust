@@ -13,11 +13,13 @@ mod rows;
 pub use rows::Find;
 
 use crate::rules::{
-    self, Authority, Bot, Choice, Coalesce, Command, Decision, Effect, Failure, Limits, Live,
-    Message, Outcome, Plan, Receipt, Refusal, Reply, Report, Room, Root, Running, Setup, SlotsOf,
-    Standing, Thread, Title, Turn, TurnEnd, Usage, decide, decide_once,
+    self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
+    Decision, Effect, Failure, Kind, Limits, Live, Message, NewAsk, Offer, OnCard, OnQuestion,
+    Outcome, Plan, Proposal, Question, QuestionEnd, Receipt, Refusal, Reply, Report, Room, Root,
+    Rule, Running, Scope, Setup, SlotsOf, Standing, Thread, Title, Turn, TurnEnd, Usage, Verdict,
+    decide, decide_once,
 };
-use crate::{BotId, PersonId, ThreadId, TurnId};
+use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_kernel::run::{self, Change, Conclusion, Home, Phase, Retry, Run, Submission};
 use byok_kernel::{AgentId, InstallationId, Lane, RunId, TenantId};
@@ -25,7 +27,8 @@ use byok_store::runs::{
     Join, JoinError, Joined, RowCheck, RunError, RunStore, Step, WakingRow, apply, write_rows,
 };
 use byok_store::{Applied, StoreError};
-use rows::{Begin, Outgoing, Record, Rows, Work, change, decode};
+use rows::{Begin, Outgoing, Record, Rows, Work, change, decode, rule_key, times};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -83,7 +86,7 @@ pub struct Request {
 }
 
 /// A [`Command`] with the ids of its rows. The runs of a thread change with [`Bots::start`] and
-/// [`Bots::step`] instead.
+/// [`Bots::step`] instead, and an action starts with [`Bots::act`].
 #[derive(Clone, Debug)]
 pub enum Intent {
     CreateBot {
@@ -156,6 +159,67 @@ pub enum Intent {
         root: TurnId,
         limits: Limits,
     },
+    /// See [`OnCard::Decide`]. In all that follows, `new` is the turn that tells the Bot.
+    DecideCard {
+        card: CardId,
+        new: TurnId,
+        by: PersonId,
+        shown: String,
+        verdict: Verdict,
+    },
+    EndAction {
+        card: CardId,
+        new: TurnId,
+        claim: ClaimId,
+        report: ActionReport,
+    },
+    CancelAction {
+        card: CardId,
+        new: TurnId,
+        by: PersonId,
+    },
+    ExpireCard {
+        card: CardId,
+        new: TurnId,
+    },
+    Answer {
+        question: QuestionId,
+        new: TurnId,
+        by: PersonId,
+        answer: String,
+    },
+    ExpireQuestion {
+        question: QuestionId,
+        new: TurnId,
+    },
+    Allow {
+        by: PersonId,
+        scope: Scope,
+        kind: Kind,
+    },
+    Revoke {
+        by: PersonId,
+        scope: Scope,
+        action: String,
+    },
+}
+
+/// Claims the action of an approved card. See [`OnCard::Start`].
+#[derive(Clone, Debug)]
+pub struct Act {
+    pub card: CardId,
+    /// The turn that tells the Bot when the action cannot start.
+    pub new: TurnId,
+    /// Never used before.
+    pub claim: ClaimId,
+    pub offer: Option<Offer>,
+}
+
+/// What [`Loaded`] loads rows for.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Intent(&'a Intent),
+    Act(&'a Act),
 }
 
 /// Asks for a run of the next turn of a thread. See [`Command::Start`].
@@ -266,6 +330,46 @@ impl Bots {
         self.get(tenant, id.as_str()).await
     }
 
+    pub async fn card(&self, tenant: &TenantId, id: &CardId) -> Result<Option<Card>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// `None` while the thread of the card lists it.
+    pub async fn card_end(
+        &self,
+        tenant: &TenantId,
+        id: &CardId,
+    ) -> Result<Option<CardEnd>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn question(
+        &self,
+        tenant: &TenantId,
+        id: &QuestionId,
+    ) -> Result<Option<Question>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    /// `None` while the thread of the question lists it.
+    pub async fn question_end(
+        &self,
+        tenant: &TenantId,
+        id: &QuestionId,
+    ) -> Result<Option<QuestionEnd>, StoreError> {
+        self.get(tenant, id.as_str()).await
+    }
+
+    pub async fn rule(
+        &self,
+        tenant: &TenantId,
+        owner: &PersonId,
+        scope: &Scope,
+        action: &str,
+    ) -> Result<Option<Rule>, StoreError> {
+        self.get(tenant, &rule_key(owner, scope, action)).await
+    }
+
     /// Threads in the order of their index, after the last one of an earlier page. A thread that
     /// changed in between may be missing or come again.
     pub async fn find(
@@ -288,10 +392,13 @@ impl Bots {
         named.collect()
     }
 
-    /// Threads of all tenants that can close by themselves, by their time. The key of a row is the
-    /// id of the thread. Whether one closes now depends also on [`Live`], so a thread stays here
-    /// until [`Intent::CloseIdleThread`] closes it or it gets work.
-    pub async fn closing(
+    /// Threads of all tenants with something whose time has come, by that time. The key of a row is
+    /// the id of the thread. It is one of three things: a card ([`Thread::card_due_at`], for
+    /// [`Intent::ExpireCard`]), a question ([`Thread::question_due_at`], for
+    /// [`Intent::ExpireQuestion`]) or the thread itself ([`Thread::closes_at`], for
+    /// [`Intent::CloseIdleThread`]). A thread stays here until it is done or [`Self::postpone`] is
+    /// called. The first row for all times says when to look again.
+    pub async fn due(
         &self,
         until: u64,
         after: Option<&WakingRow>,
@@ -300,6 +407,32 @@ impl Bots {
         self.store
             .waking_rows(Thread::AREA, until, after, limit)
             .await
+    }
+
+    /// Looks at a thread again at `until`, because what is due cannot happen now: its Bot is
+    /// stopped and takes no answer, or its [`Live`] facts keep it open. Times after `now` stay as
+    /// they are, and the next change of the thread makes all of them count again.
+    pub async fn postpone(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+        now: u64,
+        until: u64,
+    ) -> Result<(), Error> {
+        let row = self
+            .store
+            .load_row(tenant, Thread::AREA, id.as_str())
+            .await?;
+        let row = row.ok_or(Error::NotFound)?;
+        let thread: Thread = decode(&row.value)?;
+        let mut later = change(&thread, Some(row.revision))?;
+        let times = times(&thread).map(|at| if at <= now { until } else { at });
+        later.wake = times.min();
+        match write_rows(&*self.store, tenant, Vec::new(), vec![later]).await {
+            // The thread changed, which decides anew when it is due.
+            Ok(()) | Err(StoreError::Conflict) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Effects of all tenants that wait to be carried out, the oldest first. [`Effect::StartRun`]
@@ -346,23 +479,47 @@ impl Bots {
     }
 
     pub async fn execute(&self, tenant: &TenantId, call: &Call, now: u64) -> Result<Reply, Error> {
+        let request = call.request.as_ref();
+        self.commit(
+            tenant,
+            request,
+            &call.basis,
+            What::Intent(&call.intent),
+            now,
+        )
+        .await
+    }
+
+    /// Claims an action. Only the caller that gets [`Reply::Act`] carries it out, and only once.
+    /// There is no request key, because a repetition must not get the same answer. After a
+    /// [`StoreError`] the claim may have been written: read the thread, and when its
+    /// [`Step::Acting`](rules::Step::Acting) has this claim, the action is this caller's.
+    pub async fn act(&self, tenant: &TenantId, act: &Act, now: u64) -> Result<Reply, Error> {
+        self.commit(tenant, None, &[], What::Act(act), now).await
+    }
+
+    async fn commit(
+        &self,
+        tenant: &TenantId,
+        request: Option<&Request>,
+        basis: &[RowCheck],
+        what: What<'_>,
+        now: u64,
+    ) -> Result<Reply, Error> {
         for _ in 0..MAX_CONFLICTS {
             let mut rows = Rows::new(&*self.store, tenant);
-            let loaded = Loaded::of(&mut rows, &call.intent, now).await?;
+            let loaded = Loaded::of(&mut rows, what, now).await?;
             // This is the last read. Whoever answered the same request wrote its receipt together
             // with the rows above, so what it changed there never looks like somebody else's work.
-            let receipt = match &call.request {
+            let receipt = match request {
                 Some(request) => rows.read::<Receipt>(&request.key).await?,
                 None => None,
             };
             if receipt.is_none() {
-                if loaded.taken {
-                    return Err(Error::IdTaken);
-                }
-                self.still(tenant, &call.basis).await?;
+                self.still(tenant, basis).await?;
             }
-            let command = loaded.command(&call.intent)?;
-            let decision = match &call.request {
+            let command = loaded.command(what)?;
+            let decision = match request {
                 Some(Request { key, digest }) => {
                     let receipt = receipt.as_ref();
                     let request = rules::Request {
@@ -383,7 +540,7 @@ impl Bots {
                 Decision::Unchanged(reply) => return Ok(reply),
             };
             rows.decided(changed, effects, now)?;
-            if self.write(tenant, rows.finish(&call.basis)).await? {
+            if self.write(tenant, rows.finish(basis)).await? {
                 return Ok(reply);
             }
         }
@@ -515,31 +672,42 @@ impl Bots {
     }
 }
 
-/// The rows that an [`Intent`] is about.
+/// The rows that a command is about.
 #[derive(Default)]
 struct Loaded {
     bot: Option<Bot>,
     thread: Option<Thread>,
     joinable: Option<Turn>,
     root: Option<Root>,
-    /// A row with the new id exists.
-    taken: bool,
+    card: Option<Card>,
+    card_end: Option<CardEnd>,
+    question: Option<Question>,
+    question_end: Option<QuestionEnd>,
+    rule: Option<Rule>,
 }
 
 impl Loaded {
-    async fn of(rows: &mut Rows<'_>, intent: &Intent, now: u64) -> Result<Self, Error> {
+    async fn of(rows: &mut Rows<'_>, what: What<'_>, now: u64) -> Result<Self, Error> {
         let mut loaded = Self::default();
+        let intent = match what {
+            What::Intent(intent) => intent,
+            What::Act(act) => {
+                loaded.with_card(rows, &act.card, &act.new).await?;
+                loaded.with_approving_rule(rows).await?;
+                return Ok(loaded);
+            }
+        };
         match intent {
             Intent::CreateBot { bot, main, .. } => {
                 queue(main)?;
-                loaded.taken = rows.read::<Bot>(bot.as_str()).await?.is_some()
-                    || rows.read::<Thread>(main.as_str()).await?.is_some();
+                rows.new_row::<Bot>(bot.as_str()).await?;
+                rows.new_row::<Thread>(main.as_str()).await?;
             }
             Intent::SetStanding { bot, .. } => loaded.bot = rows.read(bot.as_str()).await?,
             Intent::OpenThread { bot, id, .. } => {
                 queue(id)?;
                 loaded.bot = rows.read(bot.as_str()).await?;
-                loaded.taken = rows.read::<Thread>(id.as_str()).await?.is_some();
+                rows.new_row::<Thread>(id.as_str()).await?;
             }
             Intent::Send {
                 thread,
@@ -548,7 +716,7 @@ impl Loaded {
                 ..
             } => {
                 loaded.with_bot(rows, thread).await?;
-                loaded.taken = rows.read::<Turn>(new.as_str()).await?.is_some();
+                rows.new_row::<Turn>(new.as_str()).await?;
                 let thread = loaded.thread.as_ref().filter(|_| coalesce.is_some());
                 if let Some(turn) = thread.and_then(|thread| thread.joinable(now)) {
                     loaded.joinable = rows.read(turn.as_str()).await?;
@@ -556,7 +724,7 @@ impl Loaded {
             }
             Intent::Trigger { thread, new, .. } => {
                 loaded.with_bot(rows, thread).await?;
-                loaded.taken = rows.read::<Turn>(new.as_str()).await?.is_some();
+                rows.new_row::<Turn>(new.as_str()).await?;
             }
             Intent::Withdraw { thread } => loaded.with_bot(rows, thread).await?,
             Intent::Block { thread, .. }
@@ -570,8 +738,116 @@ impl Loaded {
                 loaded.thread = rows.read(thread.as_str()).await?;
             }
             Intent::SetLimits { root, .. } => loaded.root = rows.read(root.as_str()).await?,
+            Intent::DecideCard {
+                card,
+                new,
+                by,
+                verdict,
+                ..
+            } => {
+                loaded.with_card(rows, card, new).await?;
+                loaded.with_rule_of(rows, by, *verdict).await?;
+                if !loaded.lists(|ask| matches!(ask, Ask::Card { card: it, .. } if it == card)) {
+                    loaded.card_end = rows.read(card.as_str()).await?;
+                }
+            }
+            Intent::EndAction { card, new, .. }
+            | Intent::CancelAction { card, new, .. }
+            | Intent::ExpireCard { card, new } => loaded.with_card(rows, card, new).await?,
+            Intent::Answer { question, new, .. } => {
+                loaded.with_question(rows, question, new).await?;
+                let is =
+                    |ask: &Ask| matches!(ask, Ask::Question { question: it, .. } if it == question);
+                if !loaded.lists(is) {
+                    loaded.question_end = rows.read(question.as_str()).await?;
+                }
+            }
+            Intent::ExpireQuestion { question, new } => {
+                loaded.with_question(rows, question, new).await?;
+            }
+            Intent::Allow { by, scope, kind } => {
+                loaded.rule = rows.read(&rule_key(by, scope, &kind.action)).await?;
+            }
+            Intent::Revoke { by, scope, action } => {
+                loaded.rule = rows.read(&rule_key(by, scope, action)).await?;
+            }
         }
         Ok(loaded)
+    }
+
+    fn lists(&self, is: impl Fn(&Ask) -> bool) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|it| it.asks().iter().any(is))
+    }
+
+    async fn with_card(
+        &mut self,
+        rows: &mut Rows<'_>,
+        card: &CardId,
+        new: &TurnId,
+    ) -> Result<(), Error> {
+        let card: Card = rows.need(card.as_str()).await?;
+        self.with_bot(rows, &card.about.thread).await?;
+        self.card = Some(card);
+        Ok(rows.new_row::<Turn>(new.as_str()).await?)
+    }
+
+    async fn with_question(
+        &mut self,
+        rows: &mut Rows<'_>,
+        question: &QuestionId,
+        new: &TurnId,
+    ) -> Result<(), Error> {
+        let question: Question = rows.need(question.as_str()).await?;
+        self.with_bot(rows, &question.about.thread).await?;
+        self.question = Some(question);
+        rows.new_row::<Turn>(new.as_str()).await?;
+        // The answer of the owner starts a root of its own.
+        Ok(rows.new_row::<Root>(new.as_str()).await?)
+    }
+
+    /// The rule that this verdict can write.
+    async fn with_rule_of(
+        &mut self,
+        rows: &mut Rows<'_>,
+        by: &PersonId,
+        verdict: Verdict,
+    ) -> Result<(), Error> {
+        let (Some(card), Some(bot)) = (&self.card, &self.bot) else {
+            return Ok(());
+        };
+        let kind = match (verdict, &card.proposal) {
+            (Verdict::Approve, Proposal::Rule { kind, .. }) => kind,
+            (Verdict::ApproveAlways, Proposal::Action(action)) => &action.kind,
+            (Verdict::Approve | Verdict::Reject, Proposal::Action(_))
+            | (Verdict::ApproveAlways | Verdict::Reject, Proposal::Rule { .. }) => return Ok(()),
+        };
+        let scope = Scope::Bot(bot.id().clone());
+        self.rule = rows.read(&rule_key(by, &scope, &kind.action)).await?;
+        Ok(())
+    }
+
+    /// The rule that approved the card, when a rule did.
+    async fn with_approving_rule(&mut self, rows: &mut Rows<'_>) -> Result<(), Error> {
+        let (Some(card), Some(thread)) = (&self.card, &self.thread) else {
+            return Ok(());
+        };
+        let scope = thread.asks().iter().find_map(|ask| match ask {
+            Ask::Card {
+                card: it,
+                step: rules::Step::Approved { approval },
+            } if *it == card.id => match &approval.by {
+                Approver::Rule(scope) => Some(scope),
+                Approver::Owner => None,
+            },
+            Ask::Card { .. } | Ask::Question { .. } => None,
+        });
+        if let (Some(scope), Proposal::Action(action)) = (scope, &card.proposal) {
+            let key = rule_key(&card.about.owner, scope, &action.kind.action);
+            self.rule = rows.read(&key).await?;
+        }
+        Ok(())
     }
 
     async fn with_bot(&mut self, rows: &mut Rows<'_>, thread: &ThreadId) -> Result<(), Error> {
@@ -581,9 +857,38 @@ impl Loaded {
         Ok(())
     }
 
-    fn command<'a>(&'a self, intent: &'a Intent) -> Result<Command<'a>, Error> {
+    fn command<'a>(&'a self, what: What<'a>) -> Result<Command<'a>, Error> {
         let the_bot = || self.bot.as_ref().ok_or(Error::NotFound);
         let the_thread = || self.thread.as_ref().ok_or(Error::NotFound);
+        let on_card = |new: &TurnId, step| {
+            Ok(Command::Card {
+                thread: the_thread()?,
+                card: self.card.as_ref().ok_or(Error::NotFound)?,
+                new: new.clone(),
+                step,
+            })
+        };
+        let on_question = |new: &TurnId, step| {
+            Ok(Command::Question {
+                bot: the_bot()?,
+                thread: the_thread()?,
+                question: self.question.as_ref().ok_or(Error::NotFound)?,
+                new: new.clone(),
+                step,
+            })
+        };
+        let intent = match what {
+            What::Intent(intent) => intent,
+            What::Act(act) => {
+                let start = OnCard::Start {
+                    bot: the_bot()?,
+                    claim: act.claim.clone(),
+                    offer: act.offer.as_ref(),
+                    rule: self.rule.as_ref(),
+                };
+                return on_card(&act.new, start);
+            }
+        };
         Ok(match intent {
             Intent::CreateBot { bot, main, title } => Command::CreateBot {
                 bot: bot.clone(),
@@ -680,6 +985,54 @@ impl Loaded {
             Intent::SetLimits { limits, .. } => Command::SetLimits {
                 root: self.root.as_ref().ok_or(Error::NotFound)?,
                 limits: *limits,
+            },
+            Intent::DecideCard {
+                new,
+                by,
+                shown,
+                verdict,
+                ..
+            } => {
+                let decide = OnCard::Decide {
+                    bot: the_bot()?,
+                    by: by.clone(),
+                    shown: shown.clone(),
+                    verdict: *verdict,
+                    rule: self.rule.as_ref(),
+                    end: self.card_end.as_ref(),
+                };
+                return on_card(new, decide);
+            }
+            Intent::EndAction {
+                new, claim, report, ..
+            } => {
+                let (claim, report) = (claim.clone(), report.clone());
+                return on_card(new, OnCard::End { claim, report });
+            }
+            Intent::CancelAction { new, by, .. } => {
+                return on_card(new, OnCard::Cancel { by: by.clone() });
+            }
+            Intent::ExpireCard { new, .. } => return on_card(new, OnCard::Expire),
+            Intent::Answer {
+                new, by, answer, ..
+            } => {
+                let answer = OnQuestion::Answer {
+                    by: by.clone(),
+                    answer: answer.clone(),
+                    end: self.question_end.as_ref(),
+                };
+                return on_question(new, answer);
+            }
+            Intent::ExpireQuestion { new, .. } => return on_question(new, OnQuestion::Expire),
+            Intent::Allow { by, scope, kind } => Command::Allow {
+                rule: self.rule.as_ref(),
+                by: by.clone(),
+                scope: scope.clone(),
+                kind,
+            },
+            Intent::Revoke { by, .. } => Command::Revoke {
+                rule: self.rule.as_ref().ok_or(Error::NotFound)?,
+                by: by.clone(),
             },
         })
     }
@@ -789,6 +1142,8 @@ impl Follow<'_> {
         let turn: Turn = rows.need(running.turn.as_str()).await?;
         let workers = rows.workers(&thread).await?;
         let device = rows.slots(SlotsOf::Device(running.device.clone())).await?;
+        let report = report(conclusion, self.heard.as_ref(), running);
+        let rules = asked(&mut rows, &report, &work.owner, bot.id()).await?;
         let command = Command::End {
             bot: &bot,
             thread: &thread,
@@ -798,8 +1153,8 @@ impl Follow<'_> {
             run: work.run.clone(),
             turn: &turn,
             owner: &work.owner,
-            rules: &[],
-            report: report(conclusion, self.heard.as_ref(), running),
+            rules: &rules,
+            report,
         };
         self.finish(rows, &thread, &work.owner, decide(command, self.now)?)
     }
@@ -833,6 +1188,40 @@ impl Follow<'_> {
             ..rows.finish(&[])
         })
     }
+}
+
+/// Looks up what a result asks for: the new names, and the rules for its actions.
+async fn asked(
+    rows: &mut Rows<'_>,
+    report: &Report,
+    owner: &PersonId,
+    bot: &BotId,
+) -> Result<Vec<Rule>, StoreError> {
+    let mut rules = Vec::new();
+    let Report::Ended {
+        outcome: Outcome::Succeeded { asks, .. },
+        ..
+    } = report
+    else {
+        return Ok(rules);
+    };
+    let mut actions = BTreeSet::new();
+    for ask in asks {
+        match ask {
+            NewAsk::Question { id, .. } => rows.new_row::<Question>(id.as_str()).await?,
+            NewAsk::Rule { id, .. } => rows.new_row::<Card>(id.as_str()).await?,
+            NewAsk::Action { id, action, .. } => {
+                rows.new_row::<Card>(id.as_str()).await?;
+                actions.insert(action.kind.action.as_str());
+            }
+        }
+    }
+    for action in actions {
+        for scope in [Scope::Bot(bot.clone()), Scope::All] {
+            rules.extend(rows.read(&rule_key(owner, &scope, action)).await?);
+        }
+    }
+    Ok(rules)
 }
 
 /// What the end of a run means for its turn.

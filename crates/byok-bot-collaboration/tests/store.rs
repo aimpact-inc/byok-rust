@@ -6,9 +6,9 @@ mod register;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    Bots, Call, Error, Find, Heard, Intent, Request, Start, Started,
+    Act, Bots, Call, Error, Find, Heard, Intent, Request, Start, Started,
 };
-use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
 use byok_kernel::run::{self, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
@@ -64,6 +64,7 @@ enum Do {
     Start(Start),
     Report(&'static str, attempt::Command, Option<Heard>),
     Execute(&'static str, run::Command),
+    Act(Act),
     /// Notes that the oldest effect was carried out.
     Done,
 }
@@ -103,7 +104,7 @@ fn start(of: &str, next: &str, run: &str) -> Start {
         thread: thread(of),
         turn: turn(next),
         run: run_id(run),
-        owner: PersonId::new("owner").unwrap(),
+        owner: owner(),
         setup: Setup {
             provider: "provider".into(),
             runtime: "codex".into(),
@@ -138,12 +139,91 @@ fn settle(attempt: &'static str, report: Told, heard: Heard) -> Do {
 }
 
 fn complete(attempt: &'static str, session: &str) -> Do {
+    ask(attempt, session, Vec::new())
+}
+
+fn owner() -> PersonId {
+    PersonId::new("owner").unwrap()
+}
+
+fn card(id: &str) -> CardId {
+    CardId::new(id).unwrap()
+}
+
+fn kind() -> Kind {
+    Kind {
+        action: "mail.send".into(),
+        contract: "v1".into(),
+        repeatable: true,
+    }
+}
+
+fn action(id: &str) -> NewAsk {
+    NewAsk::Action {
+        id: card(id),
+        digest: id.into(),
+        action: Action {
+            kind: kind(),
+            summary: "summary".into(),
+            draft: "{}".into(),
+        },
+    }
+}
+
+const DEFAULT_AFTER: u64 = Choices::DEFAULT_AFTER_MIN_MS;
+
+fn question(id: &str) -> NewAsk {
+    let option = |id: &str| AnswerOption {
+        id: id.into(),
+        label: id.into(),
+        consequence: None,
+    };
+    let default = DefaultAnswer {
+        option: "yes".into(),
+        after_ms: DEFAULT_AFTER,
+    };
+    let options = vec![option("yes"), option("no")];
+    let choices = Choices::new(options, "yes".into(), false, Some(default));
+    NewAsk::Question {
+        id: QuestionId::new(id).unwrap(),
+        text: "Go on?".into(),
+        answers: Answers::Choice(choices.unwrap()),
+    }
+}
+
+fn decides(id: &str, new: &str, verdict: Verdict) -> Intent {
+    Intent::DecideCard {
+        card: card(id),
+        new: turn(new),
+        by: owner(),
+        shown: id.into(),
+        verdict,
+    }
+}
+
+fn starts(id: &str, new: &str, claim: &str) -> Act {
+    Act {
+        card: card(id),
+        new: turn(new),
+        claim: ClaimId::new(claim).unwrap(),
+        offer: Some(Offer::new(kind(), 60_000).unwrap()),
+    }
+}
+
+fn acted(id: &str, new: &str, claim: &str) -> Intent {
+    Intent::EndAction {
+        card: card(id),
+        new: turn(new),
+        claim: ClaimId::new(claim).unwrap(),
+        report: ActionReport::Done { result: None },
+    }
+}
+
+/// Completes a run whose result asks the owner for something.
+fn ask(attempt: &'static str, session: &str, asks: Vec<NewAsk>) -> Do {
     let result = Digest::new("sha256:a").unwrap();
     let heard = Heard::Ended {
-        outcome: Outcome::Succeeded {
-            note: None,
-            asks: Vec::new(),
-        },
+        outcome: Outcome::Succeeded { note: None, asks },
         session: Some(session.into()),
         used: None,
         memory_changed: Vec::new(),
@@ -191,6 +271,10 @@ async fn act(bots: &Bots, what: Do, now: u64) -> Result<(), Error> {
             let step = Step::Execute(run_id(id), command);
             bots.step(&tenant(), step, None, now).await?;
         }
+        Do::Act(act) => {
+            let reply = bots.act(&tenant(), &act, now).await?;
+            assert!(matches!(reply, Reply::Act { .. }), "{reply:?}");
+        }
         Do::Done => {
             let effects = bots.effects(None, 1).await?;
             bots.done(&effects[0]).await?;
@@ -200,7 +284,8 @@ async fn act(bots: &Bots, what: Do, now: u64) -> Result<(), Error> {
 }
 
 /// Covers a message that joins, a resumed session, one that got lost, a Bot that stops while one
-/// run waits for its device and another works, a cancellation, a deadline and a close.
+/// run waits for its device and another works, a cancellation, a deadline, an action that the owner
+/// approves, an answer and a close.
 fn story() -> Vec<Do> {
     let cancel = run::Command::Cancel {
         reason: "stopped".into(),
@@ -258,6 +343,22 @@ fn story() -> Vec<Do> {
         Do::Call(Some("event"), event),
         Do::Start(start("work", "t6", "r6")),
         Do::Execute("r6", run::Command::Wake),
+        Do::Call(Some("m7"), send("work", "t7")),
+        Do::Start(start("work", "t7", "r7")),
+        claim("r7.1"),
+        ask("r7.1", "s2", vec![action("c1"), question("q1")]),
+        Do::Call(Some("approve"), decides("c1", "a1", Verdict::ApproveAlways)),
+        Do::Act(starts("c1", "a1", "claim")),
+        Do::Call(Some("acted"), acted("c1", "a1", "claim")),
+        Do::Call(
+            Some("answer"),
+            Intent::Answer {
+                question: QuestionId::new("q1").unwrap(),
+                new: turn("a2"),
+                by: owner(),
+                answer: "no".into(),
+            },
+        ),
         Do::Call(
             None,
             Intent::CloseThread {
@@ -274,7 +375,9 @@ fn time(step: usize, what: &Do) -> u64 {
     let now = u64::try_from(step).unwrap();
     match what {
         Do::Execute(_, run::Command::Wake) => now + WAIT,
-        Do::Call(..) | Do::Start(_) | Do::Report(..) | Do::Execute(..) | Do::Done => now,
+        Do::Call(..) | Do::Start(_) | Do::Report(..) | Do::Execute(..) | Do::Act(_) | Do::Done => {
+            now
+        }
     }
 }
 
@@ -305,8 +408,12 @@ async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize>
         if step >= reached {
             act(&bots, what, now).await.unwrap();
         } else if !matches!(what, Do::Done) {
+            let acts = matches!(what, Do::Act(_));
             match act(&bots, what, now).await {
-                Ok(()) | Err(Error::Run(_)) => {}
+                // An action is claimed once, whoever asks.
+                Err(Error::Refused(Refusal::CardNotReady)) if acts => {}
+                Ok(()) | Err(Error::Run(_)) if !acts => {}
+                Ok(()) => panic!("write {point}: the action was given out again"),
                 Err(error) => panic!("write {point}, step {step} again: {error}"),
             }
             assert_eq!(dump(&path), left, "write {point}, step {step} again");
@@ -336,7 +443,7 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
 
     // What the story leaves.
     let mut endings = Vec::new();
-    for id in ["t1", "t2", "t3", "t4", "t5", "t6"] {
+    for id in ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "a1", "a2"] {
         let end = bots.turn_end(&tenant(), &turn(id)).await.unwrap();
         endings.push(end.unwrap().ending);
     }
@@ -350,11 +457,20 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
             succeeded.clone(),
             Ending::Cancelled,
             succeeded.clone(),
+            succeeded.clone(),
+            Ending::Cancelled,
+            expired,
             succeeded,
             Ending::Cancelled,
-            expired
+            Ending::Cancelled,
         ]
     );
+    let end = bots.card_end(&tenant(), &card("c1")).await.unwrap();
+    let done = ActionOutcome::Done { result: None };
+    assert!(matches!(end.unwrap().ending, CardEnding::Approved { outcome, .. } if outcome == done));
+    let scope = Scope::Bot(bot());
+    let rule = bots.rule(&tenant(), &owner(), &scope, &kind().action).await;
+    assert!(rule.unwrap().unwrap().is_allowed());
     assert_eq!(bots.turn(&tenant(), &turn("unused")).await.unwrap(), None);
     let mail = store.deliveries(&tenant(), &device(), 0, 100).await;
     let offers = mail
@@ -364,7 +480,7 @@ async fn a_kill_at_any_write_loses_no_turn_and_repeats_none() {
             Mail::Offer { attempt, .. } => Some(attempt.to_string()),
             Mail::Cancel { .. } => None,
         });
-    let runs = ["r1.1", "r2.1", "r3.1", "r4.1", "r5.1", "r6.1"];
+    let runs = ["r1.1", "r2.1", "r3.1", "r4.1", "r5.1", "r6.1", "r7.1"];
     assert_eq!(offers.collect::<Vec<_>>(), runs);
     let resumed = store.request(&tenant(), &run_id("r4")).await.unwrap();
     assert!(resumed.unwrap().contains("s1"));
@@ -425,6 +541,10 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         }
         let (root, limits) = (turn("blocked-000"), Limits::DEFAULT);
         say(Intent::SetLimits { root, limits }).await;
+        let mut kind = kind();
+        kind.action = format!("action-{number:03}");
+        let (by, scope) = (owner(), Scope::All);
+        say(Intent::Allow { by, scope, kind }).await;
         act(&bots, Do::Done, 1).await.unwrap();
     }
     drop((store, bots));
@@ -445,7 +565,13 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (complete("r1.1", "s1"), 10),
         (Do::Start(start("old", "t2", "r2")), 10),
         (claim("r2.1"), 10),
-        (complete("r2.1", "s2"), 10),
+        (ask("r2.1", "s2", vec![action("c1"), question("q1")]), 10),
+        (
+            Do::Call(None, decides("c1", "a1", Verdict::ApproveAlways)),
+            10,
+        ),
+        (Do::Act(starts("c1", "a1", "claim")), 10),
+        (Do::Call(None, acted("c1", "a1", "claim")), 10),
         (Do::Call(None, send("main", "t3")), 10),
         (Do::Start(start("main", "t3", "r3")), 10),
         (
@@ -516,15 +642,17 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (Find::Blocked(&bot), 2),
         (Find::BlockedBy(&blocker), 1),
         (Find::WithWork(&bot), 2),
-        (Find::Review, 1),
+        (Find::Review, 0),
+        (Find::Approved, 0),
+        (Find::Acting, 0),
     ] {
         let (work, found) = meter.measure(bots.find(&tenant(), what, None, 2)).await;
         assert_eq!(found.unwrap().len(), count, "{what:?}");
         costs.push((format!("{what:?}"), work));
     }
-    let (work, found) = meter.measure(bots.closing(idle, None, 2)).await;
+    let (work, found) = meter.measure(bots.due(idle, None, 2)).await;
     assert_eq!(found.unwrap().len(), 2);
-    costs.push(("closing".into(), work));
+    costs.push(("due".into(), work));
     let (work, found) = meter.measure(bots.effects(None, 2)).await;
     assert_eq!(found.unwrap().len(), 2);
     costs.push(("effects".into(), work));
@@ -786,4 +914,124 @@ async fn a_command_fails_when_what_its_caller_read_has_changed() {
     assert!(matches!(outdated, Err(Error::Outdated)), "{outdated:?}");
     let main = bots.thread(&tenant(), &thread("main")).await.unwrap();
     assert_eq!(main.unwrap().queue()[0].block, None);
+}
+
+/// Runs one turn of the thread `work` to its end.
+async fn answer(bots: &Bots, id: &'static str, attempt: &'static str, asks: Vec<NewAsk>) {
+    let steps = [
+        Do::Start(start("work", id, id)),
+        claim(attempt),
+        ask(attempt, "session", asks),
+    ];
+    for what in steps {
+        act(bots, what, 1).await.unwrap();
+    }
+}
+
+async fn working(path: &Path) -> Bots {
+    let (_, bots) = open(path).await;
+    act(&bots, create(), 0).await.unwrap();
+    call(&bots, None, opens("work"), 0).await.unwrap();
+    call(&bots, None, send("work", "t1"), 0).await.unwrap();
+    bots
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_caller_carries_an_action_out_and_a_rule_holds_until_it_is_taken_back() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    answer(&bots, "t1", "t1.1", vec![action("c1")]).await;
+    let approve = decides("c1", "a1", Verdict::ApproveAlways);
+    call(&bots, None, approve, 2).await.unwrap();
+    let ready = bots.find(&tenant(), Find::Approved, None, 9).await;
+    assert_eq!(ready.unwrap(), [(2, thread("work"))]);
+
+    let mut callers = JoinSet::new();
+    for number in 0..8 {
+        let (_, bots) = open(&path).await;
+        let claim = starts("c1", "a1", &format!("claim-{number}"));
+        callers.spawn(async move { bots.act(&tenant(), &claim, 3).await });
+    }
+    let mut given = 0;
+    for result in callers.join_all().await {
+        match result {
+            Ok(Reply::Act { .. }) => given += 1,
+            Err(Error::Refused(Refusal::CardNotReady)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(given, 1);
+    let acting = bots.find(&tenant(), Find::Acting, None, 9).await;
+    assert_eq!(acting.unwrap(), [(60_003, thread("work"))]);
+
+    // The rule approves the next action by itself, but not after the owner took it back.
+    call(&bots, None, send("work", "t2"), 4).await.unwrap();
+    answer(&bots, "t2", "t2.1", vec![action("c2")]).await;
+    let ready = bots.find(&tenant(), Find::Approved, None, 9).await;
+    assert_eq!(ready.unwrap().len(), 1);
+    let (by, scope, action) = (owner(), Scope::Bot(bot()), kind().action);
+    let revoke = Intent::Revoke { by, scope, action };
+    call(&bots, None, revoke, 5).await.unwrap();
+    let refused = bots.act(&tenant(), &starts("c2", "a2", "late"), 6).await;
+    assert_eq!(refused.unwrap(), Reply::Done);
+    let end = bots.card_end(&tenant(), &card("c2")).await.unwrap();
+    let why = NotRun::RuleRevoked;
+    let revoked = ActionOutcome::NotRun { why };
+    assert!(
+        matches!(end.unwrap().ending, CardEnding::Approved { outcome, .. } if outcome == revoked)
+    );
+}
+
+#[tokio::test]
+async fn what_a_stopped_bot_cannot_do_waits_and_delays_nothing_else() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    answer(&bots, "t1", "t1.1", vec![question("q1"), action("c1")]).await;
+    act(&bots, standing("stop", Standing::Suspended), 2)
+        .await
+        .unwrap();
+    let first = async || {
+        let due = bots.due(u64::MAX, None, 9).await.unwrap();
+        due.iter().map(|row| row.at).collect::<Vec<_>>()
+    };
+    let now = 1 + DEFAULT_AFTER;
+    assert_eq!(first().await, [now]);
+    let expire = Intent::ExpireQuestion {
+        question: QuestionId::new("q1").unwrap(),
+        new: turn("a1"),
+    };
+    let refused = call(&bots, None, expire.clone(), now).await;
+    let stopped = matches!(refused, Err(Error::Refused(Refusal::BotSuspended)));
+    assert!(stopped, "{refused:?}");
+    let work = thread("work");
+    bots.postpone(&tenant(), &work, now, now + 5).await.unwrap();
+    assert_eq!(first().await, [now + 5]);
+    // The card ends at its own time.
+    let later = now + 2 * CARD_MS;
+    bots.postpone(&tenant(), &work, now, later).await.unwrap();
+    assert_eq!(first().await, [1 + CARD_MS]);
+
+    act(&bots, standing("go", Standing::Active), now)
+        .await
+        .unwrap();
+    let reply = call(&bots, None, expire, now).await.unwrap();
+    assert_eq!(reply, Reply::Turn(turn("a1")));
+}
+
+#[tokio::test]
+async fn a_result_cannot_ask_under_a_name_that_is_in_use() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    answer(&bots, "t1", "t1.1", vec![action("c1")]).await;
+    call(&bots, None, send("work", "t2"), 1).await.unwrap();
+    for what in [Do::Start(start("work", "t2", "t2")), claim("t2.1")] {
+        act(&bots, what, 1).await.unwrap();
+    }
+    let before = dump(&path);
+    let taken = act(&bots, ask("t2.1", "s", vec![action("c1")]), 1).await;
+    assert!(matches!(taken, Err(Error::IdTaken)), "{taken:?}");
+    assert_eq!(dump(&path), before);
 }
