@@ -3,7 +3,8 @@
 use super::Error;
 use crate::rules::{
     ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
+    QuestionEnd, Reactions, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn,
+    TurnEnd,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::{RunId, TenantId};
@@ -198,6 +199,14 @@ impl Record for QuestionEnd {
 
     fn key(&self) -> String {
         self.question.to_string()
+    }
+}
+
+impl Record for Reactions {
+    const AREA: &'static str = "bot.reactions";
+
+    fn key(&self) -> String {
+        self.turn.to_string()
     }
 }
 
@@ -414,6 +423,7 @@ impl<'a> Rows<'a> {
                 Row::Card(it) => self.put(it)?,
                 Row::CardEnd(it) => self.put(it)?,
                 Row::Rule(it) => self.put(it)?,
+                Row::Reactions(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.

@@ -6,7 +6,7 @@ mod register;
 
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{
-    Act, Bots, Call, Error, Find, Heard, Intent, Offered, Request, Start, Started,
+    Act, Bots, Call, Error, Find, Heard, Intent, Offered, PassOn, Request, Start, Started,
 };
 use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::attempt::{self, Message as Mail, Report as Told};
@@ -263,6 +263,37 @@ fn hands_out(to: &str, new: &str) -> Deed {
 fn tells(to: &str, new: &str) -> Deed {
     let (thread, turn, text) = (thread(to), turn(new), "text".into());
     Deed::Message { thread, turn, text }
+}
+
+fn forwards(to: &str, new: &str, message: &str) -> Deed {
+    Deed::Forward {
+        thread: thread(to),
+        turn: turn(new),
+        message: message.into(),
+        note: None,
+    }
+}
+
+/// A message has the id of its turn here.
+fn reacts(to: &str, emoji: &str) -> Deed {
+    Deed::React {
+        turn: turn(to),
+        message: to.into(),
+        emoji: emoji.into(),
+    }
+}
+
+/// The owner sends the reply of this turn to the main thread.
+fn passes_on(said: &str, new: &str) -> Intent {
+    Intent::Forward {
+        thread: thread("main"),
+        new: turn(new),
+        what: PassOn::Reply {
+            turn: turn(said),
+            text: "Done".into(),
+        },
+        note: Some("Look".into()),
+    }
 }
 
 fn standing(key: &'static str, standing: Standing) -> Do {
@@ -617,10 +648,16 @@ async fn costs(past: usize) -> Vec<(String, Work)> {
         (claim("r0.1"), 10),
         (
             result("r0.1", "s0", Vec::new(), {
-                vec![hands_out("side", "b1"), tells("idle-001", "b2")]
+                vec![
+                    hands_out("side", "b1"),
+                    tells("idle-001", "b2"),
+                    forwards("idle-000", "b3", "t0"),
+                    reacts("t0", "1"),
+                ]
             }),
             10,
         ),
+        (Do::Call(None, passes_on("t0", "f1")), 10),
         (Do::Call(None, send("main", "t3")), 10),
         (Do::Start(start("main", "t3", "r3")), 10),
         (
@@ -1168,6 +1205,34 @@ async fn the_main_thread_hands_out_work_while_few_threads_are_active() {
     assert_eq!(late.unwrap().queue().len(), 2);
     let idle = bots.thread(&tenant(), &thread("idle")).await.unwrap();
     assert_eq!(idle.unwrap().title().as_str(), "Later");
+}
+
+#[tokio::test]
+async fn what_was_said_goes_on_in_its_words_and_gets_reactions() {
+    let dir = TempDir::new().unwrap();
+    let (_, bots) = open(&dir.path().join(FILE)).await;
+    act(&bots, create(), 0).await.unwrap();
+    call(&bots, None, opens("work"), 0).await.unwrap();
+    let deeds = vec![
+        forwards("work", "b1", "m1"),
+        forwards("work", "b2", "other"),
+        reacts("m1", "1"),
+        reacts("nobody", "1"),
+    ];
+    let refused = directs(&bots, "m1", "m1.1", deeds).await;
+    assert_eq!(refused, [WhyNot::NoMessage; 2]);
+    let deeds = vec![reacts("m1", "2"), reacts("m2", "1")];
+    assert_eq!(directs(&bots, "m2", "m2.1", deeds).await, []);
+    let given = bots.reactions(&tenant(), &turn("m1")).await.unwrap();
+    assert_eq!(given.unwrap().to["m1"], ["1", "2"]);
+
+    call(&bots, None, passes_on("m1", "f1"), 1).await.unwrap();
+    let turn_of = async |id| bots.turn(&tenant(), &turn(id)).await.unwrap().unwrap();
+    let (by_bot, by_owner) = (turn_of("b1").await, turn_of("f1").await);
+    assert_eq!((&by_bot.root, &by_owner.root), (&turn("m1"), &turn("f1")));
+    assert_eq!(by_owner.authority, Authority::Bot);
+    let missing = call(&bots, None, passes_on("f1", "f2"), 1).await;
+    assert!(matches!(missing, Err(Error::NotFound)), "{missing:?}");
 }
 
 #[tokio::test]

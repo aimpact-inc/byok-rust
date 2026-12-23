@@ -168,13 +168,13 @@ impl World {
         let running = thread.running().unwrap();
         let [workers, device] = slots(&[id]);
         let threads: Vec<Thread> = self.threads.values().cloned().collect();
-        let heard = [Heard {
+        let reacted = [Reacted {
             turn: self.turns[&running.turn].clone(),
             reactions: None,
         }];
         let reach = Reach {
             threads: &threads,
-            heard: &heard,
+            reacted: &reacted,
             active: more + threads.iter().filter(|it| it.is_active()).count(),
             providers: &["fast".into(), "deep".into()],
             limits,

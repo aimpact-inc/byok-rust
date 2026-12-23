@@ -89,7 +89,7 @@ pub struct Reach<'a> {
     /// The threads that the deeds name, as far as they exist.
     pub threads: &'a [Thread],
     /// The turns whose messages get a reaction, as far as they exist.
-    pub heard: &'a [Heard],
+    pub reacted: &'a [Reacted],
     /// How many threads of the Bot satisfy [`Thread::is_active`].
     pub active: usize,
     /// The models that the Bot can use now.
@@ -100,7 +100,7 @@ pub struct Reach<'a> {
 
 /// A turn, and how the Bot reacted to its messages so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Heard {
+pub struct Reacted {
     pub turn: Turn,
     pub reactions: Option<Reactions>,
 }
@@ -322,7 +322,7 @@ impl Doing<'_> {
         message: &str,
         emoji: &str,
     ) -> Result<(), WhyNot> {
-        let heard = self.asking.reach.heard;
+        let heard = self.asking.reach.reacted;
         let heard = heard.iter().find(|heard| heard.turn.id == *of);
         let heard = heard
             .filter(|heard| heard.turn.thread == *own && heard.turn.quote(message).is_some())

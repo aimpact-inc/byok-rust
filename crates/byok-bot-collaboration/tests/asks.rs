@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
-    heard: &[],
+    reacted: &[],
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,

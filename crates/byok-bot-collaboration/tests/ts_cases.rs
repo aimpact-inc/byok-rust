@@ -16,7 +16,7 @@ const CASES: &str = include_str!("ts/rule-cases.ndjson");
 /// For the turns that touch no other thread.
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
-    heard: &[],
+    reacted: &[],
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -2367,9 +2367,9 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         let to = state["reactions"].get(id)?.clone();
         serde_json::from_value(json!({ "turn": id, "to": to })).unwrap()
     };
-    let heard: Vec<Heard> = said
+    let reacted: Vec<Reacted> = said
         .iter()
-        .map(|row| Heard {
+        .map(|row| Reacted {
             turn: Turn {
                 id: turn_id(text(&row["id"])),
                 thread: ThreadId::new(text(&row["threadId"])).unwrap(),
@@ -2393,7 +2393,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     let providers: Vec<String> = providers.map(|key| text(key).to_owned()).collect();
     let reach = Reach {
         threads: &threads,
-        heard: &heard,
+        reacted: &reacted,
         active: number(&args["active"]) as usize,
         providers: &providers,
         limits: &limits,
