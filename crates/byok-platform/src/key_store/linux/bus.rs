@@ -80,6 +80,10 @@ impl Bus {
         let mut path = bus.default_keyring()?;
         if path == "/" {
             path = bus.default_keyring()?;
+            #[allow(clippy::print_stderr)]
+            if path != "/" {
+                eprintln!("PROBE first answer was wrong, second is {path}");
+            }
         }
         if path == "/" {
             return Err(NO_KEYRING);
