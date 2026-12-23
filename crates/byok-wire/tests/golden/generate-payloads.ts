@@ -1,20 +1,32 @@
-// Writes v9.task-outputs.ndjson and v9.task-cases.ndjson from the TypeScript decoder.
+// Writes v9.outputs.ndjson, v9.http-outputs.ndjson and v9.cases.ndjson from the TypeScript decoder.
 // README.md says how to run it. The decoder gives every verdict; this file only gives the inputs.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const [checkout] = process.argv.slice(2);
-if (checkout === undefined) throw new Error('usage: bun generate-task-payloads.ts <byok-sdk checkout>');
+if (checkout === undefined) throw new Error('usage: bun generate-payloads.ts <byok-sdk checkout>');
 const { decodeEnvelope } = await import(pathToFileURL(`${checkout}/packages/protocol/src/codec.ts`).href);
 const { SERVER_TO_DAEMON_TYPES } = await import(pathToFileURL(`${checkout}/packages/protocol/src/messages.ts`).href);
+const http: any = await import(pathToFileURL(`${checkout}/packages/protocol/src/http-api.ts`).href);
 const here = (name: string) => new URL(name, import.meta.url);
+const goldenLines = (name: string) => readFileSync(here(name), 'utf8').trimEnd().split('\n');
+const WITHOUT_TASK_ID = [
+  'agent.home.projection', 'agent.input.preparation', 'provider.provisioning.available',
+  'agent.memory.intent.available', 'e2ee.key_package.available',
+];
 
 type Outcome = { output: string } | { paths: string[] };
 
+/** `type` is a message type, or the name of an HTTP surface, which starts with a capital. */
 function decode(type: string, payload: string): Outcome {
+  if (/^[A-Z]/.test(type)) {
+    const parsed = http[`${type}Schema`].safeParse(JSON.parse(payload));
+    return parsed.success ? { output: JSON.stringify(parsed.data) } : { paths: issuePaths(parsed.error.issues, [], 0) };
+  }
+  const task = WITHOUT_TASK_ID.includes(type) ? '' : '"task_id":"t",';
   const seq = SERVER_TO_DAEMON_TYPES.includes(type) ? '"seq":1,' : '';
-  const line = `{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"${type}","task_id":"t",${seq}"payload":${payload}}`;
+  const line = `{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"${type}",${task}${seq}"payload":${payload}}`;
   try {
     return { output: JSON.stringify(decodeEnvelope(line).payload) };
   } catch (error: any) {
@@ -23,36 +35,45 @@ function decode(type: string, payload: string): Outcome {
   }
 }
 
-function issuePaths(issues: any[], base: PropertyKey[]): string[] {
+/** `skip` drops the leading `payload` of a path in an envelope. */
+function issuePaths(issues: any[], base: PropertyKey[], skip = 1): string[] {
   return issues.flatMap((issue) => {
     const path = [...base, ...issue.path];
     const own = issue.code === 'unrecognized_keys' ? issue.keys.map((key: string) => [...path, key]) : [path];
-    const nested = (issue.errors ?? []).flatMap((branch: any[]) => issuePaths(branch, path));
-    return [...own.map((parts: PropertyKey[]) => parts.slice(1).join('.')), ...nested];
+    const nested = (issue.errors ?? []).flatMap((branch: any[]) => issuePaths(branch, path, skip));
+    return [...own.map((parts: PropertyKey[]) => parts.slice(skip).join('.')), ...nested];
   });
 }
 
 // ---------------------------------------------------------------------------
-// The output of the TypeScript codec for every golden task line
+// The output of the TypeScript codec for every golden line
 // ---------------------------------------------------------------------------
 
-const outputs: string[] = [];
-let unchanged = 0;
-for (const [index, line] of readFileSync(here('v9.envelopes.ndjson'), 'utf8').trimEnd().split('\n').entries()) {
-  const { type, payload } = JSON.parse(line);
-  if (!type.startsWith('task.')) continue;
-  const text = JSON.stringify(payload);
-  const output = JSON.stringify(decodeEnvelope(line).payload);
-  if (!line.endsWith(`"payload":${text}}`)) throw new Error(`golden line ${index + 1} is not JSON.stringify text`);
-  if (!isDeepStrictEqual(JSON.parse(output), payload)) throw new Error(`golden line ${index + 1} changed its values`);
-  if (output === text) unchanged += 1;
-  outputs.push(`{"line":${index + 1},"output":${output === text ? '"unchanged"' : output}}`);
+/** One output row for each golden line, `unchanged` when the codec writes the golden bytes. */
+function record(name: string, lines: [text: string, output: string][]): void {
+  const rows = lines.map(([text, output], index) => {
+    if (!isDeepStrictEqual(JSON.parse(output), JSON.parse(text))) throw new Error(`${name} ${index + 1} changed its values`);
+    return `{"line":${index + 1},"output":${output === text ? '"unchanged"' : output}}`;
+  });
+  writeFileSync(here(name), `${rows.join('\n')}\n`);
+  const unchanged = lines.filter(([text, output]) => text === output).length;
+  console.log(`${name}: ${lines.length} golden lines, ${unchanged} unchanged, ${lines.length - unchanged} in another key order`);
 }
-writeFileSync(here('v9.task-outputs.ndjson'), `${outputs.join('\n')}\n`);
-console.log(`${outputs.length} golden task lines, ${unchanged} unchanged, ${outputs.length - unchanged} in another key order`);
+
+record('v9.outputs.ndjson', goldenLines('v9.envelopes.ndjson').map((line, index) => {
+  const text = JSON.stringify(JSON.parse(line).payload);
+  if (!line.endsWith(`"payload":${text}}`)) throw new Error(`golden line ${index + 1} is not JSON.stringify text`);
+  return [text, JSON.stringify(decodeEnvelope(line).payload)];
+}));
+record('v9.http-outputs.ndjson', goldenLines('v9.http.ndjson').map((line) => {
+  const { surface, body } = JSON.parse(line);
+  const outcome = decode(surface, body);
+  if (!('output' in outcome)) throw new Error(`golden ${surface} is refused at ${outcome.paths}`);
+  return [body, outcome.output];
+}));
 
 // ---------------------------------------------------------------------------
-// Valid payloads. Together they have every field of every task payload.
+// Valid payloads. Together they have every field of every payload and body.
 // ---------------------------------------------------------------------------
 
 const hash = `sha256:${'a'.repeat(64)}`;
@@ -107,6 +128,24 @@ const agentPath = ['reviewer'];
 const mcp = { server: 'docs', tool: 'search' };
 const spill = { field: 'input', totalBytes: 100, omittedBytes: 90, contentType: 'application/json' };
 const schema = { type: 'object', properties: { a: { type: ['string', 'null'], minLength: 1 } }, required: ['a'], additionalProperties: false };
+
+const homeAgentRef = { agentId: 'agent-1', profileRevision: '7' };
+const contentRequest = {
+  surface: 'workspace', actor: { kind: 'user', id: 'u' }, agentRef, sessionRef: 's', runtime: 'pi', cwd: '/agents/agent-1',
+  policyRevision: 'p1', target: 'notes/today.md', mimeType: 'text/plain', decodeAs: 'utf8',
+};
+const message = { agentRef, sessionRef: 's', contract: 'example.message.v1', messageId: uuid, cursor: 1 };
+const harness = {
+  id: 'pi', version: '0.87.1', authPresent: true, readerResourceFolders: false,
+  capabilities: {
+    steer: true, resume: true, isolation: { userMemory: true }, selectionModes: ['byok', 'byok-profile'], defaultModelModes: ['byok'],
+    effort: true, serviceTier: true, serviceTierFallback: false, accounts: true, byokProviderId: 'google',
+  },
+  versionPolicy: { state: 'allow', minimumVersion: '0.80.0' },
+};
+const unavailable = { id: 'codex', cause: 'not_installed', retryable: true };
+const digest = 'A'.repeat(43);
+const ingress = { activityMaxEvents: 50, activityMaxBytes: 65536 };
 
 const bases: Record<string, [type: string, payload: any]> = {
   offer: ['task.offer', {
@@ -193,6 +232,77 @@ const bases: Record<string, [type: string, payload: any]> = {
   'cancelled.sealed': ['task.cancelled', { sealed: output, executor, usage, ...evidence }],
   'approval-resolved': ['task.approval_resolved', { approvalId: '', decision: 'approve', resolvedBy: 'local', at: '2026-01-01T00:00:00+08:00' }],
   'steer-refused': ['task.steer_refused', { steerMessageId: uuid, reason: 'task_not_active' }],
+  hello: ['conn.hello', {
+    protocolVersions: [9], capabilities: ['blob-upload'], deviceId: 'd', productId: 'p', clientVersion: '0.57.0',
+    harnesses: [harness], runtimeUnavailable: [unavailable], configuredToolsets: ['docs'], cursor: -1,
+  }],
+  egress: ['agent.egress.reliable', {
+    agentRef, sessionRef: 's', policyRevision: 'p1', eventId: uuid, cursor: 1, payload: { b: 1, a: [null] }, contentHash: hash, byteCount: 19,
+  }],
+  ack: ['agent.egress.ack', { agentRef, sessionRef: 's', policyRevision: 'p1', eventId: uuid, cursor: 1, receiptId: uuid }],
+  read: ['agent.content.read', { requestId: uuid, ...contentRequest, policy: readable }],
+  'receipt.allowed': ['agent.content.receipt', {
+    requestId: uuid, eventId: uuid, cursor: 1, ...contentRequest, decision: 'allowed', byteCount: 1, contentHash: hash, blobRef: blob,
+  }],
+  'receipt.denied': ['agent.content.receipt', {
+    requestId: uuid, eventId: uuid, cursor: 1, ...contentRequest, decision: 'denied', byteCount: 0, reason: 'symlink',
+  }],
+  projection: ['agent.home.projection', {
+    requestId: uuid, agentRef: homeAgentRef, hostRevision: 0, projectionHash: hash, projection: { name: 'n' },
+  }],
+  draft: ['agent.message.draft', { agentRef, revision: 1, offset: 0, text: 'hi', overflow: true }],
+  publish: ['agent.message.publish', { ...message, contentType: 'text/plain', body: 'hello', contentHash: hash, byteCount: 5 }],
+  'publish.sealed': ['agent.message.publish', { ...message, contentType: 'text/markdown', sealed: sealed('agent-message') }],
+  disposition: ['agent.message.disposition', { ...message, outcome: 'held', receiptId: uuid, reasonCode: 'quota:daily', contentHash: hash }],
+  'disposition.sealed': ['agent.message.disposition', { ...message, outcome: 'accepted', receiptId: uuid, contentMac: sealed('agent-message').contentMac }],
+  preparation: ['agent.input.preparation', {
+    agentMemory: 'read', requestId: uuid, agentRef, profileId: 'profile', policyRevision: 'limits-1',
+    source: { revision: 'r1', digest: 'd' },
+    selection: {
+      model: {
+        id: 'm', name: 'M', api: 'openai-completions', provider: 'p', baseUrl: 'https://provider.example/v1', reasoning: true,
+        input: ['text', 'image'], cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: -3.75 }, contextWindow: 200000, maxTokens: 8192,
+        thinkingLevelMap: { off: null, minimal: 'min', low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null },
+        compat: {
+          supportsStore: true, supportsDeveloperRole: false, supportsReasoningEffort: true, supportsUsageInStreaming: true,
+          maxTokensField: 'max_tokens', thinkingFormat: 'openai', zaiToolStream: false,
+        },
+      },
+      options: { cacheRetention: 'short', maxTokens: 4096, temperature: 0.5, toolChoice: 'auto', reasoningEffort: 'medium' },
+    },
+    deadlineAt: '2026-01-01T00:01:00.000+08:00', context: { inline: '{}' }, requiredToolsets: ['team'],
+    accountingPolicyRef: { revision: 'r', ruledRuntime: 'pi', ruledTarget: { endpoint: 'e', modelId: 'm' }, ruledResidualKeys: ['stream'] },
+  }],
+  'preparation.blob': ['agent.input.preparation', {
+    agentMemory: 'none', requestId: uuid, agentRef, profileId: 'profile', policyRevision: 'limits-1', source: { revision: 'r1', digest: 'd' },
+    selection: {
+      model: {
+        id: 'm', name: 'M', api: 'openai-completions', provider: 'p', baseUrl: 'u', reasoning: false, input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1, maxTokens: 1,
+      },
+      options: { cacheRetention: 'none', maxTokens: 1 },
+    },
+    deadlineAt: '2026-01-01T00:01:00Z', context: { blobRef: blob, contentHash: hash }, requiredToolsets: [],
+  }],
+  provisioning: ['provider.provisioning.available', { requestId: uuid }],
+  'memory-intent': ['agent.memory.intent.available', { intentId: uuid, agentRef: homeAgentRef }],
+  'key-package': ['e2ee.key_package.available', { scopeId: 'scope-1', epoch: 1 }],
+  'pair-request': ['PairRequest', { pairingCode: 'c', deviceName: 'n', devicePublicKey: 'k', machineId: 'a'.repeat(64), expectedDeviceDigest: digest }],
+  'pair-response': ['PairResponse', { deviceId: 'd', accessToken: 't', refreshHint: 'h', expiresIn: 3600, tenantId: 'tenant 1' }],
+  superseded: ['PairSupersededResponse', { error: 'pairing superseded', code: 'pairing_superseded', currentDeviceDigest: digest }],
+  'code-invalid': ['PairingCodeInvalidResponse', { error: 'invalid pairing code', code: 'pairing_code_invalid' }],
+  'challenge-request': ['ChallengeRequest', { deviceId: 'd' }],
+  'challenge-response': ['ChallengeResponse', { nonce: 'n' }],
+  'token-request': ['TokenRequest', { deviceId: 'd', nonce: 'n', signature: 's' }],
+  'token-response': ['TokenResponse', { accessToken: 't', expiresIn: 1800 }],
+  presence: ['PresencePublishRequest', {
+    level: 'online', detail: 'ready', configuredToolsets: ['docs'], clientVersion: '0.57.0', protocolVersions: [9],
+    harnesses: [harness], runtimeUnavailable: [unavailable],
+  }],
+  'poll-query': ['EventsPollQuery', { afterSeq: 1, cursor: 0 }],
+  'poll-response': ['EventsPollResponse', { events: [{ any: 1 }, 'text', null], cursor: -1, ingress }],
+  'send-request': ['MessagesSendRequest', { messages: [{ v: 9, id: uuid, type: 'anything' }] }],
+  'send-response': ['MessagesSendResponse', { accepted: 1, rejected: 1, ingress, outcomes: [{ id: uuid, outcome: 'rejected', reason: 'not_permitted' }] }],
 };
 
 // ---------------------------------------------------------------------------
@@ -246,7 +356,8 @@ for (const [base, [type, payload]] of Object.entries(bases)) {
  */
 function sweep(type: string, payload: any, text: string): [op: string, path: string, result: string][] {
   const found: [string, string, string][] = [];
-  const free = /(^|\.)(input|output|document|schema)$/;
+  // Free-form JSON, which is not walked into.
+  const free = /^(events\.\d+\.(input|output)|document|terminalProjection\.schema|payload|projection)$/;
   const run = (op: string, path: string, edits: Edit[]) => {
     const edited = JSON.stringify(apply(payload, edits));
     const outcome = decode(type, edited);
@@ -775,6 +886,308 @@ const limits: [base: string, path: string, value: unknown, rule?: string][] = [
 ];
 for (const [base, path, value, rule = 'Integer'] of limits) refuse(`limit.${path}`, base, rule, path, [path, value]);
 
+
+// ---------------------------------------------------------------------------
+// The maximum of each limit above, and the value below the minimum of each bounded type
+// ---------------------------------------------------------------------------
+
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+for (const [base, path, value, rule] of limits) {
+  if (rule === 'Length') accept(`largest.${path}`, base, [path, 'a'.repeat(160)]);
+  else if (value === limit) {
+    accept(`largest.${path}`, base, [path, limit - 1]);
+    refuse(`zero.${path}`, base, 'Integer', path, [path, 0]);
+  } else if (value === tokens) {
+    accept(`largest.${path}`, base, [path, tokens - 1], ...(path.endsWith('initialPromptTokens') ? [['preparedObservation.maxPromptTokens', tokens - 1] as Edit] : []));
+    refuse(`negative.${path}`, base, 'Integer', path, [path, -1]);
+  } else accept(`largest.${path}`, base, [path, MAX_SAFE]);
+}
+
+// ---------------------------------------------------------------------------
+// messages-conn.ts
+// ---------------------------------------------------------------------------
+
+/** The smallest and the largest legal integer, and one past each. */
+function range(id: string, base: string, path: string, minimum: number, maximum: number): void {
+  accept(`${id}.least`, base, [path, minimum]);
+  accept(`${id}.most`, base, [path, maximum]);
+  refuse(`${id}.below`, base, 'Integer', path, [path, minimum - 1]);
+  refuse(`${id}.above`, base, 'Integer', path, [path, maximum === MAX_SAFE ? MAX_SAFE + 1 : maximum + 1]);
+  refuse(`${id}.fraction`, base, 'Integer', path, [path, minimum < 0 ? 0.5 : minimum + 0.5]);
+}
+
+/** A list of at most `count` items, and one more. */
+function items(id: string, base: string, path: string, count: number, make: (index: number) => unknown): void {
+  const list = (length: number) => Array.from({ length }, (_, index) => make(index));
+  accept(`${id}.most`, base, [path, list(count)]);
+  refuse(`${id}.too-many`, base, 'Items', path, [path, list(count + 1)]);
+}
+
+/** A text of 1 to `count` code points. */
+function filled(id: string, base: string, path: string, count: number, unit = 'a'): void {
+  refuse(`${id}.empty`, base, 'Length', path, [path, '']);
+  longest(id, base, path, count, 'Length', unit);
+}
+
+for (const base of ['hello', 'presence']) {
+  items(`${base}.versions`, base, 'protocolVersions', 16, () => 9);
+  range(`${base}.version`, base, 'protocolVersions.0', 0, 2147483647);
+  filled(`${base}.client`, base, 'clientVersion', 128);
+  items(`${base}.harnesses`, base, 'harnesses', 64, (index) => ({ ...harness, id: `h${index}` }));
+  refuse(`${base}.harness-twice`, base, 'Duplicate', 'harnesses.1', ['harnesses', [harness, harness]]);
+  items(`${base}.unavailable`, base, 'runtimeUnavailable', 64, (index) => ({ ...unavailable, id: `h${index}` }));
+  refuse(`${base}.unavailable-twice`, base, 'Duplicate', 'runtimeUnavailable.1', ['runtimeUnavailable', [unavailable, { ...unavailable, retryable: false }]]);
+  items(`${base}.toolsets`, base, 'configuredToolsets', 64, (index) => `t${index}`);
+  refuse(`${base}.toolsets-twice`, base, 'Duplicate', 'configuredToolsets.1', ['configuredToolsets', ['a', 'a']]);
+}
+items('hello.capabilities', 'hello', 'capabilities', 64, () => 'x');
+range('hello.cursor', 'hello', 'cursor', -MAX_SAFE, MAX_SAFE);
+filled('harness.id', 'hello', 'harnesses.0.id', 128);
+refuse('harness.id-digit', 'hello', 'Format', 'harnesses.0.id', ['harnesses.0.id', '1a']);
+filled('harness.version', 'hello', 'harnesses.0.version', 128);
+filled('harness.minimum', 'hello', 'harnesses.0.versionPolicy.minimumVersion', 256);
+refuse('harness.policy-state', 'hello', 'Vocabulary', 'harnesses.0.versionPolicy.state', ['harnesses.0.versionPolicy.state', 'warn']);
+const caps = 'harnesses.0.capabilities';
+refuse('caps.mode', 'hello', 'Vocabulary', `${caps}.selectionModes.0`, [`${caps}.selectionModes.0`, 'auto']);
+refuse('caps.mode-twice', 'hello', 'Duplicate', `${caps}.selectionModes.1`, [`${caps}.selectionModes`, ['byok', 'byok']]);
+accept('caps.all-modes', 'hello', [`${caps}.selectionModes`, ['device-default', 'adapter-model', 'subscription', 'byok', 'byok-profile']]);
+refuse('caps.too-many-modes', 'hello', 'Items', `${caps}.selectionModes`, [`${caps}.selectionModes`, fill('byok', 6)]);
+refuse('caps.byok-without-provider', 'hello', 'Relation', caps, [`${caps}.byokProviderId`]);
+refuse('caps.provider-without-byok', 'hello', 'Relation', caps, [`${caps}.selectionModes`, ['byok-profile']], [`${caps}.defaultModelModes`]);
+refuse('caps.default-mode', 'hello', 'Vocabulary', `${caps}.defaultModelModes.0`, [`${caps}.defaultModelModes.0`, 'subscription']);
+refuse('caps.default-twice', 'hello', 'Duplicate', `${caps}.defaultModelModes.1`, [`${caps}.defaultModelModes`, ['byok', 'byok']]);
+refuse('caps.default-unsupported', 'hello', 'Relation', `${caps}.defaultModelModes`, [`${caps}.defaultModelModes`, ['adapter-model']]);
+refuse('caps.too-many-defaults', 'hello', 'Items', `${caps}.defaultModelModes`, [`${caps}.defaultModelModes`, fill('byok', 4)]);
+accept('caps.no-defaults', 'hello', [`${caps}.defaultModelModes`, []]);
+filled('caps.provider', 'hello', `${caps}.byokProviderId`, 128);
+accept('unavailable.open-cause', 'hello', ['runtimeUnavailable.0.cause', 'gpu_missing']);
+refuse('unavailable.cause', 'hello', 'Format', 'runtimeUnavailable.0.cause', ['runtimeUnavailable.0.cause', 'GPU']);
+
+// ---------------------------------------------------------------------------
+// messages-agent.ts and agent-egress.ts
+// ---------------------------------------------------------------------------
+
+filled('reliable.session', 'egress', 'sessionRef', 512);
+filled('reliable.revision', 'egress', 'policyRevision', 160);
+refuse('reliable.revision-control', 'egress', 'Format', 'policyRevision', ['policyRevision', 'a\n']);
+refuse('reliable.event', 'egress', 'Format', 'eventId', ['eventId', 'e']);
+range('reliable.cursor', 'egress', 'cursor', 1, MAX_SAFE);
+range('reliable.bytes', 'egress', 'byteCount', 0, 262144);
+refuse('reliable.hash', 'egress', 'Format', 'contentHash', ['contentHash', `sha256:${'A'.repeat(64)}`]);
+for (const [name, value] of Object.entries({ null: null, number: -0.5, text: '', list: [] })) accept(`reliable.payload-${name}`, 'egress', ['payload', value]);
+accept('reliable.payload-largest', 'egress', ['payload', repeat('a', 262142)]);
+refuse('reliable.payload-too-large', 'egress', 'Bytes', 'payload', ['payload', repeat('a', 262143)]);
+accept('reliable.payload-deepest', 'egress', ['payload', nest(null, 129, 1)]);
+stricter('reliable.payload-too-deep', 'egress', 'Json', ['payload', nest(null, 130, 1)]);
+filled('ack.session', 'ack', 'sessionRef', 512);
+range('ack.cursor', 'ack', 'cursor', 1, MAX_SAFE);
+refuse('ack.receipt', 'ack', 'Format', 'receiptId', ['receiptId', 'r']);
+
+refuse('read.surface', 'read', 'Vocabulary', 'surface', ['surface', 'home']);
+refuse('read.actor-kind', 'read', 'Vocabulary', 'actor.kind', ['actor.kind', 'host']);
+filled('read.actor', 'read', 'actor.id', 512);
+refuse('read.actor-control', 'read', 'Format', 'actor.id', ['actor.id', 'a\u007f']);
+refuse('read.runtime', 'read', 'Vocabulary', 'runtime', ['runtime', 'grok']);
+filled('read.target', 'read', 'target', 1024);
+refuseEach('read.target', 'read', 'Format', 'target', {
+  absolute: '/a', backslash: 'a\\b', dot: './a', dots: 'a/..', 'empty-segment': 'a//b', trailing: 'a/', control: 'a\u0000',
+});
+accept('read.target-dotted', 'read', ['target', '.a/..b/c..']);
+accept('read.cwd-drive', 'read', ['cwd', 'c:\\x']);
+accept('read.cwd-slash-drive', 'read', ['cwd', 'C:/x']);
+refuseEach('read.cwd', 'read', 'Format', 'cwd', { relative: 'a/b', drive: 'c:x', digit: '1:/x', control: '/a\n', 'wide-drive': '\uff23:/x' });
+accept('read.cwd-longest', 'read', ['cwd', repeat('/', 4096)]);
+refuse('read.cwd-too-long', 'read', 'Length', 'cwd', ['cwd', repeat('/', 4097)]);
+refuse('read.cwd-empty', 'read', 'Length', 'cwd', ['cwd', '']);
+refuse('read.decode', 'read', 'Vocabulary', 'decodeAs', ['decodeAs', 'base64']);
+refuse('read.mime-short', 'read', 'Length', 'mimeType', ['mimeType', 'a/']);
+accept('read.mime-shortest', 'read', ['mimeType', 'a/b']);
+accept('read.mime-longest', 'read', ['mimeType', `a/${'b'.repeat(253)}`]);
+refuse('read.mime-too-long', 'read', 'Length', 'mimeType', ['mimeType', `a/${'b'.repeat(254)}`]);
+refuseEach('read.mime', 'read', 'Format', 'mimeType', { slashes: 'a/b/c', space: 'a/b c', parameter: 'a/b;c', bare: 'abc' });
+range('read.max-bytes', 'read', 'policy.maxBytes', 1, 2147483647);
+refuse('read.no-mimes', 'read', 'Items', 'policy.allowedMimeTypes', ['policy.allowedMimeTypes', []]);
+items('read.mimes', 'read', 'policy.allowedMimeTypes', 32, () => 'a/b');
+
+refuse('receipt.decision', 'receipt.denied', 'Vocabulary', 'decision', ['decision', 'held']);
+range('receipt.cursor', 'receipt.denied', 'cursor', 1, MAX_SAFE);
+refuse('receipt.denied-bytes', 'receipt.denied', 'Integer', 'byteCount', ['byteCount', 1]);
+accept('receipt.denied-negative-zero', 'receipt.denied', ['byteCount', -0]);
+accept('receipt.open-reason', 'receipt.denied', ['reason', 'gpu-lost']);
+refuse('receipt.reason', 'receipt.denied', 'Format', 'reason', ['reason', 'GPU']);
+refuse('receipt.denied-blob', 'receipt.denied', 'UnknownField', 'blobRef', ['blobRef', blob]);
+refuse('receipt.allowed-reason', 'receipt.allowed', 'UnknownField', 'reason', ['reason', 'symlink']);
+accept('receipt.no-bytes', 'receipt.allowed', ['byteCount', 0], ['blobRef.size', 0]);
+accept('receipt.most-bytes', 'receipt.allowed', ['byteCount', MAX_SAFE], ['blobRef.size', MAX_SAFE]);
+refuse('receipt.negative-bytes', 'receipt.allowed', 'Integer', 'byteCount', ['byteCount', -1], ['blobRef.size', -1]);
+refuse('receipt.blob-size', 'receipt.allowed', 'Relation', 'blobRef.size', ['blobRef.size', 2]);
+refuse('receipt.blob-hash', 'receipt.allowed', 'Relation', 'blobRef.contentHash', ['blobRef.contentHash', `sha256:${'c'.repeat(64)}`]);
+refuse('receipt.blob-type', 'receipt.allowed', 'Relation', 'blobRef.contentType', ['blobRef.contentType', 'text/html']);
+accept('receipt.blob-extra', 'receipt.allowed', ['blobRef.zz', 1]);
+
+range('projection.host-revision', 'projection', 'hostRevision', 0, MAX_SAFE);
+refuseEach('projection.revision', 'projection', 'Format', 'agentRef.profileRevision', {
+  zero: '0', 'leading-zero': '07', 'too-large': '9223372036854775808', text: 'r7',
+});
+accept('projection.revision-largest', 'projection', ['agentRef.profileRevision', '9223372036854775807']);
+refuse('projection.agent', 'projection', 'Format', 'agentRef.agentId', ['agentRef.agentId', '..']);
+accept('projection.largest', 'projection', ['projection', repeat('a', 65534)]);
+refuse('projection.too-large', 'projection', 'Bytes', 'projection', ['projection', repeat('a', 65535)]);
+accept('projection.deepest', 'projection', ['projection', nest('a', 129, 1)]);
+stricter('projection.too-deep', 'projection', 'Json', ['projection', nest('a', 130, 1)]);
+
+range('draft.revision', 'draft', 'revision', 1, MAX_SAFE);
+range('draft.offset', 'draft', 'offset', 0, MAX_SAFE);
+accept('draft.empty', 'draft', ['text', '']);
+accept('draft.largest', 'draft', ['text', repeat('a', 16384)]);
+refuse('draft.too-large', 'draft', 'Bytes', 'text', ['text', repeat('a', 16385)]);
+// 5462 characters of 3 bytes are 16386 bytes.
+refuse('draft.bytes', 'draft', 'Bytes', 'text', ['text', repeat('\u4e2d', 5462)]);
+refuse('draft.overflow', 'draft', 'Vocabulary', 'overflow', ['overflow', false]);
+
+filled('publish.contract', 'publish', 'contract', 160);
+refuseEach('publish.contract', 'publish', 'Format', 'contract', { start: '.a', space: 'a b' });
+range('publish.cursor', 'publish', 'cursor', 1, MAX_SAFE);
+refuse('publish.message-id', 'publish', 'Format', 'messageId', ['messageId', 'm']);
+refuse('publish.content-type', 'publish', 'Vocabulary', 'contentType', ['contentType', 'text/html']);
+refuse('publish.body-empty', 'publish', 'Format', 'body', ['body', ''], ['byteCount', 1]);
+accept('publish.body-largest', 'publish', ['body', repeat('a', 262144)], ['byteCount', 262144]);
+refuse('publish.body-too-large', 'publish', 'Bytes', 'body', ['body', repeat('a', 262145)], ['byteCount', 262144]);
+refuse('publish.no-bytes', 'publish', 'Integer', 'byteCount', ['byteCount', 0]);
+refuse('publish.too-many-bytes', 'publish', 'Integer', 'byteCount', ['byteCount', 262145]);
+refuse('publish.byte-count', 'publish', 'Relation', 'byteCount', ['byteCount', 4]);
+accept('publish.byte-count-utf8', 'publish', ['body', '\u4e2d'], ['byteCount', 3]);
+refuse('publish.plain-sealing', 'publish', 'UnknownField', 'sealing', ['sealing', {}]);
+refuse('publish.both', 'publish', 'UnknownField', 'body', ['sealed', sealed('agent-message')]);
+refuse('publish.sealed-body', 'publish.sealed', 'UnknownField', 'body', ['body', 'x']);
+refuse('publish.sealed-hash', 'publish.sealed', 'UnknownField', 'contentHash', ['contentHash', hash]);
+refuse('publish.sealed-category', 'publish.sealed', 'Vocabulary', 'sealed.category', ['sealed.category', 'task-output']);
+const { ciphertext: __, ...blobMessage } = { ...sealedBlob, category: 'agent-message' } as any;
+accept('publish.sealed-blob', 'publish.sealed', ['sealed', blobMessage]);
+
+refuse('disposition.outcome', 'disposition', 'Vocabulary', 'outcome', ['outcome', 'queued']);
+refuse('disposition.receipt', 'disposition', 'Format', 'receiptId', ['receiptId', 'r']);
+filled('disposition.reason', 'disposition', 'reasonCode', 160);
+refuseEach('disposition.reason', 'disposition', 'Format', 'reasonCode', { start: '-a', slash: 'a/b' });
+refuse('disposition.both', 'disposition', 'Relation', '', ['contentMac', sealed('agent-message').contentMac]);
+refuse('disposition.neither', 'disposition', 'Relation', '', ['contentHash']);
+refuse('disposition.mac', 'disposition.sealed', 'Format', 'contentMac', ['contentMac', hash]);
+
+// ---------------------------------------------------------------------------
+// input-preparation.ts
+// ---------------------------------------------------------------------------
+
+for (const path of ['profileId', 'policyRevision', 'source.revision', 'source.digest', 'selection.model.id', 'selection.model.name',
+  'selection.model.provider', 'accountingPolicyRef.revision', 'accountingPolicyRef.ruledRuntime',
+  'accountingPolicyRef.ruledTarget.modelId', 'accountingPolicyRef.ruledResidualKeys.0']) {
+  filled(`preparation.${path}`, 'preparation', path, 512);
+  refuse(`preparation.${path}.control`, 'preparation', 'Format', path, [path, 'a\n']);
+}
+for (const path of ['selection.model.baseUrl', 'accountingPolicyRef.ruledTarget.endpoint']) {
+  filled(`preparation.${path}`, 'preparation', path, 2048);
+  refuse(`preparation.${path}.control`, 'preparation', 'Format', path, [path, 'a\u007f']);
+}
+for (const path of ['low', 'off', 'minimal', 'medium', 'high', 'xhigh', 'max'].map((level) => `selection.model.thinkingLevelMap.${level}`)) {
+  filled(`preparation.${path}`, 'preparation', path, 64);
+  accept(`preparation.${path}.null`, 'preparation', [path, null]);
+  refuse(`preparation.${path}.missing`, 'preparation', 'Missing', path, [path]);
+  refuse(`preparation.${path}.format`, 'preparation', 'Format', path, [path, 'a.b']);
+}
+for (const path of ['selection.model.contextWindow', 'selection.model.maxTokens', 'selection.options.maxTokens']) {
+  range(`preparation.${path}`, 'preparation', path, 1, MAX_SAFE);
+}
+for (const path of ['agentMemory', 'selection.model.api', 'selection.model.input.0', 'selection.model.compat.maxTokensField',
+  'selection.model.compat.thinkingFormat', 'selection.options.cacheRetention', 'selection.options.toolChoice', 'selection.options.reasoningEffort']) {
+  refuse(`preparation.${path}`, 'preparation', 'Vocabulary', path, [path, 'read-write-if-admitted']);
+}
+refuse('preparation.no-input', 'preparation', 'Items', 'selection.model.input', ['selection.model.input', []]);
+items('preparation.input', 'preparation', 'selection.model.input', 8, () => 'text');
+refuse('preparation.deadline', 'preparation', 'Format', 'deadlineAt', ['deadlineAt', '2026-01-01T00:00']);
+accept('preparation.inline-largest', 'preparation', ['context.inline', repeat('a', 65536)]);
+accept('preparation.inline-empty', 'preparation', ['context.inline', '']);
+refuse('preparation.inline-too-large', 'preparation', 'Bytes', 'context.inline', ['context.inline', repeat('a', 65537)]);
+refuse('preparation.inline-bytes', 'preparation', 'Bytes', 'context.inline', ['context.inline', repeat('\u4e2d', 21846)]);
+refuse('preparation.context-both', 'preparation', 'UnknownField', 'context.blobRef', ['context.blobRef', blob]);
+refuse('preparation.context-empty', 'preparation', 'Missing', 'context.blobRef', ['context', {}]);
+refuse('preparation.blob-hash', 'preparation.blob', 'Relation', 'context.blobRef.contentHash', ['context.contentHash', `sha256:${'c'.repeat(64)}`]);
+items('preparation.toolsets', 'preparation', 'requiredToolsets', 17, (index) => `t${index}`);
+refuse('preparation.toolsets-twice', 'preparation', 'Duplicate', 'requiredToolsets.1', ['requiredToolsets', ['a', 'a']]);
+filled('preparation.toolset', 'preparation', 'requiredToolsets.0', 128);
+items('preparation.residual-keys', 'preparation', 'accountingPolicyRef.ruledResidualKeys', 64, () => 'k');
+
+refuse('provisioning.request', 'provisioning', 'Format', 'requestId', ['requestId', 'r']);
+refuse('memory-intent.intent', 'memory-intent', 'Format', 'intentId', ['intentId', 'i']);
+refuse('memory-intent.revision', 'memory-intent', 'Format', 'agentRef.profileRevision', ['agentRef.profileRevision', 'r7']);
+filled('key-package.scope', 'key-package', 'scopeId', 512, '\u{1f600}');
+range('key-package.epoch', 'key-package', 'epoch', 1, MAX_SAFE);
+
+// ---------------------------------------------------------------------------
+// http-api.ts
+// ---------------------------------------------------------------------------
+
+/** Text that a pairing stores: its length counts UTF-16 code units. */
+function pairing(id: string, base: string, path: string, units: number): void {
+  accept(`${id}.longest`, base, [path, repeat('a', units)]);
+  accept(`${id}.longest-pairs`, base, [path, repeat('\u{1f600}', units / 2)]);
+  refuse(`${id}.too-long`, base, 'Format', path, [path, repeat('a', units + 1)]);
+  refuse(`${id}.too-many-units`, base, 'Format', path, [path, repeat('\u{1f600}', units / 2 + 1)]);
+  refuseEach(id, base, 'Format', path, { empty: '', c0: 'a\u0001', del: 'a\u007f', c1: 'a\u0085' });
+}
+
+pairing('pair.device-name', 'pair-request', 'deviceName', 64);
+pairing('pair.device-id', 'pair-response', 'deviceId', 64);
+pairing('pair.tenant', 'pair-response', 'tenantId', 200);
+refuseEach('pair.tenant-space', 'pair-response', 'Format', 'tenantId', {
+  start: ' a', end: 'a ', bom: '\ufeffa', separator: 'a\u2028', ideographic: '\u3000a',
+});
+accept('pair.tenant-inner-space', 'pair-response', ['tenantId', 'a b']);
+accept('pair.name-space', 'pair-request', ['deviceName', ' a ']);
+range('pair.expires', 'pair-response', 'expiresIn', 1, MAX_SAFE);
+range('token.expires', 'token-response', 'expiresIn', 1, MAX_SAFE);
+refuseEach('pair.machine', 'pair-request', 'Format', 'machineId', { short: 'a'.repeat(63), long: 'a'.repeat(65), upper: 'A'.repeat(64) });
+accept('pair.digest-null', 'pair-request', ['expectedDeviceDigest', null]);
+refuse('pair.digest-missing', 'pair-request', 'Missing', 'expectedDeviceDigest', ['expectedDeviceDigest']);
+for (const [base, path] of [['pair-request', 'expectedDeviceDigest'], ['superseded', 'currentDeviceDigest']] as const) {
+  refuseEach(`digest.${base}`, base, 'Format', path, { short: 'A'.repeat(42), long: 'A'.repeat(44), tail: `${'A'.repeat(42)}B`, padded: `${'A'.repeat(43)}=` });
+}
+for (const [base, path] of [['superseded', 'error'], ['superseded', 'code'], ['code-invalid', 'error'], ['code-invalid', 'code']] as const) {
+  refuse(`literal.${base}.${path}`, base, 'Vocabulary', path, [path, 'x']);
+}
+refuse('presence.level', 'presence', 'Vocabulary', 'level', ['level', 'busy']);
+accept('presence.detail-empty', 'presence', ['detail', '']);
+longest('presence.detail', 'presence', 'detail', 512, 'Length', '\u{1f600}');
+range('poll.after', 'poll-query', 'afterSeq', 0, MAX_SAFE);
+range('poll.cursor', 'poll-query', 'cursor', 0, MAX_SAFE);
+range('page.cursor', 'poll-response', 'cursor', -MAX_SAFE, MAX_SAFE);
+range('page.events', 'poll-response', 'ingress.activityMaxEvents', 1, MAX_SAFE);
+range('page.bytes', 'poll-response', 'ingress.activityMaxBytes', 2, MAX_SAFE);
+accept('page.many-events', 'poll-response', ['events', fill(1, 300)]);
+items('send.messages', 'send-request', 'messages', 256, () => ({ v: 1, id: uuid }));
+range('send.version', 'send-request', 'messages.0.v', 1, MAX_SAFE);
+refuse('send.id', 'send-request', 'Format', 'messages.0.id', ['messages.0.id', 'i']);
+refuseEach('send.entry', 'send-request', 'Type', 'messages.0', { array: [], text: 'x', null: null });
+range('response.accepted', 'send-response', 'accepted', 0, MAX_SAFE);
+range('response.rejected', 'send-response', 'rejected', 0, MAX_SAFE);
+items('response.outcomes', 'send-response', 'outcomes', 256, () => ({ id: uuid, outcome: 'accepted' }));
+refuse('response.id', 'send-response', 'Format', 'outcomes.0.id', ['outcomes.0.id', 'i']);
+refuse('response.outcome', 'send-response', 'Vocabulary', 'outcomes.0.outcome', ['outcomes.0.outcome', 'lost']);
+accept('response.unknown-reason', 'send-response', ['outcomes.0.reason', 'Disk Full']);
+accept('response.reason-empty', 'send-response', ['outcomes.0.reason', '']);
+accept('response.reason-unknown', 'send-response', ['outcomes.0.reason', 'unknown']);
+longest('response.reason', 'send-response', 'outcomes.0.reason', 64, 'Length', '\u{1f600}');
+for (const name of ['payload_invalid', 'limit_exceeded', 'state_conflict', 'unsupported', 'protocol_version_unsupported', 'type_unsupported']) {
+  accept(`response.reason-${name}`, 'send-response', ['outcomes.0.reason', name]);
+}
+
+// ---------------------------------------------------------------------------
+// tool_use.input and tool_result.output sit three levels deep
+// ---------------------------------------------------------------------------
+
+for (const [name, path] of [['input', 'events.1.input'], ['output', 'events.2.output']] as const) {
+  accept(`tool.${name}-deepest`, 'progress', [path, nest(null, 127, 1)]);
+  stricter(`tool.${name}-too-deep`, 'progress', 'Json', [path, nest(null, 128, 1)]);
+}
+
 // ---------------------------------------------------------------------------
 // JSON that JSON.stringify never writes
 // ---------------------------------------------------------------------------
@@ -786,6 +1199,13 @@ text('text.proto', 'task.progress', '{"seq":1,"events":[{"type":"new","__proto__
 text('text.numbers', 'task.progress', `{"seq":1,"events":[{"type":"new","n":[1E21,1e20,123456789012345680000,1e-6,1e-7,1.5e300,-2.50,5e-324,0.1,9007199254740993,18446744073709551616,1.7976931348623157e308,100,0.00001234,12345.678e-3]}]}`);
 text('text.array-indexes', 'task.progress', '{"seq":1,"events":[{"type":"new","o":{"b":1,"4294967295":2,"4294967294":3,"01":4,"10":5,"9":6,"-1":7}}]}');
 text('text.escapes', 'task.cancel', String.raw`{"reason":"\u0041\/\u001f\u007f\u2028\ud83d\ude00\b\f\n\r\t\"\\"}`);
+const egressWith = (value: string) => JSON.stringify(bases.egress![1]).replace('{"b":1,"a":[null]}', value);
+text('text.egress-proto', 'agent.egress.reliable', egressWith('{"__proto__":{"a":1},"b":{"__proto__":2,"c":[{"__proto__":3}]},"constructor":4}'));
+text('text.egress-order', 'agent.egress.reliable', egressWith('{"b":1,"2":2,"a":3,"1":4,"a":5}'));
+text('text.egress-infinite', 'agent.egress.reliable', egressWith('1e400'), 'Json');
+for (const [name, type] of [['hello', 'conn.hello'], ['ack', 'agent.egress.ack'], ['pair', 'PairRequest'], ['page', 'EventsPollResponse'], ['send', 'MessagesSendRequest']] as const) {
+  text(`text.${name}-array`, type, '[]', 'Type');
+}
 text('text.payload-array', 'task.started', '[]', 'Type');
 text('text.payload-null', 'task.started', 'null', 'Type');
 text('text.strict-proto', 'task.steer_refused', `{"steerMessageId":"${uuid}","reason":"task_not_active","__proto__":1}`, 'UnknownField');
@@ -799,6 +1219,6 @@ for (const row of rows as { id?: string }[]) {
   if (row.id !== undefined && seen.has(row.id)) throw new Error(`the id ${row.id} repeats`);
   if (row.id !== undefined) seen.add(row.id);
 }
-writeFileSync(here('v9.task-cases.ndjson'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+writeFileSync(here('v9.cases.ndjson'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 const swept = rows.reduce((sum, row: any) => sum + (row.sweep?.length ?? 0), 0);
 console.log(`${Object.keys(bases).length} bases with ${swept} swept edits, ${seen.size} cases, ${rows.filter((row: any) => row.refused).length} refused`);

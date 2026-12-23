@@ -2,7 +2,7 @@
 //! constructors that decoding uses are the only ones a sender has.
 
 use super::format;
-use super::json::{Json, Number, Object};
+use super::json::{Json, MAX_DEPTH, Number, Object};
 use std::fmt;
 use std::ops::Deref;
 
@@ -160,6 +160,75 @@ impl<T: Wire> Wire for Box<T> {
 
     fn write(&self) -> Json {
         T::write(self)
+    }
+}
+
+/// A field that must be present and may be `null`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nullable<T>(pub Option<T>);
+
+impl<T: Wire> Wire for Nullable<T> {
+    fn read(json: Json) -> Result<Self> {
+        if json == Json::Null {
+            return Ok(Self(None));
+        }
+        T::read(json).map(Some).map(Self)
+    }
+
+    fn write(&self) -> Json {
+        self.0.as_ref().map_or(Json::Null, Wire::write)
+    }
+}
+
+/// A finite number, as `z.number().finite()` reads it.
+impl Wire for Number {
+    fn read(json: Json) -> Result<Self> {
+        let Json::Number(number) = json else {
+            return Err(Rule::Type("a number").into());
+        };
+        Ok(number)
+    }
+
+    fn write(&self) -> Json {
+        Json::Number(*self)
+    }
+}
+
+/// Free-form JSON that sits `ABOVE` containers deep in its payload. Our decoder reads it there, so
+/// a sender cannot build it deeper.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FreeJson<const ABOVE: usize>(Json);
+
+impl<const ABOVE: usize> FreeJson<ABOVE> {
+    pub fn new(json: Json) -> Result<Self> {
+        if deeper_than(&json, MAX_DEPTH - ABOVE) {
+            let problem = format!("nested deeper than {MAX_DEPTH} levels");
+            return Err(Rule::Json(problem).into());
+        }
+        Ok(Self(json))
+    }
+
+    pub fn json(&self) -> &Json {
+        &self.0
+    }
+}
+
+impl<const ABOVE: usize> Wire for FreeJson<ABOVE> {
+    fn read(json: Json) -> Result<Self> {
+        Self::new(json)
+    }
+
+    fn write(&self) -> Json {
+        self.0.clone()
+    }
+}
+
+pub(super) fn deeper_than(json: &Json, levels: usize) -> bool {
+    let deeper = |child: &Json| deeper_than(child, levels - 1);
+    match json {
+        Json::Array(items) => levels == 0 || items.iter().any(deeper),
+        Json::Object(object) => levels == 0 || object.iter().any(|(_, value)| deeper(value)),
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => false,
     }
 }
 
@@ -376,35 +445,50 @@ impl<T: Wire + Check> Wire for Checked<T> {
     }
 }
 
+/// Reads one field of a record. `..` in place of a name takes a group of fields.
+macro_rules! take {
+    ($object:ident, ..) => {
+        $crate::v9::schema::Fields::take($object)?
+    };
+    ($object:ident, $wire:literal) => {
+        $crate::v9::schema::member($object, $wire)?
+    };
+}
+
+macro_rules! put {
+    ($object:ident, $value:expr, ..) => {
+        $crate::v9::schema::Fields::put($value, $object)
+    };
+    ($object:ident, $value:expr, $wire:literal) => {
+        $crate::v9::schema::put_member($object, $wire, $value)
+    };
+}
+
 /// An object. `strict` refuses unknown fields, `strip` drops them, and `group` is a run of fields
 /// that several objects share. The order of the fields is the order on the wire.
 macro_rules! record {
     (
         $(#[$meta:meta])* $mode:ident $name:ident {
-            $($(#[$field_meta:meta])* $field:ident: $type:ty = $wire:literal,)*
-            $(..$group:ident: $group_type:ty,)?
+            $($(#[$field_meta:meta])* $field:ident: $type:ty = $wire:tt,)*
         }
     ) => {
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name {
             $($(#[$field_meta])* pub $field: $type,)*
-            $(pub $group: $group_type,)?
         }
 
         impl $crate::v9::schema::Fields for $name {
             #[allow(unused_variables)]
             fn take(object: &mut $crate::v9::json::Object) -> $crate::v9::schema::Result<Self> {
                 Ok(Self {
-                    $($field: $crate::v9::schema::member(object, $wire)?,)*
-                    $($group: $crate::v9::schema::Fields::take(object)?,)?
+                    $($field: $crate::v9::schema::take!(object, $wire),)*
                 })
             }
 
             #[allow(unused_variables)]
             fn put(&self, object: &mut $crate::v9::json::Object) {
-                $($crate::v9::schema::put_member(object, $wire, &self.$field);)*
-                $($crate::v9::schema::Fields::put(&self.$group, object);)?
+                $($crate::v9::schema::put!(object, &self.$field, $wire);)*
             }
         }
 
@@ -619,4 +703,4 @@ macro_rules! text {
     )+};
 }
 
-pub(super) use {closed, open, record, tagged, text};
+pub(super) use {closed, open, put, record, tagged, take, text};

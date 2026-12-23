@@ -1,7 +1,7 @@
 //! The subset of JSON Schema that an offer may freeze for its result.
 
 use super::json::Json;
-use super::schema::{Result, Rule, Wire};
+use super::schema::{Result, Rule, Wire, deeper_than};
 use std::collections::HashSet;
 
 const MAX_BYTES: usize = 32_768;
@@ -44,18 +44,6 @@ impl Wire for ResultSchema {
     fn write(&self) -> Json {
         self.0.clone()
     }
-}
-
-pub(super) fn deeper_than(json: &Json, levels: usize) -> bool {
-    let children: Vec<&Json> = match json {
-        Json::Array(items) => items.iter().collect(),
-        Json::Object(object) => object.iter().map(|(_, value)| value).collect(),
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => return false,
-    };
-    levels == 0
-        || children
-            .into_iter()
-            .any(|child| deeper_than(child, levels - 1))
 }
 
 fn refuse(pointer: &str, problem: &'static str) -> Rule {

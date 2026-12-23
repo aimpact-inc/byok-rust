@@ -1,6 +1,6 @@
 //! The contract between byok and a coding agent.
 //!
-//! No type of `oar` and no frame of the pi-rust RPC crosses this boundary. The drivers live in the
+//! No type of `oar` and no frame of the pi-runtime RPC crosses this boundary. The drivers live in the
 //! `byok-worker` process and translate into these types.
 
 pub mod pipe;
