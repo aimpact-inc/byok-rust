@@ -232,7 +232,7 @@ record! {
 
 impl Check for RuntimeUnavailable {
     fn check(&self) -> Result<(), PayloadError> {
-        if self.code.is_some() && self.cause != RuntimeUnavailableCause::EnvironmentUnavailable {
+        if self.code.is_some() && self.cause.as_str() != "environment_unavailable" {
             return Err(
                 Rule::Relation("carries a code only with `environment_unavailable`").into(),
             );

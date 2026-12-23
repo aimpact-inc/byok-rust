@@ -4,11 +4,13 @@
 
 use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, ClaimedExecutor, HarnessId};
 use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{Decline, Started};
+use byok_wire::v9::lifecycle::{Decline, Started, SteerRefusalReason};
 use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
 use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
 use byok_wire::v9::offer::{SessionRef, SessionSelection};
-use byok_wire::v9::terminal::{AgentEvidence, Cancelled, PlainCancelled, TaskFailure};
+use byok_wire::v9::terminal::{
+    AgentEvidence, Cancelled, PlainCancelled, ResultDocument, TaskFailure,
+};
 use byok_wire::v9::{
     Checked, DecodeError, Envelope, FailureReason, Header, MessageType, ResultSchema, Rule,
     TaskPayload,
@@ -299,7 +301,7 @@ fn every_counterexample_has_the_typescript_verdict() {
         .iter()
         .filter(|message_type| message_type.as_str().starts_with("task."));
     assert_eq!(types.len(), task_types.count(), "a type has no base");
-    assert_eq!((swept, cases), (2550, 520));
+    assert_eq!((swept, cases), (2550, 543));
 }
 
 fn sweep(
@@ -407,6 +409,10 @@ fn a_sender_builds_a_payload_under_the_same_rules() {
     assert!(schema(127).is_ok());
     assert!(schema(128).is_err());
 
+    let document = |levels| ResultDocument::new(nested(levels).unwrap());
+    assert!(document(129).is_ok());
+    assert!(document(130).is_err());
+
     let unnumbered = Envelope::for_task(header(None), &payload);
     assert!(matches!(unnumbered, Err(DecodeError::SeqMissing(_))));
 }
@@ -449,6 +455,26 @@ fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
     };
     assert_eq!(failure.class().as_str(), "gpu_lost");
     assert!(failure.object().fields().get("retryAfter").is_some());
+}
+
+#[test]
+fn a_token_of_another_vocabulary_keeps_the_rules_of_its_text() {
+    let SteerRefusalReason::Unrecognized(token) =
+        SteerRefusalReason::new("sealed_key_unavailable").unwrap()
+    else {
+        panic!("a decline code is a steer refusal reason")
+    };
+    let decline = PlainDecline {
+        reason: FailureReason::new("x"),
+        details: DeclineDetails {
+            retryable: None,
+            agent_ref: None,
+            code: Some(DeclineCode::Unrecognized(token)),
+            runtime_unavailable: None,
+            admission: None,
+        },
+    };
+    assert!(Checked::new(decline).is_err());
 }
 
 #[test]

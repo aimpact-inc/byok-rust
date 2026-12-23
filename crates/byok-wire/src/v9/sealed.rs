@@ -1,6 +1,7 @@
 //! The sealed member of a payload: its outer fields, which a Host reads without a key.
 //!
 //! This module checks the container only. It does not decrypt, and it does not verify a MAC.
+//! TypeScript `isSealedTaskPlainOutput` (`SEALED_TASK_PLAIN_CODES`) is left to the Host and device.
 
 use super::common::{ContentHash, NonEmpty, UtcMilliseconds};
 use super::format::{base64url_length, is_digest, matches};

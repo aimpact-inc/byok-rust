@@ -17,10 +17,12 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
 | `v9.task-outputs.ndjson` | `346ec123cd7f2f31e7fcb4d1b05f7a88828dd40fd0de516c41f6f9989a39c67d` | `task_payloads.rs` |
-| `v9.task-cases.ndjson` | `493de35798ae99b9a8b5ce41d05386e959204f91525040482170874ac4978736` | `task_payloads.rs` |
+| `v9.task-cases.ndjson` | `d45064fae74328ed92d9f8fdd656d5626d8aff631441be612709cbcf07c2e75a` | `task_payloads.rs` |
 
 - `v9.task-outputs.ndjson` has the payload that the TypeScript codec writes for each `task.*` golden line. Of 472 lines, 174 are `unchanged` and 298 have the same values in schema key order.
-- `v9.task-cases.ndjson` has valid payloads, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold, and JSON deeper than 130 levels, where TypeScript has no limit but the stack.
+- `v9.task-cases.ndjson` has valid payloads, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
+
+The frame has its own deliberate differences: TypeScript accepts `"v":9.0`, `"seq":1.0` and a repeated frame field, where the last one wins; this crate refuses them.
 
 To replace both files, export the TypeScript sources, link their packages, and run the script:
 

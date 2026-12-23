@@ -293,10 +293,14 @@ function accept(id: string, base: string, ...edits: Edit[]): void {
 /** TypeScript accepts this and the Rust codec refuses it on purpose. README.md gives the reasons. */
 function stricter(id: string, base: string, rule: string, ...edits: Edit[]): void {
   const [type, payload] = bases[base]!;
-  const edited = JSON.stringify(apply(payload, edits));
-  const outcome = decode(type, edited);
+  stricterText(id, type, JSON.stringify(apply(payload, edits)), rule);
+}
+
+/** The same for input that JSON.stringify never writes. */
+function stricterText(id: string, type: string, payload: string, rule: string): void {
+  const outcome = decode(type, payload);
   if (!('output' in outcome)) throw new Error(`${id} is refused at ${outcome.paths}, so it is no difference`);
-  rows.push({ id, type, text: edited, refused: rule, typescript: 'accepted' });
+  rows.push({ id, type, text: payload, refused: rule, typescript: 'accepted' });
 }
 
 /** For input that JSON.stringify never writes. */
@@ -741,11 +745,35 @@ const reasons: Record<string, unknown> = {
   pem: `${pem}abc\n-----END RSA PRIVATE KEY-----\nafter`, 'pem-crlf': `${pem.replaceAll('\n', '\r\n')}Proc-Type: 4\r\n\r\nabc\r\n-----END RSA PRIVATE KEY-----\r\nafter`,
   'pem-header-end': `${pem}Comment: x\n-----END RSA PRIVATE KEY-----\nafter`, 'pem-open': `${pem}abc`, 'pem-inline': 'a -----BEGIN X----- b', 'pem-other-end': `${pem}abc\n-----END PUBLIC KEY-----\nafter`,
   'pem-twice': `${pem}a\n-----END RSA PRIVATE KEY-----mid ${pem}b\n-----END RSA PRIVATE KEY-----end`,
+  bom: '\ufeffa', 'bom-cut': `\ufeff${'a'.repeat(2050)}`,
   longest: repeat('a', 2048), 'too-long': repeat('a', 2049), 'cut-character': { $repeat: ['\u4e2d', 1000] }, 'cut-surrogates': { $repeat: ['\u{1f600}', 1000] },
 };
 for (const [name, value] of Object.entries(reasons)) accept(`reason.${name}`, 'fail', ['reason', value]);
 accept('reason.decline', 'decline', ['reason', 'token=abc']);
 accept('reason.reject-is-raw', 'reject', ['reason', 'token=abc']);
+
+// ---------------------------------------------------------------------------
+// One refused value for each limit that no case above reaches
+// ---------------------------------------------------------------------------
+
+// The largest `Limit` and `TokenCount` plus one. A `Count` can only be too small.
+const limit = 2147483648;
+const tokens = 1000000001;
+const limits: [base: string, path: string, value: unknown, rule?: string][] = [
+  ['offer', 'egressPolicy.activity.maxEventBytes', limit],
+  ['offer', 'egressPolicy.reliable.maxPendingEventsPerAgent', limit],
+  ['offer', 'egressPolicy.reliable.maxPendingBytesPerAgent', limit],
+  ['offer', 'egressPolicy.transfers.workspace.maxBytes', limit],
+  ['progress', 'events.1.spill.totalBytes', -1],
+  ...['cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningTokens', 'totalTokens', 'contextTokens']
+    .map((field): [string, string, number] => ['progress', `events.9.${field}`, -1]),
+  ['complete', 'usage.steps.0.model', 'a'.repeat(161), 'Length'],
+  ...['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningTokens']
+    .map((field): [string, string, number] => ['complete', `usage.steps.0.${field}`, tokens]),
+  ['complete', 'preparedObservation.initialPromptTokens', tokens],
+  ['complete', 'preparedObservation.maxPromptTokens', tokens],
+];
+for (const [base, path, value, rule = 'Integer'] of limits) refuse(`limit.${path}`, base, rule, path, [path, value]);
 
 // ---------------------------------------------------------------------------
 // JSON that JSON.stringify never writes
@@ -762,6 +790,8 @@ text('text.payload-array', 'task.started', '[]', 'Type');
 text('text.payload-null', 'task.started', 'null', 'Type');
 text('text.strict-proto', 'task.steer_refused', `{"steerMessageId":"${uuid}","reason":"task_not_active","__proto__":1}`, 'UnknownField');
 text('text.infinite', 'task.steer_refused', '1e400', 'Json');
+stricterText('text.infinite-unknown', 'task.cancel', '{"reason":"x","new":1e400}', 'Json');
+stricterText('text.infinite-input', 'task.progress', '{"seq":1,"events":[{"type":"tool_use","tool":"t","input":1e400}]}', 'Json');
 text('text.schema-surrogate', 'task.offer', JSON.stringify(apply(bases.offer![1], [[at, { type: 'object', description: '\ud800' }]])), 'Json');
 
 const seen = new Set<string>();

@@ -46,7 +46,7 @@ impl Wire for ResultSchema {
     }
 }
 
-fn deeper_than(json: &Json, levels: usize) -> bool {
+pub(super) fn deeper_than(json: &Json, levels: usize) -> bool {
     let children: Vec<&Json> = match json {
         Json::Array(items) => items.iter().collect(),
         Json::Object(object) => object.iter().map(|(_, value)| value).collect(),

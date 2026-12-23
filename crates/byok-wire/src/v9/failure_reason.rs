@@ -177,5 +177,9 @@ fn truncate(text: String) -> String {
     // The widest marker that this text can need. The final one is not wider.
     let room = MAX_BYTES - marker(text.len()).len();
     let kept = text.floor_char_boundary(room);
-    format!("{}{}", &text[..kept], marker(text.len() - kept))
+    // TypeScript passes the kept text through `TextDecoder`, which drops one leading U+FEFF.
+    // It does not count as dropped, and a text that is not cut keeps it.
+    let head = &text[..kept];
+    let head = head.strip_prefix('\u{feff}').unwrap_or(head);
+    format!("{head}{}", marker(text.len() - kept))
 }

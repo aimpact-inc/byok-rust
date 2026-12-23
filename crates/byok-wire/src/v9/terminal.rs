@@ -7,8 +7,9 @@ use super::common::{
 use super::event::OpenObject;
 use super::failure_reason::FailureReason;
 use super::format::{length, matches};
-use super::json::Json;
+use super::json::{Json, MAX_DEPTH};
 use super::lifecycle::sealable;
+use super::result_schema::deeper_than;
 use super::schema::{
     Check, Checked, Count, Int, List, PayloadError, Result, Rule, True, UnrecognizedToken, Wire,
     closed, object, record, tagged, text,
@@ -35,6 +36,11 @@ impl ResultDocument {
     const MAX_BYTES: usize = 1_048_576;
 
     pub fn new(document: Json) -> Result<Self, PayloadError> {
+        // The document sits one level deep in its payload, which our decoder must still read.
+        if deeper_than(&document, MAX_DEPTH - 1) {
+            let problem = format!("nested deeper than {MAX_DEPTH} levels");
+            return Err(Rule::Json(problem).into());
+        }
         if document.to_text().len() > Self::MAX_BYTES {
             return Err(Rule::Bytes(Self::MAX_BYTES).into());
         }

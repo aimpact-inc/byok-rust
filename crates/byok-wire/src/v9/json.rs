@@ -9,7 +9,7 @@ use std::fmt;
 
 /// Nesting of containers. A result schema may use 128 levels (`RESULT_JSON_MAX_DEPTH`), and it sits
 /// two levels deep in an offer. Other free-form JSON has no limit in TypeScript but the stack.
-const MAX_DEPTH: usize = 130;
+pub(super) const MAX_DEPTH: usize = 130;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
