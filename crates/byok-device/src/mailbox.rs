@@ -113,6 +113,8 @@ pub enum Incoming {
         message_type: MessageType,
         task_id: Option<String>,
         reason: String,
+        /// What came, as JSON that is no valid message.
+        text: String,
     },
 }
 
@@ -454,7 +456,7 @@ fn live_bytes(write: &Write) -> u64 {
 
 /// The pause after `tries` earlier failures. It differs by up to a fifth, so that the devices of a
 /// Host that comes back do not all return at once.
-fn pause(tries: u32) -> Duration {
+pub(crate) fn pause(tries: u32) -> Duration {
     let spread = RandomState::new().hash_one(tries) % 401;
     PAUSE * 2u32.pow(tries.min(5)) * (800 + spread as u32) / 1000
 }

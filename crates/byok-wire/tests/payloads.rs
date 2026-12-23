@@ -604,6 +604,23 @@ fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
 }
 
 #[test]
+fn a_steer_refusal_has_the_id_that_belongs_to_its_steer() {
+    let envelopes = ENVELOPES
+        .lines()
+        .map(|line| Envelope::decode(line).unwrap());
+    let refusals = envelopes.filter(|e| e.message_type() == MessageType::TaskSteerRefused);
+    let mut checked = 0;
+    for envelope in refusals {
+        let Payload::TaskSteerRefused(refusal) = envelope.typed().unwrap() else {
+            panic!("a steer refusal reads as something else")
+        };
+        assert_eq!(refusal.envelope_id(), envelope.id());
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+}
+
+#[test]
 fn a_token_of_another_vocabulary_keeps_the_rules_of_its_text() {
     let SteerRefusalReason::Unrecognized(token) =
         SteerRefusalReason::new("sealed_key_unavailable").unwrap()
