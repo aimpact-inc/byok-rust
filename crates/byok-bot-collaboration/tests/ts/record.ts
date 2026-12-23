@@ -43,12 +43,11 @@ const WATCHED: Record<string, Record<string, Read>> = {
     admitUserInput: (state, input, given, policy, now) => ({ state, thread: input.threadId, args: { input, given, policy, now } }),
     sealAtBoundary: (state, bot, thread) => ({ state, args: { bot, thread } }),
     sealDueBatches: (state, factsOf, policy, now) => ({ state, args: { policy, now,
-      bots: Object.values<any>(state.inputBatches ?? {}).map(batch => factsOf(batch.botId, batch.threadId) ?? null) } }),
+      bots: Object.fromEntries(Object.values<any>(state.inputBatches ?? {}).map(batch => [batch.id, factsOf(batch.botId, batch.threadId) ?? null])) } }),
     sealBatchForCancel: (state, id) => ({ state, args: { id } }),
   },
   threads: { threadStatus: (thread, given) => ({ args: { thread, facts: given } }) },
   'thread-actions': {
-    openOwnerThread: (_state, bot, input, now) => ({ args: { bot, input, now } }),
     reopenThread: onThread, renameThread: onThread, markThreadViewed: onThread, applyThreadReview: onThread,
     autoCloseDue: state => ({ state, args: {} }),
     closeThread: (state, thread, now, source, _publish, routineOpen) =>

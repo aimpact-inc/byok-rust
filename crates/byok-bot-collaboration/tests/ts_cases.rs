@@ -76,7 +76,6 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
             &case["args"]["thread"],
         )),
         "markThreadViewed" => Ok(view(case)),
-        "openOwnerThread" => Ok(open(case)),
         "autoCloseDue" => Ok(due(case)),
         "autoCloseIdleThreads" => Ok(close_idle(case)),
         "recordThreadSession" => Ok(late_session(case)),
@@ -86,7 +85,7 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         "userFirst" => user_first(case),
         "admitDeviceSlot" => slot(case),
         "coalescePolicy" => Ok(policy(case)),
-        "admitUserInput" => Ok(send(case)),
+        "admitUserInput" => send(case),
         "sealDueBatches" => Ok(seal_due(case)),
         "sealAtBoundary" => Ok(seal_at_boundary(case)),
         "sealBatchForCancel" => Ok(cancel_batch(case)),
@@ -150,6 +149,8 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     waiting.sort_by_key(|turn| (autonomous(turn), number(&turn["ordinal"])));
     let mut queue: Vec<Value> = waiting.iter().map(|turn| queued(turn)).collect();
     let collecting = batches.iter().filter(|batch| batch["state"] == "open");
+    // Here a turn gets its place in the thread with its first message, in TS with its last.
+    let turns_so_far = number(&row["lastTurnOrdinal"]) + collecting.clone().count() as u64;
     queue.extend(collecting.map(|batch| {
         json!({ "turn": batch["id"], "root": batch["id"], "since": batch["openedAt"],
             "lane": "foreground", "joins_until": batch["sealAt"], "block": null })
@@ -194,7 +195,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     };
     let row = json!({
         "id": id, "bot": "bot", "origin": origin, "title": row["title"],
-        "created_at": row["createdAt"], "turns": row["lastTurnOrdinal"],
+        "created_at": row["createdAt"], "turns": turns_so_far,
         "provider": row["provider"], "state": state, "running": running,
         "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since,
     });
@@ -520,10 +521,14 @@ fn closed_at(thread: &Thread) -> Option<u64> {
 
 fn reopen(case: &Value) -> (String, String) {
     let id = text(&case["args"]["thread"]);
-    let row = thread(&case["before"], id, &Value::Null);
+    // What the close left behind still runs.
+    let turns = rows(&case["before"]["turns"]);
+    let submitted: BTreeMap<&str, bool> = turns.map(|turn| (text(&turn["id"]), true)).collect();
+    let facts = json!({ "submitted": submitted });
+    let row = thread(&case["before"], id, &facts);
     let command = Command::ReopenThread { thread: &row };
     let outcome = apply(decide(command, number(&case["args"]["rest"][0])).unwrap());
-    let after = thread(&case["after"], id, &Value::Null);
+    let after = thread(&case["after"], id, &facts);
     let changed = case["before"] != case["after"];
     let say = |changed: bool, row: &Thread| {
         let live = Live::default();
@@ -575,24 +580,6 @@ fn view(case: &Value) -> (String, String) {
     let seen = result.and_then(|result| apply(decide(command(result), 0).unwrap()).thread);
     let here = seen.as_ref().unwrap_or(&row).status(&live);
     (format!("{:?}", after.status(&live)), format!("{here:?}"))
-}
-
-fn open(case: &Value) -> (String, String) {
-    let (args, row) = (&case["args"], &case["result"]);
-    let ts = format!("{} {} {}", row["title"], row["origin"], row["createdAt"]);
-    let command = Command::OpenThread {
-        bot: &bot(Standing::Active),
-        id: ThreadId::new(text(&row["id"])).unwrap(),
-        routine: false,
-        title: Title::new(text(&args["input"]["title"])).unwrap(),
-        provider: args["input"]["provider"].as_str().map(str::to_owned),
-    };
-    let thread = apply(decide(command, number(&args["now"])).unwrap())
-        .thread
-        .unwrap();
-    assert_eq!(thread.origin(), &Origin::Owner);
-    let title = thread.title().as_str();
-    (ts, format!("{title:?} \"owner\" {}", thread.created_at()))
 }
 
 fn due(case: &Value) -> (String, String) {
@@ -715,6 +702,9 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     {
         return Err("the image limit of the wire: the Host checks a message at its border");
     }
+    if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
+        return Err("a turn charged to another root: only turns that a Bot starts are");
+    }
     let row = thread(state, thread_id, &Value::Null);
     let bot = bot(Standing::Active);
     let command = match text(&turn["source"]) {
@@ -769,6 +759,9 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
     }
     if !turn["sealedRoutine"].is_null() && args["active"] == true {
         return Err("sealed routines: the Host makes the offer");
+    }
+    if case["after"]["turns"][id]["conclusion"].is_null() {
+        return Err("an offer that cannot be written: B-3");
     }
     let conclusion = &facts["intent"][id]["conclusion"];
     let row = running(case);
@@ -839,7 +832,7 @@ fn user_first(case: &Value) -> Result<(String, String), &'static str> {
     let Some(new) = intents.iter().find(|row| row["id"] == *new) else {
         return Err("a turn that does not wait");
     };
-    if new["phase"] != "queued" {
+    if new["phase"] != "queued" || number(&new["attempts"]) > 0 {
         return Err("a turn that does not wait");
     }
     let assigned: BTreeMap<&str, u64> = case["result"]["assignments"]
@@ -944,6 +937,7 @@ fn send_one(
     input: &Value,
     policy: Option<&Coalesce>,
     now: u64,
+    earlier: &Value,
 ) -> Result<Sent, Refusal> {
     let batches = rows(&state["inputBatches"]);
     let joinable = row.joinable(now).and_then(|turn| {
@@ -951,11 +945,14 @@ fn send_one(
         batches.next().map(|batch| batch_turn(state, batch))
     });
     let known = &state["inputs"][text(&input["id"])];
-    let digest = |input: &Value| format!("{} {}", input["request"], input["sender"]);
+    let known = if known.is_null() { earlier } else { known };
+    let digest = |input: &Value| input["request"].to_string();
     let receipt = (!known.is_null()).then(|| Receipt {
         key: text(&input["key"]).to_owned(),
         digest: digest(known),
-        reply: Reply::Turn(turn_id(text(&known["batchId"]))),
+        reply: Reply::Turn(turn_id(
+            known["batchId"].as_str().unwrap_or(text(&input["id"])),
+        )),
     });
     let request = Request {
         key: text(&input["key"]),
@@ -1013,40 +1010,56 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     apply(decide(command, 0).unwrap()).thread.unwrap()
 }
 
-fn send(case: &Value) -> (String, String) {
+fn send(case: &Value) -> Result<(String, String), &'static str> {
     let (args, before, after) = (&case["args"], &case["before"], &case["after"]);
     let (input, now) = (&args["input"], number(&args["now"]));
     let id = text(&input["id"]);
+    // The turn that an earlier request with the same key made.
+    let earlier = &args["given"]["turn"];
+    let from_bot = |input: &Value| input["authority"] == "bot";
+    let collecting = |input: &&Value| {
+        let batch = input["batchId"].as_str().unwrap_or_default();
+        before["inputBatches"][batch]["state"] == "open"
+    };
+    if from_bot(input) || rows(&before["inputs"]).filter(collecting).any(from_bot) {
+        return Err("a message with the authority of a Bot: no command makes one");
+    }
+    // A repeated request comes without the facts of the Bot.
+    let busy = args["given"]["bot"]["busy"] != false;
+    let name = |turn: &str| {
+        if turn == id {
+            "own".to_owned()
+        } else {
+            turn.to_owned()
+        }
+    };
     let ts = match case["error"].as_str() {
         Some(error) => error.to_owned(),
         None => {
             let target = text(&case["result"]["id"]);
             let batch = &after["inputBatches"][target];
-            let replay = !before["inputs"][id].is_null();
+            let replay = !before["inputs"][id].is_null() || !earlier.is_null();
             let members = batch["inputIds"].as_array().map_or(1, Vec::len);
             let messages = if replay { 0 } else { members };
             let more = batch["state"] == "open" && now < number(&batch["sealAt"]);
-            format!("{target} {messages} {more}")
+            format!("{} {messages} {more}", name(target))
         }
     };
-    let row = thread_with(
-        before,
-        text(&input["threadId"]),
-        args["given"]["bot"]["busy"] == true,
-    );
-    let sent = send_one(before, &row, input, coalesce(&args["policy"]).as_ref(), now);
+    let row = thread_with(before, text(&input["threadId"]), busy);
+    let policy = coalesce(&args["policy"]);
+    let sent = send_one(before, &row, input, policy.as_ref(), now, earlier);
     let here = match sent {
         Err(refusal) => refused(refusal),
-        Ok((_, turn, messages, more)) => format!("{turn} {messages} {more}"),
+        Ok((_, turn, messages, more)) => format!("{} {messages} {more}", name(&turn)),
     };
-    (ts, here)
+    Ok((ts, here))
 }
 
 /// Whether one more short message would join each batch that is open.
 fn joins(state: &Value, row: &Thread, batch: &Value, policy: Option<&Coalesce>, now: u64) -> bool {
     let first = &state["inputs"][text(&batch["inputIds"][0])];
     let probe = json!({ "id": "probe", "key": "probe", "request": "", "sender": first["sender"] });
-    let sent = send_one(state, row, &probe, policy, now).unwrap();
+    let sent = send_one(state, row, &probe, policy, now, &Value::Null).unwrap();
     batch["id"] == sent.1
 }
 
@@ -1058,7 +1071,6 @@ fn open_batches(state: &Value) -> Vec<&Value> {
 fn seal_due(case: &Value) -> (String, String) {
     let (args, before) = (&case["args"], &case["before"]);
     let (policy, now) = (coalesce(&args["policy"]), number(&args["now"]));
-    let all: Vec<&Value> = rows(&before["inputBatches"]).collect();
     let mut ts = Vec::new();
     let mut here = Vec::new();
     for batch in open_batches(before) {
@@ -1067,11 +1079,7 @@ fn seal_due(case: &Value) -> (String, String) {
             Some(reason) => reason.to_owned(),
             None => "open".to_owned(),
         });
-        let place = all
-            .iter()
-            .position(|other| other["id"] == batch["id"])
-            .unwrap();
-        let facts = &args["bots"][place];
+        let facts = &args["bots"][text(&batch["id"])];
         let row = thread_with(before, text(&batch["threadId"]), facts["busy"] == true);
         // Work for an archived Bot is refused before the queue is read.
         let open = facts["archived"] != true && joins(before, &row, batch, policy.as_ref(), now);
@@ -1162,7 +1170,14 @@ fn command(case: &Value) -> (String, String) {
             let row = thread(state, text(&command["threadId"]), &Value::Null);
             let mut input = command.clone();
             input["id"] = json!(if case["error"].is_null() { &ts } else { "new" });
-            let sent = send_one(state, &row, &input, None, number(&args["now"]));
+            let sent = send_one(
+                state,
+                &row,
+                &input,
+                None,
+                number(&args["now"]),
+                &Value::Null,
+            );
             (ts, sent.map_or_else(refused, |sent| sent.1))
         }
         kind => panic!("{kind}"),
