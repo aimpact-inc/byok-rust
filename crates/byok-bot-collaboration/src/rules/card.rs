@@ -109,7 +109,7 @@ pub enum ActionOutcome {
     Done { result: Option<String> },
     /// The action started, did not happen and cannot happen later.
     Failed { error: String },
-    /// The action never started.
+    /// The action never started, and does not any more.
     NotRun { why: NotRun },
     /// It started, and nobody knew how it ended when the card ended. It may have happened, so it
     /// is never repeated.
@@ -138,6 +138,7 @@ pub enum NotRun {
     ContractChanged,
     /// It could not start within [`APPROVAL_MS`].
     TooLate,
+    /// The Bot stopped after the approval. It does not matter whether it works again.
     BotStopped,
     /// The rule that approved it does not cover it any more, and the owner saw no card.
     RuleRevoked,
@@ -211,7 +212,6 @@ pub enum Gone {
 #[derive(Clone, Debug)]
 pub enum OnCard<'a> {
     Decide {
-        bot: &'a Bot,
         by: PersonId,
         /// The digest of what the person saw.
         shown: String,
@@ -223,7 +223,6 @@ pub enum OnCard<'a> {
     },
     /// Claims the action. Only [`Reply::Act`] allows the caller to carry it out.
     Start {
-        bot: &'a Bot,
         claim: ClaimId,
         /// The action as the Host offers it now.
         offer: Option<&'a Offer>,
@@ -312,26 +311,26 @@ impl ActionReport {
 }
 
 pub(super) fn decide(
+    bot: &Bot,
     thread: &Thread,
     card: &Card,
     new: TurnId,
     step: OnCard<'_>,
     now: u64,
 ) -> Result<Decision, Refusal> {
+    thread.belongs_to(bot.id())?;
     card.about.is_in(thread)?;
     let at = thread.card(&card.id).cloned();
-    let end_with = |ending, rows| end(thread, card, new.clone(), ending, now, rows);
+    let end_with = |ending, rows| end(bot, thread, card, new.clone(), ending, now, rows);
     let late = at.as_ref().is_some_and(|at| at.ends_at() <= now);
     match step {
         OnCard::Decide {
-            bot,
             by,
             shown,
             verdict,
             rule,
             end,
         } => {
-            thread.belongs_to(bot.id())?;
             card.about.asks(&by)?;
             if shown != card.digest {
                 return Err(Refusal::CardDiffers);
@@ -379,13 +378,7 @@ pub(super) fn decide(
             rows.extend(written);
             Ok(commit(rows, Reply::Done))
         }
-        OnCard::Start {
-            bot,
-            claim,
-            offer,
-            rule,
-        } => {
-            thread.belongs_to(bot.id())?;
+        OnCard::Start { claim, offer, rule } => {
             let (Some(Step::Approved { approval }), Proposal::Action(action)) =
                 (at, &card.proposal)
             else {
@@ -405,7 +398,7 @@ pub(super) fn decide(
                 }
             };
             let ready = match offer {
-                _ if bot.takes_work().is_err() => Err(NotRun::BotStopped),
+                _ if bot.has_stopped_since(approval.at) => Err(NotRun::BotStopped),
                 _ if late => Err(NotRun::TooLate),
                 _ if revoked => Err(NotRun::RuleRevoked),
                 None => Err(NotRun::NotOffered),
@@ -532,6 +525,7 @@ fn learn(end: &CardEnd, report: ActionReport, now: u64) -> Decision {
 }
 
 fn end(
+    bot: &Bot,
     thread: &Thread,
     card: &Card,
     new: TurnId,
@@ -542,8 +536,13 @@ fn end(
     let mut next = thread.clone();
     next.settle_card(&card.id);
     let effects = stop(&card.id, &ending).into_iter().collect();
-    // Nobody decided, so there is nothing that the Bot has to work on.
-    let silent = ending == CardEnding::Expired;
+    let silent = match &ending {
+        // Nobody decided, so there is nothing that the Bot has to work on.
+        CardEnding::Expired => true,
+        CardEnding::Rejected => false,
+        // The work that wanted the action stopped with the Bot. The card shows the end.
+        CardEnding::Approved { approval, .. } => bot.has_stopped_since(approval.at),
+    };
     let id = card.id.clone();
     rows.push(Row::CardEnd(CardEnd {
         card: id.clone(),
@@ -551,6 +550,7 @@ fn end(
         ending,
     }));
     if silent {
+        next.forget_stopped(bot);
         rows.push(Row::Thread(next));
     } else {
         let source = Source::Action { card: id };

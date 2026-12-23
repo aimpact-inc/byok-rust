@@ -270,6 +270,17 @@ impl App {
         if let Some(run) = attempt.run() {
             self.live.changed(&device.tenant, run);
         }
+        if applied == Applied::Committed {
+            // The report is stored, so nothing here may refuse it.
+            match self.runs.unkept(&device.tenant, attempt, said).await {
+                Ok(unkept) => {
+                    for blob in unkept {
+                        self.environment.failed(&blob.into());
+                    }
+                }
+                Err(error) => self.environment.failed(&error.into()),
+            }
+        }
         Ok(Received::Report(applied))
     }
 

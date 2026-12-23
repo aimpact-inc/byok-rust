@@ -139,7 +139,8 @@ pub enum OnQuestion<'a> {
         /// The end of the question, when the thread does not list it any more.
         end: Option<&'a QuestionEnd>,
     },
-    /// Takes the default when its time has come.
+    /// Takes the default when its time has come. A question from before a stop of the Bot waits for
+    /// the owner instead.
     Expire,
 }
 
@@ -149,6 +150,14 @@ impl Question {
             Answers::Text => None,
             Answers::Choice(choices) => choices.default(),
         }
+    }
+
+    /// The Bot stopped after it asked. Work from before a stop does not go on by itself, so only the
+    /// owner can still answer.
+    fn is_from_before_a_stop(&self, bot: &Bot, expires_at: u64) -> bool {
+        self.default().is_some_and(|default| {
+            bot.has_stopped_since(expires_at.saturating_sub(default.after_ms))
+        })
     }
 
     fn accepts(&self, answer: &str) -> bool {
@@ -182,7 +191,8 @@ pub(super) fn decide(
                     QuestionEnding::Closed => Err(Refusal::ThreadClosed),
                 };
             };
-            if expires_at.is_some_and(|at| at <= now) {
+            let is_late = |at: &u64| *at <= now && !question.is_from_before_a_stop(bot, *at);
+            if expires_at.as_ref().is_some_and(is_late) {
                 return Err(Refusal::TooLate);
             }
             if !question.accepts(&answer) {
@@ -195,14 +205,17 @@ pub(super) fn decide(
                 authority: Authority::Owner,
                 ..question.about.clone()
             };
-            let rows = vec![Row::Root(Root::new(new.clone()))];
+            let rows = vec![Row::Root(Root::new(new.clone(), about.of_main))];
             let answer = (answer, Answerer::Owner);
             answered(thread, question, &about, new, answer, now, rows)
         }
         OnQuestion::Expire => {
             let expires_at = thread.question(&question.id).flatten();
-            if expires_at.is_none_or(|at| at > now) {
-                return Err(Refusal::NotDue);
+            let expires_at = expires_at.filter(|at| *at <= now).ok_or(Refusal::NotDue)?;
+            if question.is_from_before_a_stop(bot, expires_at) {
+                let mut next = thread.clone();
+                next.drop_default(&question.id);
+                return Ok(commit(vec![Row::Thread(next)], Reply::Done));
             }
             let default = question.default().ok_or(Refusal::WrongRow)?;
             bot.takes_work()?;

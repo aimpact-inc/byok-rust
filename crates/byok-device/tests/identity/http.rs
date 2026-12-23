@@ -1,6 +1,6 @@
 //! The client on the wire, against servers that answer with prepared bytes.
 
-use byok_device::http::{Client, HttpError, Request};
+use byok_device::http::{Ask, Client, HttpError, Request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -15,7 +15,7 @@ fn request(deadline: Duration) -> Request<'static> {
     Request {
         path: "/path",
         token: None,
-        body: None,
+        ask: Ask::Get,
         deadline,
         idempotency_key: None,
         max_answer_bytes: 100,

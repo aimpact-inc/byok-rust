@@ -18,11 +18,14 @@ struct World {
     turns: BTreeMap<TurnId, Turn>,
     ended: BTreeSet<TurnId>,
     roots: BTreeMap<TurnId, Root>,
+    /// Results that the main thread has to hear of.
+    owed: BTreeSet<TurnId>,
 }
 
 #[derive(Clone, Debug)]
 enum Step {
-    Say,
+    /// The owner writes to this thread.
+    Say(ThreadId),
     /// A schedule that the owner made, or something from outside.
     Event(Authority),
     Mode(Mode),
@@ -30,7 +33,21 @@ enum Step {
     Close(ThreadId),
     Run(ThreadId),
     End(ThreadId, Vec<Deed>),
+    /// The main thread hears what other threads did for this root.
+    Report(TurnId),
+    /// The owner stops a turn of this thread.
+    Cancel(ThreadId, TurnId),
+    /// The device stopped the turn that the owner cancelled.
+    Stopped(ThreadId),
+    Block(ThreadId),
+    /// The next turn starts, but its root has no budget.
+    Exhausted(ThreadId),
 }
+
+const NOTHING_LEFT: Limits = Limits {
+    tokens: Some(0),
+    ..Limits::DEFAULT
+};
 
 fn turn(id: &str) -> TurnId {
     TurnId::new(id).unwrap()
@@ -91,6 +108,7 @@ impl World {
             turns: BTreeMap::new(),
             ended: BTreeSet::new(),
             roots: BTreeMap::new(),
+            owed: BTreeSet::new(),
         }
     }
 
@@ -138,15 +156,24 @@ impl World {
 
     fn steps(&self) -> Vec<Step> {
         let mut steps = vec![
-            Step::Say,
             Step::Event(Authority::Owner),
             Step::Event(Authority::Outside),
             Step::Stop,
         ];
+        steps.extend(self.roots.keys().cloned().map(Step::Report));
         for (id, thread) in &self.threads {
-            steps.extend([Step::Close(id.clone()), Step::Run(id.clone())]);
-            if thread.running().is_none() {
+            steps.extend([Step::Say, Step::Close, Step::Run].map(|step| step(id.clone())));
+            if !thread.is_main() {
+                let queue = thread.queue().iter().map(|queued| &queued.turn);
+                let turns = queue.chain(thread.running().map(|running| &running.turn));
+                steps.extend(turns.map(|turn| Step::Cancel(id.clone(), turn.clone())));
+                steps.extend([Step::Block, Step::Exhausted].map(|step| step(id.clone())));
+            }
+            let Some(running) = thread.running() else {
                 continue;
+            };
+            if running.cancelling {
+                steps.push(Step::Stopped(id.clone()));
             }
             // Every thread tries everything.
             let mut ends = vec![vec![], vec![self.goes_on()], vec![self.open(0)]];
@@ -175,6 +202,22 @@ impl World {
         more: usize,
         id: &ThreadId,
         deeds: Vec<Deed>,
+        limits: &Limits,
+    ) -> Result<Decision, Refusal> {
+        let outcome = Outcome::Succeeded {
+            note: None,
+            asks: Vec::new(),
+            deeds,
+        };
+        self.end_as(more, id, (outcome, Vec::new()), limits)
+    }
+
+    /// With this result and these changed files of the memory.
+    fn end_as(
+        &self,
+        more: usize,
+        id: &ThreadId,
+        (outcome, memory_changed): (Outcome, Vec<String>),
         limits: &Limits,
     ) -> Result<Decision, Refusal> {
         let thread = &self.threads[id];
@@ -206,25 +249,39 @@ impl World {
             rules: &[],
             reach: &reach,
             report: Report::Ended {
-                outcome: Outcome::Succeeded {
-                    note: None,
-                    asks: Vec::new(),
-                    deeds,
-                },
+                outcome,
                 session: None,
                 used: None,
-                memory_changed: Vec::new(),
+                memory_changed,
             },
         };
         decide(command, NOW)
     }
 
+    fn report(&self, root: &TurnId, limits: &Limits, now: u64) -> Result<Decision, Refusal> {
+        let root = &self.roots[root];
+        let command = Command::Report {
+            bot: &self.bot,
+            main: &self.threads[&main_id()],
+            root,
+            waiting: root.told_in().and_then(|id| self.turns.get(id)),
+            new: self.new_turn(0),
+            limits,
+        };
+        decide(command, now)
+    }
+
+    fn roots_of(&self, thread: &ThreadId) -> Vec<Root> {
+        let roots = self.threads[thread].untold_roots();
+        roots.into_iter().map(|id| self.roots[id].clone()).collect()
+    }
+
     fn decide(&self, step: &Step) -> Result<Decision, Refusal> {
         let (bot, main, new) = (&self.bot, &self.threads[&main_id()], self.new_turn(0));
         let command = match step {
-            Step::Say => Command::Send {
+            Step::Say(id) => Command::Send {
                 bot,
-                thread: main,
+                thread: &self.threads[id],
                 joinable: None,
                 new,
                 sender: "owner".into(),
@@ -250,10 +307,11 @@ impl World {
                 standing: Standing::Suspended,
             },
             Step::Close(id) => Command::CloseThread {
+                roots: &self.roots_of(id),
                 thread: &self.threads[id],
                 routine_active: false,
             },
-            Step::Run(id) => {
+            Step::Run(id) | Step::Exhausted(id) => {
                 let thread = &self.threads[id];
                 let next = thread.next().ok_or(Refusal::NothingToStart)?;
                 let [workers, device] = slots(&[]);
@@ -276,11 +334,35 @@ impl World {
                         device_limit: 16,
                         home_taken: false,
                     },
-                    limits: &Limits::DEFAULT,
+                    limits: if matches!(step, Step::Exhausted(_)) {
+                        &NOTHING_LEFT
+                    } else {
+                        &Limits::DEFAULT
+                    },
                 };
                 return decide(command, NOW);
             }
+            Step::Cancel(id, turn) => Command::CancelTurn {
+                thread: &self.threads[id],
+                roots: &self.roots_of(id),
+                turn: turn.clone(),
+            },
+            Step::Stopped(id) => {
+                let result = (Outcome::Cancelled, Vec::new());
+                return self.end_as(0, id, result, &Limits::DEFAULT);
+            }
+            Step::Block(id) => {
+                let thread = &self.threads[id];
+                let next = thread.next().ok_or(Refusal::NothingToStart)?;
+                Command::Block {
+                    thread,
+                    roots: &self.roots_of(id),
+                    turn: next.turn.clone(),
+                    reason: "The model is gone".into(),
+                }
+            }
             Step::End(id, deeds) => return self.end(id, deeds.clone(), &Limits::DEFAULT),
+            Step::Report(root) => return self.report(root, &Limits::DEFAULT, NOW + REPORT_MS),
         };
         decide(command, NOW)
     }
@@ -309,7 +391,11 @@ impl World {
                 }
                 Row::Turn(turn) => {
                     self.check_new(step, &turn);
-                    assert_eq!(next.turns.insert(turn.id.clone(), turn), None, "{step:?}");
+                    let before = next.turns.insert(turn.id.clone(), turn);
+                    assert!(
+                        before.is_none() || matches!(step, Step::Report(_)),
+                        "{step:?}"
+                    );
                 }
                 Row::TurnEnd(end) => assert!(next.ended.insert(end.turn), "{step:?}"),
                 Row::Root(root) => {
@@ -317,6 +403,15 @@ impl World {
                 }
                 Row::Slots(_) => {}
                 row => panic!("{step:?} {row:?}"),
+            }
+        }
+        if let Step::End(id, _) = step {
+            // The owner did not stop it, did not say it to the thread himself, and the thread is open.
+            let (thread, ended) = (&self.threads[id], self.threads[id].running().unwrap());
+            let of_main = self.turns[&ended.root].thread == main_id();
+            let works = self.bot.standing() == Standing::Active;
+            if works && of_main && !ended.cancelling && !thread.is_main() && thread.is_open() {
+                next.owed.insert(ended.turn.clone());
             }
         }
         next
@@ -342,6 +437,8 @@ impl World {
             assert_eq!(quote.authority, new.authority);
         }
         assert!(new.authority <= by.authority, "{step:?} {new:?}");
+        // Other people give no work.
+        assert_ne!(by.authority, Authority::Outside, "{step:?} {new:?}");
         assert_eq!(self.bot.standing(), Standing::Active);
         let main = self.threads[thread].is_main();
         // Only the main thread gives work to others, and nobody gives work to it.
@@ -353,7 +450,40 @@ impl World {
         }
     }
 
+    /// The main thread hears of every result, as soon as its thread has nothing more to do for the
+    /// same root.
+    fn check_owed(&self) {
+        let mut told: BTreeSet<&TurnId> = BTreeSet::new();
+        for turn in self.turns.values() {
+            if let Source::Reports { of } = &turn.source {
+                told.extend(of);
+            }
+        }
+        for root in self.roots.values() {
+            told.extend(root.reports().iter().flat_map(|reports| &reports.turns));
+        }
+        let mut owed = self.owed.clone();
+        owed.retain(|turn| !told.contains(turn));
+        for id in owed {
+            let turn = &self.turns[&id];
+            let thread = &self.threads[&turn.thread];
+            assert!(thread.untold_roots().contains(&turn.root), "{id} {self:?}");
+            let running = thread.running().is_some_and(|it| it.root == turn.root);
+            let mut queue = thread.queue().iter().filter(|it| it.root == turn.root);
+            let waits = queue.clone().next().is_some() && queue.all(|it| it.block.is_none());
+            assert!(thread.is_open() && (running || waits), "{id} {self:?}");
+        }
+        assert!(
+            told.iter().all(|turn| self.owed.contains(*turn)),
+            "{self:?}"
+        );
+    }
+
     fn check(&self) {
+        // What came before a stop is not told any more.
+        if self.bot.standing() == Standing::Active {
+            self.check_owed();
+        }
         // Each turn waits, runs or has ended, and the root counted what its work did.
         let mut turns: Vec<&TurnId> = self.ended.iter().collect();
         for thread in self.threads.values() {
@@ -364,6 +494,7 @@ impl World {
         assert_eq!(turns, self.turns.keys().collect::<Vec<_>>(), "{self:?}");
         for (id, root) in &self.roots {
             let of_root = self.turns.values().filter(|turn| turn.root == *id);
+            self.check_reports(root, of_root.clone());
             let (mut opened, mut messages) = (0, 0);
             let mut continued: BTreeMap<&ThreadId, usize> = BTreeMap::new();
             for turn in of_root {
@@ -383,14 +514,53 @@ impl World {
     }
 }
 
+impl World {
+    /// The main thread hears about each turn once, with no more authority than the turn had.
+    fn check_reports<'a>(&self, root: &Root, of_root: impl Iterator<Item = &'a Turn>) {
+        let main = &self.threads[&main_id()];
+        let mut told = Vec::new();
+        let mut waiting = 0;
+        let turns = of_root.filter_map(|turn| match &turn.source {
+            Source::Reports { of } => {
+                assert_eq!(turn.thread, *main.id());
+                let waits = main.queue().iter().any(|queued| queued.turn == turn.id);
+                waiting += usize::from(waits);
+                Some((of, turn.authority))
+            }
+            _ => None,
+        });
+        let reports = root.reports().map(|it| (&it.turns, it.authority));
+        for (of, authority) in turns.chain(reports) {
+            let lowest = of.iter().map(|id| self.turns[id].authority).min();
+            assert_eq!(lowest, Some(authority), "{self:?}");
+            told.extend(of);
+        }
+        // Turns that wait together tell about one root once.
+        assert!(waiting <= 1, "{self:?}");
+        for id in &told {
+            let turn = &self.turns[id];
+            assert!(self.ended.contains(id) && turn.thread != *main.id());
+            assert_eq!(turn.root, *root.id());
+        }
+        let all = told.len();
+        told.sort();
+        told.dedup();
+        assert_eq!(told.len(), all, "{self:?}");
+    }
+}
+
 fn walk(start: World) {
     let mut seen = HashSet::from([start.clone()]);
     let mut open = vec![start];
     while let Some(world) = open.pop() {
         world.check();
         for step in world.steps() {
-            let Ok(decision) = world.decide(&step) else {
-                continue;
+            let decision = match world.decide(&step) {
+                Ok(decision) => decision,
+                Err(refusal) => {
+                    assert_ne!(refusal, Refusal::WrongRow, "{step:?} {world:?}");
+                    continue;
+                }
             };
             let next = world.after(&step, commit(decision));
             if next.turns.len() <= 4 && seen.insert(next.clone()) {
@@ -418,7 +588,9 @@ impl World {
 
     /// The main thread works on what the owner said.
     fn asked() -> Self {
-        Self::new().step(Step::Say).step(Step::Run(main_id()))
+        Self::new()
+            .step(Step::Say(main_id()))
+            .step(Step::Run(main_id()))
     }
 
     fn refused(rows: &[Row]) -> Vec<WhyNot> {
@@ -495,7 +667,7 @@ fn a_deed_sees_what_those_before_it_changed() {
     let world = World::asked();
     let world = world.step(Step::End(main_id(), vec![world.open(0)]));
     let id = world.threads.keys().find(|id| **id != main_id()).unwrap();
-    let world = world.step(Step::Say).step(Step::Run(main_id()));
+    let world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     let rename = Deed::Rename {
         thread: id.clone(),
         title: title("Better"),
@@ -520,6 +692,7 @@ fn a_thread_that_gets_another_model_tries_again_what_was_blocked() {
         .unwrap()
         .clone();
     let command = Command::Block {
+        roots: &[],
         thread: &world.threads[&id],
         turn: world.threads[&id].next().unwrap().turn.clone(),
         reason: "The model is gone".into(),
@@ -531,7 +704,7 @@ fn a_thread_that_gets_another_model_tries_again_what_was_blocked() {
         provider: "deep".into(),
         reason: "The other is gone".into(),
     };
-    world = world.step(Step::Say).step(Step::Run(main_id()));
+    world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     world = world.step(Step::End(main_id(), vec![retarget]));
     let thread = &world.threads[&id];
     assert_eq!(thread.next().unwrap().block, None);
@@ -581,7 +754,7 @@ fn a_full_thread_takes_no_more_work() {
     let mut row = serde_json::to_value(&world.threads[&id]).unwrap();
     let queued = row["state"]["queue"][0].clone();
     row["state"]["queue"] = json!(vec![queued; QUEUE_MAX]);
-    world = world.step(Step::Say).step(Step::Run(main_id()));
+    world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     world
         .threads
         .insert(id.clone(), serde_json::from_value(row).unwrap());
@@ -608,7 +781,7 @@ fn a_thread_that_a_message_wakes_counts_as_active() {
     world = world
         .step(Step::Run(id.clone()))
         .step(Step::End(id.clone(), vec![]));
-    world = world.step(Step::Say).step(Step::Run(main_id()));
+    world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     let deeds = vec![world.message(&id, 0), world.open(1)];
     for (active, refused) in [(14, vec![]), (15, vec![WhyNot::TooManyThreads])] {
         let ended = world.end_beside(active, &main_id(), deeds.clone(), &Limits::DEFAULT);
@@ -707,6 +880,7 @@ fn with_blocked(origin: Origin) -> (World, ThreadId) {
         .threads
         .insert(id.clone(), serde_json::from_value(row).unwrap());
     let command = Command::Block {
+        roots: &[],
         thread: &world.threads[&id],
         turn: world.threads[&id].next().unwrap().turn.clone(),
         reason: "The model is gone".into(),
@@ -752,14 +926,14 @@ fn another_model_unblocks_every_turn_that_waits() {
         },
         coalesce: None,
     };
-    let world = world.after(&Step::Say, commit(decide(send, NOW).unwrap()));
+    let world = world.after(&Step::Say(main_id()), commit(decide(send, NOW).unwrap()));
     assert!(world.threads[&id].queue()[1].block.is_some());
     let retarget = Deed::Retarget {
         thread: id.clone(),
         provider: "deep".into(),
         reason: "The other is gone".into(),
     };
-    let world = world.step(Step::Say).step(Step::Run(main_id()));
+    let world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
     let world = world.step(Step::End(main_id(), vec![retarget]));
     let queue = world.threads[&id].queue();
     assert_eq!(queue.len(), 2);
@@ -780,6 +954,78 @@ fn a_turn_goes_on_once() {
     let deeds = vec![world.goes_on(), world.goes_on()];
     let rows = commit(world.end(&id, deeds, &Limits::DEFAULT).unwrap());
     assert_eq!(World::refused(&rows), [WhyNot::LimitReached]);
+}
+
+#[test]
+fn the_main_thread_hears_what_failed_and_not_what_the_owner_stopped() {
+    let (world, id) = worker();
+    let failed = || Outcome::Failed(Failure::Declined);
+    let changed = || vec!["MEMORY.md".to_owned()];
+    for (result, noted) in [
+        ((failed(), Vec::new()), true),
+        ((Outcome::Cancelled, Vec::new()), false),
+        ((Outcome::Cancelled, changed()), true),
+    ] {
+        let rows = commit(world.end_as(0, &id, result, &Limits::DEFAULT).unwrap());
+        let root = rows.iter().find_map(|row| match row {
+            Row::Root(root) => Some(root),
+            _ => None,
+        });
+        assert_eq!(root.unwrap().reports().is_some(), noted);
+    }
+}
+
+#[test]
+fn a_root_without_budget_waits_while_the_thread_holds_news_of_another() {
+    // Two pieces of work of the main thread, and the owner's message passes the second.
+    let world = World::asked();
+    let id = ThreadId::new("of t1").unwrap();
+    let deeds = vec![world.open(0), world.message(&id, 1)];
+    let world = world.step(Step::End(main_id(), deeds));
+    let world = world.step(Step::Run(id.clone()));
+    let first = world.threads[&id].running().unwrap().clone();
+    let world = world.step(Step::End(id.clone(), vec![]));
+    assert!(world.threads[&id].untold_roots().contains(&first.root));
+    let world = world.step(Step::Say(id.clone()));
+    let next = world.threads[&id].next().unwrap();
+    assert_ne!(next.root, first.root);
+    let owners = next.turn.clone();
+    let world = world.step(Step::Exhausted(id.clone()));
+    let queue = world.threads[&id].queue();
+    let blocked: Vec<_> = queue.iter().filter(|it| it.block.is_some()).collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].turn, owners);
+    // With new budget it starts, then the work behind it, and the main thread hears of both parts.
+    let world = world.step(Step::Run(id.clone()));
+    assert_eq!(world.threads[&id].running().unwrap().turn, owners);
+    let world = world.step(Step::End(id.clone(), vec![]));
+    let world = world.step(Step::Run(id.clone()));
+    let last = world.threads[&id].running().unwrap().turn.clone();
+    let world = world.step(Step::End(id, vec![]));
+    let reports = world.roots[&first.root].reports().unwrap();
+    assert_eq!(reports.turns, [first.turn, last]);
+}
+
+#[test]
+fn news_waits_for_its_time_and_the_budget_and_goes_with_a_stop() {
+    let (world, id) = worker();
+    let world = world.step(Step::End(id, vec![]));
+    let (root, due) = (turn("t0"), NOW + REPORT_MS);
+    let early = world.report(&root, &Limits::DEFAULT, due - 1);
+    assert_eq!(early, Err(Refusal::NotDue));
+    let poor = world.report(&root, &NOTHING_LEFT, due);
+    assert_eq!(poor, Err(Refusal::BudgetExhausted));
+    for standing in [Standing::Active, Standing::Suspended, Standing::Archived] {
+        let mut stopped = world.clone();
+        for (now, standing) in [(NOW, Standing::Suspended), (NOW + 1, standing)] {
+            if stopped.bot.standing() != standing {
+                stopped = stand(&stopped, standing, now);
+            }
+        }
+        let told = stopped.step(Step::Report(root.clone()));
+        assert_eq!(told.roots[&root].reports(), None);
+        assert_eq!(told.turns, world.turns);
+    }
 }
 
 /// It works while it opens threads, and leaves room for all of them.
@@ -809,9 +1055,75 @@ fn stand(world: &World, standing: Standing, now: u64) -> World {
 fn cancel(world: &World, of: &ThreadId, id: &TurnId) -> World {
     let command = Command::CancelTurn {
         thread: &world.threads[of],
+        roots: &world.roots_of(of),
         turn: id.clone(),
     };
     world.after(&Step::Stop, commit(decide(command, NOW).unwrap()))
+}
+
+/// The position of each kind of deed. A new one needs a place here and in the test below.
+fn kind(deed: &Deed) -> usize {
+    match deed {
+        Deed::Open { .. } => 0,
+        Deed::Message { .. } => 1,
+        Deed::Forward { .. } => 2,
+        Deed::React { .. } => 3,
+        Deed::Continue { .. } => 4,
+        Deed::Rename { .. } => 5,
+        Deed::Retarget { .. } => 6,
+        Deed::Plan { .. } => 7,
+        Deed::EditRoutine { .. } => 8,
+    }
+}
+
+#[test]
+fn content_from_outside_starts_and_changes_nothing() {
+    let (world, id) = worker();
+    let forwards = world.forwards(&id).swap_remove(0);
+    let deeds = vec![
+        world.open(0),
+        world.message(&id, 1),
+        forwards,
+        Deed::React {
+            turn: turn("t0"),
+            message: "m".into(),
+            emoji: "1".into(),
+        },
+        world.goes_on(),
+        Deed::Rename {
+            thread: id.clone(),
+            title: title("Mine"),
+        },
+        Deed::Retarget {
+            thread: id.clone(),
+            provider: "deep".into(),
+            reason: "It is hard".into(),
+        },
+        Deed::Plan {
+            thread: ThreadId::new("r").unwrap(),
+            schedule: planned().schedule,
+            prompt: planned().prompt,
+        },
+        Deed::EditRoutine {
+            thread: planned().id,
+            edit: Edit::Pause,
+        },
+    ];
+    assert!(deeds.iter().map(kind).eq(0..9));
+    let world = world.step(Step::Say(main_id())).step(Step::Run(main_id()));
+    for own in [main_id(), id] {
+        let mut outside = world.clone();
+        let running = &world.threads[&own].running().unwrap().turn;
+        outside.turns.get_mut(running).unwrap().authority = Authority::Outside;
+        let end = outside.end(&own, deeds.clone(), &Limits::DEFAULT);
+        let rows = commit(end.unwrap());
+        assert_eq!(World::refused(&rows), [WhyNot::FromOutside; 9]);
+        let written = |row: &Row| match row {
+            Row::Thread(thread) => *thread.id() != own,
+            row => matches!(row, Row::Turn(_) | Row::Reactions(_) | Row::Routine(_)),
+        };
+        assert!(!rows.iter().any(written), "{rows:?}");
+    }
 }
 
 #[test]

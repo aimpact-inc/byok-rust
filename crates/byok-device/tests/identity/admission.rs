@@ -2,18 +2,21 @@
 
 use crate::connection::{paired, transport};
 use crate::device::{Device, Nothing};
-use crate::host::Host;
+use crate::host::{Host, TENANT};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Blobs, Upload as _};
 use byok_device::executions::{Declined, Work};
 use byok_device::home::DeviceRoot;
+use byok_device::profiles::{Profiles, ProjectionError};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId, Executor};
 use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Runtime as _};
+use byok_runtime::{Descriptor, Runtime as _, open};
+use byok_store::SqliteProfileStore;
+use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -28,6 +31,7 @@ struct Desk {
     admission: TaskAdmission,
     blobs: Blobs,
     place: Place,
+    profiles: Arc<Profiles>,
     _directory: TempDir,
     _device: Device,
 }
@@ -35,8 +39,10 @@ struct Desk {
 impl Desk {
     async fn new() -> Self {
         let (host, device) = (Host::start(), Device::new());
-        let blobs = transport(&paired(&host, &device).await).blobs();
+        let transport = transport(&paired(&host, &device).await);
         let directory = tempfile::tempdir().unwrap();
+        let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
+        let profiles = Arc::new(transport.profiles(Arc::new(store)));
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
@@ -46,17 +52,20 @@ impl Desk {
                 resume: can,
                 tool_gate: can,
                 read_only: can,
+                instructions: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
         };
         let candidates = vec![agent("plain", false), agent("able", true)];
         let runtimes = Runtimes::new(candidates, Arc::new(providers));
+        let blobs = transport.blobs();
         let env = BTreeMap::from([("NAME".into(), "value".into())]);
         Self {
             host,
-            admission: TaskAdmission::new(runtimes, env, true, blobs.clone()),
+            admission: TaskAdmission::new(runtimes, env, true, blobs.clone(), profiles.clone()),
             blobs,
+            profiles,
             place: Place {
                 home: "/home".into(),
                 reads: None,
@@ -69,13 +78,19 @@ impl Desk {
     }
 
     async fn admit(&self, target: &Value, instruction: &Value) -> Result<Work, Declined> {
+        let changes = json!({ "target": target, "instruction": instruction });
+        self.admit_with(&changes).await
+    }
+
+    /// An offer of a new session for revision 1 of the agent, with these other fields.
+    async fn admit_with(&self, changes: &Value) -> Result<Work, Declined> {
         let offer = Offer {
             attempt: AttemptId::new("task-1").unwrap(),
             agent: AgentId::new("agent-1").unwrap(),
             seals_input: false,
             seals_output: false,
         };
-        let content = json!({
+        let mut content = json!({
             "v": 9,
             "id": "00000000-0000-4000-8000-000000000001",
             "ts": "2026-01-01T00:00:00Z",
@@ -83,14 +98,32 @@ impl Desk {
             "task_id": "task-1",
             "seq": 1,
             "payload": {
-                "instruction": instruction,
+                "instruction": "go",
                 "agentRef": { "agentId": "agent-1", "profileRevision": "1" },
-                "session": { "mode": "resume", "sessionRef": "earlier" },
-                "target": target,
+                "session": { "mode": "fresh" },
+                "target": auto(),
                 "limits": { "maxDurationMs": 5000 },
                 "coordinator": true,
+                // A new session needs it.
+                "egressPolicy": {
+                    "policyRevision": "default-v1",
+                    "activity": {
+                        "delivery": "latest-value", "maxCoalesceMs": 250, "maxEventBytes": 262_144,
+                    },
+                    "reliable": {
+                        "maxPendingEventsPerAgent": 256,
+                        "maxPendingBytesPerAgent": 4_194_304,
+                        "maxPendingBytesPerTenant": 16_777_216,
+                    },
+                    "transfers": {
+                        "workspace": "disabled", "transcript": "disabled", "artifact": "disabled",
+                    },
+                },
             },
         });
+        for (name, value) in changes.as_object().unwrap() {
+            content["payload"][name] = value.clone();
+        }
         let content = content.to_string();
         let admitted = self.admission.admit(&offer, &content, &self.place);
         admitted.await
@@ -98,26 +131,72 @@ impl Desk {
 
     /// The code of a refusal, and whether the offer can come again.
     async fn refused(&self, target: &Value, instruction: &Value) -> (Option<String>, bool) {
-        let Err(Declined::Unable(refusal)) = self.admit(target, instruction).await else {
-            panic!("it is admitted")
-        };
-        let code = refusal.code.map(|code| code.as_str().to_owned());
-        (code, refusal.retryable)
+        refusal(self.admit(target, instruction).await)
     }
+
+    /// What the Host hears about a projection. `answer` is its status and what differs in the body.
+    async fn project(
+        &self,
+        push: &Value,
+        (status, answer): (u16, Value),
+    ) -> (Value, Result<(), ProjectionError>) {
+        let mut body = json!({
+            "tenantId": TENANT,
+            "deviceId": "device-1",
+            "requestId": push["requestId"],
+            "agentRef": push["agentRef"],
+            "projectionHash": push["projectionHash"],
+            "completedAt": "2026-01-01T00:00:00Z",
+        });
+        for (name, value) in answer.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        if status != 200 {
+            body = answer;
+        }
+        self.host.state().forced = vec![(status, body.to_string())];
+        let push = Payload::decode(MessageType::AgentHomeProjection, &push.to_string());
+        let Payload::AgentHomeProjection(push) = push.unwrap() else {
+            unreachable!()
+        };
+        let taken = self.profiles.take(*push).await;
+        let asked = std::mem::take(&mut self.host.state().forced).is_empty();
+        let said = self.host.state().body["outcome"].clone();
+        (if asked { said } else { Value::Null }, taken)
+    }
+}
+
+fn refusal(admitted: Result<Work, Declined>) -> (Option<String>, bool) {
+    let Err(Declined::Unable(refusal)) = admitted else {
+        panic!("it is admitted")
+    };
+    let code = refusal.code.map(|code| code.as_str().to_owned());
+    (code, refusal.retryable)
+}
+
+/// The Host begins another session after this one.
+fn lost_session() -> (Option<String>, bool) {
+    (Some("reader_session_unavailable".into()), false)
+}
+
+fn resume(session: &str) -> Value {
+    json!({ "mode": "resume", "sessionRef": session })
 }
 
 fn auto() -> Value {
     json!({ "lane": "auto" })
 }
 
+fn digest(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{digest}")
+}
+
 fn blob(size: usize) -> Value {
-    let digest: String = Sha256::digest(TEXT)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     json!({ "blobRef": {
         "blobId": "a/b",
-        "contentHash": format!("sha256:{digest}"),
+        "contentHash": digest(TEXT),
         "size": size,
         "contentType": "text/plain",
     } })
@@ -131,9 +210,19 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert_eq!((&*work.prompt, work.host_approves), ("go", true));
     assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
     assert!(work.launch.read_only);
-    assert_eq!(work.launch.resume.unwrap().0, "earlier");
     assert_eq!(work.launch.cwd, desk.place.home);
     assert_eq!(work.launch.env.len(), 1);
+    // The Host never said any.
+    assert_eq!(work.launch.instructions, None);
+
+    let session = open(&*work.runtime, work.launch).await.unwrap();
+    session.control.close().await.unwrap();
+    let again = json!({ "session": resume("scripted") });
+    let work = desk.admit_with(&again).await.unwrap();
+    assert_eq!(work.launch.resume.unwrap().0, "scripted");
+    let unknown = json!({ "session": resume("earlier") });
+    let declined = desk.admit_with(&unknown).await;
+    assert_eq!(refusal(declined), lost_session());
 
     let named = json!({
         "lane": "harness", "harnessId": "other", "selection": { "mode": "device-default" },
@@ -195,6 +284,115 @@ async fn an_instruction_can_lie_at_the_host() {
         assert!(desk.host.state().forced.is_empty(), "{what}");
     }
     assert_eq!(elsewhere.state().requests, 0);
+}
+
+fn push(id: u8, revision: &str, persona: &str) -> Value {
+    let content = json!({ "persona": persona, "schemaVersion": "bot-profile.v1" });
+    // Its canonical form has the keys in this order.
+    let canonical = format!(r#"{{"persona":"{persona}","schemaVersion":"bot-profile.v1"}}"#);
+    json!({
+        "requestId": format!("00000000-0000-4000-8000-0000000000{id:02}"),
+        "agentRef": { "agentId": "agent-1", "profileRevision": revision },
+        "projectionHash": digest(&canonical),
+        "projection": content,
+    })
+}
+
+#[tokio::test]
+async fn the_host_projects_what_an_agent_begins_with() {
+    let desk = Desk::new().await;
+    let stored = |status: &str| (200, json!({ "status": status }));
+    let first = push(1, "2", "Be brief.");
+    let mut rendered = push(6, "2", "Be very brief.");
+    rendered["hostRevision"] = json!(1);
+    let offer = |revision: &str, session: Value| {
+        json!({
+            "agentRef": { "agentId": "agent-1", "profileRevision": revision },
+            "session": session,
+        })
+    };
+    let fresh = || json!({ "mode": "fresh" });
+
+    for (push, outcome) in [
+        (&first, "applied"),
+        // The answer was lost.
+        (&first, "applied"),
+        (&push(2, "2", "Be brief."), "idempotent"),
+        (&push(3, "2", "Be loud."), "conflict"),
+        (&push(4, "1", "Be loud."), "stale"),
+    ] {
+        let (said, taken) = desk.project(push, stored(outcome)).await;
+        assert!(taken.is_ok(), "{push} {taken:?}");
+        assert_eq!(said, outcome, "{push}");
+    }
+    let path = "/byok/agent-home-projections/00000000-0000-4000-8000-000000000004/completion";
+    assert_eq!(desk.host.state().last.0, format!("PUT {path} HTTP/1.1\r\n"));
+
+    let work = desk.admit_with(&offer("2", fresh())).await.unwrap();
+    assert_eq!(work.launch.instructions.as_deref(), Some("Be brief."));
+    let session = open(&*work.runtime, work.launch).await.unwrap();
+    session.control.close().await.unwrap();
+    let work = desk.admit_with(&offer("2", resume("scripted"))).await;
+    let work = work.unwrap();
+    assert_eq!(work.launch.instructions.as_deref(), Some("Be brief."));
+    // The projection of a later revision can be on its way.
+    for (revision, retryable) in [("1", false), ("3", true)] {
+        let declined = desk.admit_with(&offer(revision, fresh())).await;
+        assert_eq!(refusal(declined), (None, retryable), "{revision}");
+    }
+
+    let (said, taken) = desk.project(&rendered, stored("applied")).await;
+    assert!(taken.is_ok(), "{taken:?}");
+    assert_eq!(said, "applied");
+    let declined = desk.admit_with(&offer("2", resume("scripted"))).await;
+    assert_eq!(refusal(declined), lost_session());
+    let work = desk.admit_with(&offer("2", fresh())).await.unwrap();
+    assert_eq!(work.launch.instructions.as_deref(), Some("Be very brief."));
+}
+
+#[tokio::test]
+async fn a_projection_comes_again_until_the_host_has_its_answer() {
+    let desk = Desk::new().await;
+    let good = push(1, "2", "Be brief.");
+    let error = |status, code: &str| (status, json!({ "error": code }));
+    for answer in [
+        error(503, ""),
+        error(404, "not found"),
+        error(409, "agent_capability_missing"),
+        (200, json!({ "status": "pending" })),
+        (200, json!({ "status": "applied", "deviceId": "other" })),
+    ] {
+        let what = format!("{answer:?}");
+        let (said, taken) = desk.project(&good, answer).await;
+        assert_eq!(said, "applied", "{what}");
+        assert!(
+            matches!(taken, Err(ProjectionError::Unavailable(_))),
+            "{what}"
+        );
+    }
+    for answer in [
+        error(404, "agent_home_projection_request_not_found"),
+        error(409, "agent_home_projection_completion_conflict"),
+        error(422, "agent_home_projection_receipt_mismatch"),
+    ] {
+        let what = format!("{answer:?}");
+        let (_, taken) = desk.project(&good, answer).await;
+        assert!(matches!(taken, Err(ProjectionError::Refused(_))), "{what}");
+    }
+
+    let mut other = push(2, "3", "Be loud.");
+    other["projectionHash"] = good["projectionHash"].clone();
+    let mut unknown = push(3, "3", "Be loud.");
+    unknown["projection"] = json!({ "persona": "Be loud." });
+    unknown["projectionHash"] = json!(digest(r#"{"persona":"Be loud."}"#));
+    for bad in [other, unknown] {
+        let (said, taken) = desk.project(&bad, (200, json!({}))).await;
+        assert_eq!(said, Value::Null);
+        assert!(
+            matches!(taken, Err(ProjectionError::Content(_))),
+            "{taken:?}"
+        );
+    }
 }
 
 #[tokio::test]

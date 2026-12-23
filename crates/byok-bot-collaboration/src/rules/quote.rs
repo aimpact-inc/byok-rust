@@ -75,6 +75,7 @@ impl Forwarded<'_> {
                 Source::Owner { .. }
                 | Source::Event { .. }
                 | Source::Bot { .. }
+                | Source::Reports { .. }
                 | Source::Answer { .. }
                 | Source::Action { .. } => Err(Refusal::NoMessage),
             },
