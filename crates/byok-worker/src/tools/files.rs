@@ -108,6 +108,10 @@ pub(super) fn code(error: &io::Error) -> Option<(&'static str, &'static str)> {
     .map(|(_, code, words)| (code, words))
 }
 
+fn not_regular() -> io::Error {
+    io::Error::other("It is not a regular file.")
+}
+
 /// A file that can be replaced.
 #[derive(Debug)]
 pub(super) struct Target {
@@ -207,7 +211,7 @@ impl Files {
             return Err(io::Error::from(io::ErrorKind::IsADirectory).into());
         }
         if !metadata.is_file() {
-            return Err(io::Error::other("It is not a regular file.").into());
+            return Err(not_regular().into());
         }
         Ok(File::open(path)?)
     }
@@ -266,13 +270,31 @@ impl Files {
         let (root, below) = found
             .min_by_key(|(_, below)| below.components().count())
             .ok_or(OUTSIDE)?;
-        if write && !root.writable {
-            return Err(READ_ONLY);
-        }
-        Ok(Target {
+        let mut target = Target {
             directory: root.directory.open_dir(Path::new(""))?,
             path: below.into(),
-        })
+        };
+        let mut writable = root.writable;
+        // A root inside this one can be spelled in another case, or with a short name.
+        let mut directory = target.directory.open_dir(Path::new(""))?;
+        let mut parts = below.components();
+        while let Some(part) = parts.next()
+            && let Ok(next) = directory.open_dir(part.as_ref())
+        {
+            directory = next;
+            let id = directory.id()?;
+            for root in self.scope.iter().flatten() {
+                if root.directory.id()? == id {
+                    writable = root.writable;
+                    target.directory = directory.open_dir(Path::new(""))?;
+                    target.path = parts.as_path().into();
+                }
+            }
+        }
+        if write && !writable {
+            return Err(READ_ONLY);
+        }
+        Ok(target)
     }
 }
 
@@ -299,7 +321,8 @@ impl Target {
             match self.directory.kind(&seen) {
                 Ok(Kind::Link) => return LINK,
                 Ok(Kind::Directory) => {}
-                Ok(Kind::File | Kind::Other) | Err(_) => return error.into(),
+                Ok(Kind::Other) => return not_regular().into(),
+                Ok(Kind::File) | Err(_) => return error.into(),
             }
         }
         io::Error::from(io::ErrorKind::IsADirectory).into()

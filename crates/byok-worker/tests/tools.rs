@@ -45,9 +45,10 @@ fn scene_with(scope: Option<&[(&str, bool)]>) -> Scene {
     let mut launch = launch(&stage);
     launch.env.insert("HOME".into(), stage.0.clone().into());
     fs::create_dir(stage.path("out")).unwrap();
-    let root = |(path, writable): &(&str, bool)| ScopeRoot {
-        path: stage.path(path),
-        writable: *writable,
+    let root = |(path, writable): &(&str, bool)| {
+        let (path, writable) = (stage.path(path), *writable);
+        fs::create_dir_all(&path).unwrap();
+        ScopeRoot { path, writable }
     };
     let scope: Option<Vec<_>> = scope.map(|roots| roots.iter().map(root).collect());
     let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
@@ -373,6 +374,26 @@ async fn a_scope_keeps_the_file_tools_inside() {
     let (_, saved) = text.split_once("Full output: ").unwrap();
     let saved = json!({ "path": saved.trim_end_matches(']'), "offset": 2001 });
     assert_eq!(scene.ok("read", saved).await, "x\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_root_in_a_writable_one_stays_read_only_in_every_spelling() {
+    let scene = scene_with(Some(&[
+        ("workspace/a kept directory", false),
+        ("workspace", true),
+    ]));
+    let note = scene.path("a kept directory/note");
+    fs::write(&note, "secret").unwrap();
+    // Which of the last two lead there depends on the volume.
+    for path in ["a kept directory", "A KEPT DIRECTORY", "AKEPTD~1"] {
+        let path = format!("{path}/note");
+        let leads_there = scene.path(&path).exists();
+        for tool in ["edit", "write"] {
+            let answer = scene.call(tool, with_path(tool, &path)).await;
+            assert!(!leads_there || answer.text.contains("read_only"), "{path}");
+        }
+        assert_eq!(fs::read(&note).unwrap(), b"secret");
+    }
 }
 
 /// The link takes the place of the directory again and again while the tools use it.
