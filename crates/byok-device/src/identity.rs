@@ -23,7 +23,7 @@
 mod entry;
 mod host;
 
-use crate::home::{DeviceRoot, HomeError};
+use crate::home::DeviceRoot;
 use crate::http::{Client, HttpError};
 use byok_platform::directory::Directory;
 use byok_platform::key_store::{KeyStore, KeyStoreError};
@@ -82,8 +82,6 @@ impl Secrets for KeyStore {
 pub enum IdentityError {
     #[error(transparent)]
     Http(#[from] HttpError),
-    #[error(transparent)]
-    Root(#[from] HomeError),
     #[error("the file `{SLOT_FILE}` of the device root: {0}")]
     Slot(#[source] io::Error),
     #[error(transparent)]
@@ -158,7 +156,7 @@ pub struct Installation {
 pub struct Identity(Arc<Inner>);
 
 struct Inner {
-    root: DeviceRoot,
+    _root: DeviceRoot,
     secrets: Box<dyn Secrets>,
     slot: String,
     settings: Settings,
@@ -199,18 +197,16 @@ impl fmt::Debug for Identity {
 }
 
 impl Identity {
-    /// Takes the lock of the device root, so call this in place of [`DeviceRoot::open`]. It blocks
-    /// while the key store answers.
-    pub fn open(root: &Path, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
+    /// Keeps the lock of the root. It blocks while the key store answers.
+    pub fn open(root: &DeviceRoot, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
         let host = Host::new(Client::new(&settings.server_url)?);
-        let lock = DeviceRoot::open(root)?;
-        let slot = slot(root).map_err(IdentityError::Slot)?;
+        let slot = slot(root.path()).map_err(IdentityError::Slot)?;
         let entry = match secrets.read(&slot)?.map(Zeroizing::new) {
             Some(bytes) => Entry::decode(&bytes),
             None => Some(Entry::default()),
         };
         Ok(Self(Arc::new(Inner {
-            root: lock,
+            _root: root.share(),
             secrets,
             slot,
             settings,
@@ -224,10 +220,6 @@ impl Identity {
                 paired_with: None,
             }),
         })))
-    }
-
-    pub fn root(&self) -> &DeviceRoot {
-        &self.0.root
     }
 
     pub fn installation(&self) -> Option<Installation> {

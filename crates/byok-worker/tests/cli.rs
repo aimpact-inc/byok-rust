@@ -21,7 +21,7 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    ToolText, TurnEnd, open,
+    ToolText, TurnEnd, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
@@ -151,6 +151,7 @@ tests! {
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
+    tells_a_subscription_from_a_key
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
 }
@@ -401,6 +402,21 @@ async fn asks_the_model_for_the_effort(rig: Rig) {
     });
     let efforts: Vec<_> = efforts.collect();
     assert!(efforts.contains(&Some("low")), "{efforts:?}");
+}
+
+async fn tells_a_subscription_from_a_key(rig: Rig) {
+    let mut launch = rig.launch();
+    launch.subscription = true;
+    let runtime = rig.runtime(&launch).await;
+    let refused = probe(&runtime, launch.clone()).await;
+    let missing = OpenError::Missing("subscription".into());
+    assert_eq!(refused, Err(missing.clone()));
+    let refused = open(&runtime, launch.clone()).await;
+    assert_eq!(refused.map(drop), Err(missing));
+
+    (rig.agent.subscribe)(&rig, &mut launch);
+    let found = probe(&runtime, launch.clone()).await.unwrap();
+    assert_eq!(Some(found.executable), launch.executable);
 }
 
 async fn fails_only_when_the_provider_does(rig: Rig) {

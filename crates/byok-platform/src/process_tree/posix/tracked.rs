@@ -1,5 +1,5 @@
 use super::members::{Entry, Found, Identity, Members, Seen, State, Table, this_pid};
-use super::records::{Record, Records};
+use super::records::{Record, Records, Unseen};
 use super::system;
 use crate::process_tree::NotProven;
 use std::cmp::Reverse;
@@ -23,9 +23,9 @@ pub(super) struct Tracked {
     /// Processes that did not belong to the tree while its root still adopted everything.
     strangers: HashSet<Identity>,
     nested: Vec<Members>,
-    /// The roots of trees whose record is damaged, so that members may be missing for good.
-    damaged: Vec<i32>,
-    /// Why the records could not be read at the last look.
+    /// The trees whose record does not tell their members, so that some may be missing.
+    unseen: BTreeMap<Identity, Unseen>,
+    /// Why the directory of the records could not be read at the last look.
     unread: Option<String>,
     before: BTreeSet<Identity>,
     stopped_before: bool,
@@ -47,7 +47,7 @@ impl Tracked {
             contested: false,
             strangers: HashSet::new(),
             nested: Vec::new(),
-            damaged: Vec::new(),
+            unseen: BTreeMap::new(),
             unread: None,
             before: BTreeSet::new(),
             stopped_before: false,
@@ -101,7 +101,7 @@ impl Tracked {
         })
     }
 
-    /// `true` proves that nothing of the tree runs. An error means that more looks are of no use.
+    /// `true` proves that nothing of the tree runs. An error means that more looks are of no use now.
     ///
     /// `recorded` was read before the table, so what an owner added in between is found by the next
     /// look, and the proof needs two quiet ones.
@@ -111,8 +111,10 @@ impl Tracked {
         recorded: &io::Result<Vec<Record>>,
     ) -> Result<bool, NotProven> {
         self.unread = None;
+        let mut learned = false;
         match recorded {
             Ok(recorded) => {
+                learned = self.read_again(recorded);
                 let mut roots = vec![self.root()];
                 roots.extend(self.nested.iter().map(|members| members.root));
                 for record in below(&roots, recorded) {
@@ -132,19 +134,20 @@ impl Tracked {
             return Err(NotProven("this process belongs to the tree".into()));
         }
         let doubtful = self.contested || self.all().any(|members| !members.doubtful.is_empty());
-        if running.is_empty() && !doubtful {
+        // Nobody has looked yet for what was just learned.
+        if running.is_empty() && !doubtful && !learned {
             self.quiet += 1;
         } else {
             self.quiet = 0;
         }
-        if self.quiet >= 2 && !self.damaged.is_empty() {
+        if self.quiet >= 2 && !self.unseen.is_empty() {
             return Err(self.problem());
         }
         Ok(self.quiet >= 2 && self.unread.is_none())
     }
 
     /// Does the next step to the end of the tree. `true` proves that it is reached. An error means
-    /// that more steps are of no use.
+    /// that more steps are of no use now.
     ///
     /// First every member is stopped. A stopped process creates nothing, and its children stay
     /// linked to it. When two looks in a row see the same members, and all of them stopped, they are
@@ -212,11 +215,13 @@ impl Tracked {
         if self.contested {
             text += "; an orphan runs that may belong to another tree of this process";
         }
-        if !self.damaged.is_empty() {
-            text += &format!(
-                "; the records of these roots are damaged: {:?}",
-                self.damaged
-            );
+        for (root, unseen) in &self.unseen {
+            text += &match unseen {
+                Unseen::Damaged => format!("; the record of root {} is damaged", root.pid),
+                Unseen::Unread(error) => {
+                    format!("; the record of root {} cannot be read: {error}", root.pid)
+                }
+            };
         }
         if let Some(unread) = &self.unread {
             text += &format!("; {unread}");
@@ -248,14 +253,36 @@ impl Tracked {
     }
 
     fn note(&mut self, record: &Record) {
-        if record.seen.is_none() {
-            self.damaged.push(record.root.pid);
+        if let Err(unseen) = &record.seen {
+            self.unseen.insert(record.root, unseen.clone());
         }
+    }
+
+    /// Takes in what could not be read before. A record that is gone counts as read, because its
+    /// owner removes it only after its tree was proven ended. Returns whether it learned something.
+    fn read_again(&mut self, recorded: &[Record]) -> bool {
+        let mut learned = false;
+        self.unseen.retain(|root, unseen| {
+            let Some(record) = recorded.iter().find(|record| record.root == *root) else {
+                return false;
+            };
+            let (Unseen::Unread(_), Ok(seen)) = (&*unseen, &record.seen) else {
+                return true;
+            };
+            let known = std::iter::once(&mut self.members).chain(&mut self.nested);
+            for members in known.filter(|members| members.root == *root) {
+                members.learn(seen);
+                learned = true;
+            }
+            false
+        });
+        learned
     }
 }
 
 fn tree_of(record: &Record) -> Members {
-    Members::from_record(record.root, record.seen.as_deref().unwrap_or_default())
+    let seen = record.seen.as_deref().unwrap_or_default();
+    Members::from_record(record.root, seen)
 }
 
 /// The records of all trees whose owner is in `roots` or in one of these trees.

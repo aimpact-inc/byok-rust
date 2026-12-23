@@ -318,6 +318,11 @@ impl Execution {
         &self.phase
     }
 
+    /// The coordinator has answered the report, and nothing of the work is left.
+    pub fn has_ended(&self) -> bool {
+        matches!(self.phase, Phase::Ended { .. })
+    }
+
     /// The report, once it is fixed. It never changes after that.
     pub fn report(&self) -> Option<&Report> {
         match &self.phase {

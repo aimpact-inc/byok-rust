@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
+use byok_store::actions::{ActionChange, ActionStore};
 use byok_store::devices::Revocation;
 use byok_store::runs::{
     Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, WakingRow,
@@ -568,8 +569,8 @@ pub async fn checked_rows<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(derived.unwrap().value, "3");
 }
 
-/// The last write of a row alone says where the row is found.
-pub async fn indexed_rows<S: RunStore>(open: impl AsyncFn() -> S) {
+/// The last write of a row alone says where the row is found, whichever commit it came with.
+pub async fn indexed_rows<S: RunStore + ActionStore>(open: impl AsyncFn() -> S) {
     let store = open().await;
     let place = |index: &str, group: &str, at| Place {
         index: index.into(),
@@ -633,6 +634,28 @@ pub async fn indexed_rows<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(found("size", "h").await, [at(0, "z")]);
     assert_eq!(found("color", "g").await, []);
     assert_eq!(waking(u64::MAX).await, ["5ay", "5bz", "6aw"]);
+
+    let moved = RowChange {
+        places: vec![place("size", "h", 3)],
+        wake: Some(8),
+        ..note("y", Some(1))
+    };
+    let added = RowChange {
+        places: vec![place("size", "g", 1)],
+        wake: Some(4),
+        ..note("v", None)
+    };
+    let action = ActionChange {
+        key: "k".into(),
+        expected: None,
+        body: String::new(),
+        wake: None,
+        rows: vec![moved, added],
+    };
+    store.commit_action(&tenant("a"), action).await.unwrap();
+    assert_eq!(found("size", "g").await, [at(1, "v"), at(7, "x")]);
+    assert_eq!(found("size", "h").await, [at(0, "z"), at(3, "y")]);
+    assert_eq!(waking(u64::MAX).await, ["4av", "5bz", "6aw", "8ay"]);
 }
 
 /// Reads scopes while another connection starts and ends the runs in them.
