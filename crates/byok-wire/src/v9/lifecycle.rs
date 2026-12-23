@@ -11,6 +11,7 @@ use super::schema::{
     Check, Checked, Int, PayloadError, Result, Rule, SafeInteger, closed, open, record, text,
 };
 use super::sealed::{SealedInput, SealedOutput, error};
+use sha2::{Digest as _, Sha256};
 
 /// A message with a plain and a sealed form. The `sealed` field marks the sealed one.
 macro_rules! sealable {
@@ -372,5 +373,28 @@ record! {
     strict SteerRefused {
         steer_message_id: Uuid = "steerMessageId",
         reason: SteerRefusalReason = "reason",
+    }
+}
+
+impl SteerRefused {
+    /// The id that the envelope of this refusal must have, or the Host refuses it. Every repetition
+    /// has the same one, so the first reason counts.
+    pub fn envelope_id(&self) -> String {
+        let steer = self.steer_message_id.as_str();
+        let name = format!(r#"{{"domain":"byok:task-steer-refused","steerMessageId":"{steer}"}}"#);
+        let mut bits = [0; 16];
+        bits.copy_from_slice(&Sha256::digest(name)[..16]);
+        // A UUID of version 8, see RFC 9562.
+        bits[6] = bits[6] & 0x0f | 0x80;
+        bits[8] = bits[8] & 0x3f | 0x80;
+        let hex: String = bits.iter().map(|byte| format!("{byte:02x}")).collect();
+        let parts = [
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        ];
+        parts.join("-")
     }
 }
