@@ -1,0 +1,230 @@
+//! Checks shared by all backends of blobs. Each check gets an empty place. Every call to `open`
+//! opens that same place, after the check has dropped what an earlier call returned.
+
+use byok_kernel::TenantId;
+use byok_store::blobs::{BlobError, BlobId, BlobStore, CHUNK, Limits, Reader, Upload, put, read};
+use std::sync::Arc;
+
+const ROOMY: Limits = Limits {
+    blob: 1 << 30,
+    tenant: 1 << 40,
+};
+
+type Store = Arc<dyn BlobStore>;
+
+fn tenant(id: &str) -> TenantId {
+    TenantId::new(id).unwrap()
+}
+
+/// No two chunks of it are equal.
+fn bytes(length: usize) -> Vec<u8> {
+    (0..length)
+        .map(|at| (at % 251) as u8 ^ (at / CHUNK) as u8)
+        .collect()
+}
+
+async fn stream(store: &Store, tenant: &TenantId, id: BlobId) -> Result<Vec<u8>, BlobError> {
+    let mut reader = Reader::open(store.clone(), tenant, id).await?.unwrap();
+    let mut all = Vec::new();
+    while let Some(chunk) = reader.next().await? {
+        assert!(!chunk.is_empty());
+        all.extend(chunk);
+    }
+    assert_eq!(all.len() as u64, reader.size());
+    Ok(all)
+}
+
+async fn is_missing(store: &Store, tenant: &TenantId, id: BlobId) -> bool {
+    let whole = read(&**store, tenant, id, usize::MAX).await.unwrap();
+    let reader = Reader::open(store.clone(), tenant, id).await.unwrap();
+    let size = store.size(tenant, id).await.unwrap();
+    assert_eq!(
+        (whole.is_none(), reader.is_none()),
+        (size.is_none(), size.is_none())
+    );
+    size.is_none()
+}
+
+pub async fn round_trip(open: impl AsyncFn(Limits) -> Store) {
+    let tenant = tenant("a");
+    let lengths = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK];
+    let store = open(ROOMY).await;
+    for length in lengths {
+        let bytes = bytes(length);
+        let id = BlobId::of(&bytes);
+        let mut upload = Upload::begin(&*store, &tenant, id, length as u64)
+            .await
+            .unwrap();
+        // The pieces of a network fall anywhere.
+        for piece in bytes.chunks(100_003) {
+            upload.write(piece).await.unwrap();
+        }
+        assert!(is_missing(&store, &tenant, id).await);
+        upload.finish().await.unwrap();
+    }
+    drop(store);
+    let store = open(ROOMY).await;
+    for length in lengths {
+        let bytes = bytes(length);
+        let id = BlobId::of(&bytes);
+        assert_eq!(BlobId::parse(&id.to_string()), Some(id));
+        assert_eq!(
+            store.size(&tenant, id).await.unwrap(),
+            Some(bytes.len() as u64)
+        );
+        let whole = read(&*store, &tenant, id, length).await.unwrap();
+        assert!(whole.unwrap() == bytes);
+        assert!(stream(&store, &tenant, id).await.unwrap() == bytes);
+        if length > 0 {
+            let short = read(&*store, &tenant, id, length - 1).await;
+            assert!(matches!(short, Err(BlobError::TooLarge(_))));
+        }
+    }
+}
+
+/// `exchange` puts other bytes in the place of a blob, past the store.
+pub async fn exchanged_content(
+    open: impl AsyncFn(Limits) -> Store,
+    exchange: impl AsyncFn(&TenantId, BlobId, &[u8]),
+) {
+    let tenant = tenant("a");
+    let store = open(ROOMY).await;
+    let good = bytes(2 * CHUNK + 5);
+    let id = put(&*store, &tenant, &good).await.unwrap();
+    let mut last = good.clone();
+    *last.last_mut().unwrap() ^= 1;
+    let longer = [good.clone(), vec![0]].concat();
+    for bad in [&last, &longer, &good[..CHUNK].to_vec(), &Vec::new()] {
+        exchange(&tenant, id, bad).await;
+        let whole = read(&*store, &tenant, id, usize::MAX).await;
+        assert!(matches!(whole, Err(BlobError::Corrupt)));
+        let reader = Reader::open(store.clone(), &tenant, id).await;
+        assert!(matches!(reader, Err(BlobError::Corrupt)));
+
+        // The next upload repairs it.
+        put(&*store, &tenant, &good).await.unwrap();
+        assert!(stream(&store, &tenant, id).await.unwrap() == good);
+
+        // This time after the reader compared the whole.
+        let mut reader = Reader::open(store.clone(), &tenant, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reader.next().await.unwrap().unwrap() == good[..CHUNK]);
+        exchange(&tenant, id, bad).await;
+        let mut handed = CHUNK;
+        let error = loop {
+            match reader.next().await {
+                Ok(Some(chunk)) => {
+                    assert!(chunk == good[handed..handed + chunk.len()]);
+                    handed += chunk.len();
+                }
+                Ok(None) => panic!("the reader ended without an error"),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, BlobError::Corrupt));
+        put(&*store, &tenant, &good).await.unwrap();
+    }
+}
+
+pub async fn wrong_uploads(open: impl AsyncFn(Limits) -> Store) {
+    let tenant = tenant("a");
+    let good = bytes(CHUNK + 5);
+    let size = good.len() as u64;
+    let id = BlobId::of(&good);
+    // An upload that keeps its room would leave none for the next one.
+    let limits = Limits {
+        blob: size,
+        tenant: size,
+    };
+    let store = open(limits).await;
+    let mut other = good.clone();
+    other[0] ^= 1;
+    let longer = [good.clone(), vec![0]].concat();
+    for bad in [&other, &longer, &good[..CHUNK].to_vec()] {
+        let mut upload = Upload::begin(&*store, &tenant, id, size).await.unwrap();
+        let done = match upload.write(bad).await {
+            Ok(()) => upload.finish().await,
+            Err(error) => {
+                drop(upload);
+                Err(error)
+            }
+        };
+        assert!(matches!(done, Err(BlobError::Mismatch)));
+        assert!(is_missing(&store, &tenant, id).await);
+    }
+    put(&*store, &tenant, &good).await.unwrap();
+}
+
+pub async fn limits(open: impl AsyncFn(Limits) -> Store) {
+    let limits = Limits {
+        blob: 60,
+        tenant: 100,
+    };
+    let (a, b) = (tenant("a"), tenant("b"));
+    let store = open(limits).await;
+    let begin = async |store: &Store, tenant: &TenantId, bytes: &[u8]| {
+        let id = BlobId::of(bytes);
+        Upload::begin(&**store, tenant, id, bytes.len() as u64).await
+    };
+    let large = begin(&store, &a, &[0; 61]).await;
+    assert!(matches!(large, Err(BlobError::TooLarge(60))));
+    let huge = Upload::begin(&*store, &a, BlobId::of(b""), u64::MAX).await;
+    assert!(matches!(huge, Err(BlobError::TooLarge(60))));
+
+    // Two uploads that fit alone and not together.
+    let mut first = begin(&store, &a, &[1; 60]).await.unwrap();
+    let second = begin(&store, &a, &[2; 41]).await;
+    assert!(matches!(second, Err(BlobError::NoRoom)));
+    drop(begin(&store, &b, &[2; 60]).await.unwrap());
+    first.write(&[1; 60]).await.unwrap();
+    first.finish().await.unwrap();
+    let second = begin(&store, &a, &[2; 41]).await;
+    assert!(matches!(second, Err(BlobError::NoRoom)));
+
+    // Two uploads of the same new blob count once, and so does a repeated one.
+    let mut twins = Vec::new();
+    for _ in 0..2 {
+        twins.push(begin(&store, &a, &[3; 20]).await.unwrap());
+    }
+    for mut twin in twins {
+        twin.write(&[3; 20]).await.unwrap();
+        twin.finish().await.unwrap();
+    }
+    put(&*store, &a, &[4; 20]).await.unwrap();
+    // The tenant is full now.
+    put(&*store, &a, &[1; 60]).await.unwrap();
+    assert!(matches!(
+        begin(&store, &a, &[5]).await,
+        Err(BlobError::NoRoom)
+    ));
+    drop(store);
+    let store = open(limits).await;
+    assert!(matches!(
+        begin(&store, &a, &[5]).await,
+        Err(BlobError::NoRoom)
+    ));
+    put(&*store, &b, &[5; 60]).await.unwrap();
+}
+
+pub async fn tenant_isolation(open: impl AsyncFn(Limits) -> Store) {
+    let store = open(ROOMY).await;
+    // Names that a file system could take for the same one, or for a way out.
+    let tenants = ["a", "A", "..", "a/b", "a\\b", "é", "e\u{301}"].map(tenant);
+    let shared = put(&*store, &tenants[0], b"shared").await.unwrap();
+    for other in &tenants[1..] {
+        assert!(is_missing(&store, other, shared).await, "{other}");
+    }
+    for owner in &tenants[1..] {
+        put(&*store, owner, owner.as_str().as_bytes())
+            .await
+            .unwrap();
+    }
+    for owner in &tenants {
+        for other in &tenants[1..] {
+            let id = BlobId::of(other.as_str().as_bytes());
+            assert_eq!(is_missing(&store, owner, id).await, owner != other);
+        }
+    }
+}

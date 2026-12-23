@@ -15,8 +15,8 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, McpServer, OpenError, Provider, ProviderKey, SessionRef,
-    ToolCall, Verdict,
+    ControlError, Descriptor, Event, FileRoot, McpServer, OpenError, Provider, ProviderKey,
+    SessionRef, ToolCall, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -116,6 +116,7 @@ pub struct Launch {
     pub resume: Option<SessionRef>,
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,
+    pub file_scope: Option<Vec<FileRoot>>,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
 }
@@ -183,6 +184,21 @@ pub async fn read<T: DeserializeOwned>(
     match serde_json::from_slice(&frame) {
         Ok(frame) => Ok(Some(frame)),
         Err(error) => Err(PipeError::Malformed(error.column())),
+    }
+}
+
+/// A path itself can only be serialized when it is Unicode.
+pub(crate) mod path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
+        OsString::deserialize(from).map(PathBuf::from)
     }
 }
 

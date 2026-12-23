@@ -68,6 +68,7 @@ fn descriptor() -> Descriptor {
         // pi passes on any word, also to a service that ignores it, so nobody could tell.
         effort: false,
         instructions: true,
+        file_scope: false,
         provider: true,
     }
 }

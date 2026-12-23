@@ -165,7 +165,7 @@ pub(super) fn machine_digest(product_id: &str, machine_id: &str) -> MachineId {
     MachineId::new(hex(&digest)).expect("the text of 32 bytes is a digest")
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
