@@ -19,6 +19,7 @@ hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
 hpke = { version = "0.15", default-features = false, features = ["aes", "alloc", "hkdfsha2", "nistp"] }
 indexmap = "2"
+libc = "0.2"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 percent-encoding = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
@@ -31,6 +32,7 @@ thiserror = "2"
 tokio = "1"
 toml = "1"
 url = "2"
+windows-sys = "0.61"
 zeroize = "1"
 
 [workspace.lints.rust]
@@ -40,3 +42,8 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 wildcard_enum_match_arm = "warn"
+
+# On macOS a process can be missed for as long as one look at the process table takes. The tests
+# must show the speed that ships.
+[profile.dev.package.byok-platform]
+opt-level = 3
