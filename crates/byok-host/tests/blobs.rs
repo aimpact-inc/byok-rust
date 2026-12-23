@@ -404,6 +404,33 @@ async fn a_silent_upload_gives_its_place_back() {
 }
 
 #[tokio::test]
+async fn one_device_does_not_take_every_place_for_uploads() {
+    let mut host = Host::new();
+    host.app.settings.uploads_per_device = 1;
+    let device = host.pair("a", 1).await;
+    let mut addresses = Vec::new();
+    for content in [b"one", b"two"] {
+        let (_, body) = declare(&host, &device, &declaration(content)).await;
+        addresses.push(body["uploadUrl"].as_str().unwrap().to_owned());
+    }
+    let [one, two] = &*addresses else {
+        unreachable!()
+    };
+    let second = Request::put(two).body(Pieces(VecDeque::new())).unwrap();
+    let app = host.app.clone();
+    let meanwhile = Box::pin(async move {
+        let answer = app.handle(second).await;
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    });
+    *host.clock.meanwhile.lock().unwrap() = Some((usize::MAX, meanwhile));
+    let silent = Request::put(one).body(Silent(None)).unwrap();
+    let answer = host.app.handle(silent).await;
+    assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(host.clock.meanwhile.lock().unwrap().is_none());
+    assert_eq!(upload(&host, two, b"two").await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn an_upload_ends_in_time_and_only_for_a_device_that_is_still_there() {
     let host = Host::new();
     let device = host.pair("a", 1).await;
@@ -504,11 +531,14 @@ async fn an_artifact_is_kept_once_for_the_attempt_that_made_it() {
     small["payload"] = json!({ "name": "b", "contentType": "text/plain", "inline": "Yg==" });
     let mut changed = small.clone();
     changed["payload"]["name"] = json!("c");
+    let mut large = made(9, "task.1", b"mine");
+    large["payload"]["name"] = json!("n".repeat(512 * 1024));
     for (sent, expected) in [
         (made(2, "task.1", b"mine"), "accepted -"),
         (made(2, "task.1", b"mine"), "duplicate -"),
         (small.clone(), "accepted -"),
         (changed, "rejected state_conflict"),
+        (large, "rejected limit_exceeded"),
         (
             made(4, "task.1", b"nobody has it"),
             "rejected not_permitted",

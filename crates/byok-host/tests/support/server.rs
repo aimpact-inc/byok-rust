@@ -126,7 +126,7 @@ async fn handle(app: &App, request: http::Request<String>) -> (http::Response<Re
     }
 }
 
-async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Turns) {
+pub async fn serve(listener: TcpListener, app: App, log: Log, lost: Lost, turns: Turns) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let (app, log, lost, turns) = (app.clone(), log.clone(), lost.clone(), turns.clone());
@@ -243,6 +243,7 @@ impl Coordinator {
         let settings = Settings {
             access_token_seconds,
             hold_ms: 1_000,
+            ..Settings::default()
         };
         let clock = Host::new().clock;
         let host = Host::with(Arc::new(Machine), clock, settings);

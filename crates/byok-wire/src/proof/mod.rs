@@ -12,7 +12,7 @@ mod envelope;
 pub use crate::canonical::{CanonicalError, canonical_json};
 pub use assertion::{
     AgentRef, DEVICE_ASSERTION_MAX_TTL_MS, DeviceAssertionClaims, ExpectedBinding,
-    TaskAssertionClaims,
+    TaskAssertionClaims, is_audience,
 };
 pub use claim::{ClaimError, Claims, Valid};
 pub use device_proof::{

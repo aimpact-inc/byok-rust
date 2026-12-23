@@ -266,6 +266,7 @@ impl Transport for HttpTransport {
                 token: None,
                 body: Some(&batch(&hello).encode()),
                 deadline: HELLO_DEADLINE,
+                idempotency_key: None,
                 max_answer_bytes: MOST_OUTCOME_BYTES,
             })
             .await?;
@@ -315,6 +316,7 @@ impl Transport for HttpTransport {
             token: None,
             body: None,
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_PAGE_BYTES,
         };
         let mut introduced = self.introduced().clone();
@@ -335,6 +337,7 @@ impl Transport for HttpTransport {
             token: None,
             body: Some(&request.encode()),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_OUTCOME_BYTES,
         };
         read(
@@ -371,8 +374,12 @@ pub(crate) fn frame(id: String, task_id: Option<String>, payload: &Payload) -> S
 
 /// The clock of this machine, in the form of the wire.
 pub(crate) fn now() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    date_time(now.unwrap_or_default().as_millis() as u64)
+    time(SystemTime::now())
+}
+
+pub(crate) fn time(at: SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH);
+    date_time(since.unwrap_or_default().as_millis() as u64)
 }
 
 /// The mailbox or journal that `file` is, or that SQLite made it for.
@@ -419,6 +426,7 @@ fn no_token(error: IdentityError) -> Lost {
         | IdentityError::KeyStore(_)
         | IdentityError::Random
         | IdentityError::ShutDown
+        | IdentityError::Claim(_)
         | IdentityError::Canonical(_)
         | IdentityError::CodeRejected
         | IdentityError::PairingBusy => unavailable(error, None),

@@ -372,7 +372,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
         "id": id, "bot": "bot", "origin": origin, "title": row["title"],
         "created_at": row["createdAt"], "turns": turns_so_far,
         "provider": row["provider"], "provider_reason": row["reason"], "state": state, "running": running,
-        "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since,
+        "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since, "untold": [],
     });
     serde_json::from_value(row).unwrap()
 }
@@ -750,6 +750,7 @@ fn close(case: &Value) -> (String, String) {
         }
     };
     let command = Command::CloseThread {
+        roots: &[],
         thread: &row,
         routine_active: args["routineOpen"] == true,
     };
@@ -1500,6 +1501,7 @@ fn cancel_batch(case: &Value) -> (String, String) {
     let left = open_batches(before).into_iter().filter(|batch| {
         let row = thread_with(before, text(&batch["threadId"]), true);
         let command = Command::CancelTurn {
+            roots: &[],
             thread: &row,
             turn: turn_id(turn),
         };
@@ -1522,6 +1524,7 @@ fn command(case: &Value) -> Result<(String, String), &'static str> {
             let row = text(&state["turns"][id]["threadId"]);
             let row = thread(state, row, &Value::Null);
             let command = Command::CancelTurn {
+                roots: &[],
                 thread: &row,
                 turn: turn_id(id),
             };
@@ -2558,8 +2561,12 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
                 all[row.turn.as_str()] = json!(row.to);
             }
         }
+        let mut ts_all = after["reactions"].clone();
+        // A crate of the workspace lets JSON keep the order in which its keys came.
+        all.sort_all_objects();
+        ts_all.sort_all_objects();
         turns.push(all.to_string());
-        ts_rows.push(after["reactions"].to_string());
+        ts_rows.push(ts_all.to_string());
     }
     turns.sort();
     ts_rows.sort();
@@ -2600,7 +2607,8 @@ fn told_root(state: &Value, id: &str) -> (Root, Option<Turn>) {
         row["reports"] = json!({ "bot": "bot",
             "turns": news.waits.iter().map(|row| &row["turnId"]).collect::<Vec<_>>(),
             "authority": news.waits.iter().map(authority).min(),
-            "since": number(&first["createdAt"]) });
+            "since": number(&first["createdAt"]),
+            "due_at": number(&first["createdAt"]) + REPORT_MS });
     }
     let turn = news.told_in.map(|(id, turn)| {
         let of = each(&state["reports"]).filter(|row| row["consumedBy"] == id);
@@ -2737,7 +2745,8 @@ fn tell(case: &Value) -> (String, String) {
 fn told(case: &Value, main: &Thread) -> (String, String) {
     let turn = &case["args"];
     let mut root = serde_json::to_value(root(&Value::Null, text(&turn["root"]))).unwrap();
-    root["reports"] = json!({ "bot": "bot", "turns": ["ended"], "authority": "owner", "since": 0 });
+    root["reports"] = json!({ "bot": "bot", "turns": ["ended"], "authority": "owner", "since": 0,
+        "due_at": REPORT_MS });
     let command = Command::Report {
         bot: &bot(Standing::Active),
         main,

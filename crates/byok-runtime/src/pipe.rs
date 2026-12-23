@@ -128,6 +128,7 @@ pub struct Launch {
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,
     pub file_scope: Option<Vec<FileRoot>>,
+    pub read_only: bool,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
 }

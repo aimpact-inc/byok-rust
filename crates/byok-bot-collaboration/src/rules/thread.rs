@@ -5,6 +5,7 @@
 //! [`Thread::status`] need this one row, however long the conversation is.
 
 use super::card::{CardEnd, Lost, NotRun, Step, stop};
+use super::report::Untold;
 use super::turn::{Authority, Ending, Failure, Quota, Source, Turn, TurnEnd};
 use super::{
     ASKS_MAX, Ask, Bot, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
@@ -12,6 +13,7 @@ use super::{
 use crate::{BotId, CardId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Turns that can wait in one thread, together with the open asks: the end of an ask becomes a
 /// turn. It bounds the rows of every command.
@@ -46,6 +48,8 @@ pub struct Thread {
     /// time.
     quiet_since: Option<u64>,
     cleared: Option<Cleared>,
+    /// Each of them has work for its root here, and the limits of a root bound that.
+    pub(super) untold: Vec<Untold>,
 }
 
 /// Where the owner cleared the context the last time. Every message stays, and the Bot starts anew:
@@ -55,7 +59,8 @@ pub struct Cleared {
     pub at: u64,
     /// The position of the last turn before the mark.
     pub after: u64,
-    /// Turns before the mark that had not started. The Bot answers them in the new context.
+    /// Turns before the mark that the Bot answers in the new context: they had not started, or had
+    /// to start again.
     pub waiting: Vec<TurnId>,
 }
 
@@ -370,6 +375,7 @@ impl Thread {
             last: None,
             quiet_since: None,
             cleared: None,
+            untold: Vec::new(),
         }
     }
 
@@ -433,6 +439,12 @@ impl Thread {
             State::Open(open) => &open.asks,
             State::Closed { .. } => &[],
         }
+    }
+
+    /// The roots with results that the main thread has not heard of. A command that can end their
+    /// work needs their rows.
+    pub fn untold_roots(&self) -> BTreeSet<&TurnId> {
+        self.untold.iter().map(|it| &it.root).collect()
     }
 
     /// When the first open question takes its default answer. While the Bot is stopped it does
@@ -878,6 +890,7 @@ impl Thread {
     /// Ends everything from before the stop of the Bot that no device works on.
     pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
         let old = |queued: &Queued| bot.has_stopped_since(queued.since);
+        self.untold.retain(|it| !bot.has_stopped_since(it.at));
         let ended = self.drain_if(old, now).unwrap_or_default();
         let offered = self
             .running
@@ -1014,20 +1027,35 @@ impl Thread {
     /// Starts the running turn again without the session that its device no longer has. `None`
     /// when the turn must end instead.
     pub(super) fn restart(&mut self, retry: RunId, now: u64) -> Option<Vec<Effect>> {
-        let lent = matches!(&self.state, State::Open(open) if open.session == SessionSlot::Lent);
+        // The owner can have cleared the context since. Then the turn runs again in the new one.
+        let cleared = SessionSlot::None {
+            reset: Some(Reset::Cleared),
+        };
+        let State::Open(open) = &mut self.state else {
+            return None;
+        };
+        let forgets = open.session == cleared;
         let running = self.running.as_mut()?;
         let Plan::Resume { session } = &running.session else {
             return None;
         };
-        if !lent || running.cancelling {
+        if running.cancelling || !(forgets || open.session == SessionSlot::Lent) {
             return None;
+        }
+        open.session = SessionSlot::Lent;
+        if let Some(mark) = self.cleared.as_mut().filter(|_| forgets) {
+            mark.waiting.push(running.turn.clone());
         }
         let release = Effect::Release {
             device: running.device.clone(),
             session: session.clone(),
         };
         running.session = Plan::Fresh {
-            reset: Some(Reset::ResumeFailed),
+            reset: Some(if forgets {
+                Reset::Cleared
+            } else {
+                Reset::ResumeFailed
+            }),
         };
         running.run = retry.clone();
         running.since = now;
