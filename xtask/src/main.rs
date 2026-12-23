@@ -215,7 +215,10 @@ mod tests {
                 package("kernel", &[("tokio", None), ("device", None)]),
                 package("host", &[]),
                 package("extra", &[]),
-                package("worker", &[("rpi-example", Some("dev")), ("pi-runtime", None)]),
+                package(
+                    "worker",
+                    &[("rpi-example", Some("dev")), ("pi-runtime", None)],
+                ),
             ],
         };
         assert_eq!(
