@@ -185,6 +185,7 @@ impl Workspaces for Seams {
                 executable: None,
                 model: None,
                 effort: None,
+                instructions: None,
                 provider: None,
                 resume: None,
                 provider_key: None,

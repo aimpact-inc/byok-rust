@@ -790,6 +790,7 @@ mod tests {
                 executable: None,
                 model: None,
                 effort: None,
+                instructions: None,
                 provider: None,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
