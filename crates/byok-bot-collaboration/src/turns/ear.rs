@@ -4,11 +4,11 @@ use super::acts::kind;
 use super::{Choice, Product, backend};
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Role, State, ThreadState, message, name, read_answer,
+    ProposedChange, Role, State, ThreadState, cut, message, name, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Failure, Limits, Live, Need, NewAsk, Outcome, Plan, Quota, Row, Source, Status,
-    Target, Thread, Turn, TurnEnd, Usage,
+    Action, Bot, Ending, Failure, Limits, Live, Need, NewAsk, Outcome, Plan, Quota, Row, Source,
+    Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::rows::{Record, change, decode};
 use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
@@ -60,6 +60,9 @@ pub struct Answer {
     /// What the agent was asked, as it read it.
     pub request: String,
     pub text: String,
+    /// The other threads that got work from it, for a line about each under the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadId>,
     /// Proposals that never became a card, for the next message of the thread. The rules keep what
     /// they refused in [`TurnEnd::refused`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -325,7 +328,7 @@ impl Follower for Ear {
 
 #[async_trait]
 impl Listener for Ear {
-    async fn heard(&self, ended: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError> {
+    async fn heard(&self, ended: Ended<'_>) -> Result<Option<Heard>, StoreError> {
         match ended.step.said {
             Some(Payload::TaskComplete(complete)) => match &**complete {
                 Complete::Plain(complete) => {
@@ -346,7 +349,7 @@ impl Listener for Ear {
                     self.told(&ended, said, Some(text)).await
                 }
                 // A Bot offers no sealed task, so nobody could read this.
-                Complete::Sealed(_) => Ok((None, Vec::new())),
+                Complete::Sealed(_) => Ok(None),
             },
             Some(Payload::TaskFail(fail)) => {
                 let (reason, failure, usage, evidence) = match &**fail {
@@ -367,14 +370,45 @@ impl Listener for Ear {
                 self.told(&ended, said, None).await
             }
             Some(Payload::TaskDecline(decline)) if lost_session(&ended, details(decline)) => {
-                Ok((self.again(&ended).await?, Vec::new()))
+                self.again(&ended).await
             }
-            Some(_) | None => Ok((None, Vec::new())),
+            Some(_) | None => Ok(None),
         }
     }
 
-    async fn made(&self, _: Ended<'_>, _: &[Row]) -> Result<Vec<RowChange>, StoreError> {
-        Ok(Vec::new())
+    async fn beside(
+        &self,
+        ended: Ended<'_>,
+        heard: Option<&Heard>,
+        made: &[Row],
+    ) -> Result<Vec<RowChange>, StoreError> {
+        let Followed { store, tenant, .. } = ended.step;
+        let mut rows = Vec::new();
+        if let Some(Heard::Ended { text, unfit, .. }) = heard
+            && let Some(text) = text
+        {
+            let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
+            let own = &ended.turn.thread;
+            let threads = made.iter().filter_map(|row| {
+                let Row::Turn(turn) = row else { return None };
+                (turn.thread != *own).then(|| turn.thread.clone())
+            });
+            let answer = Answer {
+                turn: ended.turn.id.clone(),
+                thread: own.clone(),
+                ordinal: ended.turn.ordinal,
+                request: context.request.unwrap_or_default(),
+                text: text.clone(),
+                threads: threads.collect::<BTreeSet<_>>().into_iter().collect(),
+                unfit: unfit.clone(),
+            };
+            rows.push(change(&answer, None)?);
+        }
+        let succeeded = |row: &Row| matches!(row, Row::TurnEnd(end) if matches!(end.ending, Ending::Succeeded { .. }));
+        if made.iter().any(succeeded) {
+            rows.extend(has_read(&ended).await?);
+        }
+        Ok(rows)
     }
 }
 
@@ -386,21 +420,6 @@ struct Said<'a> {
 }
 
 impl Ear {
-    /// The news that this turn has certainly read is no news any more.
-    async fn has_read(&self, ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
-        let Followed { store, tenant, .. } = ended.step;
-        let thread = ended.thread.id();
-        let (told, _) = load::<Told>(store, tenant, thread.as_str()).await?;
-        let told = told.filter(|told| told.turn == ended.turn.id && !told.news.is_empty());
-        let Some(told) = told else { return Ok(None) };
-        let (news, revision) = load::<News>(store, tenant, thread.as_str()).await?;
-        let Some(mut news) = news else {
-            return Ok(None);
-        };
-        news.cards.retain(|card| !told.news.contains(card));
-        change(&news, revision).map(Some)
-    }
-
     /// Makes a card of what the Bot proposes. The error is for the Bot.
     fn fit(&self, proposed: &Proposed, choice: &Choice) -> Result<NewAsk, String> {
         let offered = self.registry.action(&proposed.action);
@@ -493,19 +512,17 @@ impl Ear {
         ended: &Ended<'_>,
         said: Said<'_>,
         text: Option<String>,
-    ) -> Result<(Option<Heard>, Vec<RowChange>), StoreError> {
-        let Followed { store, tenant, .. } = ended.step;
+    ) -> Result<Option<Heard>, StoreError> {
+        let tenant = ended.step.tenant;
         let needs_choice = |asked: &Asked| !asked.deeds.is_empty() || !asked.proposals.is_empty();
         let choice = if said.asked.as_ref().is_ok_and(needs_choice) {
             self.product.choice(tenant, ended.bot.id()).await?
         } else {
             Choice::default()
         };
-        let mut rows = Vec::new();
         let mut unfit = Vec::new();
         let outcome = match said.asked {
             Ok(asked) => {
-                rows.extend(self.has_read(ended).await?);
                 let mut asks: Vec<_> = asked.question.into_iter().collect();
                 for proposed in asked.proposals {
                     match self.fit(&proposed, &choice) {
@@ -523,18 +540,6 @@ impl Ear {
             }
             Err(failure) => Outcome::Failed(failure),
         };
-        if let Some(text) = text {
-            let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
-            let answer = Answer {
-                turn: ended.turn.id.clone(),
-                thread: ended.turn.thread.clone(),
-                ordinal: ended.turn.ordinal,
-                request: context.request.unwrap_or_default(),
-                text,
-                unfit,
-            };
-            rows.push(change(&answer, None)?);
-        }
         let changed = match &said.evidence.memory_change {
             Some(MemoryChange::ReaderAttributed { paths }) => {
                 paths.iter().map(|path| path.as_str().to_owned()).collect()
@@ -549,6 +554,8 @@ impl Ear {
         };
         let heard = Heard::Ended {
             outcome,
+            text,
+            unfit,
             session: said.session,
             used: said.usage.map(usage),
             memory_changed: changed,
@@ -558,8 +565,23 @@ impl Ear {
                 basis: choice.basis,
             },
         };
-        Ok((Some(heard), rows))
+        Ok(Some(heard))
     }
+}
+
+/// The news that this turn has certainly read is no news any more.
+async fn has_read(ended: &Ended<'_>) -> Result<Option<RowChange>, StoreError> {
+    let Followed { store, tenant, .. } = ended.step;
+    let thread = ended.thread.id();
+    let (told, _) = load::<Told>(store, tenant, thread.as_str()).await?;
+    let told = told.filter(|told| told.turn == ended.turn.id && !told.news.is_empty());
+    let Some(told) = told else { return Ok(None) };
+    let (news, revision) = load::<News>(store, tenant, thread.as_str()).await?;
+    let Some(mut news) = news else {
+        return Ok(None);
+    };
+    news.cards.retain(|card| !told.news.contains(card));
+    change(&news, revision).map(Some)
 }
 
 /// What the run was offered.
@@ -651,6 +673,7 @@ pub(super) async fn state(
                 title: thread.title().as_str().into(),
                 status: status(&thread).into(),
                 model: thread.provider().map(Into::into),
+                last: last(store, tenant, &thread).await?,
             });
         }
     }
@@ -661,6 +684,24 @@ pub(super) async fn state(
         threads,
         models: product.choice(tenant, bot).await?.models,
     }))
+}
+
+/// Of each thread that the main one hears of.
+const LAST_BYTES: usize = 400;
+
+async fn last(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    thread: &Thread,
+) -> Result<Option<String>, StoreError> {
+    let Some(last) = thread.last() else {
+        return Ok(None);
+    };
+    if let Ending::Failed { failure } = &last.ending {
+        return Ok(Some(cut(&content::data(failure), LAST_BYTES)));
+    }
+    let (answer, _) = load::<Answer>(store, tenant, last.turn.as_str()).await?;
+    Ok(answer.map(|answer| cut(&answer.text, LAST_BYTES)))
 }
 
 fn status(thread: &Thread) -> &'static str {

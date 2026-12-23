@@ -57,8 +57,9 @@ pub trait Join: Send + Sync {
 /// What else changes with a run, whoever changes it.
 #[async_trait]
 pub trait Follower: Send + Sync {
-    /// Like [`Join::join`], but it cannot refuse. An error writes nothing, and the step can be
-    /// repeated.
+    /// Like [`Join::join`], but it cannot refuse. An error writes nothing, and whoever took the
+    /// step repeats it. So a follower that fails at the same step every time keeps this report,
+    /// wake or revocation from ever being written: it returns an error only for what can pass.
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
 }
 

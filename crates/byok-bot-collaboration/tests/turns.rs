@@ -19,6 +19,7 @@ use byok_host::extensions::{
 };
 use byok_host::http::{Environment, Failure as Internal};
 use byok_kernel::attempt::{self, Command, Report};
+use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, SqliteStore, StoreError, testing};
 use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
@@ -305,6 +306,7 @@ impl Stage {
             registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
             product: Arc::new(Fixed(self.settings.clone())),
+            keep: Keep::DEFAULT,
         })
     }
 
@@ -473,6 +475,8 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
         .await;
 
     let work = stage.offer().await;
+    let answers = stage.host().answers(&tenant(), &main_thread(), 9).await;
+    assert_eq!(answers.unwrap()[0].threads.len(), 1);
     let access = work.offer.terms().home_access;
     assert_eq!(access, Some(HomeAccess::MemoryReader));
     assert!(
@@ -491,6 +495,7 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert_eq!(second.session(), Some("s1"));
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
+    assert!(second.text().contains("\"last\":\"all of it\""));
     assert!(!second.text().contains("Be short."));
 }
 

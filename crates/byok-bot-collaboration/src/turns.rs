@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use byok_host::extensions::{Actions, Registry};
 use byok_host::http::Environment;
 use byok_host::runs::Runs;
+use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::actions::ActionStore;
@@ -37,6 +38,7 @@ use byok_wire::v9::common::ToolsetId;
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const PAGE: u32 = 64;
@@ -45,6 +47,7 @@ const TAKE_MS: u64 = 60 * 1000;
 /// [`Actions`] look for the end of an action themselves when its time is over. That end is worth more
 /// than a card that says that nobody knows.
 const GRACE_MS: u64 = 60 * 1000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long something waits that cannot happen now for a reason that no row tells.
 const LATER_MS: u64 = 60 * 60 * 1000;
 
@@ -134,6 +137,8 @@ pub struct Parts {
     pub registry: Arc<Registry>,
     pub environment: Arc<dyn Environment>,
     pub product: Arc<dyn Product>,
+    /// How long a repeated request gets its first answer.
+    pub keep: Keep,
 }
 
 impl fmt::Debug for Parts {
@@ -149,6 +154,9 @@ pub struct Turns {
     actions: Actions,
     product: Arc<dyn Product>,
     stops: Stops,
+    keep: Keep,
+    /// When this process cleans up again.
+    clean_at: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Turns {
@@ -166,6 +174,7 @@ impl Turns {
             registry,
             environment,
             product,
+            keep,
         } = parts;
         let ear = Ear {
             product: product.clone(),
@@ -187,6 +196,8 @@ impl Turns {
             },
             product,
             stops: Stops::default(),
+            keep,
+            clean_at: Arc::default(),
         }
     }
 
@@ -379,6 +390,7 @@ impl Turns {
             first(self.bots.due(u64::MAX, None, 1).await?),
             effects.first().map(|effect| effect.row.at),
             rooms.first().map(|room| room.row.at),
+            Some(self.clean_at.load(Relaxed)),
         ];
         Ok(times.into_iter().flatten().min())
     }
@@ -399,7 +411,29 @@ impl Turns {
         self.deliver(now, &mut failed).await?;
         self.fill_rooms(now, &mut failed).await?;
         self.wake_threads(now, &mut failed, &mut approved).await?;
+        self.clean(now, &mut failed).await?;
         Ok(Round { failed, approved })
+    }
+
+    async fn clean(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
+        if now < self.clean_at.load(Relaxed) {
+            return Ok(());
+        }
+        let mut last = None;
+        loop {
+            let cleaned = self.bots.clean(self.keep, now, last.as_ref(), PAGE).await?;
+            failed.extend(cleaned.failed.into_iter().map(|(row, error)| Trouble {
+                tenant: row.tenant,
+                what: format!("answer to the request {}", row.key),
+                error: error.into(),
+            }));
+            last = cleaned.next;
+            if last.is_none() {
+                break;
+            }
+        }
+        self.clean_at.store(now.saturating_add(DAY_MS), Relaxed);
+        Ok(())
     }
 
     async fn deliver(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {

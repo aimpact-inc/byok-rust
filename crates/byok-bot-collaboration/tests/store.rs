@@ -61,11 +61,16 @@ struct Script(Arc<Mutex<Option<Heard>>>);
 
 #[async_trait]
 impl Listener for Script {
-    async fn heard(&self, _: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError> {
-        Ok((self.0.lock().unwrap().clone(), Vec::new()))
+    async fn heard(&self, _: Ended<'_>) -> Result<Option<Heard>, StoreError> {
+        Ok(self.0.lock().unwrap().clone())
     }
 
-    async fn made(&self, _: Ended<'_>, _: &[Row]) -> Result<Vec<RowChange>, StoreError> {
+    async fn beside(
+        &self,
+        _: Ended<'_>,
+        _: Option<&Heard>,
+        _: &[Row],
+    ) -> Result<Vec<RowChange>, StoreError> {
         Ok(Vec::new())
     }
 }
@@ -359,6 +364,8 @@ fn result(attempt: &'static str, session: &str, asks: Vec<NewAsk>, deeds: Vec<De
         },
         session: Some(session.into()),
         used: None,
+        text: None,
+        unfit: Vec::new(),
         memory_changed: Vec::new(),
         offered: offered(),
     };

@@ -8,8 +8,10 @@
 //! Every step of a run goes through [`Bots::step`], also a run that no thread asked for: only there
 //! a turn ends together with its run.
 
+mod retention;
 pub(crate) mod rows;
 
+pub use retention::Cleaned;
 pub use rows::{Find, NEWEST_FIRST};
 
 use crate::rules::{
@@ -321,6 +323,7 @@ pub struct Freed {
 /// What a device said about a run that this step ends, as the Host understood it. How the run ended
 /// is the business of the kernel. This adds what the kernel does not know.
 #[derive(Clone, Debug)]
+#[expect(clippy::large_enum_variant, reason = "a step has one")]
 pub enum Heard {
     Ended {
         /// It counts for a run that completed. For one that failed, only a failure counts.
@@ -328,6 +331,10 @@ pub enum Heard {
         session: Option<String>,
         used: Option<Usage>,
         memory_changed: Vec<String>,
+        /// What the agent said to a person.
+        text: Option<String>,
+        /// Requests that the Host cannot even give to the rules, and why, for the Bot.
+        unfit: Vec<String>,
         offered: Offered,
     },
     /// The device declined because it does not have the session any more. The turn runs again, with
@@ -354,13 +361,17 @@ pub struct Ended<'a> {
 /// Understands what the device said at the end of a run.
 #[async_trait]
 pub trait Listener: Send + Sync {
-    /// Reads and changes nothing. `None` when the device said nothing. The rows are written in the
-    /// commit of the step.
-    async fn heard(&self, ended: Ended<'_>) -> Result<(Option<Heard>, Vec<RowChange>), StoreError>;
+    /// Reads and changes nothing. `None` when the device said nothing.
+    async fn heard(&self, ended: Ended<'_>) -> Result<Option<Heard>, StoreError>;
 
-    /// Rows for the same commit, after the turn has ended with these rows. Like the other one, it
-    /// can be called again for the same step, and an error stops the step.
-    async fn made(&self, ended: Ended<'_>, rows: &[Row]) -> Result<Vec<RowChange>, StoreError>;
+    /// More rows for the commit of the step, after the rules ended the turn with `made`. Like the
+    /// other one, it can be called again for the same step, and an error stops the step.
+    async fn beside(
+        &self,
+        ended: Ended<'_>,
+        heard: Option<&Heard>,
+        made: &[Row],
+    ) -> Result<Vec<RowChange>, StoreError>;
 }
 
 /// What the Host lets a Bot do by itself with the result of a run. See [`Reach`].
@@ -1514,8 +1525,7 @@ impl Follow<'_> {
             turn: &turn,
             conclusion,
         };
-        let (heard, said) = self.listener.heard(ended).await?;
-        rows.add(said);
+        let heard = self.listener.heard(ended).await?;
         let heard = heard.as_ref();
         let report = report(conclusion, heard, running);
         let rules = asked(rows, &report, &work.owner, bot.id()).await?;
@@ -1558,7 +1568,7 @@ impl Follow<'_> {
         if let Decision::Commit { rows: made, .. } = &decision
             && made.iter().any(|row| matches!(row, Row::TurnEnd(_)))
         {
-            rows.add(self.listener.made(ended, made).await?);
+            rows.add(self.listener.beside(ended, heard, made).await?);
         }
         finish(rows, heard, &thread, &work.owner, decision, now)
     }
@@ -1723,6 +1733,8 @@ fn report(conclusion: &Conclusion, heard: Option<&Heard>, running: &Running) -> 
             session: of,
             used: usage,
             memory_changed: files,
+            text: _,
+            unfit: _,
             offered: _,
         }) => (said, session, used, memory_changed) = (Some(outcome), of, usage, files),
         None => {}

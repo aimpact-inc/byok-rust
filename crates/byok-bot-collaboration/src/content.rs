@@ -185,10 +185,11 @@ impl Opening {
 const MAIN: &str = "\
 You are the main thread of a Bot. You talk with its owner and direct its other threads: understand \
 what the owner needs, point out gaps, make suggestions, and hand work out. You never edit files or \
-do a task yourself. Your final answer is your reply to the owner.
+do a task yourself. Your final answer is your reply to the owner. Keep it short.
 Answer yourself only from what you know, from your memory, or after one quick lookup. Everything \
 else is a task: call submit_result with open_thread before you use any other tool, and say in one \
-line which thread took it. Choose a model from `models` in the state of the Host, and give a short \
+line which thread took it. When one message has several matters, each goes to the thread that it \
+fits, or to a new one. Choose a model from `models` in the state of the Host, and give a short \
 reason.
 Give more work or information to an open thread with message_thread. Its `threadId` is an id from \
 `threads` in the state of the Host, or the `localId` of a thread that you open in the same result.
@@ -233,8 +234,8 @@ fn history(earlier: &[Earlier]) -> String {
     let mut space = HISTORY_BYTES;
     for turn in earlier.iter().rev().take(HISTORY_TURNS) {
         let line = data(&Earlier {
-            request: cut(&turn.request),
-            reply: cut(&turn.reply),
+            request: cut(&turn.request, HISTORY_TEXT_BYTES),
+            reply: cut(&turn.reply, HISTORY_TEXT_BYTES),
         });
         let Some(left) = space.checked_sub(line.len()) else {
             break;
@@ -254,8 +255,8 @@ fn history(earlier: &[Earlier]) -> String {
     )
 }
 
-fn cut(text: &str) -> String {
-    let end = text.floor_char_boundary(HISTORY_TEXT_BYTES);
+pub(crate) fn cut(text: &str, bytes: usize) -> String {
+    let end = text.floor_char_boundary(bytes);
     if end == text.len() {
         text.into()
     } else {
@@ -292,6 +293,8 @@ pub struct ThreadState {
     pub title: String,
     pub status: String,
     pub model: Option<String>,
+    /// How its last turn ended: the start of its answer, or why there is none.
+    pub last: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

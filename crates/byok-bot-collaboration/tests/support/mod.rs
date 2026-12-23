@@ -2,11 +2,15 @@
 #![allow(dead_code)] // Each test binary uses its own part.
 
 use async_trait::async_trait;
+use byok_bot_collaboration::store::Bots;
+use byok_host::runs::Runs;
 use byok_kernel::TenantId;
+use byok_store::SqliteStore;
 use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked};
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::json;
+use std::sync::Arc;
 
 pub fn offer(instruction: &str, model: &str, policy: &str) -> Offer {
     let limit = json!(1024);
@@ -37,6 +41,11 @@ pub fn offer(instruction: &str, model: &str, policy: &str) -> Offer {
         panic!()
     };
     *offer
+}
+
+/// A Bot whose runs end without a word to it.
+pub fn bots(store: Arc<SqliteStore>) -> Bots {
+    Bots::new(Runs::alone(store, Arc::new(NoBlobs)))
 }
 
 /// No offer of these tests names a blob.
