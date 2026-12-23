@@ -3,10 +3,14 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod stage;
+
 use async_trait::async_trait;
 use byok_device::executions::{
     Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
 };
+use byok_device::home::DeviceRoot;
+use byok_device::restart::RestartNeeded;
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
 use byok_kernel::{AgentId, AttemptId};
@@ -163,13 +167,11 @@ impl Workspaces for Seams {
         })
     }
 
-    async fn end_orphans(&self) -> Result<(), StillRunning> {
-        self.0.prove()
-    }
-
     async fn release(&self, _offer: &Offer) {
         self.0.note("released");
     }
+
+    fn expect_release(&self, _attempt: &AttemptId, _soon: bool) {}
 }
 
 #[async_trait]
@@ -256,6 +258,7 @@ struct Device {
     script: Arc<Script>,
     executions: Executions,
     outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    restart: watch::Receiver<Vec<RestartNeeded>>,
     _directory: tempfile::TempDir,
 }
 
@@ -263,7 +266,10 @@ impl Device {
     /// Opens a device whose earlier start has stored `state`.
     async fn open(state: Option<Execution>, plan: Plan) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let journal = SqliteJournal::open(&directory.path().join("journal")).unwrap();
+        let root = stage::real(directory.path());
+        let homes = DeviceRoot::open(&root).unwrap().recover().await;
+        let restart = homes.restart_needed();
+        let journal = SqliteJournal::open(&root.join("journal")).unwrap();
         if let Some(execution) = state {
             let entry = Entry {
                 execution,
@@ -283,11 +289,12 @@ impl Device {
             outgoing: sender,
         });
         let seams = Arc::new(Seams(script.clone(), descriptor()));
-        let executions = Executions::open(Arc::new(journal), seams.clone(), seams).await;
+        let executions = Executions::open(homes, Arc::new(journal), seams.clone(), seams).await;
         Self {
             script,
             executions: executions.unwrap(),
             outgoing,
+            restart,
             _directory: directory,
         }
     }
@@ -351,10 +358,18 @@ impl Device {
     }
 }
 
-async fn next_trouble(trouble: &mut watch::Receiver<String>) -> String {
-    let changed = timeout(Duration::from_secs(60), trouble.changed()).await;
-    changed.expect("no trouble").unwrap();
-    trouble.borrow_and_update().clone()
+/// Why the one execution stays as it is.
+async fn stuck(restart: &mut watch::Receiver<Vec<RestartNeeded>>) -> String {
+    let needed = timeout(
+        Duration::from_secs(60),
+        restart.wait_for(|needed| !needed.is_empty()),
+    );
+    let needed = needed.await.expect("no restart is needed").unwrap();
+    let [RestartNeeded::ExecutionStuck { attempt, reason }] = &needed[..] else {
+        panic!("{needed:?}")
+    };
+    assert_eq!(attempt, &self::attempt());
+    reason.clone()
 }
 
 /// The state of an execution whose worker runs.
@@ -530,32 +545,16 @@ async fn a_worker_that_does_not_close_keeps_its_workspace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_orphan_that_does_not_end_keeps_its_workspace() {
-    let plan = Plan {
-        unproven: 3,
-        ..Plan::default()
-    };
-    let device = Device::open(Some(running()), plan).await;
-    device.script.until("released").await;
-    // An interruption does not say that the work has stopped.
-    let unproven = ["interrupted", "unproven", "unproven", "unproven"];
-    let ended = ["proven", "released"];
-    assert_eq!(device.script.log(), [&unproven[..], &ended[..]].concat());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     let plan = Plan {
         start_unproven: true,
         ..Plan::default()
     };
     let mut device = Device::open(None, plan).await;
-    let mut trouble = device.executions.trouble();
     device.claim().await;
-    for _ in 0..3 {
-        let trouble = next_trouble(&mut trouble).await;
-        assert_eq!(trouble, StillRunning("scripted".into()).to_string());
-    }
+    let reason = stuck(&mut device.restart).await;
+    assert_eq!(reason, StillRunning("scripted".into()).to_string());
+    sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
 }
 
@@ -567,7 +566,6 @@ async fn a_panic_is_reported_and_releases_nothing() {
             ..Plan::default()
         };
         let mut device = Device::open(None, plan).await;
-        let mut trouble = device.executions.trouble();
         let offered = device.executions.offer(offer(), String::new()).await;
         offered.unwrap();
         if call != "admit" {
@@ -579,8 +577,7 @@ async fn a_panic_is_reported_and_releases_nothing() {
             let cancelled = device.executions.cancel(&attempt()).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
-        let reported = next_trouble(&mut trouble).await;
-        assert!(reported.contains("attempt-1"), "{call}: {reported}");
+        let reported = stuck(&mut device.restart).await;
         assert!(reported.contains("panicked"), "{call}: {reported}");
         if call == "start" {
             device.executions.cancel(&attempt()).await.unwrap();

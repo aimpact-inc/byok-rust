@@ -2,4 +2,6 @@
 
 pub mod executions;
 pub mod home;
+pub mod restart;
 pub mod worker;
+pub mod workspaces;

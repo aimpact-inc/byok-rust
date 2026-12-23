@@ -7,6 +7,8 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
+use crate::home::Homes;
+use crate::restart::RestartNeeded;
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, decide,
@@ -28,22 +30,23 @@ use tokio::time::sleep;
 /// The pause before a failed write or stop is repeated.
 const AGAIN: Duration = Duration::from_millis(500);
 
-/// Decides what runs here, and holds the workspaces.
+/// Decides what runs here, and holds the workspaces. A device uses
+/// [`AgentWorkspaces`](crate::workspaces::AgentWorkspaces).
 #[async_trait]
 pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
-    /// same offer can come again.
-    ///
-    /// An earlier start can have left workers behind, and its locks died with it. So this must not
-    /// succeed before [`Workspaces::end_orphans`] has succeeded once in this start.
+    /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
 
-    /// Proves that no process is left of the workers that an earlier start of this device had.
-    async fn end_orphans(&self) -> Result<(), StillRunning>;
-
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
-    /// restart.
+    /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
+    /// at once, and again after an `Ok`.
     async fn release(&self, offer: &Offer);
+
+    /// `true` once the report of an execution is fixed, before it is sent: the Host may offer the
+    /// next work for the same workspace as soon as it has the report. `false` when the worker did
+    /// not end at the first try, so that nobody waits for it.
+    fn expect_release(&self, attempt: &AttemptId, soon: bool);
 }
 
 /// What admission decided to run.
@@ -155,16 +158,17 @@ impl Executions {
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
     /// recovered when one of them cannot be read.
     ///
-    /// The caller makes sure that no other process uses the journal. It also opens no second
-    /// `Executions` in this process while a worker of the first one may live: the second would take
-    /// that worker for an orphan.
+    /// `homes` proves that no worker of these executions is left, and that no other device uses the
+    /// journal, which belongs to the same root.
     pub async fn open(
+        homes: Homes,
         journal: Arc<dyn Journal>,
         workspaces: Arc<dyn Workspaces>,
         outbox: Arc<dyn Outbox>,
     ) -> Result<Self, StoreError> {
         let stored = journal.executions().await?;
         let shared = Arc::new(Shared {
+            homes,
             journal,
             workspaces,
             outbox,
@@ -177,11 +181,8 @@ impl Executions {
         Ok(Self(shared))
     }
 
-    /// The latest reason why a write or a stop has to be repeated, or a panic. Every failure is a
-    /// change.
-    ///
-    /// An execution with a panic stays as it is until the device restarts: what the panic cut off is
-    /// not tried again, and nothing is acknowledged or released in its place.
+    /// The latest reason why a write or a stop has to be repeated. Every failure is a change. What
+    /// is not tried again is in [`Homes::restart_needed`].
     pub fn trouble(&self) -> watch::Receiver<String> {
         self.0.trouble.subscribe()
     }
@@ -291,6 +292,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct Shared {
+    /// Keeps the lock of the device for as long as a worker may live.
+    homes: Homes,
     journal: Arc<dyn Journal>,
     workspaces: Arc<dyn Workspaces>,
     outbox: Arc<dyn Outbox>,
@@ -341,14 +344,22 @@ impl At {
         self.shared.give(&self.attempt, given);
     }
 
+    /// The execution stays as it is until the device restarts. Nothing is tried again, acknowledged
+    /// or released in its place.
+    fn stuck(&self, reason: String) {
+        self.shared.workspaces.expect_release(&self.attempt, false);
+        let attempt = self.attempt.clone();
+        let cause = RestartNeeded::ExecutionStuck { attempt, reason };
+        self.shared.homes.restart().need(cause);
+    }
+
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
     fn spawn(&self, part: impl Future<Output = ()> + Send + 'static) {
         let part = tokio::spawn(part);
         let at = self.clone();
         tokio::spawn(async move {
             if let Err(error) = part.await {
-                let trouble = format!("execution {}: {error}", at.attempt);
-                at.shared.trouble.send_replace(trouble);
+                at.stuck(error.to_string());
             }
         });
     }
@@ -484,6 +495,7 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
+                    shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &self.worker {
                         worker.tools.revoke();
                     }
@@ -666,28 +678,26 @@ async fn run_worker(
     });
 }
 
-/// Without a worker of this process, only an earlier start of the device can have left one.
+/// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
 async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) {
-    let stopped = match started {
-        None => at.shared.workspaces.end_orphans().await,
+    if let Some(mut started) = started {
         // Whoever drops a start gets no proof, so this waits for it.
-        Some(mut started) => {
-            let started = started.wait_for(Option::is_some).await;
-            match started.ok().and_then(|started| started.clone()) {
-                Some(Started::Open(control, _)) => control.close().await,
-                Some(Started::Nothing) => Ok(()),
-                Some(Started::Unproven(error)) => Err(error),
-                None => Err(StillRunning("the start broke off".into())),
+        let started = started.wait_for(Option::is_some).await;
+        match started.ok().and_then(|started| started.clone()) {
+            Some(Started::Open(control, _)) => {
+                if let Err(error) = control.close().await {
+                    at.shared.workspaces.expect_release(&at.attempt, false);
+                    at.shared.again(error).await;
+                    return at.give(Input::StopFailed.into());
+                }
             }
-        }
-    };
-    match stopped {
-        Ok(()) => at.give(Input::WorkerStopped.into()),
-        Err(error) => {
-            at.shared.again(error).await;
-            at.give(Input::StopFailed.into());
+            Some(Started::Nothing) => {}
+            Some(Started::Unproven(error)) => return at.stuck(error.to_string()),
+            // The start panicked, which was reported then.
+            None => return,
         }
     }
+    at.give(Input::WorkerStopped.into());
 }
 
 /// Hands one steer after the other to the runtime, until the worker is gone.

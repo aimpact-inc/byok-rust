@@ -4,6 +4,7 @@
 //! pipes. Four tasks serve a session: one writes frames, one reads them, one makes room for events
 //! and one drains stderr.
 
+use crate::restart::{Restart, RestartNeeded};
 use async_trait::async_trait;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Call, Hello, PipeError, Refusal, ToDevice, ToWorker};
@@ -44,19 +45,34 @@ pub struct Workers {
     program: PathBuf,
     records: PathBuf,
     trees: Arc<ProcessTrees>,
+    restart: Restart,
 }
 
 impl Workers {
+    pub(crate) fn new(
+        program: PathBuf,
+        records: PathBuf,
+        trees: Arc<ProcessTrees>,
+        restart: Restart,
+    ) -> Self {
+        Self {
+            program,
+            records,
+            trees,
+            restart,
+        }
+    }
+
+    /// Workers without a device, for the test of a driver. A device takes
+    /// [`Homes::workers`](crate::home::Homes::workers): nothing ends what these leave behind when
+    /// this process is killed.
+    ///
     /// `program` is absolute. `records` is the directory of [`ProcessTrees::open`], which every
-    /// worker gets too. Nothing else may be in it. This does not end what an earlier start left
-    /// behind: the device must call [`ProcessTrees::end_orphans`] before it uses a workspace again.
+    /// worker gets too. Nothing else may be in it.
     pub fn open(program: PathBuf, records: &Path) -> io::Result<Self> {
         let records = std::path::absolute(records)?;
-        Ok(Self {
-            program,
-            trees: Arc::new(ProcessTrees::open(&records)?),
-            records,
-        })
+        let trees = Arc::new(ProcessTrees::open(&records)?);
+        Ok(Self::new(program, records, trees, Restart::default()))
     }
 
     /// Asks a worker what it can run. `env` is its complete environment, as [`Launch::env`] is for
@@ -93,7 +109,10 @@ impl Workers {
             .await
             .map_err(failed)?
             .map_err(failed)?;
-        let tree = Tree(Some(Arc::new(Mutex::new(tree))));
+        let tree = Tree {
+            owned: Some(Arc::new(Mutex::new(tree))),
+            restart: self.restart.clone(),
+        };
         match streams(pipes) {
             Ok((stdin, stdout)) => Ok(Worker {
                 tree,
@@ -118,11 +137,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The process tree of a worker. Its calls block, so they run on threads that may.
 #[derive(Debug)]
-struct Tree(Option<Arc<Mutex<OwnedTree>>>);
+struct Tree {
+    owned: Option<Arc<Mutex<OwnedTree>>>,
+    restart: Restart,
+}
 
 impl Tree {
     async fn end(&self) -> Result<(), StillRunning> {
-        let Some(tree) = self.0.clone() else {
+        let Some(tree) = self.owned.clone() else {
             unreachable!("only drop takes the tree")
         };
         match spawn_blocking(move || lock(&tree).end(END_WITHIN)).await {
@@ -133,11 +155,28 @@ impl Tree {
     }
 }
 
+/// Nobody waits for the end of a tree that was not proven ended before, so a failure goes to whoever
+/// watches the device.
 impl Drop for Tree {
     fn drop(&mut self) {
-        let tree = self.0.take();
-        // Without a thread the closure is dropped here, and the tree with it.
-        let _ = std::thread::Builder::new().spawn(move || drop(tree));
+        let Some(tree) = self.owned.take() else {
+            return;
+        };
+        let restart = self.restart.clone();
+        let lost = move |error: String| {
+            restart.need(RestartNeeded::WorkerLost(StillRunning(error)));
+        };
+        let ending = {
+            let lost = lost.clone();
+            move || {
+                if let Err(error) = lock(&tree).end(END_WITHIN) {
+                    lost(error.to_string());
+                }
+            }
+        };
+        if let Err(error) = std::thread::Builder::new().spawn(ending) {
+            lost(error.to_string());
+        }
     }
 }
 

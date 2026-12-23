@@ -11,7 +11,7 @@ use byok_runtime::{Descriptor, Launch, Runtime};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const STAGE: &str = "SCRIPTED_STAGE";
@@ -27,6 +27,16 @@ pub const PROMPTS: Prompts = Prompts {
     short: "hello",
     endless: "endless",
 };
+
+/// A device root must not be reached through a link, and macOS puts the temporary directory behind
+/// one.
+pub fn real(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        path.to_owned()
+    } else {
+        path.canonicalize().unwrap()
+    }
+}
 
 pub struct Stage(pub PathBuf);
 
@@ -110,18 +120,35 @@ impl Stage {
         assert!(self.is_dead("agent"), "the agent still runs");
     }
 
+    pub fn pid(&self, actor: &str) -> String {
+        fs::read_to_string(self.path(&format!("{actor}.pid"))).unwrap()
+    }
+
     /// Kills the worker. The agent stays, because nobody tells it.
     pub fn kill_worker(&self) {
-        let pid = fs::read_to_string(self.path("worker.pid")).unwrap();
-        let status = if cfg!(windows) {
-            let mut command = std::process::Command::new("taskkill");
-            command.args(["/F", "/PID", &pid]).status()
-        } else {
-            let mut command = std::process::Command::new("kill");
-            command.args(["-9", &pid]).status()
-        };
-        assert!(status.unwrap().success());
+        kill(&self.pid("worker"));
     }
+}
+
+pub fn kill(pid: &str) {
+    if cfg!(windows) {
+        run("taskkill", &["/F", "/PID", pid]);
+    } else {
+        run("kill", &["-9", pid]);
+    }
+}
+
+/// A frozen process does nothing about the death of others. Windows needs no such help: the kernel
+/// kills a worker together with its device.
+pub fn freeze(pid: &str) {
+    if !cfg!(windows) {
+        run("kill", &["-STOP", pid]);
+    }
+}
+
+fn run(program: &str, args: &[&str]) {
+    let status = std::process::Command::new(program).args(args).status();
+    assert!(status.unwrap().success());
 }
 
 pub fn descriptor() -> Descriptor {
