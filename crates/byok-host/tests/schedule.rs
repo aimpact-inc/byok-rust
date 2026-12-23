@@ -32,6 +32,8 @@ const TIMES: &[(&str, &str, &str)] = &[
     (r#"{"minute":0,"hour":9,"daysOfWeek":["sun"],"tz":"UTC"}"#, "2026-10-18T10:00:00Z", "2026-10-25T09:00:00Z"),
     (r#"{"minute":0,"hour":9,"daysOfWeek":["mon","wed","fri"],"tz":"UTC"}"#, "2026-10-20T10:00:00Z", "2026-10-21T09:00:00Z"),
     (r#"{"minute":0,"hour":9,"daysOfWeek":["mon","tue","wed","thu","fri"],"tz":"Asia/Shanghai"}"#, "2026-10-17T10:00:00Z", "2026-10-19T01:00:00Z"),
+    // Not of TS: the day before has no time in milliseconds since 1970.
+    (r#"{"minute":0,"hour":9,"tz":"UTC"}"#, "1970-01-01T00:00:00Z", "1970-01-01T09:00:00Z"),
 ];
 
 #[test]

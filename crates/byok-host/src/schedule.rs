@@ -131,7 +131,10 @@ impl Schedule {
             }
             let wanted = date.at(self.fields.hour, self.fields.minute, 0, 0);
             let found = self.zone.to_timestamp(wanted).ok()?;
-            let found_at = u64::try_from(found.as_millisecond()).ok()?;
+            // The day before the first of 1970 has no time here.
+            let Ok(found_at) = u64::try_from(found.as_millisecond()) else {
+                continue;
+            };
             if found_at <= now {
                 continue;
             }
