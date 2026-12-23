@@ -387,6 +387,7 @@ impl Workspaces for World {
             host_approves: prompt == TOOL,
             time_limit: None,
             result: None,
+            tools: None,
         })
     }
 
