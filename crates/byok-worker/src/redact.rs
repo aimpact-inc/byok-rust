@@ -6,11 +6,12 @@
 //! that all of them pass.
 
 use byok_runtime::{Event, FailureClass, McpServer, ProviderKey, ToolText, TurnEnd};
+use zeroize::Zeroizing;
 
 const REDACTED: &str = "[redacted]";
 
 pub(crate) struct Redactor {
-    secrets: Vec<String>,
+    secrets: Vec<Zeroizing<String>>,
     /// The end of the text so far, when a secret may go on in the next piece.
     held: String,
 }
@@ -27,14 +28,14 @@ impl Redactor {
         let secrets = key.map(ProviderKey::expose).into_iter().chain(addresses);
         let secrets = secrets.filter(|secret| !secret.is_empty());
         Self {
-            secrets: secrets.map(Into::into).collect(),
+            secrets: secrets.map(str::to_owned).map(Zeroizing::new).collect(),
             held: String::new(),
         }
     }
 
     pub(crate) fn text(&self, text: String) -> String {
         let secrets = self.secrets.iter();
-        secrets.fold(text, |text, secret| text.replace(secret, REDACTED))
+        secrets.fold(text, |text, secret| text.replace(secret.as_str(), REDACTED))
     }
 
     fn tool_text(&self, text: ToolText) -> ToolText {
