@@ -37,7 +37,7 @@ const EVENTS: usize = 64 * 1024;
 const RETAINED_BYTES: usize = 1024 * 1024;
 /// Shorter than the device waits before it ends the process tree.
 const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
-/// Between two tries to reach a turn that the agent has not begun or already ended.
+/// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
 /// The drivers of this program.
@@ -328,8 +328,10 @@ impl Control for CliControl {
 
     async fn steer(&self, text: String) -> Result<(), ControlError> {
         let input = oar::new_id();
+        let mut prompt = None;
         loop {
-            self.turns.active(Some(&input)).await?;
+            let running = self.turns.active(prompt, Some(&input)).await?;
+            prompt = Some(running.prompt);
             let steer = Input::new(text.clone()).id(&input);
             let Err(refusal) = accepted(self.session.steer(steer).await) else {
                 return Ok(());
@@ -343,16 +345,25 @@ impl Control for CliControl {
         }
     }
 
+    /// Goes on until the prompt ends, because the agent can still have a steer to answer after the
+    /// turn that it stops.
     async fn interrupt(&self) -> Result<(), ControlError> {
+        let mut running = self.turns.active(None, None).await?;
+        let mut stopped = false;
         loop {
-            self.turns.active(None).await?;
-            let Err(refusal) = accepted(self.session.abort().await) else {
-                return Ok(());
-            };
-            if is_closed(refusal.code) {
-                return Err(ControlError::Closed);
+            match accepted(self.session.abort().await) {
+                Ok(()) => {
+                    stopped = true;
+                    self.turns.ended(running).await;
+                }
+                // The agent has not begun the turn, or has just ended it.
+                Err(_) => tokio::time::sleep(RETRY_EVERY).await,
             }
-            tokio::time::sleep(RETRY_EVERY).await;
+            running = match self.turns.active(Some(running.prompt), None).await {
+                Ok(running) => running,
+                Err(_) if stopped => return Ok(()),
+                Err(error) => return Err(error),
+            };
         }
     }
 

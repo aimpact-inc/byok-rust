@@ -163,18 +163,16 @@ fn next(body: &Value) -> Next {
 }
 
 fn parts(content: &Value) -> Vec<Value> {
-    match content {
-        Value::Array(parts) => parts.clone(),
-        other => vec![other.clone()],
-    }
+    let parts = content.as_array();
+    parts.map_or_else(|| vec![content.clone()], Clone::clone)
 }
 
 fn text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts.iter().map(text).collect(),
-        other => other["text"].as_str().unwrap_or_default().into(),
+    if let Some(parts) = content.as_array() {
+        return parts.iter().map(text).collect();
     }
+    let text = content.as_str().or(content["text"].as_str());
+    text.unwrap_or_default().into()
 }
 
 fn orders(text: &str) -> Vec<String> {
@@ -275,7 +273,10 @@ fn host_tool(body: &Value) -> ToolCall {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
         full.starts_with("mcp__host") && full.ends_with("ask")
     };
-    let found = tools.iter().find(of_host);
+    // An agent can name a tool in the conversation first and describe it later.
+    let named = (None, "mcp__host__ask".to_owned());
+    let is_named = body["messages"].to_string().contains(&named.1);
+    let found = tools.iter().find(of_host).or(is_named.then_some(&named));
     let (namespace, name) = found.unwrap_or_else(|| panic!("no tool of the host in {tools:?}"));
     ToolCall {
         name: name.clone(),

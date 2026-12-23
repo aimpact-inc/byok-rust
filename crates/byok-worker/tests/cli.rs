@@ -4,8 +4,10 @@
 //! `BYOK_TEST_CODEX` and `BYOK_TEST_CLAUDE` are the absolute paths of the programs:
 //!
 //! ```text
-//! cargo test --package byok-worker --test cli -- --ignored
+//! cargo test --package byok-worker --test cli -- --ignored --test-threads=1
 //! ```
+//!
+//! One at a time, because on Linux one device cannot always tell whose tree an orphan is from.
 
 #![allow(clippy::unwrap_used)]
 
@@ -39,6 +41,9 @@ const LONG: Duration = Duration::from_secs(120);
 struct Agent {
     id: &'static str,
     variable: &'static str,
+    /// An argument that tells its process from the others.
+    #[cfg_attr(windows, allow(dead_code))]
+    argument: &'static str,
     /// Writes the configuration of the user, and adds to the environment what is part of it.
     configure: fn(&Rig, &mut Launch),
 }
@@ -46,6 +51,7 @@ struct Agent {
 const CODEX: Agent = Agent {
     id: "codex",
     variable: "BYOK_TEST_CODEX",
+    argument: "app-server",
     configure: |rig, launch| {
         let home = rig.stage.path("home/.codex");
         fs::create_dir_all(&home).unwrap();
@@ -78,6 +84,7 @@ stream_max_retries = 0
 const CLAUDE: Agent = Agent {
     id: "claude",
     variable: "BYOK_TEST_CLAUDE",
+    argument: "--replay-user-messages",
     configure: |rig, launch| {
         // With a directory of its own it also uses its own entry in the keychain of the system.
         let home = rig.stage.path("home/.claude");
@@ -110,8 +117,13 @@ struct Rig {
 impl Rig {
     fn new(agent: &'static Agent) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        // macOS has a link in the path of its temporary directory.
-        let stage = Stage(directory.path().canonicalize().unwrap());
+        // macOS has a link in the path of its temporary directory. Windows would add a prefix that
+        // its own programs do not take.
+        let stage = Stage(if cfg!(unix) {
+            directory.path().canonicalize().unwrap()
+        } else {
+            directory.path().to_owned()
+        });
         let rig = Self {
             agent,
             stage,
@@ -129,7 +141,14 @@ impl Rig {
             launch.env.insert(name.into(), home.clone().into());
         }
         // Where the programs of the system are.
-        for name in ["PATH", "SystemRoot", "SystemDrive", "ComSpec", "PATHEXT"] {
+        for name in [
+            "PATH",
+            "PATHEXT",
+            "ComSpec",
+            "SystemRoot",
+            "SystemDrive",
+            "ProgramFiles",
+        ] {
             launch
                 .env
                 .extend(std::env::var_os(name).map(|value| (name.into(), value)));
@@ -209,14 +228,10 @@ mod processes {
             found[0].clone()
         }
 
-        /// The process of the agent, and not the guardian that `oar` puts next to it.
         pub fn agent_process(&self) -> String {
             let children = lines(Command::new("pgrep").args(["-P", &self.worker()]));
-            let guards = |pid: &String| args_and_env(pid).contains("oar-guardian");
-            let mut found = children.into_iter().filter(|pid| !guards(pid));
-            let agent = found.next().unwrap();
-            assert_eq!(found.next(), None);
-            agent
+            let is_agent = |pid: &String| args_and_env(pid).contains(self.agent.argument);
+            children.into_iter().find(is_agent).unwrap()
         }
     }
 
@@ -249,11 +264,13 @@ async fn turn(events: &mut Receiver<Event>) -> (Vec<Event>, TurnEnd) {
 }
 
 fn text(events: &[Event]) -> String {
-    let delta = |event: &Event| match event {
-        Event::Text { delta } => delta.clone(),
-        _ => String::new(),
-    };
-    events.iter().map(delta).collect()
+    let mut text = String::new();
+    for event in events {
+        if let Event::Text { delta } = event {
+            text.push_str(delta);
+        }
+    }
+    text
 }
 
 async fn ask(session: &mut Session, prompt: &str) -> (Vec<Event>, TurnEnd) {
@@ -318,9 +335,12 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     let mut session = rig.open(launch).await.unwrap();
     let (events, end) = ask(&mut session, "[[ask]]").await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    let started = events.iter().find_map(|event| match event {
-        Event::ToolStarted { call, name } => Some((call, name.as_str())),
-        _ => None,
+    let started = events.iter().find_map(|event| {
+        if let Event::ToolStarted { call, name } = event {
+            Some((call, name.as_str()))
+        } else {
+            None
+        }
     });
     let (call, name) = started.unwrap();
     assert_eq!(name, "mcp__host__ask");

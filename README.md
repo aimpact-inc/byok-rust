@@ -36,7 +36,7 @@ cargo xtask arch
 
 ```bash
 BYOK_TEST_CODEX=/path/to/codex BYOK_TEST_CLAUDE=/path/to/claude \
-  cargo test --package byok-worker --test cli -- --ignored
+  cargo test --package byok-worker --test cli -- --ignored --test-threads=1
 ```
 
 `cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，并确认纯 crate 能编译到 WASM。

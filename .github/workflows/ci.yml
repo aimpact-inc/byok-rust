@@ -76,4 +76,4 @@ jobs:
           fi
           echo "BYOK_TEST_CODEX=$codex" >> "$GITHUB_ENV"
           echo "BYOK_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
-      - run: cargo test --package byok-worker --test cli --locked -- --ignored
+      - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
