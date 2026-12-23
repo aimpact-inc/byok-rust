@@ -34,8 +34,9 @@ type Read = (...args: any[]) => Case | false;
 const plain: Read = (...args) => ({ args });
 const onRoot: Read = (state, root, ...args) => ({ state, root, args: { root, rest: args } });
 const onThread: Read = (state, thread, ...args) => ({ state, thread, args: { thread, rest: args } });
+const ONLY_ASKS = process.env.ONLY_ASKS !== undefined;
 /** The owner commands that have a rule in the crate. */
-const KINDS = new Set(['input', 'cancel_turn', 'rename_thread', 'close_thread', 'reopen_thread', 'mark_thread_viewed', 'review_thread', 'open_thread',
+const KINDS = new Set([...(ONLY_ASKS ? [] : ['input', 'cancel_turn', 'rename_thread', 'close_thread', 'reopen_thread', 'mark_thread_viewed', 'review_thread', 'open_thread']),
   'answer', 'decide', 'cancel_card']);
 /** The thread of the question or the card that an owner command names. */
 const askedIn = (state: any, command: any) => {
@@ -117,6 +118,7 @@ const rows = ({ state, thread, root, open, card }: Case) => {
 const ended = (state: any, turn: any) => state.turns[turn.id]?.conclusion !== undefined;
 
 for (const [name, functions] of Object.entries(WATCHED)) {
+  if (ONLY_ASKS && !['cards', 'questions', 'outcome', 'commands'].includes(name)) continue;
   const path = join(rules, `${name}.ts`);
   const module = { ...await import(path) };
   for (const [key, read] of Object.entries(functions)) {

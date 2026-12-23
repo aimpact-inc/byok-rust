@@ -241,7 +241,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
             json!({ "state": "open", "queue": queue, "asks": asks(state, id), "session": slot,
                 "shelf": null })
         }
-        at => json!({ "state": "closed", "at": at }),
+        at => json!({ "state": "closed", "at": at.as_u64().unwrap_or(0) }),
     };
     let origin = match text(&row["origin"]) {
         "bot" => json!({ "kind": "bot", "opened_in": "parent" }),
@@ -871,7 +871,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     {
         return Err("too many images in one message");
     }
-    if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
+    if ["user", "routine", "answer"].contains(&text(&turn["source"])) && turn["root"] != id {
         return Err("a turn charged to another root");
     }
     let row = thread(state, thread_id, &Value::Null);
@@ -1393,13 +1393,20 @@ fn command(case: &Value) -> Result<(String, String), &'static str> {
 
 // Cards.
 
+fn text_or(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
 /// Where a card of TS stands.
 fn say(card: &Value) -> String {
     let (error, result) = (&card["error"], &card["result"]);
     match text(&card["state"]) {
         "confirmed" if !card["runEnd"].is_null() => format!("unknown: {}", text(&card["runEnd"])),
-        "confirmed" if error == "Cancelled by the owner before the connector started" => {
+        "confirmed" if text_or(error) == "Cancelled by the owner before the connector started" => {
             "not run: cancelled".into()
+        }
+        "confirmed" if text_or(error).starts_with("The Host no longer offers") => {
+            "not run: not_offered".into()
         }
         "confirmed" if !error.is_null() => format!("failed: {}", text(error)),
         "confirmed" if !result.is_null() => format!("done: {result}"),
@@ -1614,6 +1621,13 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
             assert_eq!(args[0], "restart");
             let report = ActionReport::HostRestarted;
             asked.ask(OnCard::End { report }, 0)
+        }
+        "settleCardCall" if card["run"].is_null() => {
+            let step = OnCard::Start {
+                bot: &active,
+                offer: None,
+            };
+            asked.ask(step, 0)
         }
         "settleCardCall" => {
             let report = report(after);
@@ -1904,9 +1918,7 @@ fn ask(case: &Value) -> (String, String) {
     let mut ts: Vec<String> = Vec::new();
     ts.extend(new("questions").map(|row| format!("question {:?}", row["expiresAt"].as_u64())));
     ts.extend(new("cards").map(|row| format!("{} {}", text(&row["action"]["action"]), say(row))));
-    let refused = after["rejected"].as_array().into_iter().flatten();
-    let refused = refused.filter(|row| row["reason"].as_str().is_some());
-    ts.extend(refused.map(|row| {
+    ts.extend(rows(&after["rejected"]).map(|row| {
         let main = text(&row["reason"]).starts_with("Coordinator main Turn");
         format!(
             "no {}",

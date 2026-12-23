@@ -7,7 +7,8 @@ or `error`, with sorted keys. A case holds only the rows of its thread or root, 
 their request text.
 
 The calls are those that the tests of that commit make: `coalesce`, `thread-lifecycle-contract`, and
-`coalesce`, `commands`, `outcome`, `priority`, `sync`, `terminal-facts` and `threads` in `rules`. The
+`coalesce`, `commands`, `outcome`, `priority`, `sync`, `terminal-facts` and `threads` in `rules`; and
+for cards and questions only, `commit-contract`, `card-call-contract` and `rules/questions`. The
 fuzz test of `coalesce` is left out, because its random walk states no single results. The files ran
 unchanged on Bun 1.5.0, with a clock that stands still, behind a wrapper that writes down every call
 from outside. To record again:
@@ -21,7 +22,7 @@ line.
 
 | File | Cases | SHA-256 | Used by |
 | --- | ---: | --- | --- |
-| `rule-cases.ndjson` | 531 | `15adc9872adb53973f8e55f64d7b335b0d64b8c9975191ea2a4e89a42e55bc2f` | `ts_cases.rs` |
+| `rule-cases.ndjson` | 632 | `a928d0e2de33981ba0b1b77780be23a663da3ea7bd0639ccabf500c577367f76` | `ts_cases.rs` |
 
 [The comparison](../ts_cases.rs) builds the rows of Rust from the tables of a case, asks `decide`
 and compares what a user or the Host can observe. It counts each group.
