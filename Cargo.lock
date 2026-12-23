@@ -301,6 +301,7 @@ dependencies = [
  "byok-wire",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "httpdate",
  "log",
  "reqwest",
  "serde",
@@ -310,6 +311,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "uuid",
  "zeroize",
 ]
 

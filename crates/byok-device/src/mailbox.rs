@@ -88,7 +88,11 @@ pub enum Lost {
 /// No later request can succeed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Halt {
+    /// The Host gives no more work to this device, and takes no report from it.
     Revoked,
+    /// The identity cannot speak for this device: it is not paired, or with another Host, or a new
+    /// pairing has begun. The Host has not said that any work ends, so nobody settles it for this.
+    Identity(String),
     /// The Host does not take the hello of this device: another product or wire version.
     HelloRefused(String),
     /// The Host has deleted messages that this device never acknowledged.
