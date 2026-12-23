@@ -19,7 +19,7 @@ byok SDK 的 Rust 版，重写 TypeScript 版 `aimpact-inc/byok-sdk`。完成后
 6. 一个构建只说一个 wire major。不做双读、别名或旧格式回退。
 7. golden 文件整份替换，不改单行。来源记在 `crates/byok-wire/tests/golden/README.md`。
 8. 新 crate 先在 `architecture.toml` 从 `planned` 改成 `active`。清单之外的 crate 要先有 ADR。
-9. TS 版的实现只当证据。移植一条规则时，在 PR 里写出它在 TS 版的 `file:line` 和它保护的东西；说不出保护什么的规则不移植。
+9. TS 版的实现只当行为的证据，不当结构的范本。写得不好的地方在这里直接改好，把原来的问题、新的做法和理由记进 [TS 版基线](docs/research/2026-12-23-ts-baseline.md)，TS 版重整时照用。会改变用户看到的行为或 wire v9 的，先问 owner。移植一条规则时，在 PR 里写出它在 TS 版的 `file:line` 和它保护的东西；说不出保护什么的规则不移植。
 
 ## 测试
 
