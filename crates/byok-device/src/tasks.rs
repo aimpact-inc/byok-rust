@@ -213,7 +213,7 @@ impl TaskOutbox {
                     final_message: has_reply.then(|| turn.reply.clone()),
                     session_ref: turn.session.0.clone(),
                     artifact_refs: None,
-                    document: None,
+                    document: turn.document.clone(),
                     usage,
                     prepared_observation: None,
                     evidence,

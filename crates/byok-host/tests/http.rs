@@ -5,7 +5,8 @@ mod support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-use byok_host::http::Owner;
+use byok_host::http::{Owner, Source};
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
 use byok_kernel::{InstallationId, Lane};
 use bytes::Bytes;
@@ -123,6 +124,44 @@ async fn a_cancelled_offer_is_not_delivered_and_its_cancellation_is() {
         page["events"][0]["payload"],
         json!({ "reason": "not needed" })
     );
+}
+
+#[tokio::test]
+async fn a_device_can_go_on_after_its_old_work_was_forgotten() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    for run in ["done", "withdrawn", "open"] {
+        host.offer("a", run, &device.id).await;
+    }
+    for report in [claim(1, "done.1", &device), complete(2, "done.1")] {
+        assert_eq!(host.outcome_of(&device, report).await, "accepted -");
+    }
+    let runs = &host.app.runs;
+    runs.cancel(&tenant("a"), &run_id("withdrawn"), "".into(), START)
+        .await
+        .unwrap();
+    let late = Keep::DEFAULT.after(START);
+    let page = runs.clean(Keep::DEFAULT, late, None, 1).await.unwrap();
+    assert!(page.failed.is_empty() && page.next.is_some());
+    let page = runs.clean(Keep::DEFAULT, late, page.next.as_ref(), 9).await;
+    assert_eq!(page.unwrap().next, None);
+
+    // Its position is that of a message that is gone.
+    for query in ["cursor=0", "cursor=1", "cursor=3"] {
+        let (status, page) = host.poll(&device, query).await;
+        let page: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!((status, &page["cursor"]), (StatusCode::OK, &json!(4)));
+        assert_eq!(page["events"][0]["task_id"], "open.1");
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    }
+    for (report, expected) in [
+        (complete(3, "done.1"), "duplicate -"),
+        (claim(4, "done.1", &device), "rejected state_conflict"),
+        (claim(5, "withdrawn.1", &device), "rejected state_conflict"),
+        (complete(6, "withdrawn.1"), "rejected state_conflict"),
+    ] {
+        assert_eq!(host.outcome_of(&device, report).await, expected);
+    }
 }
 
 #[tokio::test]
@@ -797,4 +836,32 @@ async fn no_secret_is_stored_or_printed() {
             .windows(32)
             .any(|part| part == Sha256::digest(&device.token).as_slice())
     );
+}
+
+#[tokio::test]
+async fn one_source_has_few_attempts_in_a_minute() {
+    let host = Host::new();
+    let ask = async |path: &str, source: &str| {
+        let mut request = Request::post(path).body(String::new()).unwrap();
+        let source = Source(source.parse().unwrap());
+        request.extensions_mut().insert(source);
+        host.app.handle(request).await
+    };
+    for (path, allowed) in [("/byok/pair", 10), ("/byok/challenge", 120)] {
+        for number in 0..allowed {
+            // One client can have all of these.
+            let answer = ask(path, &format!("2001:db8::{number:x}")).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        }
+        let refused = ask(path, "2001:db8::ffff").await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "60");
+        let other = ask(path, "2001:db8:0:1::1").await;
+        assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    }
+    let token = ask("/byok/token", "2001:db8::1").await;
+    assert_eq!(token.status(), StatusCode::TOO_MANY_REQUESTS);
+    host.advance(MINUTE);
+    let later = ask("/byok/pair", "2001:db8::1").await;
+    assert_eq!(later.status(), StatusCode::BAD_REQUEST);
 }

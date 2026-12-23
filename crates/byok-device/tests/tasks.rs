@@ -6,7 +6,8 @@
 use async_trait::async_trait;
 use byok_device::blobs::{BlobError, Upload};
 use byok_device::connection::Speaker;
-use byok_device::executions::{Declined, Executions, Refusal, Work};
+use byok_device::executions::{Declined, Executions, RESULT_NOT_SUBMITTED, Refusal, Work};
+use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
@@ -15,8 +16,8 @@ use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -39,6 +40,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 /// A prompt of the agent that waits for the Host before it uses a tool.
 const ASK: &str = "ask";
+/// The begin of a prompt whose rest the agent submits as its result.
+const SUBMIT: &str = "submit ";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
@@ -54,7 +57,7 @@ const MOST_BATCH: usize = 100_000;
 
 // --- The agent ----------------------------------------------------------------------------------
 
-/// Plays the same events for every prompt but [`ASK`] and [`WAIT`].
+/// Plays the same events for every prompt but [`ASK`], [`SUBMIT`] and [`WAIT`].
 #[derive(Clone, Debug)]
 struct Agent {
     descriptor: Descriptor,
@@ -66,6 +69,7 @@ struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
     cwd: PathBuf,
+    servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
 
@@ -85,6 +89,7 @@ impl Runtime for Agent {
             agent: self.clone(),
             gate: launch.tool_gate,
             cwd: launch.cwd,
+            servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
         Ok(Session { control, events })
@@ -105,6 +110,22 @@ impl Control for Playing {
         }
         if text == REMEMBER {
             fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
+        if let Some(result) = text.strip_prefix(SUBMIT) {
+            let call = ToolCall {
+                name: SubmitResult::NAME.into(),
+                arguments: result.into(),
+            };
+            let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
+            assert_eq!(verdict, Verdict::Allow);
+            let result: Value = serde_json::from_str(result).unwrap();
+            let body = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "submit_result", "arguments": result },
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let request = client.post(&self.servers[0].url).body(body.to_string());
+            assert!(request.send().await.unwrap().status().is_success());
         }
         let gate = self.gate.clone().filter(|_| text == ASK);
         let pause = Duration::from_secs(u64::from(text == SLOW));
@@ -166,9 +187,10 @@ impl Admission for Admit {
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
             launch: place.launch(BTreeMap::new()),
-            host_approves: prompt == ASK,
+            host_approves: prompt == ASK || prompt.starts_with(SUBMIT),
             prompt,
             time_limit: assignment.time_limit,
+            result: assignment.result,
         })
     }
 }
@@ -358,6 +380,7 @@ impl Device {
             descriptor: Descriptor {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
+                mcp_servers: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -700,7 +723,7 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     });
     let preparation = json!({ "reference": "r", "requestDigest": "d" });
     let document = json!({
-        "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+        "mode": "result-document", "contract": "bot-turn-outcome.v9", "schema": { "type": "object" },
     });
     let missing = "offer_capability_missing";
     for (changes, code) in [
@@ -772,6 +795,40 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             assert_eq!(decline["reason"], code, "{changes}");
         }
         assert_eq!(device.host.names(), ["task.decline"]);
+    }
+}
+
+/// In real time, because the agent calls its tool over a socket. The Host decides about every tool,
+/// but nobody asks it about this one.
+#[tokio::test]
+async fn a_task_returns_the_document_that_its_offer_asks_for() {
+    for (result, is_right) in [(r#"{"done":true}"#, true), (r#"{"done":7}"#, false)] {
+        let device = Device::start(vec![say("Done."), end()]).await;
+        let mut offer = offer(&format!("{SUBMIT}{result}"));
+        offer["terminalProjection"] = json!({
+            "mode": "result-document", "contract": "c",
+            "schema": {
+                "type": "object", "properties": { "done": { "type": "boolean" } },
+                "required": ["done"], "additionalProperties": false,
+            },
+        });
+        device.host.send("task.offer", &offer);
+        if is_right {
+            let complete = device.host.until("task.complete", 1).await.remove(0);
+            assert_eq!(complete["document"], json!({ "done": true }));
+            assert_eq!(complete["finalMessage"], "Done.");
+        } else {
+            let fail = device.host.until("task.fail", 1).await.remove(0);
+            let reason = fail["reason"].as_str().unwrap();
+            assert!(reason.starts_with(RESULT_NOT_SUBMITTED), "{reason}");
+            assert!(fail.to_string().contains("output_schema"), "{fail}");
+            assert_eq!(fail["retryable"], false);
+        }
+        let names = device.host.names();
+        assert!(
+            !names.iter().any(|name| name.contains("approval")),
+            "{names:?}"
+        );
     }
 }
 

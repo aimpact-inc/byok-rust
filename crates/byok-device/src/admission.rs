@@ -95,6 +95,7 @@ impl Admission for TaskAdmission {
             target,
             time_limit,
             is_reader: _,
+            result,
         } = Assignment::read(content)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
@@ -126,6 +127,7 @@ impl Admission for TaskAdmission {
             prompt,
             host_approves: self.host_approves,
             time_limit,
+            result,
         })
     }
 }

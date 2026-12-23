@@ -15,7 +15,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `@byok-sdk/platform` | `byok-platform` | 进程树、文件安全、系统密钥库 | `client/adapters` 的 `process-tree`、`win32-job-object`；`client/util` 的一部分；`keys` 的三个系统密钥库；`client/daemon/device-credential-store.ts` |
 | `@byok-sdk/worker` | `byok-worker` | 驱动具体的 agent，唯一认识 OAR 和 Pi 的地方 | `client/adapters`；`client/runtime` 里的 ACP 和 OAR 部分 |
 | `@byok-sdk/device` | `byok-device` | 一台设备：身份、账本、Agent home、投递 | `client/daemon`、`client/agent-home*.ts`、`client/mcp`、`client/tool-authorization*.ts`、`client/file-scope*.ts` |
-| `@byok-sdk/host` | `byok-host` | Run 和重试、HTTP 接口、认证、扩展注册 | `cloud` 的 `api`、`handlers`、`auth`、`inbound.ts`；`server` 的入口、唤醒和 `execution-core` |
+| `@byok-sdk/host` | `byok-host` | Run 和重试、HTTP 接口、认证、扩展注册、时间表 | `cloud` 的 `api`、`handlers`、`auth`、`inbound.ts`；`server` 的入口、唤醒和 `execution-core` |
 | `@byok-sdk/bot-collaboration` | `byok-bot-collaboration` | Bot、线程和回合的规则，卡片确认 | 就是现在的同名包，包名和公开的名字不变，只改内部引用 |
 | `@byok-sdk/cli` | `byok-cli` | 可执行程序，只做组合 | `client/bin`、`client/lifecycle`、`client/diagnostics` |
 

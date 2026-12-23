@@ -10,7 +10,7 @@ use byok_wire::v9::offer::{
     TaskLimits, TerminalProjection,
 };
 use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::{Envelope, Payload};
+use byok_wire::v9::{Envelope, Payload, ResultContract};
 use std::fmt;
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ pub struct Assignment {
     pub is_reader: bool,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
+    /// For [`Work::result`](crate::executions::Work::result).
+    pub result: Option<ResultContract>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -38,6 +40,7 @@ impl fmt::Debug for Assignment {
             .field("target", &self.target)
             .field("is_reader", &self.is_reader)
             .field("time_limit", &self.time_limit)
+            .field("has_result", &self.result.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -123,13 +126,14 @@ impl Assignment {
             let code = DeclineCode::AgentMemoryCommitUnavailable;
             return Err(never(code, "this device has no memory for an agent"));
         }
-        match terminal_projection {
-            None | Some(TerminalProjection::None {}) => {}
-            Some(TerminalProjection::ResultDocument { .. }) => {
+        let result = match terminal_projection {
+            None | Some(TerminalProjection::None {}) => None,
+            Some(TerminalProjection::ResultDocument { contract, schema }) => {
+                let result = ResultContract::new(&contract, schema);
                 let code = DeclineCode::ResultContractUnknown;
-                return Err(never(code, "this device returns no result document"));
+                Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
-        }
+        };
         for (is_asked, what) in [
             (images.is_some(), "input images"),
             (required_toolsets.is_some(), "toolsets"),
@@ -161,6 +165,7 @@ impl Assignment {
             target,
             is_reader,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
+            result,
         })
     }
 }
