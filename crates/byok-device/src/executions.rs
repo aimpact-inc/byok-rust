@@ -348,7 +348,7 @@ impl At {
         tokio::spawn(async move {
             if let Err(error) = part.await {
                 let trouble = format!("execution {}: {error}", at.attempt);
-                drop(trouble);
+                at.shared.trouble.send_replace(trouble);
             }
         });
     }
@@ -643,7 +643,7 @@ async fn run_worker(
             }) => {
                 let mut turn = lock(&turn);
                 let usage = turn.usage.get_or_insert_default();
-                usage.input_tokens = input_tokens;
+                usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
                 usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
             }
             Some(Event::TurnEnded(end)) => break Some(end),
@@ -681,7 +681,7 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
             }
         }
     };
-    match stopped.or(Ok::<(), StillRunning>(())) {
+    match stopped {
         Ok(()) => at.give(Input::WorkerStopped.into()),
         Err(error) => {
             at.shared.again(error).await;
@@ -697,22 +697,18 @@ async fn steer_in_order(
     mut steers: mpsc::UnboundedReceiver<Waiting>,
 ) {
     while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
-        let (at, control) = (at.clone(), control.clone());
-        tokio::spawn(async move {
-            let steered = control.steer(text).await;
-            if let Some(acknowledge) = acknowledge {
-                let _ = acknowledge.send(());
-            }
-            if let Err(error) = steered {
-                let cause = match error {
-                    ControlError::Unsupported => NotSteered::Unsupported,
-                    ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
-                        NotSteered::NotActive
-                    }
-                };
-                at.refuse_steer(message, cause);
-            }
-        });
+        if let Err(error) = control.steer(text).await {
+            let cause = match error {
+                ControlError::Unsupported => NotSteered::Unsupported,
+                ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
+                    NotSteered::NotActive
+                }
+            };
+            at.refuse_steer(message, cause);
+        }
+        if let Some(acknowledge) = acknowledge {
+            let _ = acknowledge.send(());
+        }
     }
 }
 
