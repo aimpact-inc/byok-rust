@@ -459,7 +459,7 @@ impl Shared {
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit.clone(), None)?;
+        let serving = gateway.serve(submit.clone(), submit.clone())?;
         let key = key.map(ProviderKey::expose);
         submit.keep_back(key.into_iter().chain([serving.secret()]));
         Ok(Some((submit, serving)))

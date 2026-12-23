@@ -1099,7 +1099,7 @@ mod with_a_fake {
         let rig = Rig::new();
         let gateway = Gateway::open(Limits::default()).await.unwrap();
         let grants = Arc::new(OneGrant::new());
-        let first = gateway.serve(Arc::new(Ask), grants.clone(), None);
+        let first = gateway.serve(Arc::new(Ask), grants.clone());
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
         launch.mcp_servers = vec![first.address().clone()];
@@ -1113,7 +1113,7 @@ mod with_a_fake {
 
         // The driver compares the definitions too.
         let grants = Arc::new(OneGrant::new());
-        let second = gateway.serve(Arc::new(Ask), grants, Some(first.digest()));
+        let second = gateway.serve(Arc::new(Ask), grants);
         let second = second.unwrap();
         first.close().await;
         launch.mcp_servers = vec![second.address().clone()];
