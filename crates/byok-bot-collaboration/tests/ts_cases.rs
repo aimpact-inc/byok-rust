@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{RunId, ThreadId, TurnId};
+use byok_bot_collaboration::{CardId, PersonId, QuestionId, RunId, ThreadId, TurnId};
 use byok_kernel::InstallationId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,12 +19,7 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         77,
         "third slice of B-1",
     ),
-    (
-        "turns that a card or a question starts",
-        7,
-        "second slice of B-1",
-    ),
-    ("status of cards and questions", 4, "second slice of B-1"),
+    ("a card without a row", 1, "a command names a row"),
     ("a turn charged to another root", 3, "third slice of B-1"),
     ("an offer that cannot be written", 1, "B-3"),
     ("a sealed routine, whose offer the Host makes", 2, "B-3"),
@@ -136,7 +131,13 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         "sealDueBatches" => Ok(seal_due(case)),
         "sealAtBoundary" => Ok(seal_at_boundary(case)),
         "sealBatchForCancel" => Ok(cancel_batch(case)),
-        "commitCommand" => Ok(command(case)),
+        "commitCommand" => command(case),
+        "applyTurnOutcome" => Ok(ask(case)),
+        "expireCards" | "expireCardRuns" | "reportCardDecisions" => Ok(cards(case)),
+        "startCardRun" | "endCardRun" | "settleCardCall" | "settleCardRun" => one_card(case),
+        "expireQuestions" => Ok(expire_questions(case)),
+        "questionDue" => Ok(questions_due(case)),
+        "recordQuestionAnswer" => Ok(answer(case, &case["args"], &case["args"]["question"])),
         rule => budget(rule, case),
     }
 }
@@ -229,8 +230,9 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
         at.max(row["idleFrom"].as_u64().unwrap_or(0))
     });
     let state = match &row["closedAt"] {
-        Value::Null => {
-            json!({ "state": "open", "queue": queue, "session": slot, "shelf": null })
+        Value::Null if row["state"] != "closed" => {
+            json!({ "state": "open", "queue": queue, "asks": asks(state, id), "session": slot,
+                "shelf": null })
         }
         at => json!({ "state": "closed", "at": at }),
     };
@@ -247,6 +249,34 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
         "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since,
     });
     serde_json::from_value(row).unwrap()
+}
+
+/// What waits for the owner in a thread, and the actions that have not ended.
+fn asks(state: &Value, thread: &str) -> Vec<Value> {
+    let here = |row: &&Value| state["turns"][text(&row["turnId"])]["threadId"] == thread;
+    let questions = rows(&state["questions"])
+        .filter(here)
+        .filter(|question| question["answer"].is_null() && question["closed"] != true)
+        .map(|question| {
+            json!({ "ask": "question", "question": question["id"],
+                "expires_at": question["expiresAt"] })
+        });
+    let cards = rows(&state["cards"]).filter(here).filter_map(|card| {
+        let approval = json!({ "by": "owner", "at": card["decidedAt"].as_u64().unwrap_or(0) });
+        let settled = !card["result"].is_null() || !card["error"].is_null();
+        let step = match text(&card["state"]) {
+            "pending" => json!({ "step": "pending", "expires_at": card["expiresAt"] }),
+            "confirmed" if settled => return None,
+            "confirmed" if card["run"].is_null() => {
+                json!({ "step": "approved", "approval": approval })
+            }
+            "confirmed" => json!({ "step": "acting", "approval": approval,
+                "until": card["run"]["deadlineAt"] }),
+            _ => return None,
+        };
+        Some(json!({ "ask": "card", "card": card["id"], "step": step }))
+    });
+    questions.chain(cards).collect()
 }
 
 fn queued(turn: &Value) -> Value {
@@ -342,6 +372,10 @@ struct Applied {
     turn: Option<Turn>,
     root: Option<Root>,
     ends: Vec<TurnEnd>,
+    questions: Vec<Question>,
+    question_ends: Vec<QuestionEnd>,
+    cards: Vec<Card>,
+    card_ends: Vec<CardEnd>,
     effects: Vec<Effect>,
 }
 
@@ -357,7 +391,11 @@ fn apply(decision: Decision) -> Applied {
             Row::Turn(turn) => outcome.turn = Some(turn),
             Row::TurnEnd(end) => outcome.ends.push(end),
             Row::Root(root) => outcome.root = Some(root),
-            Row::Bot(_) | Row::Slots(_) | Row::Receipt(_) => {}
+            Row::Question(question) => outcome.questions.push(question),
+            Row::QuestionEnd(end) => outcome.question_ends.push(end),
+            Row::Card(card) => outcome.cards.push(card),
+            Row::CardEnd(end) => outcome.card_ends.push(end),
+            Row::Bot(_) | Row::Slots(_) | Row::Rule(_) | Row::Receipt(_) => {}
         }
     }
     outcome
@@ -376,12 +414,20 @@ fn refused(refusal: Refusal) -> String {
 fn released(effects: &[Effect]) -> Vec<&str> {
     let released = effects.iter().filter_map(|effect| match effect {
         Effect::Release { session } => Some(session.as_str()),
-        Effect::StartRun { .. } | Effect::CancelRun { .. } => None,
+        _ => None,
     });
     released.collect()
 }
 
 // Threads.
+
+fn with_asks(thread: &Thread, asks: &[Value]) -> Thread {
+    let mut row = serde_json::to_value(thread).unwrap();
+    if thread.is_open() {
+        row["state"]["asks"] = json!(asks);
+    }
+    serde_json::from_value(row).unwrap()
+}
 
 fn status(case: &Value) -> Result<(String, String), &'static str> {
     let (row, facts, result) = (
@@ -390,12 +436,6 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
         &case["result"],
     );
     let reason = &result["reason"];
-    if ["card", "question", "action"]
-        .iter()
-        .any(|kind| reason["kind"] == *kind)
-    {
-        return Err("status of cards and questions");
-    }
     let id = text(&row["id"]);
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let mut turns: BTreeMap<String, Value> = BTreeMap::new();
@@ -421,6 +461,19 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
         "threadViews": { id: { "owner": facts["lastViewedSeq"] } } });
     let submitted = running.map(|id| json!({ id: true })).unwrap_or_default();
     let thread = thread(&state, id, &json!({ "submitted": submitted }));
+    let asks = list(&facts["questions"])
+        .into_iter()
+        .map(|id| json!({ "ask": "question", "question": id, "expires_at": null }));
+    let step = json!({ "step": "pending", "expires_at": 0 });
+    let pending = list(&facts["cards"])
+        .into_iter()
+        .map(|id| json!({ "ask": "card", "card": id, "step": step }));
+    let step = json!({ "step": "approved", "approval": { "by": "owner", "at": 0 } });
+    let actions = list(&facts["actions"])
+        .into_iter()
+        .map(|id| json!({ "ask": "card", "card": id, "step": step }));
+    let asks: Vec<Value> = actions.chain(pending).chain(asks).collect();
+    let thread = with_asks(&thread, &asks);
     let quota = &facts["providerExhausted"];
     let string = |value: &Value| value.as_str().map(str::to_owned);
     let live = Live {
@@ -443,6 +496,9 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
     let mut ts = match reason["kind"].as_str() {
         None => format!("idle {:?}", string(&result["note"])),
         Some("closed") => format!("closed {}", reason["closedAt"]),
+        Some("question") => format!("question {}", turn(&reason["questionId"])),
+        Some("card") => format!("card {}", turn(&reason["cardId"])),
+        Some("action") => format!("action {}", turn(&reason["cardId"])),
         Some("scheduled") => format!("scheduled {}", reason["nextRunAt"]),
         Some("reply") => format!("reply {}", turn(&reason["turnId"])),
         Some("running") => format!("running {}", turn(&reason["turnId"])),
@@ -466,6 +522,9 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
     let mut here = match thread.status(&live) {
         Status::Resolved { closed_at } => format!("closed {closed_at}"),
         Status::Working { turn } => format!("running {turn}"),
+        Status::Acting { card } => format!("action {card}"),
+        Status::NeedsYou(Need::Question { question }) => format!("question {question}"),
+        Status::NeedsYou(Need::Card { card }) => format!("card {card}"),
         Status::Waiting { turn, full: None } => format!("waiting {turn}"),
         Status::Waiting {
             turn,
@@ -535,7 +594,19 @@ fn close(case: &Value) -> (String, String) {
                 .filter(|row| row["status"] == "ready")
                 .filter_map(|row| row["session"]["sessionRef"].as_str());
             let at = after["threads"][id]["closedAt"].as_u64();
-            format!("{at:?} {turns:?} {:?}", sessions.collect::<Vec<_>>())
+            let asked = |row: &&Value| after["turns"][text(&row["turnId"])]["threadId"] == id;
+            let cards = rows(&after["cards"]).filter(asked).filter(|card| {
+                let before = &before["cards"][text(&card["id"])];
+                before["state"] != card["state"] || before["error"] != card["error"]
+            });
+            let questions = rows(&after["questions"])
+                .filter(asked)
+                .filter(|question| question["closed"] == true)
+                .filter(|row| before["questions"][text(&row["id"])]["closed"].is_null());
+            let cards: Vec<_> = cards.map(|card| (text(&card["id"]), say(card))).collect();
+            let questions: Vec<_> = questions.map(|row| text(&row["id"])).collect();
+            let sessions: Vec<_> = sessions.collect();
+            format!("{at:?} {turns:?} {sessions:?} {cards:?} {questions:?}")
         }
     };
     let command = Command::CloseThread {
@@ -549,7 +620,14 @@ fn close(case: &Value) -> (String, String) {
             let turns: BTreeSet<&str> = outcome.ends.iter().map(|end| end.turn.as_str()).collect();
             let sessions = released(&outcome.effects);
             let at = closed_at(outcome.thread.as_ref().unwrap_or(&row));
-            format!("{at:?} {turns:?} {sessions:?}")
+            let cards = outcome.card_ends.iter();
+            let mut cards: Vec<_> = cards
+                .map(|end| (end.card.as_str(), say_end(&end.ending)))
+                .collect();
+            cards.sort();
+            let questions = outcome.question_ends.iter();
+            let questions: Vec<_> = questions.map(|end| end.question.as_str()).collect();
+            format!("{at:?} {turns:?} {sessions:?} {cards:?} {questions:?}")
         }
     };
     (ts, here)
@@ -558,11 +636,7 @@ fn close(case: &Value) -> (String, String) {
 fn closed_at(thread: &Thread) -> Option<u64> {
     match thread.status(&Live::default()) {
         Status::Resolved { closed_at } => Some(closed_at),
-        Status::NeedsYou(_)
-        | Status::Working { .. }
-        | Status::Waiting { .. }
-        | Status::ReadyForReview { .. }
-        | Status::Idle(_) => None,
+        _ => None,
     }
 }
 
@@ -685,6 +759,17 @@ fn root(state: &Value, id: &str) -> Root {
     serde_json::from_value(root).unwrap()
 }
 
+fn owner() -> PersonId {
+    PersonId::new("owner").unwrap()
+}
+
+/// The row of a turn that runs, in the thread `t` of root `r`.
+fn asking(id: &str) -> Turn {
+    let row = json!({ "id": id, "thread": "t", "root": "r", "ordinal": 1, "authority": "owner",
+        "source": { "from": "event", "request": "" } });
+    serde_json::from_value(row).unwrap()
+}
+
 /// The run of a thread that closed in the meantime leaves a session.
 fn late_session(case: &Value) -> (String, String) {
     let row = running(case);
@@ -697,10 +782,14 @@ fn late_session(case: &Value) -> (String, String) {
         workers: &slots(&[])[0],
         device: &slots(&["t"])[1],
         run: run.run.clone(),
+        turn: &asking(run.turn.as_str()),
+        owner: &owner(),
+        rules: &[],
         report: Report::Ended {
             outcome: Outcome::Succeeded {
                 note: None,
                 session: session.as_str().map(str::to_owned),
+                asks: Vec::new(),
             },
             used: None,
             memory_changed: Vec::new(),
@@ -730,6 +819,9 @@ fn lost_session(case: &Value) -> (String, String) {
         workers: &slots(&[])[0],
         device: &slots(&["t"])[1],
         run: run.run.clone(),
+        turn: &asking(run.turn.as_str()),
+        owner: &owner(),
+        rules: &[],
         report: Report::SessionLost {
             retry: RunId::new("retry").unwrap(),
         },
@@ -780,7 +872,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             request: text(&turn["request"]).to_owned(),
             authority: Authority::Owner,
         },
-        "answer" | "action_result" => return Err("turns that a card or a question starts"),
+        "answer" | "action_result" => return Ok(follow_up(case, &row)),
         _ => return Err("turns that a Bot starts, and reports"),
     };
     let here = match decide(command, 0) {
@@ -834,6 +926,9 @@ fn sync(case: &Value) -> Result<(String, String), &'static str> {
             workers: &slots(&[])[0],
             device: &slots(&["t"])[1],
             run: row.running().unwrap().run.clone(),
+            turn: &asking(id),
+            owner: &owner(),
+            rules: &[],
             report: Report::Ended {
                 outcome,
                 used: None,
@@ -1047,7 +1142,7 @@ fn send_one(
     let row = outcome.thread.unwrap_or_else(|| row.clone());
     let messages = match outcome.turn.map(|turn| turn.source) {
         Some(Source::Owner { messages, .. }) => messages.len(),
-        Some(Source::Event { .. }) | None => 0,
+        _ => 0,
     };
     let more = row.joinable(now) == Some(&turn);
     Ok((row, turn.to_string(), messages, more))
@@ -1073,6 +1168,9 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
         workers: &slots(&[])[0],
         device: &slots(&["t"])[1],
         run: RunId::new("busy").unwrap(),
+        turn: &asking("busy"),
+        owner: &owner(),
+        rules: &[],
         report: Report::Ended {
             outcome: Outcome::Cancelled,
             used: None,
@@ -1216,11 +1314,11 @@ fn cancel_batch(case: &Value) -> (String, String) {
 
 // Commands.
 
-fn command(case: &Value) -> (String, String) {
+fn command(case: &Value) -> Result<(String, String), &'static str> {
     let (state, args) = (&case["before"], &case["args"]);
     let command = &args["command"];
     let ended = |state: &Value, id: &str| state["turns"][id]["conclusion"].to_string();
-    match text(&command["kind"]) {
+    Ok(match text(&command["kind"]) {
         "rename_thread" => rename(case, &command["title"], &command["threadId"]),
         "cancel_turn" => {
             let id = text(&command["turnId"]);
@@ -1252,8 +1350,649 @@ fn command(case: &Value) -> (String, String) {
             );
             (ts, sent.map_or_else(refused, |sent| sent.1))
         }
+        "decide" | "cancel_card" => decide_card(case, command),
+        "answer" => answer(case, command, &command["questionId"]),
         kind => panic!("{kind}"),
+    })
+}
+
+// Cards.
+
+/// Where a card of TS stands.
+fn say(card: &Value) -> String {
+    let (error, result) = (&card["error"], &card["result"]);
+    match text(&card["state"]) {
+        "confirmed" if !card["runEnd"].is_null() => format!("unknown: {}", text(&card["runEnd"])),
+        "confirmed" if error == "Cancelled by the owner before the connector started" => {
+            "not run: cancelled".into()
+        }
+        "confirmed" if !error.is_null() => format!("failed: {}", text(error)),
+        "confirmed" if !result.is_null() => format!("done: {result}"),
+        "confirmed" if card["run"].is_null() => {
+            format!(
+                "approved by {}",
+                card["confirmedBy"].as_str().unwrap_or("owner")
+            )
+        }
+        "confirmed" => format!("acting until {}", card["run"]["deadlineAt"]),
+        state => state.to_owned(),
     }
+}
+
+fn say_step(step: &Step) -> String {
+    match step {
+        Step::Pending { .. } => "pending".into(),
+        Step::Approved { approval } => match approval.by {
+            Approver::Owner => "approved by owner".into(),
+            Approver::Rule(_) => "approved by rule".into(),
+        },
+        Step::Acting { until, .. } => format!("acting until {until}"),
+    }
+}
+
+fn say_end(ending: &CardEnding) -> String {
+    let word = |value: Value| text(&value).to_owned();
+    match ending {
+        CardEnding::Rejected => "rejected".into(),
+        CardEnding::Expired => "expired".into(),
+        CardEnding::Approved { outcome, .. } => match outcome {
+            ActionOutcome::Done { result } => format!("done: {}", result.as_ref().unwrap()),
+            ActionOutcome::Failed { error } => format!("failed: {error}"),
+            ActionOutcome::NotRun { why } => format!("not run: {}", word(json!(why))),
+            ActionOutcome::Unknown { why } => match why {
+                Lost::HostRestarted => "unknown: restart".into(),
+                why => format!("unknown: {}", word(json!(why))),
+            },
+        },
+    }
+}
+
+/// The rows of one card, with the state that holds its thread and its turn.
+struct Asked {
+    thread: Thread,
+    card: Card,
+    end: Option<CardEnd>,
+}
+
+impl Asked {
+    fn new(state: &Value, card: &Value) -> Self {
+        let turn = &state["turns"][text(&card["turnId"])];
+        let id = text(&turn["threadId"]);
+        let action = &card["action"];
+        let row = json!({ "id": card["id"], "digest": "digest",
+            "about": { "thread": id, "turn": turn["id"], "root": turn["root"],
+                "authority": turn["authority"], "owner": "owner" },
+            "proposal": { "proposal": "action", "summary": action["summary"],
+                "draft": action["draft"].to_string(),
+                "kind": { "action": action["action"], "contract": "1", "repeatable": true } } });
+        let approval = json!({ "by": "owner", "at": 0 });
+        let ending = match say(card).split(':').next().unwrap() {
+            "pending" | "acting until" => None,
+            ended @ ("rejected" | "expired") => Some(json!({ "ending": ended })),
+            _ if card["result"].is_null() && card["error"].is_null() => None,
+            _ => Some(json!({ "ending": "approved", "approval": approval,
+                "outcome": { "outcome": "done", "result": "" } })),
+        };
+        let end = ending.map(|ending| json!({ "card": card["id"], "at": 0, "ending": ending }));
+        Self {
+            thread: thread(state, id, &Value::Null),
+            card: serde_json::from_value(row).unwrap(),
+            end: end.map(|end| serde_json::from_value(end).unwrap()),
+        }
+    }
+
+    fn ask(&self, step: OnCard<'_>, now: u64) -> Result<Applied, Refusal> {
+        let command = Command::Card {
+            thread: &self.thread,
+            card: &self.card,
+            new: turn_id("new"),
+            step,
+        };
+        decide(command, now).map(apply)
+    }
+
+    /// Where the card stands after a step, and the turn that the step queued.
+    fn after(&self, outcome: &Applied) -> (Option<String>, Option<String>) {
+        let thread = outcome.thread.as_ref().unwrap_or(&self.thread);
+        let step = thread.asks().iter().find_map(|ask| match ask {
+            Ask::Card { card, step } if *card == self.card.id => Some(say_step(step)),
+            _ => None,
+        });
+        let end = outcome.card_ends.first().map(|end| say_end(&end.ending));
+        let turn = outcome.turn.as_ref();
+        let turn = turn.map(|turn| format!("{} {}", turn.root, text(&json!(turn.authority))));
+        (end.or(step), turn)
+    }
+}
+
+/// The report that leads to where a card of TS stands.
+fn report(card: &Value) -> ActionReport {
+    match card["error"].as_str() {
+        Some(error) => ActionReport::Failed {
+            error: error.to_owned(),
+        },
+        None => ActionReport::Done {
+            result: Some(card["result"].to_string()),
+        },
+    }
+}
+
+/// A step of the sync, for all cards. TS queues the turn that tells the Bot in a later step than
+/// the end of the card. Here the end queues it, so this looks at the end again.
+fn cards(case: &Value) -> (String, String) {
+    let (state, after) = (&case["before"], &case["after"]);
+    let reports = case["rule"] == "reportCardDecisions";
+    let (mut ts, mut here) = (Vec::new(), Vec::new());
+    for card in rows(&state["cards"]) {
+        let id = text(&card["id"]);
+        let later = &after["cards"][id];
+        if !reports {
+            let asked = Asked::new(state, card);
+            let outcome = asked.ask(OnCard::Expire, number(&case["args"][0]));
+            // TS has one step for cards that wait and one for actions that run.
+            let of_step = (case["rule"] == "expireCards") == (card["state"] == "pending");
+            let outcome = outcome.ok().filter(|_| of_step).unwrap_or_default();
+            ts.push(say(later));
+            here.push(asked.after(&outcome).0.unwrap_or_else(|| say(card)));
+            continue;
+        }
+        let new: Vec<String> = rows(&after["turns"])
+            .filter(|turn| state["turns"][text(&turn["id"])].is_null())
+            .map(|turn| format!("{} {}", text(&turn["root"]), text(&turn["authority"])))
+            .collect();
+        ts.push(new.join(","));
+        // The card before its end, and the end again.
+        let mut open = card.clone();
+        for field in ["result", "error", "runEnd"] {
+            open[field] = Value::Null;
+        }
+        let active = bot(Standing::Active);
+        let (step, now) = match say(card).split(':').next().unwrap() {
+            _ if card["decisionReported"] == true => {
+                here.push(String::new());
+                continue;
+            }
+            "rejected" => {
+                open["state"] = json!("pending");
+                open["expiresAt"] = json!(u64::MAX);
+                let step = OnCard::Decide {
+                    bot: &active,
+                    by: owner(),
+                    shown: "digest".into(),
+                    verdict: Verdict::Reject,
+                    rule: None,
+                    end: None,
+                };
+                (step, 1000)
+            }
+            "expired" => {
+                open["state"] = json!("pending");
+                (OnCard::Expire, number(&card["expiresAt"]))
+            }
+            "done" | "failed" | "unknown" | "not run" => {
+                open["run"] = json!({ "deadlineAt": u64::MAX });
+                let report = report(card);
+                (OnCard::End { report }, 1000)
+            }
+            _ => {
+                here.push(String::new());
+                continue;
+            }
+        };
+        let mut state = state.clone();
+        state["cards"][id] = open.clone();
+        let asked = Asked::new(&state, &open);
+        let outcome = asked.ask(step, now).unwrap_or_default();
+        here.push(asked.after(&outcome).1.unwrap_or_default());
+    }
+    (format!("{ts:?}"), format!("{here:?}"))
+}
+
+/// A step of one card, without the state around it.
+fn one_card(case: &Value) -> Result<(String, String), &'static str> {
+    let (card, args) = (&case["before"]["card"], &case["args"]);
+    if card.is_null() {
+        return Err("a card without a row");
+    }
+    let mut state = json!({ "threads": { "t": { "title": "T", "origin": "owner", "createdAt": 0,
+        "lastTurnOrdinal": 1 } }, "turns": {}, "cards": {} });
+    let turn = text(&card["turnId"]);
+    state["turns"][turn] = json!({ "id": turn, "threadId": "t", "root": turn, "source": "user",
+        "authority": "owner", "ordinal": 1, "conclusion": "succeeded" });
+    state["cards"][text(&card["id"])] = card.clone();
+    let asked = Asked::new(&state, card);
+    let after = &case["after"]["card"];
+    let active = bot(Standing::Active);
+    let outcome = match text(&case["rule"]) {
+        "startCardRun" => {
+            let Proposal::Action(action) = &asked.card.proposal else {
+                panic!("{case}")
+            };
+            let offer = Offer::new(action.kind.clone(), number(&args[1])).unwrap();
+            let step = OnCard::Start {
+                bot: &active,
+                offer: Some(&offer),
+            };
+            asked.ask(step, number(&args[0]))
+        }
+        "endCardRun" => {
+            assert_eq!(args[0], "restart");
+            let report = ActionReport::HostRestarted;
+            asked.ask(OnCard::End { report }, 0)
+        }
+        "settleCardCall" => {
+            let report = report(after);
+            asked.ask(OnCard::End { report }, 0)
+        }
+        _ => {
+            let report = report(&args[0]);
+            asked.ask(OnCard::End { report }, number(&args[1]))
+        }
+    };
+    let here = match outcome {
+        Err(Refusal::CardNotReady) => say(card),
+        outcome => asked.after(&outcome.unwrap()).0.unwrap(),
+    };
+    Ok((say(after), here))
+}
+
+fn decide_card(case: &Value, command: &Value) -> (String, String) {
+    let (state, now) = (&case["before"], number(&case["args"]["now"]));
+    let id = text(&command["cardId"]);
+    let card = &state["cards"][id];
+    let asked = Asked::new(state, card);
+    let active = bot(Standing::Active);
+    let step = if command["kind"] == "decide" {
+        OnCard::Decide {
+            bot: &active,
+            by: owner(),
+            shown: "digest".into(),
+            verdict: if command["decision"] == "confirmed" {
+                Verdict::Approve
+            } else {
+                Verdict::Reject
+            },
+            rule: None,
+            end: asked.end.as_ref(),
+        }
+    } else {
+        OnCard::Cancel { by: owner() }
+    };
+    let accepted = case["result"]["disposition"]["outcome"] == "accepted";
+    let ts = format!("{accepted} {}", say(&case["after"]["cards"][id]));
+    let outcome = asked.ask(step, now);
+    let accepted = outcome.is_ok();
+    // The time of the card is over. TS expires it with the refusal, here its own command does.
+    let outcome = match outcome {
+        Err(Refusal::TooLate) if asked.end.is_none() => asked.ask(OnCard::Expire, now),
+        outcome => outcome,
+    };
+    let place = asked.after(&outcome.unwrap_or_default()).0;
+    let place = place.unwrap_or_else(|| say(card));
+    (ts, format!("{accepted} {place}"))
+}
+
+/// The turn that TS adds for an answer or for the end of a card.
+fn follow_up(case: &Value, row: &Thread) -> (String, String) {
+    let turn = &case["args"];
+    let (id, thread) = (text(&turn["id"]), row.id().as_str());
+    let about = json!({ "thread": thread, "turn": "asked", "root": turn["root"],
+        "authority": turn["authority"], "owner": "owner" });
+    let active = bot(Standing::Active);
+    let decision = if turn["source"] == "answer" {
+        let ask = json!({ "ask": "question", "question": "q", "expires_at": null });
+        let question =
+            json!({ "id": "q", "about": about, "text": "", "answers": { "answers": "text" } });
+        let end = QuestionEnd {
+            question: QuestionId::new("q").unwrap(),
+            at: 0,
+            ending: QuestionEnding::Closed,
+        };
+        let command = Command::Question {
+            bot: &active,
+            thread: &with_asks(row, &[ask]),
+            question: &serde_json::from_value(question).unwrap(),
+            new: turn_id(id),
+            step: OnQuestion::Answer {
+                by: owner(),
+                answer: "yes".into(),
+                end: Some(&end),
+            },
+        };
+        decide(command, 0)
+    } else {
+        let step = json!({ "step": "acting", "until": 1, "approval": { "by": "owner", "at": 0 } });
+        let ask = json!({ "ask": "card", "card": "c", "step": step });
+        let card = json!({ "id": "c", "about": about, "digest": "", "proposal": {
+            "proposal": "action", "summary": "", "draft": "{}",
+            "kind": { "action": "a", "contract": "1", "repeatable": false } } });
+        let command = Command::Card {
+            thread: &with_asks(row, &[ask]),
+            card: &serde_json::from_value(card).unwrap(),
+            new: turn_id(id),
+            step: OnCard::End {
+                report: ActionReport::Done { result: None },
+            },
+        };
+        decide(command, 0)
+    };
+    let here = match decision {
+        Err(refusal) => refused(refusal),
+        Ok(decision) => {
+            let turn = apply(decision).turn.unwrap();
+            format!("{} {}", turn.ordinal, turn.root)
+        }
+    };
+    let ts = match case["error"].as_str() {
+        Some(error) => error.to_owned(),
+        None => {
+            let added = &case["after"]["turns"][id];
+            format!("{} {}", added["ordinal"], text(&added["root"]))
+        }
+    };
+    (ts, here)
+}
+
+// Questions.
+
+fn answers(value: &Value) -> Option<Answers> {
+    if value["answerKind"] != "single_choice" {
+        return Some(Answers::Text);
+    }
+    let options = value["options"].as_array().unwrap().iter();
+    let options = options.map(|option| Choice {
+        id: text(&option["id"]).to_owned(),
+        label: text(&option["label"]).to_owned(),
+        consequence: option["consequence"].as_str().map(str::to_owned),
+    });
+    let default = value["expires"].as_object().map(|expires| DefaultAnswer {
+        option: text(&expires["default"]).to_owned(),
+        after_ms: number(&expires["minutes"]) * 60_000,
+    });
+    // The type has no question without these two.
+    let recommended = value["recommended"].as_str()?.to_owned();
+    let undoable = value["undoable"].as_bool()?;
+    Choices::new(options.collect(), recommended, undoable, default)
+        .ok()
+        .map(Answers::Choice)
+}
+
+/// Asks about one question of a state, and says how it stands afterwards.
+fn question(
+    state: &Value,
+    row: &Value,
+    active: bool,
+    step: impl FnOnce(Option<&QuestionEnd>) -> (OnQuestion<'_>, u64),
+) -> Result<String, Refusal> {
+    let turn = &state["turns"][text(&row["turnId"])];
+    let id = text(&turn["threadId"]);
+    let about = json!({ "thread": id, "turn": turn["id"], "root": turn["root"],
+        "authority": turn["authority"], "owner": "owner" });
+    let question = Question {
+        id: QuestionId::new(text(&row["id"])).unwrap(),
+        about: serde_json::from_value(about).unwrap(),
+        text: text(&row["value"]["question"]).to_owned(),
+        answers: answers(&row["value"]).unwrap(),
+    };
+    let end = row["answer"].as_str().map(|answer| QuestionEnd {
+        question: question.id.clone(),
+        at: 0,
+        ending: QuestionEnding::Answered {
+            answer: answer.to_owned(),
+            by: Answerer::Owner,
+        },
+    });
+    let standing = if active {
+        Standing::Active
+    } else {
+        Standing::Suspended
+    };
+    let (step, now) = step(end.as_ref());
+    let command = Command::Question {
+        bot: &bot(standing),
+        thread: &thread(state, id, &Value::Null),
+        question: &question,
+        new: turn_id("new"),
+        step,
+    };
+    let outcome = apply(decide(command, now)?);
+    let Some(end) = outcome.question_ends.first() else {
+        return Ok("no change".into());
+    };
+    let QuestionEnding::Answered { answer, by } = &end.ending else {
+        panic!("{end:?}")
+    };
+    let by = match by {
+        Answerer::Owner => "owner",
+        Answerer::Default => "expiry",
+    };
+    let turn = outcome.turn.unwrap();
+    let root = if turn.root == turn.id { "own" } else { "same" };
+    let authority = json!(turn.authority);
+    Ok(format!(
+        "{answer} by {by}, {root} root, {}",
+        text(&authority)
+    ))
+}
+
+/// How a question of TS changed.
+fn answered(case: &Value, id: &str) -> String {
+    let (before, after) = (&case["before"], &case["after"]);
+    let row = &after["questions"][id];
+    if row["answer"] == before["questions"][id]["answer"] {
+        return "no change".into();
+    }
+    let new = |turn: &&Value| {
+        before["turns"][text(&turn["id"])].is_null()
+            && turn["source"] == "answer"
+            && turn["threadId"] == after["turns"][text(&row["turnId"])]["threadId"]
+    };
+    let turn = rows(&after["turns"]).find(new).unwrap();
+    let root = if turn["root"] == turn["id"] {
+        "own"
+    } else {
+        "same"
+    };
+    let (answer, by) = (text(&row["answer"]), text(&row["answeredBy"]));
+    format!(
+        "{answer} by {by}, {root} root, {}",
+        text(&turn["authority"])
+    )
+}
+
+fn answer(case: &Value, args: &Value, id: &Value) -> (String, String) {
+    let row = &case["before"]["questions"][text(id)];
+    let ts = match case["error"].as_str() {
+        Some(_) => "refused".into(),
+        None => answered(case, text(id)),
+    };
+    let now = number(&case["args"]["now"]);
+    let here = question(&case["before"], row, true, |end| {
+        let answer = text(&args["answer"]).to_owned();
+        let by = owner();
+        (OnQuestion::Answer { by, answer, end }, now)
+    });
+    (ts, here.unwrap_or_else(|_| "refused".into()))
+}
+
+fn is_active(case: &Value, question: &Value) -> bool {
+    let turn = &case["before"]["turns"][text(&question["turnId"])];
+    let active = case["args"]["active"].as_array().unwrap();
+    active.contains(&turn["botId"])
+}
+
+fn expire_questions(case: &Value) -> (String, String) {
+    let now = number(&case["args"]["now"]);
+    let (mut ts, mut here) = (Vec::new(), Vec::new());
+    for row in rows(&case["before"]["questions"]) {
+        ts.push(answered(case, text(&row["id"])));
+        let active = is_active(case, row);
+        let ended = question(&case["before"], row, active, |_| (OnQuestion::Expire, now));
+        here.push(ended.unwrap_or_else(|_| "no change".into()));
+    }
+    let changed = |list: Vec<String>| -> Vec<String> {
+        list.into_iter().filter(|row| row != "no change").collect()
+    };
+    (format!("{:?}", changed(ts)), format!("{:?}", changed(here)))
+}
+
+fn questions_due(case: &Value) -> (String, String) {
+    let state = &case["before"];
+    let mut here = Vec::new();
+    for row in rows(&state["questions"]).filter(|row| is_active(case, row)) {
+        let mut state = state.clone();
+        state["cards"] = json!({});
+        state["questions"] = json!({ text(&row["id"]): row });
+        let thread = text(&state["turns"][text(&row["turnId"])]["threadId"]).to_owned();
+        here.extend(self::thread(&state, &thread, &Value::Null).expires_at());
+    }
+    let mut ts: Vec<u64> = case["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(number)
+        .collect();
+    ts.sort_unstable();
+    here.sort_unstable();
+    (format!("{ts:?}"), format!("{here:?}"))
+}
+
+// What a turn asks.
+
+fn ask(case: &Value) -> (String, String) {
+    let (args, before, after) = (&case["args"], &case["before"], &case["after"]);
+    let id = text(&args["turn"]);
+    let turn = &before["turns"][id];
+    let new = |table: &'static str| {
+        rows(&after[table]).filter(move |row| before[table][text(&row["id"])].is_null())
+    };
+    let mut ts: Vec<String> = Vec::new();
+    ts.extend(new("questions").map(|row| format!("question {:?}", row["expiresAt"].as_u64())));
+    ts.extend(new("cards").map(|row| format!("{} {}", text(&row["action"]["action"]), say(row))));
+    let refused = after["rejected"].as_array().into_iter().flatten();
+    let refused = refused.filter(|row| row["reason"].as_str().is_some());
+    ts.extend(refused.map(|row| {
+        let main = text(&row["reason"]).starts_with("Coordinator main Turn");
+        format!(
+            "no {}",
+            if main {
+                "main_thread"
+            } else {
+                text(&row["reason"])
+            }
+        )
+    }));
+    ts.sort();
+    let ts = match case["error"].as_str() {
+        Some(_) => "not valid".to_owned(),
+        None => format!("{ts:?}"),
+    };
+
+    let mut asks = Vec::new();
+    let kind = |action: &Value| Kind {
+        action: text(action).to_owned(),
+        contract: "1".into(),
+        repeatable: true,
+    };
+    if !args["ask_user"].is_null() {
+        let Some(answers) = answers(&args["ask_user"]) else {
+            return (ts, "not valid".into());
+        };
+        asks.push(NewAsk::Question {
+            id: QuestionId::new("question").unwrap(),
+            text: text(&args["ask_user"]["question"]).to_owned(),
+            answers,
+        });
+    }
+    for (place, action) in args["confirmable_action"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        asks.push(NewAsk::Action {
+            id: CardId::new(format!("card {place}")).unwrap(),
+            digest: "digest".into(),
+            action: Action {
+                kind: kind(&action["action"]),
+                summary: text(&action["summary"]).to_owned(),
+                draft: action["draft"].to_string(),
+            },
+        });
+    }
+    let proposal = &args["propose_rule"];
+    if !proposal.is_null() {
+        asks.push(NewAsk::Rule {
+            id: CardId::new("rule").unwrap(),
+            digest: "digest".into(),
+            kind: kind(&proposal["action"]),
+            reason: text(&proposal["reason"]).to_owned(),
+        });
+    }
+    // The rule of TS that the Host found covers any action, so that the test sees who asks for it.
+    let mut rules: Vec<Rule> = Vec::new();
+    if !args["rule"].is_null() {
+        let actions = [
+            &args["confirmable_action"][0]["action"],
+            &proposal["action"],
+        ];
+        for action in actions.into_iter().filter(|action| !action.is_null()) {
+            let row = json!({ "scope": "all", "action": action, "allowed": "1", "changed_at": 0 });
+            rules.push(serde_json::from_value(row).unwrap());
+        }
+    }
+    let row = thread(
+        before,
+        text(&turn["threadId"]),
+        &json!({ "submitted": { id: true } }),
+    );
+    let mut asking = asking(id);
+    asking.authority = serde_json::from_value(turn["authority"].clone()).unwrap();
+    let standing = if args["active"] == true {
+        Standing::Active
+    } else {
+        Standing::Archived
+    };
+    let command = Command::End {
+        bot: &bot(standing),
+        thread: &row,
+        root: &root(&Value::Null, text(&turn["root"])),
+        workers: &slots(&[])[0],
+        device: &slots(&["t"])[1],
+        run: RunId::new(id).unwrap(),
+        turn: &asking,
+        owner: &owner(),
+        rules: &rules,
+        report: Report::Ended {
+            outcome: Outcome::Succeeded {
+                note: None,
+                session: None,
+                asks,
+            },
+            used: None,
+            memory_changed: Vec::new(),
+        },
+    };
+    let outcome = apply(decide(command, number(&args["now"])).unwrap());
+    let thread = outcome.thread.unwrap();
+    let mut here: Vec<String> = Vec::new();
+    for ask in thread.asks() {
+        here.push(match ask {
+            Ask::Question { expires_at, .. } => format!("question {expires_at:?}"),
+            Ask::Card { card, step } => {
+                let card = outcome.cards.iter().find(|row| row.id == *card).unwrap();
+                let action = match &card.proposal {
+                    Proposal::Action(action) => action.kind.action.as_str(),
+                    Proposal::Rule { .. } => "propose_rule",
+                };
+                format!("{action} {}", say_step(step))
+            }
+        });
+    }
+    let refused = outcome.ends.iter().flat_map(|end| &end.refused);
+    here.extend(refused.map(|refused| format!("no {}", text(&json!(refused.why)))));
+    here.sort();
+    (ts, format!("{here:?}"))
 }
 
 // Budgets.
@@ -1337,6 +2076,9 @@ fn budget(rule: &str, case: &Value) -> Result<(String, String), &'static str> {
                 workers: &slots(&[])[0],
                 device: &slots(&["t"])[1],
                 run: RunId::new(run).unwrap(),
+                turn: &asking("busy"),
+                owner: &owner(),
+                rules: &[],
                 report: Report::Ended {
                     outcome: Outcome::Cancelled,
                     used,

@@ -1,9 +1,9 @@
 //! Walks every state that a thread can reach with a few turns, runs and messages, and checks what
 //! must hold in each of them. A second group of tests covers limits that the walk leaves out.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, RunId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, PersonId, RunId, ThreadId, TurnId};
 use byok_kernel::InstallationId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -96,12 +96,7 @@ fn rows(decision: Decision) -> (Vec<Row>, Vec<Effect>, Reply) {
 fn thread_in(rows: &[Row]) -> Option<&Thread> {
     rows.iter().find_map(|row| match row {
         Row::Thread(thread) => Some(thread),
-        Row::Bot(_)
-        | Row::Turn(_)
-        | Row::TurnEnd(_)
-        | Row::Root(_)
-        | Row::Slots(_)
-        | Row::Receipt(_) => None,
+        _ => None,
     })
 }
 
@@ -199,6 +194,7 @@ impl World {
         let new = turn(&format!("t{}", self.turns.len()));
         let retry = RunId::new(format!("r{}", self.runs)).unwrap();
         let live = Live::default();
+        let owner = PersonId::new("owner").unwrap();
         let coalesce = coalesce();
         let report = |report: Report| {
             let running = thread.running().unwrap();
@@ -209,6 +205,9 @@ impl World {
                 workers: &self.slots[0],
                 device: &self.slots[1],
                 run: running.run.clone(),
+                turn: &self.turns[&running.turn],
+                owner: &owner,
+                rules: &[],
                 report,
             }
         };
@@ -263,6 +262,7 @@ impl World {
             Step::Succeed(keeps) => ended(Outcome::Succeeded {
                 note: None,
                 session: keeps.then(|| format!("s{}", self.runs)),
+                asks: Vec::new(),
             }),
             Step::Fail => ended(Outcome::Failed(Failure::NotRun)),
             Step::Stopped => ended(Outcome::Cancelled),
@@ -333,7 +333,7 @@ impl World {
                     let place = usize::from(matches!(slots.of(), SlotsOf::Device(_)));
                     next.slots[place] = slots;
                 }
-                Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
+                row => panic!("{step:?} {row:?}"),
             }
         }
         for effect in effects {
@@ -353,6 +353,7 @@ impl World {
                 Effect::Release { session } => {
                     assert!(next.sessions.remove(&session), "{step:?} {session}");
                 }
+                Effect::StopAction { .. } => panic!("{step:?}"),
             }
         }
         next
@@ -455,6 +456,7 @@ fn walk(start: World, bounds: Bounds) -> BTreeSet<&'static str> {
             Status::Resolved { .. } => "resolved",
             Status::NeedsYou(_) => "needs you",
             Status::Working { .. } => "working",
+            Status::Acting { .. } => "acting",
             Status::Waiting { .. } => "waiting",
             Status::ReadyForReview { .. } => "ready for review",
             Status::Idle(_) => "idle",
@@ -518,12 +520,7 @@ fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
     let (rows, _, _) = rows(decide(command, now).unwrap());
     let turn = rows.iter().find_map(|row| match row {
         Row::Turn(turn) => Some(turn.clone()),
-        Row::Bot(_)
-        | Row::Thread(_)
-        | Row::TurnEnd(_)
-        | Row::Root(_)
-        | Row::Slots(_)
-        | Row::Receipt(_) => None,
+        _ => None,
     });
     (thread_in(&rows).unwrap().clone(), turn.unwrap())
 }
@@ -648,12 +645,7 @@ fn two_threads_cannot_both_take_the_last_slot() {
             let decision = start(thread, &before, limit, &Limits::DEFAULT).unwrap();
             let slots = rows(decision).0.into_iter().filter_map(|row| match row {
                 Row::Slots(slots) => Some(slots),
-                Row::Bot(_)
-                | Row::Thread(_)
-                | Row::Turn(_)
-                | Row::TurnEnd(_)
-                | Row::Root(_)
-                | Row::Receipt(_) => None,
+                _ => None,
             });
             slots.collect()
         };

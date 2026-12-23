@@ -1,0 +1,780 @@
+//! Walks every state that the questions and cards of a thread can reach, and checks in each of
+//! them that nobody but the owner lets an action happen, and that it happens at most once.
+#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
+
+use byok_bot_collaboration::rules::*;
+use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, RunId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+const NOW: u64 = 1_000;
+/// The time of every card, approval, action and question of the walk is over.
+const LATE: u64 = NOW + CARD_MS;
+const RUN_MS: u64 = 30_000;
+const TURNS: usize = 4;
+
+fn owner() -> PersonId {
+    PersonId::new("owner").unwrap()
+}
+
+fn turn(id: &str) -> TurnId {
+    TurnId::new(id).unwrap()
+}
+
+fn kind(contract: &str) -> Kind {
+    Kind {
+        action: "send".into(),
+        contract: contract.into(),
+        repeatable: true,
+    }
+}
+
+fn action(id: &str) -> NewAsk {
+    NewAsk::Action {
+        id: CardId::new(id).unwrap(),
+        digest: format!("digest of {id}"),
+        action: Action {
+            kind: kind("1"),
+            summary: "Send".into(),
+            draft: "{}".into(),
+        },
+    }
+}
+
+fn proposal(id: &str) -> NewAsk {
+    NewAsk::Rule {
+        id: CardId::new(id).unwrap(),
+        digest: format!("digest of {id}"),
+        kind: kind("1"),
+        reason: "You always say yes".into(),
+    }
+}
+
+fn question(id: &str) -> NewAsk {
+    let option = |id: &str| Choice {
+        id: id.into(),
+        label: id.into(),
+        consequence: None,
+    };
+    let default = DefaultAnswer {
+        option: "wait".into(),
+        after_ms: Choices::DEFAULT_AFTER_MIN_MS,
+    };
+    let options = vec![option("go"), option("wait")];
+    let choices = Choices::new(options, "go".into(), true, Some(default)).unwrap();
+    NewAsk::Question {
+        id: QuestionId::new(id).unwrap(),
+        text: "Go?".into(),
+        answers: Answers::Choice(choices),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct World {
+    bot: Bot,
+    thread: Thread,
+    turns: BTreeMap<TurnId, Turn>,
+    ended: BTreeSet<TurnId>,
+    cards: BTreeMap<CardId, Card>,
+    card_ends: BTreeMap<CardId, CardEnd>,
+    questions: BTreeMap<QuestionId, Question>,
+    question_ends: BTreeMap<QuestionId, QuestionEnd>,
+    rule: Option<Rule>,
+    /// Cards that the owner approved as shown, or that the owner's rule covered.
+    allowed: BTreeSet<CardId>,
+    /// Cards whose action somebody carried out.
+    acted: BTreeSet<CardId>,
+}
+
+#[derive(Clone, Debug)]
+enum Move {
+    Standing(Standing),
+    Run,
+    /// The running turn ends and asks.
+    Ask(&'static str),
+    Close,
+    Reopen,
+    Revoke,
+    Decide(CardId, Verdict),
+    /// Another person, another card on the screen, or the owner after the time.
+    Wrong(CardId, Verdict, &'static str),
+    Start(CardId, Option<&'static str>, u64),
+    End(CardId, ActionReport, u64),
+    CancelCard(CardId, &'static str),
+    ExpireCard(CardId, u64),
+    Answer(QuestionId, &'static str),
+    WrongAnswer(QuestionId, &'static str),
+    ExpireQuestion(QuestionId, u64),
+}
+
+impl World {
+    /// A thread in which the turn `t0` runs.
+    fn new(authority: Authority) -> Self {
+        let row = json!({ "id": "bot", "standing": "active" });
+        let bot: Bot = serde_json::from_value(row).unwrap();
+        let open = Command::OpenThread {
+            bot: &bot,
+            id: ThreadId::new("thread").unwrap(),
+            routine: false,
+            title: Title::new("Work").unwrap(),
+            provider: None,
+        };
+        let Ok(Decision::Commit { rows, .. }) = decide(open, NOW) else {
+            panic!()
+        };
+        let Some(Row::Thread(thread)) = rows.into_iter().next() else {
+            panic!()
+        };
+        let mut world = Self {
+            bot,
+            thread,
+            turns: BTreeMap::new(),
+            ended: BTreeSet::new(),
+            cards: BTreeMap::new(),
+            card_ends: BTreeMap::new(),
+            questions: BTreeMap::new(),
+            question_ends: BTreeMap::new(),
+            rule: None,
+            allowed: BTreeSet::new(),
+            acted: BTreeSet::new(),
+        };
+        let command = Command::Trigger {
+            bot: &world.bot,
+            thread: &world.thread,
+            new: turn("t0"),
+            request: "event".into(),
+            authority,
+        };
+        let decision = decide(command, NOW).unwrap();
+        world = world.after(&Move::Reopen, decision);
+        let decision = world.decide(&Move::Run).unwrap();
+        world.after(&Move::Run, decision)
+    }
+
+    fn steps(&self) -> Vec<Move> {
+        let mut steps = vec![
+            Move::Standing(Standing::Active),
+            Move::Standing(Standing::Suspended),
+            Move::Close,
+            Move::Reopen,
+        ];
+        if self.rule.is_some() {
+            steps.push(Move::Revoke);
+        }
+        if self.thread.next().is_some() {
+            steps.push(Move::Run);
+        }
+        if self.thread.running().is_some() {
+            steps.push(Move::Ask(""));
+            if self.questions.is_empty() && self.cards.len() < 2 {
+                steps.push(Move::Ask("q"));
+            }
+            if self.cards.len() < 2 {
+                steps.extend([Move::Ask("a"), Move::Ask("r")]);
+            }
+            if self.cards.is_empty() {
+                steps.push(Move::Ask("qa"));
+            }
+        }
+        let verdicts = [Verdict::Approve, Verdict::ApproveAlways, Verdict::Reject];
+        for card in self.cards.keys() {
+            for verdict in verdicts {
+                steps.push(Move::Decide(card.clone(), verdict));
+                for wrong in ["person", "digest", "time"] {
+                    steps.push(Move::Wrong(card.clone(), verdict, wrong));
+                }
+            }
+            for offer in [Some("1"), Some("2"), None] {
+                steps.push(Move::Start(card.clone(), offer, NOW));
+            }
+            steps.push(Move::Start(card.clone(), Some("1"), LATE));
+            let done = ActionReport::Done { result: None };
+            steps.push(Move::End(card.clone(), done.clone(), NOW));
+            steps.push(Move::End(card.clone(), done, LATE));
+            steps.push(Move::End(card.clone(), ActionReport::HostRestarted, NOW));
+            steps.push(Move::CancelCard(card.clone(), "owner"));
+            steps.push(Move::CancelCard(card.clone(), "somebody"));
+            steps.push(Move::ExpireCard(card.clone(), NOW));
+            steps.push(Move::ExpireCard(card.clone(), LATE));
+        }
+        for question in self.questions.keys() {
+            steps.push(Move::Answer(question.clone(), "go"));
+            for wrong in ["person", "option", "time"] {
+                steps.push(Move::WrongAnswer(question.clone(), wrong));
+            }
+            steps.push(Move::ExpireQuestion(question.clone(), NOW));
+            steps.push(Move::ExpireQuestion(question.clone(), LATE));
+        }
+        steps
+    }
+
+    fn on_card(&self, card: &CardId, step: OnCard<'_>, now: u64) -> Result<Decision, Refusal> {
+        let command = Command::Card {
+            thread: &self.thread,
+            card: &self.cards[card],
+            new: turn(&format!("t{}", self.turns.len())),
+            step,
+        };
+        decide(command, now)
+    }
+
+    fn verdict(
+        &self,
+        card: &CardId,
+        verdict: Verdict,
+        by: &str,
+        shown: &str,
+        now: u64,
+    ) -> Result<Decision, Refusal> {
+        let step = OnCard::Decide {
+            bot: &self.bot,
+            by: PersonId::new(by).unwrap(),
+            shown: shown.into(),
+            verdict,
+            rule: self.rule.as_ref(),
+            end: self.card_ends.get(card),
+        };
+        self.on_card(card, step, now)
+    }
+
+    fn on_question(
+        &self,
+        question: &QuestionId,
+        step: OnQuestion<'_>,
+        now: u64,
+    ) -> Result<Decision, Refusal> {
+        let command = Command::Question {
+            bot: &self.bot,
+            thread: &self.thread,
+            question: &self.questions[question],
+            new: turn(&format!("t{}", self.turns.len())),
+            step,
+        };
+        decide(command, now)
+    }
+
+    fn answer(
+        &self,
+        question: &QuestionId,
+        by: &str,
+        answer: &str,
+        now: u64,
+    ) -> Result<Decision, Refusal> {
+        let step = OnQuestion::Answer {
+            by: PersonId::new(by).unwrap(),
+            answer: answer.into(),
+            end: self.question_ends.get(question),
+        };
+        self.on_question(question, step, now)
+    }
+
+    fn end_turn(&self, asks: Vec<NewAsk>, now: u64) -> Result<Decision, Refusal> {
+        let running = self.thread.running().unwrap();
+        let [workers, device] = slots(true);
+        let rules: Vec<Rule> = self.rule.iter().cloned().collect();
+        let command = Command::End {
+            bot: &self.bot,
+            thread: &self.thread,
+            root: &root(&running.root),
+            workers: &workers,
+            device: &device,
+            run: running.run.clone(),
+            turn: &self.turns[&running.turn],
+            owner: &owner(),
+            rules: &rules,
+            report: Report::Ended {
+                outcome: Outcome::Succeeded {
+                    note: None,
+                    session: None,
+                    asks,
+                },
+                used: None,
+                memory_changed: Vec::new(),
+            },
+        };
+        decide(command, now)
+    }
+
+    fn decide(&self, step: &Move) -> Result<Decision, Refusal> {
+        let (bot, thread) = (&self.bot, &self.thread);
+        match step {
+            Move::Standing(standing) => {
+                let standing = *standing;
+                decide(Command::SetStanding { bot, standing }, NOW)
+            }
+            Move::Run => {
+                let [workers, device] = slots(false);
+                let command = Command::Start {
+                    bot,
+                    thread,
+                    root: &root(&thread.next().unwrap().root),
+                    run: RunId::new(format!("r{}", self.ended.len())).unwrap(),
+                    setup: Setup {
+                        provider: "provider".into(),
+                        runtime: "runtime".into(),
+                        account: None,
+                        opening: "1".into(),
+                    },
+                    workers: &workers,
+                    device: &device,
+                    device_limit: 16,
+                    limits: &Limits::DEFAULT,
+                };
+                decide(command, NOW)
+            }
+            Move::Ask(what) => {
+                let id = format!("c{}", self.cards.len());
+                let asks = what.chars().map(|ask| match ask {
+                    'q' => question("q"),
+                    'a' => action(&id),
+                    _ => proposal(&id),
+                });
+                self.end_turn(asks.collect(), NOW)
+            }
+            Move::Close => {
+                let command = Command::CloseThread {
+                    thread,
+                    routine_active: false,
+                };
+                decide(command, NOW)
+            }
+            Move::Reopen => decide(Command::ReopenThread { thread }, NOW),
+            Move::Revoke => {
+                let rule = self.rule.as_ref().unwrap();
+                decide(Command::Revoke { rule }, NOW)
+            }
+            Move::Decide(card, verdict) => {
+                let shown = &self.cards[card].digest;
+                self.verdict(card, *verdict, "owner", shown, NOW)
+            }
+            Move::Wrong(card, verdict, wrong) => {
+                let shown = &self.cards[card].digest;
+                match *wrong {
+                    "person" => self.verdict(card, *verdict, "somebody", shown, NOW),
+                    "digest" => self.verdict(card, *verdict, "owner", "another", NOW),
+                    _ => self.verdict(card, *verdict, "owner", shown, LATE),
+                }
+            }
+            Move::Start(card, contract, now) => {
+                let offer = contract.map(|contract| Offer::new(kind(contract), RUN_MS).unwrap());
+                let offer = offer.as_ref();
+                self.on_card(card, OnCard::Start { bot, offer }, *now)
+            }
+            Move::End(card, report, now) => {
+                let report = report.clone();
+                self.on_card(card, OnCard::End { report }, *now)
+            }
+            Move::CancelCard(card, by) => {
+                let by = PersonId::new(*by).unwrap();
+                self.on_card(card, OnCard::Cancel { by }, NOW)
+            }
+            Move::ExpireCard(card, now) => self.on_card(card, OnCard::Expire, *now),
+            Move::Answer(question, answer) => self.answer(question, "owner", answer, NOW),
+            Move::WrongAnswer(question, wrong) => match *wrong {
+                "person" => self.answer(question, "somebody", "go", NOW),
+                "option" => self.answer(question, "owner", "neither", NOW),
+                _ => self.answer(question, "owner", "go", LATE),
+            },
+            Move::ExpireQuestion(question, now) => {
+                self.on_question(question, OnQuestion::Expire, *now)
+            }
+        }
+    }
+
+    /// The world after the commit. It fails when a row contradicts an earlier one.
+    fn after(&self, step: &Move, decision: Decision) -> Self {
+        let mut next = self.clone();
+        let Decision::Commit {
+            rows,
+            effects,
+            reply,
+        } = decision
+        else {
+            return next;
+        };
+        let bound = self.thread.queue().len() + self.thread.asks().len() + 8;
+        assert!(rows.len() <= bound, "{step:?} {rows:?}");
+        if let Move::Decide(card, Verdict::Approve | Verdict::ApproveAlways) = step {
+            next.allowed.insert(card.clone());
+        }
+        for row in rows {
+            match row {
+                Row::Bot(bot) => next.bot = bot,
+                Row::Thread(thread) => next.thread = thread,
+                Row::Turn(turn) => {
+                    self.check_follow_up(step, &turn);
+                    assert_eq!(next.turns.insert(turn.id.clone(), turn), None, "{step:?}");
+                }
+                Row::TurnEnd(end) => assert!(next.ended.insert(end.turn), "{step:?}"),
+                Row::Card(card) => {
+                    let covered = self.rule.as_ref().is_some_and(Rule::is_allowed);
+                    if covered && matches!(card.proposal, Proposal::Action(_)) {
+                        next.allowed.insert(card.id.clone());
+                    }
+                    assert_eq!(next.cards.insert(card.id.clone(), card), None, "{step:?}");
+                }
+                Row::CardEnd(end) => {
+                    let old = next.card_ends.insert(end.card.clone(), end);
+                    assert_eq!(old, None, "{step:?}");
+                }
+                Row::Question(question) => {
+                    let old = next.questions.insert(question.id.clone(), question);
+                    assert_eq!(old, None, "{step:?}");
+                }
+                Row::QuestionEnd(end) => {
+                    let old = next.question_ends.insert(end.question.clone(), end);
+                    assert_eq!(old, None, "{step:?}");
+                }
+                Row::Rule(rule) => {
+                    // Only a word of the owner about this very card or rule changes a rule.
+                    let asked = match step {
+                        Move::Decide(card, Verdict::Approve) => {
+                            matches!(self.cards[card].proposal, Proposal::Rule { .. })
+                        }
+                        Move::Decide(card, Verdict::ApproveAlways) => {
+                            matches!(self.cards[card].proposal, Proposal::Action(_))
+                        }
+                        Move::Revoke => !rule.is_allowed(),
+                        _ => false,
+                    };
+                    assert!(asked, "{step:?} {rule:?}");
+                    assert_eq!(*rule.scope(), Scope::Bot(self.bot.id().clone()));
+                    next.rule = Some(rule);
+                }
+                Row::Root(_) | Row::Slots(_) => {}
+                Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
+            }
+        }
+        if let Reply::Act { card, .. } = reply {
+            assert!(self.allowed.contains(&card), "{step:?} {self:?}");
+            assert!(matches!(step, Move::Start(_, Some("1"), NOW)), "{step:?}");
+            assert_eq!(self.bot.standing(), Standing::Active);
+            assert!(next.acted.insert(card), "{step:?} {self:?}");
+        }
+        for effect in effects {
+            if let Effect::StopAction { card } = effect {
+                assert!(self.acted.contains(&card), "{step:?}");
+            }
+        }
+        next
+    }
+
+    /// What the turn that follows an ask carries.
+    fn check_follow_up(&self, step: &Move, turn: &Turn) {
+        let about = match &turn.source {
+            Source::Action { card } => &self.cards[card].about,
+            Source::Answer { question } => &self.questions[question].about,
+            _ => return,
+        };
+        if matches!(step, Move::Answer(..)) {
+            assert_eq!(turn.authority, Authority::Owner);
+            assert_eq!(turn.root, turn.id);
+        } else {
+            // Nobody but the owner can raise it, and the same budget pays.
+            assert_eq!(turn.authority, about.authority, "{step:?}");
+            assert_eq!(turn.root, about.root, "{step:?}");
+        }
+    }
+
+    fn check(&self) {
+        let (mut cards, mut questions) = (BTreeSet::new(), BTreeSet::new());
+        let mut statuses = [None, None];
+        for ask in self.thread.asks() {
+            match ask {
+                Ask::Card { card, step } => {
+                    assert!(cards.insert(card), "{self:?}");
+                    let pending = matches!(step, Step::Pending { .. });
+                    assert!(pending || self.allowed.contains(card), "{self:?}");
+                    if pending {
+                        statuses[1].get_or_insert(card.as_str());
+                    }
+                }
+                Ask::Question { question, .. } => {
+                    assert!(questions.insert(question), "{self:?}");
+                    statuses[0].get_or_insert(question.as_str());
+                }
+            }
+        }
+        // Each card and question is open or has one end.
+        let ended = |id: &CardId| self.card_ends.contains_key(id);
+        assert!(!cards.iter().any(|id| ended(id)), "{self:?}");
+        cards.extend(self.card_ends.keys());
+        assert_eq!(cards, self.cards.keys().collect(), "{self:?}");
+        let ended = |id: &QuestionId| self.question_ends.contains_key(id);
+        assert!(!questions.iter().any(|id| ended(id)), "{self:?}");
+        questions.extend(self.question_ends.keys());
+        assert_eq!(questions, self.questions.keys().collect(), "{self:?}");
+        // An end says that an action happened only if somebody carried it out.
+        for (id, end) in &self.card_ends {
+            let started = match &end.ending {
+                CardEnding::Approved { outcome, .. } => {
+                    let of_rule = matches!(self.cards[id].proposal, Proposal::Rule { .. });
+                    assert!(self.allowed.contains(id), "{self:?}");
+                    !of_rule && !matches!(outcome, ActionOutcome::NotRun { .. })
+                }
+                CardEnding::Rejected | CardEnding::Expired => false,
+            };
+            assert_eq!(started, self.acted.contains(id), "{self:?}");
+        }
+        // Each turn waits, runs or has ended.
+        let queue = self.thread.queue().iter().map(|queued| &queued.turn);
+        let running = self.thread.running().map(|running| &running.turn);
+        let mut turns: Vec<&TurnId> = queue.chain(running).chain(&self.ended).collect();
+        turns.sort();
+        assert_eq!(turns, self.turns.keys().collect::<Vec<_>>(), "{self:?}");
+        if self.thread.is_open() {
+            let shown = match self.thread.status(&Live::default()) {
+                Status::NeedsYou(Need::Question { question }) => [Some(question.to_string()), None],
+                Status::NeedsYou(Need::Card { card }) => [None, Some(card.to_string())],
+                _ => [None, None],
+            };
+            let first = match statuses {
+                [Some(question), _] => [Some(question.to_owned()), None],
+                [None, card] => [None, card.map(str::to_owned)],
+            };
+            assert_eq!(shown, first, "{self:?}");
+        }
+        let row = serde_json::to_value(&self.thread).unwrap();
+        assert_eq!(serde_json::from_value::<Thread>(row).unwrap(), self.thread);
+    }
+}
+
+fn root(id: &TurnId) -> Root {
+    let row = json!({ "id": id, "spent": { "ms": 0, "tokens": 0 }, "running": {},
+        "limits": { "ms": null, "tokens": null } });
+    serde_json::from_value(row).unwrap()
+}
+
+/// The slots of the Bot and of its device, with the thread in them or not.
+fn slots(taken: bool) -> [Slots; 2] {
+    let device = SlotsOf::Device(InstallationId::new("device").unwrap());
+    [SlotsOf::Bot(BotId::new("bot").unwrap()), device].map(|of| {
+        let mut row = serde_json::to_value(Slots::new(of)).unwrap();
+        if taken {
+            row["threads"] = json!(["thread"]);
+        }
+        serde_json::from_value(row).unwrap()
+    })
+}
+
+fn walk(start: World) -> usize {
+    let mut seen = HashSet::from([start.clone()]);
+    let mut open = vec![start];
+    while let Some(world) = open.pop() {
+        world.check();
+        for step in world.steps() {
+            let decision = world.decide(&step);
+            // What the wrong person says, or what the owner says about something else or too late,
+            // changes nothing in any state.
+            let wrong = match &step {
+                Move::Wrong(..) | Move::WrongAnswer(..) => true,
+                Move::CancelCard(_, by) => *by != "owner",
+                _ => false,
+            };
+            let Ok(decision) = decision else { continue };
+            if wrong {
+                let quiet = matches!(decision, Decision::Unchanged(_));
+                let late = matches!(
+                    &step,
+                    Move::Wrong(_, _, "time") | Move::WrongAnswer(_, "time")
+                );
+                assert!(quiet && late, "{step:?} {world:?}");
+                continue;
+            }
+            let next = world.after(&step, decision);
+            // No bound on what follows from an ask: each has one turn.
+            if next.turns.len() <= TURNS && seen.insert(next.clone()) {
+                open.push(next);
+            }
+        }
+    }
+    seen.len()
+}
+
+#[test]
+fn an_action_happens_once_and_only_as_the_owner_approved_it() {
+    let states = walk(World::new(Authority::Bot));
+    assert!(states > 10_000, "{states}");
+}
+
+#[test]
+fn content_from_outside_can_ask_but_not_act() {
+    let world = World::new(Authority::Outside);
+    let asks = vec![question("q"), action("a"), proposal("r")];
+    let decision = world.end_turn(asks, NOW).unwrap();
+    let Decision::Commit { rows, .. } = &decision else {
+        panic!()
+    };
+    let refused = rows.iter().find_map(|row| match row {
+        Row::TurnEnd(end) => Some(end.refused.clone()),
+        _ => None,
+    });
+    let refused: Vec<(String, NoAsk)> = refused
+        .unwrap()
+        .into_iter()
+        .map(|refused| (refused.ask, refused.why))
+        .collect();
+    let outside = |id: &str| (id.to_owned(), NoAsk::FromOutside);
+    assert_eq!(refused, [outside("a"), outside("r")]);
+    // The default answer, which the Bot chose itself, does not lift this.
+    let world = world.after(&Move::Ask("q"), decision);
+    let q = QuestionId::new("q").unwrap();
+    let step = Move::ExpireQuestion(q, LATE);
+    let world = world.after(&step, world.decide(&step).unwrap());
+    let next = &world.turns[&world.thread.next().unwrap().turn];
+    assert_eq!(next.authority, Authority::Outside);
+}
+
+/// The step of the only card after `t0` proposed an action of this kind under this rule.
+fn proposed(world: &World, rule: serde_json::Value, kind: Kind) -> Step {
+    let mut world = world.clone();
+    world.rule = Some(serde_json::from_value(rule).unwrap());
+    let NewAsk::Action { id, digest, action } = action("a") else {
+        panic!()
+    };
+    let action = Action { kind, ..action };
+    let ask = NewAsk::Action { id, digest, action };
+    let Decision::Commit { rows, .. } = world.end_turn(vec![ask], NOW).unwrap() else {
+        panic!()
+    };
+    let thread = rows.iter().find_map(|row| match row {
+        Row::Thread(thread) => Some(thread),
+        _ => None,
+    });
+    match &thread.unwrap().asks()[0] {
+        Ask::Card { step, .. } => step.clone(),
+        ask => panic!("{ask:?}"),
+    }
+}
+
+#[test]
+fn a_rule_covers_only_what_the_owner_allowed() {
+    let world = World::new(Authority::Bot);
+    let rule = |scope: serde_json::Value, action: &str, allowed: Option<&str>| {
+        json!({ "scope": scope,
+        "action": action, "allowed": allowed, "changed_at": 0 })
+    };
+    let mine = || json!({ "bot": "bot" });
+    for (rule, by) in [
+        (
+            rule(mine(), "send", Some("1")),
+            Scope::Bot(world.bot.id().clone()),
+        ),
+        (rule(json!("all"), "send", Some("1")), Scope::All),
+    ] {
+        let approval = Approval {
+            by: Approver::Rule(by),
+            at: NOW,
+        };
+        let at = proposed(&world, rule.clone(), kind("1"));
+        assert_eq!(at, Step::Approved { approval });
+        // The action means something else now, or the Host wants every one of them to be asked.
+        let always_asked = Kind {
+            repeatable: false,
+            ..kind("1")
+        };
+        for kind in [kind("2"), always_asked] {
+            let at = proposed(&world, rule.clone(), kind);
+            assert!(matches!(at, Step::Pending { .. }), "{at:?}");
+        }
+        // The owner stopped the turn that asks.
+        let mut stopped = world.clone();
+        let mut row = serde_json::to_value(&world.thread).unwrap();
+        row["running"]["cancelling"] = json!(true);
+        stopped.thread = serde_json::from_value(row).unwrap();
+        let at = proposed(&stopped, rule, kind("1"));
+        assert!(matches!(at, Step::Pending { .. }), "{at:?}");
+    }
+    for rule in [
+        rule(json!({ "bot": "other" }), "send", Some("1")),
+        rule(mine(), "pay", Some("1")),
+        rule(mine(), "send", None),
+    ] {
+        let at = proposed(&world, rule, kind("1"));
+        assert!(matches!(at, Step::Pending { .. }), "{at:?}");
+    }
+}
+
+#[test]
+fn a_repeated_start_does_not_act_again() {
+    let mut world = World::new(Authority::Bot);
+    let card = CardId::new("c0").unwrap();
+    for step in [Move::Ask("a"), Move::Decide(card.clone(), Verdict::Approve)] {
+        let decision = world.decide(&step).unwrap();
+        world = world.after(&step, decision);
+    }
+    let offer = Offer::new(kind("1"), RUN_MS).unwrap();
+    let ask = |receipt| {
+        let step = OnCard::Start {
+            bot: &world.bot,
+            offer: Some(&offer),
+        };
+        let command = Command::Card {
+            thread: &world.thread,
+            card: &world.cards[&card],
+            new: turn("new"),
+            step,
+        };
+        let request = Request {
+            key: "key",
+            digest: "digest",
+            receipt,
+        };
+        decide_once(request, command, NOW).unwrap()
+    };
+    let Decision::Commit { rows, reply, .. } = ask(None) else {
+        panic!()
+    };
+    let until = NOW + RUN_MS;
+    assert_eq!(
+        reply,
+        Reply::Act {
+            card: card.clone(),
+            until
+        }
+    );
+    let Some(Row::Receipt(receipt)) = rows.last() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(ask(Some(receipt)), Decision::Unchanged(Reply::Done));
+}
+
+#[test]
+fn an_open_ask_keeps_a_place_for_its_answer() {
+    let mut world = World::new(Authority::Bot);
+    let asks = |count: usize| (0..count).map(|n| question(&format!("q{n}"))).collect();
+    let decision = world.end_turn(asks(ASKS_MAX + 1), NOW).unwrap();
+    let Decision::Commit { rows, .. } = &decision else {
+        panic!()
+    };
+    let refused = rows.iter().find_map(|row| match row {
+        Row::TurnEnd(end) => Some(end.refused.clone()),
+        _ => None,
+    });
+    assert_eq!(refused.unwrap()[0].why, NoAsk::TooMany);
+    world = world.after(&Move::Ask("q"), decision);
+    assert_eq!(world.thread.asks().len(), ASKS_MAX);
+    let mut trigger = |id: String| {
+        let command = Command::Trigger {
+            bot: &world.bot,
+            thread: &world.thread,
+            new: turn(&id),
+            request: "event".into(),
+            authority: Authority::Bot,
+        };
+        let decision = decide(command, NOW)?;
+        world = world.after(&Move::Reopen, decision);
+        Ok(())
+    };
+    for place in ASKS_MAX..QUEUE_MAX {
+        trigger(format!("e{place}")).unwrap();
+    }
+    assert_eq!(trigger("one more".into()), Err(Refusal::QueueFull));
+    for question in world.questions.keys().cloned().collect::<Vec<_>>() {
+        let step = Move::Answer(question, "go");
+        let decision = world.decide(&step).unwrap();
+        world = world.after(&step, decision);
+    }
+    assert_eq!(world.thread.queue().len(), QUEUE_MAX);
+}

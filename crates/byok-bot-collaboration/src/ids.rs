@@ -55,6 +55,12 @@ id! {
     ThreadId;
     /// One piece of work in a thread, answered by one reply.
     TurnId;
+    /// One thing that a Bot wants to do and that the owner has to allow.
+    CardId;
+    /// One question of a Bot to the owner.
+    QuestionId;
+    /// A person as the Host verified them.
+    PersonId;
     /// The run that the Host carries out for a turn. The Host retries it without asking here.
     // TODO(#58): use `byok_kernel::RunId` as soon as it is on main.
     RunId;

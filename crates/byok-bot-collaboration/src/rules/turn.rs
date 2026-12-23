@@ -1,5 +1,5 @@
-use super::Refusal;
-use crate::{ThreadId, TurnId};
+use super::{Refusal, Refused};
+use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
 /// What was asked for. It is written once, except that a turn of the owner that still waits can
@@ -27,12 +27,18 @@ pub enum Source {
     /// Something outside the conversation happened: a schedule came due, or a product reports an
     /// event.
     Event { request: String },
+    /// A question of the Bot has its answer: see the [`QuestionEnd`](super::QuestionEnd).
+    Answer { question: QuestionId },
+    /// The owner refused an action, or the action ended: see the [`CardEnd`](super::CardEnd).
+    Action { card: CardId },
 }
 
 /// Whose word a request carries. Work never has more authority than what caused it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Authority {
+    /// Content that nobody here wrote. Such work can answer and ask, but it cannot propose actions.
+    Outside,
     Bot,
     Owner,
 }
@@ -54,6 +60,8 @@ pub struct TurnEnd {
     pub turn: TurnId,
     pub at: u64,
     pub ending: Ending,
+    /// What the turn asked for and did not get.
+    pub refused: Vec<Refused>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

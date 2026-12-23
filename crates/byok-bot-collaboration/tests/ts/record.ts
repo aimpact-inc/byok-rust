@@ -29,14 +29,24 @@ const facts = (state: any, source: any) => {
 };
 
 /** Only the rows that a case is about, so that the file stays readable. */
-interface Case { args: unknown; state?: any; thread?: string; root?: string; open?: boolean }
+interface Case { args: unknown; state?: any; thread?: string; root?: string; open?: boolean; card?: any }
 type Read = (...args: any[]) => Case | false;
 const plain: Read = (...args) => ({ args });
 const onRoot: Read = (state, root, ...args) => ({ state, root, args: { root, rest: args } });
 const onThread: Read = (state, thread, ...args) => ({ state, thread, args: { thread, rest: args } });
 /** The owner commands that have a rule in the crate. */
-const KINDS = new Set(['input', 'cancel_turn', 'rename_thread', 'close_thread', 'reopen_thread', 'mark_thread_viewed', 'review_thread', 'open_thread']);
+const KINDS = new Set(['input', 'cancel_turn', 'rename_thread', 'close_thread', 'reopen_thread', 'mark_thread_viewed', 'review_thread', 'open_thread',
+  'answer', 'decide', 'cancel_card']);
+/** The thread of the question or the card that an owner command names. */
+const askedIn = (state: any, command: any) => {
+  const row = command.kind === 'answer' ? state.questions[command.questionId] : state.cards?.[command.cardId];
+  return state.turns?.[row?.turnId]?.threadId;
+};
+const onCard: Read = (card, ...args) => ({ card, args });
+/** A step for all rows states nothing when no row is asked about. */
+const onAsks = (table: string): Read => (state, ...args) => Object.keys(state[table] ?? {}).length > 0 && ({ state, args });
 const { inactive } = await import(join(rules, 'team.ts'));
+const activeBots = (state: any) => Object.keys(state.team.bots).filter(id => !inactive(state.team.bots[id]));
 const WATCHED: Record<string, Record<string, Read>> = {
   coalesce: {
     coalescePolicy: plain,
@@ -67,12 +77,31 @@ const WATCHED: Record<string, Record<string, Read>> = {
     ({ state, thread: turn.threadId, root: turn.root, args: { turn: turn.id, now: options.now,
       active: !inactive(state.team.bots[turn.botId]), facts: facts(state, source) } }) },
   'terminal-facts': { retryDeclinedResume: (state, turn, ...args) => ({ state, thread: turn.threadId, args: { turn: turn.id, rest: args } }) },
+  cards: {
+    expireCards: onAsks('cards'), expireCardRuns: onAsks('cards'), reportCardDecisions: state => onAsks('cards')(state),
+    startCardRun: onCard, endCardRun: onCard, settleCardRun: onCard, cancelCardRun: onCard, settleCardCall: onCard,
+  },
+  questions: {
+    expireQuestions: (state, now) => ({ state, args: { now, active: activeBots(state) } }),
+    questionDue: state => ({ state, args: { active: activeBots(state) } }),
+    recordQuestionAnswer: (state, question, answer, by, now) =>
+      ({ state, thread: state.turns[question.turnId]?.threadId, args: { question: question.id, answer, by, now } }),
+  },
+  outcome: {
+    applyTurnOutcome: (state, id, task, { ask_user, confirmable_action, propose_rule }, ports) => {
+      const turn = state.turns[id];
+      if (!turn || !(ask_user || confirmable_action || propose_rule)) return false;
+      return { state, thread: turn.threadId, args: { turn: id, task, ask_user, confirmable_action, propose_rule, now: ports.now(),
+        active: !inactive(state.team.bots[turn.botId]), rule: ports.matchStandingRule?.(turn.botId, confirmable_action?.[0].action) } };
+    },
+  },
   commands: {
-    commitCommand: (state, { command }, _store, ports) => KINDS.has(command.kind) && ({ state,
+    commitCommand: (state, { command }, _store, ports) => KINDS.has(command.kind) && ({ state, thread: askedIn(state, command),
       args: { command, now: ports.now?.(), facts: facts(state, { ...ports.intents, submitted: ports.submitted }) } }),
   },
 };
-const rows = ({ state, thread, root, open }: Case) => {
+const rows = ({ state, thread, root, open, card }: Case) => {
+  if (card !== undefined) return sorted({ card });
   if (state === undefined) return undefined;
   const pick = (table: any, keep: (row: any) => boolean) => table && Object.fromEntries(Object.entries(table).filter(([, row]) => keep(row)));
   const here = (row: any) => thread === undefined || row.threadId === thread;
@@ -81,7 +110,7 @@ const rows = ({ state, thread, root, open }: Case) => {
   const turns = lean(pick(state.turns, row => here(row) && !(open && row.conclusion))), ofTurn = (row: any) => turns !== undefined && Object.hasOwn(turns, row.turnId);
   return sorted({ threads: pick(state.threads, row => thread === undefined || row.id === thread), threadViews: state.threadViews, turns,
     inputs: open ? undefined : pick(state.inputs, here), inputBatches: lean(pick(state.inputBatches, here)), cards: pick(state.cards, ofTurn), questions: pick(state.questions, ofTurn),
-    threadCleanups: pick(state.threadCleanups, here), sequence: state.sequence,
+    ...(state.rejected?.length ? { rejected: pick(state.rejected, here) } : {}), threadCleanups: pick(state.threadCleanups, here), sequence: state.sequence,
     ...(root === undefined ? {} : { budgets: pick(state.budgets, row => row === state.budgets[root]) }) });
 };
 
@@ -95,7 +124,9 @@ for (const [name, functions] of Object.entries(WATCHED)) {
     if (typeof original !== 'function') throw new Error(`No function ${name}.${key}`);
     module[key] = (...args: unknown[]) => {
       if (depth > 0) return original(...args);
-      depth++;
+      // The rules that an outcome calls are cases of their own.
+      const nested = key === 'applyTurnOutcome' ? 0 : 1;
+      depth += nested;
       try {
         const call = read(...args);
         if (!call) return original(...args);
@@ -110,7 +141,7 @@ for (const [name, functions] of Object.entries(WATCHED)) {
           write({ error: error.code ?? error.message });
           throw error;
         }
-      } finally { depth--; }
+      } finally { depth -= nested; }
     };
   }
   mock.module(path, () => module);
