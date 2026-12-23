@@ -3,7 +3,7 @@ mod tests;
 
 use super::devices::is_registered;
 use super::{SqliteStore, backend, deliver, put_attempt, read_attempt, tell};
-use crate::runs::{Commit, Due, News, RowChange, RunChange, RunStore, Scope};
+use crate::runs::{Commit, Due, News, RowChange, RowCheck, RunChange, RunStore, Scope, WakingRow};
 use crate::{StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::run::{Home, Queue, QueueKey, Run};
@@ -108,6 +108,9 @@ fn write(connection: &mut Connection, tenant: &str, commit: &Commit) -> Result<(
     for change in commit.runs() {
         write_runs(&transaction, tenant, change)?;
     }
+    for row in commit.checks() {
+        check_row(&transaction, tenant, row)?;
+    }
     for row in commit.rows() {
         put_row(&transaction, tenant, row)?;
     }
@@ -136,19 +139,57 @@ fn write_runs(
     deliver(transaction, tenant, installation, &change.messages)
 }
 
+/// The transaction is the only writer, so the revision stays until its end.
+fn check_row(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    row: &RowCheck,
+) -> Result<(), StoreError> {
+    let sql = "SELECT 1 FROM extension_rows
+               WHERE tenant = ?1 AND area = ?2 AND key = ?3 AND revision = ?4";
+    let mut statement = transaction.prepare_cached(sql)?;
+    if statement.exists(params![tenant, row.area, row.key, row.revision])? {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
+}
+
 fn put_row(transaction: &Transaction<'_>, tenant: &str, row: &RowChange) -> Result<(), StoreError> {
-    one(match row.expected {
-        None => transaction.execute(
-            "INSERT INTO extension_rows (tenant, area, key, revision, body)
-             VALUES (?1, ?2, ?3, 1, ?4) ON CONFLICT DO NOTHING",
-            params![tenant, row.area, row.key, row.body],
-        )?,
-        Some(expected) => transaction.execute(
-            "UPDATE extension_rows SET revision = revision + 1, body = ?4
-             WHERE tenant = ?1 AND area = ?2 AND key = ?3 AND revision = ?5",
-            params![tenant, row.area, row.key, row.body, expected],
-        )?,
-    })
+    let RowChange {
+        area,
+        key,
+        expected,
+        body,
+        places,
+        wake,
+    } = row;
+    match expected {
+        None => one(transaction.execute(
+            "INSERT INTO extension_rows (tenant, area, key, revision, wake, body)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT DO NOTHING",
+            params![tenant, area, key, wake, body],
+        )?)?,
+        Some(expected) => {
+            one(transaction.execute(
+                "UPDATE extension_rows SET revision = revision + 1, wake = ?4, body = ?5
+                 WHERE tenant = ?1 AND area = ?2 AND key = ?3 AND revision = ?6",
+                params![tenant, area, key, wake, body, expected],
+            )?)?;
+            transaction.execute(
+                "DELETE FROM extension_places WHERE tenant = ?1 AND area = ?2 AND key = ?3",
+                params![tenant, area, key],
+            )?;
+        }
+    }
+    for place in places {
+        transaction.execute(
+            "INSERT INTO extension_places (tenant, area, name, grp, at, key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![tenant, area, place.index, place.group, place.at, key],
+        )?;
+    }
+    Ok(())
 }
 
 fn put_queue(
@@ -345,6 +386,74 @@ impl RunStore for SqliteStore {
                     })
                 });
                 Ok(row.optional()?)
+            })
+            .await
+    }
+
+    async fn places(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        index: &str,
+        group: &str,
+        after: Option<&(u64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, String)>, StoreError> {
+        let [tenant, area, index, group] =
+            [tenant.as_str(), area, index, group].map(ToOwned::to_owned);
+        let (at, key) = match after {
+            Some((at, key)) => (i64::try_from(*at).map_err(backend)?, key.clone()),
+            None => (-1, String::new()),
+        };
+        self.database
+            .run(move |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT at, key FROM extension_places
+                     WHERE tenant = ?1 AND area = ?2 AND name = ?3 AND grp = ?4
+                       AND (at, key) > (?5, ?6)
+                     ORDER BY at, key LIMIT ?7",
+                )?;
+                let values = params![tenant, area, index, group, at, key, limit];
+                let rows = statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    async fn waking_rows(
+        &self,
+        area: &str,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        let area = area.to_owned();
+        let until = i64::try_from(until).unwrap_or(i64::MAX);
+        let (at, tenant, key) = match after {
+            Some(row) => (
+                i64::try_from(row.at).map_err(backend)?,
+                row.tenant.to_string(),
+                row.key.clone(),
+            ),
+            None => (-1, String::new(), String::new()),
+        };
+        self.database
+            .run(move |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT wake, tenant, key FROM extension_rows
+                     WHERE area = ?1 AND wake <= ?2 AND (wake, tenant, key) > (?3, ?4, ?5)
+                     ORDER BY wake, tenant, key LIMIT ?6",
+                )?;
+                let values = params![area, until, at, tenant, key, limit];
+                let rows = statement.query_map(values, |row| {
+                    Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?))
+                })?;
+                rows.map(|row| {
+                    let (at, tenant, key) = row?;
+                    let tenant = TenantId::new(tenant).map_err(backend)?;
+                    Ok(WakingRow { at, tenant, key })
+                })
+                .collect()
             })
             .await
     }
