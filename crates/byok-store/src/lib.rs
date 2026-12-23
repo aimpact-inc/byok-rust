@@ -7,8 +7,13 @@
 //!
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
 //! in a [`Mailbox`]. A [`MemberStore`] holds the public part of its membership.
+//!
+//! Contents that are too large for a row are [`blobs`].
 
+pub mod blobs;
 pub mod devices;
+#[cfg(feature = "files")]
+mod file_blobs;
 mod journal;
 mod mailbox;
 mod members;
@@ -22,6 +27,8 @@ mod sqlite_mailbox;
 #[cfg(feature = "sqlite")]
 mod sqlite_members;
 
+#[cfg(feature = "files")]
+pub use file_blobs::FileBlobs;
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
 pub use members::MemberStore;

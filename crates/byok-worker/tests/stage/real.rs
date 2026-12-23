@@ -32,6 +32,8 @@ pub struct Agent {
     pub argument: &'static str,
     /// Writes the configuration of the user, and adds to the environment what is part of it.
     configure: fn(&Rig, &mut Launch),
+    /// Replaces the key of that configuration with a subscription, which is worth nothing either.
+    pub subscribe: fn(&Rig, &mut Launch),
 }
 
 pub const CODEX: Agent = Agent {
@@ -65,6 +67,20 @@ stream_max_retries = 0
         fs::write(home.join("auth.json"), login.to_string()).unwrap();
         launch.env.insert("CODEX_HOME".into(), home.into());
     },
+    subscribe: |rig, _| {
+        // Unsigned: the plan `plus` of the account `nobody`, until the year 2100.
+        const TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5h\
+            aS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMiLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJub2\
+            JvZHkifX0.c2ln";
+        let home = rig.stage.path("home/.codex");
+        let login = json!({"auth_mode": "chatgpt", "last_refresh": "2026-12-23T00:00:00Z",
+            "tokens": {"id_token": TOKEN, "access_token": TOKEN, "refresh_token": "none",
+                "account_id": "nobody"}});
+        fs::write(home.join("auth.json"), login.to_string()).unwrap();
+        // Codex does not ask a proxy for this service, so it must not get its real address.
+        let config = format!("chatgpt_base_url = {:?}\n", rig.model.url("backend-api/"));
+        fs::write(home.join("config.toml"), config).unwrap();
+    },
 };
 
 pub const CLAUDE: Agent = Agent {
@@ -90,6 +106,14 @@ pub const CLAUDE: Agent = Agent {
         ] {
             launch.env.insert(name.into(), value.into());
         }
+    },
+    subscribe: |rig, launch| {
+        launch.env.remove(&OsString::from("ANTHROPIC_API_KEY"));
+        let login = json!({"claudeAiOauth": {"accessToken": "none", "refreshToken": "none",
+            "expiresAt": 4_102_444_800_000_u64, "subscriptionType": "max",
+            "scopes": ["user:inference", "user:profile"]}});
+        let file = rig.stage.path("home/.claude/.credentials.json");
+        fs::write(file, login.to_string()).unwrap();
     },
 };
 
