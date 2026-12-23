@@ -149,6 +149,39 @@ fn a_file_can_be_replaced_while_somebody_reads_it() {
     assert_eq!(bytes, b"old");
 }
 
+/// The temporary file shows that the first look at the old file is over.
+#[test]
+fn a_change_while_the_new_file_is_written_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let note = Path::new("note");
+    let bytes = vec![b'a'; 32 * 1024 * 1024];
+    let mut disturbed = false;
+    for _ in 0..50 {
+        fs::write(base.join(note), b"old").unwrap();
+        let dir = Directory::open(&base).unwrap();
+        let seen = FileVersion::of(&dir.open_file(note).unwrap()).unwrap();
+        let replaced = std::thread::scope(|scope| {
+            let replacing = scope.spawn(|| dir.replace_file(note, &bytes, Some(seen)));
+            while !replacing.is_finished() && names(&base).len() == 1 {}
+            let mut file = fs::OpenOptions::new().append(true).open(base.join(note));
+            file.as_mut().unwrap().write_all(b" and theirs").unwrap();
+            replacing.join().unwrap()
+        });
+        // The machine can be too slow, so that the change comes after the end.
+        if replaced.is_err() {
+            assert!(
+                matches!(replaced, Err(ReplaceError::Changed)),
+                "{replaced:?}"
+            );
+            assert_eq!(fs::read(base.join(note)).unwrap(), b"old and theirs");
+            disturbed = true;
+            break;
+        }
+    }
+    assert!(disturbed);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_replaced_file_keeps_its_mode_and_a_read_only_one_is_not_replaced() {

@@ -1180,6 +1180,15 @@
     {
       "tool": "bash",
       "arguments": {
+        "command": "[ -p /dev/stdin ] && echo pipe || echo no pipe"
+      },
+      "files": {},
+      "failed": false,
+      "text": "no pipe\n"
+    },
+    {
+      "tool": "bash",
+      "arguments": {
         "command": "printf \"no end\"; exit 3"
       },
       "files": {},
@@ -1289,6 +1298,15 @@
         "start": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "end": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[Showing last 50.0KB of line 1 (line is 58.6KB). Full output: {saved}]"
       }
+    },
+    {
+      "tool": "bash",
+      "arguments": {
+        "command": "printf 'x%.0s' {1..300000}; printf '\\nend\\n'"
+      },
+      "files": {},
+      "failed": false,
+      "text": "end\n\n\n[Showing lines 2-2 of 2 (50.0KB limit). Full output: {saved}]"
     },
     {
       "tool": "bash",
