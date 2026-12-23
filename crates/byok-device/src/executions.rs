@@ -12,7 +12,8 @@ use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::device::{
-    self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
+    self, Decision, Effect, Ending, Execution, Input, Message, NotSteered, Offer, OpenFault, Phase,
+    decide,
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
@@ -153,7 +154,8 @@ pub trait Outbox: Send + Sync {
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
     /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`].
     ///
-    /// A closed code without content always has bytes.
+    /// When the execution seals its output, these bytes are sealed. After an error it gets another
+    /// report.
     fn encode(
         &self,
         execution: &Execution,
@@ -161,6 +163,20 @@ pub trait Outbox: Send + Sync {
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable>;
+
+    /// Makes the bytes of a report that is no more than a closed code. In an execution that seals its
+    /// output they are not sealed, so this gets nothing of the agent and needs no key.
+    fn encode_closed(&self, execution: &Execution, offer: &str) -> String;
+
+    /// Asks the Host whether the agent may make a call. After an error the Host does not know the
+    /// question, and the agent may not. `offer` is as in [`Self::encode`].
+    fn ask(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        approval: ApprovalId,
+        call: ToolCall,
+    ) -> Result<(), Unsealable>;
 
     /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
     /// coordinator causes to be sent comes here before that message is acknowledged.
@@ -179,11 +195,6 @@ pub enum Outgoing {
     /// What the agent does. The first one can come before the [`Message::Start`], and the last one
     /// after the report. It may be lost.
     Event(Event),
-    AskHost {
-        approval: ApprovalId,
-        call: ToolCall,
-        sealed: bool,
-    },
     TellHost {
         approval: ApprovalId,
         allowed: bool,
@@ -612,15 +623,18 @@ impl Task {
                     let offer = self.stored().execution.offer();
                     shared.workspaces.release(offer).await;
                 }
-                Effect::AskHost { approval, sealed } => {
+                Effect::AskHost { approval, .. } => {
                     let call = self.worker.as_ref().and_then(|w| w.tools.call(&approval));
                     if let Some(call) = call {
-                        let outgoing = Outgoing::AskHost {
-                            approval,
-                            call,
-                            sealed,
-                        };
-                        shared.outbox.send(&at.attempt, outgoing);
+                        let offer = &self.stored().offer;
+                        let asked = shared
+                            .outbox
+                            .ask(&at.attempt, offer, approval.clone(), call);
+                        if let Err(error) = asked {
+                            let reason = format!("the Host cannot be asked: {error}");
+                            let verdict = device::Verdict::Deny { reason };
+                            at.give(Input::HostDecided { approval, verdict }.into());
+                        }
                     }
                 }
                 Effect::TellHost { approval, allowed } => {
@@ -648,8 +662,8 @@ impl Task {
         }
     }
 
-    /// Decides, with the bytes of the report that the decision fixes. When they cannot be sealed, the
-    /// input has not happened, and the device gives a failure in its place.
+    /// Decides, with the bytes of the report that the decision fixes. When it has none, the input has
+    /// not happened, and the device gives a failure in its place.
     fn decide(
         &self,
         input: Input,
@@ -658,36 +672,39 @@ impl Task {
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
+        let outbox = &self.at.shared.outbox;
         let is_fixed = current.is_some_and(|current| current.report().is_some());
         let turn = self.worker.as_ref().and_then(Worker::turn);
-        let encode = |decision: &Decision, refusal| match decision {
-            Decision::Commit { next, .. } if !is_fixed && next.report().is_some() => {
-                let turn = turn.as_deref().map(lock);
-                let outbox = &self.at.shared.outbox;
-                let report = outbox.encode(next, offer, turn.as_deref(), refusal);
-                report.map(Some)
+        let encode = |decision: &Decision, refusal| match fixed(decision).filter(|_| !is_fixed) {
+            Some((next, ending)) if next.offer().seals_output && !ending.is_sealed() => {
+                Ok(Some(outbox.encode_closed(next, offer)))
             }
-            Decision::Commit { .. } | Decision::Keep { .. } | Decision::Refuse { .. } => Ok(None),
+            Some((next, _)) => {
+                let turn = turn.as_deref().map(lock);
+                outbox
+                    .encode(next, offer, turn.as_deref(), refusal)
+                    .map(Some)
+            }
+            None => Ok(None),
         };
-        let mut decision = decide(current, input);
-        let mut report = encode(&decision, refusal);
-        let instead = match report {
-            Err(Unsealable::Report) => Some(REPORT_UNSEALABLE),
-            Err(Unsealable::TooLong) => Some(REPORT_TOO_LONG),
-            Err(Unsealable::Key) | Ok(_) => None,
+        let decision = decide(current, input);
+        let (reason, has_key) = match encode(&decision, refusal) {
+            Ok(report) => return (decision, report),
+            Err(Unsealable::TooLong) => (REPORT_TOO_LONG, true),
+            Err(Unsealable::Report) => (REPORT_UNSEALABLE, true),
+            Err(Unsealable::Key) => (REPORT_UNSEALABLE, false),
         };
-        if let Some(reason) = instead {
-            let (reason, retryable) = (reason.into(), false);
-            decision = decide(current, Input::Fail { reason, retryable });
-            report = encode(&decision, None);
+        let (reason, retryable) = (reason.into(), false);
+        let mut decision = decide(current, Input::Fail { reason, retryable });
+        if has_key && let Ok(report) = encode(&decision, None) {
+            return (decision, report);
         }
-        if report.is_err() {
-            decision = decide(current, Input::Unsealable);
-            report = encode(&decision, None);
+        // Only an execution that seals its output takes this input. The reason of any other one is
+        // that of this device, and may go out as it is.
+        if let instead @ Decision::Commit { .. } = decide(current, Input::Unsealable) {
+            decision = instead;
         }
-        let Ok(report) = report else {
-            unreachable!("a closed code needs no key")
-        };
+        let report = fixed(&decision).map(|(next, _)| outbox.encode_closed(next, offer));
         (decision, report)
     }
 
@@ -721,6 +738,21 @@ impl Task {
     }
 }
 
+/// The execution whose report is fixed when this is stored.
+fn fixed(decision: &Decision) -> Option<(&Execution, &Ending)> {
+    let Decision::Commit { next, .. } = decision else {
+        return None;
+    };
+    match next.phase() {
+        Phase::Ending(ending) => Some((next, ending)),
+        Phase::Received
+        | Phase::Claiming { .. }
+        | Phase::Starting { .. }
+        | Phase::Running { .. }
+        | Phase::Ended { .. } => None,
+    }
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     at.give(match at.shared.workspaces.admit(&offer, &content).await {
         Ok(work) => {
@@ -741,7 +773,11 @@ async fn admit(at: At, offer: Offer, content: String) {
                 ..given
             }
         }
-        Err(Declined::Unopenable(fault)) => Input::Unopenable(fault).into(),
+        Err(Declined::Unopenable(fault)) if offer.seals_input || offer.seals_output => {
+            Input::Unopenable(fault).into()
+        }
+        // The kernel refuses that input when nothing is sealed, and the Host would never hear.
+        Err(Declined::Unopenable(fault)) => fail(fault.code(), false),
     });
 }
 

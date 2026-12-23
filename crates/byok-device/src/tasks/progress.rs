@@ -2,8 +2,10 @@
 //!
 //! It never fails a task. What has no room is cut or left out.
 
+use super::protect;
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
+use crate::sealed::{Keyring, SealedTask};
 use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::ToolCallId;
@@ -25,6 +27,8 @@ use uuid::Uuid;
 /// Host can only lower them.
 const MOST_EVENTS: usize = 10;
 const MOST_BATCH_BYTES: usize = 256 * 1024;
+/// The content of a sealed batch and its frame stay inline, because progress goes to no blob.
+const MOST_SEALED_BYTES: usize = MOST_BATCH_BYTES - AROUND;
 const MOST_EVENT_BYTES: usize = 64 * 1024;
 const PAUSE: Duration = Duration::from_millis(250);
 
@@ -46,6 +50,8 @@ struct Stream {
     events: Vec<(AgentEvent, usize)>,
     /// A timer will send what is here.
     armed: bool,
+    /// `None` in a plain task.
+    sealed: Option<Arc<SealedTask>>,
 }
 
 /// The streams of the executions between their claims and their reports.
@@ -55,21 +61,23 @@ pub(super) struct Streams(Arc<Shared>);
 struct Shared {
     post: Post,
     speaker: Speaker,
+    keys: Option<Arc<Keyring>>,
     streams: Mutex<HashMap<AttemptId, Stream>>,
     deaf_until: Mutex<Option<Instant>>,
 }
 
 impl Streams {
-    pub fn new(post: Post, speaker: Speaker) -> Self {
+    pub fn new(post: Post, speaker: Speaker, keys: Option<Arc<Keyring>>) -> Self {
         Self(Arc::new(Shared {
             post,
             speaker,
+            keys,
             streams: Mutex::default(),
             deaf_until: Mutex::default(),
         }))
     }
 
-    pub fn open(&self, attempt: &AttemptId, terms: &OfferTerms) {
+    pub fn open(&self, attempt: &AttemptId, terms: &OfferTerms, sealed: Option<SealedTask>) {
         let activity = terms.egress_policy.as_ref().map(|policy| &policy.activity);
         let asked = activity.map(|activity| {
             let pause = activity.max_coalesce_ms.get().unsigned_abs();
@@ -85,6 +93,7 @@ impl Streams {
             tools: HashMap::new(),
             events: Vec::new(),
             armed: false,
+            sealed: sealed.map(Arc::new),
         };
         self.lock().insert(attempt.clone(), stream);
     }
@@ -94,6 +103,11 @@ impl Streams {
             stream.started = true;
             self.send(attempt, stream);
         }
+    }
+
+    /// The sealed task behind an attempt that is claimed and has no report yet.
+    pub fn sealed_task(&self, attempt: &AttemptId) -> Option<Arc<SealedTask>> {
+        self.lock().get(attempt)?.sealed.clone()
     }
 
     pub fn flush(&self, attempt: &AttemptId) {
@@ -175,7 +189,10 @@ impl Streams {
         if !stream.started {
             return;
         }
-        let (most_events, most_bytes) = self.limits();
+        let (most_events, mut most_bytes) = self.limits();
+        if stream.sealed.is_some() {
+            most_bytes = most_bytes.min(MOST_SEALED_BYTES);
+        }
         let mut waiting = std::mem::take(&mut stream.events).into_iter().peekable();
         while waiting.peek().is_some() {
             // The brackets of the list.
@@ -192,10 +209,14 @@ impl Streams {
                 unreachable!("nobody counts so far")
             };
             let progress = Progress::Plain(PlainProgress { seq, events });
+            let keys = self.0.keys.as_deref();
+            let Ok(progress) = protect(keys, stream.sealed.as_deref(), progress.into()) else {
+                continue;
+            };
             let id = Uuid::new_v4().to_string();
             let task = Some(attempt.as_str().to_owned());
             // An envelope that was just made can be read.
-            let _ = self.0.post.send(frame(id, task, &progress.into()));
+            let _ = self.0.post.send(frame(id, task, &progress));
         }
     }
 

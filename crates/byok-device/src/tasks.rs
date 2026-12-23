@@ -9,8 +9,9 @@
 //! | From the Host | Answer |
 //! | --- | --- |
 //! | An offer that asks for something else than [`Assignment`] has | `task.decline` with a code, never retryable |
-//! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, because the reason would have to be sealed |
-//! | Every other sealed offer | `sealed_key_unavailable` |
+//! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, as from a device without keys |
+//! | A sealed offer that does not open, or whose output could not be sealed | The code of its [`Refusal`](crate::sealed::Refusal). Without a [`Keyring`] this is every one. |
+//! | A sealed steer that does not open, or came before | None. It is acknowledged, and has no effect. |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
 //! | A steer with images | `steer_unsupported` |
 //! | A steer that breaks a rule | `invalid_request` |
@@ -25,6 +26,9 @@
 //! | `not_permitted` | It may have come before its claim. Claim and report go out again after a pause that doubles, [`MOST_TRIES`] times, and then after a restart. |
 //! | Any other refusal | The Host will never take these bytes. A report that says no more than that takes their place, once. |
 //!
+//! A task that seals its output says nothing of the agent in plain: every message about it passes
+//! [`Keyring::protect`]. Progress and questions that cannot be sealed are not sent.
+//!
 //! The journal keeps the first report. So after a crash it goes out again, and gets its answer again.
 
 mod offer;
@@ -34,9 +38,10 @@ pub use offer::Assignment;
 
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
+    Declined, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
+use crate::sealed::{Keyring, SealedTask};
 use async_trait::async_trait;
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{
@@ -52,9 +57,10 @@ use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::lifecycle::{
     ApprovalDecision, ApprovalResolved, ApprovalResolver, AwaitApproval, Claim, Decline,
-    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, Started, Steer as WireSteer,
-    SteerRefusalReason, SteerRefused,
+    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, SealedSteer, Started,
+    Steer as WireSteer, SteerRefusalReason, SteerRefused,
 };
+use byok_wire::v9::offer::Offer;
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
@@ -86,6 +92,9 @@ pub const REPORT_REFUSED: &str = "terminal_refused_by_host";
 /// last pause is a minute.
 pub const MOST_TRIES: u32 = 8;
 
+/// What a device with a [`Keyring`] can say of itself beside [`CAPABILITIES`].
+pub const SEALED_CAPABILITY: &str = "sealed-payload-v1";
+
 const INTERRUPTED: &str = "daemon_interrupted";
 
 /// Room for the rest of a request with one message.
@@ -99,6 +108,7 @@ pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
     streams: Streams,
+    keys: Option<Arc<Keyring>>,
     trouble: watch::Sender<String>,
 }
 
@@ -111,10 +121,43 @@ impl fmt::Debug for TaskOutbox {
 impl TaskOutbox {
     pub fn new(post: Post, speaker: Speaker) -> Self {
         Self {
-            streams: Streams::new(post.clone(), speaker.clone()),
+            streams: Streams::new(post.clone(), speaker.clone(), None),
             post,
             speaker,
+            keys: None,
             trouble: watch::Sender::default(),
+        }
+    }
+
+    /// Lets the device send and receive the content of sealed tasks. It is for a new outbox.
+    pub fn with_keys(self, keys: Arc<Keyring>) -> Self {
+        let (post, speaker) = (self.post.clone(), self.speaker.clone());
+        Self {
+            streams: Streams::new(post, speaker, Some(keys.clone())),
+            keys: Some(keys),
+            ..self
+        }
+    }
+
+    /// What the content that [`Tasks`] stores with an offer asks for. The admission calls it. A sealed
+    /// offer is opened first, and declined when a rule of [`crate::sealed`] is against it.
+    pub async fn assignment(&self, content: &str) -> Result<Assignment, Declined> {
+        let Stored { task, offer, .. } = Stored::read(content);
+        let (Offer::Sealed(offer), Some(keys)) = (offer, &self.keys) else {
+            return Assignment::read(content);
+        };
+        offer::supported(&offer)?;
+        let Ok(now) = UtcMilliseconds::new(now()) else {
+            unreachable!("the clock is written in the form of the wire")
+        };
+        match keys.open_offer(task.clone(), &offer, &now).await {
+            Ok((_, Offer::Plain(offer))) => Assignment::plain(offer.into_inner()),
+            Ok((_, Offer::Sealed(_))) => unreachable!("an opened offer is plain"),
+            Err(refusal) => {
+                let task = task.as_str();
+                self.say(format!("the offer of task {task} is not used: {refusal}"));
+                Err(Declined::Unopenable(refusal.fault))
+            }
         }
     }
 
@@ -267,14 +310,42 @@ impl Outbox for TaskOutbox {
             unreachable!("only a report is encoded")
         };
         let payload = self.payload(execution, report, &stored, turn, refusal);
-        let payload = protect(execution.offer(), report, payload)?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let task = execution.offer().attempt.as_str().to_owned();
-        let message = frame(id, Some(task), &payload);
+        let payload = protect(self.keys.as_deref(), stored.sealed_task().as_ref(), payload)?;
+        let message = report_frame(execution, &payload);
         if message.len() + AROUND_MESSAGE > MessagesSendRequest::MAX_BODY {
             return Err(Unsealable::TooLong);
         }
         Ok(message)
+    }
+
+    fn encode_closed(&self, execution: &Execution, offer: &str) -> String {
+        let Some(report) = execution.report() else {
+            unreachable!("only a report is encoded")
+        };
+        let payload = self.payload(execution, report, &Stored::read(offer), None, None);
+        report_frame(execution, &payload)
+    }
+
+    fn ask(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        approval: ApprovalId,
+        call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        let Ok(approval_id) = NonEmpty::new(approval.as_str()) else {
+            unreachable!("the id of an approval is not empty")
+        };
+        self.streams.flush(attempt);
+        let ask = PlainAwaitApproval {
+            summary: summary(&call),
+            approval_id,
+        };
+        let task = Stored::read(offer).sealed_task();
+        let ask = AwaitApproval::Plain(ask).into();
+        let ask = protect(self.keys.as_deref(), task.as_ref(), ask)?;
+        self.post(attempt.as_str(), ask);
+        Ok(())
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
@@ -288,7 +359,8 @@ impl Outbox for TaskOutbox {
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
-                    self.streams.open(attempt, stored.offer.terms());
+                    let sealed = stored.sealed_task();
+                    self.streams.open(attempt, stored.offer.terms(), sealed);
                     self.post(task, self.claim(&executor, &stored));
                 }
                 Message::Start => {
@@ -304,17 +376,6 @@ impl Outbox for TaskOutbox {
                     }
                 }
             },
-            Outgoing::AskHost { approval, call, .. } => {
-                let Ok(approval_id) = NonEmpty::new(approval.as_str()) else {
-                    unreachable!("the id of an approval is not empty")
-                };
-                self.streams.flush(attempt);
-                let ask = PlainAwaitApproval {
-                    summary: summary(&call),
-                    approval_id,
-                };
-                self.post(task, AwaitApproval::Plain(ask));
-            }
             Outgoing::TellHost { approval, allowed } => {
                 let Ok(at) = Timestamp::new(now()) else {
                     unreachable!("the clock is written in the form of the wire")
@@ -343,27 +404,24 @@ impl Outbox for TaskOutbox {
     }
 }
 
-/// The one place that a report passes on its way out. The keys of a scope belong here: this device
-/// has none, so a task that seals its output says no more than a closed code.
-///
-/// Progress and approvals need no such place yet. They come from a worker, and none starts without
-/// the keys.
+/// The one place that a message with something of the agent passes on its way out. `task` is `None`
+/// for a plain one.
 fn protect(
-    offer: &device::Offer,
-    report: &Report,
+    keys: Option<&Keyring>,
+    task: Option<&SealedTask>,
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
-    let is_closed = match report {
-        Report::Completed { .. } => false,
-        Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
-        Report::Declined { reason, .. } => closed_decline(reason).is_some(),
-        // They have no reason of their own.
-        Report::Cancelled | Report::Interrupted => true,
-    };
-    if offer.seals_output && !is_closed {
-        return Err(Unsealable::Key);
+    match (task.filter(|task| task.seals_output()), keys) {
+        (None, _) => Ok(payload),
+        (Some(task), Some(keys)) => keys.protect(task, payload),
+        (Some(_), None) => Err(Unsealable::Key),
     }
-    Ok(payload)
+}
+
+fn report_frame(execution: &Execution, payload: &Payload) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let task = execution.offer().attempt.as_str().to_owned();
+    frame(id, Some(task), payload)
 }
 
 /// The codes that a sealed task may give as its reason.
@@ -586,10 +644,8 @@ impl Tasks {
                     unreachable!("the id of an agent is not empty")
                 };
                 let seals = |category| match &*offer {
-                    byok_wire::v9::offer::Offer::Plain(_) => false,
-                    byok_wire::v9::offer::Offer::Sealed(offer) => {
-                        offer.sealing.categories.contains(category)
-                    }
+                    Offer::Plain(_) => false,
+                    Offer::Sealed(offer) => offer.sealing.categories.contains(category),
                 };
                 let offer = device::Offer {
                     attempt: attempt(),
@@ -605,20 +661,21 @@ impl Tasks {
             Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
             Payload::TaskSteer(steer) => {
                 let (attempt, message) = (attempt(), envelope.id().to_owned());
-                let (text, sealed) = match *steer {
-                    WireSteer::Plain(steer) if steer.images.is_some() => {
-                        let reason = SteerRefusalReason::SteerUnsupported;
-                        self.outbox.refuse_steer(attempt.as_str(), &message, reason);
-                        return Ok(());
+                let steer = match *steer {
+                    WireSteer::Sealed(steer) => {
+                        return self.sealed_steer(&attempt, message, &steer).await;
                     }
-                    WireSteer::Plain(steer) => (steer.text.as_str().to_owned(), false),
-                    // Without the keys no task that seals its input runs, so nobody reads this text.
-                    WireSteer::Sealed(_) => (String::new(), true),
+                    WireSteer::Plain(steer) => steer,
                 };
+                if steer.images.is_some() {
+                    let reason = SteerRefusalReason::SteerUnsupported;
+                    self.outbox.refuse_steer(attempt.as_str(), &message, reason);
+                    return Ok(());
+                }
                 let steer = Steer {
                     message,
-                    sealed,
-                    text,
+                    sealed: false,
+                    text: steer.text.as_str().to_owned(),
                 };
                 self.executions.steer(&attempt, steer).await
             }
@@ -636,6 +693,8 @@ impl Tasks {
             }
             // About messages that this device never sent.
             Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => Ok(()),
+            // The keyring asks for a package when a content needs it.
+            Payload::E2eeKeyPackageAvailable(_) if self.outbox.keys.is_some() => Ok(()),
             // A device without keys has no use for a package of them, and never has the capability
             // that lets a Host ask for content.
             Payload::E2eeKeyPackageAvailable(_) | Payload::AgentContentRead(_) => {
@@ -670,6 +729,53 @@ impl Tasks {
                 unreachable!("the mailbox gives only what a Host sends")
             }
         }
+    }
+
+    /// Two steers of a task keep their order: the keyring opens one content after the other.
+    async fn sealed_steer(
+        &self,
+        attempt: &AttemptId,
+        message: String,
+        steer: &SealedSteer,
+    ) -> Result<(), Unacknowledged> {
+        let task = self.outbox.streams.sealed_task(attempt);
+        let task = task.filter(|task| task.seals_input());
+        let (Some(task), Some(keys)) = (task, &self.outbox.keys) else {
+            // Nothing that reads a sealed text runs, and the kernel knows the answer to that.
+            let steer = Steer {
+                message,
+                sealed: true,
+                text: String::new(),
+            };
+            return self.executions.steer(attempt, steer).await;
+        };
+        let opened = match keys.open_steer(&task, steer).await {
+            Ok(opened) => opened,
+            Err(refusal) => {
+                let task = attempt.as_str();
+                let trouble = format!("a steer of task {task} is not used: {refusal}");
+                self.outbox.say(trouble);
+                return Ok(());
+            }
+        };
+        if opened.images.is_some() {
+            let reason = SteerRefusalReason::SteerUnsupported;
+            self.outbox.refuse_steer(attempt.as_str(), &message, reason);
+            return Ok(());
+        }
+        let text = opened.text;
+        let sealed = true;
+        let given = Steer {
+            message,
+            sealed,
+            text,
+        };
+        let taken = self.executions.steer(attempt, given).await;
+        if taken.is_err() {
+            // It comes again.
+            task.forget_steer(&steer.steer_id);
+        }
+        taken
     }
 
     async fn decided(

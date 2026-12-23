@@ -15,7 +15,7 @@ use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::Report;
 use byok_kernel::device::{Execution, Message, Offer};
-use byok_kernel::{AgentId, AttemptId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId};
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -119,6 +119,20 @@ impl Outbox for Post {
         _refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
+    }
+
+    fn encode_closed(&self, _execution: &Execution, _offer: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: byok_runtime::ToolCall,
+    ) -> Result<(), Unsealable> {
+        unreachable!("no agent here asks")
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {

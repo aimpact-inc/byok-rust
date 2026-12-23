@@ -16,7 +16,7 @@ use byok_kernel::attempt::Report;
 use byok_kernel::device::{
     Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
@@ -290,8 +290,22 @@ impl Outbox for Seams {
         self.0.note("encode");
         match self.0.plan.unsealable.get(tries) {
             Some(why) => Err(*why),
-            None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
+            None => Ok(self.encode_closed(execution, offer)),
         }
+    }
+
+    fn encode_closed(&self, execution: &Execution, offer: &str) -> String {
+        format!("{offer}: {:?}", execution.report().unwrap())
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: byok_runtime::ToolCall,
+    ) -> Result<(), Unsealable> {
+        unreachable!("no agent here asks")
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -396,7 +410,6 @@ impl Device {
                 message, report, ..
             } => (message, report),
             outgoing @ (Outgoing::Event(_)
-            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }
             | Outgoing::RefuseSteer { .. }) => panic!("{outgoing:?}"),
         }
@@ -407,7 +420,6 @@ impl Device {
             Outgoing::RefuseSteer { message, cause } => (message, cause),
             outgoing @ (Outgoing::Event(_)
             | Outgoing::Execution { .. }
-            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }) => panic!("{outgoing:?}"),
         }
     }
