@@ -105,6 +105,8 @@ pub struct Queued {
     /// Until when the owner's next message joins this turn.
     pub joins_until: Option<u64>,
     pub block: Option<Block>,
+    /// How many of its runs a device did not start: 0 or 1.
+    pub tries: u8,
 }
 
 /// Which work goes first. A lane goes ahead of the lanes below it. What runs is never interrupted.
@@ -132,6 +134,9 @@ pub enum Block {
 pub struct Running {
     pub turn: TurnId,
     pub root: TurnId,
+    pub lane: Lane,
+    /// See [`Queued::tries`].
+    pub tries: u8,
     pub run: RunId,
     pub since: u64,
     /// When the device took the run. Until then the run only waits for the device.
@@ -689,6 +694,7 @@ impl Thread {
             lane: new.lane,
             joins_until: new.joins_until,
             block: None,
+            tries: 0,
         })?;
         Ok(Turn {
             id: new.id,
@@ -1029,6 +1035,8 @@ impl Thread {
         self.running = Some(Running {
             turn: next.turn,
             root: next.root,
+            lane: next.lane,
+            tries: next.tries,
             run,
             since: now,
             claimed_at: None,
@@ -1040,48 +1048,72 @@ impl Thread {
         Ok(effects)
     }
 
-    /// Starts the running turn again without the session that its device no longer has. `None`
-    /// when the turn must end instead.
-    pub(super) fn restart(&mut self, retry: RunId, now: u64) -> Option<Vec<Effect>> {
-        // The owner can have cleared the context since. Then the turn runs again in the new one.
-        let cleared = SessionSlot::None {
-            reset: Some(Reset::Cleared),
-        };
+    /// Puts the running turn back in front of its lane, because the device did not start its run.
+    /// `None` when the turn must end instead: this happened once before, the owner stopped it, or
+    /// the thread is closed. The queue can then be longer than its limit by this one turn.
+    pub(super) fn take_back(
+        &mut self,
+        session_lost: bool,
+        now: u64,
+    ) -> Option<(Vec<Row>, Vec<Effect>)> {
         let State::Open(open) = &mut self.state else {
             return None;
         };
-        let forgets = open.session == cleared;
-        let running = self.running.as_mut()?;
-        let Plan::Resume { session } = &running.session else {
-            return None;
+        let can_return = |running: &mut Running| running.tries == 0 && !running.cancelling;
+        let running = self.running.take_if(can_return)?;
+        let cleared = SessionSlot::None {
+            reset: Some(Reset::Cleared),
         };
-        if running.cancelling || !(forgets || open.session == SessionSlot::Lent) {
-            return None;
-        }
-        open.session = SessionSlot::Lent;
-        if let Some(mark) = self.cleared.as_mut().filter(|_| forgets) {
+        if let Some(mark) = self.cleared.as_mut().filter(|_| open.session == cleared) {
+            // The turn starts in the new context.
             mark.waiting.push(running.turn.clone());
         }
-        let release = Effect::Release {
-            device: running.device.clone(),
-            session: session.clone(),
+        let is_lent = open.session == SessionSlot::Lent;
+        let mut effects = Vec::new();
+        let session = match running.session {
+            Plan::Fresh { reset } => SessionSlot::None { reset },
+            Plan::Resume { session } if is_lent && !session_lost => SessionSlot::Idle {
+                device: running.device,
+                setup: running.setup,
+                session,
+            },
+            Plan::Resume { session } => {
+                let device = running.device;
+                effects.push(Effect::Release { device, session });
+                let reset = Some(Reset::ResumeFailed);
+                SessionSlot::None { reset }
+            }
         };
-        running.session = Plan::Fresh {
-            reset: Some(if forgets {
-                Reset::Cleared
-            } else {
-                Reset::ResumeFailed
-            }),
+        if is_lent {
+            open.session = session;
+        }
+        let is_occurrence = |lane, root: &TurnId, turn: &TurnId| {
+            self.origin == Origin::Routine && lane == Lane::Background && root == turn
         };
-        running.run = retry.clone();
-        running.since = now;
-        running.claimed_at = None;
-        let start = Effect::StartRun {
-            run: retry,
-            turn: running.turn.clone(),
-            session: running.session.clone(),
-        };
-        Some(vec![release, start])
+        let waits = |other: &Queued| is_occurrence(other.lane, &other.root, &other.turn);
+        let mut rows = Vec::new();
+        if is_occurrence(running.lane, &running.root, &running.turn) && open.queue.iter().any(waits)
+        {
+            // A newer one took its place, as in [`Self::supersede`].
+            rows.push(end(running.turn, Ending::Superseded, now));
+        } else {
+            let mut queue = open.queue.iter();
+            let behind = queue.position(|other| other.lane >= running.lane);
+            let returned = Queued {
+                turn: running.turn,
+                root: running.root,
+                since: running.since,
+                lane: running.lane,
+                joins_until: None,
+                block: None,
+                tries: running.tries + 1,
+            };
+            open.queue
+                .insert(behind.unwrap_or(open.queue.len()), returned);
+        }
+        self.unblock();
+        self.stop_joining_when_idle();
+        Some((rows, effects))
     }
 
     /// Drops the session that the device of the running turn does not have any more, so that no

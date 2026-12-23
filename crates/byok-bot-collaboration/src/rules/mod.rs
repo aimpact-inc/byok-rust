@@ -277,9 +277,11 @@ pub enum Choice {
 /// What the Host says about a run that ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
-    /// The device does not have the session any more, so nothing ran. The turn runs again as
-    /// `retry` with a new session, unless it has no thread to return to.
-    SessionLost { retry: RunId },
+    /// The device did not start the run, and with a new offer it may. The turn waits again, once.
+    NotStarted {
+        /// The device does not have the session any more that the run continues.
+        session_lost: bool,
+    },
     Ended {
         outcome: Outcome,
         /// The session in which the run worked, also when it failed.
@@ -978,30 +980,33 @@ fn end(
 ) -> Result<Decision, Refusal> {
     let mut effects = Vec::new();
     let (mut outcome, session, used, memory_changed) = match report {
-        Report::SessionLost { retry } => {
-            let running = thread.running().ok_or(Refusal::NoSession)?;
-            if !matches!(running.session, Plan::Resume { .. }) {
-                return Err(Refusal::NoSession);
-            }
-            let outcome = if running.cancelling {
-                Outcome::Cancelled
-            } else {
-                Outcome::Failed(Failure::Declined)
+        Report::NotStarted { session_lost } => {
+            let is_stopped = |running: &Running| {
+                running.cancelling || asking.bot.has_stopped_since(running.since)
             };
-            if !asking.bot.has_stopped_since(running.since)
-                && let Some(restarted) = thread.restart(retry, now)
-            {
-                effects.extend(restarted);
+            if thread.running().is_some_and(is_stopped) {
+                if session_lost {
+                    effects.extend(thread.forget_session());
+                }
+                (Outcome::Cancelled, None, None, Vec::new())
+            } else if let Some((mut rows, more)) = thread.take_back(session_lost, now) {
                 let settled = root.settle(run, None, now);
+                effects.extend(more);
                 effects.extend(retry_blocked(root, &settled, now));
+                rows.extend([Row::Thread(thread), Row::Root(settled)]);
+                rows.extend(free);
                 return Ok(Decision::Commit {
-                    rows: vec![Row::Thread(thread), Row::Root(settled)],
+                    rows,
                     effects,
                     reply: Reply::Done,
                 });
+            } else {
+                if session_lost {
+                    effects.extend(thread.forget_session());
+                }
+                let outcome = Outcome::Failed(Failure::Declined);
+                (outcome, None, None, Vec::new())
             }
-            effects.extend(thread.forget_session());
-            (outcome, None, None, Vec::new())
         }
         Report::Ended {
             outcome,

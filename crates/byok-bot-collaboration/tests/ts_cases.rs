@@ -326,7 +326,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     let turns_so_far = number(&row["lastTurnOrdinal"]) + collecting.clone().count() as u64;
     queue.extend(collecting.map(|batch| {
         json!({ "turn": batch["id"], "root": batch["id"], "since": batch["openedAt"],
-            "lane": "foreground", "joins_until": batch["sealAt"], "block": null })
+            "lane": "foreground", "joins_until": batch["sealAt"], "block": null, "tries": 0 })
     }));
     let setup = &row["session"]["provider"];
     let setup = json!({ "provider": if setup.is_null() { &row["provider"] } else { setup },
@@ -341,7 +341,8 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
             session => json!({ "plan": "resume", "session": session }),
         };
         json!({ "turn": turn["id"], "root": turn["root"], "run": turn["id"], "since": 0,
-            "claimed_at": 0, "device": "device", "setup": setup, "session": plan, "cancelling": false })
+            "claimed_at": 0, "device": "device", "setup": setup, "session": plan, "cancelling": false,
+            "lane": "foreground", "tries": 0 })
     });
     let slot = match (&running, session) {
         (Some(_), _) if row["reopened"] != true => json!({ "held": "lent" }),
@@ -416,7 +417,7 @@ fn queued(turn: &Value) -> Value {
     let block = turn["blockedReason"].as_str();
     let block = block.map(|reason| json!({ "why": "no_offer", "reason": reason }));
     json!({ "turn": turn["id"], "root": turn["root"], "since": 0, "lane": lane,
-        "joins_until": null, "block": block })
+        "joins_until": null, "block": block, "tries": 0 })
 }
 
 fn ended(turn: &Value, viewed: u64) -> Value {
@@ -1001,12 +1002,10 @@ fn lost_session(case: &Value) -> (String, String) {
         owner: &owner(),
         rules: &[],
         reach: &NOTHING,
-        report: Report::SessionLost {
-            retry: RunId::new("retry").unwrap(),
-        },
+        report: Report::NotStarted { session_lost: true },
     };
     let outcome = apply(decide(command, 20).unwrap());
-    let retried = outcome.thread.unwrap().running().is_some();
+    let retried = outcome.thread.unwrap().next().is_some();
     (case["result"].to_string(), retried.to_string())
 }
 
@@ -1362,7 +1361,8 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0, "claimed_at": 0,
         "device": "device", "setup": { "provider": "p", "runtime": "r", "account": "default", "opening": "1",
         "can_resume": true },
-        "session": { "plan": "fresh", "reset": null }, "cancelling": false });
+        "session": { "plan": "fresh", "reset": null }, "cancelling": false,
+            "lane": "foreground", "tries": 0 });
     let row: Thread = serde_json::from_value(row).unwrap();
     if busy {
         return row;
@@ -2303,7 +2303,8 @@ fn runs(thread: &Thread, by: &Turn) -> Thread {
     row["running"] = json!({ "turn": by.id, "root": by.root, "run": by.id, "since": 0,
         "claimed_at": 0, "device": "device", "setup": { "provider": "p", "runtime": "r",
             "account": "default", "opening": "1", "can_resume": true },
-        "session": { "plan": "fresh", "reset": null }, "cancelling": false });
+        "session": { "plan": "fresh", "reset": null }, "cancelling": false,
+            "lane": "foreground", "tries": 0 });
     serde_json::from_value(row).unwrap()
 }
 

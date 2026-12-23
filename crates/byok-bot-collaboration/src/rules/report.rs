@@ -1,9 +1,9 @@
 //! How the main thread hears about the work of the other threads.
 //!
 //! A thread keeps the results of work which the main thread handed out until it has nothing more to
-//! do for the same root. Then it leaves a note in that root. After a short time one turn of the main thread takes all notes of the root, so several threads
-//! that finish together cost one run. Notes of different roots stay apart: each root pays for its
-//! own turn.
+//! do for the same root. Then it leaves a note in that root. After a short time one turn of the
+//! main thread takes all notes of the root, so several threads that finish together cost one run.
+//! Notes of different roots stay apart: each root pays for its own turn.
 
 use super::thread::New;
 use super::{

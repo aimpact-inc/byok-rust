@@ -490,11 +490,7 @@ fn story() -> Vec<Do> {
     let cancel = run::Command::Cancel {
         reason: "stopped".into(),
     };
-    let lost = Heard::SessionLost {
-        retry: run_id("r5"),
-        offer: Box::new(support::offer("everything", "model", "policy")),
-        wait: WAIT,
-    };
+    let lost = Heard::NotStarted { session_lost: true };
     let declined = Told::Declined {
         reason: "no session".into(),
         retryable: false,
@@ -534,6 +530,7 @@ fn story() -> Vec<Do> {
         Do::Start(start("work", "t4", "r4")),
         settle("r4.1", declined, lost),
         Do::Done,
+        Do::Start(start("work", "t4", "r5")),
         claim("r5.1"),
         standing("stop", Standing::Suspended),
         Do::Call(None, Intent::Withdraw { thread: main }),
