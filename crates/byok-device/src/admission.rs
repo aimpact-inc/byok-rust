@@ -63,7 +63,10 @@ impl TaskAdmission {
         let Some(first) = ids.first() else {
             return Ok(None);
         };
-        let toolsets = self.toolsets.as_ref().ok_or_else(|| not_here(first))?;
+        let toolsets = self
+            .toolsets
+            .as_ref()
+            .ok_or_else(|| not_here(first.as_str()))?;
         toolsets.of_task(ids, task, agent).map(Some)
     }
 

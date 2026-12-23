@@ -97,15 +97,22 @@ impl Control for Playing {
     async fn prompt(&self, text: String) -> Result<(), ControlError> {
         let events = self.events.lock().unwrap().clone().unwrap();
         let input: Value = serde_json::from_str(&text).unwrap();
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "find", "arguments": input } });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let request = client.post(&self.server).body(body.to_string());
-        tokio::spawn(async move {
-            let answer = request.send().await.unwrap().text().await.unwrap();
+        let server = self.server.clone();
+        let call = async move |input: Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "find", "arguments": input } });
+            let answer = client.post(&server).body(body.to_string()).send().await;
+            let answer = answer.unwrap().text().await.unwrap();
             let answer: Value = serde_json::from_str(&answer).unwrap();
-            let delta = answer["result"]["content"][0]["text"].as_str().unwrap();
-            let delta = delta.to_owned();
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            text.to_owned()
+        };
+        let secret = json!({ "order": [{ "at": self.server }] });
+        tokio::spawn(async move {
+            let refused = call(secret).await;
+            assert!(refused.contains("the tool did not run"), "{refused}");
+            let delta = call(input).await;
             let _ = events.send(Event::Text { delta }).await;
             let _ = events.send(Event::TurnEnded(TurnEnd::Completed)).await;
         });
@@ -198,8 +205,11 @@ impl Stage {
             scratch: "/scratch".into(),
             state: "/state".into(),
         };
-        let content = content(toolset, target);
-        let work = self.admission.admit(&offer(), &content, &place).await;
+        let content = content("task-1", "fresh", &[toolset], target);
+        let work = self
+            .admission
+            .admit(&offer("task-1"), &content, &place)
+            .await;
         match work {
             Ok(work) => {
                 assert_eq!(work.runtime.descriptor().id.as_str(), "able");
@@ -237,9 +247,9 @@ impl Stage {
     }
 }
 
-fn offer() -> Offer {
+fn offer(task: &str) -> Offer {
     Offer {
-        attempt: AttemptId::new("task-1").unwrap(),
+        attempt: AttemptId::new(task).unwrap(),
         agent: AgentId::new("agent-1").unwrap(),
         seals_input: false,
         seals_output: false,
@@ -250,22 +260,40 @@ fn auto() -> Value {
     json!({ "lane": "auto" })
 }
 
-fn content(toolset: &str, target: &Value) -> String {
-    let content = json!({
+fn content(task: &str, session: &str, toolsets: &[&str], target: &Value) -> String {
+    let mut content = json!({
         "v": 9,
         "id": "00000000-0000-4000-8000-000000000001",
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
-        "task_id": "task-1",
+        "task_id": task,
         "seq": 1,
         "payload": {
             "instruction": r#"{"order":7}"#,
             "agentRef": { "agentId": "agent-1", "profileRevision": "3" },
-            "session": { "mode": "resume", "sessionRef": "earlier" },
+            "session": { "mode": session },
+            "egressPolicy": {
+                "policyRevision": "r",
+                "activity": {
+                    "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1,
+                },
+                "reliable": {
+                    "maxPendingEventsPerAgent": 1, "maxPendingBytesPerAgent": 1,
+                    "maxPendingBytesPerTenant": 1,
+                },
+                "transfers": {
+                    "workspace": "disabled", "transcript": "disabled", "artifact": "disabled",
+                },
+            },
             "target": target,
-            "requiredToolsets": [toolset],
         },
     });
+    if session == "resume" {
+        content["payload"]["session"]["sessionRef"] = json!("session-1");
+    }
+    if !toolsets.is_empty() {
+        content["payload"]["requiredToolsets"] = json!(toolsets);
+    }
     content.to_string()
 }
 
@@ -373,9 +401,12 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
         let (journal, outbox) = (Arc::new(journal), Arc::new(Post(post)));
         let executions = Executions::open(stage.homes, journal, Arc::new(workspaces), outbox);
         let executions = executions.await.unwrap();
-        let (offer, content) = (offer(), content(TOOLSET, &auto()));
+        let (offer, first) = (
+            offer("task-1"),
+            content("task-1", "fresh", &[TOOLSET], &auto()),
+        );
         let attempt = offer.attempt.clone();
-        executions.offer(offer, content).await.unwrap();
+        executions.offer(offer, first).await.unwrap();
         let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
         assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
         executions.claim_accepted(&attempt);
@@ -398,6 +429,17 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
         } else {
             assert!(matches!(report, Report::Completed { .. }), "{report:?}");
             assert_eq!(said.unwrap(), "found");
+            // The session goes on with these tools, and not without them.
+            for (task, toolsets, goes_on) in
+                [("task-2", &[][..], false), ("task-3", &[TOOLSET], true)]
+            {
+                let content = content(task, "resume", toolsets, &auto());
+                executions.offer(self::offer(task), content).await.unwrap();
+                let (message, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+                let is_claim = matches!(message, Message::Claim { .. });
+                assert_eq!(is_claim, goes_on, "{message:?}");
+                executions.report_answered(&AttemptId::new(task).unwrap());
+            }
         }
         timeout(LONG, executions.stop()).await.unwrap();
         assert_eq!(host.state().calls.len(), 1);

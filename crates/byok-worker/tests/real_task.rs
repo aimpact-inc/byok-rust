@@ -346,13 +346,14 @@ impl Host {
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
-        self.submit_with(run, prompt, json!({ "mode": "none" }))
-            .await;
+        self.submit_with(run, prompt, json!({})).await;
     }
 
-    async fn submit_with(&self, run: &str, prompt: &str, projection: Value) {
+    async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
         let mut offer = offer_payload("agent-1");
-        offer["terminalProjection"] = projection;
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+        }
         offer["instruction"] = prompt.into();
         offer["target"]["harnessId"] = self.agent.runtime.as_str().into();
         offer["target"]["selection"] = self.selection.clone();
@@ -609,10 +610,17 @@ macro_rules! real_agent {
                 let projection = json!({
                     "mode": "result-document", "contract": "c", "schema": { "type": "object" },
                 });
-                host.submit_with(RUN, "[[ask]]", projection).await;
-                host.play(&rig.stage, |_| {}).await;
-                let document = host.completed(RUN).await.document.unwrap();
-                assert_eq!(document.json().to_text(), "{}");
+                // The second one goes on with the session, after the device has started again.
+                let mut session = json!({ "mode": "fresh" });
+                for run in [RUN, NEXT] {
+                    let changes = json!({ "terminalProjection": projection, "session": session });
+                    host.submit_with(run, "[[ask]]", changes).await;
+                    host.play(&rig.stage, |_| {}).await;
+                    let completed = host.completed(run).await;
+                    let document = completed.document.unwrap();
+                    assert_eq!(document.json().to_text(), "{}");
+                    session = json!({ "mode": "resume", "sessionRef": completed.session_ref });
+                }
                 let log = format!("{:?}", rig.model.asked());
                 assert!(log.contains("the outcome is accepted"), "{log}");
             }

@@ -266,7 +266,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 - **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
-- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。`Serving::digest` 要和会话一起保存，重开会话时交给 `Gateway::serve`；列表变了就报 `NotResumable`，要开新会话（I12）。
+- **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。会话开始时，设备把 `Serving::digest` 按 sessionRef 记进账本。要重开的会话如果现在有别的工具，设备在认领之前就以 `reader_session_unavailable` 拒绝，Host 听到后自己开新会话（I12）。没有记录就是当时没有工具。
 - **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
@@ -287,7 +287,7 @@ offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `s
 
 合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。违反一条，Host 就拒绝整份结果，而回合已经付了钱。所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
-一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。
+一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。结果从 agent 直接到网关，不经过 worker 的替换，所以里面有 provider key 或网关地址的结果不收，理由里不重复它们。
 
 结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
 
@@ -322,6 +322,8 @@ offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定
 
 - 按断言的规则验签，确认任务还在跑，而且任务的 offer 点了这个工具集。`toolset` 要和断言里的一样。每个 `jti` 只收一次。
 - **同一个任务的同一个 `requestId` 只做一次。** 有副作用的工具靠这一条才能重发。服务把回答和副作用在同一次提交里存下，至少存到任务结束，重发时原样再给一次。第一次还没做完，就等它，或者回 503。同一个 `requestId` 换了内容，回 409。
+
+参数里有 provider key 或本会话某个 server 的地址时，设备不发，模型读到原因。
 
 任务被取消，或者报告已经定下，正在等的调用马上结束，也签不出新的断言。已经到服务的请求收不回来，所以服务自己也要查任务的状态。
 
@@ -396,7 +398,7 @@ stateDiagram-v2
 
 - 每条消息一行，记着 Run、Attempt 和设备给的名字、类型、内容或 blob。重复发来的同一条得到同样的答复，不会多一行。
 - 设备只能引用自己上传过、或本来就能读的 blob。只知道摘要不够。
-- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件。
+- Attempt 认领后才收，结束后不再收新的：设备得到 `state_conflict`，什么也不写，它已经上传的 blob 等清理。一个 Run 最多 1000 件，每件的 JSON 最多 512 KiB，超过答 `limit_exceeded`。
 - 加密任务的产物原样保存，Host 打不开。
 - offer 或产物引用了 blob，同一次提交就在 `blob-uses` 记下这个 Run 需要它，两种原因各记一行。清理时从 Run 和从 blob 两边都查得到，可以只结束其中一种。
 

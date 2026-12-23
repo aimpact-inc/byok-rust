@@ -7,24 +7,28 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
+mod servers;
+
 use crate::gateway::{Gateway, Limits, Serving, SubmitResult};
 use crate::home::Homes;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
-use crate::toolsets::{HostTools, TaskRight, TaskTools};
+use crate::toolsets::{TaskRight, TaskTools};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Execution, Input, Message, NotSteered, Offer, OpenFault, decide,
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest};
 use byok_runtime::{
-    Control, ControlError, Event, Evidence, FailureClass, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Event, Evidence, FailureClass, Launch, OpenError, ProviderKey, Runtime,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::http::EventsPollQuery;
+use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::ResultDocument;
+use servers::Servers;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -489,39 +493,54 @@ impl Shared {
         let _ = task.send(given);
     }
 
+    /// Refuses to resume a session whose tools have changed: its whole history would cost the full
+    /// price again. The Host hears it before the claim and can begin another session.
+    async fn same_tools(&self, work: &Work) -> Result<(), Declined> {
+        let Some(session) = &work.launch.resume else {
+            return Ok(());
+        };
+        let began_with = loop {
+            match self.journal.session_tools(&session.0).await {
+                Ok(tools) => break tools,
+                Err(error) => self.again(error).await,
+            }
+        };
+        if began_with == Servers::new(work).digest() {
+            return Ok(());
+        }
+        Err(Declined::Unable(Refusal {
+            reason: "the session began with other tools".into(),
+            code: Some(DeclineCode::ReaderSessionUnavailable),
+            cause: None,
+            retryable: false,
+        }))
+    }
+
     async fn serve(
         &self,
-        contract: Option<ResultContract>,
-        tools: Vec<Arc<HostTools>>,
-    ) -> Result<Served, OpenError> {
-        if contract.is_none() && tools.is_empty() {
-            return Ok(Served::default());
+        servers: &Servers,
+        key: Option<&ProviderKey>,
+    ) -> Result<Vec<Serving>, OpenError> {
+        if servers.all().is_empty() {
+            return Ok(Vec::new());
         }
         let open = || Gateway::open(Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let submit = contract.map(|contract| Arc::new(SubmitResult::new(contract)));
-        let mut servings = Vec::new();
-        for tools in tools {
-            servings.push(gateway.serve(tools.clone(), tools, None)?);
-        }
-        if let Some(submit) = &submit {
-            servings.push(gateway.serve(submit.clone(), submit.clone(), None)?);
-        }
-        Ok(Served { submit, servings })
+        let all = servers.all().iter();
+        let servings =
+            all.map(|(tools, permission)| gateway.serve(tools.clone(), permission.clone()));
+        let servings: Vec<_> = servings.collect::<Result<_, _>>()?;
+        let key = key.map(ProviderKey::expose);
+        let addresses = servings.iter().map(Serving::secret);
+        servers.keep_back(key.into_iter().chain(addresses));
+        Ok(servings)
     }
 
     async fn again(&self, error: impl fmt::Display) {
         self.trouble.send_replace(error.to_string());
         sleep(AGAIN).await;
     }
-}
-
-/// What the agent of one execution gets from the gateway.
-#[derive(Default)]
-struct Served {
-    submit: Option<Arc<SubmitResult>>,
-    servings: Vec<Serving>,
 }
 
 /// One execution of the installation.
@@ -711,10 +730,8 @@ impl Task {
                     let Some(mut work) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
-                    let (of_product, right) = match work.tools.take() {
-                        Some(TaskTools { tools, right }) => (tools, Some(right)),
-                        None => (Vec::new(), None),
-                    };
+                    let servers = Servers::new(&work);
+                    let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
                         submits: work.result.is_some(),
@@ -727,7 +744,7 @@ impl Task {
                     if let Some(limit) = work.time_limit {
                         at.spawn(end_after(at.clone(), limit, end.clone()));
                     }
-                    let given = (tools_of, of_product);
+                    let given = (tools_of, servers);
                     at.spawn(run_worker(at.clone(), work, given, end, sender, queue));
                     self.worker = Some(Worker {
                         tools,
@@ -865,7 +882,12 @@ impl Task {
 }
 
 async fn admit(at: At, offer: Offer, content: String) {
-    at.give(match at.shared.workspaces.admit(&offer, &content).await {
+    let admitted = match at.shared.workspaces.admit(&offer, &content).await {
+        // An error releases what the admission holds, because it ends the execution.
+        Ok(work) => at.shared.same_tools(&work).await.map(|()| work),
+        Err(declined) => Err(declined),
+    };
+    at.give(match admitted {
         Ok(work) => {
             let runtime = work.runtime.descriptor();
             let runner = device::Runner {
@@ -902,7 +924,7 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 async fn run_worker(
     at: At,
     work: Work,
-    (tools, of_product): (Arc<Tools>, Vec<Arc<HostTools>>),
+    (tools, servers): (Arc<Tools>, Servers),
     ended: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
@@ -913,17 +935,20 @@ async fn run_worker(
         prompt,
         host_approves,
         time_limit: _,
-        result,
+        result: _,
         tools: _,
     } = work;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let opened = match at.shared.serve(result, of_product).await {
+    let opened = match at
+        .shared
+        .serve(&servers, launch.provider_key.as_ref())
+        .await
+    {
         Ok(served) => {
-            let servers = served.servings.iter();
-            let servers = servers.map(|serving| serving.address().clone());
-            launch.mcp_servers.extend(servers);
+            let addresses = served.iter().map(|serving| serving.address().clone());
+            launch.mcp_servers.extend(addresses);
             let session = open_unless(&*runtime, launch, ended.clone()).await;
             session.map(|session| (session, served))
         }
@@ -965,6 +990,17 @@ async fn run_worker(
     // The session opened too late. The agent must not begin, because that costs money.
     if *ended.borrow() {
         return;
+    }
+    // Before the agent reads the tools: later nobody knows what the session began with.
+    if let Some(tools) = servers.digest() {
+        let session = control.session_ref();
+        let journal = &at.shared.journal;
+        while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
+            at.shared.again(error).await;
+            if *ended.borrow() {
+                return;
+            }
+        }
     }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
@@ -1017,10 +1053,10 @@ async fn run_worker(
             break end;
         }
     };
-    for serving in served.servings {
+    for serving in served {
         serving.close().await;
     }
-    if let (Some(TurnEnd::Completed), Some(submit)) = (&end, served.submit) {
+    if let (Some(TurnEnd::Completed), Some(submit)) = (&end, &servers.submit) {
         let document = submit.result();
         if document.is_none() {
             end = Some(TurnEnd::Failed {

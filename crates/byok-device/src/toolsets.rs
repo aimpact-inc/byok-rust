@@ -15,7 +15,7 @@ use byok_wire::proof;
 use byok_wire::v9::common::{AgentRef, ConfiguredToolsets, ToolsetId};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,11 +120,13 @@ impl Toolsets {
         };
         let assertions = self.assertions.for_task(task, agent);
         let (holder, grant) = Grant::new();
-        let tools = ids.iter().map(|id| {
-            let toolset = self.all.get(id.as_str()).ok_or_else(|| not_here(id))?;
+        // The order of the offer says nothing, and a session must begin and go on with the same one.
+        let ids: BTreeSet<_> = ids.iter().map(ToolsetId::as_str).collect();
+        let tools = ids.into_iter().map(|id| {
+            let toolset = self.all.get(id).ok_or_else(|| not_here(id))?;
             Ok(Arc::new(HostTools {
                 toolset: toolset.clone(),
-                assertions: assertions.toolset(id.clone()),
+                assertions: assertions.toolset(toolset.id.clone()),
                 device: self.assertions.clone(),
                 grant: grant.clone(),
             }))
@@ -139,15 +141,12 @@ impl Toolsets {
     }
 }
 
-pub(crate) fn not_here(id: &ToolsetId) -> Refusal {
+pub(crate) fn not_here(id: &str) -> Refusal {
     Refusal {
         // Wire v9 has no code for it.
         code: None,
         cause: None,
-        reason: format!(
-            "the required toolset `{}` is not configured on this device",
-            id.as_str()
-        ),
+        reason: format!("the required toolset `{id}` is not configured on this device"),
         retryable: true,
     }
 }
