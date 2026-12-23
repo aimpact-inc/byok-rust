@@ -11,20 +11,24 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod gateway_stage;
 #[path = "stage/real.rs"]
 mod real;
 mod stage;
 
+use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
     ToolText, TurnEnd, open,
 };
+use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::{CLAUDE, CODEX, LONG, OWN_KEY, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
 use std::fs;
+use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
@@ -141,6 +145,7 @@ tests! {
     codex claude
     passes_the_checks_of_a_driver
     calls_a_tool_of_the_host
+    calls_a_tool_of_the_gateway_while_it_has_the_grant
     remembers_after_a_resume
     keeps_the_start_of_the_request
     stops_at_once_after_a_prompt
@@ -194,6 +199,57 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     assert!(events.contains(&ended), "{events:?}");
     assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
     session.control.close().await.unwrap();
+}
+
+/// The resumed session has another address, and the same words about its tools (I12).
+async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let grants = Arc::new(OneGrant::new());
+    let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+    let first = first.unwrap();
+    let mut launch = rig.launch();
+    launch.mcp_servers = vec![first.address().clone()];
+    let mut session = rig.open(launch.clone()).await.unwrap();
+    for (told, failed) in [(ANSWER, false), (REFUSAL, true)] {
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(text(&events).contains(told), "{events:?}");
+        let ended = events.iter().find_map(|event| match event {
+            Event::ToolEnded { failed, .. } => Some(*failed),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::Usage { .. }
+            | Event::TurnEnded(_) => None,
+        });
+        assert_eq!(ended, Some(failed), "{events:?}");
+        grants.revoke();
+    }
+    session.control.close().await.unwrap();
+
+    let grants = Arc::new(OneGrant::new());
+    let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+    let second = second.unwrap();
+    let addresses = [first.address().clone(), second.address().clone()];
+    first.close().await;
+    launch.mcp_servers = vec![addresses[1].clone()];
+    launch.resume = Some(session.control.session_ref());
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[ask]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains(ANSWER), "{events:?}");
+    session.control.close().await.unwrap();
+
+    let asked = rig.model.asked();
+    for pair in asked.windows(2) {
+        let changes = request_changes(&pair[0].1, &pair[1].1);
+        assert!(changes.is_empty(), "{}", changes.join("\n"));
+    }
+    for address in &addresses {
+        let secret = address.url.rsplit('/').next().unwrap();
+        assert_eq!(rig.stage.files_with(secret), [""; 0]);
+        let received = rig.model.received();
+        assert!(!received.iter().any(|request| request.contains(secret)));
+    }
 }
 
 async fn remembers_after_a_resume(rig: Rig) {
