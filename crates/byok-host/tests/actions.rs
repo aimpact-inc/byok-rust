@@ -65,6 +65,7 @@ impl Action for Send {
                 description: self.description.into(),
                 input_schema: r#"{"type":"object"}"#.into(),
             },
+            connector: None,
             repeatable: true,
             limit_ms: 1_000,
         }
@@ -221,6 +222,7 @@ fn request(registry: &Registry) -> Request {
         action: "crm/send".into(),
         contract: offered.contract().clone(),
         input: INPUT.into(),
+        connection: None,
     }
 }
 
@@ -343,6 +345,7 @@ fn an_action_that_cannot_work_is_not_registered() {
                     description: String::new(),
                     input_schema: self.1.into(),
                 },
+                connector: None,
                 repeatable: false,
                 limit_ms: self.2,
             }

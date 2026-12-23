@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_host::extensions::{Caller, Definition, ListedToolset, Registry, Tool, ToolError};
+use byok_host::extensions::{
+    Caller, Credential, Definition, ListedToolset, Registry, Tool, ToolError,
+};
 use byok_kernel::{AgentId, AttemptId, RunId, TenantId};
 use serde::Deserialize;
 
@@ -29,7 +31,12 @@ impl Tool for Holding {
         }
     }
 
-    async fn call(&self, caller: Caller<'_>, arguments: &str) -> Result<String, ToolError> {
+    async fn call(
+        &self,
+        caller: Caller<'_>,
+        _: Option<&Credential>,
+        arguments: &str,
+    ) -> Result<String, ToolError> {
         #[derive(Deserialize)]
         struct Arguments {
             symbol: String,
@@ -52,9 +59,9 @@ impl Tool for Holding {
 fn registry() -> Registry {
     let mut registry = Registry::default();
     let market = vec![holding("quote"), holding("history")];
-    registry.add_toolset("market-data", market).unwrap();
+    registry.add_toolset("market-data", None, market).unwrap();
     let crm = vec![holding("customer")];
-    registry.add_toolset("crm", crm).unwrap();
+    registry.add_toolset("crm", None, crm).unwrap();
     registry
 }
 
@@ -66,7 +73,7 @@ async fn a_session_calls_its_own_tools_for_itself() {
         run: &RunId::new("r").unwrap(),
         attempt: &AttemptId::new("r.2").unwrap(),
     };
-    let tools = registry().tools(&["market-data"]).unwrap();
+    let tools = registry().tools(&[("market-data", None)]).unwrap();
     let call = async |toolset, tool, arguments| {
         let answer = tools.call(caller, toolset, tool, arguments).await;
         answer.map_err(|error| error.to_string())
@@ -81,17 +88,27 @@ async fn a_session_calls_its_own_tools_for_itself() {
     // It is registered, but not for this session.
     let refused = call("crm", "customer", good).await.unwrap_err();
     assert!(refused.contains("no tool"), "{refused}");
-    assert!(registry().tools(&["market-data", "gone"]).is_err());
+    assert!(
+        registry()
+            .tools(&[("market-data", None), ("gone", None)])
+            .is_err()
+    );
 }
 
 #[test]
 fn definitions_have_the_same_bytes_in_every_order() {
-    let tools = registry().tools(&["market-data", "crm"]).unwrap();
+    let tools = registry()
+        .tools(&[("market-data", None), ("crm", None)])
+        .unwrap();
     let mut other = Registry::default();
-    other.add_toolset("crm", vec![holding("customer")]).unwrap();
+    other
+        .add_toolset("crm", None, vec![holding("customer")])
+        .unwrap();
     let market = vec![holding("history"), holding("quote")];
-    other.add_toolset("market-data", market).unwrap();
-    let same = other.tools(&["crm", "market-data", "crm"]).unwrap();
+    other.add_toolset("market-data", None, market).unwrap();
+    let same = other
+        .tools(&[("crm", None), ("market-data", None), ("crm", None)])
+        .unwrap();
     let listed: Vec<_> = tools.definitions().collect();
     assert_eq!(listed, same.definitions().collect::<Vec<_>>());
     assert_eq!(tools.digest(), same.digest());
@@ -102,7 +119,7 @@ fn definitions_have_the_same_bytes_in_every_order() {
     let ListedToolset { name, tools, .. } = listed[0];
     assert_eq!((name, tools), ("crm", customer.as_str()));
     // A session with one toolset less has another digest, and the toolset itself the same.
-    let crm = other.tools(&["crm"]).unwrap();
+    let crm = other.tools(&[("crm", None)]).unwrap();
     assert_ne!(same.digest(), crm.digest());
     assert_eq!(crm.definitions().next(), Some(listed[0]));
     assert_ne!(listed[0].digest, listed[1].digest);
@@ -112,7 +129,7 @@ fn definitions_have_the_same_bytes_in_every_order() {
 fn what_a_vendor_would_refuse_is_not_registered() {
     let long = "a".repeat(64);
     for name in ["", "Crm", "a__b", "-a", "a.b", &long] {
-        let added = Registry::default().add_toolset(name, vec![holding("x")]);
+        let added = Registry::default().add_toolset(name, None, vec![holding("x")]);
         assert!(added.is_err(), "{name}");
     }
     let of = |schema| -> Vec<Box<dyn Tool>> { vec![Box::new(Holding { name: "a", schema })] };
@@ -124,10 +141,10 @@ fn what_a_vendor_would_refuse_is_not_registered() {
         of(r#"["object"]"#),
     ];
     for tools in bad {
-        assert!(Registry::default().add_toolset("crm", tools).is_err());
+        assert!(Registry::default().add_toolset("crm", None, tools).is_err());
     }
     for name in ["crm", "market_data"] {
-        let again = registry().add_toolset(name, vec![holding("x")]);
+        let again = registry().add_toolset(name, None, vec![holding("x")]);
         assert!(again.unwrap_err().to_string().contains(name));
     }
 }
