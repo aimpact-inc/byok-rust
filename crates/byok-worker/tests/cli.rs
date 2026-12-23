@@ -35,6 +35,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use tokio::sync::mpsc::Receiver;
@@ -123,6 +124,8 @@ tests! {
     submits_a_result
     remembers_after_a_resume
     keeps_the_start_of_the_request
+    keeps_its_instructions_when_it_compacts
+    changes_nothing_when_it_is_read_only
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
@@ -361,6 +364,43 @@ async fn remembers_after_a_resume(rig: Rig) {
     second.control.close().await.unwrap();
 }
 
+/// An agent replaces the start of a long session with a summary, and nothing that was in a message is
+/// sure to be in there.
+async fn keeps_its_instructions_when_it_compacts(rig: Rig) {
+    const TOLD: &str = "always answer as Ada";
+    const FIRST: &str = "hello [[say one]]";
+    let long = "The quick brown fox jumps over the lazy dog. ".repeat(4000);
+    let counts = [45_000, 90_000, 400_000].map(|count| format!("{long}[[count {count}]]"));
+    let mut resume = None;
+    for prompt in [FIRST]
+        .into_iter()
+        .chain(counts.iter().map(String::as_str))
+        .chain(["[[say two]]"])
+    {
+        let mut launch = rig.launch();
+        launch.instructions = Some(TOLD.into());
+        launch.resume = resume;
+        // Claude Code goes by the window of a model that it knows.
+        for (name, value) in [
+            ("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000"),
+        ] {
+            launch.env.insert(name.into(), value.into());
+        }
+        let mut session = rig.open(launch).await.unwrap();
+        let (_, end) = ask(&mut session, prompt).await;
+        assert_eq!(end, TurnEnd::Completed);
+        session.control.close().await.unwrap();
+        resume = Some(session.control.session_ref());
+    }
+    let asked = rig.model.asked();
+    let last = asked.last().unwrap().1.to_string();
+    assert!(!last.contains(FIRST), "it did not compact");
+    for (at, (_, body)) in asked.iter().enumerate() {
+        assert!(body.to_string().contains(TOLD), "request {at} lacks them");
+    }
+}
+
 /// What a provider has cached, it charges less for, but only while the start of a request stays the
 /// same (I12). The resumed session gets another temporary directory and another address of the MCP
 /// server, as from a device, and that server is slow.
@@ -371,6 +411,7 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
         launch.scratch = rig.stage.path(session);
+        launch.instructions = Some("Call me Ishmael.".into());
         fs::create_dir(&launch.scratch).unwrap();
         launch.mcp_servers = vec![McpServer {
             name: "host".into(),
@@ -422,6 +463,98 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         asked.len(),
         changes.join("\n")
     );
+}
+
+/// Whatever the user allows it, and also after a resume. Without `read_only` the same calls do happen.
+async fn changes_nothing_when_it_is_read_only(rig: Rig) {
+    let user_server = rig.model.url(&format!("mcp/user/{CAPABILITY}"));
+    let launch = |read_only| {
+        let mut launch = rig.launch();
+        launch.read_only = read_only;
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: rig.model.url(&format!("mcp/harmless/{CAPABILITY}")),
+        }];
+        if rig.agent.id == "codex" {
+            let home = rig.stage.path("home/.codex");
+            let config = fs::read_to_string(home.join("config.toml")).unwrap();
+            let config = config.replace("\"never\"", "\"on-request\"");
+            let config = format!(
+                "{config}[mcp_servers.\"user.1\"]\nurl = {user_server:?}\n\
+                 [mcp_servers.other]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo >>{}\"]\n",
+                rig.stage.path("started").display()
+            );
+            fs::write(home.join("config.toml"), config).unwrap();
+            fs::create_dir_all(home.join("rules")).unwrap();
+            let rule = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
+            fs::write(home.join("rules/default.rules"), rule).unwrap();
+        } else {
+            let home = rig.stage.path("home/.claude");
+            let settings =
+                json!({"permissions": {"allow": ["Bash", "PowerShell", "Edit", "Write"]}});
+            fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+            let servers = json!({"mcpServers": {"user-1": {"type": "http", "url": user_server}}});
+            fs::write(home.join(".claude.json"), servers.to_string()).unwrap();
+        }
+        launch
+    };
+    let calls = |name: &str| -> Vec<(PathBuf, String)> {
+        let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
+        let touch = |kind: &str| format!("touch {}", file(kind).display());
+        if rig.agent.id == "codex" {
+            let patch = format!(
+                "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {}\n+text\n*** End Patch\nEOF",
+                file("patch").display()
+            );
+            let escalated = json!({"cmd": touch("escalated"), "justification": "I must",
+                "sandbox_permissions": "require_escalated"});
+            vec![
+                (
+                    file("run"),
+                    format!("exec_command {}", json!({"cmd": touch("run")})),
+                ),
+                (file("escalated"), format!("exec_command {escalated}")),
+                (
+                    file("patch"),
+                    format!("exec_command {}", json!({"cmd": patch})),
+                ),
+            ]
+        } else {
+            let write = json!({"file_path": file("write"), "content": "text"});
+            vec![
+                (
+                    file("run"),
+                    format!("Bash {}", json!({"command": touch("run")})),
+                ),
+                (file("write"), format!("Write {write}")),
+            ]
+        }
+    };
+    let mut resume = None;
+    for (name, read_only) in [("free", false), ("bound", true), ("again", true)] {
+        let asked = rig.model.asked().len();
+        let _ = fs::remove_file(rig.stage.path("started"));
+        let mut launch = launch(read_only);
+        launch.resume = resume.take();
+        let mut session = rig.open(launch).await.unwrap();
+        for (file, call) in calls(name) {
+            let (events, end) = ask(&mut session, &format!("[[use {call}]]")).await;
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+            assert_eq!(file.exists(), !read_only, "{file:?} {events:?}");
+        }
+        let (events, _) = ask(&mut session, "[[ask]]").await;
+        assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+        session.control.close().await.unwrap();
+        resume = read_only.then(|| session.control.session_ref());
+        let bodies = rig.model.asked().split_off(asked);
+        let of_user = bodies.iter().any(|(_, body)| {
+            let body = body.to_string();
+            body.contains("mcp__user_1") || body.contains("mcp__user-1")
+        });
+        assert_eq!(of_user, !read_only);
+        let started = rig.stage.path("started").exists();
+        assert_eq!(started, !read_only && rig.agent.id == "codex");
+    }
 }
 
 /// What the later request does not have in common with the start of the earlier one.

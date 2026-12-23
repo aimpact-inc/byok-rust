@@ -105,6 +105,7 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        read_only: false,
         provider: true,
         provider_key: true,
         ..ScriptedRuntime::plain().descriptor().clone()
@@ -177,6 +178,7 @@ fn launch() -> Launch {
         mcp_servers: Vec::new(),
         tool_gate: None,
         file_scope: None,
+        read_only: false,
     }
 }
 
@@ -348,6 +350,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     };
     let refused = runtimes.choose(&target, scoped, false).await;
     assert_eq!(why(refused), lasting("file_scope_unsupported"));
+    let read_only = Launch {
+        read_only: true,
+        ..launch()
+    };
+    let refused = runtimes.choose(&target, read_only, false).await;
+    assert_eq!(why(refused), lasting("coordinator_unsupported"));
 }
 
 fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
@@ -433,6 +441,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
             id: Executor::new(id).unwrap(),
             resume: true,
             tool_gate: true,
+            read_only: true,
             ..ScriptedRuntime::plain().descriptor().clone()
         };
         let runtime = Arc::new(Agent {
@@ -462,7 +471,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
         format!(
             r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00Z","type":"task.offer","task_id":"task-1","seq":1,"payload":{{
                 "instruction":"go","agentRef":{{"agentId":"agent-1","profileRevision":"1"}},
-                "session":{{"mode":"resume","sessionRef":"earlier"}},"target":{target},"limits":{{"maxDurationMs":5000}}
+                "session":{{"mode":"resume","sessionRef":"earlier"}},"target":{target},"limits":{{"maxDurationMs":5000}},"coordinator":true
             }}}}"#
         )
     };
@@ -471,6 +480,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     assert_eq!(work.runtime.descriptor().id.as_str(), "agent");
     assert_eq!((&*work.prompt, work.host_approves), ("go", true));
     assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
+    assert!(work.launch.read_only);
     assert_eq!(work.launch.resume.unwrap().0, "earlier");
     assert_eq!(
         (work.launch.cwd, work.launch.env),

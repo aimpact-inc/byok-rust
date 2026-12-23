@@ -25,6 +25,8 @@ pub struct Assignment {
     pub target: ExecutionTarget,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
+    /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
+    pub coordinator: bool,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -35,6 +37,7 @@ impl fmt::Debug for Assignment {
             .field("resume", &self.resume)
             .field("target", &self.target)
             .field("time_limit", &self.time_limit)
+            .field("coordinator", &self.coordinator)
             .finish_non_exhaustive()
     }
 }
@@ -100,10 +103,6 @@ impl Assignment {
             let code = DeclineCode::InputPreparationUnconfigured;
             return Err(never(code, "this device prepares no input"));
         }
-        if coordinator.is_some() {
-            let code = DeclineCode::CoordinatorUnsupported;
-            return Err(never(code, "this device runs no coordinator"));
-        }
         match agent_memory {
             // Without the tools for its memory a task runs as with `none`, and `IfAdmitted` asks for
             // just that.
@@ -158,6 +157,7 @@ impl Assignment {
             },
             target,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
+            coordinator: coordinator.is_some(),
         })
     }
 }
