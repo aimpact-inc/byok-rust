@@ -333,6 +333,7 @@ dependencies = [
  "byok-device",
  "byok-kernel",
  "byok-platform",
+ "byok-runtime",
  "byok-store",
  "byok-wire",
  "bytes",

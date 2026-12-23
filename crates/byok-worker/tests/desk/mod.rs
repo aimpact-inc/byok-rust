@@ -6,7 +6,9 @@
 
 use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work};
+use byok_device::executions::{
+    Declined, Executions, Outbox, Outgoing, Refusal, Turn, Unsealable, Work,
+};
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
 use byok_device::worker::Workers;
@@ -80,10 +82,12 @@ impl Admission for Admit {
             self.gate.acquire().await.unwrap().forget();
         }
         if prompt == DECLINE {
-            return Err(Declined::Unable {
+            return Err(Declined::Unable(Refusal {
+                code: None,
+                cause: None,
                 reason: "scripted".into(),
                 retryable: false,
-            });
+            }));
         }
         let past = OpenOptions::new().create(true).append(true).open(past);
         writeln!(past.unwrap(), "{id}").unwrap();
@@ -99,6 +103,7 @@ impl Admission for Admit {
             launch,
             prompt: prompt.into(),
             host_approves: false,
+            time_limit: None,
         })
     }
 }
@@ -111,6 +116,7 @@ impl Outbox for Post {
         _execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
+        _refusal: Option<&Refusal>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
@@ -167,10 +173,13 @@ impl Desk {
 
     /// Answers the next message.
     pub async fn next(&mut self) -> (AttemptId, Message) {
-        let next = timeout(LONG, self.outgoing.recv()).await;
-        let (attempt, outgoing) = next.expect("the device went silent").unwrap();
-        let Outgoing::Execution { message, .. } = outgoing else {
-            panic!("{outgoing:?}")
+        let (attempt, message) = loop {
+            let next = timeout(LONG, self.outgoing.recv()).await;
+            match next.expect("the device went silent").unwrap() {
+                (_, Outgoing::Event(_)) => {}
+                (attempt, Outgoing::Execution { message, .. }) => break (attempt, message),
+                other => panic!("{other:?}"),
+            }
         };
         match &message {
             Message::Claim { .. } => self.executions.claim_accepted(&attempt),

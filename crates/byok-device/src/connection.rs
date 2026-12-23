@@ -5,7 +5,7 @@
 //! | Answer | Meaning |
 //! | --- | --- |
 //! | 401 | One try with a new token. The renewal finds out about a revocation. |
-//! | 409 `cursor_too_old` | [`Halt::CursorTooOld`] |
+//! | 409 `cursor_too_old` with `recoverableFrom` | [`Halt::CursorTooOld`] |
 //! | 409 `storage_entitlement_missing`, 3xx, 408, 425, 429, every 5xx but 500, none in time | [`Lost::Unavailable`], with the `Retry-After` of the Host |
 //! | Any other, or a success that cannot be read | [`Lost::Refused`] |
 //!
@@ -19,14 +19,15 @@ use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
 use byok_wire::v9::http::{
-    Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
-    RefusalReason, SendOutcome,
+    ActivityIngress, Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
+    MessagesSendResponse, RefusalReason, SendOutcome,
 };
 use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const EVENTS: &str = "/byok/events";
@@ -58,17 +59,52 @@ pub struct Introduction {
 pub struct HttpTransport {
     identity: Arc<Identity>,
     installation: Installation,
-    introduction: Introduction,
+    introduction: watch::Sender<Introduction>,
+    /// Has seen what the last hello said.
+    introduced: Mutex<watch::Receiver<Introduction>>,
+    ingress: watch::Sender<Option<ActivityIngress>>,
 }
 
 impl HttpTransport {
     pub fn new(identity: Arc<Identity>, introduction: Introduction) -> Result<Self, IdentityError> {
         let installation = identity.installation().ok_or(IdentityError::Unpaired)?;
+        let (introduction, introduced) = watch::channel(introduction);
         Ok(Self {
             identity,
             installation,
             introduction,
+            introduced: Mutex::new(introduced),
+            ingress: watch::Sender::default(),
         })
+    }
+
+    /// Says something else in every later hello. A running session ends, so that a new one begins
+    /// with it.
+    pub fn introduce(&self, introduction: Introduction) {
+        self.introduction.send_replace(introduction);
+    }
+
+    /// What the messages of the tasks say about this installation, and what the Host asks of them.
+    pub fn speaker(&self) -> Speaker {
+        Speaker {
+            device_id: self.installation.device_id.as_str().to_owned(),
+            client_version: self.introduction.borrow().client_version.clone(),
+            ingress: self.ingress.subscribe(),
+        }
+    }
+
+    fn introduced(&self) -> MutexGuard<'_, watch::Receiver<Introduction>> {
+        self.introduced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn advertise(&self, ingress: &ActivityIngress) {
+        self.ingress.send_if_modified(|known| {
+            let is_new = known.as_ref() != Some(ingress);
+            *known = Some(ingress.clone());
+            is_new
+        });
     }
 
     /// The name of the file for the mailbox. Every installation has its own: after a new pairing the
@@ -119,7 +155,7 @@ impl HttpTransport {
             harnesses,
             runtime_unavailable,
             configured_toolsets,
-        } = self.introduction.clone();
+        } = self.introduced().borrow_and_update().clone();
         let version = ProtocolVersion::new(VERSION as i64).and_then(|version| {
             let versions = List::new(vec![version])?;
             Ok((versions, SafeInteger::new(cursor.get())?))
@@ -144,7 +180,8 @@ impl HttpTransport {
 #[async_trait]
 impl Transport for HttpTransport {
     async fn connect(&self, cursor: Count) -> Result<(), Lost> {
-        let hello = frame(None, &Payload::from(self.hello(cursor)));
+        let id = Uuid::new_v4().to_string();
+        let hello = frame(id.clone(), None, &Payload::from(self.hello(cursor)));
         let answer = self
             .ask(Request {
                 path: MESSAGES,
@@ -164,12 +201,22 @@ impl Transport for HttpTransport {
             answer => answer?,
         };
         let response: MessagesSendResponse = read(MESSAGES, &text)?;
-        let [outcome] = &*response.outcomes else {
-            let why = "the answer of the Host does not fit the hello";
-            return Err(Lost::Refused(why.to_owned()));
+        let outcome = match &*response.outcomes {
+            [outcome] if outcome.id.as_str() == id => outcome,
+            _ => {
+                let why = "the answer of the Host does not fit the hello";
+                return Err(Lost::Refused(why.to_owned()));
+            }
         };
         match outcome.outcome {
-            SendOutcome::Accepted | SendOutcome::Duplicate => Ok(()),
+            SendOutcome::Accepted | SendOutcome::Duplicate => {
+                let Some(ingress) = &response.ingress else {
+                    let why = "the Host took the hello and named no limits for activity";
+                    return Err(Lost::Refused(why.to_owned()));
+                };
+                self.advertise(ingress);
+                Ok(())
+            }
             SendOutcome::Rejected => {
                 let reason = outcome.reason.unwrap_or(RefusalReason::Unknown);
                 let why = reason.as_str().to_owned();
@@ -194,7 +241,16 @@ impl Transport for HttpTransport {
             deadline: DEADLINE,
             max_answer_bytes: MOST_PAGE_BYTES,
         };
-        read(EVENTS, &success(EVENTS, self.ask(request).await?)?)
+        let mut introduced = self.introduced().clone();
+        let answer = tokio::select! {
+            answer = self.ask(request) => answer?,
+            Ok(()) = introduced.changed() => {
+                return Err(unavailable("this device has something new to say", None));
+            }
+        };
+        let page: EventsPollResponse = read(EVENTS, &success(EVENTS, answer)?)?;
+        self.advertise(&page.ingress);
+        Ok(page)
     }
 
     async fn messages(&self, request: &MessagesSendRequest) -> Result<MessagesSendResponse, Lost> {
@@ -209,12 +265,20 @@ impl Transport for HttpTransport {
     }
 }
 
-/// A new message of this device, encoded.
-fn frame(task_id: Option<String>, payload: &Payload) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+/// What the messages about tasks need to know of a connection.
+#[derive(Clone, Debug)]
+pub struct Speaker {
+    pub device_id: String,
+    pub client_version: Option<ClientVersion>,
+    /// `None` until the Host has taken a hello.
+    pub ingress: watch::Receiver<Option<ActivityIngress>>,
+}
+
+/// A message of this device, encoded. `id` is a UUID.
+pub(crate) fn frame(id: String, task_id: Option<String>, payload: &Payload) -> String {
     let header = Header {
-        id: Uuid::new_v4().to_string(),
-        ts: date_time(now.unwrap_or_default().as_millis() as u64),
+        id,
+        ts: now(),
         task_id,
         session_ref: None,
         seq: None,
@@ -224,6 +288,12 @@ fn frame(task_id: Option<String>, payload: &Payload) -> String {
         unreachable!("the header follows the rules, and a payload is JSON")
     };
     text
+}
+
+/// The clock of this machine, in the form of the wire.
+pub(crate) fn now() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    date_time(now.unwrap_or_default().as_millis() as u64)
 }
 
 fn batch(message: &str) -> MessagesSendRequest {
@@ -267,8 +337,11 @@ fn no_token(error: IdentityError) -> Lost {
 fn success(path: &str, answer: Answer) -> Result<String, Lost> {
     /// The code of a refusal, when the Host wrote it.
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Refusal {
         error: String,
+        /// Every Host that means its messages by `cursor_too_old` says where they begin.
+        recoverable_from: Option<serde_json::Value>,
     }
 
     let Answer {
@@ -279,15 +352,20 @@ fn success(path: &str, answer: Answer) -> Result<String, Lost> {
     if (200..300).contains(&status) {
         return Ok(text);
     }
-    let refusal = serde_json::from_str(&text).ok();
-    let error = refusal.map_or_else(String::new, |refusal: Refusal| refusal.error);
+    let refusal: Option<Refusal> = serde_json::from_str(&text).ok();
+    let (error, recoverable_from) = refusal.map_or_else(Default::default, |refusal| {
+        (refusal.error, refusal.recoverable_from)
+    });
+    let recoverable_from = recoverable_from.and_then(|from| Count::new(from.as_i64()?).ok());
     // Only a text that can be a code goes into a log.
     let is_code = error.len() <= 64 && error.bytes().all(|byte| (b' '..=b'~').contains(&byte));
     let shown = if is_code { &*error } else { "" };
     let why = format!("the Host answered {path} with status {status} {shown}");
     let why = why.trim_end();
     match (status, &*error) {
-        (409, "cursor_too_old") => Err(Lost::Halt(Halt::CursorTooOld)),
+        (409, "cursor_too_old") if recoverable_from.is_some() => {
+            Err(Lost::Halt(Halt::CursorTooOld))
+        }
         (409, "storage_entitlement_missing") | (300..400 | 408 | 425 | 429 | 501.., _) => {
             Err(unavailable(why, retry_after))
         }
