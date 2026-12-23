@@ -329,12 +329,12 @@ impl Tools {
         let session = self.0.clone();
         // All at once: on Linux an orphan that several trees can have created is only ended when all
         // of them are to end.
-        let ended = spawn_blocking(move || {
+        let ended = spawn_blocking(move || -> Result<(), String> {
             let mut leftovers = lock(&session.leftovers);
             let ended: Vec<Result<(), String>> = std::thread::scope(|scope| {
                 let ending: Vec<_> = leftovers
                     .iter_mut()
-                    .map(|left| scope.spawn(|| left.end(|_, _| {})))
+                    .map(|left| scope.spawn(move || left.end(|_, _| {})))
                     .collect();
                 let broken = |_| Err("ending a command broke down".into());
                 let ended = ending.into_iter();

@@ -6,10 +6,14 @@ pub(super) fn raw(pipe: &impl AsRawFd) -> RawFd {
     pipe.as_raw_fd()
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Waiter;
 
 impl Waiter {
+    pub(super) fn new() -> Self {
+        Self
+    }
+
     /// Tells for each pipe whether it can be read without waiting. That includes its end.
     #[allow(unsafe_code)]
     pub(super) fn wait(

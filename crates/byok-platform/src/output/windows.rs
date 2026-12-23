@@ -19,13 +19,11 @@ pub(super) struct Waiter {
     pause: Duration,
 }
 
-impl Default for Waiter {
-    fn default() -> Self {
+impl Waiter {
+    pub(super) fn new() -> Self {
         Self { pause: SHORTEST }
     }
-}
 
-impl Waiter {
     /// Tells for each pipe whether it can be read without waiting. That includes its end.
     pub(super) fn wait(
         &mut self,

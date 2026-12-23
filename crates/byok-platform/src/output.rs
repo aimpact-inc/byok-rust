@@ -34,7 +34,7 @@ impl Output {
         Self {
             stdout: Some(stdout),
             stderr: Some(stderr),
-            waiter: sys::Waiter::default(),
+            waiter: sys::Waiter::new(),
             piece: vec![0; 64 * 1024],
         }
     }
