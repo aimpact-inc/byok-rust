@@ -9,7 +9,7 @@ on:
         description: The only job to run
         type: choice
         default: all
-        options: [all, check, secret-service, service, postgres, lint-windows, platform, interop, agents, pi]
+        options: [all, check, secret-service, service, postgres, lint-windows, platform, interop, cloud, agents, pi]
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.job }}
@@ -166,6 +166,27 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: interop/run.sh
+
+  # The device beside the published TypeScript device, against the published hosted Host.
+  cloud:
+    if: contains(fromJSON('["all", "cloud"]'), inputs.job)
+    # Not the latest one: this image has the Postgres that the scenes start.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+      - run: crates/byok-device/tests/ts/cloud.sh
 
   # The real programs of the agents against a model on the loopback interface, with a key that is
   # worth nothing.
