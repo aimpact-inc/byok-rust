@@ -4,11 +4,16 @@
 //! decision, or nothing. It compares revisions and never looks at a phase. [`offer`] and
 //! [`execute`] are the only ways to change an attempt, so every backend gets the same rules.
 
+pub mod devices;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+#[cfg(feature = "sqlite")]
+mod sqlite_devices;
 
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
+#[cfg(feature = "sqlite")]
+pub use sqlite_devices::SqliteDevices;
 
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Refusal};
