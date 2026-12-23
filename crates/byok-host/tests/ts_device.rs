@@ -3,16 +3,18 @@
 
 mod support;
 
-use byok_kernel::InstallationId;
+use byok_host::http::Environment as _;
+use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
+use byok_kernel::{Executor, InstallationId};
 use byok_store::blobs::{BlobId, put};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
-use support::server::Coordinator;
-use support::{offer_payload, submit_offer, tenant};
+use support::server::{Coordinator, Machine, Network, Turn};
+use support::{attempt, offer_payload, run_id, submit_offer, tenant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -169,4 +171,304 @@ async fn a_typescript_device_delivers_after_a_restart_what_it_finished_before() 
     assert!(kept[0].1.contains("Hello from the fake agent."));
     assert!(!coordinator.logged("task.started arrived"));
     drop(device);
+}
+
+/// Longer than many retries of the device: it waits 50 ms before a retry and 10 ms between polls.
+const WINDOW: Duration = Duration::from_secs(5);
+
+/// Reads what the device says for this long. A full pipe would stop it.
+async fn watch(device: &mut Session, time: Duration) {
+    let read = async {
+        while let Some(line) = device.lines.next_line().await.unwrap() {
+            println!("device: {line}");
+        }
+        panic!("the device ended");
+    };
+    let _: Result<(), _> = tokio::time::timeout(time, read).await;
+}
+
+impl Coordinator {
+    fn turn(
+        &self,
+        on: &'static str,
+        network: Network,
+        host: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let host = Box::pin(host);
+        *self.turns.lock().unwrap() = Some(Turn { on, network, host });
+    }
+
+    /// The Host cancels the run of this name.
+    fn cancel(&self, run: &'static str) -> impl Future<Output = ()> + Send + 'static {
+        let app = self.host.app.clone();
+        async move {
+            let (tenant, run, now) = (tenant("a"), run_id(run), Machine.now());
+            let runs = &app.runs;
+            runs.cancel(&tenant, &run, "user".into(), now)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The Host has this command of the installation before the request of the device.
+    fn apply(
+        &self,
+        task: &'static str,
+        command: Step,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let app = self.host.app.clone();
+        async move {
+            let (tenant, task, now) = (tenant("a"), attempt(task), Machine.now());
+            app.runs
+                .report(&tenant, &task, command, None, now)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Offers a run and lets the device work on it for [`WINDOW`].
+    async fn offer_and_watch(&self, device: &mut Session, id: &str, run: &str) {
+        self.host.offer("a", run, id).await;
+        watch(device, WINDOW).await;
+        let turn = self.turns.lock().unwrap().is_some();
+        assert!(!turn, "{run}: the turn did not come");
+    }
+
+    /// The answers for the first attempt of this run, in order, without the unchecked progress.
+    fn about(&self, run: &str) -> Vec<String> {
+        let task = format!("{run}.1");
+        let log = self.log.lock().unwrap();
+        let answers = log.iter().filter_map(|line| {
+            let (kind, rest) = line.split_once(' ')?;
+            let outcome = rest.strip_prefix(&task)?.strip_prefix(' ')?;
+            (kind != "task.progress").then(|| format!("{kind} {outcome}"))
+        });
+        answers.collect()
+    }
+
+    async fn attempt_phase(&self, task: &str) -> attempt::Phase {
+        let state = self
+            .host
+            .app
+            .runs
+            .store()
+            .load(&tenant("a"), &attempt(task))
+            .await;
+        state.unwrap().unwrap().value.phase().clone()
+    }
+}
+
+/// What the Host answers to everything that the device sends about each run, restarts included.
+/// `unanswered` is a lost answer, or in the last run the refused access of a revoked device.
+const ANSWERS: [(&str, &[&str]); 8] = [
+    (
+        "ended",
+        &[
+            "task.claim accepted -",
+            "task.started accepted -",
+            "task.complete rejected state_conflict",
+        ],
+    ),
+    (
+        "reclaimed",
+        &[
+            "task.claim unanswered -",
+            "task.claim rejected state_conflict",
+            "task.decline accepted -",
+        ],
+    ),
+    (
+        "reclaimed-ended",
+        &[
+            "task.claim unanswered -",
+            "task.claim rejected state_conflict",
+            "task.decline rejected state_conflict",
+        ],
+    ),
+    (
+        "started",
+        &[
+            "task.claim accepted -",
+            "task.started rejected state_conflict",
+            "task.complete accepted -",
+        ],
+    ),
+    (
+        "unclaimed",
+        &[
+            "task.claim rejected state_conflict",
+            "task.cancelled+executor accepted -",
+        ],
+    ),
+    (
+        "late",
+        &[
+            "task.claim accepted -",
+            "task.started rejected state_conflict",
+            "task.complete accepted -",
+        ],
+    ),
+    ("away", &[]),
+    (
+        "revoked",
+        &[
+            "task.claim accepted -",
+            "task.started accepted -",
+            "task.complete unanswered -",
+        ],
+    ),
+];
+
+/// The cases of issue #72, in the order of its table. In each the Host answers as the kernel
+/// decides, and the device is watched for [`WINDOW`] afterwards.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the client from the npm registry"]
+async fn a_typescript_device_takes_the_answers_of_the_kernel_as_final() {
+    // No access token expires on the way, so only the cases refuse a request.
+    let coordinator = Coordinator::start_with(600).await;
+    let host = &coordinator.host;
+    let state = state();
+    let mut device = start(&coordinator, state.path(), &host.code("a").await);
+    let paired = next(&mut device.lines, "paired").await;
+    let id = paired["deviceId"].as_str().unwrap().to_owned();
+    let installation = InstallationId::new(&*id).unwrap();
+    let failed = Step::Settle {
+        by: installation.clone(),
+        executor: Some(Executor::new("pi").unwrap()),
+        report: Report::Failed {
+            reason: "other".into(),
+            retryable: false,
+        },
+    };
+
+    // 1. A second, different report after the end.
+    let host_side = coordinator.apply("ended.1", failed.clone());
+    coordinator.turn("task.complete", Network::Delivers, host_side);
+    coordinator.offer_and_watch(&mut device, &id, "ended").await;
+
+    // 2. The claim again and the start, after a cancellation or the end.
+    let host_side = coordinator.cancel("reclaimed");
+    coordinator.turn("task.claim", Network::LosesTheAnswer, host_side);
+    coordinator
+        .offer_and_watch(&mut device, &id, "reclaimed")
+        .await;
+    let host_side = coordinator.apply("reclaimed-ended.1", failed);
+    coordinator.turn("task.claim", Network::LosesTheAnswer, host_side);
+    coordinator
+        .offer_and_watch(&mut device, &id, "reclaimed-ended")
+        .await;
+    let host_side = coordinator.cancel("started");
+    coordinator.turn("task.started", Network::Delivers, host_side);
+    coordinator
+        .offer_and_watch(&mut device, &id, "started")
+        .await;
+
+    // 3. A cancellation of an ended attempt is a request of the product. The device hears nothing.
+    let (runs, owner, ended) = (&host.app.runs, tenant("a"), run_id("ended"));
+    let late = runs
+        .cancel(&owner, &ended, "late".into(), Machine.now())
+        .await;
+    assert!(late.is_err(), "{late:?}");
+    watch(&mut device, WINDOW).await;
+
+    // 4 and 6. Cancelled before the claim: the attempt waits in `cancelling`, and the device, which
+    // gets the cancellation while its claim is under way, answers with the executor.
+    let cancel = coordinator.cancel("unclaimed");
+    let host_side = async move {
+        cancel.await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    coordinator.turn("task.claim", Network::Delivers, host_side);
+    coordinator
+        .offer_and_watch(&mut device, &id, "unclaimed")
+        .await;
+    let attempt::Phase::Settled { settlement } = coordinator.attempt_phase("unclaimed.1").await
+    else {
+        panic!("the device did not close the cancellation");
+    };
+    let confirmed = Settlement::Host {
+        executor: None,
+        reason: "user".into(),
+        closed_by: Closing::Report(Report::Cancelled),
+    };
+    assert_eq!(settlement, confirmed);
+
+    // 5. A report of work after a cancellation before the claim. This device starts only after an
+    // accepted claim, so the network has to accept the claim in place of the Host.
+    let cancel = Box::pin(coordinator.cancel("late"));
+    let turns = coordinator.turns.clone();
+    let then_cancel = async move {
+        *turns.lock().unwrap() = Some(Turn {
+            on: "task.started",
+            network: Network::Delivers,
+            host: cancel,
+        });
+    };
+    coordinator.turn("task.claim", Network::Accepts, then_cancel);
+    coordinator.offer_and_watch(&mut device, &id, "late").await;
+    let attempt::Phase::Settled {
+        settlement: Settlement::Host { closed_by, .. },
+    } = coordinator.attempt_phase("late.1").await
+    else {
+        panic!("the report did not close the cancellation");
+    };
+    assert!(
+        matches!(closed_by, Closing::Report(Report::Completed { .. })),
+        "{closed_by:?}"
+    );
+
+    // 6. A device that was away gets only the cancellation, and says nothing.
+    device.process.kill().await.unwrap();
+    host.offer("a", "away", &id).await;
+    coordinator.cancel("away").await;
+    let mut device = start(&coordinator, state.path(), "");
+    watch(&mut device, WINDOW).await;
+    assert!(matches!(
+        coordinator.attempt_phase("away.1").await,
+        attempt::Phase::Cancelling { executor: None, .. }
+    ));
+
+    // The connection still works.
+    host.offer("a", "after", &id).await;
+    next(&mut device.lines, "completed").await;
+    coordinator.completed("after.1").await;
+
+    // 7. Revoked during a cancellation.
+    let cancel = coordinator.cancel("revoked");
+    let app = host.app.clone();
+    let host_side = async move {
+        cancel.await;
+        assert!(app.revoke(&tenant("a"), &installation).await.unwrap());
+    };
+    coordinator.turn("task.complete", Network::Delivers, host_side);
+    host.offer("a", "revoked", &id).await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), device.process.wait()).await;
+    let mut last = String::new();
+    while let Some(line) = device.lines.next_line().await.unwrap() {
+        println!("device: {line}");
+        last = line;
+    }
+    assert!(ended.unwrap().unwrap().success());
+    assert!(last.contains(r#""reason":"device_revoked""#), "{last}");
+    let attempt::Phase::Settled { settlement } = coordinator.attempt_phase("revoked.1").await
+    else {
+        panic!("the revocation did not close the cancellation");
+    };
+    let retired = Settlement::Host {
+        executor: Some(Executor::new("pi").unwrap()),
+        reason: "user".into(),
+        closed_by: Closing::Retirement {
+            cause: "device_revoked".into(),
+        },
+    };
+    assert_eq!(settlement, retired);
+
+    let measured = ANSWERS.map(|(run, _)| (run, coordinator.about(run)));
+    let expected = ANSWERS.map(|(run, answers)| {
+        (
+            run,
+            answers.iter().map(|&answer| answer.to_owned()).collect(),
+        )
+    });
+    assert_eq!(measured, expected);
 }

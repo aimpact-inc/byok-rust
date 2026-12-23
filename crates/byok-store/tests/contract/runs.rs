@@ -651,6 +651,7 @@ pub async fn indexed_rows<S: RunStore + ActionStore>(open: impl AsyncFn() -> S) 
         body: String::new(),
         wake: None,
         rows: vec![moved, added],
+        checks: vec![],
     };
     store.commit_action(&tenant("a"), action).await.unwrap();
     assert_eq!(found("size", "g").await, [at(1, "v"), at(7, "x")]);

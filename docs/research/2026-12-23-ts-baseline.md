@@ -70,6 +70,9 @@
 | 45 | 一个太大的进度事件会让任务失败 | `client/src/daemon/progress-batcher.ts:77` | 只发开头和结尾，实时显示不会毁掉工作 | 同样截短 |
 | 46 | 被永远拒绝的终态，只有带 blob 的加密报告才会换一条 | `client/src/daemon/sealed-task.ts:470`；`create-daemon/start-terminals.ts:166` | 所有永远不会收的报告都换成不带内容的终态，Host 知道每个任务的结局 | 同样处理 |
 | 47 | 不认识的控制消息会挡住整个收件箱 | `client/src/daemon` | 读过它继续往下，任务照常 | 同样处理 |
+| 48 | 同一台机器的注册同时用事务级 advisory lock 和唯一索引守着 | `cloud-dataplane/src/stores/devices.ts:190-203` | 只靠唯一索引，撞上的一方重来。一条约束只有一处 | 去掉锁，遇到唯一冲突时重试 |
+| 49 | 连接没有设置 `synchronous_commit`，跟着服务器的配置走 | `cloud-dataplane/src` | 服务器设成 `off` 时，每条连接改回 `on`，更强的设置保留。已经确认过的消息在崩溃后还在 | 建连接时设置 |
+| 50 | 连接没有设置 `enable_seqscan`，表还小时定下的全表扫描计划会一直用到表变大 | `cloud-dataplane/src` | 每条连接关掉顺序扫描，每个查询都有索引 | 同样在建连接时设置 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 
