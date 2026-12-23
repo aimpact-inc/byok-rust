@@ -16,6 +16,7 @@ use byok_runtime::{
 use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,9 +94,24 @@ fn leaks(stage: &Stage) -> Vec<String> {
             let path = entry.unwrap().path();
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
             assert!(!name.contains(MARKER), "{name}");
+            // Empty, and Windows lets nobody read a file that is locked.
+            if ["worker", "agent"].contains(&name) {
+                continue;
+            }
             if path.is_dir() {
                 search(root, &path, found);
-            } else if String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(MARKER) {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                // An owner replaces and removes its records at any time.
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound && directory == root.join("records") =>
+                {
+                    continue;
+                }
+                bytes => bytes.unwrap(),
+            };
+            if String::from_utf8_lossy(&bytes).contains(MARKER) {
                 found.push(name.replace('\\', "/"));
             }
         }
@@ -104,6 +120,13 @@ fn leaks(stage: &Stage) -> Vec<String> {
     search(&stage.0, &stage.0, &mut found);
     found.sort();
     found
+}
+
+/// The agent writes the key down backwards, so that the search does not find it.
+fn assert_agent_has_the_key(stage: &Stage) {
+    let backwards: String = MARKER.chars().rev().collect();
+    let got = fs::read_to_string(stage.path("agent.got")).unwrap();
+    assert_eq!(got, backwards);
 }
 
 /// Speaks the protocol itself, to see the stderr that a device throws away.
@@ -144,9 +167,7 @@ async fn leaks_of_a_session(more_env: &[(OsString, OsString)]) -> (Vec<String>, 
 #[tokio::test]
 async fn the_key_reaches_the_agent_and_nothing_else() {
     let (found, stage, _directory) = leaks_of_a_session(&[]).await;
-    let backwards: String = MARKER.chars().rev().collect();
-    let got = fs::read_to_string(stage.path("agent.got")).unwrap();
-    assert_eq!(got, backwards, "the agent has the key");
+    assert_agent_has_the_key(&stage);
     assert_eq!(found, Vec::<String>::new());
 
     let (found, ..) = leaks_of_a_session(&[(LEAK.into(), MARKER.into())]).await;
@@ -157,6 +178,7 @@ async fn the_key_reaches_the_agent_and_nothing_else() {
             "agent.env",
             "scratch/leak",
             "stderr",
+            "tmp/leak",
             "worker.env",
             "workspace/leak",
         ],
@@ -174,6 +196,7 @@ async fn a_device_does_not_leak_the_key() {
         ..stage.launch()
     };
     let Session { control, .. } = session(&stage, launch).await;
+    assert_agent_has_the_key(&stage);
     assert!(!format!("{control:?}").contains(MARKER));
     assert_eq!(leaks(&stage), Vec::<String>::new());
     let args = fs::read_to_string(stage.path("worker.args")).unwrap();
@@ -202,9 +225,13 @@ async fn a_bad_frame_of_the_worker_ends_the_session() {
         ("long", "longer than"),
         ("malformed", "malformed"),
         ("unexpected", "unexpected frame"),
+        ("questions", "too many questions"),
     ] {
         let (_directory, stage) = stage();
-        let mut launch = stage.launch();
+        let mut launch = Launch {
+            tool_gate: Some(Arc::new(Undecided)),
+            ..stage.launch()
+        };
         launch.env.insert(BREAK.into(), way.into());
         let Session {
             control,
@@ -216,6 +243,26 @@ async fn a_bad_frame_of_the_worker_ends_the_session() {
         assert_eq!(control.interrupt().await, Err(ControlError::Closed));
         control.close().await.unwrap();
     }
+}
+
+/// The worker ends the turn of the first prompt, and dies before it has replied to anything.
+#[tokio::test]
+async fn every_accepted_prompt_has_one_end_when_an_end_overtakes_its_reply() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(BREAK.into(), "overtake".into());
+    let Session {
+        control,
+        mut events,
+    } = session(&stage, launch).await;
+    let (first, second) = tokio::join!(control.prompt("first".into()), async {
+        let end = Event::TurnEnded(TurnEnd::Completed);
+        assert_eq!(next(&mut events).await, Some(end));
+        control.prompt("second".into()).await
+    });
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    failure(&rest(&mut events).await);
+    control.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -311,6 +358,16 @@ async fn a_close_does_not_wait_for_a_reader() {
 }
 
 // --- The tool gate ------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Undecided;
+
+#[async_trait]
+impl ToolGate for Undecided {
+    async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        std::future::pending().await
+    }
+}
 
 #[derive(Debug)]
 struct Always(Verdict);

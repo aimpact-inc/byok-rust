@@ -27,6 +27,8 @@ use tokio::time::timeout;
 /// How many events wait for whoever reads them. After that the worker, and then the agent, waits.
 const EVENTS: usize = 32;
 const FRAMES: usize = 16;
+/// How many tool calls may wait for the gate.
+const QUESTIONS: usize = 32;
 /// Includes the time in which a system checks a program that it has not seen before.
 const HELLO_WITHIN: Duration = Duration::from_secs(60);
 /// How long a worker may take to end its session by itself.
@@ -43,7 +45,8 @@ pub struct Workers {
 
 impl Workers {
     /// `program` is absolute. `records` is the directory of [`ProcessTrees::open`], which every
-    /// worker gets too. Nothing else may be in it.
+    /// worker gets too. Nothing else may be in it. This does not end what an earlier start left
+    /// behind: the device must call [`ProcessTrees::end_orphans`] before it uses a workspace again.
     pub fn open(program: PathBuf, records: &Path) -> io::Result<Self> {
         let records = std::path::absolute(records)?;
         Ok(Self {
@@ -294,7 +297,7 @@ impl WorkerControl {
                 room: VecDeque::new(),
                 calls: BTreeMap::new(),
                 next_call: 0,
-                turns: 0,
+                running: 0,
                 closing: false,
                 ended: None,
                 writer: writer.abort_handle(),
@@ -326,9 +329,9 @@ struct State {
     room: VecDeque<OwnedPermit<Event>>,
     calls: BTreeMap<u64, Waiting>,
     next_call: u64,
-    /// Prompts that were sent, not refused, and whose turn has not ended. More than one only while
-    /// the refusal of a second prompt is on its way.
-    turns: usize,
+    /// Accepted prompts minus ended turns. Below zero, the end of a turn has overtaken the reply to
+    /// its prompt.
+    running: isize,
     closing: bool,
     ended: Option<String>,
     writer: AbortHandle,
@@ -337,6 +340,23 @@ struct State {
 struct Waiting {
     prompt: bool,
     answer: oneshot::Sender<Result<(), ControlError>>,
+}
+
+impl State {
+    /// Turns that have not ended, if every prompt without a reply was accepted.
+    fn unfinished(&self) -> isize {
+        let prompts = self.calls.values().filter(|call| call.prompt);
+        self.running + prompts.map(|_| 1).sum::<isize>()
+    }
+
+    fn check(&self) -> Result<(), PipeError> {
+        if self.unfinished() < 0 {
+            return Err(PipeError::Unexpected(
+                "a turn ended that nobody had started",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Link {
@@ -350,7 +370,6 @@ impl Link {
                 return Err(ControlError::Closed);
             }
             let prompt = matches!(call, Call::Prompt(_));
-            state.turns += usize::from(prompt);
             state.next_call += 1;
             let id = state.next_call;
             state.calls.insert(id, Waiting { prompt, answer });
@@ -409,6 +428,9 @@ impl Link {
                 ToDevice::Ask { id, call } => match gate.clone() {
                     Some(gate) => {
                         while questions.try_join_next().is_some() {}
+                        if questions.len() == QUESTIONS {
+                            break PipeError::Unexpected("too many questions").to_string();
+                        }
                         let link = self.clone();
                         questions.spawn(async move {
                             let verdict = gate.authorize(&call).await;
@@ -440,10 +462,8 @@ impl Link {
             .pop_front()
             .ok_or(PipeError::Unexpected("there is no room for an event"))?;
         if matches!(event, Event::TurnEnded(_)) {
-            state.turns = state
-                .turns
-                .checked_sub(1)
-                .ok_or(PipeError::Unexpected("no turn is running"))?;
+            state.running -= 1;
+            state.check()?;
         }
         place.send(event);
         Ok(())
@@ -458,15 +478,12 @@ impl Link {
             .calls
             .remove(&id)
             .ok_or(PipeError::Unexpected("nobody asked for this reply"))?;
-        if call.prompt && result.is_err() {
-            state.turns = state
-                .turns
-                .checked_sub(1)
-                .ok_or(PipeError::Unexpected("a refused prompt had a turn"))?;
+        if call.prompt && result.is_ok() {
+            state.running += 1;
         }
         // The caller may have gone away.
         let _ = call.answer.send(result);
-        Ok(())
+        state.check()
     }
 
     /// Ends the session on this side. The worker sees its stdin close.
@@ -478,21 +495,9 @@ impl Link {
         state.ended = Some(reason.into());
         state.writer.abort();
         state.room.clear();
-        let calls = std::mem::take(&mut state.calls);
-        let unanswered = calls.values().filter(|call| call.prompt).count();
-        // A prompt without an answer may have started, so it counts as accepted, and its caller
-        // learns the reason from the end of the turn. A session has one turn at a time.
-        let mut accept = state.turns <= unanswered;
-        for call in calls.into_values() {
-            let accepted = call.prompt && std::mem::take(&mut accept);
-            let _ = call.answer.send(if accepted {
-                Ok(())
-            } else {
-                Err(ControlError::Closed)
-            });
-        }
         // Whoever closes a session interrupts its turn.
-        if state.turns > 0 {
+        if state.unfinished() > 0 {
+            state.running -= 1;
             last.send(Event::TurnEnded(if state.closing {
                 TurnEnd::Interrupted
             } else {
@@ -501,6 +506,17 @@ impl Link {
                     evidence: Evidence::Structured,
                 }
             }));
+        }
+        // Every end belongs to one accepted prompt. A prompt without a reply may have started, so
+        // its caller learns the reason from the end of the turn.
+        for call in std::mem::take(&mut state.calls).into_values() {
+            let accepted = call.prompt && state.running < 0;
+            state.running += isize::from(accepted);
+            let _ = call.answer.send(if accepted {
+                Ok(())
+            } else {
+                Err(ControlError::Closed)
+            });
         }
     }
 }

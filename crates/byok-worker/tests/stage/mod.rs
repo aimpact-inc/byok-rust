@@ -36,7 +36,7 @@ impl Stage {
     }
 
     pub fn launch(&self) -> Launch {
-        for name in ["workspace", "scratch"] {
+        for name in ["workspace", "scratch", "tmp"] {
             fs::create_dir_all(self.path(name)).unwrap();
         }
         Launch {
@@ -53,7 +53,12 @@ impl Stage {
     }
 
     pub fn env(&self) -> BTreeMap<OsString, OsString> {
-        [(STAGE.into(), self.0.clone().into())].into()
+        let mut env = BTreeMap::from([(STAGE.into(), self.0.clone().into())]);
+        // What goes to the temporary directory of the system is also found on the stage.
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            env.insert(name.into(), self.path("tmp").into());
+        }
+        env
     }
 
     /// Called by the actor itself.

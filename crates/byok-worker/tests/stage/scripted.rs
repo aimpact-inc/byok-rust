@@ -10,8 +10,8 @@ use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, Verdict,
+    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict,
 };
 use byok_worker::Driver;
 use stage::{BREAK, LEAK, LONG, STAGE, Stage};
@@ -79,7 +79,7 @@ impl Runtime for Scripted {
         let mut args = vec!["agent".into()];
         if let Some(leak) = std::env::var_os(LEAK) {
             eprintln!("{}", leak.display());
-            for directory in [&launch.cwd, &launch.scratch] {
+            for directory in [&launch.cwd, &launch.scratch, &std::env::temp_dir()] {
                 fs::write(directory.join("leak"), leak.as_encoded_bytes()).unwrap();
             }
             args.push(leak);
@@ -186,17 +186,42 @@ async fn break_protocol(way: &str) {
     ] {
         pipe::write(&mut stdout, &frame).await.unwrap();
     }
+    if way == "overtake" {
+        return overtake(&mut stdin, &mut stdout).await;
+    }
     while let Some(frame) = pipe::read(&mut stdin).await.unwrap() {
         if let ToWorker::Call { .. } = frame {
             let bytes = match way {
                 "long" => u32::MAX.to_le_bytes().to_vec(),
                 "malformed" => [&5_u32.to_le_bytes()[..], b"hello"].concat(),
                 "unexpected" => pipe::encode(&ToDevice::Runtimes(Vec::new())).unwrap(),
+                "questions" => (0..100)
+                    .flat_map(|id| {
+                        let (name, arguments) = ("write".into(), "{}".into());
+                        let call = ToolCall { name, arguments };
+                        pipe::encode(&ToDevice::Ask { id, call }).unwrap()
+                    })
+                    .collect(),
                 _ => panic!("unknown way"),
             };
             use tokio::io::AsyncWriteExt;
             stdout.write_all(&bytes).await.unwrap();
             stdout.flush().await.unwrap();
+        }
+    }
+}
+
+/// Ends the turn of the first prompt, but dies at the second one without a reply to either.
+async fn overtake(stdin: &mut tokio::io::Stdin, stdout: &mut tokio::io::Stdout) {
+    let (mut prompts, mut room) = (0, 0);
+    while prompts < 2 {
+        let frame = pipe::read(stdin).await.unwrap().unwrap();
+        let waited = prompts == 0 || room == 0;
+        prompts += i32::from(matches!(frame, ToWorker::Call { .. }));
+        room += i32::from(matches!(frame, ToWorker::Room));
+        if waited && prompts > 0 && room > 0 {
+            let end = ToDevice::Event(Event::TurnEnded(TurnEnd::Completed));
+            pipe::write(stdout, &end).await.unwrap();
         }
     }
 }
