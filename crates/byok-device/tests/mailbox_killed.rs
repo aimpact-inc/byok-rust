@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Unacknowledged, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Work, Workspaces,
 };
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Refusal, Report, Settlement};
@@ -373,7 +373,7 @@ impl Workspaces for World {
 
 impl Outbox for World {
     /// Different at every call, so that only stored bytes can be equal.
-    fn encode(&self, execution: &Execution, _result: &str) -> String {
+    fn encode(&self, execution: &Execution, _turn: Option<&Turn>) -> String {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().cloned(),
             Phase::Received
@@ -404,7 +404,7 @@ impl Outbox for World {
                 message: Message::Settle { .. },
                 report,
             } => vec![report.unwrap()],
-            Outgoing::RefuseSteer => vec![frame("task.steer_refused", None, "{}")],
+            Outgoing::RefuseSteer { .. } => vec![frame("task.steer_refused", None, "{}")],
             Outgoing::AskHost { .. } => vec![frame("task.await_approval", None, "{}")],
             Outgoing::TellHost { .. } => panic!("{outgoing:?}"),
         };
@@ -423,12 +423,15 @@ struct Device {
 impl Receiver for Device {
     async fn take(&self, message: Incoming) -> Result<(), Unacknowledged> {
         match message {
-            Incoming::Message { payload, .. } => match payload {
+            Incoming::Message { envelope, payload } => match payload {
                 Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
                 Payload::TaskSteer(_) => {
-                    let attempt = attempt();
-                    let steer = self.executions.steer(&attempt, false, "left".into());
-                    steer.await
+                    let steer = Steer {
+                        message: envelope.id().into(),
+                        sealed: false,
+                        text: "left".into(),
+                    };
+                    self.executions.steer(&attempt(), steer).await
                 }
                 other => panic!("{other:?}"),
             },
