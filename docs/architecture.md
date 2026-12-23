@@ -186,6 +186,7 @@ sequenceDiagram
 | 命令 | 做什么 |
 | --- | --- |
 | `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer |
 | `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
@@ -194,6 +195,12 @@ sequenceDiagram
 - 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
 - 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
 - 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
+
+`byok run` 启动时依次做：确认上次留下的 agent 全部结束，做完没做完的配对，恢复账本里的任务，再连接 Host。agent 拿到的是这条命令的环境，去掉 `CLAUDECODE` 和 `BYOK_*`，所以服务管理器要给它合适的 `PATH`。
+
+- `--agent <id>` 指定用哪些 agent 和先后顺序，`--agent <id>=<程序>` 同时指定程序的位置。不写就用 worker 认识的全部 agent；内置 Pi 必须写明程序位置。
+- 收到停止信号后不再接新任务。已经启动过 agent 的任务报告失败，不可重试，因为它可能已经做了事；还没启动的可以重试；还没认领的留在账本里，下次启动再处理。确认 agent 全部结束后，最多再等 5 秒把报告送出去，送不完的下次启动再送。
+- 第二个信号立刻退出，剩下的由下次启动收尾，和被强杀一样。
 
 ## 内置 agent 的工具
 

@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod connection;
+pub mod environment;
 pub mod executions;
 pub mod gateway;
 pub mod home;
