@@ -3,7 +3,7 @@
 #![allow(dead_code)] // Each test binary uses its own part.
 
 use crate::register;
-use crate::support::{NoBlobs, offer};
+use crate::support::{self, NoBlobs, offer};
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
@@ -23,7 +23,7 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
-use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+use byok_wire::v9::http::HomeProjectionOutcome;
 use byok_wire::v9::offer::{Instruction, Offer};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
@@ -263,30 +263,18 @@ impl Stage {
         assert!(done.failed.is_empty(), "{:?}", done.failed);
     }
 
-    /// What the device was offered since it asked last. It takes every introduction of the Bot.
+    /// What the device was offered since it asked last.
     pub async fn work(&mut self) -> Vec<Work> {
-        let mut work = Vec::new();
-        loop {
+        self.advance().await;
+        if self.take_introduction().await {
             self.advance().await;
-            let (new, was_introduced) = self.read().await;
-            work.extend(new);
-            if !was_introduced {
-                return work;
-            }
         }
-    }
-
-    async fn read(&mut self) -> (Vec<Work>, bool) {
-        let mut was_introduced = false;
         let store = self.store();
         let mail = store.deliveries(&tenant(), &device(), self.seen, 99).await;
         let mut work = Vec::new();
         for mail in mail.unwrap() {
             self.seen = mail.seq;
-            if matches!(mail.mail, Mail::Row { .. }) {
-                self.take_introduction().await;
-                was_introduced = true;
-            } else if let Mail::Attempt(attempt::Message::Offer { attempt, .. }) = mail.mail {
+            if let Mail::Attempt(attempt::Message::Offer { attempt, .. }) = mail.mail {
                 let offer = self.host().runs().offer(&tenant(), &attempt).await;
                 let Some(Offer::Plain(offer)) = offer.unwrap() else {
                     panic!()
@@ -298,23 +286,23 @@ impl Stage {
                 work.push(Work { attempt, text });
             }
         }
-        (work, was_introduced)
+        work
     }
 
-    async fn take_introduction(&self) {
-        let (host, tenant, device) = (self.host(), tenant(), device());
-        let agent = AgentId::new("bot").unwrap();
+    /// The device stores who the Bot is, when it is asked to.
+    async fn take_introduction(&self) -> bool {
+        let agent = AgentId::new(bot().as_str()).unwrap();
+        let (tenant, device) = (tenant(), device());
         let home = Home::load(&*self.store(), &tenant, &device, &agent).await;
-        let (home, _) = home.unwrap().unwrap();
-        let asked = home.message(&tenant).unwrap();
-        let said = HomeProjectionCompletion {
-            request_id: asked.request_id,
-            agent_ref: asked.agent_ref,
-            projection_hash: asked.projection_hash,
-            outcome: HomeProjectionOutcome::Applied,
+        let home = home.unwrap().map(|(home, _)| home);
+        let Some(home) = home.filter(|home| home.waits_since().is_some()) else {
+            return false;
         };
+        let said = support::answer(&home, &tenant, HomeProjectionOutcome::Applied);
+        let host = self.host();
         let taken = host.runs().take_home(&tenant, &device, &said, self.now());
         taken.await.unwrap().unwrap();
+        true
     }
 
     async fn report(&self, of: &Work, command: Command, said: Option<Payload>) {
