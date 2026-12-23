@@ -4,6 +4,9 @@
 //! the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It reads nothing but the
 //! file that this module writes for it, and keeps the session in [`Launch::state`].
 //!
+//! The model service charges less for the start of a request that it has seen before. So a session
+//! always has the tools that it began with, see [`pinned`], and no system prompt that could change.
+//!
 //! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
 mod session;
@@ -14,8 +17,8 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Launch, OpenError, Protocol, ProviderKey, Runtime,
-    Session, SessionRef, StillRunning,
+    CacheRetention, Control, ControlError, Descriptor, Event, Launch, OpenError, Protocol,
+    ProviderKey, Runtime, Session, SessionRef, StillRunning,
 };
 use serde_json::{Value, json};
 use session::{Link, Refused};
@@ -89,6 +92,30 @@ fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
     Ok((session, directory))
 }
 
+/// The tools of the session in the very words of its first launch. A server may write the same
+/// definitions in another order the next time, and the model service would not know them again.
+fn pinned(resumed: bool, directory: &Path, tools: Value) -> Result<Value, OpenError> {
+    let file = directory.join("tools.json");
+    if !resumed {
+        fs::write(file, tools.to_string()).map_err(failed)?;
+        return Ok(tools);
+    }
+    let first = fs::read(file).map_err(failed)?;
+    let first: Value = serde_json::from_slice(&first).map_err(failed)?;
+    if first != tools {
+        let names = |tools: &Value| -> Vec<String> {
+            let tools = tools.as_array().into_iter().flatten();
+            tools.map(|tool| tool["name"].to_string()).collect()
+        };
+        return Err(failed(format!(
+            "the session began with other tools or other definitions of them: {:?} then, {:?} now",
+            names(&first),
+            names(&tools)
+        )));
+    }
+    Ok(first)
+}
+
 /// What pi reads when it starts. The key is not in it.
 fn config(launch: &Launch, id: &str, directory: &Path) -> Result<Value, OpenError> {
     let provider = launch.provider.as_ref();
@@ -110,6 +137,11 @@ fn config(launch: &Launch, id: &str, directory: &Path) -> Result<Value, OpenErro
         "model": provider.model,
         "contextWindow": provider.context_tokens,
         "maxTokens": provider.output_tokens,
+        "cacheRetention": match provider.cache_retention.unwrap_or(CacheRetention::Short) {
+            CacheRetention::Short => "short",
+            CacheRetention::Long => "long",
+            CacheRetention::Off => "none",
+        },
         // pi takes no HTTP without it, and with it only on this machine.
         "local": provider.base_url.starts_with("http://"),
     }))
@@ -151,19 +183,21 @@ impl Runtime for Pi {
         let tools = HostTools::connect(&launch.mcp_servers).await;
         let tools = tools.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
+        let definitions = tools.definitions();
         let spawned = spawn_blocking(move || {
             let (session, directory) = directory(&start)?;
+            let definitions = pinned(start.resume.is_some(), &directory, definitions)?;
             let root = root(&start, &session.0, &directory)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => OpenError::Unavailable(format!("pi: {error}")),
                 SpawnError::Own(_) => failed(error),
             })?;
-            Ok::<_, OpenError>((session, tree, pipes))
+            Ok::<_, OpenError>((session, definitions, tree, pipes))
         });
-        let (session, tree, pipes) = spawned.await.map_err(failed)??;
+        let (session, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
         let key = launch.provider_key.clone();
-        let (connected, last_words) = connect(pipes, &session, launch, tools).await;
+        let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
         match connected {
             Ok((link, events)) => {
                 let control = Arc::new(PiControl {
@@ -222,6 +256,7 @@ async fn connect(
     session: &SessionRef,
     launch: Launch,
     tools: HostTools,
+    definitions: Value,
 ) -> (Connected, JoinHandle<String>) {
     let Pipes {
         stdin,
@@ -257,7 +292,7 @@ async fn connect(
         if spoken != json!(["rpi", "host", 1]) || ready["sessionId"] != session.0 {
             return Err(format!("the program speaks another protocol: {spoken}"));
         }
-        let (link, events) = Link::start(stdin, stdout, &ready, launch, tools);
+        let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
         match link.prepare().await {
             Ok(()) => Ok((link, events)),
             Err(Refused::Closed) => Err("pi exited".into()),

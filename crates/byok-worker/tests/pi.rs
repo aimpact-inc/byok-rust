@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol, Provider, Runtime,
-    Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict, open,
+    CacheRetention, ControlError, Event, Evidence, Launch, McpServer, OpenError, Protocol,
+    Provider, Runtime, Session, SessionRef, ToolCall, ToolGate, TurnEnd, Verdict, open,
 };
 use serde_json::{Value, json};
 use stage::model::Model;
@@ -27,7 +27,8 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, oneshot};
@@ -35,6 +36,7 @@ use tokio::time::timeout;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const ASK: &str = "mcp__host__ask";
+const LOOK: &str = "mcp__host__look";
 const UNKNOWN: &str = "its outcome is unknown";
 
 /// The surroundings of one test.
@@ -92,6 +94,14 @@ impl Rig {
         PROGRAM.into()
     }
 
+    fn bodies(&self) -> Vec<Value> {
+        self.model
+            .asked()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect()
+    }
+
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
         let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
@@ -114,6 +124,39 @@ fn provider(base_url: String) -> Provider {
         model: "test-model".into(),
         context_tokens: 100_000,
         output_tokens: 1_000,
+        cache_retention: None,
+    }
+}
+
+/// Every request has the tools and the system prompt of the one before, and goes on where that one
+/// ended. The bodies keep the order of their keys. Only the marks for the cache move, and a text that
+/// has one is written as a block.
+fn go_on(bodies: &[Value]) {
+    fn plain(value: &Value) -> Value {
+        match value {
+            Value::Object(object) => {
+                let parts = object.iter().filter(|(key, _)| *key != "cache_control");
+                let parts = parts.map(|(key, value)| match value {
+                    Value::String(text) if key == "content" => {
+                        (key.clone(), json!([{"type": "text", "text": text}]))
+                    }
+                    _ => (key.clone(), plain(value)),
+                });
+                Value::Object(parts.collect())
+            }
+            Value::Array(values) => values.iter().map(plain).collect(),
+            _ => value.clone(),
+        }
+    }
+    let bodies: Vec<_> = bodies.iter().map(plain).collect();
+    assert!(bodies.len() > 1);
+    for pair in bodies.windows(2) {
+        for part in ["tools", "system"] {
+            assert_eq!(pair[0][part].to_string(), pair[1][part].to_string());
+        }
+        let [before, after] = [0, 1].map(|n| pair[n]["messages"].to_string());
+        let before = before.strip_suffix(']').unwrap();
+        assert!(after.starts_with(before), "{before}\n{after}");
     }
 }
 
@@ -159,10 +202,13 @@ fn text(events: &[Event]) -> String {
     texts.collect()
 }
 
-/// An MCP server with one tool, which writes a line into a file whenever it runs. It also is a model
+/// An MCP server whose tools write a line into a file whenever they run. It lists them in another
+/// order every time, and `look` answers only when it runs twice at the same time. It also is a model
 /// that first wants two calls at once.
 struct Host {
     server: McpServer,
+    /// Where it is a model.
+    model: String,
     /// The methods of the requests that are about a call, and what the model reads.
     heard: UnboundedReceiver<String>,
     ran: PathBuf,
@@ -176,10 +222,14 @@ impl Host {
         let (told, heard) = unbounded_channel();
         let ran = rig.stage.path("ran");
         let file = ran.clone();
+        let turned = Arc::new((AtomicBool::new(false), Barrier::new(2)));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (schema, told, file) = (schema.clone(), told.clone(), file.clone());
-                std::thread::spawn(move || drop(serve(stream, &schema, answer, &told, &file)));
+                let turned = turned.clone();
+                std::thread::spawn(move || {
+                    drop(serve(stream, &schema, answer, &told, &file, &turned));
+                });
             }
         });
         Self {
@@ -187,6 +237,7 @@ impl Host {
                 name: "host".into(),
                 url: format!("http://{address}/capability-9d1e"),
             },
+            model: format!("http://{address}"),
             heard,
             ran,
         }
@@ -205,7 +256,8 @@ fn think(stream: &mut TcpStream, body: &Value) -> io::Result<()> {
     let mut frames = vec![json!({"type": "message_start", "message": {"id": "m",
         "type": "message", "role": "assistant", "content": [], "model": "test-model",
         "stop_reason": null, "stop_sequence": null,
-        "usage": {"input_tokens": 7, "output_tokens": 1}}})];
+        "usage": {"input_tokens": 7, "output_tokens": 1, "cache_read_input_tokens": 5,
+            "cache_creation_input_tokens": 2}}})];
     let mut block = |index: usize, block: Value, delta: Value| {
         frames.extend([
             json!({"type": "content_block_start", "index": index, "content_block": block}),
@@ -215,8 +267,10 @@ fn think(stream: &mut TcpStream, body: &Value) -> io::Result<()> {
     };
     let first = body["messages"].as_array().unwrap().len() == 1;
     if first {
+        let name = body["messages"].to_string().contains("look");
+        let name = if name { LOOK } else { ASK };
         for (index, id) in ["call-1", "call-2"].into_iter().enumerate() {
-            let call = json!({"type": "tool_use", "id": id, "name": ASK, "input": {}});
+            let call = json!({"type": "tool_use", "id": id, "name": name, "input": {}});
             let arguments = json!({"type": "input_json_delta", "partial_json": "{}"});
             block(index, call, arguments);
         }
@@ -247,6 +301,7 @@ fn serve(
     answer: Option<&str>,
     told: &UnboundedSender<String>,
     ran: &PathBuf,
+    (turned, both): &(AtomicBool, Barrier),
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut stream = stream;
@@ -266,13 +321,26 @@ fn serve(
         reader.read_exact(&mut body)?;
         let body: Value = serde_json::from_slice(&body)?;
         let Some(method) = body["method"].as_str() else {
-            let _ = told.send(body["messages"].to_string());
+            let _ = told.send(body.to_string());
             return think(&mut stream, &body);
         };
         let result = match method {
             "initialize" => json!({"protocolVersion": "2025-11-25",
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "host", "version": "1"}}),
-            "tools/list" => json!({"tools": [{"name": "ask", "inputSchema": schema}]}),
+            "tools/list" => {
+                let mut schema = schema.clone();
+                let mut names = ["ask", "look"];
+                if turned.fetch_xor(true, Ordering::Relaxed) {
+                    names.reverse();
+                    let keys = std::mem::take(schema.as_object_mut().unwrap());
+                    schema = keys.into_iter().rev().collect();
+                }
+                let tools = names.map(|name| {
+                    json!({"name": name, "inputSchema": schema,
+                        "annotations": {"readOnlyHint": name == "look"}})
+                });
+                json!({"tools": tools})
+            }
             "tools/call" => {
                 let mut ran = File::options().create(true).append(true).open(ran)?;
                 writeln!(ran, "{}", body["params"])?;
@@ -281,6 +349,9 @@ fn serve(
                     std::thread::park();
                     return Ok(());
                 };
+                if body["params"]["name"] == "look" {
+                    both.wait();
+                }
                 json!({"content": [{"type": "text", "text": answer}]})
             }
             _ => {
@@ -361,6 +432,8 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     let mut launch = rig.launch();
     launch.mcp_servers = vec![host.server.clone()];
     launch.tool_gate = Some(gate);
+    let retention = launch.provider.as_mut().map(|it| &mut it.cache_retention);
+    *retention.unwrap() = Some(CacheRetention::Long);
     let mut session = rig.open(launch).await.unwrap();
 
     let refusal = "nobody may ask";
@@ -401,8 +474,10 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         let failed = !allowed;
         assert!(events.contains(&Event::ToolEnded { call, failed }));
         let used = Event::Usage {
-            input_tokens: 7,
-            output_tokens: 3,
+            input_tokens: Some(7),
+            output_tokens: Some(3),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         };
         let used = events.iter().filter(|event| **event == used);
         assert_eq!(used.count(), 2, "{events:?}");
@@ -413,11 +488,36 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        assert_eq!(names, [ASK]);
+        assert_eq!(names, [ASK, LOOK]);
     }
+    go_on(&rig.bodies());
+    let marked = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#;
+    assert!(rig.bodies()[0].to_string().contains(marked));
     for name in ["workspace", "home"] {
         assert!(is_empty(rig.stage.path(name)), "pi wrote into {name}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn tools_that_only_read_run_side_by_side() {
+    let rig = Rig::new();
+    let host = Host::start(&rig, plain(), Some("seen"));
+    let mut launch = rig.launch();
+    launch.provider = Some(provider(host.model.clone()));
+    launch.mcp_servers = vec![host.server.clone()];
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "look").await;
+    assert_eq!((text(&events).as_str(), end), ("done", TurnEnd::Completed));
+    assert_eq!(host.runs(), 2);
+    let used = Event::Usage {
+        input_tokens: Some(14),
+        output_tokens: Some(3),
+        cache_read_tokens: Some(5),
+        cache_write_tokens: Some(2),
+    };
+    assert!(events.contains(&used), "{events:?}");
+    session.control.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,7 +645,7 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn refuses_what_it_cannot_honor() {
     let rig = Rig::new();
-    let mut launches = [rig.launch(), rig.launch(), rig.launch(), rig.launch()];
+    let mut launches = [(); 5].map(|()| rig.launch());
     launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
     launches[1].provider = None;
     launches[2].mcp_servers = vec![McpServer {
@@ -556,11 +656,21 @@ async fn refuses_what_it_cannot_honor() {
     let dialect = "https://json-schema.org/draft/2020-12/schema";
     let host = Host::start(&rig, json!({"$schema": dialect, "type": "object"}), None);
     launches[3].mcp_servers = vec![host.server];
+    let host = Host::start(&rig, plain(), None);
+    let mut began = rig.launch();
+    began.mcp_servers = vec![host.server];
+    let began = rig.open(began).await.unwrap();
+    began.control.close().await.unwrap();
+    let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
+    let host = Host::start(&rig, other, None);
+    launches[4].mcp_servers = vec![host.server];
+    launches[4].resume = Some(began.control.session_ref());
     for (launch, why) in launches.into_iter().zip([
         "no session 0198c0de",
         "no provider",
         "the MCP server host",
         "$schema dialect",
+        "began with other tools",
     ]) {
         let refused = rig.open(launch).await.unwrap_err();
         assert!(
@@ -607,7 +717,10 @@ mod on_unix {
     #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
     async fn dies_in_a_turn_and_goes_on_after_a_resume() {
         let rig = Rig::new();
-        let mut session = rig.open(rig.launch()).await.unwrap();
+        let host = Host::start(&rig, plain(), None);
+        let mut launch = rig.launch();
+        launch.mcp_servers = vec![host.server];
+        let mut session = rig.open(launch.clone()).await.unwrap();
         let (_, end) = ask(&mut session, "[[say one]]").await;
         assert_eq!(end, TurnEnd::Completed);
         session.control.prompt("[[endless]]".into()).await.unwrap();
@@ -624,48 +737,57 @@ mod on_unix {
         assert_eq!(again, Err(ControlError::Closed));
         session.control.close().await.unwrap();
 
-        let mut launch = rig.launch();
         launch.resume = Some(session.control.session_ref());
         let mut session = rig.open(launch).await.unwrap();
         let (events, end) = ask(&mut session, "[[recall]]").await;
         assert_eq!(end, TurnEnd::Completed);
         assert_eq!(text(&events), "say one, endless, recall");
+        go_on(&rig.bodies());
         session.control.close().await.unwrap();
     }
 
-    /// One call runs when pi dies, and pi has not handed over the other one.
+    /// Either one call runs when pi dies, and pi has not handed over the other one, or both run.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
     async fn no_call_runs_again_after_a_resume() {
-        let rig = Rig::new();
-        let mut host = Host::start(&rig, plain(), None);
-        let (gate, questions) = gate();
-        let mut launch = rig.launch();
-        let address = host.server.url.replace("/capability-9d1e", "");
-        launch.provider = Some(provider(address));
-        launch.mcp_servers = vec![host.server.clone()];
-        launch.tool_gate = Some(gate);
-        let mut session = rig.open(launch.clone()).await.unwrap();
-        session.control.prompt("go".into()).await.unwrap();
-        question(&questions).await.1.send(Verdict::Allow).unwrap();
-        while host.hears().await != "tools/call" {}
-        kill(&pi(&rig));
-        let (_, end) = turn(&mut session.events).await;
-        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
-        session.control.close().await.unwrap();
+        for (prompt, runs) in [("ask", 1), ("look", 2)] {
+            let rig = Rig::new();
+            let mut host = Host::start(&rig, plain(), None);
+            let (gate, questions) = gate();
+            let mut launch = rig.launch();
+            launch.provider = Some(provider(host.model.clone()));
+            launch.mcp_servers = vec![host.server.clone()];
+            launch.tool_gate = Some(gate);
+            let mut session = rig.open(launch.clone()).await.unwrap();
+            session.control.prompt(prompt.into()).await.unwrap();
+            for _ in 0..runs {
+                question(&questions).await.1.send(Verdict::Allow).unwrap();
+            }
+            let mut bodies = Vec::new();
+            let mut heard = String::new();
+            while host.runs() < runs || heard != "tools/call" {
+                heard = host.hears().await;
+                bodies.extend(serde_json::from_str(&heard));
+            }
+            kill(&pi(&rig));
+            let (_, end) = turn(&mut session.events).await;
+            assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+            session.control.close().await.unwrap();
 
-        launch.resume = Some(session.control.session_ref());
-        let mut session = rig.open(launch).await.unwrap();
-        let (events, end) = ask(&mut session, "go on").await;
-        assert_eq!((text(&events).as_str(), end), ("done", TurnEnd::Completed));
-        let mut heard = host.hears().await;
-        while !heard.contains("go on") {
-            heard = host.hears().await;
+            launch.resume = Some(session.control.session_ref());
+            let mut session = rig.open(launch).await.unwrap();
+            let (events, end) = ask(&mut session, "go on").await;
+            assert_eq!((text(&events).as_str(), end), ("done", TurnEnd::Completed));
+            while !heard.contains("go on") {
+                heard = host.hears().await;
+                bodies.extend(serde_json::from_str(&heard));
+            }
+            go_on(&bodies);
+            assert_eq!(heard.matches(UNKNOWN).count(), 2, "{heard}");
+            assert_eq!(host.runs(), runs);
+            assert!(questions.lock().await.try_recv().is_err());
+            session.control.close().await.unwrap();
         }
-        assert_eq!(heard.matches(UNKNOWN).count(), 2, "{heard}");
-        assert_eq!(host.runs(), 1);
-        assert!(questions.lock().await.try_recv().is_err());
-        session.control.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -30,18 +30,14 @@ const UNKNOWN: &str = "The call was interrupted and its outcome is unknown. It m
 pub(super) struct Link {
     state: Mutex<State>,
     changed: Notify,
-    limits: Limits,
     protocol: Option<Protocol>,
     key: Option<ProviderKey>,
     gate: Option<Arc<dyn ToolGate>>,
     tools: HostTools,
-}
-
-struct Limits {
+    /// What pi and the model know about them.
+    definitions: Value,
     /// The longest line that pi reads.
     frame_bytes: u64,
-    /// How long pi can wait for a tool.
-    call_ms: u64,
 }
 
 struct State {
@@ -102,13 +98,17 @@ impl Link {
         ready: &Value,
         launch: Launch,
         tools: HostTools,
+        mut definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Event>) {
-        let limits = Limits {
-            frame_bytes: ready["limits"]["frameBytes"].as_u64().unwrap_or(0),
+        // Neither of the two reaches the model.
+        for tool in definitions.as_array_mut().into_iter().flatten() {
             // A person may have to answer the gate, so pi waits as long as it can.
-            call_ms: ready["externalTools"]["maxTimeoutMs"].as_u64().unwrap_or(0),
-        };
-        let (link, lines, events) = Self::new(EVENTS, limits, launch, tools);
+            tool["timeoutMs"] = ready["externalTools"]["maxTimeoutMs"].clone();
+            let name = tool["name"].as_str().unwrap_or_default();
+            tool["parallel"] = tools.only_reads(name).into();
+        }
+        let frame_bytes = ready["limits"]["frameBytes"].as_u64().unwrap_or(0);
+        let (link, lines, events) = Self::new(EVENTS, frame_bytes, launch, tools, definitions);
         tokio::spawn(write(stdin, lines));
         tokio::spawn(link.clone().listen(stdout));
         (link, events)
@@ -116,9 +116,10 @@ impl Link {
 
     fn new(
         places: usize,
-        limits: Limits,
+        frame_bytes: u64,
         launch: Launch,
         tools: HostTools,
+        definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Event>) {
         let (events, received) = mpsc::channel(places + 1);
         let Ok(last) = events.clone().try_reserve_owned() else {
@@ -138,11 +139,12 @@ impl Link {
         let link = Self {
             state: Mutex::new(state),
             changed: Notify::new(),
-            limits,
             protocol: launch.provider.map(|provider| provider.protocol),
             key: launch.provider_key,
             gate: launch.tool_gate,
             tools,
+            definitions,
+            frame_bytes,
         };
         (Arc::new(link), lines, received)
     }
@@ -159,8 +161,8 @@ impl Link {
         frame["id"] = id.into();
         let line = format!("{frame}\n");
         // pi would end the session.
-        if line.len() as u64 > self.limits.frame_bytes {
-            let limit = self.limits.frame_bytes;
+        if line.len() as u64 > self.frame_bytes {
+            let limit = self.frame_bytes;
             return Err(Refused::Because(format!("it is longer than {limit} bytes")));
         }
         // pi would refuse it without saying which frame it means.
@@ -189,9 +191,12 @@ impl Link {
     /// Makes pi ready for a prompt. Nothing may run.
     pub(super) async fn prepare(&self) -> Result<(), Refused> {
         self.recover().await?;
+        self.register().await
+    }
+
+    async fn register(&self) -> Result<(), Refused> {
         // TODO(aimpact-inc/pi-runtime#15): pi refuses all tools when one has a schema of 2020-12.
-        let tools = self.tools.definitions(self.limits.call_ms);
-        let configured = self.configure(tools).await?;
+        let configured = self.configure(self.definitions.clone()).await?;
         let active = configured["activeTools"].as_array();
         let names = active.into_iter().flatten().map(Value::as_str);
         if !names.eq(self.tools.names().map(Some)) {
@@ -220,8 +225,9 @@ impl Link {
                 let reason = "pi does not give up the interrupted turn".into();
                 return Err(Refused::Because(reason));
             }
-            let operation = &state[1][0];
-            if operation["dispatched"] == true {
+            let mut operations = state[1].as_array().into_iter().flatten();
+            let handed = operations.clone().find(|call| call["dispatched"] == true);
+            if let Some(operation) = handed {
                 let result =
                     json!({"isError": true, "content": [{"type": "text", "text": UNKNOWN}]});
                 self.ask(
@@ -230,15 +236,18 @@ impl Link {
                     "argumentsSha256": operation["argumentsSha256"], "result": result}),
                 )
                 .await?;
-            } else if operation.is_null() {
-                self.leave(false).await?;
-            } else {
+            } else if let Some(operation) = operations.next() {
                 // pi takes a result only for a call that it has handed over, and hands it over only
                 // to a tool that it has. Nothing stands behind this one.
                 let tool = json!({"name": operation["toolName"], "description": "",
                     "inputSchema": {"type": "object"}});
                 self.configure(json!([tool])).await?;
                 self.leave(true).await?;
+            } else {
+                // The request that can go out has the tools of all others, so the model service
+                // knows its start.
+                self.register().await?;
+                self.leave(false).await?;
             }
             before = state;
         }
@@ -487,9 +496,7 @@ impl Link {
                 self.event(state, Event::Text { delta });
             }
             "request_usage" => {
-                if let Some(usage) = usage(self.protocol, &frame["usage"]) {
-                    self.event(state, usage);
-                }
+                self.event(state, usage(self.protocol, &frame["usage"]));
             }
             "tool_execution_start" => {
                 let (call, name) = (text("toolCallId"), text("toolName"));
@@ -597,21 +604,22 @@ fn quotes(line: &str, key: &ProviderKey) -> bool {
     !key.is_empty() && line.contains(key)
 }
 
-/// The numbers of the vendor, which do not mean the same in every protocol. Nothing when it did not
-/// report both, because the event cannot say that a number is unknown.
-fn usage(protocol: Option<Protocol>, usage: &Value) -> Option<Event> {
+/// The numbers of the vendor, which do not mean the same in every protocol: Anthropic counts the
+/// cached input apart, and Google the thoughts.
+fn usage(protocol: Option<Protocol>, usage: &Value) -> Event {
     let count = |name: &str| usage[name].as_u64();
-    let some = |name: &str| count(name).unwrap_or(0);
-    let (input, output) = (count("input")?, count("output")?);
+    let (read, write) = (count("cacheRead"), count("cacheWrite"));
     let (cached, thought) = match protocol {
-        Some(Protocol::AnthropicMessages) => (some("cacheRead") + some("cacheWrite"), 0),
-        Some(Protocol::GoogleGenerativeAi) => (0, some("reasoning")),
+        Some(Protocol::AnthropicMessages) => (read.unwrap_or(0) + write.unwrap_or(0), 0),
+        Some(Protocol::GoogleGenerativeAi) => (0, count("reasoning").unwrap_or(0)),
         Some(Protocol::OpenAiChat | Protocol::OpenAiResponses) | None => (0, 0),
     };
-    Some(Event::Usage {
-        input_tokens: input + cached,
-        output_tokens: output + thought,
-    })
+    Event::Usage {
+        input_tokens: count("input").map(|input| input + cached),
+        output_tokens: count("output").map(|output| output + thought),
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+    }
 }
 
 /// Closes stdin after the last line.
@@ -653,11 +661,8 @@ mod tests {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
             };
-            let limits = Limits {
-                frame_bytes: 200,
-                call_ms: 1,
-            };
-            let (link, lines, events) = Link::new(places, limits, launch, HostTools::default());
+            let (link, lines, events) =
+                Link::new(places, 200, launch, HostTools::default(), json!([]));
             link.prompt("a").unwrap();
             link.frame(&json!({"type": "response", "id": 1, "success": true,
                 "data": {"turnId": "t"}}));
@@ -744,6 +749,25 @@ mod tests {
             let taken = json!({"type": "response", "id": error["id"], "success": true});
             pi.link.frame(&taken);
             answer.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn usage_counts_the_same_things_for_every_vendor() {
+        let numbers = json!({"input": 10, "output": 5, "cacheRead": 90, "cacheWrite": null,
+            "reasoning": 2});
+        for (protocol, input, output) in [
+            (Protocol::AnthropicMessages, 100, 5),
+            (Protocol::OpenAiResponses, 10, 5),
+            (Protocol::GoogleGenerativeAi, 10, 7),
+        ] {
+            let expected = Event::Usage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cache_read_tokens: Some(90),
+                cache_write_tokens: None,
+            };
+            assert_eq!(usage(Some(protocol), &numbers), expected);
         }
     }
 

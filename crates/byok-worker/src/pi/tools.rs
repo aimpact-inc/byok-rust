@@ -21,6 +21,8 @@ struct Tool {
     name: String,
     description: Value,
     input: Value,
+    /// Its server says so. The Host chose the server, so the hint is as good as its word.
+    only_reads: bool,
 }
 
 impl HostTools {
@@ -36,6 +38,7 @@ impl HostTools {
                     name,
                     description: tool["description"].as_str().unwrap_or_default().into(),
                     input: tool["inputSchema"].clone(),
+                    only_reads: tool["annotations"]["readOnlyHint"] == true,
                 };
                 if all.insert(full.clone(), tool).is_some() {
                     return Err(format!("two tools have the name {full}"));
@@ -49,12 +52,16 @@ impl HostTools {
         self.0.keys().map(String::as_str)
     }
 
-    pub(super) fn definitions(&self, timeout_ms: u64) -> Value {
+    /// What the model reads about them, always in the same order.
+    pub(super) fn definitions(&self) -> Value {
         let tools = self.0.iter().map(|(name, tool)| {
-            json!({"name": name, "description": tool.description, "inputSchema": tool.input,
-                "timeoutMs": timeout_ms})
+            json!({"name": name, "description": tool.description, "inputSchema": tool.input})
         });
         tools.collect()
+    }
+
+    pub(super) fn only_reads(&self, name: &str) -> bool {
+        self.0.get(name).is_some_and(|tool| tool.only_reads)
     }
 
     /// Dropping the future tells the server that nobody waits any more.
