@@ -7,7 +7,7 @@ use byok_host::http::Environment as _;
 use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
 use byok_kernel::{Executor, InstallationId};
-use byok_store::blobs::{BlobId, put};
+use byok_store::blobs::BlobId;
 use byok_wire::v9::lifecycle::Artifact;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use support::server::{Coordinator, Machine, Network, Turn};
-use support::{attempt, offer_payload, run_id, submit_offer, tenant};
+use support::{START, attempt, offer_payload, run_id, submit_offer, tenant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -87,7 +87,8 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     // This instruction is a blob. The agent gives it back, which the client makes another blob of.
     let long = "Say hello. ".repeat(60_000);
     let blobs = host.app.runs.blobs();
-    let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
+    let (owner, runs) = (tenant("a"), &host.app.runs);
+    let blob = runs.put(&owner, long.as_bytes(), START).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": {
         "blobId": blob.to_string(),

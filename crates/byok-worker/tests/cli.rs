@@ -21,7 +21,7 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    ToolText, TurnEnd, open, probe,
+    ToolText, TurnEnd, UserInput, open, probe,
 };
 use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
@@ -31,7 +31,7 @@ use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use real::processes;
 use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
-use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
+use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER, images};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -90,7 +90,7 @@ fn text(events: &[Event]) -> String {
     text
 }
 
-async fn ask(session: &mut Session, prompt: &str) -> (Vec<Event>, TurnEnd) {
+async fn ask(session: &mut Session, prompt: impl Into<UserInput>) -> (Vec<Event>, TurnEnd) {
     session.control.prompt(prompt.into()).await.unwrap();
     turn(&mut session.events).await
 }
@@ -202,7 +202,7 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
         assert_eq!(answered, ask_first.is_empty(), "{events:?}");
         let file = rig.stage.path("workspace/file");
         let order = format!("[[run touch {}]]", file.display());
-        let (events, end) = ask(&mut session, &order).await;
+        let (events, end) = ask(&mut session, order).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(!file.exists(), "{events:?}");
         session.control.close().await.unwrap();
@@ -278,7 +278,7 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let grants = Arc::new(OneGrant::new());
-    let first = gateway.serve(Arc::new(Ask), grants.clone(), false, None);
+    let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
     let first = first.unwrap();
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
@@ -303,7 +303,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     session.control.close().await.unwrap();
 
     let grants = Arc::new(OneGrant::new());
-    let second = gateway.serve(Arc::new(Ask), grants, false, Some(first.digest()));
+    let second = gateway.serve(Arc::new(Ask), grants, false);
     let second = second.unwrap();
     let addresses = [first.address().clone(), second.address().clone()];
     first.close().await;
@@ -343,7 +343,7 @@ async fn submits_a_result(rig: Rig) {
         let contract = TerminalContract::new("report.v1").unwrap();
         let contract = ResultContract::new(&contract, schema).unwrap();
         let submit = Arc::new(SubmitResult::new(contract));
-        let serving = gateway.serve(submit.clone(), submit, read_only, None);
+        let serving = gateway.serve(submit.clone(), submit, read_only);
         let serving = serving.unwrap();
         launch.mcp_servers = vec![serving.address().clone()];
         let mut session = rig.open(launch).await.unwrap();
@@ -418,6 +418,7 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
         launch.scratch = rig.stage.path(session);
+        launch.images = true;
         launch.instructions = Some("Call me Ishmael.".into());
         fs::create_dir(&launch.scratch).unwrap();
         launch.mcp_servers = vec![McpServer {
@@ -427,7 +428,9 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         launch
     };
     let mut first = rig.open(launch("first")).await.unwrap();
-    for prompt in ["[[say one]]", "[[ask]]", "[[say two]]"] {
+    // The image comes last here, so it is what a cache would lose first.
+    let picture = rig.stage.picture("[[say two]]", 3000);
+    for prompt in ["[[say one]]".into(), "[[ask]]".into(), picture] {
         let (_, end) = ask(&mut first, prompt).await;
         assert_eq!(end, TurnEnd::Completed);
         // Now an agent that did not wait for the MCP server has its tools too.
@@ -445,6 +448,7 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         asked.map(|(_, body)| body).collect()
     };
     let asked = requests();
+    assert_eq!(images(asked.last().unwrap()).len(), 1);
 
     let mut reworded = launch("reworded");
     reworded.resume = Some(first.control.session_ref());
@@ -493,7 +497,7 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
         launch.resume = resume.take();
         let mut session = rig.open(launch).await.unwrap();
         for (file, call) in (rig.agent.changes)(&rig, name) {
-            let (events, end) = ask(&mut session, &format!("[[use {call}]]")).await;
+            let (events, end) = ask(&mut session, format!("[[use {call}]]")).await;
             assert_eq!(end, TurnEnd::Completed, "{events:?}");
             assert_eq!(file.exists(), !read_only, "{file:?} {events:?}");
         }
@@ -635,7 +639,7 @@ async fn tells_a_subscription_from_a_key(rig: Rig) {
 async fn fails_only_when_the_provider_does(rig: Rig) {
     let mut session = rig.session().await;
     for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
-        let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
+        let (_, end) = ask(&mut session, format!("[[status {status}]]")).await;
         let TurnEnd::Failed {
             evidence, class, ..
         } = end
@@ -649,14 +653,16 @@ async fn fails_only_when_the_provider_does(rig: Rig) {
         );
     }
     let words = "API Error: 401 unauthorized";
-    let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
+    let (events, end) = ask(&mut session, format!("[[say {words}]]")).await;
     assert_eq!((text(&events).as_str(), end), (words, TurnEnd::Completed));
     session.control.close().await.unwrap();
 }
 
 /// Claude Code answers a steer that comes late in a turn of its own.
 async fn ends_one_prompt_once_however_it_is_steered(rig: Rig) {
-    let mut session = rig.session().await;
+    let mut launch = rig.launch();
+    launch.images = true;
+    let mut session = rig.open(launch).await.unwrap();
     let control = session.control.clone();
     let steer = || control.steer("[[say steered]]".into());
     assert_eq!(steer().await, Err(ControlError::NotRunning));
@@ -675,13 +681,15 @@ async fn ends_one_prompt_once_however_it_is_steered(rig: Rig) {
 
     control.prompt("[[hold]]".into()).await.unwrap();
     while text(&[next(&mut session.events).await.unwrap()]).is_empty() {}
-    steer().await.unwrap();
+    let picture = rig.stage.picture("[[say steered]]", 20);
+    control.steer(picture).await.unwrap();
     rig.model.release();
     let (events, end) = turn(&mut session.events).await;
     assert_eq!(
         (text(&events).as_str(), end),
         ("steered", TurnEnd::Completed)
     );
+    assert_eq!(images(&rig.model.asked().last().unwrap().1).len(), 1);
 
     // The agent has taken the steer into the turn that is interrupted.
     control.prompt("[[run sleep 2]]".into()).await.unwrap();
@@ -727,7 +735,7 @@ fn detach(rig: &Rig) -> String {
 
 async fn session_with_a_detached_process(rig: &Rig) -> Session {
     let mut session = rig.session().await;
-    let (events, end) = ask(&mut session, &detach(rig)).await;
+    let (events, end) = ask(&mut session, detach(rig)).await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
     rig.stage
         .until("the process is up", || rig.stage.is_up("detached"));
@@ -799,7 +807,7 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     let mut session = rig.open(launch).await.unwrap();
     let env = rig.stage.path("tool.env");
     let order = format!("[[run env > '{}']]", env.display());
-    let (events, end) = ask(&mut session, &order).await;
+    let (events, end) = ask(&mut session, order).await;
     assert_eq!(end, TurnEnd::Completed);
     assert!(rig.model.asked().iter().all(|(key, _)| key == MARKER));
     assert!(fs::read_to_string(env).unwrap().contains("CODEX_HOME"));

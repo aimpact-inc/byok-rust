@@ -6,7 +6,7 @@ use super::{installation, tenant};
 use byok_kernel::RunId;
 use byok_store::StoreError;
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
-use byok_store::runs::{Place, RowChange, RowCheck, RunError, RunStore, submit, write_rows};
+use byok_store::runs::{News, Place, RowChange, RowCheck, RunError, RunStore, submit, write_rows};
 
 fn change(key: &str, expected: Option<u64>, body: &str, wake: Option<u64>) -> ActionChange {
     ActionChange {
@@ -27,6 +27,40 @@ fn card(expected: Option<u64>, body: &str) -> RowChange {
         body: body.into(),
         ..RowChange::default()
     }
+}
+
+/// Fails when the news does not come.
+pub async fn told(news: News) {
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, news).await.unwrap();
+}
+
+/// The writer and the reader are two processes, as far as the backend tells other processes.
+pub async fn told_changes<S: ActionStore + RunStore>(open: impl AsyncFn() -> S) {
+    let (writer, reader) = (open().await, open().await);
+    let (a, b) = (tenant("a"), tenant("b"));
+    register(&writer, &a, &installation()).await;
+    let other = reader.listen_tenant(&b).await.unwrap();
+
+    let news = reader.listen_tenant(&a).await.unwrap();
+    write_rows(&writer, &a, vec![], vec![card(None, "new")])
+        .await
+        .unwrap();
+    told(news).await;
+
+    let news = reader.listen_tenant(&a).await.unwrap();
+    let action = change("k", None, "open", None);
+    writer.commit_action(&a, action).await.unwrap();
+    told(news).await;
+
+    let news = reader.listen_tenant(&a).await.unwrap();
+    submit(&writer, &a, submission("r"), "".into(), 0)
+        .await
+        .unwrap();
+    told(news).await;
+
+    let short = std::time::Duration::from_millis(10);
+    assert!(tokio::time::timeout(short, other).await.is_err());
 }
 
 pub async fn one_commit_with_rows<S: ActionStore + RunStore>(open: impl AsyncFn() -> S) {

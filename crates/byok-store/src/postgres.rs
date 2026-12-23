@@ -73,7 +73,7 @@ WHERE current_setting('synchronous_commit') = 'off';
 pub struct PostgresStore {
     pool: Pool,
     news: Listeners,
-    _following: news::Following,
+    following: news::Following,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -180,8 +180,8 @@ impl PostgresStore {
     /// the same machine. The mode `prefer` is refused, also when it is only the default: a server
     /// that says that it has no TLS would get the password and the data in the clear.
     ///
-    /// The store keeps at most `connections` open, and one more that hears of the commits of other
-    /// processes. They cannot go through a proxy that gives each transaction another session.
+    /// The store keeps at most `connections` open, and one more that tells the commits to other
+    /// processes and hears of theirs. They cannot go through a proxy that gives each transaction another session.
     pub async fn connect<T>(url: &str, tls: T, connections: usize) -> Result<Self, StoreError>
     where
         T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
@@ -214,13 +214,27 @@ impl PostgresStore {
         let news = Listeners::new();
         Ok(Self {
             pool,
-            _following: news::follow(config, tls, news.clone()).await?,
+            following: news::follow(config, tls, news.clone()).await?,
             news,
         })
     }
 
     async fn client(&self) -> Result<Object, StoreError> {
         Ok(self.pool.get().await?)
+    }
+
+    /// Commits a change that [`RunStore::listen_tenant`](crate::runs::RunStore::listen_tenant) tells.
+    async fn commit_change(
+        &self,
+        tenant: &TenantId,
+        transaction: Transaction<'_>,
+    ) -> Result<(), StoreError> {
+        let done = commit(transaction).await;
+        if matches!(done, Ok(()) | Err(StoreError::Uncertain(_))) {
+            self.news.tell_tenant(tenant);
+            self.following.tell_others(tenant);
+        }
+        done
     }
 
     async fn rows(&self, sql: &str, values: Values<'_>) -> Result<Vec<Row>, StoreError> {

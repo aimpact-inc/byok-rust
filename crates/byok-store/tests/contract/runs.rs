@@ -8,6 +8,8 @@ use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
 use byok_store::actions::{ActionChange, ActionStore};
+use byok_store::blob_rows::{Namer, arrived, names};
+use byok_store::blobs::BlobId;
 use byok_store::devices::Revocation;
 use byok_store::runs::{
     self, Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step,
@@ -377,6 +379,18 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
                 .unwrap();
         }
     }
+    // The offer of the run names a blob, and so does something that the run made.
+    let (blob, r) = (BlobId::of(b"content"), run_id("r"));
+    for tenant in [&a, &b] {
+        let mut rows = vec![arrived(store, tenant, blob, 7, 0).await.unwrap()];
+        rows.extend([Namer::Offer(&r), Namer::Artifact(&r)].map(|namer| names(blob, namer)));
+        write_rows(store, tenant, Vec::new(), rows).await.unwrap();
+    }
+    let namers = async |tenant| {
+        let hex = blob.hex();
+        let names = store.places(tenant, "blob-uses", "blob", &hex, None, 9);
+        names.await.unwrap().len()
+    };
     let content = async |tenant, id| store.request(tenant, &run_id(id)).await.unwrap();
     let (early, late) = (keep.after(5) - 1, keep.after(5));
     assert_eq!(store.ended(4, None, 9).await.unwrap(), []);
@@ -389,7 +403,6 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
     assert!(content(&a, "r").await.is_some() && content(&a, "s").await.is_some());
 
     // Two clean-ups at once.
-    let r = run_id("r");
     let both = stores
         .each_ref()
         .map(|store| forget(store, &a, &r, keep, late));
@@ -401,7 +414,7 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
     assert_eq!(store.last_seq(&a, &installation()).await.unwrap(), 2);
     assert_eq!(store.ended(late, None, 9).await.unwrap(), next);
     let written = store.load_run(&a, &r).await.unwrap().unwrap();
-    let again = store.forget_run(&a, &written).await;
+    let again = store.forget_run(&a, &written, &[]).await;
     assert!(matches!(again, Err(StoreError::Conflict)), "{again:?}");
 
     let again =
@@ -417,6 +430,7 @@ pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
 
     // The same names in another tenant.
     assert!(content(&b, "r").await.is_some());
+    assert_eq!((namers(&a).await, namers(&b).await), (1, 2));
     assert_eq!(offers(store, "b").await, ["r.1", "s.1"]);
 }
 

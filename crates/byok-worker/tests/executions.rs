@@ -12,15 +12,14 @@ use byok_device::executions::{
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, ToolText, TurnEnd,
+    Runtime, Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use byok_wire::v9::lifecycle::DeclineCode;
@@ -202,11 +201,13 @@ impl Workspaces for Seams {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                images: false,
             },
             prompt: prompt.into(),
             host_approves: false,
             time_limit: self.0.plan.time_limit,
             result: None,
+            tools: None,
         })
     }
 
@@ -251,12 +252,12 @@ impl Control for Seams {
         SessionRef("scripted".into())
     }
 
-    async fn prompt(&self, _text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, _input: UserInput) -> Result<(), ControlError> {
         self.0.enter("prompt");
         Ok(())
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
+    async fn steer(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         self.0.enter("steer");
         self.0.note(format!("steer {text}"));
         if let Some(refusal) = &self.0.plan.refusal {
@@ -315,7 +316,7 @@ impl Outbox for Seams {
                 Report::Cancelled => "cancelled",
                 Report::Interrupted => "interrupted",
                 Report::Failed { .. } => "failed",
-                Report::Completed { .. } => "completed",
+                Report::Completed => "completed",
                 Report::Declined { .. } => "declined",
             });
         }
@@ -583,6 +584,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             reply: text.into(),
             usage,
             failure,
+            memory_change: None,
             document: None,
         };
         Some(format!("{:?}", Some(turn)))

@@ -7,6 +7,7 @@
 
 use super::ear::{Item, News};
 use super::{Turns, backend, new_turn};
+use crate::channel;
 use crate::content::name;
 use crate::rules::{ActionReport, Ask, Kind, Offer, Proposal, Refusal, Step};
 use crate::store::{Act, Claim, Error, end_of_action};
@@ -218,6 +219,10 @@ impl Asker for Cards {
         request: &ActionRequest,
         ending: &Ending,
     ) -> Result<Vec<RowChange>, StoreError> {
+        if request.action == channel::SEND {
+            let now = self.environment.now();
+            return channel::ended(&*self.store, tenant, request, ending, now).await;
+        }
         let card = CardId::new(request.key.as_str()).map_err(backend)?;
         let report = match ending.clone() {
             Ending::Done { receipt } => ActionReport::Done {

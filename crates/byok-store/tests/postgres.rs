@@ -162,6 +162,7 @@ contract! {
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
     a_row_is_told_in_its_commit: runs::a_row_with_its_message;
     a_row_that_was_only_read_is_checked: runs::checked_rows;
+    who_listens_to_a_tenant_hears_of_each_change: actions::told_changes;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
     an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
     a_text_with_a_nul_byte_is_refused: actions::no_nul;
@@ -776,6 +777,7 @@ async fn a_listener_hears_another_process_also_after_a_lost_connection() {
     assert_eq!(heard(news).await, 1);
 
     let news = store.listen(&tenant, &id).await.unwrap();
+    let tenant_news = store.listen_tenant(&tenant).await.unwrap();
     proxy.silent.store(true, Relaxed);
     let sql = "SELECT pg_terminate_backend($1)";
     control.execute(sql, &[&listener]).await.unwrap();
@@ -784,8 +786,17 @@ async fn a_listener_hears_another_process_also_after_a_lost_connection() {
     while proxy.held.lock().await.is_empty() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    // What this process commits meanwhile is told later.
+    let (reader, elsewhere) = (database.open().await, contract::tenant("b"));
+    let changed = reader.listen_tenant(&elsewhere).await.unwrap();
+    let row = RowChange::default();
+    write_rows(&store, &elsewhere, vec![], vec![row])
+        .await
+        .unwrap();
     proxy.silent.store(false, Relaxed);
     assert_eq!(heard(news).await, 2);
+    assert_eq!(heard(tenant_news).await, 2);
+    contract::actions::told(changed).await;
 
     // Whatever ended the last wait, the new connection listens now.
     let news = store.listen(&tenant, &id).await.unwrap();

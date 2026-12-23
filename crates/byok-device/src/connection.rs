@@ -14,9 +14,11 @@
 
 use crate::blobs::Blobs;
 use crate::http::{Answer, Client, HttpError, Request};
-use crate::identity::{Identity, IdentityError, Installation, hex};
+use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::runtimes::Scan;
 use crate::tasks::CAPABILITIES;
+use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
@@ -24,10 +26,12 @@ use byok_wire::v9::http::{
     ActivityIngress, Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse, RefusalReason, SendOutcome,
 };
-use byok_wire::v9::{Count, Envelope, Header, List, Payload, SafeInteger, VERSION, date_time};
+use byok_wire::v9::{
+    Count, Envelope, Header, List, Payload, PayloadError, SafeInteger, VERSION, date_time,
+};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -62,20 +66,78 @@ pub struct Introduction {
 }
 
 impl Introduction {
-    /// A device that takes [`Tasks`](crate::tasks::Tasks). It does not say which agents it has, so a
-    /// Host that asks for that first gives it no work.
-    pub fn of_tasks(client_version: &str) -> Self {
-        let capabilities = List::new(CAPABILITIES.map(str::to_owned).to_vec());
-        let (Ok(capabilities), Ok(harnesses)) = (capabilities, Inventory::new(Vec::new())) else {
-            unreachable!("both lists are short")
-        };
-        Self {
-            capabilities,
+    /// A device that takes [`Tasks`](crate::tasks::Tasks) for the agents of `scan`. The error means
+    /// that it has more than 64 of them, or one twice.
+    pub fn of_tasks(client_version: &str, scan: Scan) -> Result<Self, PayloadError> {
+        Ok(Self {
+            capabilities: List::new(CAPABILITIES.map(str::to_owned).to_vec())?,
             client_version: ClientVersion::new(client_version).ok(),
-            harnesses,
-            runtime_unavailable: None,
+            harnesses: Inventory::new(scan.usable)?,
+            runtime_unavailable: Some(Inventory::new(scan.unavailable)?),
             configured_toolsets: None,
+        })
+    }
+}
+
+/// Removes the mailbox and the journal of a pairing that has ended, because they may hold results of
+/// the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
+/// after another pairing took its place, and never before: a pairing without its journal would do
+/// again what the Host delivers again.
+///
+/// It touches no other file, because another key store may have a pairing of the same root. Call it
+/// while this process has the lock of the root.
+pub fn remove_files(root: &Path, ended: &StoredPairing) -> io::Result<()> {
+    let ours = files(ended);
+    for (path, database) in databases(root)? {
+        if ours.contains(&database) {
+            fs::remove_file(path)?;
         }
+    }
+    Ok(())
+}
+
+/// The names of the mailbox and of the journal of a pairing.
+pub fn files(pairing: &StoredPairing) -> [String; 2] {
+    [MAILBOX, JOURNAL].map(|kind| file(kind, &pairing.origin, &pairing.installation))
+}
+
+/// Whether the root has a mailbox or a journal of any pairing.
+pub fn has_files(root: &Path) -> io::Result<bool> {
+    Ok(!databases(root)?.is_empty())
+}
+
+/// The files of the root that belong to a mailbox or a journal, with its name.
+fn databases(root: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(database) = entry.file_name().to_str().and_then(database) {
+            found.push((entry.path(), database.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+fn file(kind: &str, origin: &str, installation: &Installation) -> String {
+    let Installation {
+        tenant_id,
+        device_id,
+    } = installation;
+    let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
+    let digest = Sha256::digest(name.to_string());
+    format!("{kind}{}{DATABASE}", hex(&digest[..16]))
+}
+
+impl Introduction {
+    /// The Host sends a task that needs a toolset only to a device that names it.
+    pub fn with_toolsets(self, toolsets: &Toolsets) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
+            configured_toolsets: Some(toolsets.ids().clone()),
+            ..self
+        })
     }
 }
 
@@ -191,38 +253,12 @@ impl HttpTransport {
         self.file(JOURNAL)
     }
 
-    /// Removes the mailboxes and journals of all other installations from `directory`. A new pairing
-    /// ends the old one, so nobody takes what waits in them, and they may hold results of the user.
-    ///
-    /// Call it before a file of this installation is open, and while no other process uses the
-    /// directory. It does nothing when another pairing has taken the place of this installation.
-    pub fn remove_old_files(&self, directory: &Path) -> io::Result<()> {
-        if self.session.identity.installation().as_ref() != Some(&self.session.installation) {
-            return Ok(());
-        }
-        let ours = [self.mailbox_file(), self.journal_file()];
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(database) = name.to_str().and_then(database) else {
-                continue;
-            };
-            if !ours.iter().any(|ours| ours == database) {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
-    }
-
     fn file(&self, kind: &str) -> String {
-        let Installation {
-            tenant_id,
-            device_id,
-        } = &self.session.installation;
-        let origin = self.session.client().origin();
-        let name = serde_json::json!([origin, tenant_id.as_str(), device_id.as_str()]);
-        let digest = Sha256::digest(name.to_string());
-        format!("{kind}{}{DATABASE}", hex(&digest[..16]))
+        file(
+            kind,
+            &self.session.client().origin(),
+            &self.session.installation,
+        )
     }
 
     fn hello(&self, cursor: Count) -> Hello {

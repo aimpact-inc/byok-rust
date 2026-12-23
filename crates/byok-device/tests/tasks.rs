@@ -11,13 +11,14 @@ use byok_device::gateway::SubmitResult;
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::Executor;
 use byok_kernel::device::Offer;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
+    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+    Verdict,
 };
 use byok_store::{SqliteJournal, SqliteMailbox};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -30,6 +31,8 @@ use byok_wire::v9::offer::Instruction;
 use byok_wire::v9::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -40,10 +43,14 @@ use tokio::time::{Instant, sleep, timeout};
 const ASK: &str = "ask";
 /// The begin of a prompt whose rest the agent submits as its result.
 const SUBMIT: &str = "submit ";
+/// The provider key of every task. JSON writes it in another way.
+const KEY: &str = "sk-\"1";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
 /// A prompt for an agent that is not installed.
 const ABSENT: &str = "absent";
+/// A prompt that changes the memory of the agent, from the directory of a reader.
+const REMEMBER: &str = "remember";
 /// A prompt that has a second before every event.
 const SLOW: &str = "slow";
 
@@ -64,6 +71,8 @@ struct Agent {
 struct Playing {
     agent: Agent,
     gate: Option<Arc<dyn ToolGate>>,
+    cwd: PathBuf,
+    remembers: Mutex<bool>,
     servers: Vec<McpServer>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
@@ -83,6 +92,8 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             agent: self.clone(),
             gate: launch.tool_gate,
+            cwd: launch.cwd,
+            remembers: Mutex::default(),
             servers: launch.mcp_servers,
             events: Mutex::new(Some(sender)),
         });
@@ -96,13 +107,15 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         let sender = self.events.lock().unwrap().clone().unwrap();
         let mut events = self.agent.events.clone();
         if text == WAIT {
             return Ok(());
         }
+        *self.remembers.lock().unwrap() = text == REMEMBER;
         if let Some(result) = text.strip_prefix(SUBMIT) {
+            let result = &result.replace("<address>", &self.servers[0].url);
             let call = ToolCall {
                 name: SubmitResult::NAME.into(),
                 arguments: result.into(),
@@ -139,7 +152,7 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+    async fn steer(&self, _input: UserInput) -> Result<(), ControlError> {
         Ok(())
     }
 
@@ -149,6 +162,10 @@ impl Control for Playing {
 
     async fn close(&self) -> Result<(), StillRunning> {
         self.events.lock().unwrap().take();
+        // The last thing that a process of the agent does.
+        if std::mem::take(&mut *self.remembers.lock().unwrap()) {
+            fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
+        }
         Ok(())
     }
 }
@@ -157,6 +174,14 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        })
+    }
+
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
@@ -171,13 +196,17 @@ impl Admission for Admit {
                 retryable: true,
             }));
         }
+        let mut launch = place.launch(BTreeMap::new());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch.resume = assignment.resume;
         Ok(Work {
             runtime: Arc::new(self.0.clone()),
-            launch: place.launch(BTreeMap::new()),
+            launch,
             host_approves: prompt == ASK || prompt.starts_with(SUBMIT),
             prompt,
             time_limit: assignment.time_limit,
             result: assignment.result,
+            tools: None,
         })
     }
 }
@@ -213,6 +242,10 @@ struct Host {
 
 impl Host {
     fn send(&self, name: &str, payload: &Value) {
+        self.send_for("task-1", name, payload);
+    }
+
+    fn send_for(&self, task: &str, name: &str, payload: &Value) {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
@@ -224,7 +257,7 @@ impl Host {
             "payload": payload,
         });
         if name.starts_with("task.") {
-            message["task_id"] = json!("task-1");
+            message["task_id"] = json!(task);
         }
         state.inbox.push(message.to_string());
         self.changed.notify_one();
@@ -368,6 +401,8 @@ impl Device {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
                 mcp_servers: true,
+                provider_key: true,
+                resume: true,
                 steer: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             },
@@ -409,6 +444,28 @@ fn offer(instruction: &str) -> Value {
         "session": { "mode": "resume", "sessionRef": "earlier" },
         "target": { "lane": "auto" },
     })
+}
+
+fn policy() -> Value {
+    json!({
+        "policyRevision": "r",
+        "activity": { "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1 },
+        "reliable": {
+            "maxPendingEventsPerAgent": 1,
+            "maxPendingBytesPerAgent": 1,
+            "maxPendingBytesPerTenant": 1,
+        },
+        "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
+    })
+}
+
+/// The offer of a reader. It begins a session.
+fn read(instruction: &str) -> Value {
+    let mut offer = offer(instruction);
+    offer["session"] = json!({ "mode": "fresh" });
+    offer["egressPolicy"] = policy();
+    offer["homeAccess"] = json!("memory-reader");
+    offer
 }
 
 // --- A task -------------------------------------------------------------------------------------
@@ -458,8 +515,8 @@ async fn a_task_goes_from_its_offer_to_its_report() {
     let claim = json!({
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
-            "steer": true, "resume": false, "approvalInteractive": false,
-            "images": false, "mcpToolsets": false,
+            "steer": true, "resume": true, "approvalInteractive": false,
+            "images": false, "mcpToolsets": true,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
@@ -625,6 +682,29 @@ async fn a_long_value_of_a_tool_lies_at_the_host() {
     assert_eq!(events.len(), 7);
 }
 
+/// Nothing keeps a reader from it on every runtime, so the Host has to know.
+#[tokio::test(start_paused = true)]
+async fn the_report_of_a_reader_says_whether_the_memory_changed() {
+    let path = json!(["MEMORY.md"]);
+    let changed = json!({ "outcome": "reader-attributed", "paths": path });
+    let unchanged = json!({ "outcome": "unchanged" });
+    let events = || vec![say("Done."), end()];
+    for (prompt, change) in [(REMEMBER, changed), ("go", unchanged)] {
+        let device = Device::start(events()).await;
+        device.host.send("task.offer", &read(prompt));
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        assert_eq!(complete["agentHomeMemoryChange"], change);
+    }
+
+    let device = Device::start(events()).await;
+    device.host.send("task.offer", &read(WAIT));
+    device.host.until("task.started", 1).await;
+    device.host.send("task.cancel", &json!({}));
+    let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    let unmeasured = json!({ "outcome": "unmeasured" });
+    assert_eq!(cancelled["agentHomeMemoryChange"], unmeasured);
+}
+
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
 #[tokio::test(start_paused = true)]
 async fn a_result_that_no_request_can_hold_becomes_a_failure() {
@@ -659,16 +739,7 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
         })
     };
     let fresh = json!({ "mode": "fresh" });
-    let policy = json!({
-        "policyRevision": "r",
-        "activity": { "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1 },
-        "reliable": {
-            "maxPendingEventsPerAgent": 1,
-            "maxPendingBytesPerAgent": 1,
-            "maxPendingBytesPerTenant": 1,
-        },
-        "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
-    });
+    let policy = policy();
     let message = json!({
         "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1,
     });
@@ -682,8 +753,10 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
             missing,
         ),
-        (json!({ "homeAccess": "memory-reader" }), missing),
-        (json!({ "requiredToolsets": ["mail"] }), missing),
+        (
+            json!({ "homeAccess": "memory-reader" }),
+            "reader_session_unavailable",
+        ),
         (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "egressPolicy": policy, "messageEgress": message }),
@@ -749,13 +822,22 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
 /// but nobody asks it about this one.
 #[tokio::test]
 async fn a_task_returns_the_document_that_its_offer_asks_for() {
-    for (result, is_right) in [(r#"{"done":true}"#, true), (r#"{"done":7}"#, false)] {
+    for (result, is_right) in [
+        (r#"{"done":true}"#, true),
+        (r#"{"done":7}"#, false),
+        (r#"{"done":true,"note":"it is \u0073k-\"1"}"#, false),
+        (r#"{"done":true,"note":"GET <address>"}"#, false),
+    ] {
         let device = Device::start(vec![say("Done."), end()]).await;
         let mut offer = offer(&format!("{SUBMIT}{result}"));
+        offer["session"] = json!({ "mode": "fresh" });
+        offer["egressPolicy"] = policy();
         offer["terminalProjection"] = json!({
             "mode": "result-document", "contract": "c",
             "schema": {
-                "type": "object", "properties": { "done": { "type": "boolean" } },
+                "type": "object", "properties": {
+                    "done": { "type": "boolean" }, "note": { "type": "string" },
+                },
                 "required": ["done"], "additionalProperties": false,
             },
         });
@@ -777,6 +859,53 @@ async fn a_task_returns_the_document_that_its_offer_asks_for() {
             "{names:?}"
         );
     }
+}
+
+/// The home of the agent is free after each refusal, or the next offer would hear that it is busy.
+#[tokio::test(start_paused = true)]
+async fn a_session_goes_on_only_with_the_tools_that_it_began_with() {
+    let document =
+        |schema: Value| json!({ "mode": "result-document", "contract": "c", "schema": schema });
+    let (any, other) = (
+        document(json!({ "type": "object" })),
+        document(json!({ "type": "object", "properties": { "a": { "type": "string" } } })),
+    );
+    let none = json!({ "mode": "none" });
+    let (fresh, resume) = (
+        json!({ "mode": "fresh" }),
+        json!({ "mode": "resume", "sessionRef": "session-1" }),
+    );
+    let device = Device::start(vec![end()]).await;
+    let (mut completed, mut declined) = (0, 0);
+    for (number, (session, projection, goes_on)) in [
+        (&fresh, &any, true),
+        (&resume, &any, true),
+        (&resume, &other, false),
+        (&resume, &none, false),
+        (&fresh, &other, true),
+        (&resume, &other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut offer = offer("go");
+        offer["session"] = session.clone();
+        offer["egressPolicy"] = policy();
+        offer["terminalProjection"] = projection.clone();
+        let task = format!("task-{number}");
+        device.host.send_for(&task, "task.offer", &offer);
+        if goes_on {
+            completed += 1;
+            device.host.until("task.complete", completed).await;
+        } else {
+            declined += 1;
+            let decline = device.host.until("task.decline", declined).await;
+            let decline = decline.last().unwrap();
+            assert_eq!(decline["code"], "reader_session_unavailable", "{number}");
+            assert_eq!(decline["retryable"], false);
+        }
+    }
+    assert_eq!(device.host.received("task.claim").len(), completed);
 }
 
 #[tokio::test(start_paused = true)]

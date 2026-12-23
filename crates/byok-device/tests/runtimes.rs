@@ -26,9 +26,11 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 const MARKER: &str = "sk-marker-91ad";
+/// The probe of an agent with this model has no end.
+const HANGS: &str = "hangs";
 
-#[derive(Default)]
-struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Secrets for Memory {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
@@ -60,6 +62,10 @@ impl Runtime for Agent {
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let model = launch.provider.as_ref().map(|provider| &*provider.model);
+        if model == Some(HANGS) {
+            std::future::pending::<()>().await;
+        }
         match &self.lacks {
             // An agent without a subscription still runs for everybody else.
             Some(OpenError::Missing(_)) if !launch.subscription => {}
@@ -114,6 +120,7 @@ fn built_in() -> Candidate {
 
 struct Device {
     providers: Arc<Providers>,
+    memory: Memory,
     profile: ProviderProfileBinding,
     keyless: ProviderProfileBinding,
     _directory: TempDir,
@@ -124,7 +131,8 @@ impl Device {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
-        let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
+        let memory = Memory::default();
+        let providers = Providers::open(&root, Box::new(memory.clone())).unwrap();
         let put = |name: &str, key| {
             let name = ProviderProfileRef::new(name).unwrap();
             let capabilities = Capabilities::new(Vec::new()).unwrap();
@@ -135,6 +143,7 @@ impl Device {
             profile: put("main", KeyChange::Set(ProviderKey::new(MARKER.into()))),
             keyless: put("keyless", KeyChange::Missing),
             providers: Arc::new(providers),
+            memory,
             _directory: directory,
         }
     }
@@ -174,6 +183,7 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        images: false,
     }
 }
 
@@ -420,10 +430,97 @@ async fn the_device_chooses_the_first_runtime_that_can() {
     let chosen = auto(candidates, false).await.unwrap();
     assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
 
+    // A session belongs to one of them, and the Host can begin another.
+    let gone = || {
+        cli(
+            "gone",
+            Some(OpenError::NotResumable("/home/somebody".into())),
+        )
+    };
+    let chosen = auto(vec![gone(), cli("one", None)], false).await.unwrap();
+    assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
+    let refused = auto(vec![built_in(), gone()], false).await;
+    assert!(!format!("{refused:?}").contains("somebody"));
+    let lost = ("reader_session_unavailable".into(), None, false);
+    assert_eq!(why(refused), lost);
+    // The session can be of the one that is absent for now.
+    let refused = why(auto(vec![gone(), absent()], false).await);
+    assert_eq!(refused.0, "runtime_unavailable");
+
     let none = Some("none_available".into());
     let refused = why(auto(vec![built_in(), absent()], false).await);
     assert_eq!(refused, ("runtime_unavailable".into(), none, true));
     // All are there, but none asks before it calls a tool.
     let refused = why(auto(vec![cli("one", None)], true).await);
     assert_eq!(refused, ("offer_capability_missing".into(), None, true));
+}
+
+#[tokio::test]
+async fn a_scan_names_what_an_offer_can_ask_for() {
+    let device = Device::new();
+    let homes = tempfile::tempdir().unwrap();
+    let root = homes.path().canonicalize().unwrap().join("root");
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let scan = async |candidates| {
+        let runtimes = device.runtimes(candidates);
+        let scan = runtimes.scan(&homes, BTreeMap::new(), false).await;
+        scan.unwrap()
+    };
+    let old = cli("old", unavailable(UnavailableCause::TooOld));
+    let found = scan(vec![cli("cli", None), old, built_in()]).await;
+    let usable = found.usable.iter().map(|agent| {
+        let modes = &agent.capabilities.selection.selection_modes;
+        let modes = modes.iter().map(|mode| mode.as_str());
+        (agent.id.as_str(), modes.collect::<Vec<_>>())
+    });
+    let expected = [
+        ("cli", vec!["device-default", "subscription"]),
+        ("built-in", vec!["byok-profile"]),
+    ];
+    assert_eq!(usable.collect::<Vec<_>>(), expected);
+    let [blocked] = &found.unavailable[..] else {
+        panic!("{found:?}")
+    };
+    let blocked = (
+        blocked.id.as_str(),
+        blocked.cause.as_str(),
+        blocked.retryable,
+    );
+    assert_eq!(blocked, ("old", "version_blocked", false));
+
+    // The profile that is left has no key.
+    let main = ProviderProfileRef::new("main").unwrap();
+    device.providers.remove(&main).unwrap();
+    let cause = async || {
+        let found = scan(vec![built_in()]).await;
+        assert!(found.usable.is_empty());
+        found.unavailable[0].cause.as_str().to_owned()
+    };
+    assert_eq!(cause().await, "runtime_not_configured");
+
+    // A profile that nobody can read, or whose agent hangs, takes nothing from the others.
+    device
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(Vec::clear);
+    assert_eq!(cause().await, "probe_failed");
+    let put = |name: &str, model: &str| {
+        let provider = Provider {
+            model: model.into(),
+            ..provider()
+        };
+        let key = KeyChange::Set(ProviderKey::new(MARKER.into()));
+        let name = ProviderProfileRef::new(name).unwrap();
+        let capabilities = Capabilities::new(Vec::new()).unwrap();
+        let profile = device.providers.put(&name, provider, &capabilities, key);
+        profile.unwrap();
+    };
+    put("hung", HANGS);
+    tokio::time::pause();
+    assert_eq!(cause().await, "probe_timeout");
+    put("main", "vendor/model");
+    assert_eq!(scan(vec![built_in()]).await.usable.len(), 1);
 }

@@ -4,11 +4,13 @@ use crate::blobs::{BlobError, Blobs};
 use crate::executions::{Declined, Refusal, Work};
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
-use crate::workspaces::{Admission, Place};
+use crate::toolsets::{TaskTools, Toolsets, not_here};
+use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
+use byok_kernel::AttemptId;
 use byok_kernel::device::Offer;
-use byok_runtime::pipe;
-use byok_wire::v9::common::BlobRef;
+use byok_runtime::{FileRoot, McpServer, pipe};
+use byok_wire::v9::common::{AgentRef, BlobRef, ToolsetId};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
@@ -24,6 +26,7 @@ pub struct TaskAdmission {
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
     blobs: Blobs,
+    toolsets: Option<Toolsets>,
 }
 
 impl TaskAdmission {
@@ -40,7 +43,31 @@ impl TaskAdmission {
             env,
             host_approves,
             blobs,
+            toolsets: None,
         }
+    }
+
+    /// Say it to the Host too, with
+    /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets).
+    pub fn with_toolsets(mut self, toolsets: Toolsets) -> Self {
+        self.toolsets = Some(toolsets);
+        self
+    }
+
+    fn tools(
+        &self,
+        ids: &[ToolsetId],
+        task: &AttemptId,
+        agent: &AgentRef,
+    ) -> Result<Option<TaskTools>, Refusal> {
+        let Some(first) = ids.first() else {
+            return Ok(None);
+        };
+        let toolsets = self
+            .toolsets
+            .as_ref()
+            .ok_or_else(|| not_here(first.as_str()))?;
+        toolsets.of_task(ids, task, agent).map(Some)
     }
 
     /// Before the claim, so a task without its instruction is offered again, here or elsewhere.
@@ -83,21 +110,58 @@ impl fmt::Debug for TaskAdmission {
 
 #[async_trait]
 impl Admission for TaskAdmission {
-    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(HomeUse {
+            is_reader: assignment.is_reader,
+            resume: assignment.resume,
+        })
+    }
+
+    async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         let Assignment {
-            agent: _,
+            agent,
             instruction,
             resume,
             target,
             time_limit,
+            is_reader: _,
             coordinator,
             result,
+            toolsets,
         } = Assignment::read(content)?;
+        let tools = self.tools(&toolsets, &offer.attempt, &agent);
+        let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
         launch.read_only = coordinator;
+        if tools.is_some() || result.is_some() {
+            // Stands for the servers that the execution opens after the claim, so that an agent that
+            // takes none is refused here.
+            launch.mcp_servers.push(McpServer {
+                name: String::new(),
+                url: String::new(),
+            });
+        }
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
-        let chosen = chosen.await.map_err(Declined::Unable)?;
+        let mut chosen = chosen.await.map_err(Declined::Unable)?;
+        chosen.launch.mcp_servers.clear();
+        // A scope needs somebody who decides about the commands, because it does not hold for them.
+        if let Some(home) = &place.reads
+            && self.host_approves
+            && chosen.runtime.descriptor().file_scope
+        {
+            chosen.launch.file_scope = Some(vec![
+                FileRoot {
+                    path: home.clone(),
+                    writable: false,
+                },
+                FileRoot {
+                    path: place.home.clone(),
+                    writable: true,
+                },
+            ]);
+        }
         let prompt = match instruction {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
@@ -109,6 +173,7 @@ impl Admission for TaskAdmission {
             host_approves: self.host_approves,
             time_limit,
             result,
+            tools,
         })
     }
 }

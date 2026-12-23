@@ -17,6 +17,8 @@ const CASES: &str = include_str!("ts/rule-cases.ndjson");
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
     reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -435,6 +437,7 @@ fn message(input: &Value, at: u64) -> Message {
     Message {
         id: text(&input["key"]).to_owned(),
         text: text(&input["request"]).to_owned(),
+        quoted: Vec::new(),
         images: images.map(Value::to_string).collect(),
         received_at: at,
     }
@@ -500,7 +503,13 @@ fn apply(decision: Decision) -> Applied {
             Row::QuestionEnd(end) => outcome.question_ends.push(end),
             Row::Card(card) => outcome.cards.push(card),
             Row::CardEnd(end) => outcome.card_ends.push(end),
-            Row::Bot(_) | Row::Slots(_) | Row::Rule(_) | Row::Reactions(_) | Row::Receipt(_) => {}
+            Row::Bot(_)
+            | Row::Slots(_)
+            | Row::Rule(_)
+            | Row::Reactions(_)
+            | Row::Routine(_)
+            | Row::OpenRoutines(_)
+            | Row::Receipt(_) => {}
         }
     }
     outcome
@@ -1007,6 +1016,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             message: Message {
                 id: id.to_owned(),
                 text: text(&turn["request"]).to_owned(),
+                quoted: Vec::new(),
                 images: Vec::new(),
                 received_at: 0,
             },
@@ -2294,7 +2304,7 @@ fn handed(case: &Value, row: &Thread) -> (String, String) {
             "lastTurnOrdinal": 1 } } });
         let thread_id = to.id().clone();
         let deed = if turn["source"] == "forward" {
-            let message = json!({ "id": "by", "text": request, "images": [], "received_at": 0 });
+            let message = json!({ "id": "by", "text": request, "quoted": [], "images": [], "received_at": 0 });
             by.source = serde_json::from_value(json!({ "from": "owner", "sender": "owner",
                 "messages": [message] }))
             .unwrap();
@@ -2410,6 +2420,8 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     let reach = Reach {
         threads: &threads,
         reacted: &reacted,
+        routines: &[],
+        open_routines: None,
         active: number(&args["active"]) as usize,
         providers: &providers,
         limits: &limits,
@@ -2558,7 +2570,7 @@ fn who_said(row: &Value) -> Source {
     let source = match (text(&row["source"]), &row["forwardedFrom"]) {
         ("user", Value::Null) => {
             let messages = each(&row["messages"]).map(|message| {
-                json!({ "id": message["id"], "text": message["text"], "images": [],
+                json!({ "id": message["id"], "text": message["text"], "quoted": [], "images": [],
                     "received_at": 0 })
             });
             json!({ "from": "owner", "sender": "owner", "messages": messages.collect::<Value>() })

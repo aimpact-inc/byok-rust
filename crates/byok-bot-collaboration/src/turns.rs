@@ -15,9 +15,10 @@ pub use acts::Approved;
 pub use ear::{Answer, Profile};
 
 use crate::content::{self, Account, Model, name};
+use crate::routine;
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Reply, Said as Quoted, Scope, Setup, Source, Step, Thread, Title, Turn,
+    Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
 use crate::store::rows::{Record as _, change};
 use crate::store::{
@@ -352,6 +353,14 @@ impl Turns {
         }
         if let Intent::Forward { what, .. } = &mut call.intent {
             *what = self.passed_on(tenant, by, what).await?;
+        }
+        if let Intent::CloseThread {
+            thread,
+            routine_active,
+        } = &mut call.intent
+        {
+            // A routine that has ended never goes on, so nothing has to be checked at the commit.
+            *routine_active = routine::is_active(self.runs.store(), tenant, thread).await?;
         }
         self.bots.execute(tenant, &call, now).await
     }
@@ -845,7 +854,11 @@ impl Turns {
             self.bots.execute(tenant, &call, now).await?;
             Ok(Waits::No)
         };
-        let Some(request) = context.request.clone().filter(|_| !has_images(&turn)) else {
+        let Some(request) = context
+            .request
+            .clone()
+            .filter(|_| turn.images().next().is_none())
+        else {
             let reason = "this version of the Host cannot give this request to an agent";
             return block(reason.into(), Vec::new()).await;
         };
@@ -1013,20 +1026,6 @@ fn run_error(error: RunError) -> Error {
 
 fn new_turn(ends: &str) -> Result<TurnId, StoreError> {
     TurnId::new(name(ends, "end", 0)).map_err(backend)
-}
-
-fn has_images(turn: &Turn) -> bool {
-    match &turn.source {
-        Source::Owner { messages, .. } => messages.iter().any(|it| !it.images.is_empty()),
-        Source::Forward { quote, .. } => match &quote.said {
-            Quoted::Message { message } => !message.images.is_empty(),
-            Quoted::Reply { .. } => false,
-        },
-        Source::Event { .. }
-        | Source::Bot { .. }
-        | Source::Answer { .. }
-        | Source::Action { .. } => false,
-    }
 }
 
 /// Whose word counts for a command.

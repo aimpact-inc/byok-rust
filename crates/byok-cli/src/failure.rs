@@ -17,6 +17,7 @@ pub(crate) enum Exit {
     NotPaired = 3,
     Refused = 4,
     Undecided = 5,
+    Restart = 6,
 }
 
 pub(crate) const EXIT_CODES: &str = "\
@@ -26,7 +27,8 @@ Exit codes:
   2  Wrong arguments
   3  This device is not paired
   4  The Host refused the pairing code or revoked this device
-  5  Not decided, so the same command may work later";
+  5  Not decided, so the same command may work later
+  6  `byok run` lost track of an agent and stopped. Start it again";
 
 impl From<Exit> for ExitCode {
     fn from(exit: Exit) -> Self {
@@ -93,6 +95,8 @@ impl From<HomeError> for Failure {
             HomeError::Collision
             | HomeError::InvalidAgent
             | HomeError::Unsupported(_)
+            | HomeError::InvalidRun
+            | HomeError::NoSession
             | HomeError::Io(_) => Self::new(Exit::Failed, format!("the device root: {error}")),
         }
     }

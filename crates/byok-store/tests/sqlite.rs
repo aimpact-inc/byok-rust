@@ -157,6 +157,14 @@ async fn a_reader_misses_no_message_of_concurrent_writers() {
 }
 
 #[tokio::test]
+async fn who_listens_to_a_tenant_hears_of_each_change() {
+    let dir = TempDir::new().unwrap();
+    // Another store of the same file is not told.
+    let store = open(&dir);
+    contract::actions::told_changes(async || store.clone()).await;
+}
+
+#[tokio::test]
 async fn a_row_is_told_in_its_commit() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);

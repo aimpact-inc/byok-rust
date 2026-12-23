@@ -1,4 +1,4 @@
-use crate::blobs::{BlobError, BlobId, BlobStore, Checked, Limits, Stage, Unchecked};
+use crate::blobs::{BlobError, BlobId, BlobStore, Checked, Limits, Stage, Unchecked, Version};
 use async_trait::async_trait;
 use byok_kernel::TenantId;
 use std::collections::HashMap;
@@ -45,6 +45,8 @@ struct Room {
 #[derive(Debug, Default)]
 struct Share {
     stored: Option<u64>,
+    /// Of the stored file, as long as this process lives.
+    version: u64,
     /// The largest size that a running upload declared.
     declared: u64,
     uploads: u32,
@@ -57,7 +59,7 @@ impl Share {
 }
 
 impl Room {
-    fn count(&mut self, tenant: &Path) -> io::Result<()> {
+    fn count(&mut self, tenant: &Path, next: &AtomicU64) -> io::Result<()> {
         let mut blobs = HashMap::new();
         let mut used = 0;
         for entry in fs::read_dir(tenant)? {
@@ -68,6 +70,7 @@ impl Room {
             let size = entry.metadata()?.len();
             let share = Share {
                 stored: Some(size),
+                version: next.fetch_add(1, Ordering::Relaxed),
                 ..Share::default()
             };
             blobs.insert(id, share);
@@ -94,22 +97,26 @@ impl Room {
         Ok(())
     }
 
-    /// `stored` is the size of the blob if the upload was committed.
-    fn end(&mut self, id: BlobId, stored: Option<u64>) {
+    fn change(&mut self, id: BlobId, change: impl FnOnce(&mut Share)) {
         let Some(share) = self.blobs.get_mut(&id) else {
             return;
         };
         let before = share.size();
-        share.stored = stored.or(share.stored);
-        share.uploads -= 1;
-        if share.uploads == 0 {
-            share.declared = 0;
-        }
+        change(share);
         self.used = self.used - before + share.size();
-        self.uploads -= 1;
         if share.uploads == 0 && share.stored.is_none() {
             self.blobs.remove(&id);
         }
+    }
+
+    fn end(&mut self, id: BlobId) {
+        self.uploads -= 1;
+        self.change(id, |share| {
+            share.uploads -= 1;
+            if share.uploads == 0 {
+                share.declared = 0;
+            }
+        });
     }
 }
 
@@ -210,21 +217,41 @@ impl Files {
         self.tenant(tenant).join(id.hex())
     }
 
+    fn room(&self, tenant: &Path) -> io::Result<Arc<Mutex<Room>>> {
+        let mut rooms = lock(&self.rooms);
+        let room = rooms.entry(tenant.to_owned()).or_default().clone();
+        drop(rooms);
+        // Other tenants do not wait for the count of this one.
+        let mut counted = lock(&room);
+        if !counted.counted {
+            fs::create_dir_all(tenant)?;
+            sync_names(&self.root.join(TENANTS))?;
+            counted.count(tenant, &self.next)?;
+        }
+        drop(counted);
+        Ok(room)
+    }
+
+    fn remove(&self, tenant: &Path, id: BlobId, version: Version) -> Result<(), BlobError> {
+        let room = self.room(tenant)?;
+        // A commit takes this lock for its new name, so the file is the one of this version.
+        let mut room = lock(&room);
+        let share = room.blobs.get(&id);
+        if share.is_none_or(|share| share.stored.is_none() || share.version != version.0) {
+            return Ok(());
+        }
+        found(fs::remove_file(tenant.join(id.hex())))?;
+        room.change(id, |share| share.stored = None);
+        drop(room);
+        Ok(sync_names(tenant)?)
+    }
+
     fn stage(self: Arc<Self>, tenant: PathBuf, id: BlobId, size: u64) -> Result<Staged, BlobError> {
         if size > self.limits.blob {
             return Err(BlobError::TooLarge(self.limits.blob));
         }
-        let room = lock(&self.rooms).entry(tenant.clone()).or_default().clone();
-        {
-            // Other tenants do not wait for the count of this one.
-            let mut room = lock(&room);
-            if !room.counted {
-                fs::create_dir_all(&tenant)?;
-                sync_names(&self.root.join(TENANTS))?;
-                room.count(&tenant)?;
-            }
-            room.begin(id, size, &self.limits)?;
-        }
+        let room = self.room(&tenant)?;
+        lock(&room).begin(id, size, &self.limits)?;
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         // From here on, dropping it gives the room back.
         let mut staged = Staged {
@@ -233,9 +260,8 @@ impl Files {
             id,
             size,
             room,
-            stored: false,
             file: None,
-            _files: self,
+            files: self,
         };
         let mut options = OpenOptions::new();
         staged.file = Some(options.write(true).create_new(true).open(&staged.path)?);
@@ -249,12 +275,10 @@ struct Staged {
     id: BlobId,
     size: u64,
     room: Arc<Mutex<Room>>,
-    /// The file has its name.
-    stored: bool,
     /// Missing while a write runs, so that a cancelled one ends the upload.
     file: Option<File>,
     /// Keeps the directory locked.
-    _files: Arc<Files>,
+    files: Arc<Files>,
 }
 
 impl Staged {
@@ -267,8 +291,13 @@ impl Staged {
         let file = self.file()?;
         file.sync_all()?;
         drop(file);
+        let mut room = lock(&self.room);
         fs::rename(&self.path, self.tenant.join(self.id.hex()))?;
-        self.stored = true;
+        room.change(self.id, |share| {
+            share.stored = Some(self.size);
+            share.version = self.files.next.fetch_add(1, Ordering::Relaxed);
+        });
+        drop(room);
         Ok(sync_names(&self.tenant)?)
     }
 }
@@ -279,8 +308,7 @@ impl Drop for Staged {
         self.file = None;
         // After a commit the name is gone. After a failure the next start removes it.
         let _ = fs::remove_file(&self.path);
-        let stored = self.stored.then_some(self.size);
-        lock(&self.room).end(self.id, stored);
+        lock(&self.room).end(self.id);
     }
 }
 
@@ -313,6 +341,29 @@ impl BlobStore for FileBlobs {
         let tenant = files.tenant(tenant);
         let staged = blocking(move || files.stage(tenant, id, size)).await?;
         Ok(Box::new(staged))
+    }
+
+    async fn version(&self, tenant: &TenantId, id: BlobId) -> Result<Option<Version>, BlobError> {
+        let files = self.0.clone();
+        let tenant = files.tenant(tenant);
+        let version = move || {
+            let room = files.room(&tenant)?;
+            let room = lock(&room);
+            let share = room.blobs.get(&id).filter(|share| share.stored.is_some());
+            Ok(share.map(|share| Version(share.version)))
+        };
+        blocking(version).await
+    }
+
+    async fn remove(
+        &self,
+        tenant: &TenantId,
+        id: BlobId,
+        version: Version,
+    ) -> Result<(), BlobError> {
+        let files = self.0.clone();
+        let tenant = files.tenant(tenant);
+        blocking(move || files.remove(&tenant, id, version)).await
     }
 
     async fn size(&self, tenant: &TenantId, id: BlobId) -> Result<Option<u64>, BlobError> {

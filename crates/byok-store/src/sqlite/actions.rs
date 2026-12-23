@@ -100,9 +100,13 @@ impl ActionStore for SqliteStore {
         change: ActionChange,
     ) -> Result<(), StoreError> {
         check_action(&change)?;
-        let tenant = tenant.clone();
+        let (tenant, news) = (tenant.clone(), self.news.clone());
         self.database
-            .run(move |connection| write(connection, tenant.as_str(), &change))
+            .run(move |connection| {
+                write(connection, tenant.as_str(), &change)?;
+                news.tell_tenant(&tenant);
+                Ok(())
+            })
             .await
     }
 

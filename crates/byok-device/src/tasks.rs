@@ -9,6 +9,7 @@
 //! | From the Host | Answer |
 //! | --- | --- |
 //! | An offer that asks for something else than [`Assignment`] has | `task.decline` with a code, never retryable |
+//! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, because the reason would have to be sealed |
 //! | Every other sealed offer | `sealed_key_unavailable` |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
@@ -41,9 +42,8 @@ use crate::executions::{
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
 use byok_runtime::{Descriptor, FailureClass, ToolCall};
@@ -60,8 +60,9 @@ use byok_wire::v9::lifecycle::{
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure,
+    TokenCount,
 };
 use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
 use offer::Stored;
@@ -103,9 +104,10 @@ const MOST_SUMMARY_BYTES: usize = 4096;
 pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         steer: Some(runtime.steer),
-        // This device refuses an offer with images, and one with tools of the Host.
+        // This device refuses an offer with images.
         images: Some(false),
-        mcp_toolsets: Some(false),
+        // Which ones there are is in the hello.
+        mcp_toolsets: Some(runtime.mcp_servers),
         resume: Some(runtime.resume),
         approval_interactive: Some(runtime.tool_gate && host_approves),
         skills: None,
@@ -181,7 +183,12 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let terms = stored.offer.terms();
+        let mut evidence = evidence(Some(terms.agent_ref.clone()));
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
             Payload::from(Fail::Plain(PlainFail {
@@ -196,7 +203,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -233,7 +240,7 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => cancelled(executor, usage, evidence).into(),
         }
     }
 
@@ -396,7 +403,7 @@ fn protect(
     payload: Payload,
 ) -> Result<Payload, Unsealable> {
     let is_closed = match report {
-        Report::Completed { .. } => false,
+        Report::Completed => false,
         Report::Failed { reason, .. } => reason == SEALED_KEY_UNAVAILABLE,
         Report::Declined { reason, .. } => closed_decline(reason).is_some(),
         // They have no reason of their own.
@@ -490,13 +497,13 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 fn cancelled(
     executor: Option<ClaimedExecutor>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
         reason: None,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
 }
 
@@ -571,7 +578,7 @@ fn bare(refused: Payload) -> Option<Payload> {
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, evidence).into())
     } else {
         None
     }
@@ -833,8 +840,7 @@ impl Tasks {
         };
         let task = attempt.as_str();
         if executor.is_some() {
-            self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+            self.outbox.post(task, cancelled(None, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"
