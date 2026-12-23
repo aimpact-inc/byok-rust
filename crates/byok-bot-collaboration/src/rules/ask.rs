@@ -5,7 +5,7 @@ use super::card::Step;
 use super::thread::New;
 use super::{
     Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
-    Row, Rule, Source, Thread, Turn,
+    Row, Rule, Source, Target, Thread, Turn,
 };
 use crate::{CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -53,16 +53,17 @@ pub enum NewAsk {
     /// The Bot wants to do something outside.
     Action {
         id: CardId,
-        /// Of the action with its kind, summary and draft, as the owner's device computes it from
-        /// what it shows.
+        /// Of the action with its kind, account, summary and draft, as the owner's device computes
+        /// it from what it shows.
         digest: String,
         action: Action,
     },
-    /// The Bot asks the owner to allow an action for good.
+    /// The Bot asks the owner to allow an action on an account for good.
     Rule {
         id: CardId,
         digest: String,
         kind: Kind,
+        target: Target,
         reason: String,
     },
 }
@@ -88,7 +89,10 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WhyNot {
+    /// The owner stopped the Bot before the turn ended.
     BotStopped,
+    /// The owner stopped the turn, which was done before the stop reached the device.
+    TurnStopped,
     ThreadClosed,
     /// The main thread directs the others. It does not act itself and nobody directs it.
     MainThread,
@@ -98,6 +102,8 @@ pub enum WhyNot {
     OnlyObserves,
     /// The Bot has no such thread.
     NoThread,
+    /// It is not a message of the owner that this turn can use.
+    NoMessage,
     /// The Bot cannot use this model now.
     NoProvider,
     /// The Bot has enough threads with open work.
@@ -178,6 +184,16 @@ impl Asking<'_> {
         (rows, refused)
     }
 
+    /// Why the owner does not want more work to follow from the running turn.
+    pub(super) fn stopped(&self, thread: &Thread) -> Option<WhyNot> {
+        let running = thread.running()?;
+        if self.bot.has_stopped_since(running.since) {
+            Some(WhyNot::BotStopped)
+        } else {
+            running.cancelling.then_some(WhyNot::TurnStopped)
+        }
+    }
+
     fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), WhyNot> {
         if self.bot.takes_work().is_err() {
             return Err(WhyNot::BotStopped);
@@ -236,9 +252,11 @@ impl Asking<'_> {
                 (ask, Row::Question(question))
             }
             NewAsk::Action { id, digest, action } => {
-                let covers = |rule: &&Rule| rule.covers(self.owner, self.bot.id(), &action.kind);
+                let covers = |rule: &&Rule| {
+                    rule.covers(self.owner, self.bot.id(), &action.kind, &action.target)
+                };
                 // An owner who stopped the turn wants to see what it still asks for.
-                let stopping = thread.running().is_some_and(|running| running.cancelling);
+                let stopping = self.stopped(thread).is_some();
                 let rule = self.rules.iter().find(covers).filter(|_| !stopping);
                 let step = Step::new(rule, now);
                 let row = Row::Card(card(id.clone(), digest, Proposal::Action(action)));
@@ -248,10 +266,16 @@ impl Asking<'_> {
                 id,
                 digest,
                 kind,
+                target,
                 reason,
             } => {
                 let step = Step::new(None, now);
-                let row = Row::Card(card(id.clone(), digest, Proposal::Rule { kind, reason }));
+                let proposal = Proposal::Rule {
+                    kind,
+                    target,
+                    reason,
+                };
+                let row = Row::Card(card(id.clone(), digest, proposal));
                 (Ask::Card { card: id, step }, row)
             }
         };

@@ -1,10 +1,13 @@
 //! The subset of JSON Schema that an offer may freeze for its result.
 
 mod admit;
+mod bot_turn;
+mod contract;
 
 use super::json::Json;
 use super::schema::{Result, Rule, Wire};
 pub use admit::Mismatch;
+pub use contract::{ResultContract, UnknownContract};
 use std::collections::HashSet;
 
 const MAX_BYTES: usize = 32_768;
