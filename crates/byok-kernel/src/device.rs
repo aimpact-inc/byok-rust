@@ -228,6 +228,8 @@ pub enum NotSteered {
     NotActive,
     /// The runtime takes no text of this length. Only the runtime knows that, so no rule says it.
     TooLong,
+    /// What the steer names is not what the coordinator says it is. No rule reads that either.
+    Invalid,
 }
 
 /// A message to the coordinator.

@@ -440,6 +440,7 @@ impl Scene {
             unreachable!()
         };
         let work = Work {
+            images: None,
             run: run_id(run),
             installation: self.installation.clone(),
             offer: *offer,

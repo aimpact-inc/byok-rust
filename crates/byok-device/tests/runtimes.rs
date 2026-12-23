@@ -16,8 +16,8 @@ use byok_runtime::{
 };
 use byok_wire::v9::Checked;
 use byok_wire::v9::common::{
-    HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
-    ReasoningEffort, ServiceTier, Uuid,
+    HarnessId, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
+    ProviderProfileRevision, ReasoningEffort, ServiceTier, Uuid,
 };
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, ModelId};
 use std::collections::BTreeMap;
@@ -103,6 +103,7 @@ fn built_in() -> Candidate {
         read_only: false,
         provider: true,
         provider_key: true,
+        images: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     };
     let lacks = None;
@@ -116,6 +117,8 @@ struct Device {
     providers: Arc<Providers>,
     profile: ProviderProfileBinding,
     keyless: ProviderProfileBinding,
+    /// Its model sees images.
+    seeing: ProviderProfileBinding,
     _directory: TempDir,
 }
 
@@ -125,15 +128,24 @@ impl Device {
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
-        let put = |name: &str, key| {
+        let put = |name: &str, key, capabilities| {
             let name = ProviderProfileRef::new(name).unwrap();
-            let capabilities = Capabilities::new(Vec::new()).unwrap();
+            let capabilities = Capabilities::new(capabilities).unwrap();
             let profile = providers.put(&name, provider(), &capabilities, key);
             profile.unwrap().binding
         };
         Self {
-            profile: put("main", KeyChange::Set(ProviderKey::new(MARKER.into()))),
-            keyless: put("keyless", KeyChange::Missing),
+            profile: put(
+                "main",
+                KeyChange::Set(ProviderKey::new(MARKER.into())),
+                vec![],
+            ),
+            keyless: put("keyless", KeyChange::Missing, vec![]),
+            seeing: put(
+                "seeing",
+                KeyChange::NotNeeded,
+                vec![ProviderModelCapability::ImageInput],
+            ),
             providers: Arc::new(providers),
             _directory: directory,
         }
@@ -304,6 +316,37 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
             lasting(code),
             "{what}"
         );
+    }
+}
+
+/// A session keeps it, so it does not depend on the offer.
+#[tokio::test]
+async fn a_launch_says_whether_the_model_sees_images() {
+    let device = Device::new();
+    let runtimes = device.runtimes(vec![cli("cli", None), built_in()]);
+    let profile = |provider_profile: &ProviderProfileBinding| HarnessSelection::ByokProfile {
+        provider_profile: provider_profile.clone(),
+        model_id: None,
+    };
+    for (id, selection, sees) in [
+        ("cli", HarnessSelection::DeviceDefault {}, false),
+        ("built-in", profile(&device.profile), false),
+        ("built-in", profile(&device.seeing), true),
+    ] {
+        let target = Checked::new(of(id, selection)).unwrap();
+        let target = ExecutionTarget::Harness(target);
+        let plain = runtimes.choose(&target, launch(), false).await;
+        assert_eq!(plain.unwrap().launch.images, sees);
+        let images = Launch {
+            images: true,
+            ..launch()
+        };
+        let with_images = runtimes.choose(&target, images, false).await;
+        if sees {
+            assert!(with_images.unwrap().launch.images);
+        } else {
+            assert_eq!(why(with_images), lasting("bad_request"));
+        }
     }
 }
 

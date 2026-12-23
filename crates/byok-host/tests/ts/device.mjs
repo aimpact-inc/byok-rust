@@ -2,8 +2,9 @@
 // is below one folder, its credential is a file there, and it may start no process but the scripts of
 // its own package: so it reaches neither a keychain nor the CLI of a real agent.
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as pause } from 'node:timers/promises';
 
@@ -28,6 +29,9 @@ setLoginShellSnapshotSource(async () => snapshot);
 const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 
 const step = () => pause(400);
+
+/** What an agent finds when it opens the images. */
+const seen = (images = []) => images.map(({ path }) => ` ${readFileSync(path, 'utf8')}${extname(path)}`).join('');
 
 /** Gives the documents to `submit_result`, and tells which of them it took. */
 async function submit({ command, args }, documents) {
@@ -54,14 +58,14 @@ async function submit({ command, args }, documents) {
 }
 
 /** What the agent of `byok-worker/tests/cloud/agent.rs` does for an instruction with a word in brackets. */
-async function* play(instruction, words, servers) {
+async function* play(instruction, words, servers, images) {
   if (instruction.includes('[submit]')) {
     const [server] = Object.values(servers);
     const taken = await submit(server, [{ answer: 1 }, { answer: 'yes' }]);
     yield { type: 'progress', text: `Taken: ${taken.join(', ')}` };
     await step();
   } else if (instruction.includes('[wait]')) {
-    yield { type: 'progress', text: 'Working.' };
+    yield { type: 'progress', text: `Working.${seen(images)}` };
     const steered = await words;
     if (steered === undefined) return;
     yield { type: 'progress', text: `Steered: ${steered}` };
@@ -112,7 +116,7 @@ const agent = fakeRuntimeAdapter('pi', {
   prepare: async () => ({
     kind: 'prepared',
     operation: {
-      start: async ({ instruction, manifest, mcpServers }) => {
+      start: async ({ instruction, manifest, mcpServers, images }) => {
         let tell;
         const words = new Promise((resolve) => {
           tell = resolve;
@@ -121,8 +125,9 @@ const agent = fakeRuntimeAdapter('pi', {
         const isPlay = /\[(wait|tool|long|count|submit)\]/u.test(instruction);
         return {
           sessionRef: 'session-1',
-          events: isPlay ? play(instruction, words, mcpServers ?? manifest.mcpServers) : show(instruction, cwd),
-          steer: async (text) => tell(text),
+          events: isPlay ? play(instruction, words, mcpServers ?? manifest.mcpServers, images) : show(instruction, cwd),
+          capabilities: { images: true },
+          steer: async (text, options) => tell(text + seen(options?.images)),
           followUp: async () => {},
           interrupt: async () => tell(),
           close: async () => tell(),

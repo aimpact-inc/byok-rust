@@ -12,7 +12,6 @@
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, because the reason would have to be sealed |
 //! | Every other sealed offer | `sealed_key_unavailable` |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
-//! | A steer with images | `steer_unsupported` |
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
 //! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
@@ -75,11 +74,12 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 5] = [
     "agent-home-contract",
     "agent-egress-policy",
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
+    "input-images",
 ];
 
 /// The reason of the report that takes the place of one that the Host refused for ever.
@@ -103,8 +103,8 @@ const MOST_SUMMARY_BYTES: usize = 4096;
 pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         steer: Some(runtime.steer),
-        // This device refuses an offer with images, and one with tools of the Host.
-        images: Some(false),
+        images: Some(runtime.images),
+        // This device refuses an offer with tools of the Host.
         mcp_toolsets: Some(false),
         resume: Some(runtime.resume),
         approval_interactive: Some(runtime.tool_gate && host_approves),
@@ -184,6 +184,10 @@ impl TaskOutbox {
         let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
+            // Before the first turn only the device can say why.
+            let code = refusal.and_then(|refusal| refusal.code.as_ref());
+            let invalid = code == Some(&DeclineCode::InvalidRequest);
+            let class = class.or(invalid.then_some(FailureClass::InvalidRequest));
             Payload::from(Fail::Plain(PlainFail {
                 recovery,
                 executor: executor.clone(),
@@ -378,6 +382,7 @@ impl Outbox for TaskOutbox {
                     NotSteered::Unsupported => SteerRefusalReason::SteerUnsupported,
                     NotSteered::NotActive => SteerRefusalReason::TaskNotActive,
                     NotSteered::TooLong => SteerRefusalReason::InputTooLarge,
+                    NotSteered::Invalid => invalid_steer(),
                 };
                 self.refuse_steer(task, &message, reason);
             }
@@ -458,6 +463,14 @@ fn failure(class: Option<FailureClass>) -> TaskFailure {
         Some(FailureClass::OutputSchema) => RuntimeFailure::OutputSchema,
         Some(FailureClass::Unknown) | None => RuntimeFailure::Unknown,
     })
+}
+
+/// The wire has it under no name of its own.
+fn invalid_steer() -> SteerRefusalReason {
+    let Ok(reason) = SteerRefusalReason::new("invalid_request") else {
+        unreachable!("the wire takes any word here")
+    };
+    reason
 }
 
 fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
@@ -647,20 +660,18 @@ impl Tasks {
             Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
             Payload::TaskSteer(steer) => {
                 let (attempt, message) = (attempt(), envelope.id().to_owned());
-                let (text, sealed) = match *steer {
-                    WireSteer::Plain(steer) if steer.images.is_some() => {
-                        let reason = SteerRefusalReason::SteerUnsupported;
-                        self.outbox.refuse_steer(attempt.as_str(), &message, reason);
-                        return Ok(());
+                let (text, images, sealed) = match *steer {
+                    WireSteer::Plain(steer) => {
+                        (steer.text.as_str().to_owned(), steer.images, false)
                     }
-                    WireSteer::Plain(steer) => (steer.text.as_str().to_owned(), false),
                     // Without the keys no task that seals its input runs, so nobody reads this text.
-                    WireSteer::Sealed(_) => (String::new(), true),
+                    WireSteer::Sealed(_) => (String::new(), None, true),
                 };
                 let steer = Steer {
                     message,
                     sealed,
                     text,
+                    images,
                 };
                 self.executions.steer(&attempt, steer).await
             }
@@ -786,8 +797,8 @@ impl Tasks {
             }
         } else if message_type == MessageType::TaskSteer {
             let id = json.as_ref().and_then(|json| string(json, "id"));
-            if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
-                self.outbox.refuse_steer(task, id, reason);
+            if let Some(id) = id {
+                self.outbox.refuse_steer(task, id, invalid_steer());
             }
         }
         Ok(())

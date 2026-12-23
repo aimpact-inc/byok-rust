@@ -13,7 +13,7 @@ use byok_wire::v9::http::{
     BlobDownloadUrlResponse, Body as _, CreateBlobRequest, CreateBlobResponse,
 };
 use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -47,36 +47,6 @@ impl Blobs {
         Self(session)
     }
 
-    /// The bytes that `blob` names, checked against its size and its digest. `most` bounds the
-    /// memory.
-    ///
-    /// The address in the reference itself is not used: it can be older than the message.
-    pub async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError> {
-        let size = usize::try_from(blob.size.get()).unwrap_or(usize::MAX);
-        if size > most {
-            return Err(BlobError::TooLong(most));
-        }
-        let path = format!("/byok/blobs/{}/url", segment(&blob.blob_id));
-        let answer = self.ask(&path, None, None).await?;
-        let address = BlobDownloadUrlResponse::decode(&answer);
-        let Ok(BlobDownloadUrlResponse { download_url }) = address else {
-            return Err(unavailable("the Host gave no address"));
-        };
-        let client = self.0.client();
-        let content = client.download(&download_url, DEADLINE, size).await;
-        let Answer { status, body, .. } = content.map_err(|error| match error {
-            HttpError::Answer(_) => BlobError::Mismatch,
-            HttpError::Network(_) | HttpError::ServerUrl(_) => {
-                BlobError::Unavailable(error.to_string())
-            }
-        })?;
-        check(status)?;
-        if body.len() != size || digest(&body) != blob.content_hash.as_str() {
-            return Err(BlobError::Mismatch);
-        }
-        Ok(body)
-    }
-
     /// Asks the Host in the name of this device. The answer is a success.
     async fn ask(
         &self,
@@ -100,6 +70,45 @@ impl Blobs {
         })?;
         check(answer.status)?;
         Ok(answer.body)
+    }
+}
+
+/// Where the contents are that the Host only names.
+#[async_trait]
+pub trait Download: fmt::Debug + Send + Sync {
+    /// The bytes that `blob` names, checked against its size and its digest. `most` bounds the
+    /// memory.
+    ///
+    /// The address in the reference itself is not used: it can be older than the message.
+    async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError>;
+}
+
+#[async_trait]
+impl Download for Blobs {
+    async fn fetch(&self, blob: &BlobRef, most: usize) -> Result<Vec<u8>, BlobError> {
+        let size = usize::try_from(blob.size.get()).unwrap_or(usize::MAX);
+        if size > most {
+            return Err(BlobError::TooLong(most));
+        }
+        let path = format!("/byok/blobs/{}/url", segment(&blob.blob_id));
+        let answer = self.ask(&path, None, None).await?;
+        let address = BlobDownloadUrlResponse::decode(&answer);
+        let Ok(BlobDownloadUrlResponse { download_url }) = address else {
+            return Err(unavailable("the Host gave no address"));
+        };
+        let client = self.0.client();
+        let content = client.download(&download_url, DEADLINE, size).await;
+        let Answer { status, body, .. } = content.map_err(|error| match error {
+            HttpError::Answer(_) => BlobError::Mismatch,
+            HttpError::Network(_) | HttpError::ServerUrl(_) => {
+                BlobError::Unavailable(error.to_string())
+            }
+        })?;
+        check(status)?;
+        if body.len() != size || digest(&body) != blob.content_hash.as_str() {
+            return Err(BlobError::Mismatch);
+        }
+        Ok(body)
     }
 }
 

@@ -1,7 +1,8 @@
 //! Joins what an offer asks for with what this device can run.
 
-use crate::blobs::{BlobError, Blobs};
+use crate::blobs::{BlobError, Blobs, Download as _};
 use crate::executions::{Declined, Refusal, Work};
+use crate::images::Images;
 use crate::runtimes::Runtimes;
 use crate::tasks::Assignment;
 use crate::workspaces::{Admission, Place};
@@ -14,6 +15,7 @@ use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::Arc;
 
 /// A worker takes no longer prompt.
 const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
@@ -91,11 +93,13 @@ impl Admission for TaskAdmission {
             target,
             time_limit,
             coordinator,
+            images,
             result,
         } = Assignment::read(content)?;
         let mut launch = place.launch(self.env.clone());
         launch.resume = resume;
         launch.read_only = coordinator;
+        launch.images = images.is_some();
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let chosen = chosen.await.map_err(Declined::Unable)?;
         let prompt = match instruction {
@@ -104,10 +108,14 @@ impl Admission for TaskAdmission {
         };
         Ok(Work {
             runtime: chosen.runtime,
-            launch: chosen.launch,
             prompt,
             host_approves: self.host_approves,
             time_limit,
+            images: chosen
+                .launch
+                .images
+                .then(|| Images::new(images, Arc::new(self.blobs.clone()), place.scratch.clone())),
+            launch: chosen.launch,
             result,
         })
     }

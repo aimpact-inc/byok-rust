@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod home;
 pub mod http;
 pub mod identity;
+pub mod images;
 pub mod mailbox;
 pub mod providers;
 pub mod restart;

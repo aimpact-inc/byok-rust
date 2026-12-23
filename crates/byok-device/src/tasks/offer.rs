@@ -3,7 +3,7 @@
 use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
@@ -27,6 +27,8 @@ pub struct Assignment {
     pub time_limit: Option<Duration>,
     /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
     pub coordinator: bool,
+    /// For [`Images::of_prompt`](crate::images::Images::of_prompt).
+    pub images: Option<InputImages>,
     /// For [`Work::result`](crate::executions::Work::result).
     pub result: Option<ResultContract>,
 }
@@ -131,7 +133,6 @@ impl Assignment {
             }
         };
         for (is_asked, what) in [
-            (images.is_some(), "input images"),
             (home_access.is_some(), "readers of an agent home"),
             (required_toolsets.is_some(), "toolsets"),
             (required_skills.is_some(), "skills"),
@@ -157,6 +158,7 @@ impl Assignment {
             target,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             coordinator: coordinator.is_some(),
+            images,
             result,
         })
     }

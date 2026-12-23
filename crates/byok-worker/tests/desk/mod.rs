@@ -99,6 +99,7 @@ impl Admission for Admit {
         }
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
+            images: None,
             runtime: Arc::new(runtimes.remove(0)),
             launch,
             prompt: prompt.into(),

@@ -78,12 +78,13 @@ struct Place {
 /// Says what the Host got from the device.
 type Scene = fn(&mut Host, Device) -> Value;
 
-const SCENES: [(&str, Scene); 9] = [
+const SCENES: [(&str, Scene); 10] = [
     ("works, renews its access and is revoked", works),
     ("shows a tool", shows_a_tool),
     ("returns a document", returns_a_document),
     ("sends a long output", sends_a_long_output),
     ("takes an instruction from a blob", takes_a_blob),
+    ("sees images", sees_images),
     ("is cancelled", is_cancelled),
     ("is steered", is_steered),
     ("loses the connection", loses_the_connection),
@@ -464,6 +465,29 @@ fn takes_a_blob(host: &mut Host, device: Device) -> Value {
     let task = host.submit(&device, "blob", json!({ "blobRef": blob }));
     host.until(&device, &task, "task.complete");
     host.read(&device, &task)
+}
+
+fn sees_images(host: &mut Host, device: Device) -> Value {
+    let mut image = |name: &str| {
+        let content = format!("{name} of {}", device.id);
+        let blob = host.ask(json!(["put", content, "image/png"]));
+        json!([{ "blob": blob, "mediaType": "image/png" }])
+    };
+    let (first, second) = (image("first"), image("second"));
+    let task = format!("{}-images", device.id);
+    host.ask(json!([
+        "submit", device.id, task, "agent", "[wait]", null, first
+    ]));
+    host.until(&device, &task, "task.progress");
+    host.ask(json!(["steer", task, "And this.", second]));
+    host.until(&device, &task, "task.complete");
+    let read = host.read(&device, &task);
+    let text = read.to_string();
+    assert!(
+        text.contains("first of ") && text.contains("second of "),
+        "{text}"
+    );
+    read
 }
 
 fn is_cancelled(host: &mut Host, device: Device) -> Value {
