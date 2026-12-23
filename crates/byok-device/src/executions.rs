@@ -274,9 +274,9 @@ pub struct Unacknowledged;
 /// The executions of one installation. The methods take what the coordinator says.
 ///
 /// [`Self::offer`], [`Self::cancel`], [`Self::steer`], [`Self::host_decided`] and
-/// [`Self::message_decided`] put the message into the queue of its execution when they are polled for the first time, before they wait for
-/// anything. So the messages keep the order of these first polls, and a call that is dropped after
-/// its first poll still takes effect.
+/// [`Self::message_decided`] put the message into the queue of its execution when they are polled for
+/// the first time, before they wait for anything. So the messages keep the order of these first
+/// polls, and a call that is dropped after its first poll still takes effect.
 #[derive(Clone)]
 pub struct Executions(Arc<Shared>);
 
@@ -704,8 +704,8 @@ struct Worker {
     right: Option<TaskRight>,
     /// The report is fixed, so nothing more has to start.
     ended: watch::Sender<bool>,
-    /// Whether the Host accepted what the agent said, once it has decided.
-    decided: watch::Sender<Option<bool>>,
+    /// The Host accepted what the agent said.
+    accepted: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
     steers: mpsc::UnboundedSender<Waiting>,
 }
@@ -713,7 +713,7 @@ struct Worker {
 /// The other ends of a [`Worker`].
 struct Reins {
     ended: watch::Receiver<bool>,
-    decided: watch::Receiver<Option<bool>>,
+    accepted: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
 }
@@ -833,14 +833,14 @@ impl Task {
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
-                    let (decided, decision) = watch::channel(None);
+                    let (accepted, acceptance) = watch::channel(false);
                     let tools_of = tools.clone();
                     if let Some(limit) = work.time_limit {
                         at.spawn(end_after(at.clone(), limit, end.clone()));
                     }
                     let reins = Reins {
                         ended: end,
-                        decided: decision,
+                        accepted: acceptance,
                         started: sender,
                         steers: queue,
                     };
@@ -849,7 +849,7 @@ impl Task {
                         tools,
                         right,
                         ended,
-                        decided,
+                        accepted,
                         started,
                         steers,
                     });
@@ -900,8 +900,11 @@ impl Task {
                     }
                 }
                 Effect::MessageDecided { accepted } => {
-                    if let Some(worker) = &self.worker {
-                        worker.decided.send_replace(Some(accepted));
+                    if !accepted {
+                        // Nobody will read what the agent does now.
+                        at.give(fail(MESSAGE_REFUSED, false));
+                    } else if let Some(worker) = &self.worker {
+                        worker.accepted.send_replace(true);
                     }
                 }
                 Effect::RefuseSteer(cause) => {
@@ -1046,7 +1049,7 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, reins: Reins) {
     let Reins {
         mut ended,
-        mut decided,
+        mut accepted,
         started,
         steers,
     } = reins;
@@ -1209,23 +1212,19 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         };
         let sent = message.or(&answer).await;
         if matches!(end, Some(TurnEnd::Completed)) {
-            let accepted = match sent {
+            match sent {
                 Ok(()) => tokio::select! {
-                    // The report is fixed, so nobody needs this end.
+                    () = until(&mut accepted) => {}
+                    // A refusal, among others. The report is fixed, so nobody needs this end.
                     () = until(&mut ended) => return,
-                    accepted = decided.wait_for(Option::is_some) => match accepted.as_deref() {
-                        Ok(Some(true)) => Ok(()),
-                        Ok(_) | Err(_) => Err(MESSAGE_REFUSED.to_owned()),
-                    },
                 },
-                Err(why) => Err(why),
-            };
-            if let Err(message) = accepted {
-                end = Some(TurnEnd::Failed {
-                    message,
-                    evidence: Evidence::Structured,
-                    class: FailureClass::Unknown,
-                });
+                Err(message) => {
+                    end = Some(TurnEnd::Failed {
+                        message,
+                        evidence: Evidence::Structured,
+                        class: FailureClass::Unknown,
+                    });
+                }
             }
         }
     }

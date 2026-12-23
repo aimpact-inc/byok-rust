@@ -1106,7 +1106,8 @@ async fn a_task_sends_the_message_that_its_offer_asks_for_before_it_ends() {
             MESSAGE_REFUSED,
         ),
         ("go", done(), 20, "Look. Done.", "held", "task.cancelled"),
-        // The message arrives while the agent works.
+        // The message arrives while the agent works, and a refusal ends its work.
+        ("send hi", vec![], 20, "hi", "refused", MESSAGE_REFUSED),
         ("send hi", vec![], 20, "hi", "accepted", "task.cancelled"),
         ("go", vec![end()], 20, "", "", "the agent wrote no message"),
         ("go", done(), 5, "", "", too_long),

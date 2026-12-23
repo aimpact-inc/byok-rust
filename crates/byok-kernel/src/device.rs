@@ -236,7 +236,8 @@ pub enum Effect {
     Steer,
     /// Tell the coordinator that the steer did not reach the runtime.
     RefuseSteer(NotSteered),
-    /// A turn that has ended waits for this before it completes or fails.
+    /// A turn that has ended waits for an acceptance before it completes. After a refusal the device
+    /// gives [`Input::Fail`].
     MessageDecided {
         accepted: bool,
     },
