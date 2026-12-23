@@ -7,12 +7,15 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Usage, Work, Workspaces,
+    Declined, Executions, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer,
+    Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::attempt::Report;
-use byok_kernel::device::{Decision, Execution, Input, Message, NotSteered, Offer, Runner, decide};
+use byok_kernel::device::{
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+};
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
@@ -20,6 +23,7 @@ use byok_runtime::{
     Runtime, Session, SessionRef, StillRunning, TurnEnd,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
+use byok_wire::v9::lifecycle::DeclineCode;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -75,6 +79,13 @@ struct Plan {
     refusal: Option<ControlError>,
     /// The session opens only when its execution has its report.
     slow_start: bool,
+    /// Admission finds that the sealed input does not open.
+    unopenable: Option<OpenFault>,
+    /// Admission declines with a code.
+    unable: bool,
+    time_limit: Option<Duration>,
+    /// Why each report that has to be sealed is not, the first one first.
+    unsealable: Vec<Unsealable>,
     /// The call that panics.
     panic: Option<&'static str>,
 }
@@ -95,6 +106,8 @@ struct Script {
     /// Must not return before the next message to the coordinator has been sent.
     unacknowledged: Mutex<Option<Call>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
+    /// What went out as [`Outgoing::Event`].
+    forwarded: Mutex<Vec<Event>>,
 }
 
 impl Script {
@@ -153,6 +166,17 @@ impl fmt::Debug for Seams {
 impl Workspaces for Seams {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         self.0.enter("admit");
+        if let Some(fault) = self.0.plan.unopenable {
+            return Err(Declined::Unopenable(fault));
+        }
+        if self.0.plan.unable {
+            return Err(Declined::Unable(Refusal {
+                code: Some(DeclineCode::OfferCapabilityMissing),
+                cause: None,
+                reason: "scripted".into(),
+                retryable: false,
+            }));
+        }
         Ok(Work {
             runtime: Arc::new(self.clone()),
             launch: Launch {
@@ -174,6 +198,7 @@ impl Workspaces for Seams {
             },
             prompt: prompt.into(),
             host_approves: false,
+            time_limit: self.0.plan.time_limit,
         })
     }
 
@@ -247,9 +272,26 @@ impl Control for Seams {
 }
 
 impl Outbox for Seams {
-    fn encode(&self, _execution: &Execution, turn: Option<&Turn>) -> String {
+    fn encode(
+        &self,
+        execution: &Execution,
+        offer: &str,
+        turn: Option<&Turn>,
+        refusal: Option<&Refusal>,
+    ) -> Result<String, Unsealable> {
         self.0.enter("encode");
-        format!("{turn:?}")
+        if !execution.offer().seals_output {
+            return Ok(match refusal.and_then(|refusal| refusal.code.as_ref()) {
+                Some(code) => code.as_str().into(),
+                None => format!("{turn:?}"),
+            });
+        }
+        let tries = self.0.count("encode");
+        self.0.note("encode");
+        match self.0.plan.unsealable.get(tries) {
+            Some(why) => Err(*why),
+            None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
+        }
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -269,7 +311,11 @@ impl Outbox for Seams {
                 Report::Declined { .. } => "declined",
             });
         }
-        self.0.outgoing.send(outgoing).unwrap();
+        if let Outgoing::Event(event) = outgoing {
+            self.0.forwarded.lock().unwrap().push(event);
+        } else {
+            self.0.outgoing.send(outgoing).unwrap();
+        }
     }
 }
 
@@ -307,6 +353,7 @@ impl Device {
             events: Mutex::default(),
             unacknowledged: Mutex::default(),
             outgoing: sender,
+            forwarded: Mutex::default(),
         });
         let seams = Arc::new(Seams(script.clone(), descriptor()));
         let executions = Executions::open(homes, Arc::new(journal), seams.clone(), seams).await;
@@ -345,8 +392,11 @@ impl Device {
 
     async fn next_with_report(&mut self) -> (Message, Option<String>) {
         match self.sent().await {
-            Outgoing::Execution { message, report } => (message, report),
-            outgoing @ (Outgoing::AskHost { .. }
+            Outgoing::Execution {
+                message, report, ..
+            } => (message, report),
+            outgoing @ (Outgoing::Event(_)
+            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }
             | Outgoing::RefuseSteer { .. }) => panic!("{outgoing:?}"),
         }
@@ -355,7 +405,8 @@ impl Device {
     async fn refused_steer(&mut self) -> (String, NotSteered) {
         match self.sent().await {
             Outgoing::RefuseSteer { message, cause } => (message, cause),
-            outgoing @ (Outgoing::Execution { .. }
+            outgoing @ (Outgoing::Event(_)
+            | Outgoing::Execution { .. }
             | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }) => panic!("{outgoing:?}"),
         }
@@ -518,11 +569,10 @@ async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
 #[tokio::test(start_paused = true)]
 async fn a_report_holds_the_session_and_what_its_turn_used() {
     let turn = |text: &str, usage, failure| {
-        let session = SessionRef("scripted".into());
-        let text = text.into();
         let turn = Turn {
-            session,
-            text,
+            session: SessionRef("scripted".into()),
+            text: text.into(),
+            reply: text.into(),
             usage,
             failure,
         };
@@ -563,6 +613,135 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
     assert_eq!(device.next_with_report().await.1, turn("", None, None));
     let mut device = Device::open(Some(running()), Plan::default()).await;
     assert_eq!(device.next_with_report().await.1, Some("None".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_reply_is_what_the_agent_says_after_its_last_tool() {
+    let mut device = Device::open(None, Plan::default()).await;
+    device.run().await;
+    let say = |delta: &str| Event::Text {
+        delta: delta.into(),
+    };
+    let events = [
+        say("I look. "),
+        Event::ToolStarted {
+            call: "1".into(),
+            name: "read".into(),
+            input: None,
+        },
+        Event::ToolEnded {
+            call: "1".into(),
+            failed: false,
+            output: None,
+        },
+        say("Found."),
+        Event::TurnEnded(TurnEnd::Completed),
+    ];
+    for event in &events {
+        device.script.event(event.clone()).await;
+    }
+    let (_, report) = device.next_with_report().await;
+    let report = report.unwrap();
+    assert!(report.contains(r#"text: "I look. Found.""#), "{report}");
+    assert!(report.contains(r#"reply: "Found.""#), "{report}");
+    assert_eq!(*device.script.forwarded.lock().unwrap(), events);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_execution_fails_at_its_time_limit() {
+    let plan = Plan {
+        time_limit: Some(Duration::from_secs(3)),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    device.run().await;
+    let begun = tokio::time::Instant::now();
+    let message = device.next().await;
+    assert_eq!(begun.elapsed().as_secs(), 3);
+    let Message::Settle { report, .. } = &message else {
+        panic!("{message:?}")
+    };
+    let expected = Report::Failed {
+        reason: "resource limit exceeded: maxDurationMs of 3000".into(),
+        retryable: false,
+    };
+    assert_eq!(report, &expected);
+}
+
+/// TypeScript settles with the same codes, see `sealed-payload-daemon.test.ts:671` and `:717`.
+#[tokio::test(start_paused = true)]
+async fn a_report_that_cannot_be_sealed_gives_way_to_one_that_says_nothing() {
+    use Unsealable::{Key, Report as NoForm, TooLong};
+    for (unsealable, reason, is_sealed) in [
+        (vec![NoForm], REPORT_UNSEALABLE, true),
+        (vec![TooLong], REPORT_TOO_LONG, true),
+        (vec![Key], "sealed_key_unavailable", false),
+        (vec![NoForm, Key], "sealed_key_unavailable", false),
+    ] {
+        let plan = Plan {
+            unsealable,
+            ..Plan::default()
+        };
+        let mut device = Device::open(None, plan).await;
+        let offer = Offer {
+            seals_output: true,
+            ..offer()
+        };
+        let offered = device.executions.offer(offer, "terms".into()).await;
+        offered.unwrap();
+        device.next().await;
+        device.executions.claim_accepted(&attempt());
+        device.next().await;
+        device.complete().await;
+        let (settle, bytes) = device.next_with_report().await;
+        let expected = Report::Failed {
+            reason: reason.into(),
+            retryable: false,
+        };
+        assert_eq!(bytes, Some(format!("terms: {expected:?}")));
+        let Message::Settle { report, sealed, .. } = settle else {
+            panic!("{settle:?}")
+        };
+        assert_eq!((report, sealed), (expected, is_sealed));
+        device.script.until("released").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_code_of_a_decline_reaches_its_report() {
+    let plan = Plan {
+        unable: true,
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offered = device.executions.offer(offer(), String::new()).await;
+    offered.unwrap();
+    let (_, report) = device.next_with_report().await;
+    assert_eq!(report, Some("offer_capability_missing".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_that_does_not_open_is_declined_with_a_code() {
+    let plan = Plan {
+        unopenable: Some(OpenFault::PolicyMismatch),
+        ..Plan::default()
+    };
+    let mut device = Device::open(None, plan).await;
+    let offer = Offer {
+        seals_input: true,
+        ..offer()
+    };
+    let offered = device.executions.offer(offer, String::new()).await;
+    offered.unwrap();
+    let declined = Message::Settle {
+        executor: None,
+        report: Report::Declined {
+            reason: "sealing_policy_mismatch".into(),
+            retryable: false,
+        },
+        sealed: false,
+    };
+    assert_eq!(device.next().await, declined);
 }
 
 #[tokio::test(start_paused = true)]

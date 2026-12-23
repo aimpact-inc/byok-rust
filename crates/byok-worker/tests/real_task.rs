@@ -2,10 +2,13 @@
 //! the worker program and an agent. The Host and the device talk in envelopes of wire v9, without
 //! HTTP.
 //!
+//! A device that is killed is a process of its own, with the same Host in it. The state of the Host is
+//! in a file.
+//!
 //! With the real Codex, whose absolute path is `BYOK_TEST_CODEX`:
 //!
 //! ```text
-//! cargo test --package byok-worker --test real_task -- --ignored
+//! cargo test --package byok-worker --test real_task -- --ignored --test-threads=1
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
@@ -17,42 +20,51 @@ mod register;
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Turn, Unacknowledged, Work};
+use byok_device::connection::Speaker;
+use byok_device::executions::{
+    self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work,
+};
 use byok_device::home::DeviceRoot;
-use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
+use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
 use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_host::runs::Runs;
-use byok_kernel::attempt::{self, Refusal, Report};
-use byok_kernel::device::{self, Execution, Message, Phase};
+use byok_kernel::attempt::{self, Refusal, Report, Settlement};
+use byok_kernel::device::{Execution, Offer, Phase};
 use byok_kernel::run::{self, Conclusion, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
-use byok_runtime::{Launch, Runtime};
-use byok_store::runs::RunError;
+use byok_runtime::{Launch, Runtime as _};
+use byok_store::runs::{RunError, RunStore};
 use byok_store::{
-    Applied, AttemptStore, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
+    Applied, AttemptStore, Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteStore,
 };
-use byok_wire::v9::common::{AgentRef, ClaimedExecutor, HarnessId};
+use byok_wire::v9::common::AgentRef;
 use byok_wire::v9::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
-use byok_wire::v9::lifecycle::{Cancel, Claim, Started};
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction, Offer};
-use byok_wire::v9::terminal::{AgentEvidence, Complete, PlainComplete};
+use byok_wire::v9::lifecycle::Cancel;
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection};
+use byok_wire::v9::terminal::{Complete, Fail};
 use byok_wire::v9::{Count, Envelope, Header, MessageType, Payload};
 use real::{CODEX, Rig};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use stage::{LONG, Stage};
+use stage::{LONG, PROMPTS, STAGE, Stage, note, notes};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::fs;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 const HOLD: Duration = Duration::from_secs(50);
 const AGENT: &str = "agent-1";
+/// The device stops for its killer when it has stored the end of a task.
+const STOPS: &str = "REAL_TASK_STOPS";
 
 fn tenant() -> TenantId {
     TenantId::new("tenant-1").unwrap()
@@ -62,8 +74,12 @@ fn installation() -> InstallationId {
     InstallationId::new("installation-1").unwrap()
 }
 
-fn run_id() -> RunId {
-    RunId::new("run-1").unwrap()
+fn run_id(id: &str) -> RunId {
+    RunId::new(id).unwrap()
+}
+
+fn only_attempt(run: &str) -> AttemptId {
+    AttemptId::new(format!("{run}.1")).unwrap()
 }
 
 fn frame(id: String, attempt: &AttemptId, seq: Option<u64>, payload: &Payload) -> String {
@@ -78,11 +94,25 @@ fn frame(id: String, attempt: &AttemptId, seq: Option<u64>, payload: &Payload) -
 }
 
 /// The one agent of the test, as the device finds it.
+#[derive(Clone, Serialize, Deserialize)]
 struct Agent {
-    runtime: &'static str,
+    runtime: String,
     worker: PathBuf,
     executable: Option<PathBuf>,
-    env: BTreeMap<OsString, OsString>,
+    env: BTreeMap<String, String>,
+}
+
+impl Agent {
+    fn new(runtime: &str, worker: PathBuf, launch: Launch) -> Self {
+        let text = |text: std::ffi::OsString| text.into_string().unwrap();
+        let env = launch.env.into_iter();
+        Self {
+            runtime: runtime.into(),
+            worker,
+            executable: launch.executable,
+            env: env.map(|(name, value)| (text(name), text(value))).collect(),
+        }
+    }
 }
 
 // --- The Host -----------------------------------------------------------------------------------
@@ -92,6 +122,8 @@ struct Host {
     runs: Runs,
     /// The payloads of the results, by their digests.
     results: Mutex<BTreeMap<Digest, String>>,
+    /// Every report, as it came.
+    reports: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -101,10 +133,11 @@ impl Host {
             runs: Runs::new(Arc::new(store.clone())),
             store,
             results: Mutex::default(),
+            reports: Mutex::default(),
         }
     }
 
-    async fn submit(&self, runtime: &str, prompt: &str) {
+    async fn submit(&self, run: &str, runtime: &str, prompt: &str) {
         register::register(&self.store, &tenant(), &installation()).await;
         let offer = json!({
             "instruction": prompt,
@@ -135,7 +168,7 @@ impl Host {
             },
         });
         let submission = Submission {
-            id: run_id(),
+            id: run_id(run),
             installation: installation(),
             agent: AgentId::new(AGENT).unwrap(),
             home: Home::Writer,
@@ -175,13 +208,35 @@ impl Host {
         mail
     }
 
+    /// The id of the message that offers the attempt, and whom it names.
+    async fn offer(&self, attempt: &AttemptId) -> (String, AgentRef) {
+        let offers = self.mail(0).await.into_iter();
+        let mut offers = offers.map(|(_, text)| Envelope::decode(&text).unwrap());
+        let of_attempt = |offer: &Envelope| offer.task_id() == Some(attempt.as_str());
+        let envelope = offers.find(of_attempt).unwrap();
+        let Payload::TaskOffer(offer) = envelope.typed().unwrap() else {
+            panic!("{envelope:?}")
+        };
+        (envelope.id().into(), offer.terms().agent_ref.clone())
+    }
+
     async fn receive(&self, text: &str) -> &'static str {
         let envelope = Envelope::decode(text).unwrap();
         let attempt = AttemptId::new(envelope.task_id().unwrap()).unwrap();
         let by = installation();
-        let command = match envelope.typed().unwrap() {
+        let payload = envelope.typed().unwrap();
+        if matches!(payload, Payload::TaskProgress(_)) {
+            // As the Host does it today.
+            return r#""outcome":"rejected","reason":"type_unsupported""#;
+        }
+        if !matches!(payload, Payload::TaskClaim(_) | Payload::TaskStarted(_)) {
+            self.reports.lock().unwrap().push(text.into());
+        }
+        let command = match payload {
             Payload::TaskClaim(claim) => {
                 assert_eq!(claim.device_id, by.as_str());
+                let (_, agent) = self.offer(&attempt).await;
+                assert_eq!(claim.agent_ref, Some(agent));
                 attempt::Command::Claim {
                     by,
                     executor: Executor::new(claim.executor.id.as_str()).unwrap(),
@@ -204,6 +259,22 @@ impl Host {
                     report: Report::Completed { result },
                 }
             }
+            Payload::TaskFail(fail) => {
+                let Fail::Plain(fail) = *fail else {
+                    panic!("nothing is sealed")
+                };
+                let recovery = fail.recovery.as_ref();
+                let recovery = recovery.unwrap_or_else(|| panic!("{fail:?}"));
+                let (id, agent) = self.offer(&attempt).await;
+                assert_eq!(recovery.offer_id.as_str(), id);
+                assert_eq!(fail.evidence.agent_ref, Some(agent));
+                let executor = fail.executor.unwrap();
+                attempt::Command::Settle {
+                    by,
+                    executor: Some(Executor::new(executor.id.as_str()).unwrap()),
+                    report: Report::Interrupted,
+                }
+            }
             other => panic!("{other:?}"),
         };
         match self.runs.report(&tenant(), &attempt, command, 0).await {
@@ -216,9 +287,40 @@ impl Host {
         }
     }
 
-    async fn phase(&self) -> run::Phase {
-        let run = self.runs.get(&tenant(), &run_id()).await.unwrap().unwrap();
-        run.phase().clone()
+    async fn phase(&self, run: &str) -> run::Phase {
+        let run = self.runs.get(&tenant(), &run_id(run)).await;
+        run.unwrap().unwrap().phase().clone()
+    }
+
+    async fn attempt(&self, run: &str) -> attempt::Phase {
+        let attempt = self.store.load(&tenant(), &only_attempt(run)).await;
+        attempt.unwrap().unwrap().value.phase().clone()
+    }
+
+    async fn has_open_run(&self) -> bool {
+        let open = self.store.open_run(&tenant(), &installation()).await;
+        open.unwrap().is_some()
+    }
+
+    /// The Host has what the agent said.
+    async fn assert_completed(&self, run: &str, answer: &str) {
+        let phase = self.phase(run).await;
+        let run::Phase::Ended {
+            conclusion: Conclusion::Completed { result },
+        } = &phase
+        else {
+            panic!("{phase:?}")
+        };
+        let payload = self.results.lock().unwrap()[result].clone();
+        let complete = Payload::decode(MessageType::TaskComplete, &payload).unwrap();
+        let Payload::TaskComplete(complete) = complete else {
+            unreachable!()
+        };
+        let Complete::Plain(complete) = *complete else {
+            panic!("nothing is sealed")
+        };
+        assert_eq!(complete.summary, answer);
+        assert!(!complete.session_ref.is_empty());
     }
 }
 
@@ -261,276 +363,355 @@ impl Transport for Host {
 
 // --- The device ---------------------------------------------------------------------------------
 
-struct World {
-    workers: Workers,
-    agent: Agent,
-    /// Whom the offers name.
-    agents: Mutex<BTreeMap<AttemptId, AgentRef>>,
-    post: Post,
-}
-
 fn declined(reason: impl ToString) -> Declined {
-    Declined {
+    Declined::Unable(executions::Refusal {
         reason: reason.to_string(),
+        code: None,
+        cause: None,
         retryable: false,
-    }
+    })
 }
 
-impl World {
-    fn agent_ref(&self, attempt: &AttemptId) -> AgentRef {
-        self.agents.lock().unwrap()[attempt].clone()
-    }
+/// Gives every task to the one agent.
+struct Admit {
+    stage: PathBuf,
+    agent: Agent,
+    workers: Workers,
+    /// Checks that nobody uses the home.
+    is_free: fn(&Stage),
+}
 
-    async fn work(&self, offer: Offer, place: &Place) -> Result<Work, Declined> {
-        let Offer::Plain(offer) = offer else {
-            return Err(declined("the task is sealed"));
-        };
-        let Some(Instruction::Text(prompt)) = &offer.instruction else {
-            return Err(declined("the task has no text"));
-        };
-        let ExecutionTarget::Harness(target) = &offer.terms.target else {
+#[async_trait]
+impl Admission for Admit {
+    async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        let stage = Stage(self.stage.clone());
+        (self.is_free)(&stage);
+        note(&stage, "admitted", offer.attempt.as_str());
+        let assignment = Assignment::read(content)?;
+        let ExecutionTarget::Harness(target) = &assignment.target else {
             return Err(declined("the task names no agent"));
         };
         if target.selection != (HarnessSelection::DeviceDefault {}) {
             return Err(declined("the task names a model"));
         }
+        let env = self.agent.env.iter();
+        let env = env.map(|(name, value)| (name.into(), value.into()));
         let launch = Launch {
             executable: self.agent.executable.clone(),
-            ..place.launch(self.agent.env.clone())
+            ..place.launch(env.collect())
         };
-        let runtimes = self.workers.runtimes(launch.env.clone());
-        let mut runtimes = runtimes.await.map_err(declined)?.into_iter();
+        let runtimes = self.workers.runtimes(launch.env.clone()).await;
+        let mut runtimes = runtimes.map_err(declined)?.into_iter();
         let runtime = runtimes
             .find(|runtime| runtime.descriptor().id.as_str() == target.harness_id.as_str())
             .ok_or_else(|| declined("this device does not have the agent"))?;
         Ok(Work {
             runtime: Arc::new(runtime),
             launch,
-            prompt: prompt.clone(),
+            prompt: assignment.instruction,
             host_approves: false,
+            time_limit: assignment.time_limit,
         })
     }
 }
 
-#[async_trait]
-impl Admission for World {
-    async fn admit(
+/// Stops for ever when a report is stored, so nothing of it leaves for the Host.
+struct Stopping {
+    stage: PathBuf,
+    outbox: Arc<TaskOutbox>,
+}
+
+impl Outbox for Stopping {
+    fn encode(
         &self,
-        offer: &device::Offer,
-        content: &str,
-        place: &Place,
-    ) -> Result<Work, Declined> {
-        let envelope = Envelope::decode(content).unwrap();
-        let Payload::TaskOffer(content) = envelope.typed().unwrap() else {
-            panic!("only an offer is stored")
-        };
-        let agent = content.terms().agent_ref.clone();
-        {
-            let mut agents = self.agents.lock().unwrap();
-            agents.insert(offer.attempt.clone(), agent);
-        }
-        self.work(*content, place).await
-    }
-}
-
-fn claimed(executor: &Executor) -> ClaimedExecutor {
-    ClaimedExecutor {
-        id: HarnessId::new(executor.as_str()).unwrap(),
-    }
-}
-
-fn from_device(attempt: &AttemptId, payload: impl Into<Payload>) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    frame(id, attempt, None, &payload.into())
-}
-
-impl Outbox for World {
-    fn encode(&self, execution: &Execution, turn: Option<&Turn>) -> String {
-        let attempt = &execution.offer().attempt;
-        let Phase::Ending(ending) = execution.phase() else {
-            panic!("{execution:?}")
-        };
-        let evidence = AgentEvidence {
-            agent_ref: Some(self.agent_ref(attempt)),
-            home_projection: None,
-            memory_change: None,
-            resident_memory_over_limit: None,
-        };
-        match execution.report().unwrap() {
-            Report::Completed { .. } => {
-                let turn = turn.unwrap();
-                let complete = Complete::Plain(PlainComplete {
-                    executor: claimed(ending.executor().unwrap()),
-                    summary: turn.text.clone(),
-                    final_message: None,
-                    session_ref: turn.session.0.clone(),
-                    artifact_refs: None,
-                    document: None,
-                    usage: None,
-                    prepared_observation: None,
-                    evidence,
-                });
-                from_device(attempt, complete)
-            }
-            other => panic!("{other:?}"),
-        }
+        execution: &Execution,
+        offer: &str,
+        turn: Option<&Turn>,
+        refusal: Option<&executions::Refusal>,
+    ) -> Result<String, Unsealable> {
+        self.outbox.encode(execution, offer, turn, refusal)
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
-        let Outgoing::Execution { message, report } = outgoing else {
-            panic!("{outgoing:?}")
-        };
-        let message = match message {
-            Message::Claim { executor } => from_device(
-                attempt,
-                Claim {
-                    device_id: installation().to_string(),
-                    agent_ref: Some(self.agent_ref(attempt)),
-                    executor: claimed(&executor),
-                    capabilities: None,
-                    admission: None,
-                },
-            ),
-            Message::Start => from_device(attempt, Started {}),
-            Message::Settle { .. } => report.unwrap(),
-        };
-        self.post.send(message).unwrap();
-    }
-}
-
-struct Device {
-    executions: Executions,
-}
-
-#[async_trait]
-impl Receiver for Device {
-    async fn take(&self, message: Incoming) -> Result<(), Unacknowledged> {
-        let Incoming::Message { envelope, payload } = message else {
-            panic!("{message:?}")
-        };
-        let attempt = AttemptId::new(envelope.task_id().unwrap()).unwrap();
-        match payload {
-            Payload::TaskOffer(offer) => {
-                let offer = device::Offer {
-                    attempt,
-                    agent: AgentId::new(offer.terms().agent_ref.agent_id.as_str()).unwrap(),
-                    seals_input: false,
-                    seals_output: false,
-                };
-                let content = envelope.encode().unwrap();
-                self.executions.offer(offer, content).await
+        if let Outgoing::Execution {
+            report: Some(_), ..
+        } = &outgoing
+        {
+            fs::write(self.stage.join("stopped"), "").unwrap();
+            loop {
+                std::thread::park();
             }
-            Payload::TaskCancel(_) => self.executions.cancel(&attempt).await,
-            other => panic!("{other:?}"),
         }
-    }
-
-    fn answered(&self, message: &Envelope, answer: Answer) {
-        let attempt = AttemptId::new(message.task_id().unwrap()).unwrap();
-        match (message.message_type(), answer) {
-            (MessageType::TaskClaim, Answer::Accepted) => self.executions.claim_accepted(&attempt),
-            (MessageType::TaskClaim, Answer::Rejected(reason)) => {
-                let reason = format!("{reason:?}");
-                self.executions.claim_refused(&attempt, reason);
-            }
-            (MessageType::TaskStarted, _) => {}
-            _ => self.executions.report_answered(&attempt),
-        }
+        self.outbox.send(attempt, outgoing);
     }
 }
 
-/// Runs a device until the run of the Host has ended, and nothing is left to do here.
-async fn device(stage: &Stage, agent: Agent, host: &Host) {
+/// Runs a device until every run of the Host has ended, and nothing is left to do here.
+async fn play(stage: &Stage, agent: Agent, host: &Host, is_free: fn(&Stage), stops: bool) {
     let root = DeviceRoot::open(&stage.path("root")).unwrap();
     let homes = root.recover().await;
     let mailbox = SqliteMailbox::open(&stage.path("mailbox")).unwrap();
-    let journal = SqliteJournal::open(&stage.path("journal")).unwrap();
+    let journal = journal(stage);
     let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let world = Arc::new(World {
+    let speaker = Speaker {
+        device_id: installation().to_string(),
+        client_version: None,
+        ingress: watch::channel(None).1,
+    };
+    let outbox = Arc::new(TaskOutbox::new(post, speaker));
+    let admission = Arc::new(Admit {
+        stage: stage.0.clone(),
         workers: homes.workers(agent.worker.clone()),
         agent,
-        agents: Mutex::default(),
-        post,
+        is_free,
     });
-    let workspaces = Arc::new(AgentWorkspaces::new(&homes, world.clone()));
-    let executions = Executions::open(homes, Arc::new(journal.clone()), workspaces, world).await;
-    let device = Arc::new(Device {
-        executions: executions.unwrap(),
-    });
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));
+    let sender: Arc<dyn Outbox> = if stops {
+        Arc::new(Stopping {
+            stage: stage.0.clone(),
+            outbox: outbox.clone(),
+        })
+    } else {
+        outbox.clone()
+    };
+    let executions = Executions::open(homes, Arc::new(journal.clone()), workspaces, sender).await;
+    let device = Arc::new(Tasks::new(executions.unwrap(), outbox));
     let finished = async {
         loop {
             sleep(Duration::from_millis(50)).await;
             let executions = journal.executions().await.unwrap();
             let ended = |execution: &Execution| matches!(execution.phase(), Phase::Ended { .. });
             let waiting = mailbox.waiting(&BTreeSet::new(), 9, 9999).await.unwrap();
-            let run = host.phase().await;
-            if matches!(run, run::Phase::Ended { .. })
-                && executions.iter().all(ended)
-                && waiting.is_empty()
-            {
+            if !host.has_open_run().await && executions.iter().all(ended) && waiting.is_empty() {
                 return;
             }
         }
     };
-    tokio::select! {
-        halt = connection.run(host, device) => panic!("{halt:?}"),
-        () = finished => {}
+    let playing = async {
+        tokio::select! {
+            halt = connection.run(host, device) => panic!("{halt:?}"),
+            () = finished => {}
+        }
+    };
+    if timeout(LONG, playing).await.is_err() {
+        panic!("the device hangs: {:?}", journal.executions().await);
     }
+}
+
+fn journal(stage: &Stage) -> SqliteJournal {
+    SqliteJournal::open(&stage.path("journal")).unwrap()
+}
+
+/// Not a test. This is where the started device enters the executable.
+#[tokio::test(flavor = "multi_thread")]
+async fn device() {
+    let Some(directory) = std::env::var_os(STAGE) else {
+        return;
+    };
+    // A failed check in any task has to end the process.
+    std::panic::set_hook(Box::new(|panic| {
+        eprintln!("the device: {panic}");
+        std::process::exit(101);
+    }));
+    let stage = Stage(directory.into());
+    let agent = fs::read_to_string(stage.path("agent.json")).unwrap();
+    let agent = serde_json::from_str(&agent).unwrap();
+    let stops = std::env::var_os(STOPS).is_some();
+    play(&stage, agent, &Host::open(&stage), |_| {}, stops).await;
+}
+
+fn start(stage: &Stage, agent: &Agent, stops: bool) -> Child {
+    let agent = serde_json::to_string(agent).unwrap();
+    fs::write(stage.path("agent.json"), agent).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["device", "--exact", "--nocapture"])
+        .env(STAGE, &stage.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if stops {
+        command.env(STOPS, "");
+    }
+    command.spawn().unwrap()
+}
+
+fn kill(mut device: Child) {
+    assert!(device.try_wait().unwrap().is_none(), "the device has ended");
+    device.kill().unwrap();
+    device.wait().unwrap();
 }
 
 // --- The checks ---------------------------------------------------------------------------------
 
-/// The Host has what the agent said.
+const RUN: &str = "run-1";
+const NEXT: &str = "run-2";
+
 async fn completes(stage: &Stage, agent: Agent, prompt: &str, answer: &str) {
     let host = Host::open(stage);
-    host.submit(agent.runtime, prompt).await;
-    let running = device(stage, agent, &host);
-    if timeout(LONG, running).await.is_err() {
-        panic!("the device hangs, and the run is {:?}", host.phase().await);
+    host.submit(RUN, &agent.runtime, prompt).await;
+    play(stage, agent, &host, |_| {}, false).await;
+    host.assert_completed(RUN, answer).await;
+}
+
+/// The device is killed while its agent works. `is_free` runs before the next task gets the home.
+async fn interrupts(
+    stage: &Stage,
+    agent: Agent,
+    [endless, short]: [&str; 2],
+    answer: &str,
+    works: impl Fn() -> bool,
+    is_free: fn(&Stage),
+) {
+    let host = Host::open(stage);
+    host.submit(RUN, &agent.runtime, endless).await;
+    let device = start(stage, &agent, false);
+    let deadline = Instant::now() + LONG;
+    while !(works() && matches!(host.attempt(RUN).await, attempt::Phase::Running { .. })) {
+        assert!(Instant::now() < deadline, "the agent does not work");
+        sleep(Duration::from_millis(5)).await;
     }
-    let run::Phase::Ended {
-        conclusion: Conclusion::Completed { result },
-    } = host.phase().await
+    kill(device);
+
+    host.submit(NEXT, &agent.runtime, short).await;
+    play(stage, agent, &host, is_free, false).await;
+    let settled = host.attempt(RUN).await;
+    assert!(
+        matches!(
+            &settled,
+            attempt::Phase::Settled {
+                settlement: Settlement::Installation {
+                    report: Report::Interrupted,
+                    ..
+                }
+            }
+        ),
+        "{settled:?}"
+    );
+    let phase = host.phase(RUN).await;
+    let failed = matches!(
+        phase,
+        run::Phase::Ended {
+            conclusion: Conclusion::Failed { .. }
+        }
+    );
+    assert!(failed, "{phase:?}");
+    host.assert_completed(NEXT, answer).await;
+    // Nothing ran twice.
+    let attempts = [RUN, NEXT].map(|run| only_attempt(run).to_string());
+    assert_eq!(notes(stage, "admitted"), attempts);
+}
+
+/// The device is killed when the end is in the journal, and nothing has left for the Host.
+async fn delivers_a_stored_end(stage: &Stage, agent: Agent, prompt: &str, answer: &str) {
+    let host = Host::open(stage);
+    host.submit(RUN, &agent.runtime, prompt).await;
+    let device = start(stage, &agent, true);
+    let stopped = stage.path("stopped");
+    stage.until("the end is stored", || stopped.exists());
+    kill(device);
+    let stored = journal(stage).load(&only_attempt(RUN)).await;
+    let Some(Entry {
+        report: Some(report),
+        ..
+    }) = stored.unwrap()
     else {
-        panic!("{:?}", host.phase().await)
+        panic!("the journal has no report")
     };
-    let payload = host.results.lock().unwrap()[&result].clone();
-    let complete = Payload::decode(MessageType::TaskComplete, &payload).unwrap();
-    let Payload::TaskComplete(complete) = complete else {
-        unreachable!()
-    };
-    let Complete::Plain(complete) = *complete else {
-        panic!("nothing is sealed")
-    };
-    assert_eq!(complete.summary, answer);
-    assert!(!complete.session_ref.is_empty());
+    assert!(host.has_open_run().await);
+
+    play(stage, agent, &host, |_| {}, false).await;
+    assert_eq!(*host.reports.lock().unwrap(), [report]);
+    host.assert_completed(RUN, answer).await;
+    assert_eq!(notes(stage, "admitted"), [only_attempt(RUN).to_string()]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_of_a_scripted_agent_comes_back_to_the_host() {
-    let directory = tempfile::tempdir().unwrap();
-    let stage = Stage(stage::real(directory.path()));
-    let agent = Agent {
-        runtime: "scripted",
-        worker: env!("CARGO_BIN_EXE_byok-worker-scripted").into(),
-        executable: None,
-        env: stage.launch().env,
-    };
-    completes(&stage, agent, "hello", "hello").await;
-    stage.assert_gone();
+/// The agent is a process that never ends by itself.
+mod scripted {
+    use super::*;
+
+    fn agent(stage: &Stage) -> Agent {
+        let worker = env!("CARGO_BIN_EXE_byok-worker-scripted").into();
+        Agent::new("scripted", worker, stage.launch())
+    }
+
+    fn stage() -> (tempfile::TempDir, Stage) {
+        let directory = tempfile::tempdir().unwrap();
+        let stage = Stage(stage::real(directory.path()));
+        (directory, stage)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_comes_back_to_the_host() {
+        let (_directory, stage) = stage();
+        completes(&stage, agent(&stage), "hello", "hello").await;
+        stage.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_is_killed_at_work_reports_it_and_frees_the_home() {
+        let (_directory, stage) = stage();
+        let prompts = [PROMPTS.endless, PROMPTS.short];
+        let works = || stage.is_up("agent");
+        let agent = agent(&stage);
+        let gone = Stage::assert_gone;
+        interrupts(&stage, agent, prompts, PROMPTS.short, works, gone).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_end_reaches_the_host_once_after_a_kill() {
+        let (_directory, stage) = stage();
+        delivers_a_stored_end(&stage, agent(&stage), "hello", "hello").await;
+    }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
-async fn a_task_of_codex_comes_back_to_the_host() {
-    let rig = Rig::new(&CODEX);
-    let launch = rig.launch();
-    let agent = Agent {
-        runtime: CODEX.id,
-        worker: rig.program(),
-        executable: launch.executable,
-        env: launch.env,
-    };
-    completes(&rig.stage, agent, "[[say hi]]", "hi").await;
-    assert_eq!(rig.model.asked().len(), 1);
+#[cfg(unix)]
+mod codex {
+    use super::*;
+    use crate::real::processes;
+
+    fn rig() -> (Rig, Agent) {
+        let rig = Rig::new(&CODEX);
+        let agent = Agent::new(CODEX.id, rig.program(), rig.launch());
+        (rig, agent)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+    async fn a_task_comes_back_to_the_host() {
+        let (rig, agent) = rig();
+        completes(&rig.stage, agent, "[[say hi]]", "hi").await;
+        assert_eq!(rig.model.asked().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+    async fn a_device_that_is_killed_at_work_reports_it_and_frees_the_home() {
+        let (rig, agent) = rig();
+        let works = || {
+            if rig.model.asked().is_empty() {
+                return false;
+            }
+            for pid in [rig.worker(), rig.agent_process()] {
+                note(&rig.stage, "pids", &pid);
+            }
+            true
+        };
+        let gone = |stage: &Stage| {
+            for pid in notes(stage, "pids") {
+                assert_eq!(processes::args_and_env(&pid), "", "{pid} still runs");
+            }
+        };
+        let prompts = ["[[endless]]", "[[say hi]]"];
+        interrupts(&rig.stage, agent, prompts, "hi", works, gone).await;
+        assert!(!notes(&rig.stage, "pids").is_empty());
+        assert_eq!(rig.model.asked().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+    async fn a_stored_end_reaches_the_host_once_after_a_kill() {
+        let (rig, agent) = rig();
+        delivers_a_stored_end(&rig.stage, agent, "[[say hi]]", "hi").await;
+        assert_eq!(rig.model.asked().len(), 1);
+    }
 }

@@ -20,7 +20,7 @@ wasm = true
 
 [crates.byok-store]
 status = "active"
-owns = "Every table, and the atomic commit of a kernel decision"
+owns = "Every table, the atomic commit of a kernel decision, and the blobs"
 internal = ["byok-kernel"]
 wasm = true
 
@@ -46,8 +46,7 @@ owns = "One installation: identity, journal, admission, agent homes, workers, de
 internal = ["byok-kernel", "byok-platform", "byok-runtime", "byok-store", "byok-wire"]
 
 [crates.byok-cli]
-status = "planned"
-milestone = "M2"
+status = "active"
 owns = "The headless executable; composition only"
 internal = ["byok-device", "byok-host", "byok-kernel", "byok-platform", "byok-store"]
 

@@ -99,9 +99,19 @@ sequenceDiagram
 | 409 `cursor_too_old` | 停下 |
 | 409 `storage_entitlement_missing`、408、425、429、500 以外的 5xx、3xx、超时 | 暂时不可用。等 2 秒，逐次加倍到 64 秒；`Retry-After` 更长就按它等，最多一小时 |
 | 其他 4xx、500、读不懂的应答 | 可能是这批消息引起的，改成一条一条发 |
-| 只有 `conn.hello` 的请求得到 400、404 等 4xx，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备 |
+| 只有 `conn.hello` 的请求得到 400，或者 hello 被拒绝 | 停下：Host 不接受这个版本或这台设备。404 不算，正在部署的 Host 也会这样答 |
 
-身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。
+身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的收发文件和账本。
+
+换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
+
+- 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
+- wire v9 没有给 home projection、输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
+- Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾。
+
+加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
 
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。Windows 上权限来自所在目录，由调用方选目录。
 
@@ -166,6 +176,23 @@ sequenceDiagram
 配对、换令牌各在自己的 task 里跑完，调用方丢掉 future 也不会让密钥库比内存新。
 
 吊销不落盘：进程重启后，Host 会再说一次。root 被删掉就找不到旧身份，因为账本也一起没了，Host 会把已经开始过的任务再投一遍。
+
+条目里还有产品 id。`byok_device::identity::stored` 不加锁、不联系 Host 就能读出这些，所以设备运行时也能查看。
+
+## 命令行
+
+`byok-cli` 只把各部分装在一起，程序名是 `byok`。
+
+| 命令 | 做什么 |
+| --- | --- |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok status` | 显示本机记录的配对，不问 Host |
+| `byok unpair` | 删掉配对和密钥，不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+
+- 状态放在主目录的 `.byok-device`，`--root` 可以换。一次配对用一个目录。
+- 没有桌面的 Linux 用 `--key-file` 指定密钥文件。不指定就用系统密钥库，用不了就报错。
+- 地址写错时，配对码不会丢：用正确的地址再配一次，加上 `--abandon-other`。
+- 退出码说明下一步该做什么，见 `byok --help`。任何输出都不含密钥、配对码和令牌。
 
 ## 内置 agent 的工具
 
@@ -286,6 +313,8 @@ stateDiagram-v2
 | `POST /byok/pair` | 设备 | 配对码：10 分钟内有效，只能登记一台设备，错 5 次作废 |
 | `POST /byok/challenge`、`/byok/token` | 设备 | 用设备私钥签一个一次性 nonce，换 1 小时的 access token |
 | `GET /byok/events`、`POST /byok/messages` | 设备 | access token |
+| `POST /byok/blobs`、`/byok/blobs/<id>/finalize`，`GET /byok/blobs/<id>/url` | 设备 | access token |
+| `PUT`、`GET /byok/blobs/<id>/content` | 拿到地址的人 | 地址里的签名，15 分钟内有效 |
 | `POST /byok/host/pairing-codes`、`/byok/host/revocations` | 产品 | 产品自己的登录，经 `Login` trait |
 
 - 租户只来自凭证：设备的登记行，或产品的登录。body、路径和 header 里的租户一律不读。
@@ -296,11 +325,19 @@ stateDiagram-v2
 - 设备会拒绝 id 相同而字节不同的消息，所以同一条消息每次取到的字节都一样。
 - poll 先开始监听，再读，最后等待。读和等待之间写入的消息或吊销会立刻结束等待。监听由 store 提供（`RunStore::listen`），任何入口写入的消息都算，产品不用另外通知。别的进程写入的可能听不到，要靠 `Environment::sleep` 提前返回再读一次。
 
-部署方要做三件事：
+长的指令、图片和设备的产物作为 blob 单独传。
+
+- blob 的 id 就是内容的 SHA-256，每个租户各存各的。读取方拿到的每个字节都比对过摘要：`byok_store::blobs` 的类型不让没比对过的内容出去，流式读取也一样。内容被换掉时，设备得到错误或中断的应答，同一份内容重新上传一次就修好。
+- 产品先把 blob 放进 `App::blobs`，再提交引用它的 offer。租户没有这个 blob 或大小不对，提交被拒绝。Run 的那次提交同时记下这台设备可以读它，设备只读得到自己的任务引用的 blob。
+- 地址只允许一种操作：读这个 blob，或写入它。签名绑定方法、租户、设备、blob、大小和到期时间。租户每次都从设备的登记行来，所以吊销后没到期的地址也失效。
+- 上传 30 秒没有新数据就中断。每个租户同时能有几个上传，由 `Limits::uploads` 决定。
+
+部署方要做四件事：
 
 - **限速。** TLS、限速和请求超时由前面的服务器负责，其中 `/byok/pair` 必须按来源地址限速。没有配对码的人也能猜中某个码的前 4 位（共 2^20 种），猜中 5 次就让它作废。每个地址每分钟最多 10 次时，它在 10 分钟内废掉某一个码的机会约为 1/52000。请求经隧道或代理进来、看不到可信的来源地址时，改为限制总数。
 - **定时器。** 启动时和之后每隔几秒调用 `finish_revocations` 和 `Runs::advance`。替换旧设备的配对请求如果中途断开，不会有人重复它，旧设备的 Run 只能靠定时器关闭。没有要做的事时，两者各查一次索引。
-- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。
+- **内容。** `Results::keep` 保存的结果要比引用它的 Attempt 活得久。`FileBlobs` 的目录同时只能给一个进程用。
+- **地址的签名密钥。** `App::address_key` 是 32 个保密的随机字节，应答同一批设备的每个进程要用同一个。换掉它，已发出的地址就失效，设备会重新要。
 
 ## 扩展
 
