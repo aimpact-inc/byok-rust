@@ -323,6 +323,35 @@ stateDiagram-v2
 
 除了 `Queued` 和 `Ended`，其余状态都占用队列。让出队列和下一个 Run 开始在同一次提交里。
 
+## Bot 的回合
+
+`byok_bot_collaboration::turns::Turns` 把规则、存储、`Runs` 和 `Actions` 接成一个 Host 的一部分。产品实现 `Product`，说明回合在哪里跑、Bot 能选什么；它的整个 Host 都用 `Turns::runs`，包括和 Bot 无关的 Run。这样不管谁让一个 Run 结束，回合都在同一次提交里结束。
+
+```mermaid
+sequenceDiagram
+  participant O as 主人
+  participant T as Turns
+  participant S as store
+  participant D as 设备
+  O->>T: say
+  T->>S: 回合进队列
+  T->>S: start：回合、槽位和 Run 一次提交
+  S->>D: offer
+  D->>S: task.complete
+  Note over S: Run 结束、回合结束、答案、卡片和新回合一次提交
+  T->>O: answers
+```
+
+**一个会话只付一次固定部分的钱。** 人设、长期指示、工具、动作和结果的 schema 是 `Opening`，只在新会话开始时发，它的摘要是 `Setup::opening`。续接的回合只发新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。`Opening` 有任何变化就开新会话，并带上最近 12 个回合。
+
+**没有槽位的线程不轮询。** 它在自己的行上登记等哪一处，腾出槽位的那次提交留一条记号，`advance` 按等待的先后把它们启动。
+
+**时钟归产品。** `Turns::advance` 和 `next_wake` 不等外部系统；到期、投递和等待都是带时间的行，换一个进程接着做。`Actions` 有自己的时钟。
+
+**动作只发生一次。** 卡片的 id 就是动作的 key。卡片进入“执行中”和动作开始在同一次提交里，结束也是。`advance` 交出已批准的卡片，产品给每张卡片开一个任务去调用 `Turns::act`；没人接手，一分钟后再交一次。主人停止时，同一个进程里的动作马上中断，之后由 `Actions` 去查结果。查得晚了，不新开回合，写进这个线程的下一条消息。
+
+**只有主人说了算。** `Turns::command` 是人下命令的唯一入口，先认 Bot 的主人。模型给不了任何 id：新线程、回合、提问和卡片的 id 都由 Host 从回合算出来，重读同一份结果得到同样的 id。
+
 ## HTTP 应用
 
 `byok_host::http::App` 收一个请求，给一个应答。它不开端口、不起后台任务，时钟、随机数和等待由部署方实现，所以同一份代码可以放在 hyper 后面，也可以编译进 Worker。Run、Attempt、设备、配对码和 token 都在 Host 的同一个库里。产品在自己的进程里用 `App::runs` 提交 Run。
