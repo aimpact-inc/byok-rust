@@ -22,7 +22,6 @@ impl Tools for Ask {
             description: "Asks the host".into(),
             input_schema: to_raw_value(&json!({"type": "object", "properties": {}})).unwrap(),
             only_reads: false,
-            for_read_only: false,
             is_harmless: false,
         };
         Listed::new("host", vec![ask])

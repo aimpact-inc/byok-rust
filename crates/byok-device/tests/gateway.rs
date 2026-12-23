@@ -49,7 +49,6 @@ impl Tools for Shelf {
             description: format!("Does {name}"),
             input_schema: RawValue::from_string(self.schema.into()).unwrap(),
             only_reads: *name == "echo",
-            for_read_only: false,
             is_harmless: false,
         };
         Listed::new("host", self.names.iter().map(definition).collect())

@@ -78,7 +78,6 @@ impl Tools for SubmitResult {
             description: DESCRIPTION.into(),
             input_schema,
             only_reads: false,
-            for_read_only: true,
             is_harmless: true,
         };
         Listed::new(SERVER, vec![definition])
@@ -86,6 +85,11 @@ impl Tools for SubmitResult {
 
     /// An agent that lost its outcome must not look like one that has an empty one.
     fn needs_arguments(&self) -> bool {
+        true
+    }
+
+    /// The result is only the one of its own task.
+    fn is_for_read_only(&self, _: &str) -> bool {
         true
     }
 

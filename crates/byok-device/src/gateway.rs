@@ -44,9 +44,6 @@ pub struct Definition {
     pub input_schema: Box<RawValue>,
     /// Agents may run such a tool side by side with others.
     pub only_reads: bool,
-    /// An agent that only reads and coordinates gets the tool too, although it does not only read. For
-    /// what changes nothing outside of its own task.
-    pub for_read_only: bool,
     /// It destroys nothing, and it reaches nothing outside this device and its product. When the user of
     /// Codex wants to be asked, Codex refuses a tool that neither says this nor only reads.
     pub is_harmless: bool,
@@ -59,8 +56,6 @@ pub struct Listed {
     pub server: String,
     /// The JSON array `tools` in the answer to `tools/list`. The agent gets it byte for byte.
     pub tools: String,
-    /// The same without the tools that an agent which only reads does not get.
-    pub for_read_only: String,
     /// Of the name and the tools.
     pub digest: Digest,
 }
@@ -74,6 +69,12 @@ pub trait Tools: Send + Sync {
     /// Whether a call without arguments is refused. Any other tool gets `{}`, because Codex leaves
     /// them out when the model writes an empty text.
     fn needs_arguments(&self) -> bool {
+        false
+    }
+
+    /// Whether an agent that only reads gets this tool, although its definition does not say that it
+    /// only reads. For what changes nothing outside of the task.
+    fn is_for_read_only(&self, _tool: &str) -> bool {
         false
     }
 
@@ -201,11 +202,7 @@ impl Gateway {
         let (session, open) = Grant::new();
         let mut listed = tools.listed();
         if read_only {
-            listed = Listed::of(
-                listed.server,
-                listed.for_read_only.clone(),
-                listed.for_read_only,
-            );
+            listed = listed.for_read_only(|tool| tools.is_for_read_only(tool))?;
         }
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
