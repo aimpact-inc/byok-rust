@@ -4,9 +4,11 @@
 
 use async_trait::async_trait;
 use byok_device::gateway::{
-    Definition, Gateway, Grant, GrantHolder, Limits, Permission, Serving, Tools,
+    Definition, Gateway, Grant, GrantHolder, Limits, Permission, Serving, SubmitResult, Tools,
 };
 use byok_runtime::{OpenError, ToolCall};
+use byok_wire::v9::ResultSchema;
+use byok_wire::v9::json::Json;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -442,4 +444,51 @@ async fn refuses_whoever_is_not_the_agent_and_shows_no_address() {
         assert!(body.contains(code), "{body}");
     }
     assert!(rig.grants.asked.lock().unwrap().is_empty());
+}
+
+const SUBMITTED: &str = r#"{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}},"required":["z"]}"#;
+
+#[tokio::test]
+async fn an_agent_submits_one_result_that_follows_the_schema() {
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let schema = |text| ResultSchema::new(Json::parse(text).unwrap()).unwrap();
+    let submit = Arc::new(SubmitResult::new(schema(SUBMITTED)));
+    let serving = gateway.serve(SubmitResult::SERVER, submit.clone(), submit.clone(), None);
+    let serving = serving.unwrap();
+    let agent = Agent::connect(&serving).await;
+    let (_, list) = agent.ask(1, "tools/list", json!({})).await;
+    assert!(
+        list.contains("submit_result") && list.contains(SUBMITTED),
+        "{list}"
+    );
+
+    assert_eq!(
+        submit.result(),
+        None,
+        "the schema asks for more than nothing"
+    );
+    let (text, failed) = agent.call(2, "submit_result", json!({"a": 1.5})).await;
+    assert!(failed, "{text}");
+    for problem in ["\"/a\": it must be of type integer", "it must have \"z\""] {
+        assert!(text.contains(problem), "{text}");
+    }
+    let first = json!({"z": "one", "a": 1});
+    for (id, result, accepted) in [
+        (3, first.clone(), true),
+        (4, first, true),
+        (5, json!({"z": "two"}), false),
+        (6, json!({}), false),
+    ] {
+        let (text, failed) = agent.call(id, "submit_result", result).await;
+        assert_eq!(failed, !accepted, "{text}");
+    }
+    serving.close().await;
+    let result = submit.result().unwrap();
+    assert_eq!(*result.json(), Json::parse(r#"{"a":1,"z":"one"}"#).unwrap());
+
+    let optional = SubmitResult::new(schema(r#"{"type":"object","additionalProperties":false}"#));
+    assert_eq!(optional.result().unwrap().json().to_text(), "{}");
+    let refused = optional.call("submit_result", r#"{"a":1}"#).await;
+    assert!(refused.is_err());
+    assert_eq!(optional.result(), None, "the agent had something to say");
 }

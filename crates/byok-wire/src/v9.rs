@@ -26,7 +26,7 @@ pub mod terminal;
 
 pub use failure_reason::FailureReason;
 pub use payload::Payload;
-pub use result_schema::ResultSchema;
+pub use result_schema::{Mismatch, ResultSchema};
 pub use schema::{
     Check, Checked, Count, FreeJson, Int, List, Nullable, PayloadError, Positive, Rule,
     SafeInteger, True, UniqueList, UnrecognizedToken,
