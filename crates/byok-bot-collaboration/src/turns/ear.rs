@@ -255,7 +255,7 @@ impl Listener for Ear {
                 self.told(&ended, said, None).await
             }
             Some(Payload::TaskDecline(decline)) if lost_session(&ended, details(decline)) => {
-                Ok((Some(self.again(&ended).await?), Vec::new()))
+                Ok((self.again(&ended).await?, Vec::new()))
             }
             Some(_) | None => Ok((None, Vec::new())),
         }
@@ -271,8 +271,9 @@ struct Said<'a> {
 
 impl Ear {
     /// The same turn with a new session, which gets the opening, the history and the state of
-    /// the Host. What stood in the lost session is there no more.
-    async fn again(&self, ended: &Ended<'_>) -> Result<Heard, StoreError> {
+    /// the Host. What stood in the lost session is there no more. `None` when nobody can make the
+    /// offer: an error here would keep the device from ever reporting the end of the run.
+    async fn again(&self, ended: &Ended<'_>) -> Result<Option<Heard>, StoreError> {
         let Followed {
             store,
             tenant,
@@ -299,16 +300,17 @@ impl Ear {
             &message,
             &context.envelope(egress)?,
         );
+        let Ok(offer) = offer else { return Ok(None) };
         let run = change
             .runs
             .iter()
             .find(|run| *run.id() == ended.running.run);
         let wait = run.map_or(0, |run| run.submission().wait);
-        Ok(Heard::SessionLost {
+        Ok(Some(Heard::SessionLost {
             retry: RunId::new(name(ended.turn.id.as_str(), "run", 1)).map_err(backend)?,
-            offer: Box::new(offer.map_err(backend)?),
+            offer: Box::new(offer),
             wait,
-        })
+        }))
     }
 
     async fn told(

@@ -30,7 +30,7 @@ use byok_wire::v9::common::ToolsetId;
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const PAGE: u32 = 64;
 /// How long something waits that cannot happen now for a reason that no row tells.
@@ -550,14 +550,23 @@ impl Turns {
             basis: place.basis,
             beside,
         };
+        // Trying again would not help, so the owner has to know.
+        let unfit = Mutex::new(None);
         let offer = |plan: &Plan| {
             let fresh = matches!(plan, Plan::Fresh { .. });
             let state = state.as_ref().filter(|_| fresh || !knows);
             let text = message(&request, state, &context.refused);
             let offer = opening.offer(plan, &context.earlier, &text, &envelope);
-            offer.map_err(backend)
+            offer.map_err(|error| {
+                *unfit.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+                backend(error)
+            })
         };
-        match self.bots.start(tenant, &start, &offer, now).await? {
+        let started = self.bots.start(tenant, &start, &offer, now).await;
+        if let Some(reason) = unfit.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return block(reason, start.basis).await;
+        }
+        match started? {
             Started::Waits(full) => Ok(Some(full)),
             Started::Run | Started::Nothing => Ok(None),
         }
