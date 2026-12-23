@@ -2,15 +2,29 @@
 
 use crate::connection::transport;
 use crate::device::{Device, until_stopped};
+use async_trait::async_trait;
+use byok_device::connection::{HttpTransport, Introduction};
+use byok_device::executions::{Declined, Executions, Work};
+use byok_device::home::DeviceRoot;
 use byok_device::http::{Client, Request};
 use byok_device::identity::{Identity, IdentityError};
-use byok_device::mailbox::Transport as _;
-use byok_wire::v9::Count;
-use serde_json::Value;
+use byok_device::mailbox::{Connection, Transport as _};
+use byok_device::tasks::{Assignment, CAPABILITIES, TaskOutbox, Tasks};
+use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_kernel::Executor;
+use byok_kernel::device::Offer;
+use byok_runtime::testing::ScriptedRuntime;
+use byok_runtime::{Descriptor, Runtime as _};
+use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_wire::v9::common::ClientVersion;
+use byok_wire::v9::{Count, MessageType, Payload};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
 
 /// `server.mjs` answers each line with one line of JSON.
 struct Server {
@@ -104,6 +118,92 @@ async fn the_typescript_server_agrees() {
     let identity = Arc::new(identity);
     let greeted = transport(&identity).connect(Count::new(0).unwrap()).await;
     assert_eq!(greeted, Ok(()));
+}
+
+struct Admit;
+
+#[async_trait]
+impl Admission for Admit {
+    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(Work {
+            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+                id: Executor::new("pi").unwrap(),
+                ..ScriptedRuntime::plain().descriptor().clone()
+            })),
+            launch: place.launch(BTreeMap::new()),
+            prompt: assignment.instruction,
+            host_approves: false,
+            time_limit: assignment.time_limit,
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Node: run tests/ts/run.sh"]
+async fn the_typescript_server_gives_a_task_and_takes_its_result() {
+    let mut server = Server::start();
+    let device = Device::new();
+    let identity = Arc::new(device.open(&server.text("url")));
+    identity.pair(&server.text("code")).await.unwrap();
+
+    let inventory = json!({
+        "protocolVersions": [9],
+        "deviceId": "",
+        "productId": "",
+        "capabilities": CAPABILITIES,
+        "harnesses": [{
+            "id": "pi",
+            "capabilities": {
+                "steer": false, "resume": false,
+                "selectionModes": ["device-default"], "effort": false,
+            },
+        }],
+    });
+    let hello = Payload::decode(MessageType::ConnHello, &inventory.to_string()).unwrap();
+    let Payload::ConnHello(hello) = hello else {
+        unreachable!()
+    };
+    let introduction = Introduction {
+        capabilities: hello.capabilities.clone(),
+        client_version: Some(ClientVersion::new("1.2.3").unwrap()),
+        harnesses: hello.harnesses.clone(),
+        runtime_unavailable: None,
+        configured_toolsets: None,
+    };
+    let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
+    let place = tempfile::tempdir().unwrap();
+    let place = place.path().canonicalize().unwrap();
+    let store = SqliteMailbox::open(&place.join("mailbox")).unwrap();
+    let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
+    let outbox = Arc::new(TaskOutbox::new(post, transport.speaker()));
+    let homes = DeviceRoot::open(&place.join("root")).unwrap().recover();
+    let homes = homes.await;
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(Admit)));
+    let journal = Arc::new(SqliteJournal::open(&place.join("journal")).unwrap());
+    let executions = Executions::open(homes, journal, workspaces, outbox.clone());
+    let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
+    let running = tokio::spawn(async move { connection.run(&transport, tasks).await });
+    while server.ask("harnesses") != json!(["pi"]) {
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let id = identity.installation().unwrap().device_id;
+    server.ask(&format!("submit {}", id.as_str()));
+    let started = Instant::now();
+    let ended = loop {
+        let ended = server.ask("ended");
+        if !ended[0].is_null() {
+            break ended;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no result");
+        sleep(Duration::from_millis(50)).await;
+    };
+    running.abort();
+    assert_eq!(ended[0]["type"], "task.complete", "{ended}");
+    assert_eq!(ended[0]["payload"]["summary"], "hello");
+    let shown = ended[1].to_string();
+    assert!(shown.contains("hello"), "{shown}");
 }
 
 async fn assert_accepted(url: &str, identity: &Identity) {
