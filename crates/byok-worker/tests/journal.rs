@@ -9,7 +9,7 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
+    self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
 };
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
@@ -107,6 +107,7 @@ impl Admission for World {
             launch,
             prompt: prompt.into(),
             host_approves: prompt == "tool",
+            time_limit: None,
         })
     }
 }
@@ -154,6 +155,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
+        _refusal: Option<&executions::Refusal>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -295,7 +297,10 @@ impl Device {
         let phase = stored.execution.phase();
         let ended = stored.execution.report().is_some();
         match outgoing {
-            Outgoing::Execution { message, report } => {
+            Outgoing::Event(_) => {}
+            Outgoing::Execution {
+                message, report, ..
+            } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),

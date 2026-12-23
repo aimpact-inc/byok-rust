@@ -260,7 +260,9 @@ fn a_runtime_that_shuts_down_gives_a_waiting_caller_an_error() {
     assert!(matches!(result, Err(IdentityError::ShutDown)), "{result:?}");
 }
 
-#[tokio::test]
+/// The pairing still runs when the root is opened again, which blocks this thread. So the pairing
+/// needs another one to end on.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_pairing_is_finished_and_known() {
     let (host, device) = (Host::start(), Device::new());
     let identity = device.open(&host.url);
