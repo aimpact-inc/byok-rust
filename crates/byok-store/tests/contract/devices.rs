@@ -116,3 +116,59 @@ pub async fn revocation_survives_reopen<S: DeviceStore>(open: impl AsyncFn() -> 
     store.forget(&revocation).await.unwrap();
     assert_eq!(store.revocations().await.unwrap(), []);
 }
+
+/// Two people pair the same machine at once, each with a code of their own.
+pub async fn one_current_device<S: DeviceStore + 'static>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let code = |number: u8| PairingCode {
+        id: format!("code-{number}"),
+        secret: SecretHash([1; 32]),
+        tenant: TenantId::new("a").unwrap(),
+        product: "product".into(),
+        tries: 5,
+        expires_at: LATER,
+    };
+    let mut current = None;
+    for round in 0..10 {
+        for number in 0..8 {
+            assert!(
+                store
+                    .issue_code(code(round * 8 + number), NOW)
+                    .await
+                    .unwrap()
+            );
+        }
+        let expected = current.clone();
+        let enrolled = winners(&open, |store, number| {
+            let number = round * 8 + number;
+            let enrollment = Enrollment {
+                code: format!("code-{number}"),
+                machine: Some("machine".into()),
+                expected: expected.clone(),
+                ..enrollment(number)
+            };
+            async move {
+                match store.enroll(enrollment, NOW).await.unwrap() {
+                    Enrolled::Registered { superseded, .. } => {
+                        assert_eq!(superseded.is_some(), round > 0);
+                        true
+                    }
+                    Enrolled::Outdated { current } => {
+                        assert!(current.is_some());
+                        false
+                    }
+                    Enrolled::CodeRefused => panic!("the code was good"),
+                }
+            }
+        });
+        assert_eq!(enrolled.await, 1);
+        let mut found = Vec::new();
+        for number in 0..8 {
+            let id = installation(&format!("device-{}", round * 8 + number));
+            found.extend(store.device(&id).await.unwrap());
+        }
+        assert_eq!(found.len(), 1);
+        current = Some(found.remove(0).installation.to_string());
+    }
+    assert_eq!(store.revocations().await.unwrap().len(), 9);
+}

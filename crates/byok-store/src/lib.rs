@@ -8,9 +8,13 @@
 //! An installation keeps its executions in a [`Journal`], and what it exchanges with its coordinator
 //! in a [`Mailbox`].
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod adapter;
 pub mod devices;
 mod journal;
 mod mailbox;
+#[cfg(feature = "postgres")]
+mod postgres;
 pub mod runs;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -21,6 +25,8 @@ mod sqlite_mailbox;
 
 pub use journal::{Entry, Journal};
 pub use mailbox::{Letter, Mailbox, Waiting};
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
 #[cfg(feature = "sqlite")]
@@ -72,7 +78,7 @@ pub struct Delivery {
 pub enum StoreError {
     #[error("the state changed after it was read")]
     Conflict,
-    #[error("the store file has format {found}, this build reads only {expected}")]
+    #[error("the store has format {found}, this build reads only {expected}")]
     Format { found: i64, expected: i64 },
     #[error("the file is not a byok store")]
     Foreign,
