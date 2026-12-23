@@ -20,7 +20,7 @@ use byok_runtime::{
 };
 use serde_json::{Value, json};
 use stage::Stage;
-use stage::model::{CAPABILITY, Model, TOOL_ANSWER};
+use stage::model::{CAPABILITY, Model, SLOW, TOOL_ANSWER};
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -368,7 +368,7 @@ async fn remembers_after_a_resume(rig: Rig) {
 
 /// What a provider has cached, it charges less for, but only while the start of a request stays the
 /// same (I12). The resumed session gets another temporary directory and another address of the MCP
-/// server, as from a device.
+/// server, as from a device, and that server is slow.
 async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
@@ -376,7 +376,7 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         fs::create_dir(&launch.scratch).unwrap();
         launch.mcp_servers = vec![McpServer {
             name: "host".into(),
-            url: rig.model.url(&format!("mcp/{session}/{CAPABILITY}")),
+            url: rig.model.url(&format!("mcp/slow/{session}/{CAPABILITY}")),
         }];
         launch
     };
@@ -384,6 +384,8 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     for prompt in ["[[say one]]", "[[ask]]", "[[say two]]"] {
         let (_, end) = ask(&mut first, prompt).await;
         assert_eq!(end, TurnEnd::Completed);
+        // Now an agent that did not wait for the MCP server has its tools too.
+        tokio::time::sleep(SLOW * 2).await;
     }
     first.control.close().await.unwrap();
     let mut again = launch("second");
@@ -422,6 +424,8 @@ fn request_changes(earlier: &Value, later: &Value) -> Vec<String> {
     all.extend(names(later));
     all.sort();
     all.dedup();
+    // Codex puts the ids of the turn there, and the model does not see them.
+    all.retain(|name| name != "client_metadata");
     for name in all {
         let (old, new) = (&earlier[&name], &later[&name]);
         if ["messages", "input"].contains(&name.as_str()) {
@@ -438,6 +442,11 @@ fn request_changes(earlier: &Value, later: &Value) -> Vec<String> {
 }
 
 fn compare(path: &str, old: &Value, new: &Value, changes: &mut Vec<String>) {
+    // Another way to write one part of text.
+    if let (Some(old), Some(new)) = (old.as_array(), new.as_str()) {
+        let new = json!([{"type": "text", "text": new}]);
+        return compare(path, &json!(old), &new, changes);
+    }
     if let (Some(old), Some(new)) = (old.as_object(), new.as_object()) {
         let mut names: Vec<_> = old.keys().chain(new.keys()).collect();
         names.sort();
