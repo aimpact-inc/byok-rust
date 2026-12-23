@@ -21,8 +21,8 @@ use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdic
 use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, TenantId};
 use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
-    offer,
+    AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
+    execute, offer,
 };
 use stage::{LONG, STAGE, Stage, note, notes};
 use std::fs;
@@ -259,7 +259,10 @@ impl Device {
             .deliveries(&tenant(), &installation(), after, 9)
             .await;
         for delivery in mail.unwrap() {
-            match delivery.message {
+            let Mail::Attempt(message) = delivery.mail else {
+                unreachable!()
+            };
+            match message {
                 attempt::Message::Offer { attempt, agent } => {
                     let offer = Offer {
                         attempt,
