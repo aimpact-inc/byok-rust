@@ -6,6 +6,7 @@ mod support;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{Owner, Source};
+use byok_host::runs::HomeError;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
 use byok_kernel::{AgentId, InstallationId, Lane};
@@ -586,8 +587,25 @@ async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
     assert!(again.revision() > last.revision());
     assert_eq!(given(&host, &device, 3).await.unwrap().0, 4);
 
-    // The texts of a revoked device go, and those of another one stay.
+    // A program that does not know the message would never read what comes after it.
     let tenant = tenant("a");
+    for (number, capabilities, takes) in [
+        (1, json!([]), false),
+        (2, json!(["agent-home-projection"]), true),
+    ] {
+        let mut hello = hello(number, &device);
+        hello["payload"]["capabilities"] = capabilities;
+        assert_eq!(host.outcome_of(&device, hello).await, "accepted -");
+        let runs = &host.app.runs;
+        let given = runs.give_home(&tenant, &installation, &agent, "Be new.", START);
+        match given.await {
+            Ok(_) => assert!(takes),
+            Err(error) => assert!(!takes && matches!(error, HomeError::Unable), "{error}"),
+        }
+    }
+    give("Be kind.").await;
+
+    // The texts of a revoked device go, and those of another one stay.
     let kept = InstallationId::new(other.id.as_str()).unwrap();
     let agents = ["agent", "agent-2"].map(|agent| AgentId::new(agent).unwrap());
     for (installation, agent) in [(&installation, &agents[1]), (&kept, &agents[0])] {

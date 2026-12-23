@@ -10,7 +10,7 @@ use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version}
 use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{MessageType, Payload};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub fn offer(instruction: &str, model: &str, policy: &str) -> Offer {
@@ -94,4 +94,13 @@ pub fn answer(
         projection_hash: asked.projection_hash,
         outcome,
     }
+}
+
+/// How a device says that a run had this introduction.
+pub fn had(home: &Home, tenant: &TenantId) -> Value {
+    let asked = home.message(tenant).unwrap();
+    json!({
+        "profileRevision": asked.agent_ref.profile_revision.as_str(),
+        "projectionHash": asked.projection_hash.as_str(),
+    })
 }

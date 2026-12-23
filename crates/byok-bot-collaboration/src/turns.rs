@@ -29,7 +29,7 @@ use acts::{Cards, Stops};
 use async_trait::async_trait;
 use byok_host::extensions::{Actions, Registry};
 use byok_host::http::Environment;
-use byok_host::runs::{Home, HomeError, Runs};
+use byok_host::runs::{Home, HomeError, Runs, fits};
 use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
@@ -250,6 +250,7 @@ impl Turns {
         title: Title,
         now: u64,
     ) -> Result<(), Error> {
+        fits(&introduction(profile))?;
         // A crash after this leaves a profile that nothing uses, and a repetition goes on.
         match self.profile(tenant, &profile.bot).await? {
             Some(found) if found == *profile => {}
@@ -287,6 +288,7 @@ impl Turns {
         if [&found.ok_or(Error::NotFound)?.owner, &profile.owner] != [by; 2] {
             return Err(Refusal::NotTheOwner.into());
         }
+        fits(&introduction(profile))?;
         write_rows(store, tenant, Vec::new(), vec![change(profile, revision)?]).await?;
         Ok(())
     }
@@ -532,6 +534,20 @@ impl Turns {
             failed.extend(cleaned.failed.into_iter().map(|(due, error)| Trouble {
                 tenant: due.tenant,
                 what: format!("content of the run {}", due.run),
+                error: error.into(),
+            }));
+            last = cleaned.next;
+            if last.is_none() {
+                break;
+            }
+        }
+        // Also those that nothing names after this.
+        let mut last = None;
+        loop {
+            let cleaned = self.runs.clean_blobs(now, last.as_ref(), PAGE).await?;
+            failed.extend(cleaned.failed.into_iter().map(|(row, error)| Trouble {
+                tenant: row.tenant,
+                what: format!("content {}", row.key),
                 error: error.into(),
             }));
             last = cleaned.next;
@@ -878,6 +894,8 @@ impl Turns {
             key: turn.id.to_string(),
             revision: turn_revision,
         });
+        // The owner can describe the Bot anew while the product looks for a place.
+        basis.push(context.profile_is.clone());
         let registry = &self.actions.registry;
         let actions = match ear::proposable(registry, &place.actions) {
             Ok(actions) => actions,
@@ -981,7 +999,7 @@ impl Turns {
         let Some(next) = thread.next() else {
             return Err(Refusal::NothingToStart.into());
         };
-        let text = content::introduction(&profile.name, &profile.instructions);
+        let text = introduction(profile);
         let agent = agent(&profile.bot)?;
         let before = Home::load(self.runs.store(), tenant, device, &agent).await?;
         if let Some((home, _)) = before
@@ -996,7 +1014,9 @@ impl Turns {
         let given = self.runs.give_home(tenant, device, &agent, &text, now);
         let (home, check) = match given.await {
             Ok(given) => given,
-            Err(HomeError::Unfit(why)) => return Ok(Introduced::Never(why.to_string())),
+            Err(why @ (HomeError::Unfit(_) | HomeError::Unable)) => {
+                return Ok(Introduced::Never(why.to_string()));
+            }
             Err(HomeError::Store(error)) => return Err(error.into()),
         };
         let Some(asked) = home.waits_since() else {
@@ -1013,6 +1033,10 @@ impl Turns {
         waits.await?;
         Ok(Introduced::Waits)
     }
+}
+
+fn introduction(profile: &Profile) -> String {
+    content::introduction(&profile.name, &profile.instructions)
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {

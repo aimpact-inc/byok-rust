@@ -289,12 +289,16 @@ impl Stage {
         work
     }
 
+    async fn introduction(&self) -> Option<Home> {
+        let agent = AgentId::new(bot().as_str()).unwrap();
+        let home = Home::load(&*self.store(), &tenant(), &device(), &agent).await;
+        home.unwrap().map(|(home, _)| home)
+    }
+
     /// The device stores who the Bot is, when it is asked to.
     async fn take_introduction(&self) -> bool {
-        let agent = AgentId::new(bot().as_str()).unwrap();
         let (tenant, device) = (tenant(), device());
-        let home = Home::load(&*self.store(), &tenant, &device, &agent).await;
-        let home = home.unwrap().map(|(home, _)| home);
+        let home = self.introduction().await;
         let Some(home) = home.filter(|home| home.waits_since().is_some()) else {
             return false;
         };
@@ -327,12 +331,14 @@ impl Stage {
 
     /// `document` is what it asks and gives out.
     pub async fn complete_with(&self, of: &Work, text: &str, document: Value) {
+        let home = self.introduction().await.unwrap();
         let said = json!({
             "executor": {"id": "codex"},
             "summary": "everything",
             "finalMessage": text,
             "sessionRef": "session",
             "document": document,
+            "agentHomeProjection": support::had(&home, &tenant()),
         });
         let said = Payload::decode(MessageType::TaskComplete, &said.to_string()).unwrap();
         let result = Digest::new("sha256:a").unwrap();
