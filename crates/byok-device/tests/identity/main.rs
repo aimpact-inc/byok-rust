@@ -307,7 +307,7 @@ fn no_secret_is_logged_or_shown() {
     }
     shown += &LOG.0.lock().unwrap();
 
-    assert!(shown.contains("/byok/token"), "the log works");
+    assert!(shown.contains("Request { method: POST"), "the log works");
     for secret in secrets {
         assert!(!shown.contains(&secret), "{secret} is in:\n{shown}");
     }
