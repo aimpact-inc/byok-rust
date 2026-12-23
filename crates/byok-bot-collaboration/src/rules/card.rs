@@ -119,6 +119,8 @@ pub enum NotRun {
     /// It could not start within [`APPROVAL_MS`].
     TooLate,
     BotStopped,
+    /// The rule that approved it does not cover it any more, and the owner saw no card.
+    RuleRevoked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,6 +193,8 @@ pub enum OnCard<'a> {
         bot: &'a Bot,
         /// The action as the Host offers it now.
         offer: Option<&'a Offer>,
+        /// The row of the rule that approved the card, when a rule did.
+        rule: Option<&'a Rule>,
     },
     End {
         report: ActionReport,
@@ -306,16 +310,26 @@ pub(super) fn decide(
             rows.extend(written);
             Ok(commit(rows, Reply::Done))
         }
-        OnCard::Start { bot, offer } => {
+        OnCard::Start { bot, offer, rule } => {
             thread.belongs_to(bot.id())?;
             let (Some(Step::Approved { approval }), Proposal::Action(action)) =
                 (at, &card.proposal)
             else {
                 return Err(Refusal::CardNotReady);
             };
+            let revoked = match &approval.by {
+                Approver::Owner => false,
+                Approver::Rule(scope) => {
+                    let rule = rule.filter(|rule| rule.scope() == scope);
+                    !rule
+                        .ok_or(Refusal::WrongRow)?
+                        .covers(bot.id(), &action.kind)
+                }
+            };
             let ready = match offer {
                 _ if bot.takes_work().is_err() => Err(NotRun::BotStopped),
                 _ if late => Err(NotRun::TooLate),
+                _ if revoked => Err(NotRun::RuleRevoked),
                 None => Err(NotRun::NotOffered),
                 Some(offer) if offer.kind.action != action.kind.action => {
                     return Err(Refusal::WrongRow);

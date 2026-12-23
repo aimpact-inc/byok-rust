@@ -1654,6 +1654,7 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
             let step = OnCard::Start {
                 bot: &active,
                 offer: Some(&offer),
+                rule: None,
             };
             asked.ask(step, number(&args[0]))
         }
@@ -1666,6 +1667,7 @@ fn one_card(case: &Value) -> Result<(String, String), &'static str> {
             let step = OnCard::Start {
                 bot: &active,
                 offer: None,
+                rule: None,
             };
             asked.ask(step, 0)
         }

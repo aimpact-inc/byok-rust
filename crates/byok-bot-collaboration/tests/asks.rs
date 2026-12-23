@@ -369,7 +369,8 @@ impl World {
             Move::Start(card, contract, now) => {
                 let offer = contract.map(|contract| Offer::new(kind(contract), RUN_MS).unwrap());
                 let offer = offer.as_ref();
-                self.on_card(card, OnCard::Start { bot, offer }, *now)
+                let rule = self.rule.as_ref();
+                self.on_card(card, OnCard::Start { bot, offer, rule }, *now)
             }
             Move::End(card, report, now) => {
                 let report = report.clone();
@@ -460,6 +461,11 @@ impl World {
             assert!(self.allowed.contains(&card), "{step:?} {self:?}");
             assert!(matches!(step, Move::Start(_, Some("1"), NOW)), "{step:?}");
             assert_eq!(self.bot.standing(), Standing::Active);
+            let by_rule = self.thread.asks().iter().any(|ask| {
+                matches!(ask, Ask::Card { card: id, step: Step::Approved { approval } }
+                    if *id == card && approval.by != Approver::Owner)
+            });
+            assert!(!by_rule || self.rule.as_ref().is_some_and(Rule::is_allowed));
             assert!(next.acted.insert(card), "{step:?} {self:?}");
         }
         for effect in effects {
@@ -735,6 +741,7 @@ fn a_repeated_start_does_not_act_again() {
         let step = OnCard::Start {
             bot: &world.bot,
             offer: Some(&offer),
+            rule: None,
         };
         let command = Command::Card {
             thread: &world.thread,
