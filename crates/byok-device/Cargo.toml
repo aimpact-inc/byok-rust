@@ -11,7 +11,12 @@ publish.workspace = true
 async-trait.workspace = true
 byok-platform.workspace = true
 byok-runtime.workspace = true
+byok-wire = { path = "../byok-wire" }
+thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
