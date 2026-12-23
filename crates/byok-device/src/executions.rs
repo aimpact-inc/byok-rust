@@ -500,8 +500,8 @@ impl Shared {
             }
         };
         let submit = work.result.clone().map(SubmitResult::new);
-        let tools = submit.map(|submit| submit.listed().digest);
-        if began_with == tools {
+        let digests = submit.map(|submit| submit.listed().digest);
+        if began_with == of_session(digests.iter()) {
             return Ok(());
         }
         Err(Declined::Unable(Refusal {
@@ -867,6 +867,13 @@ impl Task {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
     let admitted = match at.shared.workspaces.admit(&offer, &content).await {
         // An error releases what the admission holds, because it ends the execution.
@@ -973,13 +980,11 @@ async fn run_worker(
         return;
     }
     // Before the agent reads the tools: later nobody knows what the session began with.
-    if let Some((_, serving)) = &served {
+    let tools = of_session(served.iter().map(|(_, serving)| serving.digest()));
+    if let Some(tools) = tools {
         let session = control.session_ref();
         let journal = &at.shared.journal;
-        while let Err(error) = journal
-            .keep_session_tools(&session.0, serving.digest())
-            .await
-        {
+        while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
             at.shared.again(error).await;
             if *ended.borrow() {
                 return;

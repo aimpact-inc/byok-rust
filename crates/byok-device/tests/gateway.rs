@@ -535,7 +535,7 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         (Some(long), Some(StatusCode::PAYLOAD_TOO_LARGE)),
     ] {
         let submit = Arc::new(submitted(r#"{"type":"object"}"#));
-        let serving = gateway.serve(submit.clone(), submit.clone(), None);
+        let serving = gateway.serve(submit.clone(), submit.clone());
         let serving = serving.unwrap();
         let agent = Agent::connect(&serving).await;
         agent.ask(1, "tools/list", json!({})).await;
