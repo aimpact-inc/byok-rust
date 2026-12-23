@@ -34,6 +34,8 @@ pub struct Descriptor {
     /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
     /// the user from `cwd` by itself.
     pub instructions: bool,
+    /// The runtime keeps its file tools inside [`Launch::file_scope`].
+    pub file_scope: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
@@ -68,6 +70,19 @@ pub struct Launch {
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
+    /// The only directories that the file tools may use. `None` means every path of the user. It does
+    /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
+    /// is named.
+    pub file_scope: Option<Vec<FileRoot>>,
+}
+
+/// A directory that a task may use, with everything below it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRoot {
+    #[serde(with = "pipe::path")]
+    pub path: PathBuf,
+    /// Without it the files can only be read.
+    pub writable: bool,
 }
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
@@ -369,6 +384,7 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
             can.instructions,
             "instructions",
         ),
+        (launch.file_scope.is_some(), can.file_scope, "file_scope"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
@@ -382,6 +398,9 @@ pub async fn open(runtime: &dyn Runtime, launch: Launch) -> Result<Session, Open
     }
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
+    }
+    if launch.file_scope.is_some() && launch.tool_gate.is_none() {
+        return Err(OpenError::Missing("tool_gate".into()));
     }
     runtime.start(launch).await
 }

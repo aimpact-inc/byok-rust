@@ -1,6 +1,8 @@
 //! A coordinator with real SQLite files, and a device that knows only the wire.
 #![allow(dead_code)] // Each test binary uses its own part.
 
+pub mod server;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;

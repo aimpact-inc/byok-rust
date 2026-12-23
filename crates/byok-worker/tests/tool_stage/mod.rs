@@ -61,7 +61,7 @@ pub fn enter() {
         // Calls the tool in a process that the test can kill.
         "caller" => {
             let trees = Arc::new(ProcessTrees::open(&stage.path("records")).unwrap());
-            let tools = Tools::open(&launch(&stage), trees, None).unwrap();
+            let tools = Tools::open(&launch(&stage), trees).unwrap();
             stage.appear(&role);
             let runtime = tokio::runtime::Runtime::new().unwrap();
             for command in [
