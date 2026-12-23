@@ -355,8 +355,9 @@ impl World {
         let held: BTreeSet<String> = idle.into_iter().chain(resumed).collect();
         assert_eq!(held, self.sessions, "{self:?}");
         // Messages join only while something else keeps the thread busy.
-        if self.thread.joinable(NOW).is_some() {
-            assert!(running.is_some() || queue.len() > 1, "{self:?}");
+        if let Some(joinable) = self.thread.joinable(NOW) {
+            let waits = |queued: &Queued| queued.block.is_none() && queued.turn != *joinable;
+            assert!(running.is_some() || queue.iter().any(waits), "{self:?}");
         }
         assert_eq!(serde_json::from_value::<Thread>(row).unwrap(), self.thread);
     }

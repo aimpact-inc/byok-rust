@@ -570,6 +570,7 @@ impl Thread {
         let queue = &mut self.open().ok()?.queue;
         let place = queue.iter().position(|queued| queued.turn == *turn)?;
         queue.remove(place);
+        self.stop_joining_when_idle();
         self.finish(turn.clone(), Ending::Cancelled, now);
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
@@ -595,7 +596,21 @@ impl Thread {
         next.block = block;
         // A blocked turn takes no more messages: a larger request does not fit better.
         next.joins_until = None;
+        self.stop_joining_when_idle();
         Ok(changed)
+    }
+
+    /// Messages join a turn only while it waits for other work. Without any, it starts at once.
+    fn stop_joining_when_idle(&mut self) {
+        let State::Open(open) = &mut self.state else {
+            return;
+        };
+        let waits = |other: &Queued| other.block.is_none() && other.joins_until.is_none();
+        if self.running.is_none() && !open.queue.iter().any(waits) {
+            for queued in &mut open.queue {
+                queued.joins_until = None;
+            }
+        }
     }
 
     /// Starts the next turn. The caller has checked the Bot, the budget and the slots.
@@ -715,12 +730,7 @@ impl Thread {
                 effects.extend(held.map(|session| Effect::Release { session }));
             }
         }
-        // The turn that waits starts now, so it takes no more messages.
-        if let State::Open(open) = &mut self.state
-            && let [only] = open.queue.as_mut_slice()
-        {
-            only.joins_until = None;
-        }
+        self.stop_joining_when_idle();
         self.finish(running.turn.clone(), ending.clone(), now);
         if let Some(last) = &mut self.last {
             last.reset = reset;
