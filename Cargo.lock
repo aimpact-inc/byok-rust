@@ -371,9 +371,11 @@ dependencies = [
  "hyper-util",
  "rpassword",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "zeroize",
 ]
 

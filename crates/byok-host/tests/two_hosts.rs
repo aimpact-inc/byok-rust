@@ -114,6 +114,7 @@ async fn open(host: &Host) -> String {
         Arc::default(),
         Arc::default(),
         Arc::default(),
+        Arc::default(),
     ));
     address
 }

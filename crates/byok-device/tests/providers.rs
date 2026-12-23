@@ -213,7 +213,10 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
         |providers| put(providers, "second", service(THERE), set("new")).map(|_| ());
     let replace: Change =
         |providers| put(providers, "first", service(THERE), set("new")).map(|_| ());
-    let remove: Change = |providers| providers.remove(&name("first")).map(drop);
+    let remove: Change = |providers| {
+        assert!(providers.remove(&name("first"))?);
+        Ok(())
+    };
     let changes = [
         (
             "create",
@@ -255,6 +258,9 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
             assert_eq!(state(&providers), after, "{what}");
             let entries = device.memory.entries.lock().unwrap().len();
             assert_eq!(entries, after.len(), "{what}: no key is left over");
+            let index = fs::read_to_string(&file).unwrap();
+            let is_named = index.contains("first");
+            assert_eq!(is_named, !after.is_empty(), "{what}: {index}");
         }
     }
 }
