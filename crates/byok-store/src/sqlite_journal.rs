@@ -3,7 +3,7 @@ use crate::{Entry, Journal, StoreError};
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
 use byok_kernel::device::Execution;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
 const JOURNAL: Format = Format {
@@ -83,6 +83,23 @@ impl Journal for SqliteJournal {
                  ON CONFLICT (attempt) DO UPDATE SET state = excluded.state, report = excluded.report",
                 params![attempt, state, entry.offer, entry.report],
             )?;
+            Ok(())
+        });
+        write.await
+    }
+
+    async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
+        let attempts = attempts.to_vec();
+        let write = self.database.run(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for attempt in attempts {
+                transaction.execute(
+                    "DELETE FROM executions WHERE attempt = ?1",
+                    params![attempt.as_str()],
+                )?;
+            }
+            transaction.commit()?;
             Ok(())
         });
         write.await

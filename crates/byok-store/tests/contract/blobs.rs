@@ -1,13 +1,17 @@
 //! Checks shared by all backends of blobs. Each check gets an empty place. Every call to `open`
 //! opens that same place, after the check has dropped what an earlier call returned.
 
+use async_trait::async_trait;
 use byok_kernel::TenantId;
-use byok_store::blobs::{BlobError, BlobId, BlobStore, CHUNK, Limits, Reader, Upload, put, read};
-use std::sync::Arc;
+use byok_store::blobs::{
+    BlobError, BlobId, BlobStore, CHUNK, Limits, Reader, Stage, Unchecked, Upload, put, read,
+};
+use std::sync::{Arc, Mutex};
 
 const ROOMY: Limits = Limits {
     blob: 1 << 30,
     tenant: 1 << 40,
+    uploads: 100,
 };
 
 type Store = Arc<dyn BlobStore>;
@@ -137,6 +141,7 @@ pub async fn wrong_uploads(open: impl AsyncFn(Limits) -> Store) {
     let limits = Limits {
         blob: size,
         tenant: size,
+        uploads: 1,
     };
     let store = open(limits).await;
     let mut other = good.clone();
@@ -161,6 +166,7 @@ pub async fn limits(open: impl AsyncFn(Limits) -> Store) {
     let limits = Limits {
         blob: 60,
         tenant: 100,
+        uploads: 3,
     };
     let (a, b) = (tenant("a"), tenant("b"));
     let store = open(limits).await;
@@ -183,11 +189,16 @@ pub async fn limits(open: impl AsyncFn(Limits) -> Store) {
     let second = begin(&store, &a, &[2; 41]).await;
     assert!(matches!(second, Err(BlobError::NoRoom)));
 
-    // Two uploads of the same new blob count once, and so does a repeated one.
+    // Uploads of the same new blob count once, and so does a repeated one.
     let mut twins = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..3 {
         twins.push(begin(&store, &a, &[3; 20]).await.unwrap());
     }
+    let fourth = begin(&store, &a, &[3; 20]).await;
+    assert!(matches!(fourth, Err(BlobError::Busy)));
+    drop(begin(&store, &b, &[3; 20]).await.unwrap());
+    // One that ends without its bytes takes no room from the others.
+    drop(twins.pop());
     for mut twin in twins {
         twin.write(&[3; 20]).await.unwrap();
         twin.finish().await.unwrap();
@@ -206,6 +217,102 @@ pub async fn limits(open: impl AsyncFn(Limits) -> Store) {
         Err(BlobError::NoRoom)
     ));
     put(&*store, &b, &[5; 60]).await.unwrap();
+}
+
+/// `exchange` is the one of [`exchanged_content`].
+pub async fn a_repair_counts_once(
+    open: impl AsyncFn(Limits) -> Store,
+    exchange: impl AsyncFn(&TenantId, BlobId, &[u8]),
+) {
+    let tenant = tenant("a");
+    let limits = Limits {
+        blob: 60,
+        tenant: 100,
+        uploads: 1,
+    };
+    let store = open(limits).await;
+    let id = put(&*store, &tenant, &[1; 60]).await.unwrap();
+    for damaged in [0, 90] {
+        exchange(&tenant, id, &vec![1; damaged]).await;
+        put(&*store, &tenant, &[1; 60]).await.unwrap();
+    }
+    put(&*store, &tenant, &[2; 40]).await.unwrap();
+    let more = put(&*store, &tenant, &[3]).await;
+    assert!(matches!(more, Err(BlobError::NoRoom)));
+}
+
+/// A store whose next load does not come through.
+struct Faulty {
+    store: Store,
+    fault: Mutex<Option<Fault>>,
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    Error,
+    Silence,
+}
+
+#[async_trait]
+impl BlobStore for Faulty {
+    async fn stage(
+        &self,
+        tenant: &TenantId,
+        id: BlobId,
+        size: u64,
+    ) -> Result<Box<dyn Stage>, BlobError> {
+        self.store.stage(tenant, id, size).await
+    }
+
+    async fn size(&self, tenant: &TenantId, id: BlobId) -> Result<Option<u64>, BlobError> {
+        self.store.size(tenant, id).await
+    }
+
+    async fn load(
+        &self,
+        tenant: &TenantId,
+        id: BlobId,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Unchecked>, BlobError> {
+        let fault = self.fault.lock().unwrap().take();
+        match fault {
+            None => self.store.load(tenant, id, offset, length).await,
+            Some(Fault::Error) => Err(BlobError::Backend("a load failed".into())),
+            Some(Fault::Silence) => std::future::pending().await,
+        }
+    }
+}
+
+/// A part of a blob never looks like the whole.
+pub async fn interrupted_reader(open: impl AsyncFn(Limits) -> Store) {
+    let tenant = tenant("a");
+    let good = bytes(2 * CHUNK + 5);
+    let store = open(ROOMY).await;
+    let id = put(&*store, &tenant, &good).await.unwrap();
+    for fault in [Fault::Error, Fault::Silence] {
+        let faulty = Arc::new(Faulty {
+            store: store.clone(),
+            fault: Mutex::default(),
+        });
+        let reader = Reader::open(faulty.clone(), &tenant, id).await;
+        let mut reader = reader.unwrap().unwrap();
+        let mut all = Vec::new();
+        while all.len() < good.len() {
+            *faulty.fault.lock().unwrap() = Some(fault);
+            // Nobody waits for a load that is silent.
+            tokio::select! {
+                biased;
+                next = reader.next() => {
+                    assert!(matches!(next, Err(BlobError::Backend(_))));
+                }
+                () = std::future::ready(()) => {}
+            }
+            all.extend(reader.next().await.unwrap().unwrap());
+        }
+        assert!(all == good);
+        assert!(reader.next().await.unwrap().is_none());
+    }
 }
 
 pub async fn tenant_isolation(open: impl AsyncFn(Limits) -> Store) {
