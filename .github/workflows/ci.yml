@@ -1,13 +1,11 @@
-# The only checks of a pull request. main.yml runs the slower ones after the merge.
+# Runs by hand, at a milestone of docs/plan.md. Before a merge the author checks the workspace and
+# tests the changed crates.
 name: CI
 
-on:
-  pull_request:
-  push:
-    branches: [main]
+on: workflow_dispatch
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -33,3 +31,123 @@ jobs:
       - name: Check the exported rules without Rust
         run: node crates/byok-kernel/rules/check.mjs
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  # The check job has no Secret Service. The tests start one of their own here, on a bus and in a home
+  # directory that end with them.
+  secret-service:
+    strategy:
+      fail-fast: false
+      matrix:
+        # `secret-tool` prints for people, and this reads it. So the oldest one counts too.
+        os: [ubuntu-22.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
+          dpkg-query --show dbus-daemon gnome-keyring libsecret-tools
+      - run: cargo test --package byok-platform --test key_store --locked -- --include-ignored
+
+  # The check job covers Linux. Windows compiles other code, so it lints it too. macOS runs by hand,
+  # see macos.yml.
+  platform:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --all-targets --locked -- -D warnings
+      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --locked
+
+  # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: interop/run.sh
+
+  # The real programs of the agents against a model on the loopback interface, with a key that is
+  # worth nothing.
+  agents:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Install the oldest versions that the drivers accept
+        working-directory: .github/agents
+        run: |
+          npm ci
+          bin="$PWD/node_modules/.bin/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=$(cygpath --windows "$bin")
+            suffix=.cmd
+          fi
+          echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
+          echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
+      - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
+
+  # The same for pi-runtime, which has no release yet, so this builds one commit of it.
+  # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
+  pi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: aimpact-inc/pi-runtime
+          ref: 8aa3b18b2e7a61176f4249619721bde9a8077670
+          path: pi-runtime
+          persist-credentials: false
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Build pi-runtime
+        working-directory: pi-runtime
+        run: |
+          cargo build --package pi-runtime --bin pi-runtime --locked
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
+      - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output

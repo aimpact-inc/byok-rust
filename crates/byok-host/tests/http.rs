@@ -465,7 +465,7 @@ async fn a_failure_that_may_be_repeated_brings_the_next_attempt() {
     }
     let until = START + MINUTE;
     assert_eq!(host.phase("a", "task").await, Phase::Waiting { until });
-    assert_eq!(host.app.runs().next_wake(START).await.unwrap(), Some(until));
+    assert_eq!(host.app.runs().next_wake().await.unwrap(), Some(until));
 
     host.advance(MINUTE);
     assert!(host.app.runs().advance(until).await.unwrap().is_empty());

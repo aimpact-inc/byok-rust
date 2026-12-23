@@ -1,8 +1,6 @@
 name: TypeScript server
 
-on:
-  push:
-    branches: [main]
+on: workflow_dispatch
 
 concurrency:
   group: ts-server-${{ github.ref }}
