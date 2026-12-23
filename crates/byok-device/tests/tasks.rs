@@ -1,0 +1,759 @@
+//! What a device says to its Host about tasks, and what it does with the answers. The Host is in
+//! memory and plans its refusals. `byok-host/tests/device.rs` has the real one.
+
+#![allow(clippy::unwrap_used)]
+
+use async_trait::async_trait;
+use byok_device::connection::Speaker;
+use byok_device::executions::{Declined, Executions, Work};
+use byok_device::home::DeviceRoot;
+use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tasks};
+use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
+use byok_kernel::Executor;
+use byok_kernel::device::Offer;
+use byok_runtime::testing::ScriptedRuntime;
+use byok_runtime::{
+    Control, ControlError, Descriptor, Event, Launch, OpenError, Runtime, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+};
+use byok_store::{SqliteJournal, SqliteMailbox};
+use byok_wire::v9::common::ClientVersion;
+use byok_wire::v9::http::{
+    ActivityIngress, Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
+    MessagesSendResponse,
+};
+use byok_wire::v9::{Count, Envelope, Int, Positive};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::{Instant, sleep, timeout};
+
+/// A prompt of the agent that waits for the Host before it uses a tool.
+const ASK: &str = "ask";
+/// A prompt that never ends.
+const WAIT: &str = "wait";
+/// A prompt that has a second before every event.
+const SLOW: &str = "slow";
+
+const HOLD: Duration = Duration::from_secs(50);
+const MOST_BATCH: usize = 100_000;
+
+// --- The agent ----------------------------------------------------------------------------------
+
+/// Plays the same events for every prompt but [`ASK`] and [`WAIT`].
+#[derive(Clone, Debug)]
+struct Agent {
+    descriptor: Descriptor,
+    events: Vec<Event>,
+}
+
+#[derive(Debug)]
+struct Playing {
+    agent: Agent,
+    gate: Option<Arc<dyn ToolGate>>,
+    events: Mutex<Option<mpsc::Sender<Event>>>,
+}
+
+#[async_trait]
+impl Runtime for Agent {
+    fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let (sender, events) = mpsc::channel(100);
+        let control = Arc::new(Playing {
+            agent: self.clone(),
+            gate: launch.tool_gate,
+            events: Mutex::new(Some(sender)),
+        });
+        Ok(Session { control, events })
+    }
+}
+
+#[async_trait]
+impl Control for Playing {
+    fn session_ref(&self) -> SessionRef {
+        SessionRef("session-1".into())
+    }
+
+    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+        let sender = self.events.lock().unwrap().clone().unwrap();
+        let mut events = self.agent.events.clone();
+        if text == WAIT {
+            return Ok(());
+        }
+        let gate = self.gate.clone().filter(|_| text == ASK);
+        let pause = Duration::from_secs(u64::from(text == SLOW));
+        tokio::spawn(async move {
+            if let Some(gate) = gate {
+                let call = ToolCall {
+                    name: "write".into(),
+                    arguments: r#"{"path":"a"}"#.into(),
+                };
+                let verdict = gate.authorize(&call).await;
+                events = vec![say(&format!("{verdict:?}")), end()];
+            }
+            for event in events {
+                sleep(pause).await;
+                if sender.send(event).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn steer(&self, _text: String) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), StillRunning> {
+        self.events.lock().unwrap().take();
+        Ok(())
+    }
+}
+
+struct Admit(Agent);
+
+#[async_trait]
+impl Admission for Admit {
+    async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        let assignment = Assignment::read(content)?;
+        Ok(Work {
+            runtime: Arc::new(self.0.clone()),
+            launch: place.launch(BTreeMap::new()),
+            host_approves: assignment.instruction == ASK,
+            prompt: assignment.instruction,
+            time_limit: assignment.time_limit,
+        })
+    }
+}
+
+fn say(delta: &str) -> Event {
+    Event::Text {
+        delta: delta.into(),
+    }
+}
+
+fn end() -> Event {
+    Event::TurnEnded(TurnEnd::Completed)
+}
+
+// --- The Host -----------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct State {
+    inbox: Vec<String>,
+    cursor: i64,
+    received: Vec<(Instant, Value)>,
+    /// The next answers to a type of message. `None` accepts it, and so does everything after them.
+    refusals: HashMap<&'static str, VecDeque<&'static str>>,
+}
+
+#[derive(Default)]
+struct Host {
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+impl Host {
+    fn send(&self, name: &str, payload: &Value) {
+        let mut state = self.state.lock().unwrap();
+        let seq = state.inbox.len() + 1;
+        let mut message = json!({
+            "v": 9,
+            "id": id(seq),
+            "ts": "2026-01-01T00:00:00Z",
+            "type": name,
+            "seq": seq,
+            "payload": payload,
+        });
+        if name.starts_with("task.") {
+            message["task_id"] = json!("task-1");
+        }
+        state.inbox.push(message.to_string());
+        self.changed.notify_one();
+    }
+
+    fn refuse(&self, name: &'static str, reasons: &[&'static str]) {
+        let mut state = self.state.lock().unwrap();
+        state
+            .refusals
+            .insert(name, reasons.iter().copied().collect());
+    }
+
+    fn received(&self, name: &str) -> Vec<Value> {
+        let state = self.state.lock().unwrap();
+        let received = state.received.iter().map(|(_, message)| message);
+        let named = received.filter(|message| message["type"] == name);
+        named.map(|message| message["payload"].clone()).collect()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let received = state.received.iter().map(|(_, message)| message);
+        let name = |message: &Value| message["type"].as_str().unwrap().to_owned();
+        received.map(name).collect()
+    }
+
+    async fn until(&self, name: &str, count: usize) -> Vec<Value> {
+        let arrived = async {
+            while self.received(name).len() < count {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let in_time = timeout(Duration::from_secs(600), arrived).await;
+        assert!(in_time.is_ok(), "no {name} in {:?}", self.names());
+        self.received(name)
+    }
+}
+
+fn id(seq: usize) -> String {
+    format!("00000000-0000-4000-8000-{seq:012}")
+}
+
+#[async_trait]
+impl Transport for Host {
+    async fn connect(&self, _cursor: Count) -> Result<(), Lost> {
+        Ok(())
+    }
+
+    async fn events(&self, query: EventsPollQuery) -> Result<EventsPollResponse, Lost> {
+        let cursor = query.cursor.unwrap().get();
+        self.state.lock().unwrap().cursor = cursor;
+        let after = query.after_seq.map_or(cursor, |after| after.get()) as usize;
+        let page = |messages: &[String]| {
+            let (events, until) = (messages.join(","), after + messages.len());
+            let ingress = r#"{"activityMaxEvents":50,"activityMaxBytes":100000}"#;
+            let page = format!(r#"{{"events":[{events}],"cursor":{until},"ingress":{ingress}}}"#);
+            EventsPollResponse::decode(&page).unwrap()
+        };
+        loop {
+            let waiting = self.state.lock().unwrap().inbox[after..].to_vec();
+            if !waiting.is_empty() {
+                return Ok(page(&waiting));
+            }
+            if timeout(HOLD, self.changed.notified()).await.is_err() {
+                return Ok(page(&[]));
+            }
+        }
+    }
+
+    async fn messages(&self, request: &MessagesSendRequest) -> Result<MessagesSendResponse, Lost> {
+        assert!(request.encode().len() <= MessagesSendRequest::MAX_BODY);
+        let mut state = self.state.lock().unwrap();
+        let mut outcomes = Vec::new();
+        for entry in request.messages() {
+            // Every message keeps the rules of its type.
+            Envelope::decode(entry.text()).unwrap().typed().unwrap();
+            let message: Value = serde_json::from_str(entry.text()).unwrap();
+            let name = message["type"].as_str().unwrap();
+            let refusal = state.refusals.get_mut(name).and_then(VecDeque::pop_front);
+            let mut outcome = json!({ "id": message["id"], "outcome": "accepted" });
+            if let Some(reason) = refusal {
+                outcome["outcome"] = json!("rejected");
+                outcome["reason"] = json!(reason);
+            }
+            outcomes.push(outcome);
+            state.received.push((Instant::now(), message));
+        }
+        let response = json!({ "accepted": outcomes.len(), "outcomes": outcomes });
+        Ok(MessagesSendResponse::decode(&response.to_string()).unwrap())
+    }
+}
+
+/// Lives until the device has ended.
+struct Device {
+    host: Arc<Host>,
+    _place: TempDir,
+}
+
+impl Device {
+    /// An agent that plays `events`, connected with its Host.
+    async fn start(events: Vec<Event>) -> Self {
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().canonicalize().unwrap();
+        let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
+        let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
+        let ingress = ActivityIngress {
+            activity_max_events: Positive::new(50).unwrap(),
+            activity_max_bytes: Int::new(MOST_BATCH as i64).unwrap(),
+        };
+        let speaker = Speaker {
+            device_id: "device-1".into(),
+            client_version: Some(ClientVersion::new("1.2.3").unwrap()),
+            ingress: watch::channel(Some(ingress)).1,
+        };
+        let outbox = Arc::new(TaskOutbox::new(post, speaker));
+        let homes = DeviceRoot::open(&path.join("root"))
+            .unwrap()
+            .recover()
+            .await;
+        let agent = Agent {
+            descriptor: Descriptor {
+                id: Executor::new("pi").unwrap(),
+                tool_gate: true,
+                steer: true,
+                ..ScriptedRuntime::plain().descriptor().clone()
+            },
+            events,
+        };
+        let workspaces = AgentWorkspaces::new(&homes, Arc::new(Admit(agent)));
+        let journal = SqliteJournal::open(&path.join("journal")).unwrap();
+        let executions = Executions::open(
+            homes,
+            Arc::new(journal),
+            Arc::new(workspaces),
+            outbox.clone(),
+        );
+        let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
+        let host = Arc::new(Host::default());
+        let transport = host.clone();
+        tokio::spawn(async move { connection.run(&*transport, tasks).await });
+        Self {
+            host,
+            _place: place,
+        }
+    }
+
+    async fn with_offer(events: Vec<Event>, instruction: &str) -> Self {
+        let device = Self::start(events).await;
+        device.host.send("task.offer", &offer(instruction));
+        device
+    }
+}
+
+fn agent_ref() -> Value {
+    json!({ "agentId": "agent", "profileRevision": "7" })
+}
+
+fn offer(instruction: &str) -> Value {
+    json!({
+        "instruction": instruction,
+        "agentRef": agent_ref(),
+        "session": { "mode": "resume", "sessionRef": "earlier" },
+        "target": { "lane": "auto" },
+    })
+}
+
+// --- A task -------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_task_goes_from_its_offer_to_its_report() {
+    let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+    let deepest = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let started = |call: &str, input: &str| Event::ToolStarted {
+        call: call.into(),
+        name: "bash".into(),
+        input: Some(ToolText::Whole(input.into())),
+    };
+    let ended = |call: &str, output| Event::ToolEnded {
+        call: call.into(),
+        failed: call == "2",
+        output: Some(output),
+    };
+    let long = "\"\u{1}é".repeat(100_000);
+    let cut = ToolText::Cut {
+        head: "h".repeat(400_000),
+        tail: "t".repeat(400_000),
+        total: 3_000_000,
+    };
+    let events = vec![
+        say("Let me "),
+        say("look."),
+        started("1", r#"{"command":"ls"}"#),
+        ended("1", ToolText::Whole("[INFO] fine".into())),
+        started("2", &deep),
+        ended("2", ToolText::Whole(long.clone())),
+        started("3", &deepest),
+        ended("3", cut),
+        Event::Usage {
+            input_tokens: Some(30),
+            output_tokens: Some(4),
+            cache_read_tokens: Some(20),
+            cache_write_tokens: None,
+        },
+        say("Done."),
+        end(),
+    ];
+    let device = Device::with_offer(events, "go").await;
+    let host = &device.host;
+    let complete = host.until("task.complete", 1).await.remove(0);
+
+    let claim = json!({
+        "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
+    });
+    assert_eq!(host.received("task.claim"), [claim]);
+    let mut expected = json!({
+        "executor": { "id": "pi" },
+        "summary": "Let me look.Done.",
+        "finalMessage": "Done.",
+        "sessionRef": "session-1",
+        "usage": {
+            "runtime": "pi",
+            "promptTokens": 30,
+            "completionTokens": 4,
+            "cachedInputTokens": 20,
+            "clientVersion": "1.2.3",
+        },
+        "agentRef": agent_ref(),
+    });
+    expected["usage"]["reportedAt"] = complete["usage"]["reportedAt"].clone();
+    assert_eq!(complete, expected);
+
+    let mut names = host.names();
+    names.dedup();
+    let order = [
+        "task.claim",
+        "task.started",
+        "task.progress",
+        "task.complete",
+    ];
+    assert_eq!(names, order);
+    let batches = host.received("task.progress");
+    let mut events = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        assert_eq!(batch["seq"], index + 1);
+        assert!(batch["events"].to_string().len() <= MOST_BATCH);
+        events.extend(batch["events"].as_array().unwrap().clone());
+    }
+    // The pieces of a text are one event.
+    let tool = |kind: &str, call: &str| json!({ "type": kind, "tool": "bash", "toolCallId": call });
+    let mut used = tool("tool_use", "1");
+    used["input"] = json!({ "command": "ls" });
+    let mut result = tool("tool_result", "1");
+    result["output"] = json!("[INFO] fine");
+    result["isError"] = json!(false);
+    assert_eq!(
+        events[0],
+        json!({ "type": "progress", "text": "Let me look." })
+    );
+    assert_eq!(events[1..3], [used, result]);
+    let usage = json!({
+        "type": "usage", "inputTokens": 30, "cachedInputTokens": 20, "outputTokens": 4,
+    });
+    assert_eq!(events[7], usage);
+    assert_eq!(events[8]["text"], "Done.");
+    assert_eq!(events[9], json!({ "type": "turn_end" }));
+    assert_eq!(events.len(), 10);
+
+    let spilled = [
+        (&events[3], "input", deep.len(), "nests"),
+        (&events[4], "output", long.len(), "long"),
+        (&events[5], "input", deepest.len(), "nests"),
+        (&events[6], "output", 3_000_000, "long"),
+    ];
+    for (event, field, total, why) in spilled {
+        assert!(event.to_string().len() <= 64 * 1024);
+        let (spill, preview) = (&event["spill"], &event[field]["preview"]);
+        assert_eq!(spill["field"], field);
+        assert_eq!(spill["totalBytes"], total);
+        assert!(spill["unstoredReason"].as_str().unwrap().contains(why));
+        let [head, tail] = ["head", "tail"].map(|part| preview[part].as_str().unwrap());
+        assert_eq!(spill["omittedBytes"], total - head.len() - tail.len());
+        // The room of an event is used, not only kept.
+        assert!(total < 1000 || head.len() + tail.len() > 30_000 || why == "long");
+    }
+    let preview = &events[4]["output"]["preview"];
+    assert!(long.starts_with(preview["head"].as_str().unwrap()));
+    assert!(long.ends_with(preview["tail"].as_str().unwrap()));
+    assert!(
+        events[6]["output"]["preview"]["tail"]
+            .as_str()
+            .unwrap()
+            .ends_with('t')
+    );
+}
+
+/// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).
+#[tokio::test(start_paused = true)]
+async fn a_result_that_no_request_can_hold_becomes_a_failure() {
+    let device = Device::with_offer(vec![say(&"a\n".repeat(400_000)), end()], "go").await;
+    let fail = device.host.until("task.fail", 1).await.remove(0);
+    assert_eq!(fail["reason"], "terminal_result_too_large");
+    assert_eq!(fail["retryable"], false);
+    assert!(device.host.received("task.complete").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_ends_the_task_even_when_its_reason_cannot_be_read() {
+    let device = Device::with_offer(vec![], WAIT).await;
+    device.host.until("task.started", 1).await;
+    device.host.send("task.cancel", &json!({ "reason": 7 }));
+    let cancelled = device.host.until("task.cancelled", 1).await.remove(0);
+    let expected = json!({ "executor": { "id": "pi" }, "agentRef": agent_ref() });
+    assert_eq!(cancelled, expected);
+}
+
+// --- What this device cannot do -----------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn what_this_device_cannot_do_is_declined_with_a_code() {
+    let blob = json!({
+        "blobId": "b", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
+        "contentType": "image/png",
+    });
+    let sealing = |categories: &[&str]| {
+        json!({
+            "scopeId": id(1), "epoch": 1, "categories": categories,
+        })
+    };
+    let fresh = json!({ "mode": "fresh" });
+    let policy = json!({
+        "policyRevision": "r",
+        "activity": { "delivery": "latest-value", "maxCoalesceMs": 1, "maxEventBytes": 1 },
+        "reliable": {
+            "maxPendingEventsPerAgent": 1,
+            "maxPendingBytesPerAgent": 1,
+            "maxPendingBytesPerTenant": 1,
+        },
+        "transfers": { "workspace": "disabled", "transcript": "disabled", "artifact": "disabled" },
+    });
+    let message = json!({
+        "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1,
+    });
+    let preparation = json!({ "reference": "r", "requestDigest": "d" });
+    let document = json!({
+        "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+    });
+    let missing = "offer_capability_missing";
+    for (changes, code) in [
+        (
+            json!({ "instruction": { "blobRef": blob } }),
+            "unsupported_input",
+        ),
+        (
+            json!({ "images": [{ "blob": blob, "mediaType": "image/png" }] }),
+            missing,
+        ),
+        (json!({ "homeAccess": "memory-reader" }), missing),
+        (json!({ "requiredToolsets": ["mail"] }), missing),
+        (json!({ "requiredSkills": ["mail"] }), missing),
+        (
+            json!({ "egressPolicy": policy, "messageEgress": message }),
+            missing,
+        ),
+        (json!({ "coordinator": true }), "coordinator_unsupported"),
+        (json!({ "agentMemory": "read" }), "agent_memory_unavailable"),
+        (
+            json!({ "agentMemoryCommit": "on-success" }),
+            "agent_memory_commit_unavailable",
+        ),
+        (
+            json!({ "nativeSessions": { "fromMs": 1, "toMs": 2 } }),
+            "native_sessions_unsupported",
+        ),
+        (
+            json!({ "terminalProjection": document }),
+            "result_contract_unknown",
+        ),
+        (
+            json!({
+                "instruction": null, "session": fresh, "egressPolicy": policy,
+                "agentMemory": "none", "preparation": preparation,
+            }),
+            "input_preparation_unconfigured",
+        ),
+        (json!({ "sealing": sealing(&["agent-message"]) }), missing),
+        (
+            json!({ "sealing": sealing(&["memory-projection"]) }),
+            missing,
+        ),
+        // Its reason would have to be sealed.
+        (
+            json!({ "sealing": sealing(&["task-output", "agent-message"]) }),
+            "sealed_key_unavailable",
+        ),
+        (
+            json!({ "sealing": sealing(&["task-output"]) }),
+            "sealed_key_unavailable",
+        ),
+        (json!({ "later": true }), "invalid_request"),
+        (
+            json!({ "later": true, "sealing": 7 }),
+            "sealed_key_unavailable",
+        ),
+    ] {
+        let device = Device::start(vec![end()]).await;
+        let mut offer = offer("go");
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+            if value.is_null() {
+                offer.as_object_mut().unwrap().remove(name);
+            }
+        }
+        device.host.send("task.offer", &offer);
+        let decline = device.host.until("task.decline", 1).await.remove(0);
+        assert_eq!(decline["code"], code, "{changes}: {decline}");
+        assert_eq!(decline["retryable"], false, "{changes}");
+        assert_eq!(decline["agentRef"], agent_ref(), "{changes}");
+        if code.starts_with("sealed") {
+            assert_eq!(decline["reason"], code, "{changes}");
+        }
+        assert_eq!(device.host.names(), ["task.decline"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
+    let device = Device::with_offer(vec![], WAIT).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    let blob = json!({
+        "blobId": "b", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 1,
+        "contentType": "image/png",
+    });
+    let images = json!([{ "blob": blob, "mediaType": "image/png" }]);
+    host.send("task.steer", &json!({ "text": "look", "images": images }));
+    host.send("task.steer", &json!({ "text": 7 }));
+    let refused = host.until("task.steer_refused", 2).await;
+    let expected = [(2, "steer_unsupported"), (3, "invalid_request")];
+    let expected =
+        expected.map(|(seq, reason)| json!({ "steerMessageId": id(seq), "reason": reason }));
+    assert_eq!(refused, expected);
+
+    let hash = format!("sha256:{}", "0".repeat(64));
+    let projection = json!({
+        "requestId": id(9), "agentRef": agent_ref(), "projectionHash": hash, "projection": {},
+    });
+    host.send("agent.home.projection", &projection);
+    host.send("task.cancel", &json!({}));
+    host.until("task.cancelled", 1).await;
+    sleep(Duration::from_secs(300)).await;
+    // The projection is message 4. A later version of the device gets it.
+    assert_eq!(host.state.lock().unwrap().cursor, 3);
+}
+
+// --- Refusals of the Host -----------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_the_host_never_takes_gives_way_to_one_without_content() {
+    for (events, report, expected) in [
+        (
+            vec![say("secret"), end()],
+            "task.complete",
+            json!({
+                "executor": { "id": "pi" },
+                "reason": REPORT_REFUSED,
+                "retryable": false,
+                "failure": { "class": "unknown" },
+                "agentRef": agent_ref(),
+            }),
+        ),
+        (
+            vec![Event::TurnEnded(TurnEnd::Interrupted)],
+            "task.fail",
+            json!({
+                "executor": { "id": "pi" },
+                "reason": REPORT_REFUSED,
+                "retryable": false,
+                "failure": { "class": "unknown" },
+                "agentRef": agent_ref(),
+            }),
+        ),
+    ] {
+        let device = Device::start(events).await;
+        device.host.refuse(report, &["payload_invalid"]);
+        device.host.send("task.offer", &offer("go"));
+        let last = usize::from(report == "task.fail");
+        let fails = device.host.until("task.fail", last + 1).await;
+        assert_eq!(fails[last], expected);
+    }
+
+    // The Host refuses this one too. There is nothing left to say, so the device says it once.
+    let device = Device::start(vec![end()]).await;
+    device.host.refuse("task.complete", &["limit_exceeded"]);
+    device.host.refuse("task.fail", &["limit_exceeded"; 5]);
+    device.host.send("task.offer", &offer("go"));
+    device.host.until("task.fail", 1).await;
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(device.host.received("task.fail").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_may_be_too_early_comes_again_after_its_claim_and_not_at_once() {
+    let device = Device::start(vec![end()]).await;
+    device.host.refuse("task.complete", &["not_permitted"; 2]);
+    device.host.send("task.offer", &offer("go"));
+    device.host.until("task.complete", 3).await;
+    sleep(Duration::from_secs(3600)).await;
+    let mut names = device.host.names();
+    names.retain(|name| name != "task.progress");
+    let round = ["task.claim", "task.started", "task.complete"];
+    assert_eq!(names, round.repeat(3));
+    let state = device.host.state.lock().unwrap();
+    let reports = state.received.iter();
+    let reports: Vec<_> = reports
+        .filter(|(_, message)| message["type"] == "task.complete")
+        .collect();
+    assert_eq!(reports[0].1, reports[1].1, "the same bytes");
+    assert!(reports[1].0 - reports[0].0 >= Duration::from_millis(1600));
+    assert!(reports[2].0 - reports[1].0 >= Duration::from_millis(3200));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_is_never_permitted_costs_a_few_messages() {
+    let device = Device::start(vec![end()]).await;
+    device.host.refuse("task.complete", &["not_permitted"; 100]);
+    device.host.send("task.offer", &offer("go"));
+    sleep(Duration::from_secs(24 * 3600)).await;
+    let reports = device.host.received("task.complete").len();
+    assert_eq!(reports, 1 + MOST_TRIES as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_the_host_refuses_starts_no_work() {
+    let device = Device::start(vec![end()]).await;
+    device.host.refuse("task.claim", &["state_conflict"]);
+    device.host.send("task.offer", &offer("go"));
+    let decline = device.host.until("task.decline", 1).await.remove(0);
+    let reason = "the Host refused the claim: state_conflict";
+    assert_eq!(decline["reason"], reason);
+    assert_eq!(device.host.names(), ["task.claim", "task.decline"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_reaches_the_host_and_one_that_it_does_not_take_is_answered_no() {
+    let device = Device::with_offer(vec![], ASK).await;
+    let ask = device.host.until("task.await_approval", 1).await.remove(0);
+    let expected = json!({ "summary": r#"write {"path":"a"}"#, "approvalId": "1" });
+    assert_eq!(ask, expected);
+    device
+        .host
+        .send("task.approve", &json!({ "approvalId": "1" }));
+    let complete = device.host.until("task.complete", 1).await.remove(0);
+    assert_eq!(complete["summary"], format!("{:?}", Verdict::Allow));
+
+    let device = Device::start(vec![]).await;
+    device
+        .host
+        .refuse("task.await_approval", &["type_unsupported"]);
+    device.host.send("task.offer", &offer(ASK));
+    let complete = device.host.until("task.complete", 1).await.remove(0);
+    let denied = complete["summary"].as_str().unwrap();
+    assert!(denied.starts_with("Deny"), "{denied}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
+    let events = vec![say("a"), say("b"), say("c"), end()];
+    let device = Device::start(events.clone()).await;
+    device.host.send("task.offer", &offer(SLOW));
+    device.host.until("task.complete", 1).await;
+    assert_eq!(device.host.received("task.progress").len(), 4);
+
+    let device = Device::start(events).await;
+    device.host.refuse("task.progress", &["type_unsupported"]);
+    device.host.send("task.offer", &offer(SLOW));
+    device.host.until("task.complete", 1).await;
+    assert_eq!(device.host.received("task.progress").len(), 1);
+}
