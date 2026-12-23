@@ -85,6 +85,8 @@ impl fmt::Debug for Work {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
     pub runtime: Descriptor,
+    /// See [`Work::host_approves`].
+    pub host_approves: bool,
     /// From the start of the admission to its end, with the wait for the home of the agent.
     pub took: Duration,
 }
@@ -582,6 +584,7 @@ impl Task {
                     };
                     let admitted = admitted.map(|(work, took)| Admitted {
                         runtime: work.runtime.descriptor().clone(),
+                        host_approves: work.host_approves,
                         took: *took,
                     });
                     let outgoing = Outgoing::Execution {

@@ -98,15 +98,16 @@ const AROUND_MESSAGE: usize = 64;
 const MOST_SUMMARY_BYTES: usize = 4096;
 
 /// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
-/// The Host steers only a task whose claim says that it can.
-pub fn capabilities(runtime: &Descriptor) -> RuntimeCapabilities {
+/// The Host steers only a task whose claim says that it can. See
+/// [`Work::host_approves`](crate::executions::Work::host_approves).
+pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         steer: Some(runtime.steer),
         // This device refuses an offer with images, and one with tools of the Host.
         images: Some(false),
         mcp_toolsets: Some(false),
         resume: Some(runtime.resume),
-        approval_interactive: Some(runtime.tool_gate),
+        approval_interactive: Some(runtime.tool_gate && host_approves),
         skills: None,
         message_draft: None,
         tool_authorization_auto: None,
@@ -267,7 +268,8 @@ impl TaskOutbox {
             device_id: self.speaker.device_id.clone(),
             agent_ref: Some(stored.offer.terms().agent_ref.clone()),
             executor: claimed(executor),
-            capabilities: admitted.map(|admitted| capabilities(&admitted.runtime)),
+            capabilities: admitted
+                .map(|admitted| capabilities(&admitted.runtime, admitted.host_approves)),
             admission: took.map(|total_ms| AdmissionTimings {
                 total_ms,
                 agent_home_wait_ms: None,
