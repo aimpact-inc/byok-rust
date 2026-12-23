@@ -101,6 +101,7 @@ pub struct Launch {
     pub records: OsString,
     pub cwd: OsString,
     pub scratch: OsString,
+    pub state: OsString,
     pub executable: Option<OsString>,
     pub model: Option<String>,
     pub provider: Option<Provider>,

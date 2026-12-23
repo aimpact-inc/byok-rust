@@ -9,6 +9,7 @@ fn launch() -> Launch {
     Launch {
         cwd: "/workspace".into(),
         scratch: "/scratch".into(),
+        state: "/state".into(),
         env: [("PATH".into(), "/usr/bin".into())].into(),
         executable: None,
         model: None,

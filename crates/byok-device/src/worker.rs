@@ -232,6 +232,7 @@ impl Runtime for WorkerRuntime {
         let Launch {
             cwd,
             scratch,
+            state,
             mut env,
             executable,
             model,
@@ -251,6 +252,7 @@ impl Runtime for WorkerRuntime {
             records: self.workers.records.clone().into(),
             cwd: cwd.into(),
             scratch: scratch.into(),
+            state: state.into(),
             executable: executable.map(Into::into),
             model,
             provider,

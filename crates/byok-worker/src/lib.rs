@@ -181,6 +181,7 @@ async fn session(
         let launch = Launch {
             cwd: launch.cwd.into(),
             scratch: launch.scratch.into(),
+            state: launch.state.into(),
             env: std::env::vars_os().collect(),
             executable: launch.executable.map(Into::into),
             model: launch.model,

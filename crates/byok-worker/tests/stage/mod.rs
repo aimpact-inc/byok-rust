@@ -39,12 +39,13 @@ impl Stage {
     }
 
     pub fn launch(&self) -> Launch {
-        for name in ["workspace", "scratch", "tmp"] {
+        for name in ["workspace", "scratch", "state", "tmp"] {
             fs::create_dir_all(self.path(name)).unwrap();
         }
         Launch {
             cwd: self.path("workspace"),
             scratch: self.path("scratch"),
+            state: self.path("state"),
             env: self.env(),
             executable: None,
             model: None,

@@ -40,6 +40,9 @@ pub struct Launch {
     pub cwd: PathBuf,
     /// The temporary directory of the agent. Removed after [`Control::close`] succeeds.
     pub scratch: PathBuf,
+    /// Where the runtime keeps what a later [`Launch::resume`] needs. The device provides it, keeps it
+    /// between sessions and gives it to nobody else. It is neither in `cwd` nor in `scratch`.
+    pub state: PathBuf,
     /// The complete environment of the agent, not an overlay. The device decides what the agent
     /// inherits from the user.
     pub env: BTreeMap<OsString, OsString>,
