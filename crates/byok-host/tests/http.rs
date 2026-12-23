@@ -191,7 +191,7 @@ async fn a_pairing_code_allows_few_wrong_tries() {
     let outdated = |code: &str| {
         let mut device = Device::new(3);
         device.machine = Some("a".repeat(64));
-        device.expected = Some("x".repeat(43));
+        device.expected = Some("A".repeat(43));
         device.pairing(code)
     };
     let guess = |code: &str| Device::new(3).pairing(&format!("{}00000000", &code[..4]));
