@@ -242,6 +242,14 @@ impl Host {
         named.map(|message| message["payload"].clone()).collect()
     }
 
+    fn ids(&self, name: &str) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let received = state.received.iter().map(|(_, message)| message);
+        let named = received.filter(|message| message["type"] == name);
+        let id = |message: &Value| message["id"].as_str().unwrap().to_owned();
+        named.map(id).collect()
+    }
+
     fn names(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         let received = state.received.iter().map(|(_, message)| message);
@@ -654,6 +662,12 @@ async fn other_messages_are_refused_kept_at_the_host_or_ignored() {
     let expected =
         expected.map(|(seq, reason)| json!({ "steerMessageId": id(seq), "reason": reason }));
     assert_eq!(refused, expected);
+    // The Host takes a refusal only under the id that belongs to its steer.
+    let ids = [
+        "2f9852e8-9b61-8862-9895-f4e6a7b13277",
+        "6675cfb7-36c8-81cc-8066-6970c0dbf4dc",
+    ];
+    assert_eq!(host.ids("task.steer_refused"), ids);
 
     let hash = format!("sha256:{}", "0".repeat(64));
     let projection = json!({
