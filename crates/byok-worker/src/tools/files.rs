@@ -138,6 +138,12 @@ fn not_regular() -> io::Error {
     io::Error::other("It is not a regular file.")
 }
 
+/// What can be read at a path.
+pub(super) enum Opened {
+    File(File),
+    Folder(Directory),
+}
+
 /// A file that can be replaced.
 #[derive(Debug)]
 pub(super) struct Target {
@@ -212,9 +218,9 @@ impl Files {
         Ok(resolved)
     }
 
-    /// Opens a file for reading. macOS has characters in its file names that a model types
+    /// Opens a file or a folder for reading. macOS has characters in its file names that a model types
     /// differently, so these spellings are tried too.
-    pub(super) fn open(&self, path: &Path) -> Result<File, Failure> {
+    pub(super) fn open(&self, path: &Path) -> Result<Opened, Failure> {
         let first = match self.open_exactly(path) {
             Err(error) if error.is(io::ErrorKind::NotFound) => error,
             result => return result,
@@ -232,21 +238,30 @@ impl Files {
             .ok_or(first)
     }
 
-    fn open_exactly(&self, path: &Path) -> Result<File, Failure> {
+    fn open_exactly(&self, path: &Path) -> Result<Opened, Failure> {
         if let Some(limit) = &self.limit
             && limit.by == By::Task
         {
-            return limit.target(path, false)?.open();
+            let target = limit.target(path, false)?;
+            return match target.open() {
+                Err(error) if error.is(io::ErrorKind::IsADirectory) => {
+                    let folder = target.directory.open_dir(&target.path);
+                    folder
+                        .map(Opened::Folder)
+                        .map_err(|error| target.explain(error))
+                }
+                file => file.map(Opened::File),
+            };
         }
         // Looked at first, because to open a pipe can take forever.
         let metadata = fs::metadata(path)?;
         if metadata.is_dir() {
-            return Err(io::Error::from(io::ErrorKind::IsADirectory).into());
+            return Ok(Opened::Folder(Directory::follow(path)?));
         }
         if !metadata.is_file() {
             return Err(not_regular().into());
         }
-        Ok(File::open(path)?)
+        Ok(Opened::File(File::open(path)?))
     }
 
     /// Creates the directories above a file.

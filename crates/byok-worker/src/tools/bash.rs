@@ -25,9 +25,10 @@ const HELD: usize = 2 * MAX_BYTES;
 /// A command that never stops writing must not fill the disk.
 const MAX_SAVED: u64 = 1 << 30;
 
-/// The model can pass it on to the user.
-const NOT_ALLOWED: &str =
-    "The user of this device does not let agents run commands without asking.";
+/// The model can pass the first sentence on to the user. The description of `read` does not tell the
+/// second one, because a session keeps the descriptions that it began with.
+const NOT_ALLOWED: &str = "The user of this device does not let agents run commands without asking. \
+    To see what is in a folder, read the folder.";
 
 #[derive(Deserialize)]
 pub(super) struct Bash {

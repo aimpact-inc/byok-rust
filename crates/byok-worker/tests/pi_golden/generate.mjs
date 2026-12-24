@@ -57,7 +57,6 @@ const cases = [
   ['read', { path: 'a' }, { 'work/a': many('x', 51201) }],
   ['read', { path: 'a' }, { 'work/a': many('é', 1000000) }],
   ['read', { path: 'gone' }, {}],
-  ['read', { path: '.' }, {}],
   ['read', { path: 'a/b' }, { 'work/a': 'a' }, 'unix'],
   ['read', { path: '../out/a' }, { 'out/a': 'outside' }],
   ['read', { path: '{stage}/out/a' }, { 'out/a': 'outside' }],
