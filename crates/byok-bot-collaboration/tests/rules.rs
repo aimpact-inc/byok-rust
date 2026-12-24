@@ -22,6 +22,7 @@ const NOTHING: Reach<'static> = Reach {
     open_routines: None,
     active: 0,
     providers: &[],
+    replaces: None,
     limits: &Limits::DEFAULT,
 };
 const MAX_MESSAGES: usize = 3;
@@ -322,6 +323,7 @@ impl World {
                     turn: next.turn.clone(),
                     run: RunId::new(format!("r{}", self.runs)).unwrap(),
                     setup: setup(opening),
+                    replaces: None,
                     room: room(&self.slots[0], &self.slots[*device], DEVICE_LIMIT),
                     limits: &Limits::DEFAULT,
                 }
@@ -1206,6 +1208,7 @@ fn a_session_continues_only_with_the_same_setup() {
             turn: turn("t1"),
             run: RunId::new("second").unwrap(),
             setup,
+            replaces: None,
             room: room(&world.slots[0], &world.slots[on], DEVICE_LIMIT),
             limits: &Limits::DEFAULT,
         };
@@ -1238,6 +1241,7 @@ fn start(id: &str, slots: &[Slots; 3], limit: usize, limits: &Limits) -> Result<
         turn: turn("t0"),
         run: RunId::new("run").unwrap(),
         setup: setup("1"),
+        replaces: None,
         room: room(&slots[0], &slots[1], limit),
         limits,
     };
@@ -1358,6 +1362,7 @@ fn a_blocked_turn_waits_for_a_slot_once_its_budget_is_raised() {
             turn: turn("t0"),
             run: RunId::new("run").unwrap(),
             setup: setup("1"),
+            replaces: None,
             room: room(&world.slots[0], &world.slots[1], device_limit),
             limits,
         };
@@ -1553,6 +1558,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         turn: turn("t0"),
         run: RunId::new("run").unwrap(),
         setup: setup("1"),
+        replaces: None,
         room: room(workers, device, DEVICE_LIMIT),
         limits: &Limits::DEFAULT,
     };

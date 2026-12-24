@@ -33,6 +33,6 @@ and compares what a user or the Host can observe. It counts each group.
 
 | Category | Cases | List in the test |
 | --- | ---: | --- |
-| Same result | 741 | |
-| Documented difference | 24 | `DIFFERENCES`, with both results and the reason |
+| Same result | 745 | |
+| Documented difference | 20 | `DIFFERENCES`, with both results and the reason |
 | No rule here | 48 | `NOT_PORTED`, with the place where the behavior belongs |

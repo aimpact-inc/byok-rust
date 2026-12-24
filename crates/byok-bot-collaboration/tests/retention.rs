@@ -103,6 +103,7 @@ async fn work(bots: &Bots) {
             opening: "opening".into(),
             can_resume: true,
         },
+        replaces: None,
         device: device(),
         device_limit: 16,
         limits: Limits::DEFAULT,

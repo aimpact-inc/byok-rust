@@ -51,8 +51,8 @@ pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
     AUTO_CLOSE_MS, Account, Block, Cleared, Idle, Lane, Last, Live, Need, Open, Origin, Plan,
-    QUEUE_MAX, Queued, QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State,
-    Status, Thread, Title, TitleError,
+    QUEUE_MAX, Queued, QuotaNow, REVIEW_AFTER_MS, Replaced, Reset, Review, Running, Setup, Shelf,
+    State, Status, Thread, Title, TitleError, WhyReplaced,
 };
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
@@ -151,6 +151,8 @@ pub enum Command<'a> {
         turn: TurnId,
         run: RunId,
         setup: Setup,
+        /// For a thread that gets its model with this run.
+        replaces: Option<Replaced>,
         room: Room<'a>,
         limits: &'a Limits,
     },
@@ -688,6 +690,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             turn,
             run,
             setup,
+            replaces,
             room,
             limits,
         } => {
@@ -724,7 +727,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 // whoever frees one finds it.
                 return Ok(commit(vec![Row::Thread(next)], Reply::Done));
             }
-            let effects = next.start(run, setup, installation.clone(), now)?;
+            let effects = next.start(run, setup, replaces, installation.clone(), now)?;
             let mut rows = vec![Row::Thread(next), Row::Slots(device.with(&thread.id))];
             if !main {
                 rows.push(Row::Slots(workers.with(&thread.id)));
