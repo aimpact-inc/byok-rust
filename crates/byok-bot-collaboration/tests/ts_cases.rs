@@ -41,11 +41,6 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         2,
         "`Command::End` finds no run",
     ),
-    (
-        "an answer of the owner charged to another root",
-        4,
-        "a test of TS adds it by hand; no command makes one",
-    ),
     ("an emoji that is not one", 13, "B-3, at the border"),
     (
         "a reply that does not match its digest",
@@ -69,8 +64,9 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     ("cost limits", 5, "dropped: nothing reports a cost"),
     (
         "a message with the authority of a Bot",
-        2,
-        "dropped: no command makes one",
+        4,
+        "`admitUserInput` takes text that the Host wrote, and no command here does. \
+         `Command::Send` holds only the words of a person",
     ),
 ];
 
@@ -124,21 +120,32 @@ const DIFFERENCES: &[Difference] = &[
         why: "TS writes a line for the audit. Here the end of the turn says what was not asked.",
     },
     Difference {
-        rule: "expireQuestions",
+        rule: "threadStatus",
         results: &[
             (
-                1,
-                "[\"a by expiry, own root, owner\"]",
-                "[\"a by expiry, same root, owner\"]",
+                2,
+                "in place of claude:haiku: reauth_required",
+                "only the model",
             ),
             (
                 1,
-                "[\"b by expiry, own root, owner\"]",
-                "[\"b by expiry, same root, owner\"]",
+                "in place of picked-old: reauth_required",
+                "only the model",
             ),
         ],
-        why: "The Bot chose the default answer itself, so the turn stays in the budget and the \
-              authority of the turn that asked.",
+        why: "`Thread::providerFallback` says why a new thread does not run on the model that the \
+              owner picked for the Bot. Here no row has such a pick: `Product::place` and \
+              `Product::choice` choose the model. To show such a reason is new for the user, so it \
+              waits for a decision.",
+    },
+    Difference {
+        rule: "applyOpenThread",
+        results: &[(
+            1,
+            "in place of claude:haiku: reauth_required",
+            "only the model",
+        )],
+        why: "The same, when the main thread opens the thread.",
     },
     Difference {
         rule: "applyBotForward",
@@ -216,7 +223,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 728);
+    assert_eq!(matches, 741);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -717,7 +724,20 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
         let reset = reset.as_ref().and_then(string);
         here += &format!(" {} {paths:?} {reset:?}", thread.unread());
     }
-    Ok((ts, here))
+    Ok(or_replaced(ts, here, &result["providerFallback"]))
+}
+
+/// Two equal results, unless TS also says that the thread runs in place of the model that the owner
+/// picked.
+fn or_replaced(ts: String, here: String, fallback: &Value) -> (String, String) {
+    if ts != here || fallback.is_null() {
+        return (ts, here);
+    }
+    let (picked, reason) = (text(&fallback["picked"]), text(&fallback["reason"]));
+    (
+        format!("in place of {picked}: {reason}"),
+        "only the model".into(),
+    )
 }
 
 fn close(case: &Value) -> (String, String) {
@@ -1032,9 +1052,6 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
         return Err("a turn charged to another root");
     }
-    if turn["source"] == "answer" && turn["root"] != id {
-        return Err("an answer of the owner charged to another root");
-    }
     let row = thread(state, thread_id, &Value::Null);
     let bot = bot(Standing::Active);
     let command = match text(&turn["source"]) {
@@ -1283,6 +1300,7 @@ fn slot(case: &Value) -> Result<(String, String), &'static str> {
 
 // Coalescing.
 
+/// The limits that hold, with the default of each one that is not given, or the one that is refused.
 fn policy(case: &Value) -> (String, String) {
     let given = &case["args"][0];
     let value = |name: &str, default: u64| match &given[name] {
@@ -1293,10 +1311,30 @@ fn policy(case: &Value) -> (String, String) {
     let items = value("maxItems", Coalesce::MAX_MESSAGES as u64).unwrap() as usize;
     let bytes = value("maxBytes", Coalesce::MAX_BYTES as u64).unwrap() as usize;
     let context = number(&case["args"][1]) as usize;
-    // A fraction of a millisecond has no value of the type.
-    let policy = window.map(|window| Coalesce::new(window, items, bytes, context));
-    let here = policy.is_some_and(|policy| policy.is_ok());
-    (case["error"].is_null().to_string(), here.to_string())
+    let here = match window.map(|window| Coalesce::new(window, items, bytes, context)) {
+        Some(Ok(policy)) => format!("{policy:?}"),
+        Some(Err(error)) => error.to_string(),
+        // A fraction of a millisecond has no value of the type.
+        None => "window_ms is out of range".into(),
+    };
+    let ts = match case["error"].as_str() {
+        // Written out, because `Coalesce` cannot hold a value beyond the limits.
+        None => format!(
+            "Coalesce {{ window_ms: {}, max_messages: {}, max_bytes: {} }}",
+            case["result"]["windowMs"], case["result"]["maxItems"], case["result"]["maxBytes"]
+        ),
+        Some(error) => {
+            let names = [
+                ("windowMs", "window_ms"),
+                ("maxItems", "max_messages"),
+                ("maxBytes", "max_bytes"),
+            ];
+            let refused = |(name, _): &&(&str, &str)| error.contains(name);
+            let (_, name) = names.iter().find(refused).unwrap();
+            format!("{name} is out of range")
+        }
+    };
+    (ts, here)
 }
 
 /// What one more message does: `(turn, messages, whether more can join)`.
@@ -1901,23 +1939,33 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         "authority": turn["authority"], "owner": "owner", "of_main": true });
     let active = bot(Standing::Active);
     let decision = if turn["source"] == "answer" {
-        let ask = json!({ "ask": "question", "root": "r", "question": "q", "expires_at": null });
-        let question =
-            json!({ "id": "q", "about": about, "text": "", "answers": { "answers": "text" } });
-        let end = QuestionEnd {
-            question: QuestionId::new("q").unwrap(),
-            at: 0,
-            ending: QuestionEnding::Closed,
+        let value = json!({ "answerKind": "single_choice", "recommended": "yes", "undoable": true,
+            "options": [{ "id": "yes", "label": "Yes" }, { "id": "no", "label": "No" }],
+            "expires": { "default": "yes", "minutes": 10 } });
+        let question = Question {
+            id: QuestionId::new("q").unwrap(),
+            about: serde_json::from_value(about).unwrap(),
+            text: String::new(),
+            answers: answers(&value).unwrap(),
+        };
+        // `isOwnerAnswer` in `rules/turn.ts`: only the default stays in the root of the question.
+        let is_default = turn["root"] != id;
+        let ask = json!({ "ask": "question", "root": "r", "question": "q",
+            "expires_at": if is_default { 0 } else { 1 } });
+        let answer = OnQuestion::Answer {
+            by: owner(),
+            answer: "yes".into(),
+            end: None,
         };
         let command = Command::Question {
             bot: &active,
             thread: &with_asks(row, &[ask]),
-            question: &serde_json::from_value(question).unwrap(),
+            question: &question,
             new: turn_id(id),
-            step: OnQuestion::Answer {
-                by: owner(),
-                answer: "yes".into(),
-                end: Some(&end),
+            step: if is_default {
+                OnQuestion::Expire
+            } else {
+                answer
             },
         };
         decide(command, 0)
@@ -2561,9 +2609,13 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
             format!("{place} {} {root} {authority} {request}", turn["ordinal"])
         })
         .collect();
+    let mut fallback = &Value::Null;
     for (id, row) in after["threads"].as_object().unwrap() {
         let place = known(id);
         if place == "new" || before["threads"][id] != *row || written.contains(id.as_str()) {
+            if place == "new" && !row["providerFallback"].is_null() {
+                fallback = &row["providerFallback"];
+            }
             ts_rows.push(shown(place, &thread(after, id, &Value::Null)));
         }
     }
@@ -2586,7 +2638,11 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     ts_rows.sort();
     here.extend(turns);
     ts.extend(ts_rows);
-    Ok((format!("{ts:?}"), format!("{here:?}")))
+    Ok(or_replaced(
+        format!("{ts:?}"),
+        format!("{here:?}"),
+        fallback,
+    ))
 }
 
 // Reports to the main thread.
