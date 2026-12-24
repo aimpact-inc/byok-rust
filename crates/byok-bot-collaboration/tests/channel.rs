@@ -384,15 +384,15 @@ async fn words_of_others_are_data_beside_those_of_the_owner_and_alone_ask_for_no
     }
 }
 
-/// Also when it comes in the middle of a session with the owner, whose history has the memory.
+/// A session keeps its tools, so such a turn has one of its own.
 #[tokio::test]
-async fn an_answer_to_words_of_others_has_no_memory() {
+async fn words_of_others_cannot_change_what_a_bot_remembers() {
     let fake = Fake::new([taken("p1")]);
     let mut stage = stage(&fake).await;
     for (own, memory, goes_on) in [
         ("one", AgentMemory::ReadWrite, false),
         ("two", AgentMemory::ReadWrite, true),
-        (" ", AgentMemory::None, false),
+        (" ", AgentMemory::Read, false),
         ("three", AgentMemory::ReadWrite, false),
     ] {
         let said = Incoming {
