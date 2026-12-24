@@ -11,6 +11,7 @@
 4. TS 版一次重构一项，行为保持不变。要改行为的，先在两个版本里定成同一条规则。
 5. 只因为 Rust 或操作系统而存在的部分不带回，例如 worker 的进程布局。
 6. 其余各项做完后，在 TS 原仓库里把包重新整理，边界、名字、职责和依赖方向对齐 Rust 版，以 [architecture.toml](../../architecture.toml) 为准，做法见[新旧对照](../module-map.md)。这一步只移动代码，行为不变，公开入口会变。这是 owner 在 2026-12-23 的决定。
+7. 两个版本都长期维护，用户自己选。公开 API 和 ADR 也尽量对齐，以 Rust 版为准：模块、名字、概念和接口的形状向 Rust 版靠，只有语言本身决定的写法可以不同。同一个问题两边只有一个决定。这是 owner 在 2026-12-24 的决定，TS 仓记在 [ADR-0094](https://github.com/aimpact-inc/byok-sdk/blob/main/docs/adr/ADR-0094-align-with-rust.md)。
 
 哪些带回去，写在 [TS 版基线](../research/2026-12-23-ts-baseline.md#不移植的结构)的最后一列。
 
@@ -22,7 +23,7 @@ TS 版有真实用户，提交也很密。直接在里面改状态规则，对�
 
 - **两边同时重构。** 规则还没被下游验证就写两遍，改一次要改两处。
 - **另建一个 TS 仓库再搬。** 原仓库每天都在修缺陷和发版，搬的过程中每个修复都要做两遍，CI、发版和 issue 也要重建。
-- **TS 版退役。** 现有下游的协调端跑在 Cloudflare Workers 上，TS 版在那里没有替代。
+- **TS 版退役。** 两个版本都长期维护，由用户选。TS 版能在 Cloudflare Workers 上经 Hyperdrive 用 Postgres，Rust 版的 `PostgresStore` 不能，见 [ADR-0010](0010-postgres-store.md)。
 
 ## 代价
 

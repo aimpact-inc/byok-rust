@@ -196,5 +196,10 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 - **TS 仓的方向文档**：现在就在 TS 仓补一份 ADR，写明先完成 Rust 版、再按它重构 TS 版。它取代 `product-direction.zh-CN.md` 里沿用 TypeScript Host 的说法。
 - **切换时用户的本地数据**：重新配对，新版不读旧账本。AiphaBee 现有的都是 owner 的测试账号，旧数据不用保留，聊天记录也不导入。Salesko 的旧数据仍原样留在磁盘上，新版验证通过后再清理。
 - **Bot 协作**：是 SDK 的核心功能，在本仓做成独立的 crate，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。行情和盯盘是产品功能，不进本仓。
-- **Salesko 的 Workers 协调端**：M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估 Rust/WASM。
+- **Salesko 的 Workers 协调端**：M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估，结论见下面。
 - **TS 版的包**：Rust 版测试完成后，在 byok-sdk 原仓库里重新整理，边界对齐 Rust 版。不另建仓库。
+
+2026-12-24 定下：
+
+- **两个版本都长期维护**，用户自己选。架构、公开 API 和 ADR 尽量对齐，以 Rust 版为准，见 [ADR-0007](adr/0007-carry-results-back.md) 第 7 条。
+- **Salesko 的协调端换成 Rust 版。** 放在哪里运行还没定：它现在是 Worker，经 Hyperdrive 连 Postgres，而 `PostgresStore` 要用 `LISTEN` 和会话设置，不能经过这种按事务分配会话的代理（[ADR-0010](adr/0010-postgres-store.md)）。它现在的 0.22.0 说 wire v1，所以两端要一起切换，用新的数据库，设备重新配对。
