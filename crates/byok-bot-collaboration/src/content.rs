@@ -19,8 +19,8 @@ use byok_host::schedule::Schedule;
 use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, TerminalContract, ToolsetId};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::offer::{
-    EgressPolicy, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
-    TerminalProjection,
+    AgentMemory, EgressPolicy, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer,
+    SessionSelection, TerminalProjection,
 };
 use byok_wire::v9::{Checked, Payload, PayloadError, ResultSchema, True, UniqueList};
 use serde::Serialize;
@@ -141,7 +141,8 @@ impl Opening {
             session,
             images: None,
             preparation: None,
-            agent_memory: None,
+            // A Bot has none before its texts say who may use it.
+            agent_memory: Some(AgentMemory::None),
             agent_memory_commit: None,
             native_sessions: None,
             // The Host sets it from the home of the run.

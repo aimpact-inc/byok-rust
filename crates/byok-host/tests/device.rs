@@ -62,7 +62,7 @@ impl Secrets for Memory {
     }
 }
 
-/// The agent of every offer. It repeats its instruction. With a tool, it calls that with the
+/// The agent of every offer. It repeats its instruction. With a tool of the product, it calls that with the
 /// instruction, and says the answer.
 #[derive(Debug)]
 struct Agent(ScriptedRuntime);
@@ -84,7 +84,9 @@ impl Runtime for Agent {
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
-        let server = launch.mcp_servers.first().map(|server| server.url.clone());
+        let mut servers = launch.mcp_servers.iter();
+        let server = servers.find(|server| !server.name.starts_with("byokagent"));
+        let server = server.map(|server| server.url.clone());
         let Session { control, events } = self.0.start(launch).await?;
         let control = Arc::new(Playing { control, server });
         Ok(Session { control, events })
@@ -279,6 +281,7 @@ async fn a_device_pairs_renews_works_and_stops_when_it_is_revoked() {
                 let blob = blob.await.unwrap().to_string();
                 let mut offer = offer_payload("agent");
                 offer["requiredToolsets"] = json!([TOOLSET]);
+                offer["agentMemory"] = json!("none");
                 offer["instruction"] = json!({ "blobRef": {
                     "blobId": blob,
                     "contentHash": blob,
