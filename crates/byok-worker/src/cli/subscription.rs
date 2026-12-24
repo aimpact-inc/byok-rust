@@ -4,7 +4,6 @@
 use super::app_server;
 use serde_json::{Value, json};
 use std::io;
-use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -18,13 +17,12 @@ pub(super) enum Account {
 }
 
 impl Account {
-    /// The agent reads the configuration that belongs to `cwd`, as its session does. An error when it
-    /// does not say. Codex asks its service, so that happens without a network too.
-    pub(super) async fn is_subscription(self, program: &Path, cwd: &Path) -> io::Result<bool> {
-        let command = app_server::command(program, cwd);
+    /// An error when the agent does not say. Codex asks its service, so that happens without a network
+    /// too.
+    pub(super) async fn is_subscription(self, question: Command) -> io::Result<bool> {
         match self {
-            Self::AppServer => app_server(command).await,
-            Self::AuthStatus => auth_status(command).await,
+            Self::AppServer => app_server(question).await,
+            Self::AuthStatus => auth_status(question).await,
         }
     }
 }

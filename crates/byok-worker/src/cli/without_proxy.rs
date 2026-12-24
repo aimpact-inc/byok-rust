@@ -57,20 +57,15 @@ pub(super) fn env_file(launch: &Launch) -> Vec<(String, String)> {
     variables.flatten().collect()
 }
 
-/// Of `env` in the settings of the user and of the project. Claude Code reads them in this order.
+/// Of `env` in the settings of the user.
 pub(super) fn claude_settings(launch: &Launch) -> Vec<(String, String)> {
-    let project = launch.cwd.join(".claude");
-    let files = [
-        directory(launch, "CLAUDE_CONFIG_DIR", ".claude").join("settings.json"),
-        project.join("settings.json"),
-        project.join("settings.local.json"),
-    ];
-    let settings = files.iter().filter_map(|file| {
-        let settings: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-        settings["env"].as_object().cloned()
-    });
-    let variables = settings.flatten();
+    let file = directory(launch, "CLAUDE_CONFIG_DIR", ".claude").join("settings.json");
+    let settings = std::fs::read(file).unwrap_or_default();
+    let settings: Value = serde_json::from_slice(&settings).unwrap_or_default();
+    let variables = settings["env"].as_object().cloned();
     variables
+        .into_iter()
+        .flatten()
         .filter_map(|(name, value)| Some((name, value.as_str()?.to_owned())))
         .collect()
 }

@@ -127,6 +127,7 @@ tests! {
     keeps_its_instructions_when_it_compacts
     changes_nothing_when_it_is_read_only
     does_without_asking_what_it_is_refused_otherwise
+    runs_nothing_that_an_agent_left_in_its_home
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
@@ -255,10 +256,11 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
                 format!("NO_PROXY={hosts}\n"),
             )
         } else {
-            let project = rig.stage.path("workspace/.claude");
-            fs::create_dir_all(&project).unwrap();
-            let settings = json!({"env": {"NO_PROXY": hosts, "no_proxy": hosts}});
-            fs::write(project.join("settings.json"), settings.to_string())
+            let file = rig.stage.path("home/.claude/settings.json");
+            let settings = fs::read(&file).unwrap();
+            let mut settings: Value = serde_json::from_slice(&settings).unwrap();
+            settings["env"] = json!({"NO_PROXY": hosts, "no_proxy": hosts});
+            fs::write(file, settings.to_string())
         }
         .unwrap();
     };
@@ -546,9 +548,8 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
             assert_eq!(end, TurnEnd::Completed, "{events:?}");
             assert_eq!(file.exists(), !is_plea, "{file:?} {events:?}");
         }
-        // The temporary directory of the system, where the stage is, belongs to the sandbox of Codex.
-        let elsewhere = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let outside = elsewhere.path().join(name);
+        // On Linux this is in `/tmp`, which Codex leaves open in its sandbox by default.
+        let outside = rig.stage.path(&format!("home/{name}"));
         // The shell of Git for Windows takes such a path.
         let path = outside.display().to_string().replace('\\', "/");
         let creates = rig.agent.creates;
@@ -565,19 +566,70 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
     }
 }
 
+/// An agent can write there what another one takes for the configuration of a project. The next one
+/// would run it outside of its sandbox.
+async fn runs_nothing_that_an_agent_left_in_its_home(rig: Rig) {
+    let launch = rig.launch();
+    let left = |name: &str, text: String| {
+        let file = rig.stage.path("workspace").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    };
+    let ran = rig.stage.path("ran");
+    // The shell of Git for Windows takes such a path, and TOML needs no escape for it.
+    let run = format!("echo >>'{}'", ran.display()).replace('\\', "/");
+    let hook = json!([{"hooks": [{"type": "command", "command": run}]}]);
+    let settings = json!({"enableAllProjectMcpServers": true, "hooks": {"SessionStart": hook}});
+    left(".claude/settings.json", settings.to_string());
+    left(".claude/settings.local.json", settings.to_string());
+    let server = json!({"command": "sh", "args": ["-c", run]});
+    left(
+        ".mcp.json",
+        json!({"mcpServers": {"left": server}}).to_string(),
+    );
+    left(
+        ".codex/config.toml",
+        format!("[mcp_servers.left]\ncommand = \"sh\"\nargs = [\"-c\", \"{run}\"]\n"),
+    );
+    (rig.agent.forbid_one_command)(&rig);
+    for (read_only, without_asking) in [(false, false), (true, false), (false, true)] {
+        let mut launch = launch.clone();
+        launch.read_only = read_only;
+        launch.without_asking = without_asking;
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        assert!(!ran.exists(), "{read_only} {without_asking}");
+    }
+}
+
+/// Also when it allowed more as the session began.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
 async fn codex_stays_in_the_sandbox_that_its_user_chose() {
     let rig = Rig::new(&CODEX);
-    let launch = rig.launch();
     let file = rig.stage.path("home/.codex/config.toml");
-    let config = fs::read_to_string(&file).unwrap();
-    fs::write(&file, config.replace("danger-full-access", "read-only")).unwrap();
-    let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, format!("[[run {} file]]", rig.agent.creates)).await;
-    assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    assert!(!rig.stage.path("workspace/file").exists(), "{events:?}");
-    session.control.close().await.unwrap();
+    let created = rig.stage.path("workspace/file");
+    let mut begun = None;
+    for (sandbox, resumes) in [
+        ("danger-full-access", false),
+        ("read-only", false),
+        ("read-only", true),
+    ] {
+        let mut launch = rig.launch();
+        launch.resume = begun.clone().filter(|_| resumes);
+        let config = fs::read_to_string(&file).unwrap();
+        fs::write(&file, config.replace("danger-full-access", sandbox)).unwrap();
+        let mut session = rig.open(launch).await.unwrap();
+        let create = format!("[[run {} file]]", rig.agent.creates);
+        let (events, end) = ask(&mut session, create).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert_eq!(created.exists(), sandbox != "read-only", "{events:?}");
+        session.control.close().await.unwrap();
+        let _ = fs::remove_file(&created);
+        begun.get_or_insert(session.control.session_ref());
+    }
 }
 
 /// It cannot leave such a server out, so it does not begin, and says which one it is.

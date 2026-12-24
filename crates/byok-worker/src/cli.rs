@@ -16,6 +16,7 @@ mod turns;
 mod without_proxy;
 
 use crate::Driver;
+use app_server::Rules;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
@@ -27,13 +28,15 @@ use oar::{
     McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
     UserConfiguration,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use subscription::Account;
+use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 use turns::{Running, Turns};
 use without_proxy::WithoutProxy;
@@ -77,13 +80,16 @@ struct Agent {
     /// The rules of the user decide, and nobody answers a question. Without a rule the agent writes in
     /// its working directory and opens web pages.
     own_rules: Permissions,
-    /// More arguments for `own_rules`, unless the configuration of the user names a sandbox.
-    sandbox: &'static [&'static str],
+    /// The files of the user are not all that counts for `own_rules`, see [`Rules`].
+    asks_for_rules: bool,
     /// See [`Launch::without_asking`].
     without_asking: Permissions,
     /// See [`Launch::read_only`]. What the user allows the agent otherwise does not count.
     only_reads: Permissions,
     user_servers: UserServers,
+    /// The arguments after which the agent takes no configuration from its working directory. Only
+    /// agents write there, and the next one would run what they left, outside of every sandbox.
+    without_project: fn(&Path) -> Vec<String>,
     /// The arguments after which the agent opens web pages and runs every tool of these MCP servers
     /// without asking. The device asks for the servers itself. What the user forbids stays forbidden.
     allow: fn(&[&str]) -> Vec<String>,
@@ -124,9 +130,7 @@ const CODEX: Agent = Agent {
         args: &[],
         env: &[],
     },
-    // Without it Codex only reads in a directory that the user has not named as trusted, and nobody
-    // has named the home of an agent.
-    sandbox: &["-c", "sandbox_mode=\"workspace-write\""],
+    asks_for_rules: true,
     // With the sandbox that Codex has by default it could not even write into the home of the agent,
     // and it would refuse the tools of the device.
     without_asking: Permissions {
@@ -151,6 +155,14 @@ const CODEX: Agent = Agent {
         env: &[("OAR_CODEX_SANDBOX", "read-only")],
     },
     user_servers: UserServers::Dead,
+    // When Codex may write in a directory, it adds to the configuration of its user that the directory
+    // is trusted, unless something says the opposite. It compares the real paths.
+    without_project: |cwd| {
+        let real = cwd.canonicalize();
+        let cwd = json!(real.as_deref().unwrap_or(cwd).to_string_lossy());
+        let project = format!("projects={{{cwd}={{trust_level=\"untrusted\"}}}}");
+        vec!["-c".into(), project]
+    },
     // Its web search does not ask. Codex has a setting for the servers, but `oar` replaces every other
     // setting of a server that it adds. So Codex asks for a tool that does not say of itself that it is
     // harmless, and is refused.
@@ -176,7 +188,7 @@ const CLAUDE: Agent = Agent {
         args: &["--permission-mode", "acceptEdits"],
         env: &[],
     },
-    sandbox: &[],
+    asks_for_rules: false,
     without_asking: Permissions {
         native: None,
         args: &[],
@@ -194,6 +206,7 @@ const CLAUDE: Agent = Agent {
         env: &[],
     },
     user_servers: UserServers::None,
+    without_project: |_| vec!["--setting-sources=user".into()],
     allow: |names| {
         let servers = names.iter().map(|name| format!("mcp__{name}"));
         let web = ["WebFetch", "WebSearch"].map(String::from);
@@ -281,7 +294,7 @@ impl Agent {
             return Err(self.unavailable(TooOld, &reason));
         }
         if launch.subscription {
-            let asked = self.account.is_subscription(command(&found)?, &launch.cwd);
+            let asked = self.account.is_subscription(self.question(&found, launch)?);
             match timeout(ASKED_WITHIN, asked).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Err(OpenError::Missing("subscription".into())),
@@ -290,6 +303,17 @@ impl Agent {
             }
         }
         Ok(found)
+    }
+
+    /// The program for one question before a session, with the configuration that the session gets.
+    fn question(&self, found: &Installation, launch: &Launch) -> Result<Command, OpenError> {
+        let mut question = Command::new(command(found)?);
+        question
+            .args((self.without_project)(&launch.cwd))
+            .current_dir(&launch.cwd)
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        Ok(question)
     }
 
     /// What takes the place of the MCP servers of the user, when no option of `oar` leaves them out.
@@ -302,29 +326,27 @@ impl Agent {
             UserServers::Dead if launch.read_only => {}
             UserServers::Dead | UserServers::None => return Ok(Vec::new()),
         }
-        let asked =
-            app_server::dead_servers(command(installation)?, &launch.cwd, &launch.mcp_servers);
+        let question = self.question(installation, launch)?;
+        let program = command(installation)?;
+        let asked = app_server::dead_servers(question, program, launch);
         match timeout(ASKED_WITHIN, asked).await {
             Ok(dead) => dead.map_err(|error| OpenError::Failed(error.to_string())),
             Err(_) => Err(OpenError::Failed("the agent names no MCP servers".into())),
         }
     }
 
-    /// What the user decided about a sandbox wins, whatever it is.
-    async fn sandbox(
+    async fn rules(
         &self,
         installation: &Installation,
         launch: &Launch,
-    ) -> Result<&'static [&'static str], OpenError> {
-        if self.sandbox.is_empty() || launch.read_only || launch.without_asking {
-            return Ok(&[]);
+    ) -> Result<Rules, OpenError> {
+        if !self.asks_for_rules || launch.read_only || launch.without_asking {
+            return Ok(Rules::default());
         }
-        let asked = app_server::names_a_sandbox(command(installation)?, &launch.cwd);
+        let asked = Rules::ask(self.question(installation, launch)?, &launch.cwd);
         match timeout(ASKED_WITHIN, asked).await {
-            Ok(Ok(true)) => Ok(&[]),
-            Ok(Ok(false)) => Ok(self.sandbox),
-            Ok(Err(error)) => Err(OpenError::Failed(error.to_string())),
-            Err(_) => Err(OpenError::Failed("the agent names no sandbox".into())),
+            Ok(rules) => rules.map_err(|error| OpenError::Failed(error.to_string())),
+            Err(_) => Err(OpenError::Failed("the agent names no rules".into())),
         }
     }
 
@@ -332,7 +354,7 @@ impl Agent {
         &self,
         launch: Launch,
         dead: Vec<McpServer>,
-        sandbox: &[&str],
+        rules: &[&str],
     ) -> Result<SessionOptions, OpenError> {
         let exempt = match &launch.mcp_servers[..] {
             [] => None,
@@ -353,9 +375,10 @@ impl Agent {
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
-        let args = permissions.args.iter().chain(sandbox);
+        let args = permissions.args.iter().chain(rules);
         let args = args.chain(key_args.into_iter().flatten());
-        options.launch_args = args.map(ToString::to_string).collect();
+        options.launch_args = (self.without_project)(&options.cwd);
+        options.launch_args.extend(args.map(ToString::to_string));
         let names = launch.mcp_servers.iter().map(|server| &*server.name);
         let allowed = (self.allow)(&names.collect::<Vec<_>>());
         options.launch_args.extend(allowed);
@@ -431,8 +454,9 @@ impl Runtime for Cli {
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
         let dead = self.agent.dead_servers(&installation, &launch).await?;
-        let sandbox = self.agent.sandbox(&installation, &launch).await?;
-        let options = self.agent.options(launch, dead, sandbox)?;
+        let rules = self.agent.rules(&installation, &launch).await?;
+        let present = rules.present.filter(|_| launch.resume.is_some());
+        let options = self.agent.options(launch, dead, &rules.args)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
@@ -440,6 +464,9 @@ impl Runtime for Cli {
             .map_err(failed)?;
         if let Some(key) = key {
             log_in(&session, &key).await?;
+        }
+        if let Some(present) = present {
+            follow(&session, present).await?;
         }
         started(&session, servers).await?;
 
@@ -476,6 +503,20 @@ async fn log_in(session: &oar::Session, key: &ProviderKey) -> Result<(), OpenErr
         Ok(answer) if answer.accepted() => Ok(()),
         // An answer can quote the key.
         _ => Err(OpenError::Failed("the agent refused the key".into())),
+    }
+}
+
+/// See [`Rules::present`].
+async fn follow(session: &oar::Session, mut present: Value) -> Result<(), OpenError> {
+    let native = oar::runtimes::codex::experimental_codex_native(session);
+    let native = native.ok_or_else(|| OpenError::Failed("the agent takes no rules".into()))?;
+    present["threadId"] = session.id().into();
+    let answer = native.request("thread/settings/update", Some(present));
+    match answer.await {
+        Ok(answer) if answer.accepted() => Ok(()),
+        _ => Err(OpenError::Failed(
+            "the agent refused the rules of its user".into(),
+        )),
     }
 }
 
