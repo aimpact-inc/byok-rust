@@ -22,6 +22,14 @@ const SYSTEMS: [(&str, &str); 3] = [
     ("windows", "x86_64-pc-windows-msvc"),
 ];
 
+/// An item with `#[doc(hidden)]` is public too, and rustdoc leaves it out unless it is told.
+const FLAGS: [&str; 4] = [
+    "-Zunstable-options",
+    "--output-format=json",
+    "--document-hidden-items",
+    "--cap-lints=allow",
+];
+
 /// Names the real rustdoc when cargo runs this program in its place.
 pub const RUSTDOC: &str = "XTASK_RUSTDOC";
 
@@ -169,10 +177,10 @@ fn rows(file: &Path) -> Result<BTreeSet<Row>, String> {
 fn document(arguments: &[&str]) -> Result<(), String> {
     let mut cargo = Command::new(env!("CARGO"));
     let this = std::env::current_exe().map_err(|error| error.to_string())?;
-    cargo.env("RUSTDOC", this).env(RUSTDOC, real_rustdoc()).env(
-        "RUSTDOCFLAGS",
-        "-Zunstable-options --output-format=json --cap-lints=allow",
-    );
+    cargo
+        .env("RUSTDOC", this)
+        .env(RUSTDOC, real_rustdoc())
+        .env("RUSTDOCFLAGS", FLAGS.join(" "));
     let common = [
         "doc",
         "--quiet",
@@ -256,7 +264,7 @@ mod tests {
         std::fs::write(&file, source).unwrap();
         let status = Command::new(real_rustdoc())
             .env("RUSTC_BOOTSTRAP", "1")
-            .args(["-Zunstable-options", "--output-format=json"])
+            .args(FLAGS)
             .args(["--edition=2024", "--crate-type=lib", "--out-dir"])
             .arg(directory.path())
             .arg(&file)
@@ -286,6 +294,8 @@ mod tests {
                 }
             }
             pub use pairs::Pair;
+            #[doc(hidden)]
+            pub fn undocumented() {}
             pub trait Draw {
                 type Error;
                 fn draw(&self) -> Result<(), Self::Error>;
@@ -325,6 +335,7 @@ mod tests {
                 "assoc_const sample::pairs::Pair::SIDES",
                 "field sample::pairs::Pair::left",
                 "method sample::pairs::Pair::right",
+                "function sample::undocumented",
             ]
         );
     }
