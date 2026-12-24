@@ -155,7 +155,7 @@ M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前�
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
 | M4-7 | `byok-worker`、`byok-device` | 内置 Pi 的待办工具 | 模型能调用它，`ToolGate` 拒绝时没有执行；Pi 的“3/5”进度也到 Host |
-| M4-9 | `byok-worker` | 内置 Pi 同时派几个子 Agent。做法在开工前写 ADR | 几个子 Agent 同时做，结果都回到父任务；同时的数目有上限；子 Agent 的每次工具调用都过 `ToolGate`；取消或强杀父任务后，它们的进程全部结束；用量计入父任务；key 仍守住 [I9](spec.md) |
+| M4-9 | `byok-worker` | 内置 Pi 同时派几个子 Agent。做法见 [ADR-0016](adr/0016-pi-subagents.md)（待批准后开工） | 几个子 Agent 同时做，结果都回到父任务；同时的数目有上限；子 Agent 的每次工具调用都过 `ToolGate`；取消或强杀父任务后，它们的进程全部结束；用量计入父任务；key 仍守住 [I9](spec.md) |
 | M4-4 | `byok-bot-collaboration` | 做梦：每晚整理一次记忆。依赖 M4-3 | 默认关闭，打开之前不触发，也不调用模型；打开后每晚只触发一次，Host 重启后不重复；关掉后不再触发 |
 | M4-12 | `byok-device` | 读插件包：技能交给技能库，远端的 MCP server 交给网关，见 [ADR-0013](adr/0013-plugin-package.md)。依赖 M4-5 和 M4-11 | 包能装上、升级和删除；装好以后改原来的文件夹，用的仍是复制的那一份；指到包外的链接被拒绝；stdio 的 server 和 hooks 被报告，其他照装；刚装的插件没有工具在允许名单上，加进名单以后，没有人看着的任务也能跑完；只读的主对话拿不到这些工具 |
 
