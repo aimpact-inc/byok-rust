@@ -311,7 +311,7 @@ impl Call for Bash {
             ));
         }
         lock(&session.leftovers).retain_mut(|left| !left.is_gone());
-        let root = shell::bash(&self.command, session.env.clone(), cwd.clone())
+        let root = shell::bash(&self.command, (*session.env).clone(), cwd.clone())
             .map_err(|error| error.to_string())?;
         let (tree, pipes) = session
             .trees

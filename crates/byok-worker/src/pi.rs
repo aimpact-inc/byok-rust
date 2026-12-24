@@ -11,6 +11,7 @@
 mod release;
 mod service;
 mod session;
+mod subagent;
 mod tools;
 
 use crate::Driver;
@@ -32,16 +33,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fmt, fs, io};
+use subagent::{SubagentConfig, SubagentRunner};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tools::{HostTools, PiTools};
 use uuid::Uuid;
 
 /// How long pi may take to end by itself.
 const EXIT_WITHIN: Duration = Duration::from_secs(2);
+/// Shorter natural-exit grace for the parent when subagents are active so concurrent forced
+/// reaping of parent + subagents + bash trees keeps ample headroom inside `CLOSE_WITHIN`.
+const EXIT_WITH_SUBAGENTS_WITHIN: Duration = Duration::from_secs(1);
 const END_WITHIN: Duration = Duration::from_millis(1500);
 /// How long a session may take to end, with pi and every tool. The rest of the time that the device
 /// waits is for the end of this process.
@@ -496,6 +501,7 @@ fn root(
     directory: &Path,
     mut config: Value,
     skills: &[Value],
+    env: BTreeMap<OsString, OsString>,
 ) -> Result<Root, OpenError> {
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
@@ -524,28 +530,30 @@ fn root(
     Ok(Root {
         program,
         args,
-        env: launch.env.clone(),
+        env,
         cwd: launch.cwd.clone(),
     })
 }
 
 /// The model service of `launch`, and the start of what pi reads about it.
-fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
+/// Returns `(provider, base_config_without_search, parent_config)`.
+fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let mut config = service::config(&provider, launch.provider_key.as_ref())?;
+    let mut base = service::config(&provider, launch.provider_key.as_ref())?;
     if launch.images {
-        config["inputModalities"] = json!(["text", "image"]);
+        base["inputModalities"] = json!(["text", "image"]);
     }
+    let mut parent = base.clone();
     if let Some(search) = &launch.search {
-        config["search"] = service::search_config(
+        parent["search"] = service::search_config(
             &provider,
             launch.provider_key.as_ref(),
             search,
             &launch.search_keys,
         )?;
     }
-    Ok((provider, config))
+    Ok((provider, base, parent))
 }
 
 #[async_trait]
@@ -573,7 +581,7 @@ impl Runtime for Pi {
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
-        let (provider, config) = configured(&launch)?;
+        let (provider, base_config, config) = configured(&launch)?;
         if let Some(search) = &launch.search {
             service::check_search_keys(search, &launch.search_keys)?;
         }
@@ -587,11 +595,24 @@ impl Runtime for Pi {
         let spawned = spawn_blocking(move || {
             let built_in = Tools::open(&start, trees.clone());
             let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
-            let tools = PiTools {
-                read_only: start.read_only,
-                built_in,
-                host,
-            };
+            let scrubbed_env = built_in.env().clone();
+            let subagent_runner = SubagentRunner::new(SubagentConfig {
+                executable: executable.clone(),
+                pin,
+                release,
+                trees: trees.clone(),
+                base_config,
+                protocol: Some(provider.protocol),
+                provider_key: start.provider_key.clone(),
+                search_keys: start.search_keys.clone(),
+                mcp_servers: start.mcp_servers.clone(),
+                gate: start.tool_gate.clone(),
+                parent_read_only: start.read_only,
+                parent_tools: built_in.clone_handle(),
+                parent_host: host.clone(),
+            });
+            let tools =
+                PiTools::parent(start.read_only, true, built_in, host, Some(subagent_runner));
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
             let search = config.get("search").cloned().unwrap_or(Value::Null);
@@ -603,7 +624,15 @@ impl Runtime for Pi {
                 tools.definitions(),
                 &skills,
             )?;
-            let root = root(&start, executable, &session.0, &directory, config, &skills)?;
+            let root = root(
+                &start,
+                executable,
+                &session.0,
+                &directory,
+                config,
+                &skills,
+                scrubbed_env,
+            )?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
                     unavailable(UnavailableCause::NotExecutable, &error.to_string())
@@ -613,7 +642,7 @@ impl Runtime for Pi {
             Ok::<_, OpenError>((session, tools, definitions, tree, pipes))
         });
         let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
-        let tree = Tree(Arc::new(Mutex::new(tree)));
+        let tree = Tree::new(tree);
         let (connected, last_words) =
             connect(pipes, &session, release, launch, tools, definitions).await;
         match connected {
@@ -639,15 +668,26 @@ fn failed(error: impl fmt::Display) -> OpenError {
 }
 
 /// Its calls block, so they run on threads that may.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Tree(Arc<Mutex<OwnedTree>>);
 
 impl Tree {
+    fn new(tree: OwnedTree) -> Self {
+        Self(Arc::new(Mutex::new(tree)))
+    }
+
     async fn end(&self) -> Result<(), StillRunning> {
+        self.end_by(std::time::Instant::now() + END_WITHIN).await
+    }
+
+    async fn end_by(&self, deadline: std::time::Instant) -> Result<(), StillRunning> {
         let tree = self.0.clone();
         let end = move || {
             let mut tree = tree.lock().unwrap_or_else(PoisonError::into_inner);
-            tree.end(END_WITHIN)
+            // Compute the remaining budget AFTER acquiring the mutex so contention with an
+            // in-flight teardown call never overshoots the shared close deadline.
+            let within = deadline.saturating_duration_since(std::time::Instant::now());
+            tree.end(within)
         };
         match spawn_blocking(end).await {
             Ok(Ok(())) => Ok(()),
@@ -875,19 +915,87 @@ impl Control for PiControl {
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
+        let deadline = Instant::now() + CLOSE_WITHIN;
+        let os_deadline = std::time::Instant::now() + CLOSE_WITHIN;
         self.link.close();
-        let pi = async {
-            let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-            self.tree.end().await?;
-            // What pi wrote last is still in the pipe. Whoever holds that open still runs.
-            self.link.ended().await;
-            Ok(())
+        let runner = self.link.subagent_runner().cloned();
+        let has_subagents = runner
+            .as_ref()
+            .is_some_and(|runner| runner.has_active_or_spawning());
+        let grace = if has_subagents {
+            EXIT_WITH_SUBAGENTS_WITHIN
+        } else {
+            EXIT_WITHIN
         };
-        let both = async {
-            let (pi, tools) = tokio::join!(pi, self.link.end_tools(CLOSE_WITHIN));
-            pi.and(tools)
+
+        let all = async {
+            // Stage 1: give the parent pi a brief grace period to exit cleanly on stdin EOF while
+            // active subagents also receive EOF and begin their own teardown in parallel.
+            let _ = timeout(grace, self.link.ended()).await;
+
+            // Stage 2: reap the parent pi tree, every active/unreaped subagent tree + subagent
+            // bash trees, and the parent's bash trees CONCURRENTLY inside the shared `CLOSE_WITHIN`
+            // budget so Linux contested orphans resolve with all trees `ending == true`.
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let pi = async {
+                self.tree.end_by(os_deadline).await?;
+                // What pi wrote last is still in the pipe. Whoever holds that open still runs.
+                self.link.ended().await;
+                Ok::<(), StillRunning>(())
+            };
+            let subagents = async {
+                match &runner {
+                    Some(runner) => runner.close(deadline, os_deadline).await,
+                    None => Ok(()),
+                }
+            };
+            let tools = self.link.end_tools(rest);
+            let (pi_res, sub_res, tools_res) = tokio::join!(pi, subagents, tools);
+
+            // Stage 3: once `self.link.idle()` has settled, retry ALL unproven sides concurrently
+            // if any tree/tool failed (for example a Linux contested orphan while another tree was
+            // finishing spawn or adopting leftovers) or if leftovers/subagents remain. Never
+            // discard non-retriable Stage 2 errors.
+            let non_retriable_sub = match &sub_res {
+                Err(err) if !err.retriable => Some(err.error.clone()),
+                _ => None,
+            };
+            let need_sweep = pi_res.is_err()
+                || sub_res.is_err()
+                || tools_res.is_err()
+                || self.link.has_tool_leftovers()
+                || runner
+                    .as_ref()
+                    .is_some_and(|runner| runner.has_active_or_spawning());
+            if !need_sweep {
+                return Ok(());
+            }
+
+            let final_pi = async {
+                if pi_res.is_ok() {
+                    return Ok(());
+                }
+                self.tree.end_by(os_deadline).await?;
+                self.link.ended().await;
+                Ok(())
+            };
+            let final_sub = async {
+                match &runner {
+                    Some(runner) => runner.close(deadline, os_deadline).await,
+                    None => Ok(()),
+                }
+            };
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let final_tools = self.link.end_tools(rest);
+            let (final_pi, final_sub, final_tools) = tokio::join!(final_pi, final_sub, final_tools);
+            if let Some(err) = non_retriable_sub {
+                return Err(err);
+            }
+            final_pi
+                .and(final_sub.map_err(|err| err.error))
+                .and(final_tools)
         };
-        let ended = timeout(CLOSE_WITHIN, both).await;
+        let ended = timeout(CLOSE_WITHIN, all).await;
         ended.unwrap_or_else(|_| Err(StillRunning("the session did not end in time".into())))
     }
 }

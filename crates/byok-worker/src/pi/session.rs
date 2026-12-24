@@ -1,6 +1,7 @@
 //! One session: which prompt runs, what pi asks for, and what the device hears of it.
 
 use super::read;
+use super::subagent::SubagentRunner;
 use super::tools::PiTools;
 use crate::redact::Redactor;
 use crate::tools::{Image, attached};
@@ -108,13 +109,47 @@ impl fmt::Display for Refused {
 
 type Answer = oneshot::Receiver<Result<Value, Refused>>;
 
+/// Session-scoped credentials, redactor, protocol, and tool gate needed by [`Link`].
+pub(super) struct LinkConfig {
+    pub(super) protocol: Option<Protocol>,
+    pub(super) secrets: Vec<ProviderKey>,
+    pub(super) redactor: Redactor,
+    pub(super) gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl From<Launch> for LinkConfig {
+    fn from(launch: Launch) -> Self {
+        let redactor = Redactor::with_search(
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+            &launch.mcp_servers,
+        );
+        let secrets = launch
+            .provider_key
+            .into_iter()
+            .chain(
+                launch
+                    .search_keys
+                    .slots()
+                    .flat_map(|(_, list)| list.iter().cloned()),
+            )
+            .collect();
+        Self {
+            protocol: launch.provider.map(|provider| provider.protocol),
+            secrets,
+            redactor,
+            gate: launch.tool_gate,
+        }
+    }
+}
+
 impl Link {
     /// `ready` is what pi said about itself.
     pub(super) fn start(
         stdin: ChildStdin,
         stdout: BufReader<ChildStdout>,
         ready: &Value,
-        launch: Launch,
+        config: impl Into<LinkConfig>,
         tools: PiTools,
         mut definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Event>) {
@@ -123,7 +158,7 @@ impl Link {
             // A person may have to answer the gate, so pi waits as long as it can.
             tool["timeoutMs"] = ready["externalTools"]["maxTimeoutMs"].clone();
             let name = tool["name"].as_str().unwrap_or_default();
-            tool["parallel"] = tools.only_reads(name).into();
+            tool["parallel"] = tools.can_run_in_parallel(name).into();
         }
         let frame_bytes = ready["limits"]["frameBytes"].as_u64().unwrap_or(0);
         let supports_discard_turn = ready["supportedCommands"]
@@ -133,10 +168,11 @@ impl Link {
             EVENTS,
             frame_bytes,
             supports_discard_turn,
-            launch,
+            config.into(),
             tools,
             definitions,
         );
+        link.tools.attach_parent(&link);
         tokio::spawn(write(stdin, lines));
         tokio::spawn(link.clone().listen(stdout));
         (link, events)
@@ -146,7 +182,7 @@ impl Link {
         places: usize,
         frame_bytes: u64,
         supports_discard_turn: bool,
-        launch: Launch,
+        config: LinkConfig,
         tools: PiTools,
         definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Event>) {
@@ -165,28 +201,13 @@ impl Link {
             closing: false,
             reason: String::new(),
         };
-        let redactor = Redactor::with_search(
-            launch.provider_key.as_ref(),
-            &launch.search_keys,
-            &launch.mcp_servers,
-        );
-        let secrets = launch
-            .provider_key
-            .into_iter()
-            .chain(
-                launch
-                    .search_keys
-                    .slots()
-                    .flat_map(|(_, list)| list.iter().cloned()),
-            )
-            .collect();
         let link = Self {
             state: Mutex::new(state),
             changed: Notify::new(),
-            protocol: launch.provider.map(|provider| provider.protocol),
-            secrets,
-            redactor,
-            gate: launch.tool_gate,
+            protocol: config.protocol,
+            secrets: config.secrets,
+            redactor: config.redactor,
+            gate: config.gate,
             tools,
             definitions,
             frame_bytes,
@@ -413,12 +434,32 @@ impl Link {
         });
     }
 
-    /// Asks pi to exit, and every call to stop.
+    /// Asks pi to exit, and every call (including active/queued subagents) to stop.
     pub(super) fn close(&self) {
         let mut state = self.state();
         state.closing = true;
         state.stdin = None;
         stop(&state.calls);
+        drop(state);
+        self.tools.built_in.stop_calls();
+        if let Some(runner) = self.tools.subagent_runner() {
+            runner.begin_close();
+        }
+    }
+
+    /// Forwards one live `Event::Usage` emitted by a subagent onto the parent's event stream.
+    pub(super) fn forward_usage(&self, usage: Event) {
+        debug_assert!(matches!(usage, Event::Usage { .. }));
+        let mut state = self.state();
+        self.event(&mut state, usage);
+    }
+
+    pub(super) fn subagent_runner(&self) -> Option<&Arc<SubagentRunner>> {
+        self.tools.subagent_runner()
+    }
+
+    pub(super) fn has_tool_leftovers(&self) -> bool {
+        self.tools.built_in.has_leftovers()
     }
 
     /// Call it after [`Self::close`]. `Ok` proves that nothing runs that a tool had started here.
@@ -428,7 +469,7 @@ impl Link {
         Ok(())
     }
 
-    async fn idle(&self) {
+    pub(super) async fn idle(&self) {
         self.wait(|state| state.calls.is_empty().then_some(()))
             .await;
     }
@@ -916,12 +957,15 @@ mod tests {
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
-            let tools = PiTools {
-                read_only: false,
-                built_in: Tools::open(&launch, trees).unwrap(),
-                host: HostTools::default(),
-            };
-            let (link, lines, events) = Link::new(places, 200, true, launch, tools, json!([]));
+            let tools = PiTools::parent(
+                false,
+                true,
+                Tools::open(&launch, trees).unwrap(),
+                HostTools::default(),
+                None,
+            );
+            let (link, lines, events) =
+                Link::new(places, 200, true, launch.into(), tools, json!([]));
             link.prompt(says("a")).unwrap();
             link.frame(&json!({"type": "response", "id": 1, "success": true,
                 "data": {"turnId": "t"}}));
