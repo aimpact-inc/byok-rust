@@ -13,10 +13,10 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `@byok-sdk/kernel` | `byok-kernel` | 状态规则，不碰 I/O | `protocol/task-state.ts`；`cloud/inbound.ts` 里的判断；`cloud`、`server`、`cloud-dataplane` 各一份 `task-attempts.ts` 里的判断；`client/daemon/task-runner/reducer*.ts`；`server/execution-core/transitions.ts` |
 | `@byok-sdk/wire` | `byok-wire` | 帧、payload、签名、加密 | `protocol` 的大部分；`core` 的 `direct-channel`、`sealed-payload`、`sealed-provider-secret`、`device-assertion`、`attestation`、`hpke`、`webcrypto` |
 | `@byok-sdk/store` | `byok-store` | 端口、所有的表、原子提交 | 端口：`core`、`cloud/stores/ports.ts`。实现：`server/stores/sqlite`、`cloud-dataplane`。`core/in-memory` 和 `cloud/stores/in-memory` 只留作测试入口 `store/testing`：Workers 上没有能用的 `node:sqlite`，不能照 [ADR-0003](adr/0003-one-kernel-one-commit.md) 第 6 条用临时目录里的 SQLite |
-| `@byok-sdk/runtime` | `byok-runtime` | 与 agent 的合约和它的检查 | `client/types.ts`、`client/testing`、`client/runtime` 的一部分 |
+| `@byok-sdk/runtime` | `byok-runtime` | 与 agent 的合约和它的检查 | `client/types.ts`、`client/tool-authorization.ts`、`client/file-scope-types.ts`、`client/runtime` 的一部分；`client/testing` 里不碰具体 agent 的部分 |
 | `@byok-sdk/platform` | `byok-platform` | 进程树、文件安全、系统密钥库 | `client/adapters` 的 `process-tree`、`win32-job-object`；`client/util` 的一部分；`keys` 的三个系统密钥库；`client/daemon/device-credential-store.ts` |
-| `@byok-sdk/worker` | `byok-worker` | 驱动具体的 agent，唯一认识 OAR 和 Pi 的地方 | `client/adapters`；`client/runtime` 里的 ACP 和 OAR 部分 |
-| `@byok-sdk/device` | `byok-device` | 一台设备：身份、账本、Agent home、投递 | `client/daemon`、`client/agent-home*.ts`、`client/mcp`、`client/tool-authorization*.ts`、`client/file-scope*.ts` |
+| `@byok-sdk/worker` | `byok-worker` | 驱动具体的 agent，唯一认识 OAR 和 Pi 的地方 | `client/adapters`；`client/runtime` 里的 ACP 和 OAR 部分；`client/tool-authorization-ipc.ts` 和其余的 `client/file-scope-*.ts`，这里也是由 worker 执行 |
+| `@byok-sdk/device` | `byok-device` | 一台设备：身份、账本、Agent home、投递 | `client/daemon`、`client/agent-home*.ts`、`client/mcp`；`client/mcp-server` 作为子入口 `device/mcp-server` |
 | `@byok-sdk/host` | `byok-host` | Run 和重试、HTTP 接口、认证、扩展注册、时间表 | `cloud` 的 `api`、`handlers`、`auth`、`inbound.ts`；`server` 的入口、唤醒和 `execution-core` |
 | `@byok-sdk/bot-collaboration` | `byok-bot-collaboration` | Bot、线程和回合的规则，卡片确认 | 就是现在的同名包，包名不变 |
 | `@byok-sdk/cli` | `byok-cli` | 可执行程序，只做组合 | `client/bin`、`client/lifecycle`、`client/diagnostics` |
@@ -29,7 +29,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 - **`worker` 仍在 daemon 进程里运行，由可执行入口组装。** Rust 里没有谁依赖 `worker`，因为它是单独的进程。TS 里由 `cli` 或产品自己的入口创建驱动，再按 `runtime` 的合约传给 `device`；`device` 不 import `worker`。进程布局不带回，见 [ADR-0007](adr/0007-carry-results-back.md) 第 5 条。
 - **`execution-core` 用到 `node:async_hooks` 等 Node 模块。** 搬进 `host` 前要换掉，或者确认 Workers 支持。
 
-依赖方向以 [architecture.toml](../architecture.toml) 为准。TS 仓整份引用，在 CI 里检查包的依赖。TS 只多一条，单独列在检查脚本里：`cli` 可以依赖 `worker`。检查要有反例：往 `device` 加一个 `worker` 的 import，CI 失败；从干净安装的 CLI 能启动默认驱动。
+依赖方向以 [architecture.toml](../architecture.toml) 为准。TS 仓整份引用，在 CI 里检查包的依赖。TS 的例外逐条列在检查脚本里：`cli` 可以依赖 `worker`、`runtime` 和 `wire`，因为由它组装驱动；`wire` 只能用 `kernel` 的租户标识和错误基类。检查要有反例：往 `device` 加一个 `worker` 的 import，CI 失败；从干净安装的 CLI 能启动默认驱动。
 
 这些边界在仓库里都保留。对外公开哪几个包，发布前再由 owner 决定。
 
