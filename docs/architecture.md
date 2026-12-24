@@ -575,7 +575,7 @@ agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把�
 
 ## 扩展
 
-第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。用户和第三方用进程外的 MCP server 加一份声明。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
+第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。插件是技能、进程外的 MCP server，或者两样都有，加一份声明；用户、第三方和产品的领域能力都用它。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
 
 产品启动时填好一个 `byok_host::extensions::Registry`，之后不再改。登记了不等于能用：一个会话只有 `Registry::tools` 点名的工具集。
 
