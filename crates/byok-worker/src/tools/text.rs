@@ -1,7 +1,7 @@
 //! Text for a model, cut as Pi cuts it.
 
-pub(super) const MAX_LINES: usize = 2000;
-pub(super) const MAX_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_LINES: usize = 2000;
+pub(crate) const MAX_BYTES: usize = 50 * 1024;
 
 /// Turns bytes into text piece by piece. Every byte that is not UTF-8 becomes U+FFFD.
 #[derive(Default)]
@@ -45,7 +45,7 @@ pub(super) fn is_space(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
-pub(super) fn size(bytes: usize) -> String {
+pub(crate) fn size(bytes: usize) -> String {
     let kilobytes = bytes as f64 / 1024.0;
     if bytes < 1024 {
         format!("{bytes}B")
@@ -57,20 +57,20 @@ pub(super) fn size(bytes: usize) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Limit {
+pub(crate) enum Limit {
     Lines,
     Bytes,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Cut<'a> {
-    pub(super) text: &'a str,
-    pub(super) lines: usize,
+pub(crate) struct Cut<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) lines: usize,
     /// What was reached, or `None` if the text is whole.
-    pub(super) by: Option<Limit>,
+    pub(crate) by: Option<Limit>,
     /// The only line is longer than the limit. It is empty at the start of a text, and its end is
     /// kept at the end of one.
-    pub(super) broken: bool,
+    pub(crate) broken: bool,
 }
 
 fn whole(text: &str) -> Option<Cut<'_>> {
@@ -84,7 +84,7 @@ fn whole(text: &str) -> Option<Cut<'_>> {
 }
 
 /// The start of a text, in whole lines.
-pub(super) fn head(text: &str) -> Cut<'_> {
+pub(crate) fn head(text: &str) -> Cut<'_> {
     if let Some(whole) = whole(text) {
         return whole;
     }
