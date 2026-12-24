@@ -42,16 +42,11 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `unsafe`、管道协议、worker 进程 | 只在 Rust |
 | Bun 打包、koffi、npm 子进程、Pi launcher | 只在 TS，留在 `worker` 和 `platform` |
 
-## Rust 计划里还没有位置的功能
+## TS 版余下的功能
 
-这些 TS 功能在 [plan.md](plan.md) 里没有对应的工作包。它们不挡 M1.5，但下游切换前要逐项决定：在 Rust 里做、放产品仓，或者不要。
+其余 TS 功能的去留见 [ADR-0012](adr/0012-placement-of-remaining-features.md)，要做的排在 [M4](plan.md#m4-下游切换)。
 
-- 后台服务的安装、升级和回滚（`client/lifecycle`，约 5,400 行）
-- 厂商配置和密钥托管（`keys` 的 `registry`、`profile-store`、`custody`）
-- 技能包（`core/skill-pack.ts`、`client/daemon/skill-*`）
-- Agent 记忆，以及 Bot 协作里依赖它的做梦（`client/daemon/agent-memory*`、`server/execution-core/memory*.ts`）
-- 给扩展作者写 MCP server 的工具（`client/mcp-server`），AiphaBee 在用
-- 预先准备输入和 Agent home 投影。Salesko 的产品代码两样都引用了，而 Rust 版目前打算明确拒绝这两类请求
+已经在 Rust 版里的：后台服务的安装和启停（`byok_platform::service`，Windows 还没有），本机的 provider 档案和 key（`byok_device::providers`），Bot 的说明用的 Agent home 投影（`byok_device::profiles`）。
 
 ## 怎么搬
 

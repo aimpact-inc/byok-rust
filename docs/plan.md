@@ -132,6 +132,22 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 先无界面设备（Salesko 的 local agent），再桌面（AiphaBee）。前一个稳定后才开始后一个。AiphaBee 还要等 Bot 协作完成。桌面界面已经是 Rust，它和 Host 之间怎么连，开工前写 ADR。
 
+切换之前要补上产品正在用、Rust 版还没有的功能。去留和理由见 [ADR-0012](adr/0012-placement-of-remaining-features.md)。
+
+| 工作包 | crate | 内容 | 完成标准 |
+| --- | --- | --- | --- |
+| M4-1 | `byok-kernel`、`byok-device` | 预先准备输入 | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
+| M4-2 | `byok-device` | 产品自己的 Agent home 投影：产品在编译期实现格式、摘要和写文件 | 用 Salesko 的格式验证，SDK 里没有它的字段；写到一半强杀设备，重启后写完再答复 Host |
+| M4-3 | `byok-device`、`byok-bot-collaboration` | Agent 记忆：开工前读进去，用工具改 | 一个会话记下的内容，下一个会话开工时能读到；只读的任务改不了；同一个会话里，系统提示和已有的历史不变 |
+| M4-4 | `byok-bot-collaboration` | 做梦：定时整理记忆的回合 | 到点只触发一次，Host 重启后不重复；设置关掉后不触发 |
+| M4-5 | `byok-device` | 本机技能 | 任务点名的技能 agent 用得到；设备没有的，在认领前用固定代码拒绝 |
+| M4-6 | `byok-device` | 网关启动 stdio 的 MCP server | 任务能调用它的工具，`ToolGate` 拒绝的调用没有执行；任务结束或设备被强杀后，server 的进程全部结束；没有声明的环境变量不传给它 |
+| M4-7 | `byok-worker`、`byok-device` | 内置 Pi 的待办工具，和每个 agent 的“3/5”进度 | 模型能调用待办工具，`ToolGate` 拒绝时没有执行；Pi、Codex 和 Claude Code 的进度都到 Host |
+
+M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。M4-4 依赖 M4-3，其他互不依赖。
+
+内置 agent 的另外两项也定了：网页读取和搜索归产品，由产品提供 MCP 工具集；子 Agent 不做。
+
 AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果切换前有了真实用户，这一条要重新决定。
 
 第一个产品切换之前，做一次完整的 macOS 验收：手动运行 `macOS` 工作流，arm64 和 Intel 都要全绿，再在真机上验收钥匙串和程序更新。CI 都是手动触发：每到一个里程碑跑一次全量，第一次在 M1.5 跑通之后。最近一次见 [M2、M3 和 Bot 协作的全量运行](research/2026-12-24-ci-evidence.md)。
