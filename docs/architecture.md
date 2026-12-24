@@ -65,6 +65,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 **本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 runtime 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
 
+**插件包。** `byok_device::plugins::Plugins` 按公开的 Agent Plugins 1.1.0 布局读取与管理插件文件夹（`plugin.json`、可选 `skills/<name>/SKILL.md`、可选 `mcp.json`，不接受自定义 `byok.plugin.json` 或专用字段，见 [ADR-0013](adr/0013-plugin-package.md)）。全包拒绝符号链接与非法 `plugin.json`；`hooks.json`、`stdio`/`sse` server、带固定 `headers` 的远端 server 以及单个非法或与现有插件/用户/产品重名的技能或 server 按项跳过并报告诊断，其余有效项照常安装。采用预览—复制—摘要核对流程：`preview` 对待装内容算规范 SHA-256 摘要，`install` 先复制到设备独占目录 `<root>/plugins/installed/<name>/<gen>/` 再对副本重算摘要并比对，源目录在预览与安装之间被改动则拒绝，安装后改动或删除源目录不影响已装副本。技能不加前缀交给 `Skills`，远端 `streamable-http` MCP server 不加前缀注册进 `RemoteMcpStore`（初始 0 条允许名单，经 `Toolsets::plugins` / `Toolsets::with_plugins` 接入任务与 `conn.hello`，wire v9 不变，只读主对话拿不到插件工具）；升级原子切换至新世代目录（运行中任务用旧副本做完，工具集摘要变更的会话按 I12 重新开启，URL 不变时保留用户凭据与允许名单，URL 变更或删除插件时同步清掉技能副本、远端注册、允许名单与 `KeyStore` 密钥）。
+
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
 ## 公开接口的清单

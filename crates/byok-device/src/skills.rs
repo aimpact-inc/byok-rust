@@ -82,10 +82,20 @@ pub enum SkillError {
 }
 
 #[derive(Clone, Debug)]
-struct PinnedFile {
-    path: String,
-    sha256: [u8; 32],
-    bytes: u64,
+pub(crate) struct PinnedFile {
+    pub(crate) path: String,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InspectedSkill {
+    pub(crate) id: SkillId,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) files: Vec<PinnedFile>,
+    pub(crate) digest: String,
+    pub(crate) total_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +206,54 @@ impl Skills {
         self.lock().values().map(PinnedRecord::summary).collect()
     }
 
+    pub(crate) fn has_capacity(&self, new_ids: &[SkillId], replacing: &BTreeSet<String>) -> bool {
+        let guard = self.lock();
+        let kept = guard
+            .keys()
+            .filter(|key| !replacing.contains(key.as_str()))
+            .count();
+        let added = new_ids
+            .iter()
+            .filter(|id| !guard.contains_key(id.as_str()) || replacing.contains(id.as_str()))
+            .count();
+        kept.saturating_add(added) <= MAX_SKILLS
+    }
+
+    /// Atomically removes `remove` IDs and pins every `(id, path)` in `pin` under one lock
+    /// acquisition, validating all new directories before mutating the library.
+    pub(crate) fn replace_many(
+        &self,
+        remove: &[SkillId],
+        pin: &[(SkillId, PathBuf)],
+    ) -> Result<(), SkillError> {
+        let mut records = Vec::with_capacity(pin.len());
+        for (id, path) in pin {
+            records.push(pin_directory(id.clone(), path)?);
+        }
+        let mut guard = self.lock();
+        let remove_set: BTreeSet<&str> = remove.iter().map(SkillId::as_str).collect();
+        let mut next_len = guard
+            .keys()
+            .filter(|key| !remove_set.contains(key.as_str()))
+            .count();
+        for record in &records {
+            let key = record.id.as_str();
+            if !guard.contains_key(key) || remove_set.contains(key) {
+                next_len += 1;
+            }
+        }
+        if next_len > MAX_SKILLS {
+            return Err(SkillError::TooManySkills);
+        }
+        for id in remove {
+            guard.remove(id.as_str());
+        }
+        for record in records {
+            guard.insert(record.id.as_str().to_owned(), record);
+        }
+        Ok(())
+    }
+
     /// Verifies every requested skill byte-for-byte against its pinned manifest and projects
     /// sanitized copies into `scratch/skills/`. Runs before claim so missing or modified skills
     /// decline with a fixed wire code.
@@ -281,14 +339,33 @@ fn pin_directory(id: SkillId, path: &Path) -> Result<PinnedRecord, SkillError> {
     let full_root =
         Directory::full_path(&canonical).map_err(|e| SkillError::Io(label.clone(), e))?;
     let root_dir = Directory::open(&full_root).map_err(|e| SkillError::Io(label.clone(), e))?;
+    let inspected = inspect_skill_dir(id, &root_dir, &full_root)?;
 
+    Ok(PinnedRecord {
+        id: inspected.id,
+        name: inspected.name,
+        description: inspected.description,
+        root: full_root,
+        files: inspected.files,
+        digest: inspected.digest,
+        total_bytes: inspected.total_bytes,
+    })
+}
+
+/// Validates and hashes one already-opened skill directory without following symlinks or hardlinks.
+pub(crate) fn inspect_skill_dir(
+    id: SkillId,
+    root_dir: &Directory,
+    full_root: &Path,
+) -> Result<InspectedSkill, SkillError> {
+    let label = id.as_str().to_owned();
     let mut files = Vec::new();
     let mut total_bytes = 0usize;
     let mut entry = None::<LocalSkillEntry>;
     walk_and_pin(
         &label,
-        &root_dir,
-        &full_root,
+        root_dir,
+        full_root,
         "",
         &mut files,
         &mut total_bytes,
@@ -301,15 +378,111 @@ fn pin_directory(id: SkillId, path: &Path) -> Result<PinnedRecord, SkillError> {
     files.sort_by(|left, right| left.path.cmp(&right.path));
     let digest = compute_digest(&label, &entry.name, &entry.description, &files);
 
-    Ok(PinnedRecord {
+    Ok(InspectedSkill {
         id,
         name: entry.name,
         description: entry.description,
-        root: full_root,
         files,
         digest,
         total_bytes: total_bytes as u64,
     })
+}
+
+/// Copies all regular files from a verified skill directory into a brand-new destination directory
+/// without following symlinks or hardlinks, enforcing the same path and size limits as pinning.
+pub(crate) fn copy_skill_dir(
+    label: &str,
+    src_dir: &Directory,
+    src_path: &Path,
+    dst_dir: &Directory,
+) -> Result<(), SkillError> {
+    let mut file_count = 0usize;
+    let mut total_bytes = 0usize;
+    walk_and_copy(
+        label,
+        src_dir,
+        src_path,
+        dst_dir,
+        "",
+        &mut file_count,
+        &mut total_bytes,
+    )
+}
+
+fn walk_and_copy(
+    label: &str,
+    src_dir: &Directory,
+    src_path: &Path,
+    dst_dir: &Directory,
+    rel_prefix: &str,
+    file_count: &mut usize,
+    total_bytes: &mut usize,
+) -> Result<(), SkillError> {
+    let mut names = Vec::new();
+    for item in fs::read_dir(src_path).map_err(|e| SkillError::Io(label.to_owned(), e))? {
+        let item = item.map_err(|e| SkillError::Io(label.to_owned(), e))?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| SkillError::UnsafePath(label.to_owned(), "<non-utf8>".into()))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if !is_safe_relative_path(&rel) {
+            return Err(SkillError::UnsafePath(label.to_owned(), rel));
+        }
+        match src_dir
+            .kind(Path::new(&name))
+            .map_err(|e| SkillError::Io(label.to_owned(), e))?
+        {
+            Kind::Link => return Err(SkillError::Symlink(label.to_owned(), rel)),
+            Kind::Directory => {
+                let src_child = src_dir
+                    .open_dir(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                let dst_child = dst_dir
+                    .create_dir_all(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                walk_and_copy(
+                    label,
+                    &src_child,
+                    &src_path.join(&name),
+                    &dst_child,
+                    &rel,
+                    file_count,
+                    total_bytes,
+                )?;
+            }
+            Kind::File => {
+                if *file_count >= MAX_SKILL_FILES {
+                    return Err(SkillError::TooManyFiles(label.to_owned()));
+                }
+                let file = src_dir
+                    .open_file(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                let bytes = read_verified_file(label, &rel, file)?;
+                *total_bytes = total_bytes.saturating_add(bytes.len());
+                if *total_bytes > MAX_SKILL_BYTES {
+                    return Err(SkillError::SkillTooLarge(label.to_owned()));
+                }
+                *file_count += 1;
+                let mut out = dst_dir
+                    .create_new_file(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                out.write_all(&bytes)
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+            }
+            Kind::Other => return Err(SkillError::UnsupportedFileType(label.to_owned(), rel)),
+        }
+    }
+    Ok(())
 }
 
 fn walk_and_pin(
@@ -767,7 +940,7 @@ fn compute_digest(id: &str, name: &str, description: &str, files: &[PinnedFile])
     format!("sha256:{}", hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");
