@@ -211,11 +211,16 @@ pub(crate) fn pairing_entry(keys: &str) -> String {
     format!("{keys}-pairing")
 }
 
-/// Ends the member first: while the entry of the identity is there, somebody can call this again.
-fn delete(secrets: &dyn Secrets, slot: &str) -> Result<()> {
+fn delete_member(secrets: &dyn Secrets, slot: &str) -> Result<()> {
     for entry in member_entries(slot) {
         secrets.delete(&entry)?;
     }
+    Ok(())
+}
+
+/// Ends the member first: while the entry of the identity is there, somebody can call this again.
+fn delete(secrets: &dyn Secrets, slot: &str) -> Result<()> {
+    delete_member(secrets, slot)?;
     Ok(secrets.delete(slot)?)
 }
 
@@ -586,7 +591,15 @@ impl Inner {
             state.token = Some(token);
             state.paired_with = Some(code);
         };
-        self.save(entry, then).await?;
+        let inner = self.clone();
+        finished(spawn_blocking(move || {
+            // The Host chooses the ids, and may give the old ones again. The old keys would then go on
+            // with the chain that they trusted, and not with the client of this pairing. Dead after
+            // this, the device is no member, and still has the attempt.
+            delete_member(&*inner.secrets, &inner.slot)?;
+            inner.write(entry, then)
+        }))
+        .await?;
         Ok(installation)
     }
 

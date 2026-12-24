@@ -163,17 +163,24 @@ async fn a_device_is_a_member_from_its_approval_to_its_removal() {
     let device = stage.run();
     let bundle = client.device(host, &stage.id, &stage.pairing).await;
     stage.says(&device, "one").await;
-    // The Host does not know the secret, so whatever it relays itself changes nothing.
-    let own = client.keys.bundle();
-    client.change(host, Change::Add(&own)).await;
-    client.relay(host, &stage.id, &secret()).await;
-    sleep(Duration::from_millis(100)).await;
-    device.is("joining").await;
-
     // The device ends in the middle, and starts again.
     device.ends.abort();
-    let device = stage.run();
+    let own = client.keys.bundle();
+    client.change(host, Change::Add(&own)).await;
     client.change(host, Change::Add(&bundle)).await;
+    // The Host does not know the secret, so whatever it relays itself changes nothing.
+    client.relay(host, &stage.id, &secret()).await;
+    let device = stage.run();
+    // It asks again after it refused the first answer.
+    let has_asked_twice = async {
+        let log = &stage.coordinator.log;
+        let is_relay = |line: &&String| *line == "GET /byok/e2ee/pairing-mac 200";
+        while log.lock().unwrap().iter().filter(is_relay).count() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LONG, has_asked_twice).await.unwrap();
+    device.is("joining").await;
     client.relay(host, &stage.id, &stage.pairing).await;
     device.is("present").await;
     stage.says(&device, "one,sealed-payload-v1").await;

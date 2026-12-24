@@ -12,13 +12,15 @@
 //! | What | Where |
 //! | --- | --- |
 //! | The signing key and the KEM keys of the member | One entry of the key store |
-//! | The secret of a pairing that waits for its client, and when it began | Another entry, for ten minutes at most |
+//! | The secret of a pairing that waits for its client, and when it began | Another entry. It is worth nothing after ten minutes. |
 //! | The first bundle, the key of the approver, the `add` of this device and the newest verified head | One record of the [`MemberStore`](byok_store::MemberStore) |
 //! | The chain and the scope keys | Memory. The Host has the chain and the wrapped keys |
 //! | How new the content is that each scope key opened | Memory. Opening the stored offer again tells it |
 //!
 //! # A crash between two writes
 //!
+//! - A new enrollment deletes both entries before it is written. A device that dies between the two is
+//!   no member, and finishes the pairing at the next start.
 //! - The secret of the pairing is written after the enrollment of the identity. A device that dies
 //!   between the two is paired and no member, and only a new pairing helps.
 //! - It is deleted after the record is written. A device that dies between the two is a member, and

@@ -81,7 +81,7 @@
 | 56 | 封不住的审批问题只写一行日志，agent 一直等到有人在本机处理 | `client/src/daemon/sealed-task.ts:480-498` | 当场拒绝那一次工具调用，agent 接着做别的 | 同样处理 |
 | 57 | 输出要加密、但没有列出 `agent-message` 的任务照样可以带 `messageEgress` 和产品的工具，两样都以明文到 Host。这些条款由 Host 写，客户端的密封管不到，所以 Host 自己加上就能读到 agent 的话 | `client/src/daemon/task-runner/support.ts:745`、`offer-admission.ts:315-335` | 认领之前用 `sealed_key_unavailable` 拒绝 | 由 owner 定：同样拒绝，或者把这两项放进密封的绑定里 |
 | 58 | 输出要加密的只读任务仍以明文报告 home 里哪些文件变了，文件名是 agent 起的，`homeAccess` 又是 Host 写的 | `docs/security.md:946`、`:964` 记为已知残留 | 报 `unmeasured`，任务照跑 | 没有列出 `memory-projection` 时同样只报 `unmeasured` |
-| 59 | 重启后十分钟内读不到成员链，这次运行就不再收加密的任务，直到下一次重启 | `client/src/daemon/device-member.ts`（`MEMBER_REWALK_TIMEOUT_MS`） | 一直试，间隔有上限；加密的任务等着，Host 恢复以后接着做 | 同样一直试 |
+| 59 | 重启后十分钟内读不到成员链，这次运行就不再收加密的任务，直到下一次重启 | `client/src/daemon/device-member.ts`（`MEMBER_REWALK_TIMEOUT_MS`） | Host 没有回答就一直试，间隔有上限；加密的任务等着，Host 恢复以后接着做。Host 明确拒绝（4xx）时和 TS 一样，这次运行不再收 | 同样一直试 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 

@@ -16,7 +16,7 @@ use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{
-    Custody, Keyring, MemberError, MemberHost, NoData, Refusal, SealedTask, Why,
+    Custody, Keyring, MemberError, MemberHost, Membership, NoData, Refusal, SealedTask, Why,
 };
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
@@ -1177,11 +1177,15 @@ async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
 }
 
 async fn device_with(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir) {
-    let (line, directory, _) = device_that_stops(stage, offer).await;
+    let keys = stage.keyring.clone();
+    let (line, directory, _) = device_that_stops(offer, keys).await;
     (line, directory)
 }
 
-async fn device_that_stops(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir, Executions) {
+async fn device_that_stops(
+    offer: SealedOffer,
+    keys: impl Into<Membership>,
+) -> (Arc<Line>, TempDir, Executions) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let mailbox = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -1195,7 +1199,7 @@ async fn device_that_stops(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, Tem
     let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
     let profiles = Arc::new(Profiles::new(Arc::new(store), Arc::new(Image)));
     let outbox = TaskOutbox::new(post, speaker, Some(line.clone()), profiles);
-    let outbox = Arc::new(outbox.with_keys(stage.keyring.clone()));
+    let outbox = Arc::new(outbox.with_keys(keys));
     let agent = Agent(Descriptor {
         resume: true,
         tool_gate: true,
@@ -1403,8 +1407,13 @@ async fn what_the_host_gives_no_member_data_for_waits_until_it_does() {
     let stage = stage(&BOTH).await;
     let away = |is_away| stage.host.away.store(is_away, Ordering::Relaxed);
     away(true);
-    let (line, _directory, executions) = device_that_stops(&stage, stage.offer()).await;
+    let keys = stage.keyring.clone();
+    let (line, _directory, executions) = device_that_stops(stage.offer(), keys).await;
+    // It cannot say yet whether it is a member.
+    let keys = Membership::joining();
+    let (joining, _directory, _) = device_that_stops(stage.offer(), keys).await;
     sleep(Duration::from_secs(1)).await;
+    assert_eq!(joining.received(), [], "neither a claim nor a decline");
     let stopped = timeout(Duration::from_secs(10), executions.stop()).await;
     stopped.expect("an offer that waits keeps no device from its end");
     assert_eq!(line.received(), [], "neither a claim nor a decline");

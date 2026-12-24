@@ -22,6 +22,7 @@ use std::fmt;
 use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
@@ -33,8 +34,7 @@ pub enum MemberError {
     KeyStore(#[from] KeyStoreError),
     #[error(transparent)]
     Store(#[from] StoreError),
-    /// Only [`Custody::forget`] and a new pairing help. A new key in its place would silently be
-    /// another member.
+    /// Only a new pairing helps. A new key in its place would silently be another member.
     #[error("the member keys in the key store are not ones that this version wrote")]
     Keys,
     #[error("the stored membership is not one that this version wrote")]
@@ -266,7 +266,7 @@ impl Custody {
         if device != self.device {
             return Err(MemberError::NotApproved);
         }
-        // A clock that was set back must not make the secret valid for longer.
+        // A clock that is behind the start says nothing about the age.
         let age = since
             .parse()
             .ok()
@@ -281,8 +281,13 @@ impl Custody {
     }
 
     /// The member of this installation: the one that a client approved before, or the one of a pairing
-    /// that waits for its client. It tries again as long as nothing is known against this device.
-    pub(super) async fn join(&self, host: &HttpMembers) -> Result<Member> {
+    /// that waits for its client. It tries again as long as nothing is known against this device, and
+    /// says in `trouble` why it has to.
+    pub(super) async fn join(
+        &self,
+        host: &HttpMembers,
+        trouble: &watch::Sender<String>,
+    ) -> Result<Member> {
         let (mut tries, mut registered) = (0, false);
         loop {
             let tried = match self.approval().await {
@@ -293,7 +298,14 @@ impl Custody {
             match tried {
                 Ok(Some(member)) => return Ok(member),
                 Ok(None) => {}
-                Err(error) if error.is_passing() => {}
+                Err(error) if error.is_passing() => {
+                    let error = error.to_string();
+                    trouble.send_if_modified(|last| {
+                        let is_new = *last != error;
+                        *last = error;
+                        is_new
+                    });
+                }
                 Err(error) => return Err(error),
             }
             // A user waits for the first approval.
@@ -349,6 +361,8 @@ impl Custody {
             return Ok(None);
         };
         let entries = host.chain(0).await?;
+        // The Host may have taken its time.
+        self.pending().await?;
         self.approve(keys, &pairing, &relay, &entries)
             .await
             .map(Some)

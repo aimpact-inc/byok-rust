@@ -304,13 +304,17 @@ async fn begin(
     tell(executions.trouble(), |trouble| Some(trouble.clone()));
 
     let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
+    tell(membership.trouble(), |trouble| {
+        Some(format!("sealed tasks wait: {trouble}"))
+    });
     let over = transport.clone();
     tokio::spawn(async move {
         let why = membership.run(custody, over).await;
         // A device that nobody made a member has nothing to say.
         if !matches!(why, MemberError::NotApproved) {
             say(format!(
-                "this device opens no sealed task: {why}. `byok pair --e2ee` makes it a member again"
+                "this device opens no sealed task: {why}. If the next `byok run` says so again, pair \
+                 it with --e2ee"
             ));
         }
     });
