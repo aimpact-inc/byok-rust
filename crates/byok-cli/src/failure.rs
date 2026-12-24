@@ -4,6 +4,7 @@ use byok_device::home::HomeError;
 use byok_device::http::HttpError;
 use byok_device::identity::IdentityError;
 use byok_device::providers::ProviderError;
+use byok_device::sealed::MemberError;
 use byok_platform::key_store::KeyStoreError;
 use std::fmt::Display;
 use std::process::ExitCode;
@@ -122,6 +123,15 @@ impl From<ProviderError> for Failure {
             }
         };
         Self::new(exit, error)
+    }
+}
+
+impl From<MemberError> for Failure {
+    fn from(error: MemberError) -> Self {
+        if let MemberError::KeyStore(error) = error {
+            return error.into();
+        }
+        Self::new(Exit::Failed, error)
     }
 }
 

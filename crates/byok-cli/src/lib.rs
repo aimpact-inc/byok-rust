@@ -157,7 +157,7 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         key_file: key_file.as_deref(),
     };
     match command.action {
-        Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
+        Action::Pair(options) => pairing::pair(options, &config, &root, open_keys),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) if options.as_service && service_root.is_none() => {
             Err(Failure::new(Exit::Usage, "--as-service needs --root"))

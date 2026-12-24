@@ -9,11 +9,14 @@ use byok_device::identity::{
     DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, StoredPairing,
     forget, stored,
 };
+use byok_device::sealed::{Custody, PairingVerification};
 use byok_platform::machine::host_name;
-use byok_store::{Mailbox as _, SqliteMailbox};
+use byok_store::{Mailbox as _, SqliteMailbox, SqliteMemberStore};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Pair {
@@ -30,14 +33,19 @@ pub(crate) struct Pair {
     /// Gives up a pairing that was begun with another Host, when that address was wrong
     #[arg(long)]
     abandon_other: bool,
+    /// Also lets a client of yours seal tasks for this device, so that the Host cannot read them. The
+    /// code is then the longer one that this client shows, and its last part never goes to the Host
+    #[arg(long)]
+    e2ee: bool,
 }
 
 pub(crate) fn pair(
     options: Pair,
     config: &Config,
     root: &Path,
-    secrets: Box<dyn Secrets>,
+    open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
+    let secrets = open_keys()?;
     let Some(name) = options.name.or_else(host_name) else {
         let why = "this machine has no name, so give the device one with --name";
         return Err(Failure::new(Exit::Usage, why));
@@ -60,7 +68,17 @@ pub(crate) fn pair(
         known => known?.paired,
     };
     let identity = Identity::open(&locked, settings, secrets)?;
-    let code = secret::read("pairing code")?;
+    let typed = secret::read("pairing code")?;
+    // The flag decides, and not the text: a code of a Host may have a dot too.
+    let (code, verification) = if options.e2ee {
+        let (code, verification) = PairingVerification::from_input(&typed).map_err(|_| {
+            let why = "this is not the code that a client shows for --e2ee";
+            Failure::new(Exit::Usage, why)
+        })?;
+        (Zeroizing::new(code.as_str().to_owned()), Some(verification))
+    } else {
+        (typed, None)
+    };
     let runtime = runtime()?;
     let paired = runtime.block_on(async {
         if options.abandon_other {
@@ -85,7 +103,33 @@ pub(crate) fn pair(
     })?;
     drop_replaced(root, before.as_ref(), &identity);
     let (device, tenant) = (device_id.as_str(), tenant_id.as_str());
-    Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
+    let mut text = format!("Paired as device {device} of tenant {tenant}.\n");
+    if let Some(verification) = verification {
+        let begun = members(root, &identity, open_keys()?)
+            .and_then(|custody| Ok(runtime.block_on(custody.begin(&verification))?));
+        begun.map_err(|failure| {
+            failure.hint(
+                "The device is paired, but opens no sealed task. Pair it again with a new code",
+            )
+        })?;
+        text.push_str(
+            "Start `byok run` within ten minutes, and approve this device in the client.\n",
+        );
+    }
+    Ok(text)
+}
+
+/// What this device is among the members that seal tasks for each other.
+pub(crate) fn members(
+    root: &Path,
+    identity: &Identity,
+    secrets: Box<dyn Secrets>,
+) -> Result<Custody, Failure> {
+    let pairing = identity.pairing().ok_or(IdentityError::Unpaired)?;
+    let [.., file] = files(&pairing);
+    let store = SqliteMemberStore::open(&root.join(file))
+        .map_err(|error| Failure::new(Exit::Failed, format!("the member record: {error}")))?;
+    Ok(Custody::of(identity, secrets.into(), Arc::new(store))?)
 }
 
 /// For what a device does after its pairing.
@@ -149,8 +193,8 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     Ok(text)
 }
 
-const OTHER_FILES: &str = "The files mailbox-*, journal-* and profiles-* that are still in the device \
-    root belong to another pairing. Delete them only if no other key store has it";
+const OTHER_FILES: &str = "The files mailbox-*, journal-*, profiles-* and members-* that are still in \
+    the device root belong to another pairing. Delete them only if no other key store has it";
 
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
@@ -177,7 +221,7 @@ pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
                 "the pairing is gone, but its messages are still in the device root: {error}"
             );
             Failure::new(Exit::Failed, why)
-                .hint("Delete the files mailbox-*, journal-* and profiles-* there")
+                .hint("Delete the files mailbox-*, journal-*, profiles-* and members-* there")
         })?;
     }
     let text =

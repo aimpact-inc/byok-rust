@@ -37,6 +37,7 @@ mod keyring;
 mod membership;
 mod task;
 
+pub use byok_wire::member::PairingVerification;
 pub use custody::{Custody, Member, MemberError};
 pub use keyring::{Keyring, MemberHost, NoData, Refusal, Why};
 pub use membership::Membership;

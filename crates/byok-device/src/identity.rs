@@ -314,9 +314,13 @@ impl Identity {
     }
 
     pub fn installation(&self) -> Option<Installation> {
+        self.pairing().map(|pairing| pairing.installation)
+    }
+
+    pub fn pairing(&self) -> Option<StoredPairing> {
         let state = self.0.state();
         let enrollment = state.entry.as_ref()?.enrollment.as_ref()?;
-        Some(enrollment.installation.clone())
+        Some(enrollment.pairing())
     }
 
     /// The name of the entry for the member keys of this root, see
@@ -438,7 +442,8 @@ impl Identity {
         .await
     }
 
-    /// Forgets the key, the pairing, an unfinished one and the member keys. The Host is not told: only it can revoke.
+    /// Forgets the key, the pairing, an unfinished one and the member keys. The Host is not told: only
+    /// it can revoke.
     pub async fn unpair(&self) -> Result<()> {
         self.converse(|inner| async move { inner.save(Entry::default(), State::forget).await })
             .await

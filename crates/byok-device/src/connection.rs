@@ -63,6 +63,7 @@ const MOST_DECLARATION_BYTES: usize = 64 * 1024;
 const MAILBOX: &str = "mailbox-";
 const JOURNAL: &str = "journal-";
 const PROFILES: &str = "profiles-";
+const MEMBERS: &str = "members-";
 const DATABASE: &str = ".sqlite";
 
 /// What this device can do, as every hello says it. A hello leaves out the tools of the product
@@ -91,8 +92,8 @@ impl Introduction {
     }
 }
 
-/// Removes the mailbox, the journal and the profiles of a pairing that has ended, because they may
-/// hold results of the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
+/// Removes the databases of a pairing that has ended, because they may hold results of the user and
+/// nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
 /// after another pairing took its place, and never before: a pairing without its journal would do
 /// again what the Host delivers again.
 ///
@@ -108,9 +109,10 @@ pub fn remove_files(root: &Path, ended: &StoredPairing) -> io::Result<()> {
     Ok(())
 }
 
-/// The names of the mailbox, of the journal and of the profiles of a pairing.
-pub fn files(pairing: &StoredPairing) -> [String; 3] {
-    [MAILBOX, JOURNAL, PROFILES].map(|kind| file(kind, &pairing.origin, &pairing.installation))
+/// The names of the mailbox, of the journal, of the profiles and of the member record of a pairing.
+pub fn files(pairing: &StoredPairing) -> [String; 4] {
+    [MAILBOX, JOURNAL, PROFILES, MEMBERS]
+        .map(|kind| file(kind, &pairing.origin, &pairing.installation))
 }
 
 /// Whether the root has such a file of any pairing.
@@ -295,6 +297,11 @@ impl HttpTransport {
     /// The name of the file for the [`Self::profiles`]. Another Host counts their revisions anew.
     pub fn profiles_file(&self) -> String {
         self.file(PROFILES)
+    }
+
+    /// The name of the file for the record of the [`Custody`](crate::sealed::Custody).
+    pub fn members_file(&self) -> String {
+        self.file(MEMBERS)
     }
 
     fn file(&self, kind: &str) -> String {
@@ -508,7 +515,7 @@ fn database(file: &str) -> Option<&str> {
     let of_sqlite = ["-wal", "-shm", "-journal"];
     let database = of_sqlite.iter().find_map(|end| file.strip_suffix(end));
     let database = database.unwrap_or(file);
-    let name = [MAILBOX, JOURNAL, PROFILES]
+    let name = [MAILBOX, JOURNAL, PROFILES, MEMBERS]
         .iter()
         .find_map(|kind| database.strip_prefix(kind))?;
     let digest = name.strip_suffix(DATABASE)?;

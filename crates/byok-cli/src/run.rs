@@ -13,6 +13,7 @@ use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
 use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::sealed::{MemberError, Membership};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
@@ -81,6 +82,7 @@ pub(crate) fn run(
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
         providers: Arc::new(Providers::open(&root, open_keys()?)?),
+        member_keys: open_keys()?,
         root,
         path: path.to_owned(),
         worker: worker()?,
@@ -100,6 +102,7 @@ pub(crate) fn run(
 struct Parts {
     identity: Arc<Identity>,
     providers: Arc<Providers>,
+    member_keys: Box<dyn Secrets>,
     root: DeviceRoot,
     path: PathBuf,
     worker: PathBuf,
@@ -145,6 +148,7 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
     let Parts {
         identity,
         providers,
+        member_keys,
         root,
         path,
         worker,
@@ -173,7 +177,15 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
     }
     pairing::drop_replaced(&path, Some(&pairing), &identity);
     // It starts workers, so it is not dropped when somebody asks to stop.
-    let mut beginning = pin!(begin(agents, homes, &path, worker, identity, providers));
+    let mut beginning = pin!(begin(
+        agents,
+        homes,
+        &path,
+        worker,
+        identity,
+        providers,
+        member_keys
+    ));
     let mut is_asked = false;
     let mut running = loop {
         tokio::select! {
@@ -235,7 +247,9 @@ async fn begin(
     worker: PathBuf,
     identity: Arc<Identity>,
     providers: Arc<Providers>,
+    member_keys: Box<dyn Secrets>,
 ) -> Result<Running, Failure> {
+    let custody = pairing::members(path, &identity, member_keys)?;
     let restart = homes.restart_needed();
     let env = environment::of_agents(std::env::vars_os());
     let workers = homes.workers(worker);
@@ -260,7 +274,7 @@ async fn begin(
     }
     let version = env!("CARGO_PKG_VERSION");
     let introduction = Introduction::of_tasks(version, scan).map_err(failed)?;
-    let transport = HttpTransport::new(identity, introduction)?;
+    let transport = Arc::new(HttpTransport::new(identity, introduction)?);
     let mailbox = SqliteMailbox::open(&path.join(transport.mailbox_file())).map_err(failed)?;
     let journal = SqliteJournal::open(&path.join(transport.journal_file())).map_err(|error| {
         let is_of_another_build = matches!(error, StoreError::Format { .. });
@@ -277,12 +291,9 @@ async fn begin(
     let store = SqliteProfileStore::open(&path.join(transport.profiles_file())).map_err(failed)?;
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
     let blobs = Arc::new(transport.blobs());
-    let outbox = Arc::new(TaskOutbox::new(
-        post,
-        transport.speaker(),
-        Some(blobs.clone()),
-        profiles,
-    ));
+    let membership = Membership::joining();
+    let outbox = TaskOutbox::new(post, transport.speaker(), Some(blobs.clone()), profiles);
+    let outbox = Arc::new(outbox.with_keys(membership.clone()));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     say(format!("running with {}", names.join(", ")));
@@ -293,7 +304,17 @@ async fn begin(
     tell(executions.trouble(), |trouble| Some(trouble.clone()));
 
     let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
-    let exchange = tokio::spawn(async move { connection.run(&transport, tasks).await });
+    let over = transport.clone();
+    tokio::spawn(async move {
+        let why = membership.run(custody, over).await;
+        // A device that nobody made a member has nothing to say.
+        if !matches!(why, MemberError::NotApproved) {
+            say(format!(
+                "this device opens no sealed task: {why}. `byok pair --e2ee` makes it a member again"
+            ));
+        }
+    });
+    let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
     Ok(Running {
         exchange,
         executions,
