@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use byok_cli::{OpenKeys, SealedTasks};
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
 use std::fs;
@@ -35,8 +36,9 @@ impl Secrets for Files {
 }
 
 pub fn main() -> ExitCode {
-    byok_cli::run(|_| {
+    let open_keys: OpenKeys = |_| {
         let place = std::env::var_os("BYOK_TEST_KEYS").unwrap();
         Ok(Box::new(Files(place.into())))
-    })
+    };
+    byok_cli::run(open_keys, SealedTasks::Open)
 }

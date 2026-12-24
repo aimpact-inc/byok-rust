@@ -79,12 +79,19 @@ enum Action {
 /// How to get at the secrets, with the file that the operator named.
 pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>;
 
+/// Whether `byok pair --e2ee` works. No release opens it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedTasks {
+    Closed,
+    Open,
+}
+
 /// The whole program. Call it before the process has a second thread, see
 /// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
-pub fn run(open_keys: OpenKeys) -> ExitCode {
+pub fn run(open_keys: OpenKeys, sealed_tasks: SealedTasks) -> ExitCode {
     let service = service::root_in(std::env::args_os());
     let mut result = match Command::try_parse() {
-        Ok(command) => act(command, open_keys),
+        Ok(command) => act(command, open_keys, sealed_tasks),
         Err(_) if service.is_some() => {
             let why = "this version of byok does not know the arguments of the service";
             Err(Failure::new(Exit::Usage, why).hint("Run `byok service install` again"))
@@ -107,7 +114,11 @@ pub fn run(open_keys: OpenKeys) -> ExitCode {
     }
 }
 
-fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
+fn act(
+    command: Command,
+    open_keys: OpenKeys,
+    sealed_tasks: SealedTasks,
+) -> Result<String, Failure> {
     let Place {
         config,
         root,
@@ -157,6 +168,10 @@ fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
         key_file: key_file.as_deref(),
     };
     match command.action {
+        Action::Pair(options) if options.e2ee && sealed_tasks == SealedTasks::Closed => {
+            let failure = Failure::new(Exit::Usage, "--e2ee is not open yet");
+            Err(failure.hint("Pair this device without it"))
+        }
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) if options.as_service && service_root.is_none() => {
