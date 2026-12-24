@@ -26,6 +26,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 pub(crate) use mcp::validate_server_name as validate_mcp_server_name;
+pub(crate) use remote::validate_spec as validate_remote_spec;
 pub use remote::{
     AllowlistEntry, ApprovalDecision, RemoteApprover, RemoteAuth, RemoteError, RemoteMcpStore,
     RemotePermission, RemoteSecret, RemoteSecretChange, RemoteServer, RemoteServerRecord,

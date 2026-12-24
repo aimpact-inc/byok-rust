@@ -422,6 +422,31 @@ impl RemoteMcpStore {
         Ok(index.servers.contains_key(id))
     }
 
+    /// Lists `(id, name, canonical_url)` for all registered servers without querying `KeyStore`.
+    pub(crate) fn server_identities(&self) -> Result<Vec<(String, String, String)>, RemoteError> {
+        let directory = self.directory();
+        let (index, _) = ServersIndex::read(&directory)?;
+        Ok(index
+            .servers
+            .into_iter()
+            .map(|(id, entry)| (id, entry.name, entry.url))
+            .collect())
+    }
+
+    /// Returns `(name, canonical_url)` for one registered server without querying `KeyStore`.
+    pub(crate) fn get_server_identity(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String)>, RemoteError> {
+        validate_id(id)?;
+        let directory = self.directory();
+        let (index, _) = ServersIndex::read(&directory)?;
+        Ok(index
+            .servers
+            .get(id)
+            .map(|entry| (entry.name.clone(), entry.url.clone())))
+    }
+
     /// Lists all registered remote MCP servers in deterministic ID order without exposing secrets.
     pub fn list_servers(&self) -> Result<Vec<RemoteServerRecord>, RemoteError> {
         let directory = self.directory();
@@ -725,14 +750,14 @@ impl RemoteMcpStore {
     }
 }
 
-pub(super) struct ValidatedSpec {
-    pub name: String,
-    pub url: Url,
-    pub is_loopback: bool,
-    pub auth: RemoteAuth,
+pub(crate) struct ValidatedSpec {
+    pub(crate) name: String,
+    pub(crate) url: Url,
+    pub(crate) is_loopback: bool,
+    pub(crate) auth: RemoteAuth,
 }
 
-pub(super) fn validate_spec(spec: &RemoteSpec) -> Result<ValidatedSpec, RemoteError> {
+pub(crate) fn validate_spec(spec: &RemoteSpec) -> Result<ValidatedSpec, RemoteError> {
     validate_server_name(&spec.name).map_err(RemoteError::InvalidServerName)?;
     if !spec.headers.is_empty() {
         return Err(RemoteError::FixedHeaders);

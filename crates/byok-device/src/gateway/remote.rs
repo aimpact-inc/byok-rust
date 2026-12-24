@@ -35,11 +35,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use store::validate_secret;
+pub(crate) use store::validate_spec;
 pub use store::{
     AllowlistEntry, RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecret, RemoteSecretChange,
     RemoteServerRecord, RemoteSpec,
 };
-use store::{validate_secret, validate_spec};
 use tokio::sync::{Notify, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;

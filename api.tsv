@@ -2293,6 +2293,87 @@ byok-device	byok_device::memory::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTE
 byok-device	byok_device::memory::MemoryAccess	enum	MemoryAccess	pub enum byok_device::memory::MemoryAccess	all	-
 byok-device	byok_device::memory::MemoryAccess::Read	variant	Read	pub byok_device::memory::MemoryAccess::Read	all	-
 byok-device	byok_device::memory::MemoryAccess::ReadWrite	variant	ReadWrite	pub byok_device::memory::MemoryAccess::ReadWrite	all	-
+byok-device	byok_device::plugins	module	plugins	pub mod byok_device::plugins	all	-
+byok-device	byok_device::plugins::DiagnosticKind	enum	DiagnosticKind	pub enum byok_device::plugins::DiagnosticKind	all	-
+byok-device	byok_device::plugins::DiagnosticKind::FixedHeaders	variant	FixedHeaders	pub byok_device::plugins::DiagnosticKind::FixedHeaders	all	-
+byok-device	byok_device::plugins::DiagnosticKind::InvalidMcpServer	variant	InvalidMcpServer	pub byok_device::plugins::DiagnosticKind::InvalidMcpServer	all	-
+byok-device	byok_device::plugins::DiagnosticKind::InvalidSkill	variant	InvalidSkill	pub byok_device::plugins::DiagnosticKind::InvalidSkill	all	-
+byok-device	byok_device::plugins::DiagnosticKind::NameCollision	variant	NameCollision	pub byok_device::plugins::DiagnosticKind::NameCollision	all	-
+byok-device	byok_device::plugins::DiagnosticKind::UnsupportedHooks	variant	UnsupportedHooks	pub byok_device::plugins::DiagnosticKind::UnsupportedHooks	all	-
+byok-device	byok_device::plugins::DiagnosticKind::UnsupportedMcpTransport	variant	UnsupportedMcpTransport	pub byok_device::plugins::DiagnosticKind::UnsupportedMcpTransport	all	-
+byok-device	byok_device::plugins::InstallOutcome	struct	InstallOutcome	pub struct byok_device::plugins::InstallOutcome	all	-
+byok-device	byok_device::plugins::InstallOutcome::diagnostics	field	diagnostics	pub byok_device::plugins::InstallOutcome::diagnostics: alloc::vec::Vec<byok_device::plugins::PluginDiagnostic>	all	-
+byok-device	byok_device::plugins::InstallOutcome::plugin	field	plugin	pub byok_device::plugins::InstallOutcome::plugin: byok_device::plugins::InstalledPlugin	all	-
+byok-device	byok_device::plugins::InstallOutcome::upgraded	field	upgraded	pub byok_device::plugins::InstallOutcome::upgraded: bool	all	-
+byok-device	byok_device::plugins::InstalledPlugin	struct	InstalledPlugin	pub struct byok_device::plugins::InstalledPlugin	all	-
+byok-device	byok_device::plugins::InstalledPlugin::digest	field	digest	pub byok_device::plugins::InstalledPlugin::digest: alloc::string::String	all	-
+byok-device	byok_device::plugins::InstalledPlugin::manifest	field	manifest	pub byok_device::plugins::InstalledPlugin::manifest: byok_device::plugins::PluginManifest	all	-
+byok-device	byok_device::plugins::InstalledPlugin::mcp_servers	field	mcp_servers	pub byok_device::plugins::InstalledPlugin::mcp_servers: alloc::vec::Vec<byok_device::plugins::PluginMcpServer>	all	-
+byok-device	byok_device::plugins::InstalledPlugin::skills	field	skills	pub byok_device::plugins::InstalledPlugin::skills: alloc::vec::Vec<byok_device::plugins::PluginSkill>	all	-
+byok-device	byok_device::plugins::MCP_SCHEMA_1_1_0	constant	MCP_SCHEMA_1_1_0	pub const byok_device::plugins::MCP_SCHEMA_1_1_0: &str	all	-
+byok-device	byok_device::plugins::PLUGIN_SCHEMA_1_1_0	constant	PLUGIN_SCHEMA_1_1_0	pub const byok_device::plugins::PLUGIN_SCHEMA_1_1_0: &str	all	-
+byok-device	byok_device::plugins::PluginAuthor	struct	PluginAuthor	pub struct byok_device::plugins::PluginAuthor	all	-
+byok-device	byok_device::plugins::PluginAuthor::email	field	email	pub byok_device::plugins::PluginAuthor::email: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginAuthor::name	field	name	pub byok_device::plugins::PluginAuthor::name: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginAuthor::url	field	url	pub byok_device::plugins::PluginAuthor::url: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginDiagnostic	struct	PluginDiagnostic	pub struct byok_device::plugins::PluginDiagnostic	all	-
+byok-device	byok_device::plugins::PluginDiagnostic::item	field	item	pub byok_device::plugins::PluginDiagnostic::item: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginDiagnostic::kind	field	kind	pub byok_device::plugins::PluginDiagnostic::kind: byok_device::plugins::DiagnosticKind	all	-
+byok-device	byok_device::plugins::PluginDiagnostic::message	field	message	pub byok_device::plugins::PluginDiagnostic::message: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginError	enum	PluginError	pub enum byok_device::plugins::PluginError	all	-
+byok-device	byok_device::plugins::PluginError::DigestMismatch	variant	DigestMismatch	pub byok_device::plugins::PluginError::DigestMismatch	all	-
+byok-device	byok_device::plugins::PluginError::DigestMismatch::actual	field	actual	pub byok_device::plugins::PluginError::DigestMismatch::actual: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginError::DigestMismatch::expected	field	expected	pub byok_device::plugins::PluginError::DigestMismatch::expected: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginError::Integrity	variant	Integrity	pub byok_device::plugins::PluginError::Integrity(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::plugins::PluginError::InvalidManifest	variant	InvalidManifest	pub byok_device::plugins::PluginError::InvalidManifest(alloc::string::String)	all	-
+byok-device	byok_device::plugins::PluginError::InvalidName	variant	InvalidName	pub byok_device::plugins::PluginError::InvalidName(alloc::string::String)	all	-
+byok-device	byok_device::plugins::PluginError::InvalidSourcePath	variant	InvalidSourcePath	pub byok_device::plugins::PluginError::InvalidSourcePath(alloc::string::String)	all	-
+byok-device	byok_device::plugins::PluginError::Random	variant	Random	pub byok_device::plugins::PluginError::Random	all	-
+byok-device	byok_device::plugins::PluginError::RemoteMcp	variant	RemoteMcp	pub byok_device::plugins::PluginError::RemoteMcp(byok_device::gateway::RemoteError)	all	-
+byok-device	byok_device::plugins::PluginError::Skill	variant	Skill	pub byok_device::plugins::PluginError::Skill(byok_device::skills::SkillError)	all	-
+byok-device	byok_device::plugins::PluginError::Storage	variant	Storage	pub byok_device::plugins::PluginError::Storage(alloc::string::String, core::io::error::Error)	all	-
+byok-device	byok_device::plugins::PluginError::Symlink	variant	Symlink	pub byok_device::plugins::PluginError::Symlink(alloc::string::String)	all	-
+byok-device	byok_device::plugins::PluginError::TooManyPlugins	variant	TooManyPlugins	pub byok_device::plugins::PluginError::TooManyPlugins	all	-
+byok-device	byok_device::plugins::PluginManifest	struct	PluginManifest	pub struct byok_device::plugins::PluginManifest	all	-
+byok-device	byok_device::plugins::PluginManifest::author	field	author	pub byok_device::plugins::PluginManifest::author: core::option::Option<byok_device::plugins::PluginAuthor>	all	-
+byok-device	byok_device::plugins::PluginManifest::description	field	description	pub byok_device::plugins::PluginManifest::description: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::display_name	field	display_name	pub byok_device::plugins::PluginManifest::display_name: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::homepage	field	homepage	pub byok_device::plugins::PluginManifest::homepage: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::keywords	field	keywords	pub byok_device::plugins::PluginManifest::keywords: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::license	field	license	pub byok_device::plugins::PluginManifest::license: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::name	field	name	pub byok_device::plugins::PluginManifest::name: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginManifest::privacy_policy_url	field	privacy_policy_url	pub byok_device::plugins::PluginManifest::privacy_policy_url: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::repository	field	repository	pub byok_device::plugins::PluginManifest::repository: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::schema	field	schema	pub byok_device::plugins::PluginManifest::schema: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginManifest::terms_of_service_url	field	terms_of_service_url	pub byok_device::plugins::PluginManifest::terms_of_service_url: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginManifest::version	field	version	pub byok_device::plugins::PluginManifest::version: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginMcpServer	struct	PluginMcpServer	pub struct byok_device::plugins::PluginMcpServer	all	-
+byok-device	byok_device::plugins::PluginMcpServer::id	field	id	pub byok_device::plugins::PluginMcpServer::id: byok_wire::v9::common::ToolsetId	all	-
+byok-device	byok_device::plugins::PluginMcpServer::url	field	url	pub byok_device::plugins::PluginMcpServer::url: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginPreview	struct	PluginPreview	pub struct byok_device::plugins::PluginPreview	all	-
+byok-device	byok_device::plugins::PluginPreview::diagnostics	field	diagnostics	pub byok_device::plugins::PluginPreview::diagnostics: alloc::vec::Vec<byok_device::plugins::PluginDiagnostic>	all	-
+byok-device	byok_device::plugins::PluginPreview::digest	field	digest	pub byok_device::plugins::PluginPreview::digest: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginPreview::manifest	field	manifest	pub byok_device::plugins::PluginPreview::manifest: byok_device::plugins::PluginManifest	all	-
+byok-device	byok_device::plugins::PluginPreview::mcp_servers	field	mcp_servers	pub byok_device::plugins::PluginPreview::mcp_servers: alloc::vec::Vec<byok_device::plugins::PluginMcpServer>	all	-
+byok-device	byok_device::plugins::PluginPreview::replaces_digest	field	replaces_digest	pub byok_device::plugins::PluginPreview::replaces_digest: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::plugins::PluginPreview::skills	field	skills	pub byok_device::plugins::PluginPreview::skills: alloc::vec::Vec<byok_device::plugins::PluginSkill>	all	-
+byok-device	byok_device::plugins::PluginSkill	struct	PluginSkill	pub struct byok_device::plugins::PluginSkill	all	-
+byok-device	byok_device::plugins::PluginSkill::bytes	field	bytes	pub byok_device::plugins::PluginSkill::bytes: u64	all	-
+byok-device	byok_device::plugins::PluginSkill::description	field	description	pub byok_device::plugins::PluginSkill::description: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginSkill::digest	field	digest	pub byok_device::plugins::PluginSkill::digest: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginSkill::files	field	files	pub byok_device::plugins::PluginSkill::files: usize	all	-
+byok-device	byok_device::plugins::PluginSkill::id	field	id	pub byok_device::plugins::PluginSkill::id: byok_wire::v9::common::SkillId	all	-
+byok-device	byok_device::plugins::PluginSkill::name	field	name	pub byok_device::plugins::PluginSkill::name: alloc::string::String	all	-
+byok-device	byok_device::plugins::Plugins	struct	Plugins	pub struct byok_device::plugins::Plugins(_)	all	-
+byok-device	byok_device::plugins::Plugins::get	method	get	pub fn byok_device::plugins::Plugins::get(&self, &str) -> core::result::Result<core::option::Option<byok_device::plugins::InstalledPlugin>, byok_device::plugins::PluginError>	all	-
+byok-device	byok_device::plugins::Plugins::install	method	install	pub fn byok_device::plugins::Plugins::install(&self, &std::path::Path, &str) -> core::result::Result<byok_device::plugins::InstallOutcome, byok_device::plugins::PluginError>	all	-
+byok-device	byok_device::plugins::Plugins::list	method	list	pub fn byok_device::plugins::Plugins::list(&self) -> alloc::vec::Vec<byok_device::plugins::InstalledPlugin>	all	-
+byok-device	byok_device::plugins::Plugins::open	method	open	pub fn byok_device::plugins::Plugins::open(&byok_device::home::DeviceRoot, byok_device::skills::Skills, byok_device::gateway::RemoteMcpStore) -> core::result::Result<Self, byok_device::plugins::PluginError>	all	-
+byok-device	byok_device::plugins::Plugins::preview	method	preview	pub fn byok_device::plugins::Plugins::preview(&self, &std::path::Path) -> core::result::Result<byok_device::plugins::PluginPreview, byok_device::plugins::PluginError>	all	-
+byok-device	byok_device::plugins::Plugins::remote_mcp	method	remote_mcp	pub fn byok_device::plugins::Plugins::remote_mcp(&self) -> &byok_device::gateway::RemoteMcpStore	all	-
+byok-device	byok_device::plugins::Plugins::remove	method	remove	pub fn byok_device::plugins::Plugins::remove(&self, &str) -> core::result::Result<bool, byok_device::plugins::PluginError>	all	-
+byok-device	byok_device::plugins::Plugins::reserve_toolset	method	reserve_toolset	pub fn byok_device::plugins::Plugins::reserve_toolset(&self, &str, &str)	all	-
+byok-device	byok_device::plugins::Plugins::skills	method	skills	pub fn byok_device::plugins::Plugins::skills(&self) -> &byok_device::skills::Skills	all	-
 byok-device	byok_device::profiles	module	profiles	pub mod byok_device::profiles	all	-
 byok-device	byok_device::profiles::Profiles	struct	Profiles	pub struct byok_device::profiles::Profiles	all	-
 byok-device	byok_device::profiles::Profiles::new	method	new	pub fn byok_device::profiles::Profiles::new(alloc::sync::Arc<dyn byok_store::profiles::ProfileStore>, alloc::sync::Arc<dyn byok_device::profiles::Receipts>) -> Self	all	-
@@ -2631,10 +2712,13 @@ byok-device	byok_device::toolsets::Toolset::id	field	id	pub byok_device::toolset
 byok-device	byok_device::toolsets::Toolset::listed	field	listed	pub byok_device::toolsets::Toolset::listed: byok_device::gateway::Listed	all	-
 byok-device	byok_device::toolsets::Toolset::path	field	path	pub byok_device::toolsets::Toolset::path: alloc::string::String	all	-
 byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets	all	-
+byok-device	byok_device::toolsets::Toolsets::active_ids	method	active_ids	pub fn byok_device::toolsets::Toolsets::active_ids(&self) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> &byok_wire::v9::common::ConfiguredToolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::new	method	new	pub fn byok_device::toolsets::Toolsets::new(byok_device::assertions::Assertions, alloc::vec::Vec<byok_device::toolsets::Toolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::plugins	method	plugins	pub fn byok_device::toolsets::Toolsets::plugins(byok_device::plugins::Plugins, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>) -> Self	all	-
 byok-device	byok_device::toolsets::Toolsets::remote	method	remote	pub fn byok_device::toolsets::Toolsets::remote(byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::stdio	method	stdio	pub fn byok_device::toolsets::Toolsets::stdio(&byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::with_plugins	method	with_plugins	pub fn byok_device::toolsets::Toolsets::with_plugins(self, byok_device::plugins::Plugins, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>) -> Self	all	-
 byok-device	byok_device::toolsets::Toolsets::with_remote	method	with_remote	pub fn byok_device::toolsets::Toolsets::with_remote(self, byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::with_stdio	method	with_stdio	pub fn byok_device::toolsets::Toolsets::with_stdio(self, &byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::worker	module	worker	pub mod byok_device::worker	all	-

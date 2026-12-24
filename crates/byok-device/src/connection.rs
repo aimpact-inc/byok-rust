@@ -157,7 +157,7 @@ impl Introduction {
         }
         Ok(Self {
             capabilities: List::new(capabilities)?,
-            configured_toolsets: Some(toolsets.ids().clone()),
+            configured_toolsets: Some(ConfiguredToolsets::new(toolsets.all_id_vec())?),
             ..self
         })
     }
