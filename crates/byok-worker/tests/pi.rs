@@ -49,6 +49,7 @@ const FAKE: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 const ASK: &str = "mcp__host__ask";
 const LOOK: &str = "mcp__host__look";
 const UNKNOWN: &str = "outcome is unknown";
+#[cfg(unix)]
 const NOT_EXECUTED: &str = "was not executed";
 
 /// The surroundings of one test.
