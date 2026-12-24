@@ -129,7 +129,7 @@ sequenceDiagram
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
-设备要先成为成员，才打得开加密的任务：
+设备要先成为成员，才打得开加密的任务。发布的程序暂未开放这一步：`byok pair --e2ee` 直接报错，只有测试用的程序能走完。
 
 1. `byok pair --e2ee` 配对以后，把密钥放进密钥库，十分钟后作废。重新配对会先删掉旧的成员密钥，所以旧的信任不会延续。
 2. `byok run` 向 Host 登记自己的公钥包，用这个密钥证明是用户手里的那台设备。客户端核对以后把设备写进成员链，再用同一个密钥回答。Host 不知道密钥，所以换不掉任何一边的公钥。
@@ -209,7 +209,7 @@ sequenceDiagram
 
 | 命令 | 做什么 |
 | --- | --- |
-| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到。加 `--e2ee` 时输入客户端显示的 `<配对码>.<密钥>`，设备就能收加密的任务；密钥那一段不发给 Host |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到。`--e2ee` 暂未开放 |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
 | `byok service install`、`start`、`stop`、`restart`、`status`、`uninstall` | 把 `byok run` 装成当前用户的后台服务：macOS 用 launchd，Linux 用 systemd 用户单元，Windows 还没有。`--name` 给服务换名字，同一台机器上的第二台设备要用另一个 |
