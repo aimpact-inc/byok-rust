@@ -12,7 +12,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | --- | --- | --- | --- |
 | `@byok-sdk/kernel` | `byok-kernel` | 状态规则，不碰 I/O | `protocol/task-state.ts`；`cloud/inbound.ts` 里的判断；`cloud`、`server`、`cloud-dataplane` 各一份 `task-attempts.ts` 里的判断；`client/daemon/task-runner/reducer*.ts`；`server/execution-core/transitions.ts` |
 | `@byok-sdk/wire` | `byok-wire` | 帧、payload、签名、加密 | `protocol` 的大部分；`core` 的 `direct-channel`、`sealed-payload`、`sealed-provider-secret`、`device-assertion`、`attestation`、`hpke`、`webcrypto` |
-| `@byok-sdk/store` | `byok-store` | 端口、所有的表、原子提交 | 端口：`core`、`cloud/stores/ports.ts`。实现：`server/stores/sqlite`、`cloud-dataplane`。`core/in-memory` 和 `cloud/stores/in-memory` 只留作测试入口 `store/testing`：Workers 上没有能用的 `node:sqlite`，不能照 [ADR-0003](adr/0003-one-kernel-one-commit.md) 第 6 条用临时目录里的 SQLite |
+| `@byok-sdk/store` | `byok-store` | 端口、所有的表、原子提交 | 端口：`core`、`cloud/stores/ports.ts`。实现：`server/stores/sqlite`、`cloud-dataplane`。`core/in-memory` 和 `cloud/stores/in-memory` 不搬，搬之前删掉，见 [ADR-0003](adr/0003-one-kernel-one-commit.md) 第 6 条 |
 | `@byok-sdk/runtime` | `byok-runtime` | 与 agent 的合约和它的检查 | `client/types.ts`、`client/tool-authorization.ts`、`client/file-scope-types.ts`、`client/runtime` 的一部分；`client/testing` 里不碰具体 agent 的部分 |
 | `@byok-sdk/platform` | `byok-platform` | 进程树、文件安全、系统密钥库 | `client/adapters` 的 `process-tree`、`win32-job-object`；`client/util` 的一部分；`keys` 的三个系统密钥库；`client/daemon/device-credential-store.ts` |
 | `@byok-sdk/worker` | `byok-worker` | 驱动具体的 agent，唯一认识 OAR 和 Pi 的地方 | `client/adapters`；`client/runtime` 里的 ACP 和 OAR 部分；`client/tool-authorization-ipc.ts` 和其余的 `client/file-scope-*.ts`，这里也是由 worker 执行 |
@@ -38,7 +38,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | 内容 | 去向 |
 | --- | --- |
 | 行情（`market-data`） | 产品功能，已经是独立的包，不对应任何 crate。包名不动，只改内部引用 |
-| 盯盘和报告布局（`protocol/watch.ts`、`report-layout*`） | 产品功能，随 M5-6 移出协议包。盯盘并进 `watch-worker`，这个包也不对应任何 crate；报告布局移到 AiphaBee |
+| 盯盘和报告布局（`protocol/watch.ts`、`report-layout*`） | 产品功能，随 M5-6 移出协议包。盯盘是可插拔的插件（owner 在 2026-12-24 定下）：`bot-collaboration` 里的盯盘规则和状态也一起移进 `watch-worker` 那个插件，它不对应任何 crate；报告布局移到 AiphaBee |
 | 模型档案、厂商目录和选择界面用的逻辑（`protocol/model-profiles.ts`、`keys` 的 `model-route`、`pi-model-catalog*`） | 展示用的目录归产品，随 M5-6 移出 |
 | `conformance`、`testkit` | 仓内的检查，不发布，继续保留，按新的包改引用 |
 | `unsafe`、管道协议、worker 进程 | 只在 Rust |
