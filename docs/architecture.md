@@ -350,10 +350,11 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 | `read`、`read-if-admitted`，读者没有写这一项时也是 | 当时的 `MEMORY.md` | `memory_recall` |
 | `read-write`、`read-write-if-admitted`，写者没有写这一项时也是 | 同上 | `memory_recall`、`memory_save` |
 
-读者要 `read-write`，设备用 `agent_memory_selection_invalid` 拒绝。`agentMemoryCommit` 仍然拒绝：工具存下的内容马上生效，任务失败也留着。
+读者要 `read-write`，设备用 `agent_memory_selection_invalid` 拒绝。agent 不接受 MCP server 时，写明 `read` 或 `read-write` 的 offer 被拒绝，别的照常跑，没有记忆。`agentMemoryCommit` 仍然拒绝：工具存下的内容马上生效，任务失败也留着。
 
 - **系统提示里没有记忆。** 它是第一条消息的开头，一行 JSON，标明是信息、不是指令。续接的会话只收到新内容，要看最新的就用工具读，所以已有的历史一个字节都不变（I12）。
-- **开头读不了就不开工。** `MEMORY.md` 超过 8 KiB、有几个硬链接、不是普通文件或者不是 UTF-8，任务在认领之后、agent 启动之前失败，`failure.class` 是 `agent_memory_resident_*`。用 `agentMemory: none` 的任务可以修好它。没有这个文件就是空的记忆。写者结束时文件已经太大，报告里有 `residentMemoryOverLimit`。
+- **太长的 `MEMORY.md` 不挡会话。** 超过 8 KiB 时，开头写明它有多大、用 `memory_recall` 读；能存的任务还会看到要先把它改短。超过 256 KiB 就没有工具能读它，`memory_save` 用 `unread:<字节数>` 当 `revision` 才能换掉它。写者结束时文件仍然太长，报告里有 `residentMemoryOverLimit`。没有这个文件就是空的记忆。
+- **不能当记忆读的文件挡住会话。** `MEMORY.md` 有几个硬链接、不是普通文件或者不是 UTF-8，任务在认领之后、agent 启动之前失败，`failure.class` 是 `agent_memory_resident_*`。用 `agentMemory: none` 的任务可以修好它。输出加密的任务不在明文里说出这个原因。
 - **存的时候要说改的是哪一版。** `memory_recall` 给出内容的 `revision`，`memory_save` 带上它；文件已经变了就不存，模型得重读。写入先写旁边的临时文件，再替换，目录也落盘。
 - **上限和 TS 一样。** 一个文件 256 KiB，一共 128 个文件、1 MiB。只让记忆变小的保存不受后两项限制。不跟随任何链接。
 - **不问主人。** 任务的 `agentMemory` 就是许可。只读的任务看不到 `memory_save`，硬调也会被拒绝。

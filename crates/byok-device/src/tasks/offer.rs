@@ -41,6 +41,8 @@ pub struct Assignment {
     pub message: Option<usize>,
     /// For [`HomeUse::memory`](crate::workspaces::HomeUse::memory).
     pub memory: Option<MemoryAccess>,
+    /// An agent that takes no tools cannot do the task without it. Otherwise it runs without memory.
+    pub needs_memory: bool,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -57,6 +59,7 @@ impl fmt::Debug for Assignment {
             .field("toolsets", &self.toolsets)
             .field("message", &self.message)
             .field("memory", &self.memory)
+            .field("needs_memory", &self.needs_memory)
             .finish_non_exhaustive()
     }
 }
@@ -126,6 +129,10 @@ impl Assignment {
                 Some(MemoryAccess::ReadWrite)
             }
         };
+        let needs_memory = matches!(
+            agent_memory,
+            Some(AgentMemory::Read | AgentMemory::ReadWrite)
+        );
         if agent_memory_commit.is_some() {
             let code = DeclineCode::AgentMemoryCommitUnavailable;
             let reason = "this device keeps what a task saves, also when the task fails";
@@ -165,6 +172,7 @@ impl Assignment {
                 .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
             toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
             memory,
+            needs_memory,
         })
     }
 }

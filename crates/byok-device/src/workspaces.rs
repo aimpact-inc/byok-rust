@@ -151,9 +151,6 @@ impl Held {
     }
 
     async fn release(mut self, changed: &Notify) {
-        if let Some(memory) = &self.memory {
-            memory.give_back().await;
-        }
         self.home.release();
         changed.notify_waiters();
         let scratch = self.place.scratch;
@@ -231,7 +228,9 @@ impl Workspaces for AgentWorkspaces {
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
+                // An offer that cannot do without it was refused by the admission.
                 let memory = held.memory.clone();
+                let memory = memory.filter(|_| work.runtime.descriptor().mcp_servers);
                 self.held().insert(offer.attempt.clone(), held);
                 Ok(Work { memory, ..work })
             }
@@ -277,6 +276,14 @@ impl Workspaces for AgentWorkspaces {
     }
 
     async fn release(&self, offer: &Offer) {
+        // An offer that comes meanwhile finds this execution here, and waits for its home.
+        let memory = self
+            .held()
+            .get(&offer.attempt)
+            .map(|held| held.memory.clone());
+        if let Some(memory) = memory.flatten() {
+            memory.give_back().await;
+        }
         let held = self.held().remove(&offer.attempt);
         if let Some(held) = held {
             held.release(&self.changed).await;

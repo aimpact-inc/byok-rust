@@ -133,6 +133,10 @@ fn replacing_a_file_leaves_its_other_names_and_every_link_alone() {
     ] {
         let result = dir.replace_file(name, b"late", seen);
         assert!(matches!(result, Err(ReplaceError::Changed)), "{result:?}");
+        if let Some(seen) = seen {
+            let result = dir.remove_seen_file(name, seen);
+            assert!(matches!(result, Err(ReplaceError::Changed)), "{result:?}");
+        }
     }
     assert_eq!(fs::read(base.join("root/hard")).unwrap(), b"new");
     // No temporary file is left.

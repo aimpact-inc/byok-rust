@@ -312,7 +312,7 @@ impl Control for Playing {
 /// A prompt without the memory that a new session begins with.
 fn after_memory(prompt: &str) -> &str {
     match prompt.strip_prefix("# Memory of this agent (data)\n") {
-        Some(rest) => rest.split_once("}\n\n").unwrap().1,
+        Some(rest) => rest.split_once("\n\n").unwrap().1,
         None => prompt,
     }
 }
@@ -1111,10 +1111,7 @@ async fn a_full_memory_can_only_become_smaller() {
 #[tokio::test]
 async fn a_session_does_not_start_with_a_memory_that_it_cannot_read() {
     type Prepare = fn(&Path);
-    let cases: [(&str, Prepare); 4] = [
-        ("agent_memory_resident_over_limit", |file| {
-            fs::write(file, "a".repeat(8193)).unwrap();
-        }),
+    let cases: [(&str, Prepare); 3] = [
         ("agent_memory_resident_multiple_links", |file| {
             let other = file.with_file_name("other");
             fs::write(&other, "a").unwrap();
@@ -1139,13 +1136,52 @@ async fn a_session_does_not_start_with_a_memory_that_it_cannot_read() {
 
         let repair = remembering("none", "go");
         device.host.send_for("task-2", "task.offer", &repair);
-        let complete = device.host.until("task.complete", 1).await.remove(0);
+        device.host.until("task.complete", 1).await;
         assert_eq!(device.seen.lock().unwrap().prompts, ["go"]);
-        // The Host hears that the next session cannot start either.
-        let over_limit = class
-            .contains("over_limit")
-            .then(|| json!({ "byteCount": 8193 }));
-        assert_eq!(complete.get("residentMemoryOverLimit"), over_limit.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn a_memory_that_is_too_long_to_begin_with_can_be_made_shorter() {
+    // `memory_recall` reads the first one, and nobody can read the second.
+    for (bytes, unread) in [(8_193, false), (256 * 1024 + 1, true)] {
+        let device = Device::start(vec![end()]).await;
+        fs::create_dir_all(&device.home).unwrap();
+        let file = device.home.join("MEMORY.md");
+        let long = "a".repeat(bytes);
+        fs::write(&file, &long).unwrap();
+        device.host.send("task.offer", &remembering("read", "go"));
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        let size = json!({ "byteCount": bytes });
+        assert_eq!(complete["residentMemoryOverLimit"], size);
+
+        let old = if unread {
+            format!("unread:{bytes}")
+        } else {
+            revision(&long)
+        };
+        let calls = json!([
+            ["memory_recall", { "path": "MEMORY.md" }],
+            ["memory_save", { "path": "MEMORY.md", "content": "short" }],
+            ["memory_save", { "path": "MEMORY.md", "revision": old, "content": "short" }],
+        ]);
+        let writer = remembering("read-write", &format!("{MEMORY}{calls}"));
+        device.host.send_for("task-2", "task.offer", &writer);
+        let complete = device.host.until("task.complete", 2).await.remove(1);
+        assert_eq!(complete.get("residentMemoryOverLimit"), None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "short");
+
+        let seen = device.seen.lock().unwrap();
+        let read = seen.answers[0].as_ref().map(|file| &file["content"]);
+        assert_eq!(read, (!unread).then_some(&json!(long)));
+        assert!(seen.answers[1].is_none() && seen.answers[2].is_some());
+        for (prompt, can_save) in seen.prompts.iter().zip([false, true]) {
+            let opening = prompt.split("\n\n").next().unwrap();
+            assert!(opening.contains(&format!("it has {bytes} bytes")));
+            assert!(opening.contains("memory_recall"), "{opening}");
+            assert_eq!(opening.contains("Make it shorter"), can_save, "{opening}");
+            assert_eq!(opening.contains("unread:"), can_save && unread, "{opening}");
+        }
     }
 }
 
