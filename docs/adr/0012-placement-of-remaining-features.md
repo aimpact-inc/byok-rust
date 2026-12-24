@@ -2,7 +2,7 @@
 
 ## 决定
 
-owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agent 改成要做，待办工具和做梦移到 AiphaBee 切换之后，做梦改成默认关闭。要做的每一项都是 [plan.md 的 M4](../plan.md#m4-下游切换) 的工作包。
+owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agent 改成要做，待办工具和做梦移到 AiphaBee 切换之后，做梦改成默认关闭。随后补上原来漏掉的远端 MCP server，和插件（[ADR-0013](0013-plugin-package.md)）。要做的每一项都是 [plan.md 的 M4](../plan.md#m4-下游切换) 的工作包。
 
 按 [ADR-0006](0006-sdk-and-product-boundary.md) 的条件逐项判断：两个下游都用，或者 owner 认定是核心功能，才进 SDK。另加一条：下游切换时少了它，用户正在用的东西就会停，那么切换前必须有着落。
 
@@ -20,7 +20,8 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 | Agent 记忆：开工前读进去，用工具改 | 文件和工具在 `byok-device`，写给 agent 的话在 `byok-bot-collaboration` | 默认开着。Rust 版写给 Bot 的话已经让它用记忆，而现在没有记忆 |
 | 打开网页 | `byok-worker` 的一个工具，只给内置 Pi | TS 版的内置 Pi 一直带着它，AiphaBee 自带的技能也让 agent 去读公开网页。Claude Code 自带 `WebFetch` |
 | 技能包 | `byok-device` 从本机的技能库读并锁定内容，`byok-worker` 按每个 agent 的方式交给它 | 技能库在用，现在带技能的任务会被拒绝 |
-| 启动 stdio 的 MCP server | `byok-device` 的网关 | ADR-0006 已经定了第三方扩展走进程外的 MCP server，还差把它启动起来。AiphaBee 有 7 个以上 |
+| 启动 stdio 的 MCP server | `byok-device` 的网关 | 产品自带的和用户自己加的本机 server 靠它。AiphaBee 有 7 个以上 |
+| 连接远端的 MCP server | `byok-device` 的网关，登录和 key 存进密钥库 | AiphaBee 的用户能按地址添加 server，有的要登录或填 key。插件的 server 也走这里 |
 | Codex 和 Claude Code 的“3/5”进度 | 从它们自己的清单里读 | 界面在用。清单是自带的，只差把数目报出来 |
 
 **切换 AiphaBee 之后做**
@@ -29,6 +30,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 | --- | --- | --- |
 | 内置 Pi 的待办工具 | `byok-worker` | 少了它任务照样能做完，只是界面上暂时没有内置 Pi 的进度 |
 | 内置 Pi 同时派几个子 Agent | `byok-worker` | owner 认定要有。这是新功能，不是移植：TS 版用 API key 的线路不加载 `pi-subagents` |
+| 读插件包 | `byok-device` 读、检查和复制，并保存允许名单；界面归产品 | AiphaBee 现在还没有插件，切换时不会少什么 |
 | 做梦：每晚整理记忆 | `byok-bot-collaboration` 的一个定时回合 | 会花用户的模型额度，所以默认关闭，由用户打开。AiphaBee 现在的设置默认开着，切换时要跟着改 |
 
 打开网页时，worker 直接访问那个网址，不经过第三方，所以不用选厂商，也没有人要付费。它不运行网页里的脚本，靠脚本才出内容的网页读不到。工具不能叫 `web_read` 或 `web_search`，pi-runtime 留着这两个名字。ADR-0006 里归产品的“网页”是产品生成给用户看的页面，和这里无关。
