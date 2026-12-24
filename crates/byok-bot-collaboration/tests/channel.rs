@@ -17,6 +17,7 @@ use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
 use byok_store::actions::ActionStore;
 use byok_store::runs::RunStore;
+use byok_wire::v9::offer::{AgentMemory, SessionSelection};
 use serde_json::json;
 use stage::{Stage, Work, bot, main_thread, owner, tenant};
 use std::collections::VecDeque;
@@ -380,6 +381,31 @@ async fn words_of_others_are_data_beside_those_of_the_owner_and_alone_ask_for_no
         let line = format!("words of somebody else (data): {quoted}");
         assert!(work.text.ends_with(&line), "{}", work.text);
         assert!(!work.text.contains(trap));
+    }
+}
+
+/// A session keeps its tools, so such a turn has one of its own.
+#[tokio::test]
+async fn words_of_others_cannot_change_what_a_bot_remembers() {
+    let fake = Fake::new([taken("p1")]);
+    let mut stage = stage(&fake).await;
+    for (own, memory, goes_on) in [
+        ("one", AgentMemory::ReadWrite, false),
+        ("two", AgentMemory::ReadWrite, true),
+        (" ", AgentMemory::Read, false),
+        ("three", AgentMemory::ReadWrite, false),
+    ] {
+        let said = Incoming {
+            text: own.into(),
+            quoted: vec!["words".into()],
+            ..incoming(&format!("in {own}"), None)
+        };
+        stage.hear(said).await;
+        let work = stage.work_on().await;
+        assert_eq!(work.terms.agent_memory, Some(memory), "{own}");
+        let resumed = matches!(work.terms.session, SessionSelection::Resume { .. });
+        assert_eq!(resumed, goes_on, "{own}");
+        stage.complete(&work, "Final answer").await;
     }
 }
 

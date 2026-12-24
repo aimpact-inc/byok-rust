@@ -24,7 +24,7 @@ use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
 use byok_wire::v9::http::HomeProjectionOutcome;
-use byok_wire::v9::offer::{Instruction, Offer};
+use byok_wire::v9::offer::{Instruction, Offer, OfferTerms};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -138,6 +138,8 @@ pub struct Work {
     attempt: AttemptId,
     /// What the agent reads.
     pub text: String,
+    /// The rest of the offer.
+    pub terms: OfferTerms,
 }
 
 impl Stage {
@@ -282,8 +284,12 @@ impl Stage {
                 let Some(Instruction::Text(text)) = &offer.instruction else {
                     panic!()
                 };
-                let text = text.clone();
-                work.push(Work { attempt, text });
+                let (text, terms) = (text.clone(), offer.terms.clone());
+                work.push(Work {
+                    attempt,
+                    text,
+                    terms,
+                });
             }
         }
         work
