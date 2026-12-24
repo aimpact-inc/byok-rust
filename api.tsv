@@ -217,6 +217,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::Opening	struct	Opening	p
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::actions	field	actions	pub byok_bot_collaboration::content::Opening::actions: alloc::vec::Vec<byok_bot_collaboration::content::Proposable>	all
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::bot	field	bot	pub byok_bot_collaboration::content::Opening::bot: byok_bot_collaboration::BotId	all
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::digest	method	digest	pub fn byok_bot_collaboration::content::Opening::digest(&self, &byok_bot_collaboration::content::Envelope) -> core::result::Result<alloc::string::String, byok_bot_collaboration::content::OfferError>	all
+byok-bot-collaboration	byok_bot_collaboration::content::Opening::memory	field	memory	pub byok_bot_collaboration::content::Opening::memory: byok_wire::v9::offer::AgentMemory	all
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::offer	method	offer	pub fn byok_bot_collaboration::content::Opening::offer(&self, &byok_bot_collaboration::rules::Plan, &[byok_bot_collaboration::content::Earlier], &str, &byok_bot_collaboration::content::Envelope) -> core::result::Result<byok_wire::v9::offer::Offer, byok_bot_collaboration::content::OfferError>	all
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::role	field	role	pub byok_bot_collaboration::content::Opening::role: byok_bot_collaboration::content::Role	all
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::target	field	target	pub byok_bot_collaboration::content::Opening::target: byok_wire::v9::offer::ExecutionTarget	all
@@ -247,6 +248,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::Reported::title	field	ti
 byok-bot-collaboration	byok_bot_collaboration::content::Role	enum	Role	pub enum byok_bot_collaboration::content::Role	all
 byok-bot-collaboration	byok_bot_collaboration::content::Role::Main	variant	Main	pub byok_bot_collaboration::content::Role::Main	all
 byok-bot-collaboration	byok_bot_collaboration::content::Role::Worker	variant	Worker	pub byok_bot_collaboration::content::Role::Worker	all
+byok-bot-collaboration	byok_bot_collaboration::content::Role::memory	method	memory	pub fn byok_bot_collaboration::content::Role::memory(self, byok_bot_collaboration::rules::Authority) -> byok_wire::v9::offer::AgentMemory	all
 byok-bot-collaboration	byok_bot_collaboration::content::RoutineState	struct	RoutineState	pub struct byok_bot_collaboration::content::RoutineState	all
 byok-bot-collaboration	byok_bot_collaboration::content::RoutineState::id	field	id	pub byok_bot_collaboration::content::RoutineState::id: byok_bot_collaboration::ThreadId	all
 byok-bot-collaboration	byok_bot_collaboration::content::RoutineState::prompt	field	prompt	pub byok_bot_collaboration::content::RoutineState::prompt: byok_bot_collaboration::rules::Prompt	all
@@ -1777,9 +1779,15 @@ byok-device	byok_device::executions::Executions::trouble	method	trouble	pub fn b
 byok-device	byok_device::executions::MESSAGE_REFUSED	constant	MESSAGE_REFUSED	pub const byok_device::executions::MESSAGE_REFUSED: &str	all
 byok-device	byok_device::executions::MOST_OUTPUT_BYTES	constant	MOST_OUTPUT_BYTES	pub const byok_device::executions::MOST_OUTPUT_BYTES: usize	all
 byok-device	byok_device::executions::MOST_USAGES	constant	MOST_USAGES	pub const byok_device::executions::MOST_USAGES: usize	all
+byok-device	byok_device::executions::MemoryEvidence	struct	MemoryEvidence	pub struct byok_device::executions::MemoryEvidence	all
+byok-device	byok_device::executions::MemoryEvidence::change	field	change	pub byok_device::executions::MemoryEvidence::change: core::option::Option<byok_wire::v9::terminal::MemoryChange>	all
+byok-device	byok_device::executions::MemoryEvidence::over_limit	field	over_limit	pub byok_device::executions::MemoryEvidence::over_limit: core::option::Option<u64>	all
+byok-device	byok_device::executions::NoTurn	enum	NoTurn	pub enum byok_device::executions::NoTurn	all
+byok-device	byok_device::executions::NoTurn::Declined	variant	Declined	pub byok_device::executions::NoTurn::Declined(byok_device::runtimes::Refusal)	all
+byok-device	byok_device::executions::NoTurn::NotStarted	variant	NotStarted	pub byok_device::executions::NoTurn::NotStarted(byok_wire::v9::terminal::TaskFailure)	all
 byok-device	byok_device::executions::Outbox	trait	Outbox	pub trait byok_device::executions::Outbox: core::marker::Send + core::marker::Sync	all
 byok-device	byok_device::executions::Outbox::ask	method	ask	pub fn byok_device::executions::Outbox::ask(&self, &byok_kernel::ids::AttemptId, &str, byok_kernel::ids::ApprovalId, byok_runtime::ToolCall) -> core::result::Result<(), byok_device::executions::Unsealable>	all
-byok-device	byok_device::executions::Outbox::encode	method	encode	pub fn byok_device::executions::Outbox::encode(&self, &byok_kernel::device::Execution, &str, core::option::Option<&byok_device::executions::Turn>, core::option::Option<&byok_device::runtimes::Refusal>, core::option::Option<&str>) -> core::result::Result<alloc::string::String, byok_device::executions::Unsealable>	all
+byok-device	byok_device::executions::Outbox::encode	method	encode	pub fn byok_device::executions::Outbox::encode(&self, &byok_kernel::device::Execution, &str, core::option::Option<&byok_device::executions::Turn>, core::option::Option<&byok_device::executions::NoTurn>, core::option::Option<&str>) -> core::result::Result<alloc::string::String, byok_device::executions::Unsealable>	all
 byok-device	byok_device::executions::Outbox::encode_closed	method	encode_closed	pub fn byok_device::executions::Outbox::encode_closed(&self, &byok_kernel::device::Execution, &str) -> alloc::string::String	all
 byok-device	byok_device::executions::Outbox::encode_message	method	encode_message	pub fn byok_device::executions::Outbox::encode_message(&self, &byok_kernel::ids::AttemptId, &str, &byok_runtime::SessionRef, &byok_kernel::ids::MessageId, &str) -> core::option::Option<alloc::string::String>	all
 byok-device	byok_device::executions::Outbox::send	method	send	pub fn byok_device::executions::Outbox::send(&self, &byok_kernel::ids::AttemptId, byok_device::executions::Outgoing)	all
@@ -1815,7 +1823,7 @@ byok-device	byok_device::executions::Turn::began	field	began	pub byok_device::ex
 byok-device	byok_device::executions::Turn::document	field	document	pub byok_device::executions::Turn::document: core::option::Option<byok_wire::v9::terminal::ResultDocument>	all
 byok-device	byok_device::executions::Turn::failure	field	failure	pub byok_device::executions::Turn::failure: core::option::Option<byok_runtime::FailureClass>	all
 byok-device	byok_device::executions::Turn::last_usage	field	last_usage	pub byok_device::executions::Turn::last_usage: core::option::Option<byok_device::executions::Usage>	all
-byok-device	byok_device::executions::Turn::memory_change	field	memory_change	pub byok_device::executions::Turn::memory_change: core::option::Option<byok_wire::v9::terminal::MemoryChange>	all
+byok-device	byok_device::executions::Turn::memory	field	memory	pub byok_device::executions::Turn::memory: byok_device::executions::MemoryEvidence	all
 byok-device	byok_device::executions::Turn::more_usages	field	more_usages	pub byok_device::executions::Turn::more_usages: bool	all
 byok-device	byok_device::executions::Turn::reply	field	reply	pub byok_device::executions::Turn::reply: alloc::string::String	all
 byok-device	byok_device::executions::Turn::session	field	session	pub byok_device::executions::Turn::session: byok_runtime::SessionRef	all
@@ -1836,6 +1844,7 @@ byok-device	byok_device::executions::Work	struct	Work	pub struct byok_device::ex
 byok-device	byok_device::executions::Work::host_approves	field	host_approves	pub byok_device::executions::Work::host_approves: bool	all
 byok-device	byok_device::executions::Work::images	field	images	pub byok_device::executions::Work::images: core::option::Option<byok_device::images::Images>	all
 byok-device	byok_device::executions::Work::launch	field	launch	pub byok_device::executions::Work::launch: byok_runtime::Launch	all
+byok-device	byok_device::executions::Work::memory	field	memory	pub byok_device::executions::Work::memory: core::option::Option<alloc::sync::Arc<byok_device::memory::AgentMemory>>	all
 byok-device	byok_device::executions::Work::message	field	message	pub byok_device::executions::Work::message: core::option::Option<usize>	all
 byok-device	byok_device::executions::Work::prompt	field	prompt	pub byok_device::executions::Work::prompt: alloc::string::String	all
 byok-device	byok_device::executions::Work::result	field	result	pub byok_device::executions::Work::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all
@@ -1845,7 +1854,7 @@ byok-device	byok_device::executions::Work::tools	field	tools	pub byok_device::ex
 byok-device	byok_device::executions::Workspaces	trait	Workspaces	pub trait byok_device::executions::Workspaces: core::marker::Send + core::marker::Sync	all
 byok-device	byok_device::executions::Workspaces::admit	method	admit	pub fn byok_device::executions::Workspaces::admit<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_kernel::device::Offer, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_device::executions::Work, byok_device::executions::Declined>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all
 byok-device	byok_device::executions::Workspaces::expect_release	method	expect_release	pub fn byok_device::executions::Workspaces::expect_release(&self, &byok_kernel::ids::AttemptId, bool)	all
-byok-device	byok_device::executions::Workspaces::memory_change	method	memory_change	pub fn byok_device::executions::Workspaces::memory_change<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AttemptId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<byok_wire::v9::terminal::MemoryChange>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all
+byok-device	byok_device::executions::Workspaces::memory_evidence	method	memory_evidence	pub fn byok_device::executions::Workspaces::memory_evidence<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AttemptId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_device::executions::MemoryEvidence> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all
 byok-device	byok_device::executions::Workspaces::release	method	release	pub fn byok_device::executions::Workspaces::release<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::device::Offer) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all
 byok-device	byok_device::executions::Workspaces::session_opened	method	session_opened	pub fn byok_device::executions::Workspaces::session_opened<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AttemptId, &'life2 byok_runtime::SessionRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all
 byok-device	byok_device::executions::Workspaces::watches_memory	method	watches_memory	pub fn byok_device::executions::Workspaces::watches_memory(&self, &byok_kernel::ids::AttemptId) -> bool	all
@@ -2049,6 +2058,15 @@ byok-device	byok_device::mailbox::Transport	trait	Transport	pub trait byok_devic
 byok-device	byok_device::mailbox::Transport::connect	method	connect	pub fn byok_device::mailbox::Transport::connect<'life0, 'async_trait>(&'life0 self, byok_wire::v9::schema::Count) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_device::mailbox::Lost>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all
 byok-device	byok_device::mailbox::Transport::events	method	events	pub fn byok_device::mailbox::Transport::events<'life0, 'async_trait>(&'life0 self, byok_wire::v9::http::EventsPollQuery) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_wire::v9::http::EventsPollResponse, byok_device::mailbox::Lost>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all
 byok-device	byok_device::mailbox::Transport::messages	method	messages	pub fn byok_device::mailbox::Transport::messages<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_wire::v9::http::MessagesSendRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_wire::v9::http::MessagesSendResponse, byok_device::mailbox::Lost>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all
+byok-device	byok_device::memory	module	memory	pub mod byok_device::memory	all
+byok-device	byok_device::memory::AgentMemory	struct	AgentMemory	pub struct byok_device::memory::AgentMemory	all
+byok-device	byok_device::memory::AgentMemory::RECALL	assoc_const	RECALL	pub const byok_device::memory::AgentMemory::RECALL: &str	all
+byok-device	byok_device::memory::AgentMemory::SAVE	assoc_const	SAVE	pub const byok_device::memory::AgentMemory::SAVE: &str	all
+byok-device	byok_device::memory::AgentMemory::access	method	access	pub fn byok_device::memory::AgentMemory::access(&self) -> byok_device::memory::MemoryAccess	all
+byok-device	byok_device::memory::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTES	pub const byok_device::memory::MOST_RESIDENT_BYTES: usize	all
+byok-device	byok_device::memory::MemoryAccess	enum	MemoryAccess	pub enum byok_device::memory::MemoryAccess	all
+byok-device	byok_device::memory::MemoryAccess::Read	variant	Read	pub byok_device::memory::MemoryAccess::Read	all
+byok-device	byok_device::memory::MemoryAccess::ReadWrite	variant	ReadWrite	pub byok_device::memory::MemoryAccess::ReadWrite	all
 byok-device	byok_device::profiles	module	profiles	pub mod byok_device::profiles	all
 byok-device	byok_device::profiles::Profiles	struct	Profiles	pub struct byok_device::profiles::Profiles	all
 byok-device	byok_device::profiles::Profiles::new	method	new	pub fn byok_device::profiles::Profiles::new(alloc::sync::Arc<dyn byok_store::profiles::ProfileStore>, alloc::sync::Arc<dyn byok_device::profiles::Receipts>) -> Self	all
@@ -2226,7 +2244,9 @@ byok-device	byok_device::tasks::Assignment::coordinator	field	coordinator	pub by
 byok-device	byok_device::tasks::Assignment::images	field	images	pub byok_device::tasks::Assignment::images: core::option::Option<byok_wire::v9::common::InputImages>	all
 byok-device	byok_device::tasks::Assignment::instruction	field	instruction	pub byok_device::tasks::Assignment::instruction: byok_wire::v9::offer::Instruction	all
 byok-device	byok_device::tasks::Assignment::is_reader	field	is_reader	pub byok_device::tasks::Assignment::is_reader: bool	all
+byok-device	byok_device::tasks::Assignment::memory	field	memory	pub byok_device::tasks::Assignment::memory: core::option::Option<byok_device::memory::MemoryAccess>	all
 byok-device	byok_device::tasks::Assignment::message	field	message	pub byok_device::tasks::Assignment::message: core::option::Option<usize>	all
+byok-device	byok_device::tasks::Assignment::needs_memory	field	needs_memory	pub byok_device::tasks::Assignment::needs_memory: bool	all
 byok-device	byok_device::tasks::Assignment::plain	method	plain	pub fn byok_device::tasks::Assignment::plain(byok_wire::v9::offer::PlainOffer) -> core::result::Result<Self, byok_device::executions::Declined>	all
 byok-device	byok_device::tasks::Assignment::read	method	read	pub fn byok_device::tasks::Assignment::read(&str) -> core::result::Result<Self, byok_device::executions::Declined>	all
 byok-device	byok_device::tasks::Assignment::result	field	result	pub byok_device::tasks::Assignment::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all
@@ -2234,7 +2254,7 @@ byok-device	byok_device::tasks::Assignment::resume	field	resume	pub byok_device:
 byok-device	byok_device::tasks::Assignment::target	field	target	pub byok_device::tasks::Assignment::target: byok_wire::v9::offer::ExecutionTarget	all
 byok-device	byok_device::tasks::Assignment::time_limit	field	time_limit	pub byok_device::tasks::Assignment::time_limit: core::option::Option<core::time::Duration>	all
 byok-device	byok_device::tasks::Assignment::toolsets	field	toolsets	pub byok_device::tasks::Assignment::toolsets: alloc::vec::Vec<byok_wire::v9::common::ToolsetId>	all
-byok-device	byok_device::tasks::CAPABILITIES	constant	CAPABILITIES	pub const byok_device::tasks::CAPABILITIES: [&str; 8]	all
+byok-device	byok_device::tasks::CAPABILITIES	constant	CAPABILITIES	pub const byok_device::tasks::CAPABILITIES: [&str; 11]	all
 byok-device	byok_device::tasks::MOST_TRIES	constant	MOST_TRIES	pub const byok_device::tasks::MOST_TRIES: u32	all
 byok-device	byok_device::tasks::REPORT_REFUSED	constant	REPORT_REFUSED	pub const byok_device::tasks::REPORT_REFUSED: &str	all
 byok-device	byok_device::tasks::SEALED_CAPABILITY	constant	SEALED_CAPABILITY	pub const byok_device::tasks::SEALED_CAPABILITY: &str	all
@@ -2279,6 +2299,7 @@ byok-device	byok_device::workspaces::AgentWorkspaces	struct	AgentWorkspaces	pub 
 byok-device	byok_device::workspaces::AgentWorkspaces::new	method	new	pub fn byok_device::workspaces::AgentWorkspaces::new(&byok_device::home::Homes, alloc::sync::Arc<dyn byok_device::workspaces::Admission>) -> Self	all
 byok-device	byok_device::workspaces::HomeUse	struct	HomeUse	pub struct byok_device::workspaces::HomeUse	all
 byok-device	byok_device::workspaces::HomeUse::is_reader	field	is_reader	pub byok_device::workspaces::HomeUse::is_reader: bool	all
+byok-device	byok_device::workspaces::HomeUse::memory	field	memory	pub byok_device::workspaces::HomeUse::memory: core::option::Option<byok_device::memory::MemoryAccess>	all
 byok-device	byok_device::workspaces::HomeUse::resume	field	resume	pub byok_device::workspaces::HomeUse::resume: core::option::Option<byok_runtime::SessionRef>	all
 byok-device	byok_device::workspaces::Place	struct	Place	pub struct byok_device::workspaces::Place	all
 byok-device	byok_device::workspaces::Place::home	field	home	pub byok_device::workspaces::Place::home: std::path::PathBuf	all
@@ -2946,7 +2967,9 @@ byok-platform	byok_platform::directory::Directory::open_dir	method	open_dir	pub 
 byok-platform	byok_platform::directory::Directory::open_file	method	open_file	pub fn byok_platform::directory::Directory::open_file(&self, &std::path::Path) -> core::io::error::Result<std::fs::File>	all
 byok-platform	byok_platform::directory::Directory::open_or_create_file	method	open_or_create_file	pub fn byok_platform::directory::Directory::open_or_create_file(&self, &std::path::Path) -> core::io::error::Result<std::fs::File>	all
 byok-platform	byok_platform::directory::Directory::remove_file	method	remove_file	pub fn byok_platform::directory::Directory::remove_file(&self, &std::path::Path) -> core::io::error::Result<()>	all
+byok-platform	byok_platform::directory::Directory::remove_seen_file	method	remove_seen_file	pub fn byok_platform::directory::Directory::remove_seen_file(&self, &std::path::Path, byok_platform::directory::FileVersion) -> core::result::Result<(), byok_platform::directory::ReplaceError>	all
 byok-platform	byok_platform::directory::Directory::replace_file	method	replace_file	pub fn byok_platform::directory::Directory::replace_file(&self, &std::path::Path, &[u8], core::option::Option<byok_platform::directory::FileVersion>) -> core::result::Result<(), byok_platform::directory::ReplaceError>	all
+byok-platform	byok_platform::directory::Directory::sync	method	sync	pub fn byok_platform::directory::Directory::sync(&self) -> core::io::error::Result<()>	all
 byok-platform	byok_platform::directory::Directory::try_lock	method	try_lock	pub fn byok_platform::directory::Directory::try_lock(&self) -> core::result::Result<byok_platform::directory::DirectoryLock, std::fs::TryLockError>	all
 byok-platform	byok_platform::directory::DirectoryId	struct	DirectoryId	pub struct byok_platform::directory::DirectoryId(_, _)	all
 byok-platform	byok_platform::directory::DirectoryLock	struct	DirectoryLock	pub struct byok_platform::directory::DirectoryLock(_)	all
@@ -2960,6 +2983,7 @@ byok-platform	byok_platform::directory::Kind::Other	variant	Other	pub byok_platf
 byok-platform	byok_platform::directory::ReplaceError	enum	ReplaceError	pub enum byok_platform::directory::ReplaceError	all
 byok-platform	byok_platform::directory::ReplaceError::Changed	variant	Changed	pub byok_platform::directory::ReplaceError::Changed	all
 byok-platform	byok_platform::directory::ReplaceError::Io	variant	Io	pub byok_platform::directory::ReplaceError::Io(core::io::error::Error)	all
+byok-platform	byok_platform::directory::links	function	links	pub fn byok_platform::directory::links(&std::fs::File) -> core::io::error::Result<u64>	all
 byok-platform	byok_platform::key_store	module	key_store	pub mod byok_platform::key_store	all
 byok-platform	byok_platform::key_store::KeyStore	struct	KeyStore	pub struct byok_platform::key_store::KeyStore	all
 byok-platform	byok_platform::key_store::KeyStore::delete	method	delete	pub fn byok_platform::key_store::KeyStore::delete(&self, &str) -> core::result::Result<(), byok_platform::key_store::KeyStoreError>	all
