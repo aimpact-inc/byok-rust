@@ -243,7 +243,7 @@ fn root(
 fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let mut config = service::config(&provider)?;
+    let mut config = service::config(&provider, launch.provider_key.is_some())?;
     if launch.images {
         config["inputModalities"] = json!(["text", "image"]);
     }

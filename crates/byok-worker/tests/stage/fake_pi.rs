@@ -34,7 +34,9 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         &json!({"type": "ready", "protocol": "rpi", "profile": "host", "version": 1,
         "contractVersion": contract,
         "sessionId": config["sessionId"], "limits": {"frameBytes": 4 * 1024 * 1024},
-        "externalTools": {"maxTimeoutMs": 1000}}),
+        "externalTools": {"maxTimeoutMs": 1000},
+        "supportedCommands": ["get_state", "prompt", "discard_turn", "configure_external_tools",
+            "external_tool_response", "queue_message", "abort", "stop"]}),
     );
     let directory = PathBuf::from(config["sessionDir"].as_str().unwrap());
     let left = directory.join("left.json");
@@ -103,12 +105,13 @@ impl Pi {
                 self.prompt = order.unwrap_or(prompt).into();
                 json!({"turnId": self.turn})
             }
-            "resolve_external_tool" => {
-                let pending = self.pending.as_array_mut().unwrap();
-                pending.retain(|call| call["operationId"] != frame["operationId"]);
-                json!({})
+            "discard_turn" => {
+                let discarded = self.turn.take();
+                let ops = std::mem::replace(&mut self.pending, json!([]));
+                let _ = fs::remove_file(&self.left);
+                json!({"discarded": discarded.is_some(), "turnId": discarded,
+                    "discardedOperations": ops})
             }
-            "resume_pending" => json!({"resumed": true}),
             "external_tool_response" => json!({"accepted": true}),
             "abort" => json!({}),
             _ => panic!("{kind}"),
@@ -116,13 +119,6 @@ impl Pi {
         say(&json!({"type": "response", "id": frame["id"], "success": true, "data": data}));
         match kind {
             "prompt" => self.begin(),
-            "resume_pending" => {
-                // Handed over, although the driver only wants to give up the turn.
-                if let Some(call) = self.pending.get_mut(0) {
-                    call["dispatched"] = true.into();
-                    request("late", ASK, &json!({}));
-                }
-            }
             "external_tool_response" => {
                 let result = frame["result"]["content"][0]["text"].as_str();
                 let result = result.or(frame["error"].as_str()).unwrap();

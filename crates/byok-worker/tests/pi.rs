@@ -47,7 +47,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const FAKE: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 const ASK: &str = "mcp__host__ask";
 const LOOK: &str = "mcp__host__look";
-const UNKNOWN: &str = "its outcome is unknown";
+const UNKNOWN: &str = "outcome is unknown";
+const NOT_EXECUTED: &str = "was not executed";
 
 /// The surroundings of one test.
 struct Rig {
@@ -1275,17 +1276,18 @@ mod with_a_fake {
         let frames = heard
             .lines()
             .map(|line| -> Value { serde_json::from_str(line).unwrap() });
-        let (mut words, mut resolved) = (Vec::new(), Vec::new());
+        let (mut words, mut discarded) = (Vec::new(), Vec::new());
         for frame in frames {
+            assert_ne!(frame["type"], "resume_pending");
+            assert_ne!(frame["type"], "resolve_external_tool");
             if frame["type"] == "configure_external_tools" {
                 words.push(frame["tools"].to_string());
             }
-            if frame["type"] == "resolve_external_tool" {
-                assert!(frame["result"].to_string().contains(UNKNOWN));
-                resolved.push(frame["operationId"].clone());
+            if frame["type"] == "discard_turn" {
+                discarded.push(frame["turnId"].clone());
             }
         }
-        assert_eq!(resolved, ["first", "second"]);
+        assert_eq!(discarded, ["old"]);
         // The server turned them round in between.
         assert_eq!(words.first(), words.last());
         let tools: Vec<Value> = serde_json::from_str(&words[0]).unwrap();
@@ -1476,7 +1478,8 @@ mod on_unix {
                 bodies.extend(serde_json::from_str(&heard));
             }
             go_on(&bodies);
-            assert_eq!(heard.matches(UNKNOWN).count(), 2, "{heard}");
+            assert_eq!(heard.matches(UNKNOWN).count(), runs, "{heard}");
+            assert_eq!(heard.matches(NOT_EXECUTED).count(), 2 - runs, "{heard}");
             assert_eq!(host.runs(), runs);
             assert!(questions.lock().await.try_recv().is_err());
             session.control.close().await.unwrap();
