@@ -12,10 +12,10 @@ The calls are those that the tests of that commit make: `coalesce`, `thread-life
 `autonomy`, `coalesce`, `commands`, `outcome`, `priority`, `sync`, `terminal-facts` and `threads` in `rules`; and
 for cards and questions only, `commit-contract`, `card-call-contract` and `rules/questions`. Four
 tests of `coalesce` are left out: the fuzz test, because its random walk states no single results,
-and three that start a Host, because the recording runs where no Host may start. So no case is about
-`coalescePolicy`, whose limits `messages_join_only_within_the_limits` in [`rules.rs`](../rules.rs)
-checks. The files ran unchanged on Bun 1.5.0, with a clock that stands still, behind a wrapper that
-writes down every call from outside. To record again:
+and three that start a Host, because the recording runs where no Host may start. The calls of those
+three come from [`without-host.test.ts`](without-host.test.ts), which asks the same rules on plain
+objects, and two more limits of `coalescePolicy`. The files ran unchanged on Bun 1.5.0, with a clock
+that stands still, behind a wrapper that writes down every call from outside. To record again:
 
 ```bash
 bun export.ts <byok-sdk checkout>
@@ -26,13 +26,13 @@ line.
 
 | File | Cases | SHA-256 | Used by |
 | --- | ---: | --- | --- |
-| `rule-cases.ndjson` | 769 | `1f69ef5fbe1c1cffaae46f19260f5e6e4397a57e513d21f2d5166bd7b5bb083f` | `ts_cases.rs` |
+| `rule-cases.ndjson` | 813 | `b1995ab8b9df3e739c3d8a4243a81b7d8af33ad58d7fccbb243552f18e6a4eaf` | `ts_cases.rs` |
 
 [The comparison](../ts_cases.rs) builds the rows of Rust from the tables of a case, asks `decide`
 and compares what a user or the Host can observe. It counts each group.
 
 | Category | Cases | List in the test |
 | --- | ---: | --- |
-| Same result | 698 | |
+| Same result | 741 | |
 | Documented difference | 24 | `DIFFERENCES`, with both results and the reason |
-| No rule here | 47 | `NOT_PORTED`, with the place where the behavior belongs |
+| No rule here | 48 | `NOT_PORTED`, with the place where the behavior belongs |

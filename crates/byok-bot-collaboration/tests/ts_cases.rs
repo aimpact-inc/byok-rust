@@ -59,6 +59,7 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     ("a turn that ended before", 2, "`Command::End` finds no run"),
     ("a turn id that exists", 4, "`decide_once`"),
     ("a turn that does not wait", 3, "`Command::Start` took it"),
+    ("a run that holds its slot", 1, "`Refusal::ThreadBusy`"),
     ("a run that starts twice", 1, "`Refusal::ThreadBusy`"),
     ("cost limits", 5, "dropped: nothing reports a cost"),
     (
@@ -222,7 +223,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 698);
+    assert_eq!(matches, 741);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -245,6 +246,7 @@ fn compare(case: &Value) -> Result<(String, String), &'static str> {
         "syncTurn" => sync(case),
         "userFirst" => user_first(case),
         "admitDeviceSlot" => slot(case),
+        "coalescePolicy" => Ok(policy(case)),
         "admitUserInput" => send(case),
         "sealDueBatches" => Ok(seal_due(case)),
         "sealAtBoundary" => Ok(seal_at_boundary(case)),
@@ -1274,6 +1276,9 @@ fn user_first(case: &Value) -> Result<(String, String), &'static str> {
 fn slot(case: &Value) -> Result<(String, String), &'static str> {
     let args = case["args"].as_array().unwrap();
     let (intent, limit) = (&args[0], number(&args[2]));
+    if intent["occupies"] == true {
+        return Err("a run that holds its slot");
+    }
     let others = args[1].as_array().unwrap().iter();
     let same =
         others.filter(|row| row["occupies"] == true && row["deviceId"] == intent["deviceId"]);
@@ -1294,6 +1299,39 @@ fn slot(case: &Value) -> Result<(String, String), &'static str> {
 }
 
 // Coalescing.
+
+/// The limits that hold, with the default of each one that is not given, or the one that is refused.
+fn policy(case: &Value) -> (String, String) {
+    let given = &case["args"][0];
+    let value = |name: &str, default: u64| match &given[name] {
+        Value::Null => Some(default),
+        value => value.as_u64(),
+    };
+    let window = value("windowMs", Coalesce::WINDOW_MS);
+    let items = value("maxItems", Coalesce::MAX_MESSAGES as u64).unwrap() as usize;
+    let bytes = value("maxBytes", Coalesce::MAX_BYTES as u64).unwrap() as usize;
+    let context = number(&case["args"][1]) as usize;
+    let here = match window.map(|window| Coalesce::new(window, items, bytes, context)) {
+        Some(Ok(policy)) => format!("{policy:?}"),
+        Some(Err(error)) => error.to_string(),
+        // A fraction of a millisecond has no value of the type.
+        None => "window_ms is out of range".into(),
+    };
+    let ts = match case["error"].as_str() {
+        None => format!("{:?}", coalesce(&case["result"]).unwrap()),
+        Some(error) => {
+            let names = [
+                ("windowMs", "window_ms"),
+                ("maxItems", "max_messages"),
+                ("maxBytes", "max_bytes"),
+            ];
+            let refused = |(name, _): &&(&str, &str)| error.contains(name);
+            let (_, name) = names.iter().find(refused).unwrap();
+            format!("{name} is out of range")
+        }
+    };
+    (ts, here)
+}
 
 /// What one more message does: `(turn, messages, whether more can join)`.
 type Sent = (Thread, String, usize, bool);

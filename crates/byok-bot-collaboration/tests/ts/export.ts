@@ -6,17 +6,18 @@
 // the installed third-party packages from the checkout, runs the test files unchanged with
 // record.ts in front of them and replaces rule-cases.ndjson.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const COMMIT = 'fdd4c9408b564af30d7a8f8a6a8c76541d118c67';
 const files = (...names: string[]) => names.map(name => `src/${name}.test.ts`);
 const TESTS = files('rules/autonomy', 'rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
-  'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce');
+  'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce', 'without-host');
 // These test the store too. Only their cards and questions are cases of a rule.
 const ASKS = files('rules/questions', 'commit-contract', 'card-call-contract');
-// The random walk states no single results. The other tests start a Host, which record.ts refuses.
+// The random walk states no single results. The other tests start a Host, which record.ts refuses. without-host.test.ts
+// makes their calls.
 const SKIPPED = ['under random interleaving', 'validates the policy at construction', 'freezes the same intent key and instruction',
   'blocks one input over the ContextPack budget'];
 const NAMES = `^(?!.*(${SKIPPED.join('|')}))`;
@@ -50,6 +51,7 @@ try {
       if (entry !== '@byok-sdk' && !entry.startsWith('.')) symlinkSync(join(installed, entry), join(folder, 'node_modules', entry));
     }
   }
+  copyFileSync(join(here, 'without-host.test.ts'), join(root, 'packages/bot-collaboration/src/without-host.test.ts'));
   const out = join(root, 'calls.ndjson');
   writeFileSync(out, '');
   for (const [tests, env] of [[TESTS, {}], [ASKS, { ONLY_ASKS: '1' }]] as const) {

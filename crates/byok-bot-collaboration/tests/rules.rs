@@ -94,34 +94,6 @@ fn coalesce() -> Coalesce {
     Coalesce::new(10_000, 2, 1024, 32_768).unwrap()
 }
 
-/// `coalescePolicy` in `rules/coalesce.ts` has the same limits.
-#[test]
-fn messages_join_only_within_the_limits() {
-    let default = (
-        Coalesce::WINDOW_MS,
-        Coalesce::MAX_MESSAGES,
-        Coalesce::MAX_BYTES,
-    );
-    let (window, messages, bytes) = default;
-    for (limits, context, is_valid) in [
-        (default, 32_768, true),
-        (default, 16_384, false),
-        ((999, messages, bytes), 32_768, false),
-        ((1000, 16, 1024), 32_768, true),
-        ((60_000, 2, bytes), 32_768, true),
-        ((60_001, messages, bytes), 32_768, false),
-        ((window, 1, bytes), 32_768, false),
-        ((window, 17, bytes), 32_768, false),
-        ((window, messages, 1023), 32_768, false),
-        ((window, messages, 8193), 32_768, false),
-        ((window, messages, 4096), 16_384, true),
-        ((window, messages, 1024), 4096, true),
-    ] {
-        let made = Coalesce::new(limits.0, limits.1, limits.2, context);
-        assert_eq!(made.is_ok(), is_valid, "{limits:?} {context}");
-    }
-}
-
 const DEVICE_LIMIT: usize = 16;
 
 fn room<'a>(workers: &'a Slots, device: &'a Slots, device_limit: usize) -> Room<'a> {
