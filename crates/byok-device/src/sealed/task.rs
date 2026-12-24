@@ -4,14 +4,13 @@ use super::keyring::{Keyring, Refusal, Why};
 use crate::executions::Unsealable;
 use byok_wire::proof::AgentRef;
 use byok_wire::sealed::{Binding, IdentityValue, SealedDirection, Target};
-use byok_wire::v9::common::{NonEmpty, UtcMilliseconds};
+use byok_wire::v9::common::{NonEmpty, UtcMilliseconds, Uuid};
 use byok_wire::v9::lifecycle::SealedSteer;
 use byok_wire::v9::offer::{Offer, SealedOffer};
 use byok_wire::v9::sealed::{SealedCategory, TaskSealing};
 use byok_wire::v9::split::{OpenedSteer, Output};
 use byok_wire::v9::{Count, MessageType, Payload};
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The frozen terms under which one task opens and seals. After a restart they come from the stored
@@ -21,9 +20,9 @@ pub struct SealedTask {
     id: NonEmpty,
     sealing: TaskSealing,
     agent: AgentRef,
-    /// The messages that brought the steers that were opened, by the ids of the steers. The Host may
-    /// send a steer again in another message.
-    steers: Mutex<BTreeMap<String, String>>,
+    /// The ids of the steers that were opened. They are sealed, and the Host chooses the id of a
+    /// message, so only this one says whether a steer came before.
+    steers: Mutex<BTreeSet<String>>,
     steering: tokio::sync::Mutex<()>,
 }
 
@@ -55,12 +54,12 @@ impl SealedTask {
         self.steering.lock().await
     }
 
-    /// Lets the Host deliver a steer again that did not reach the runtime. `message` brought it.
-    pub fn forget_steer(&self, message: &str) {
-        self.steers().retain(|_, by| by != message);
+    /// Lets the Host deliver a steer again that did not reach the runtime.
+    pub fn forget_steer(&self, steer_id: &Uuid) {
+        self.steers().remove(steer_id.as_str());
     }
 
-    fn steers(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+    fn steers(&self) -> MutexGuard<'_, BTreeSet<String>> {
         self.steers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -161,11 +160,10 @@ impl Keyring {
         Ok((task, plain))
     }
 
-    /// The text of a sealed steer, once. `message` is the id of the message that has it.
+    /// The text of a sealed steer, once.
     pub async fn open_steer(
         &self,
         task: &SealedTask,
-        message: &str,
         steer: &SealedSteer,
     ) -> Result<OpenedSteer, Refusal> {
         if !task.seals_input() {
@@ -183,10 +181,9 @@ impl Keyring {
             .open(&task.sealing, &binding, &steer.sealed, SealedSteer::plain)
             .await?;
         // Only an opened content proves the id.
-        match task.steers().entry(steer_id.to_owned()) {
-            Entry::Occupied(_) => return Err(Why::Replayed.into()),
-            Entry::Vacant(steer) => steer.insert(message.to_owned()),
-        };
+        if !task.steers().insert(steer_id.to_owned()) {
+            return Err(Why::Replayed.into());
+        }
         Ok(opened)
     }
 

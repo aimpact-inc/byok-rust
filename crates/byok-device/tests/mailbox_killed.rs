@@ -527,7 +527,7 @@ impl Receiver for Device {
                 Payload::TaskSteer(_) => {
                     let steer = Steer {
                         message: envelope.id().into(),
-                        sealed: false,
+                        sealed: None,
                         text: "left".into(),
                         images: None,
                     };
