@@ -51,7 +51,6 @@ use crate::executions::{
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
 use crate::profiles::{Profiles, ProjectionError};
 use crate::sealed::{Keyring, SealedTask};
-use crate::workspaces::HomeUse;
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
@@ -190,17 +189,6 @@ impl TaskOutbox {
 
     pub(crate) fn profiles(&self) -> &Arc<Profiles> {
         &self.profiles
-    }
-
-    /// For [`Admission::home_use`](crate::workspaces::Admission::home_use). It declines whatever
-    /// [`Self::assignment`] declines without a key.
-    pub fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
-        let offer = Stored::read(content).offer;
-        match &offer {
-            Offer::Sealed(offer) if self.keys.is_some() => offer::supported(offer)?,
-            Offer::Sealed(_) | Offer::Plain(_) => drop(Assignment::read(content)?),
-        }
-        Ok(offer::home_use(offer.terms()))
     }
 
     /// What the content that [`Tasks`] stores with an offer asks for. The admission calls it. A sealed

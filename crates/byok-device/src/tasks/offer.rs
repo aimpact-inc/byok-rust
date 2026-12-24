@@ -2,7 +2,6 @@
 
 use crate::executions::{Declined, Refusal};
 use crate::sealed::SealedTask;
-use crate::workspaces::HomeUse;
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
 use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, ToolsetId, Uuid};
@@ -80,16 +79,15 @@ impl Assignment {
             coordinator,
             terms,
         } = offer;
-        let HomeUse { is_reader, resume } = home_use(&terms);
         let OfferTerms {
             agent_ref,
-            session: _,
+            session,
             images,
             preparation,
             agent_memory,
             agent_memory_commit,
             native_sessions,
-            home_access: _,
+            home_access,
             required_toolsets,
             required_skills,
             target,
@@ -143,9 +141,14 @@ impl Assignment {
         Ok(Self {
             agent: agent_ref,
             instruction,
-            resume,
+            resume: match session {
+                SessionSelection::Resume { session_ref } => {
+                    Some(SessionRef(session_ref.as_str().to_owned()))
+                }
+                SessionSelection::Fresh {} => None,
+            },
             target,
-            is_reader,
+            is_reader: home_access.is_some(),
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             coordinator: coordinator.is_some(),
             images,
@@ -187,19 +190,6 @@ pub(super) fn supported(offer: &SealedOffer) -> Result<(), Declined> {
         }
     }
     Ok(())
-}
-
-/// These terms are in plain also in a sealed offer.
-pub(super) fn home_use(terms: &OfferTerms) -> HomeUse {
-    HomeUse {
-        is_reader: terms.home_access.is_some(),
-        resume: match &terms.session {
-            SessionSelection::Resume { session_ref } => {
-                Some(SessionRef(session_ref.as_str().to_owned()))
-            }
-            SessionSelection::Fresh {} => None,
-        },
-    }
 }
 
 fn never(code: DeclineCode, reason: impl Into<String>) -> Declined {

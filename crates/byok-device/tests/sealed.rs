@@ -1180,6 +1180,11 @@ async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
 }
 
 async fn device_with(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir) {
+    let (line, directory, _) = device_that_stops(stage, offer).await;
+    (line, directory)
+}
+
+async fn device_that_stops(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir, Executions) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let mailbox = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -1214,14 +1219,15 @@ async fn device_with(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir) 
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&path.join("journal")).unwrap());
-    let executions = Executions::open(homes, journal, workspaces, outbox.clone()).await;
-    let tasks = Arc::new(Tasks::new(executions.unwrap(), outbox));
+    let executions = Executions::open(homes, journal, workspaces, outbox.clone());
+    let executions = executions.await.unwrap();
+    let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
     let wire = Wire(line.clone());
     tokio::spawn(async move { connection.run(&wire, tasks).await });
 
     let offer = Offer::Sealed(Checked::new(offer).unwrap());
     line.send(&Payload::TaskOffer(Box::new(offer)));
-    (line, directory)
+    (line, directory, executions)
 }
 
 /// Nothing that left the device has a word of the agent.
@@ -1400,6 +1406,12 @@ async fn what_the_host_gives_no_member_data_for_waits_until_it_does() {
     let stage = stage(&BOTH).await;
     let away = |is_away| stage.host.away.store(is_away, Ordering::Relaxed);
     away(true);
+    let (line, _directory, executions) = device_that_stops(&stage, stage.offer()).await;
+    sleep(Duration::from_secs(1)).await;
+    let stopped = timeout(Duration::from_secs(10), executions.stop()).await;
+    stopped.expect("an offer that waits keeps no device from its end");
+    assert_eq!(line.received(), [], "neither a claim nor a decline");
+
     let (line, _directory) = device(&stage, "wait").await;
     sleep(Duration::from_secs(1)).await;
     assert_eq!(line.received(), [], "neither a claim nor a decline");

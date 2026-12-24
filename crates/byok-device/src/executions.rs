@@ -1120,6 +1120,7 @@ fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
 
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
+    let mut stops = at.shared.stops.subscribe();
     let mut tries = 0;
     let admitted = loop {
         match at.shared.workspaces.admit(&offer, &content).await {
@@ -1128,8 +1129,11 @@ async fn admit(at: At, offer: Offer, content: String) {
             Ok(work) => break at.shared.same_tools(&at, &work).await.map(|()| work),
             Err(declined) => break Err(declined),
         }
-        sleep(pause(tries)).await;
-        tries += 1;
+        tokio::select! {
+            // The next start asks again.
+            () = until(&mut stops) => return,
+            () = sleep(pause(tries)) => tries += 1,
+        }
         let entry = at.shared.journal.load(&at.attempt).await;
         if matches!(entry, Ok(Some(entry)) if entry.execution.report().is_some()) {
             // Cancelled in the meantime.

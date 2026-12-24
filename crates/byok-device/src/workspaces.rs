@@ -21,7 +21,7 @@ use tokio::task::spawn_blocking;
 #[async_trait]
 pub trait Admission: Send + Sync {
     /// What the offer needs of the home of its agent. After an error the home was never held.
-    fn home_use(&self, _content: &str) -> Result<HomeUse, Declined> {
+    async fn home_use(&self, _content: &str) -> Result<HomeUse, Declined> {
         Ok(HomeUse::default())
     }
 
@@ -217,7 +217,8 @@ impl AgentWorkspaces {
 #[async_trait]
 impl Workspaces for AgentWorkspaces {
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined> {
-        let mut held = self.hold(offer, self.admission.home_use(content)?).await?;
+        let needs = self.admission.home_use(content).await?;
+        let mut held = self.hold(offer, needs).await?;
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
