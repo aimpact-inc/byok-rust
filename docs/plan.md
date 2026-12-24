@@ -132,6 +132,8 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 先无界面设备（Salesko 的 local agent），再桌面（AiphaBee）。前一个稳定后才开始后一个。AiphaBee 还要等 Bot 协作完成。桌面界面已经是 Rust，它和 Host 之间怎么连，开工前写 ADR。
 
+Salesko 的设备端和协调端一起切到 v9。协调端在 Postgres 所在区域运行原生 Host，Worker 只转发。部署前验收项见 [ADR-0014](adr/0014-salesko-native-host.md) 和[本机验证](research/2026-12-24-salesko-native-host.md)。
+
 切换之前要补上产品正在用、Rust 版还没有的功能。去留和理由见 [ADR-0012](adr/0012-placement-of-remaining-features.md)。
 
 | 工作包 | crate | 内容 | 完成标准 |

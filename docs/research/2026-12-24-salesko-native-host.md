@@ -30,7 +30,7 @@ cargo test --locked -p byok-store --test postgres -- \
   --ignored --exact a_listener_hears_another_process_also_after_a_lost_connection
 ```
 
-第一条使用默认 test harness 里的两个真正 Host 进程。其
+第一条运行两个原生 Host 进程。必须确认输出包含 `240 tasks over workerd`。未设置 `BYOK_TEST_WORKERD` 时走原有的直接 HTTP 路径，不能作为转发验收。其
 `another_host` 条目是子进程入口，实际场景是
 `a_host_that_is_killed_under_load_loses_nothing_and_repeats_nothing`。
 第二条从 Postgres 层验证专用 LISTEN 连接，和 HTTP 场景各自运行。
