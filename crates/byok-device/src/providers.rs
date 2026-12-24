@@ -36,7 +36,10 @@ use std::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-pub use byok_runtime::{CacheRetention, Protocol, Provider, ProviderKey};
+pub use byok_runtime::{
+    CacheRetention, DiscoveredModel, Protocol, Provider, ProviderAccess, ProviderKey,
+    ProviderPreset, ProviderRoute,
+};
 pub use byok_wire::v9::common::{
     ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
 };

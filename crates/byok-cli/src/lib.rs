@@ -180,7 +180,7 @@ fn act(
         Action::Run(options) => run::run(&options, &config, &root, open_keys),
         Action::Service(options) => service::act(options, &place, &config, open_keys),
         Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
-        Action::Provider(action) => provider::act(action, &root, open_keys()?),
+        Action::Provider(action) => provider::act(action, &config, &root, open_keys),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
 }

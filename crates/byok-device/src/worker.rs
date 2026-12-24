@@ -11,8 +11,9 @@ use byok_runtime::pipe::{
     self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
 };
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
+    Control, ControlError, Descriptor, DiscoveredModel, Event, Evidence, FailureClass, Found,
+    Launch, OpenError, Provider, ProviderKey, ProviderPreset, Runtime, Session, SessionRef,
+    StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -90,6 +91,56 @@ impl Workers {
             descriptor,
         };
         Ok(described?.into_iter().map(runtime).collect())
+    }
+
+    /// Asks the worker to query the pinned pi-runtime executable's built-in provider catalog.
+    pub async fn list_providers(
+        &self,
+        executable: PathBuf,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<Vec<ProviderPreset>, OpenError> {
+        let cwd = self.program.parent().unwrap_or(&self.program).to_owned();
+        let mut worker = self.start(env, cwd).await?;
+        let frame = ToWorker::ListProviders {
+            records: self.records.clone().into(),
+            executable: executable.into(),
+        };
+        let answer = worker.ask_once(std::iter::once(frame)).await;
+        worker.tree.end().await?;
+        let ToDevice::Providers(presets) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(presets)
+    }
+
+    /// Asks the worker to run model discovery through the pinned pi-runtime executable. The key
+    /// travels only over the private worker pipe and never touches disk or environment variables.
+    pub async fn list_models(
+        &self,
+        executable: PathBuf,
+        scratch: PathBuf,
+        provider: Provider,
+        key: Option<ProviderKey>,
+        mut env: BTreeMap<OsString, OsString>,
+    ) -> Result<Vec<DiscoveredModel>, OpenError> {
+        let temporary = ["TMPDIR", "TEMP", "TMP"];
+        env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
+        env.extend(temporary.map(|name| (name.into(), scratch.clone().into())));
+        let mut worker = self.start(env, scratch.clone()).await?;
+        let frame = ToWorker::ListModels {
+            records: self.records.clone().into(),
+            scratch: scratch.into(),
+            executable: executable.into(),
+            provider: Box::new(provider),
+            provider_key: key.is_some(),
+        };
+        let frames = std::iter::once(frame).chain(key.map(ToWorker::Key));
+        let answer = worker.ask_once(frames).await;
+        worker.tree.end().await?;
+        let ToDevice::Models(models) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(models)
     }
 
     async fn start(
@@ -267,6 +318,21 @@ impl Worker {
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
+        self.exchange(frames).await
+    }
+
+    async fn ask_once(
+        &mut self,
+        frames: impl Iterator<Item = ToWorker>,
+    ) -> Result<ToDevice, OpenError> {
+        self.greet().await.map_err(failed)?;
+        self.exchange(frames).await
+    }
+
+    async fn exchange(
+        &mut self,
+        frames: impl Iterator<Item = ToWorker>,
+    ) -> Result<ToDevice, OpenError> {
         let answer = async {
             for frame in frames {
                 pipe::write(&mut self.stdin, &frame).await?;
@@ -600,6 +666,8 @@ impl Link {
                 ToDevice::Failed(reason) => break reason,
                 ToDevice::Runtimes(_)
                 | ToDevice::Found(_)
+                | ToDevice::Providers(_)
+                | ToDevice::Models(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

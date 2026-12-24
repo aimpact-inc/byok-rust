@@ -15,8 +15,8 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, Event, FileRoot, Found, McpServer, OpenError, Provider, ProviderKey,
-    SessionRef, ToolCall, UserInput, Verdict,
+    ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found, McpServer, OpenError,
+    Provider, ProviderKey, ProviderPreset, SessionRef, ToolCall, UserInput, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -70,6 +70,20 @@ pub enum ToWorker {
     Launch(Box<Launch>),
     /// In place of a launch: tell whether it could start, and exit. The key is not in it.
     Probe(Box<Launch>),
+    /// Ask the pinned pi-runtime executable for its built-in provider preset catalog and exit.
+    ListProviders {
+        records: OsString,
+        executable: OsString,
+    },
+    /// Ask the pinned pi-runtime executable to discover models for `provider` and exit.
+    ListModels {
+        records: OsString,
+        scratch: OsString,
+        executable: OsString,
+        provider: Box<Provider>,
+        /// The next frame is [`ToWorker::Key`].
+        provider_key: bool,
+    },
     Key(#[serde(with = "key")] ProviderKey),
     Call {
         id: u64,
@@ -93,6 +107,10 @@ pub enum ToDevice {
     Runtimes(Vec<Descriptor>),
     /// The answer to [`ToWorker::Probe`], and the last frame then.
     Found(Found),
+    /// The answer to [`ToWorker::ListProviders`], and the last frame then.
+    Providers(Vec<ProviderPreset>),
+    /// The answer to [`ToWorker::ListModels`], and the last frame then.
+    Models(Vec<DiscoveredModel>),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),
