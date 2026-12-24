@@ -451,7 +451,9 @@ impl Scene {
             }
             Agent::Pi { stage, .. } => {
                 let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
-                (real::PROGRAM, "pi", stage.env(), Some(program.into()))
+                let mut env = stage.env();
+                env.insert(stage::FAKE_PI.into(), "1".into());
+                (program, "pi", env, Some(program.into()))
             }
             Agent::Real(rig) => {
                 let (launch, id) = (rig.launch(), rig.agent.id);

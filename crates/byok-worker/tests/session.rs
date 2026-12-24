@@ -160,13 +160,6 @@ async fn an_agent_that_cannot_run_is_not_available() {
             };
             let found = probe(runtime, launch.clone()).await.map(drop);
             let refused = open(runtime, launch).await.map(drop);
-            // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
-            // also be a pi that does not like its configuration.
-            if descriptor.provider && is_there {
-                assert_eq!(found, Ok(()));
-                assert!(matches!(refused, Err(OpenError::Failed(_))), "{refused:?}");
-                continue;
-            }
             assert_eq!(found, refused);
             let Err(OpenError::Unavailable(why)) = refused else {
                 panic!("{refused:?}");

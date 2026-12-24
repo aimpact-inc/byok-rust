@@ -24,7 +24,7 @@ use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, Event, Evidence, FailureClass, FileRoot, Launch, McpServer,
     OpenError, Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate,
-    ToolText, TurnEnd, UserInput, Verdict, open,
+    ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput, Verdict, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -117,7 +117,15 @@ impl Rig {
     }
 
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
-        let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
+        let program = if launch
+            .env
+            .contains_key(std::ffi::OsStr::new(stage::FAKE_PI))
+        {
+            FAKE.into()
+        } else {
+            self.program()
+        };
+        let workers = Workers::open(program, &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
         let mut runtimes = runtimes.into_iter();
         runtimes
@@ -442,6 +450,39 @@ async fn question(questions: &Questions) -> (ToolCall, oneshot::Sender<Verdict>)
 
 fn plain() -> Value {
     json!({"type": "object", "properties": {}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
+    let rig = Rig::new();
+    let launch = rig.launch();
+    let runtime = rig.runtime(&launch).await;
+    let found = probe(&runtime, launch.clone()).await.unwrap();
+    assert_eq!(found.version.as_deref(), Some("0.1.0"));
+
+    let tampered = rig.stage.path("pi-tampered");
+    fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
+    let mut bytes = fs::read(&tampered).unwrap();
+    bytes.push(0);
+    fs::write(&tampered, bytes).unwrap();
+    let mut bad = launch;
+    bad.executable = Some(tampered);
+    for result in [
+        probe(&runtime, bad.clone()).await.map(drop),
+        open(&runtime, bad).await.map(drop),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(OpenError::Unavailable(Unavailable {
+                    cause: UnavailableCause::Unrecognized,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -915,6 +956,7 @@ mod with_a_fake {
     fn launch(rig: &Rig, host: &Host) -> (Launch, Questions) {
         let (gate, questions) = gate();
         let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.mcp_servers = vec![host.server.clone()];
         launch.tool_gate = Some(gate);
@@ -1095,10 +1137,9 @@ mod with_a_fake {
         let (mut launch, questions) = launch(&rig, &host);
         launch.env.extend(tool_stage::launch(&rig.stage).env);
         launch.env.insert("COPY".into(), KEY.into());
-        let drivers = byok_worker::drivers();
-        let driver = drivers.iter().find(|driver| driver.descriptor.provider);
+        let driver = byok_worker::unpinned_pi_driver();
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.unwrap().runtime)(Arc::new(trees));
+        let runtime = (driver.runtime)(Arc::new(trees));
         let mut session = timeout(LONG, open(&*runtime, launch))
             .await
             .unwrap()
@@ -1150,6 +1191,7 @@ mod with_a_fake {
         let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.mcp_servers = vec![first.address().clone()];
         let mut session = rig.open(launch.clone()).await.unwrap();
         for told in [ANSWER, REFUSAL] {

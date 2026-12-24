@@ -43,15 +43,20 @@ fn main() -> ExitCode {
             .block_on(break_protocol(&way));
         return ExitCode::SUCCESS;
     }
-    let code = byok_worker::run(vec![Driver {
-        descriptor: stage::descriptor(),
-        runtime: |trees| {
-            Box::new(Scripted {
-                trees,
-                runtime: ScriptedRuntime::new(stage::descriptor()),
-            })
-        },
-    }]);
+    let drivers = if std::env::var_os(stage::FAKE_PI).is_some() {
+        vec![byok_worker::unpinned_pi_driver()]
+    } else {
+        vec![Driver {
+            descriptor: stage::descriptor(),
+            runtime: |trees| {
+                Box::new(Scripted {
+                    trees,
+                    runtime: ScriptedRuntime::new(stage::descriptor()),
+                })
+            },
+        }]
+    };
+    let code = byok_worker::run(drivers);
     if let Some(stage) = std::env::var_os(STAGE) {
         fs::write(Stage(stage.into()).path(stage::DONE), "").unwrap();
     }

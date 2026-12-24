@@ -53,6 +53,13 @@ pub fn drivers() -> Vec<Driver> {
     drivers
 }
 
+/// The pi driver without release digest verification, only for test harnesses that speak the host
+/// profile with a fake binary.
+#[cfg(feature = "testing")]
+pub fn unpinned_pi_driver() -> Driver {
+    pi::unpinned_driver()
+}
+
 /// Runs one session over stdin and stdout. What still runs when it returns is in the tree that the
 /// device holds of this process.
 pub fn run(drivers: Vec<Driver>) -> ExitCode {

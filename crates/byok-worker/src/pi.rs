@@ -7,9 +7,8 @@
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
 //! always has the model, the tools and the instructions that it began with, see [`pinned`].
-//!
-//! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
+mod release;
 mod service;
 mod session;
 mod tools;
@@ -57,9 +56,31 @@ pub(crate) fn driver() -> Driver {
             Box::new(Pi {
                 descriptor: descriptor(),
                 trees,
+                pin: Pin::Release,
             })
         },
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn unpinned_driver() -> Driver {
+    Driver {
+        descriptor: descriptor(),
+        runtime: |trees| {
+            Box::new(Pi {
+                descriptor: descriptor(),
+                trees,
+                pin: Pin::Unpinned,
+            })
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pin {
+    Release,
+    #[cfg(feature = "testing")]
+    Unpinned,
 }
 
 fn descriptor() -> Descriptor {
@@ -89,6 +110,7 @@ fn descriptor() -> Descriptor {
 struct Pi {
     descriptor: Descriptor,
     trees: Arc<ProcessTrees>,
+    pin: Pin,
 }
 
 /// The directory of the session. pi makes a new session of an id that it does not know, so the
@@ -157,15 +179,25 @@ fn pinned(
 }
 
 /// The device brings pi along, so nobody searches for it.
-fn program(launch: &Launch) -> Result<PathBuf, OpenError> {
-    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
+fn program(
+    launch: &Launch,
+    pin: Pin,
+) -> Result<(PathBuf, Option<&'static release::Pinned>), OpenError> {
     let program = launch.executable.clone();
     let program = program.ok_or_else(|| OpenError::Missing("executable".into()))?;
     if !program.is_absolute() || !program.is_file() {
         let reason = format!("{} is no absolute path of a file", program.display());
         return Err(unavailable(UnavailableCause::NotInstalled, &reason));
     }
-    Ok(program)
+    match pin {
+        Pin::Release => {
+            let pinned = release::current()?;
+            release::check_executable(&program, pinned)?;
+            Ok((program, Some(pinned)))
+        }
+        #[cfg(feature = "testing")]
+        Pin::Unpinned => Ok((program, None)),
+    }
 }
 
 fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
@@ -174,8 +206,13 @@ fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
 }
 
 /// `config` is what pi reads when it starts. The key is not in it. Blocks, because it writes that.
-fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Result<Root, OpenError> {
-    let program = program(launch)?;
+fn root(
+    launch: &Launch,
+    program: PathBuf,
+    id: &str,
+    directory: &Path,
+    mut config: Value,
+) -> Result<Root, OpenError> {
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
     config["sessionDir"] = path.into();
@@ -221,21 +258,27 @@ impl Runtime for Pi {
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
         configured(&launch)?;
-        let program = spawn_blocking(move || {
+        let pin = self.pin;
+        let found = spawn_blocking(move || {
+            let (executable, release) = program(&launch, pin)?;
             // Before anybody claims the task.
             if launch.resume.is_some() {
                 directory(&launch)?;
             }
-            program(&launch)
+            Ok::<_, OpenError>(Found {
+                executable,
+                version: release.map(|release| release.version.clone()),
+            })
         });
-        Ok(Found {
-            executable: program.await.map_err(failed)??,
-            version: None,
-        })
+        found.await.map_err(failed)?
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (provider, config) = configured(&launch)?;
+        let (pin, check) = (self.pin, launch.clone());
+        let (executable, release) = spawn_blocking(move || program(&check, pin))
+            .await
+            .map_err(failed)??;
         let host = HostTools::connect(&launch.mcp_servers).await;
         let host = host.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
@@ -249,7 +292,7 @@ impl Runtime for Pi {
             };
             let (session, directory) = directory(&start)?;
             let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
-            let root = root(&start, &session.0, &directory, config)?;
+            let root = root(&start, executable, &session.0, &directory, config)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
                     unavailable(UnavailableCause::NotExecutable, &error.to_string())
@@ -260,7 +303,8 @@ impl Runtime for Pi {
         });
         let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
-        let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
+        let (connected, last_words) =
+            connect(pipes, &session, release, launch, tools, definitions).await;
         match connected {
             Ok((link, events)) => {
                 let control = Arc::new(PiControl {
@@ -308,6 +352,7 @@ type Connected = Result<(Arc<Link>, mpsc::Receiver<Event>), String>;
 async fn connect(
     pipes: Pipes,
     session: &SessionRef,
+    release: Option<&release::Pinned>,
     launch: Launch,
     tools: PiTools,
     definitions: Value,
@@ -340,13 +385,8 @@ async fn connect(
             stdin.write_all(&length).await.map_err(broken)?;
             stdin.write_all(key).await.map_err(broken)?;
         }
-        // TODO(aimpact-inc/pi-runtime#16): also check the version and commit in `build`.
         let ready = until(&mut stdout, "ready").await?;
-        let spoken = ["protocol", "profile", "version", "contractVersion"];
-        let spoken = json!(spoken.map(|part| &ready[part]));
-        if spoken != json!(["rpi", "host", 1, 1]) || ready["sessionId"] != session.0 {
-            return Err(format!("the program speaks another protocol: {spoken}"));
-        }
+        release::verify_ready(&ready, session, release)?;
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
         match link.prepare().await {
             Ok(()) => Ok((link, events)),
