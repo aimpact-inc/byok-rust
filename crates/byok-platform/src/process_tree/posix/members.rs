@@ -57,7 +57,8 @@ pub(super) struct Entry {
     pub parent: i32,
     pub session: Option<i32>,
     pub state: State,
-    /// The main thread is on its way out. Other threads may go on. See [`Self::adopts`].
+    /// It is on its way out and may have closed its files. Linux tells this only about the main
+    /// thread, and the others may go on.
     pub exiting: bool,
     pub lineage: Option<Lineage>,
 }

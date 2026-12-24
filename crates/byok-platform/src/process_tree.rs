@@ -170,7 +170,8 @@ impl ProcessTrees {
     }
 
     /// Ends every recorded tree whose owner is dead, with the trees that those trees own. Call it
-    /// at start, before a workspace is used again. Trees of living owners are left alone. A tree
+    /// at start, before a workspace is used again. Trees of living owners are left alone, and one
+    /// that is exiting is waited for. If it has not ended in time, that is an error. A tree
     /// that cannot be proven ended does not hold up the others; the error names all of them.
     ///
     /// On Windows the kernel has already terminated them when their owner died.

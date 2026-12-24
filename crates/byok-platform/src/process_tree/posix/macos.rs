@@ -19,7 +19,8 @@ pub(super) fn adopt_orphans() -> io::Result<()> {
 #[derive(Clone, Copy)]
 struct KinfoProc {
     start: libc::timeval,
-    _before_stat: [u8; 20],
+    _before_flags: [u8; 16],
+    flags: i32,
     stat: u8,
     _before_pid: [u8; 3],
     pid: i32,
@@ -30,6 +31,7 @@ struct KinfoProc {
 
 const _: () = assert!(
     size_of::<KinfoProc>() == 648
+        && offset_of!(KinfoProc, flags) == 32
         && offset_of!(KinfoProc, stat) == 36
         && offset_of!(KinfoProc, pid) == 40
         && offset_of!(KinfoProc, parent) == 560
@@ -38,6 +40,8 @@ const _: () = assert!(
 /// `SSTOP` and `SZOMB` from `<sys/proc.h>`.
 const STOPPED: u8 = 4;
 const ZOMBIE: u8 = 5;
+/// `P_WEXIT` from the same header.
+const EXITING: i32 = 0x2000;
 
 /// `struct proc_uniqidentifierinfo` and its flavor from XNU's `<sys/proc_info_private.h>`. No public
 /// header has them, so every answer is checked for its size.
@@ -136,8 +140,7 @@ fn entry(process: &KinfoProc) -> io::Result<Entry> {
             STOPPED => State::Stopped,
             _ => State::Running,
         },
-        // It matters only where a root adopts.
-        exiting: false,
+        exiting: process.flags & EXITING != 0,
         lineage: lineage(process)?,
     })
 }
