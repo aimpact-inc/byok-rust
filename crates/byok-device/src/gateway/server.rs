@@ -143,6 +143,11 @@ impl Server {
         let _ = self.places.acquire_many(self.limits.calls).await;
     }
 
+    /// Releases any resources owned by the backing tools (for example, a stdio MCP process tree).
+    pub(super) async fn close_tools(&self) {
+        self.tools.close().await;
+    }
+
     fn calls(&self) -> MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }

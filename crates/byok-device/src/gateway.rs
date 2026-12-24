@@ -9,12 +9,16 @@
 
 mod listed;
 mod server;
+mod stdio;
 mod submit_result;
 
+use crate::home::Homes;
+use crate::restart::Restart;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_kernel::Digest;
+use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::{McpServer, OpenError, ToolCall};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -27,6 +31,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
+pub(crate) use stdio::validate_server_name as stdio_validate_name;
+pub use stdio::{GatePermission, StdioServer, StdioSpec};
 pub use submit_result::SubmitResult;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -89,6 +95,11 @@ pub trait Tools: Send + Sync {
     /// The future is dropped when the grant or the session ends, the agent gives the call up, or the
     /// time is over. What must not stop half-way belongs into a task of its own.
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String>;
+
+    /// Called by [`Serving::close`] after every in-flight call has stopped. Implementations that
+    /// own external resources (such as a stdio MCP process tree) terminate them here and wait until
+    /// they are proven ended.
+    async fn close(&self) {}
 }
 
 /// Decides about the calls of one session.
@@ -162,6 +173,7 @@ pub struct Gateway {
     limits: Limits,
     servers: Servers,
     listener: AbortHandle,
+    processes: Option<(Arc<ProcessTrees>, Restart)>,
 }
 
 impl fmt::Debug for Gateway {
@@ -178,6 +190,19 @@ impl Drop for Gateway {
 
 impl Gateway {
     pub async fn open(limits: Limits) -> io::Result<Self> {
+        Self::open_with(limits, None).await
+    }
+
+    /// Opens a gateway wired to the device's [`Homes`] process-tree registry so stdio MCP servers
+    /// launched by this gateway are cleaned up on session end and after a hard kill of the device.
+    pub async fn open_in(homes: &Homes, limits: Limits) -> io::Result<Self> {
+        Self::open_with(limits, Some((homes.trees(), homes.restart().clone()))).await
+    }
+
+    async fn open_with(
+        limits: Limits,
+        processes: Option<(Arc<ProcessTrees>, Restart)>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let servers = Servers::default();
@@ -187,7 +212,38 @@ impl Gateway {
             limits,
             servers,
             listener: listening.abort_handle(),
+            processes,
         })
+    }
+
+    /// Launches a local stdio MCP server under the device's process-tree registry, completes its
+    /// `initialize` and `tools/list` handshake, and serves it over this gateway for one session.
+    ///
+    /// Requires a gateway opened with [`Gateway::open_in`]. If the server fails to start or cannot
+    /// be served, its process tree is terminated before returning the error.
+    pub async fn serve_stdio(
+        &self,
+        spec: StdioSpec,
+        permission: Arc<dyn Permission>,
+        read_only: bool,
+    ) -> Result<Serving, OpenError> {
+        let Some((trees, restart)) = &self.processes else {
+            return Err(OpenError::Failed(
+                "the gateway has no process-tree registry for stdio MCP servers; open it with \
+                 Gateway::open_in"
+                    .into(),
+            ));
+        };
+        let stdio = StdioServer::start_in(trees.clone(), restart.clone(), spec, self.limits)
+            .await
+            .map_err(OpenError::from)?;
+        match self.serve(stdio.clone(), permission, read_only) {
+            Ok(serving) => Ok(serving),
+            Err(error) => {
+                stdio.close().await;
+                Err(error)
+            }
+        }
     }
 
     /// Opens a server for one session. `read_only` is that of the launch, see
@@ -277,11 +333,13 @@ impl Serving {
         &self.digest
     }
 
-    /// Ends the session, and returns when no tool runs for it any more.
+    /// Ends the session, waits for all in-flight calls to stop, and closes any backing resources
+    /// (such as a stdio MCP server process tree).
     pub async fn close(self) {
         let server = self.server.clone();
         drop(self);
         server.idle().await;
+        server.close_tools().await;
     }
 }
 

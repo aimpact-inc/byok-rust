@@ -307,6 +307,10 @@ impl Homes {
         &self.0.restart
     }
 
+    pub(crate) fn trees(&self) -> Arc<ProcessTrees> {
+        self.0.trees.clone()
+    }
+
     pub(crate) fn share(&self) -> Self {
         Self(self.0.clone())
     }

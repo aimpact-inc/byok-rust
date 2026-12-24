@@ -117,6 +117,14 @@ pub struct Work {
     pub memory: Option<Arc<AgentMemory>>,
 }
 
+impl Work {
+    async fn close_tools(&mut self) {
+        if let Some(tools) = self.tools.take() {
+            tools.close().await;
+        }
+    }
+}
+
 impl fmt::Debug for Work {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Work")
@@ -686,7 +694,7 @@ impl Shared {
         if servers.is_empty() {
             return Ok(Vec::new());
         }
-        let open = || Gateway::open(Limits::default());
+        let open = || Gateway::open_in(&self.homes, Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
         let servings = servers.open(gateway)?;
@@ -826,9 +834,27 @@ struct Reins {
 /// A steer, and how to acknowledge it.
 type Waiting = (Steer, Option<oneshot::Sender<()>>);
 
+/// Shared shutdown handle for all gateway servers opened by one execution so both normal completion
+/// and `stop_worker` wait until every stdio MCP server process tree is proven ended.
+#[derive(Clone, Default)]
+struct OpenedServers(Arc<tokio::sync::Mutex<Vec<Serving>>>);
+
+impl OpenedServers {
+    fn new(served: Vec<Serving>) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(served)))
+    }
+
+    async fn close_all(&self) {
+        let mut guard = self.0.lock().await;
+        for serving in guard.drain(..) {
+            serving.close().await;
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Started {
-    Open(Arc<dyn Control>, Arc<Mutex<Turn>>),
+    Open(Arc<dyn Control>, Arc<Mutex<Turn>>, OpenedServers),
     /// The start failed, and nothing of it runs.
     Nothing,
     /// The start failed, and nothing in this process can prove that it left nothing behind.
@@ -838,7 +864,7 @@ enum Started {
 impl Worker {
     fn turn(&self) -> Option<Arc<Mutex<Turn>>> {
         match &*self.started.borrow() {
-            Some(Started::Open(_, turn)) => Some(turn.clone()),
+            Some(Started::Open(_, turn, _)) => Some(turn.clone()),
             Some(Started::Nothing | Started::Unproven(_)) | None => None,
         }
     }
@@ -873,7 +899,12 @@ impl Task {
                 }
                 effects
             }
-            Decision::Keep { effects } | Decision::Refuse { effects, .. } => effects,
+            Decision::Keep { effects } | Decision::Refuse { effects, .. } => {
+                if let Some((mut unused, _)) = work {
+                    unused.close_tools().await;
+                }
+                effects
+            }
         };
         let at = &self.at;
         let shared = &at.shared;
@@ -977,7 +1008,9 @@ impl Task {
                     at.spawn(stop_worker(at.clone(), started));
                 }
                 Effect::ReleaseWorkspace => {
-                    self.work = None;
+                    if let Some((mut work, _)) = self.work.take() {
+                        work.close_tools().await;
+                    }
                     self.worker = None;
                     let offer = self.stored().execution.offer();
                     shared.workspaces.release(offer).await;
@@ -1155,7 +1188,13 @@ async fn admit(at: At, offer: Offer, content: String) {
         match at.shared.workspaces.admit(&offer, &content).await {
             Err(Declined::NotYet) => {}
             // An error releases what the admission holds, because it ends the execution.
-            Ok(work) => break at.shared.same_tools(&at, &work).await.map(|()| work),
+            Ok(mut work) => match at.shared.same_tools(&at, &work).await {
+                Ok(()) => break Ok(work),
+                Err(declined) => {
+                    work.close_tools().await;
+                    break Err(declined);
+                }
+            },
             Err(declined) => break Err(declined),
         }
         tokio::select! {
@@ -1208,7 +1247,7 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 }
 
 /// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
-async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, reins: Reins) {
+async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, reins: Reins) {
     let Reins {
         mut ended,
         mut accepted,
@@ -1230,7 +1269,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     let began = Instant::now();
     let usage_per_request = runtime.descriptor().usage_per_request;
     if host_approves {
-        launch.tool_gate = Some(tools);
+        launch.tool_gate = Some(gate);
     }
     let files = async {
         match &images {
@@ -1260,6 +1299,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     let prompt = match input {
         Ok(prompt) => prompt,
         Err(failed) => {
+            servers.close().await;
             at.give(*failed);
             started.send_replace(Some(Started::Nothing));
             return;
@@ -1273,10 +1313,20 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         Ok(served) => {
             let addresses = served.iter().map(|serving| serving.address().clone());
             launch.mcp_servers.extend(addresses);
-            let session = open_unless(&*runtime, launch, ended.clone()).await;
-            session.map(|session| (session, served))
+            match open_unless(&*runtime, launch, ended.clone()).await {
+                Ok(session) => Ok((session, served)),
+                Err(error) => {
+                    for serving in served {
+                        serving.close().await;
+                    }
+                    Err(error)
+                }
+            }
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            servers.close().await;
+            Err(error)
+        }
     };
     let (
         Session {
@@ -1302,6 +1352,8 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
             return;
         }
     };
+    let session_tools_digest = of_session(served.iter().map(Serving::digest));
+    let opened_servers = OpenedServers::new(served);
     let session = control.session_ref();
     at.shared
         .workspaces
@@ -1320,18 +1372,24 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         memory: MemoryEvidence::default(),
         document: None,
     }));
-    started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
+    started.send_replace(Some(Started::Open(
+        control.clone(),
+        turn.clone(),
+        opened_servers.clone(),
+    )));
     // The session opened too late. The agent must not begin, because that costs money.
     if *ended.borrow() {
+        opened_servers.close_all().await;
         return;
     }
     // Before the agent reads the tools: later nobody knows what the session began with.
-    if let Some(tools) = of_session(served.iter().map(Serving::digest)) {
+    if let Some(tools) = session_tools_digest {
         let session = control.session_ref();
         let journal = &at.shared.journal;
         while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
             at.shared.again(error).await;
             if *ended.borrow() {
+                opened_servers.close_all().await;
                 return;
             }
         }
@@ -1340,6 +1398,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
+        opened_servers.close_all().await;
         return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
     at.spawn(steer_in_order(
@@ -1359,6 +1418,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         if output > MOST_OUTPUT_BYTES {
             let reason =
                 format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
+            opened_servers.close_all().await;
             return end_turn(&at, &*control, &turn, fail(reason, false)).await;
         }
         match &event {
@@ -1405,9 +1465,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
             break end;
         }
     };
-    for serving in served {
-        serving.close().await;
-    }
+    opened_servers.close_all().await;
     let has_answered = matches!(end, Some(TurnEnd::Completed));
     if let (Some(TurnEnd::Completed), Some(submit)) = (&end, &servers.submit) {
         let document = submit.result();
@@ -1500,12 +1558,13 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
         // Whoever drops a start gets no proof, so this waits for it.
         let started = started.wait_for(Option::is_some).await;
         match started.ok().and_then(|started| started.clone()) {
-            Some(Started::Open(control, _)) => {
+            Some(Started::Open(control, _, servers)) => {
                 if let Err(error) = control.close().await {
                     at.shared.workspaces.expect_release(&at.attempt, false);
                     at.shared.again(error).await;
                     return at.give(Input::StopFailed.into());
                 }
+                servers.close_all().await;
             }
             Some(Started::Nothing) => {}
             Some(Started::Unproven(error)) => return at.stuck(Stuck::StartNotProven(error)),
