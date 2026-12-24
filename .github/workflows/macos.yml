@@ -25,4 +25,4 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --all-targets --locked -- -D warnings
-      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked
+      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
