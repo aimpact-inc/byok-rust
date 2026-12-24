@@ -85,7 +85,7 @@ impl Rules {
             settings["exclude_slash_tmp"] = true.into();
             present["sandboxPolicy"] = sandbox(&"workspace-write".into(), &settings)?;
         }
-        if cfg!(windows) && config["windows"]["sandbox"].is_null() {
+        if cfg!(windows) && !has_windows_sandbox(&config) {
             // Without one Codex would ask before every command. This one needs no administrator, but
             // it does not keep a command from the network.
             args.extend(["-c", "windows.sandbox=\"unelevated\""]);
@@ -95,6 +95,17 @@ impl Rules {
             present: Some(present),
         })
     }
+}
+
+/// Whether the user has chosen one. Codex still reads the features that were there before the setting.
+fn has_windows_sandbox(config: &Value) -> bool {
+    let mut old = [
+        "elevated_windows_sandbox",
+        "experimental_windows_sandbox",
+        "enable_experimental_windows_sandbox",
+    ]
+    .iter();
+    !config["windows"]["sandbox"].is_null() || old.any(|name| config["features"][*name] == true)
 }
 
 /// The sandbox of the configuration, in the words of the protocol.
@@ -166,4 +177,27 @@ pub(super) async fn ask(mut command: Command, method: &str, params: Value) -> io
 
 fn silent(method: &str) -> io::Error {
     io::Error::other(format!("it did not answer {method}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_sandbox_can_be_chosen_in_the_old_way() {
+        for (config, expected) in [
+            (json!({"windows": null, "features": {}}), false),
+            (json!({"windows": {"sandbox": "elevated"}}), true),
+            (
+                json!({"features": {"elevated_windows_sandbox": true}}),
+                true,
+            ),
+            (
+                json!({"features": {"elevated_windows_sandbox": false}}),
+                false,
+            ),
+        ] {
+            assert_eq!(has_windows_sandbox(&config), expected, "{config}");
+        }
+    }
 }

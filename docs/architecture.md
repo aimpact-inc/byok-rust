@@ -42,7 +42,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 - Codex 沿用用户的全部设置。用户没有选沙箱时（`sandbox_mode` 和 `default_permissions` 都没有写），worker 加上 `workspace-write`，并且不含 `/tmp`。为了知道用户选了什么，每个会话开始前多问一次 `config/read`；恢复会话时用 `thread/settings/update` 把这些规则再报一次，因为 Codex 会沿用会话开始时的。
   worker 在参数里把工作目录标成 `untrusted`。不标的话，Codex 只要能写这个目录，就会往用户的 `config.toml` 里写上信任它，然后读里面的 `.codex`。
-  Windows 上 Codex 默认没有沙箱，每条命令都要问，也就全部被拒绝。所以用户没有选过 `windows.sandbox` 时，worker 选不要管理员权限的 `unelevated`。它挡得住写别处，挡不住命令联网（Codex 0.179.0 实测）。
+  Windows 上 Codex 默认没有沙箱，每条命令都要问，也就全部被拒绝。所以用户没有选过 `windows.sandbox`，也没有打开更早的那三个 `features` 时，worker 选不要管理员权限的 `unelevated`。它挡得住写别处，挡不住命令联网（Codex 0.179.0 实测）。
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
