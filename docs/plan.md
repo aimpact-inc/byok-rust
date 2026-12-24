@@ -146,6 +146,7 @@ Salesko 的设备端和协调端一起切到 v9。协调端在 Postgres 所在�
 | M4-8 | `byok-worker` | 内置 Pi 打开网页：给一个网址，读到正文 | `ToolGate` 拒绝的调用没有发出请求；本机和内网的地址被拒绝，重定向过去也一样；太长的正文截断，并告诉模型 |
 | M4-10 | `byok-worker`、`byok-device` | Codex 和 Claude Code 的“3/5”进度 | 两个 agent 清单里的数目都到 Host |
 | M4-11 | `byok-device` | 网关连接远端的 MCP server（`streamable-http`）：不用登录、填 key、浏览器登录三种 | 三种各连一个，任务能调用它的工具；允许名单上的工具直接跑，不在上面的先问用户，见 [ADR-0013](adr/0013-plugin-package.md)；server 的地址变了，名单上原来的项不再算数；key 和登录只在密钥库里；断开以后，正在跑的调用结束，之后的被拒绝；server 中途改了工具，开着的会话看到的列表不变 |
+| M4-13 | `byok-device`、`byok-worker`、`byok-platform` | 每个 runtime 多账号：隔离的 CLI 配置目录、登录管理与按账号读额度，见 [ADR-0012](adr/0012-placement-of-remaining-features.md) | Claude Code 和 Codex 各登录受管账号加系统默认账号，凭据互不可见、SDK 不复制 token；删号时清目录与对应 macOS 钥匙串项；`conn.hello` 报 `accounts`；`offer` 带 `account` 按该账号运行，未知或已删账号在认领前用固定代码拒绝、不回退到默认账号；支持按账号读取额度 |
 
 M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。它们互不依赖。M4-1 还要等 pi-runtime 和 TS 仓的协议包先改。
 
@@ -166,21 +167,20 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 
 ## M5 带回 TS 版
 
-在 TS 仓里做，每项一个 PR，行为不变。做法和理由见 [ADR-0007](adr/0007-carry-results-back.md)。
+在 TS 仓里做，按 [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 的顺序推进。做法和理由见 [ADR-0007](adr/0007-carry-results-back.md)。
 
-| 工作包 | 内容 | 完成标准 |
+| 阶段 | 内容 | 完成标准 |
 | --- | --- | --- |
-| M5-1 | `byok-kernel` 导出状态规则的数据文件，TS 仓整份引用 | 改动内核的任意一条转移，TS 仓的检查会失败 |
-| M5-2 | TS 版只留一处状态规则，三份 `task-attempts` 改成只比较版本 | 数据文件全部通过；三个 store 里没有状态判断 |
-| M5-3 | 受理和终态改成一次提交 | 在每个写入点中断，都不留下半成品 |
-| M5-4 | Host 账本按行存储 | 历史增长到 10 倍，一次命令读写的行数不变 |
-| M5-5 | 设备端改成显式状态机 | `daemon/` 里没有 `this['…']`；合约检查的场景全部通过 |
-| M5-6 | 产品功能移出协议包和设备端，连接器改用注册表 | 加一个连接器不改数据库结构；AiphaBee 和 Salesko 能升级 |
-| M5-7 | 在 TS 原仓库里按 Rust 版重新整理包：边界、名字、职责和依赖方向都对齐。新旧对照和做法见 [TS 版的包怎样对齐 Rust 版](module-map.md) | TS 仓引用同一份 `architecture.toml`，违反方向的依赖让 CI 失败；行为测试除 import 路径外不改；旧包全部删除，没有转发；AiphaBee 和 Salesko 用对照表和脚本改完 import 就能升级 |
+| 阶段 0：先删 | 删掉没有下游在用、Rust 版也不做的代码和重复的内存 store 副本（按需查找工具、Host 下发技能包、Host 发起的记忆修改、Host 下发加密 provider key、内存版 store 副本、升级应用与回滚）；数据库表、已发布迁移和 wire v9 类型与 golden 暂留 | 仅删除代码，现有下游编译与行为不受影响；产品源码净减少 |
+| 阶段 A：立检查 | 接入对齐检查进 CI：按本仓 `architecture.toml` 检查包依赖方向；用本仓导出的 `attempt.json`、`run.json`、`device.json` 核对 SQLite 和 Postgres；用共享 Bot 规则用例核对 `bot-collaboration`；用本仓 `api.tsv` 对照公开 API；打包后的产物跑通两个下游示例 | 改动本仓内核转移、Bot 规则或引入违反方向的依赖，TS 仓 CI 失败 |
+| 阶段 B：修缺陷 | 随阶段 0 和阶段 A 并行在 `main` 上修复对照中发现的缺陷与行为对齐项（重试标记、401 解绑、无响应收敛、加密 v2、无人值守开关等） | 对应回归测试通过，行为与本仓一致 |
+| 阶段 C：切断跨层 import | 按 `architecture.toml` 的方向切断旧包之间的反向依赖：统一基础标识与错误归属，store 不再 import wire 或 Host，runtime 合约独立，分离 device/worker/platform，bot-collaboration 不再依赖 device | 不改行为、数据库、wire 和公开名字；依赖方向基线清零 |
+| 阶段 D：收拢规则和存储 | AiphaBee 切到 Rust 版后启动：TS 版只留一处状态规则、受理和终态一次提交、Host 账本按行存储、设备端显式状态机，并把盯盘规则与状态整个移进 `watch-worker` 插件 | 规则数据文件全量通过无已知差异；历史增长到 10 倍读写行数不变；`daemon/` 里没有 `this['…']`；核心包不再认识盯盘 |
+| 阶段 E：换包与对齐公开 API | 对齐到冻结的 `api.tsv` 标签（[#270](https://github.com/aimpact-inc/byok-rust/issues/270)），在**一条集成分支**上按 [TS 版的包怎样对齐 Rust 版](module-map.md) 完成全部 10 个包的搬迁、移出产品目录和公开 API 对齐，**一次性合进 `main`** 作为一次破坏性版本发布 | 违反方向的依赖让 CI 失败；行为测试除 import 与接口形状调整外全部通过；旧包全部删除，没有转发；公开名字与对照表一致；打包示例通过 |
 
-依赖：M5-1 → M5-2 → M5-3，M5-4 到 M5-6 可以并行。M5-7 放在最后，等前面几项把规则各自收拢再搬代码，每个包一个 PR。M5-6 和 M5-7 都会改公开接口，合在一次 MINOR 发布里，下游只改一次。
+依赖：先删（阶段 0）→ 立检查（阶段 A）→ 切断 import（阶段 C）→ 收拢规则与存储（阶段 D，等 AiphaBee 跑在 Rust 上，期间 `main` 随时可发补丁）→ 集成分支一次性换包与对齐 API（阶段 E）。阶段 B 可与阶段 0、A 并行。
 
-完成标准：两个版本跑同一份数据文件，结果一致；TS 版的产品源码净减少。
+完成标准：两个版本跑同一份状态与 Bot 规则数据文件，结果一致；TS 版依赖方向基线清零，公开 API 与冻结的 `api.tsv` 对齐，产品源码净减少。
 
 ## 什么时候停
 
@@ -191,7 +191,7 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 - 任一下游切换后还得自己留一份执行逻辑。
 - TS 仓换到 wire v10，而 Rust 版还没过 M2。
 
-停下之后，已经验证的状态规则仍可以按 M5-1 到 M5-3 带回 TS 版，M1 的 `byok-platform` 仍可以给 TS 设备端当 helper 用。
+停下之后，已经验证的状态规则仍可以按 M5 的阶段 A 和阶段 D 带回 TS 版，M1 的 `byok-platform` 仍可以给 TS 设备端当 helper 用。
 
 ## owner 已定的事
 
@@ -206,4 +206,4 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 2026-12-24 定下：
 
 - **两个版本都长期维护**，用户自己选。架构、公开 API 和 ADR 尽量对齐，以 Rust 版为准，见 [ADR-0007](adr/0007-carry-results-back.md) 第 7 条。
-- **Salesko 的协调端换成 Rust 版。** 放在哪里运行还没定：它现在是 Worker，经 Hyperdrive 连 Postgres，而 `PostgresStore` 要用 `LISTEN` 和会话设置，不能经过这种按事务分配会话的代理（[ADR-0010](adr/0010-postgres-store.md)）。它现在的 0.22.0 说 wire v1，所以两端要一起切换，用新的数据库，设备重新配对。
+- **Salesko 的协调端换成 Rust 版。** 当时放在哪里运行还没定：它现在是 Worker，经 Hyperdrive 连 Postgres，而 `PostgresStore` 要用 `LISTEN` 和会话设置，不能经过这种按事务分配会话的代理（[ADR-0010](adr/0010-postgres-store.md)）。它现在的 0.22.0 说 wire v1，所以两端要一起切换，用新的数据库，设备重新配对。随后已完成本机验证并定案：原生 Host 与 Postgres 同区运行、Worker 只转发，见 [ADR-0014](adr/0014-salesko-native-host.md)。
