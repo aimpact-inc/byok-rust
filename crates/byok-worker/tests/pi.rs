@@ -246,6 +246,62 @@ fn text(events: &[Event]) -> String {
     texts.collect()
 }
 
+fn push_wire_tool_events(
+    wire_events: &mut Vec<byok_wire::v9::event::AgentEvent>,
+    events: &[Event],
+) {
+    use byok_wire::v9::common::ToolCallId;
+    use byok_wire::v9::event::{AgentEvent, ToolValue};
+    use byok_wire::v9::json::Json;
+
+    let mut names = std::collections::HashMap::<String, String>::new();
+    for event in events {
+        match event {
+            Event::ToolStarted { call, name, input } => {
+                names.insert(call.clone(), name.clone());
+                let input = input.as_ref().and_then(|value| match value {
+                    ToolText::Whole(raw) => Json::parse(raw)
+                        .ok()
+                        .and_then(|parsed| ToolValue::new(parsed).ok()),
+                    ToolText::Cut { .. } => None,
+                });
+                wire_events.push(AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: name.clone(),
+                    mcp: None,
+                    input,
+                    tool_call_id: ToolCallId::new(call.clone()).ok(),
+                    spill: None,
+                });
+            }
+            Event::ToolEnded {
+                call,
+                failed,
+                output,
+            } => {
+                let tool = names.remove(call).unwrap_or_default();
+                let output = output.as_ref().and_then(|value| match value {
+                    ToolText::Whole(raw) => {
+                        let json = Json::parse(raw).unwrap_or_else(|_| Json::String(raw.clone()));
+                        ToolValue::new(json).ok()
+                    }
+                    ToolText::Cut { .. } => None,
+                });
+                wire_events.push(AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool,
+                    mcp: None,
+                    output,
+                    tool_call_id: ToolCallId::new(call.clone()).ok(),
+                    is_error: Some(*failed),
+                    spill: None,
+                });
+            }
+            Event::Text { .. } | Event::Usage { .. } | Event::TurnEnded(_) => {}
+        }
+    }
+}
+
 /// An MCP server whose tools write a line into a file whenever they run. It lists them in another
 /// order every time, and `look` answers only when it runs twice at the same time. It also is a model
 /// that first wants two calls at once.
@@ -580,7 +636,16 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(
             names,
-            ["bash", "edit", ASK, LOOK, "read", "web_fetch", "write"]
+            [
+                "bash",
+                "edit",
+                ASK,
+                LOOK,
+                "read",
+                "todo",
+                "web_fetch",
+                "write"
+            ]
         );
     }
     let bodies = rig.bodies();
@@ -1152,6 +1217,11 @@ mod with_a_fake {
                 "there is no such tool",
             ),
             ("read", json!({"path": "note"}), "as it was"),
+            (
+                "todo",
+                json!({"action": "create", "subject": "Plan review"}),
+                "Created #1: Plan review (pending)",
+            ),
             (ASK, json!({"text": "hello"}), "seen"),
         ] {
             let told = allow(&mut session, &questions, tool, arguments).await;
@@ -1166,7 +1236,113 @@ mod with_a_fake {
         let tools = tools.next().unwrap();
         let names = tools["tools"].as_array().unwrap().iter();
         let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read", "web_fetch", ASK, LOOK]);
+        assert_eq!(names, ["read", "web_fetch", "todo", ASK, LOOK]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn todo_passes_the_gate_isolates_state_and_emits_progress() {
+        use byok_wire::v9::event::{AgentEvent, TodoProgress, todo_progress};
+
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (launch_cfg, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch_cfg).await.unwrap();
+
+        let batch_create = json!({
+            "action": "create",
+            "tasks": [
+                {"subject": "Step 1"},
+                {"subject": "Step 2"},
+                {"subject": "Step 3"},
+                {"subject": "Step 4"},
+                {"subject": "Step 5"}
+            ]
+        });
+
+        // 1. ToolGate refusal must NOT mutate session todo state.
+        session
+            .control
+            .prompt(format!("use todo {batch_create}").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "todo");
+        answer
+            .send(Verdict::Deny {
+                reason: "nobody may edit todos".into(),
+            })
+            .unwrap();
+        let (denied_events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&denied_events), "nobody may edit todos");
+        assert!(
+            denied_events
+                .iter()
+                .any(|event| matches!(event, Event::ToolEnded { failed: true, .. }))
+        );
+
+        let listed = allow(&mut session, &questions, "todo", json!({"action": "list"})).await;
+        assert_eq!(listed, "No tasks");
+
+        // Helper collecting wire AgentEvents across turns to fold via byok-wire::todo_progress.
+        let mut wire_events: Vec<AgentEvent> = Vec::new();
+        let allow_and_record =
+            async |session: &mut Session, wire_events: &mut Vec<AgentEvent>, arguments: Value| {
+                session
+                    .control
+                    .prompt(format!("use todo {arguments}").into())
+                    .await
+                    .unwrap();
+                let (call, answer) = question(&questions).await;
+                assert_eq!(call.name, "todo");
+                answer.send(Verdict::Allow).unwrap();
+                let (events, end) = turn(&mut session.events).await;
+                assert_eq!(end, TurnEnd::Completed);
+                push_wire_tool_events(wire_events, &events);
+                text(&events)
+            };
+
+        // 2. Create 5 tasks, complete 3, start 1 -> folds to 3/5.
+        allow_and_record(&mut session, &mut wire_events, batch_create).await;
+        for id in [1_u64, 2, 3] {
+            allow_and_record(
+                &mut session,
+                &mut wire_events,
+                json!({"action": "update", "id": id, "status": "completed"}),
+            )
+            .await;
+        }
+        allow_and_record(
+            &mut session,
+            &mut wire_events,
+            json!({"action": "update", "id": 4, "status": "in_progress"}),
+        )
+        .await;
+        assert_eq!(
+            todo_progress(&wire_events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // 3. Invalid call fails closed and does NOT overwrite the 3/5 progress snapshot.
+        let err_text = allow_and_record(
+            &mut session,
+            &mut wire_events,
+            json!({"action": "update", "id": 1, "status": "pending"}),
+        )
+        .await;
+        assert!(err_text.contains("illegal transition"), "{err_text}");
+        assert_eq!(
+            todo_progress(&wire_events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // 4. Clearing empties the task list and resets progress to None.
+        let cleared =
+            allow_and_record(&mut session, &mut wire_events, json!({"action": "clear"})).await;
+        assert_eq!(cleared, "Cleared 5 tasks");
+        assert_eq!(todo_progress(&wire_events), None);
+
+        session.control.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1400,9 +1576,21 @@ mod with_a_fake {
         let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
         assert_eq!(
             names,
-            ["read", "bash", "edit", "write", "web_fetch", ASK, LOOK]
+            [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "web_fetch",
+                "todo",
+                ASK,
+                LOOK
+            ]
         );
-        assert_eq!(parallel, [true, false, false, false, true, false, true]);
+        assert_eq!(
+            parallel,
+            [true, false, false, false, true, false, false, true]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1920,6 +2108,80 @@ async fn delivers_pinned_skills_to_pi_without_touching_home() {
         matches!(&refused, OpenError::NotResumable(reason) if reason.contains("other skills")),
         "{refused:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn real_pi_todo_tool_passes_gate_and_emits_wire_progress() {
+    use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+    let rig = Rig::new();
+    let (gate, questions) = gate();
+    let mut launch = rig.launch();
+    launch.tool_gate = Some(gate);
+    let mut session = rig.open(launch).await.unwrap();
+
+    let batch_create = json!({
+        "action": "create",
+        "tasks": [
+            {"subject": "Step 1"},
+            {"subject": "Step 2"},
+            {"subject": "Step 3"},
+            {"subject": "Step 4"},
+            {"subject": "Step 5"}
+        ]
+    });
+
+    // Gate denial leaves todo state empty.
+    session
+        .control
+        .prompt(format!("[[use todo {batch_create}]]").into())
+        .await
+        .unwrap();
+    let (call, answer) = question(&questions).await;
+    assert_eq!(call.name, "todo");
+    answer
+        .send(Verdict::Deny {
+            reason: "todo denied".into(),
+        })
+        .unwrap();
+    let (denied_events, end) = turn(&mut session.events).await;
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(text(&denied_events).contains("todo denied"));
+
+    let mut wire_events = Vec::new();
+    for args in [
+        json!({"action": "list"}),
+        batch_create,
+        json!({"action": "update", "id": 1, "status": "completed"}),
+        json!({"action": "update", "id": 2, "status": "completed"}),
+        json!({"action": "update", "id": 3, "status": "completed"}),
+        json!({"action": "update", "id": 4, "status": "in_progress"}),
+    ] {
+        session
+            .control
+            .prompt(format!("[[use todo {args}]]").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "todo");
+        answer.send(Verdict::Allow).unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        if args["action"] == "list" {
+            assert!(text(&events).contains("No tasks"), "{}", text(&events));
+        }
+        push_wire_tool_events(&mut wire_events, &events);
+    }
+    assert_eq!(
+        todo_progress(&wire_events),
+        Some(TodoProgress { done: 3, total: 5 })
+    );
+    // Provider requests never include host-private `details`.
+    for body in rig.bodies() {
+        assert!(!body.to_string().contains("externalToolResult"), "{body}");
+    }
+    session.control.close().await.unwrap();
 }
 
 #[test]

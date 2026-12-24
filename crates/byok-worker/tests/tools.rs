@@ -727,6 +727,49 @@ async fn closing_ends_every_command_and_refuses_the_next_call() {
     scene.tools.close(stage::LONG).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn todo_keeps_isolated_session_state_and_returns_details() {
+    let first = scene();
+    let second = scene();
+
+    let created = first
+        .call(
+            "todo",
+            json!({
+                "action": "create",
+                "tasks": [
+                    { "subject": "One" },
+                    { "subject": "Two" },
+                    { "subject": "Three" }
+                ]
+            }),
+        )
+        .await;
+    assert!(!created.failed, "{}", created.text);
+    let details = created.details.as_ref().unwrap();
+    assert_eq!(details["tasks"].as_array().unwrap().len(), 3);
+
+    // Second session has an independent todo store.
+    assert_eq!(
+        second.ok("todo", json!({ "action": "list" })).await,
+        "No tasks"
+    );
+
+    // Malformed call fails closed without mutating state.
+    let bad = first
+        .call(
+            "todo",
+            json!({ "action": "update", "id": 1, "status": "bogus" }),
+        )
+        .await;
+    assert!(bad.failed && bad.details.is_none(), "{bad:?}");
+    let listed = first.ok("todo", json!({ "action": "list" })).await;
+    assert!(listed.contains("[pending] #1 One"), "{listed}");
+
+    first.tools.close(stage::LONG).await.unwrap();
+    second.tools.close(stage::LONG).await.unwrap();
+}
+
 #[test]
 fn actor() {
     tool_stage::enter();

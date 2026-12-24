@@ -49,7 +49,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
 
-- 内置 Pi 只留 `read` 和 `web_fetch`。
+- 内置 Pi 只留 `read`、`web_fetch` 和 `todo`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
@@ -158,7 +158,7 @@ sequenceDiagram
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
 - 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
 - claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
-- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；两者与未来内置 Pi 的 `todo` 共用 `byok_wire::v9::event::todo_progress` 折叠成 `{ done, total }`。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；内置 Pi 的 `todo` 工具把每次成功调用的完整任务列表放进 `details.tasks`，经 `pi/session.rs` 投影为 `output.result.details.tasks`；三者共用 `byok_wire::v9::event::todo_progress` 折叠成 `{ done, total }`。
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
@@ -271,9 +271,9 @@ sequenceDiagram
 
 ## 内置 agent 的工具
 
-内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write` 和 `web_fetch`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。
+内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。
 
-只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`todo` 改写本会话状态所以非并行，但在只读模式（`Launch::read_only`）下仍予放行。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** 四个工具有用户的全部权限，和 Codex、Claude Code 一样。相对路径从工作目录算起，绝对路径、`~`、`..` 和符号链接都能用。
 
