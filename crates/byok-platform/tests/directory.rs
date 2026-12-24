@@ -81,6 +81,22 @@ fn with_link(base: &Path) -> (Directory, std::path::PathBuf) {
 }
 
 #[test]
+fn the_names_are_those_of_the_open_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (dir, _) = with_link(&base);
+    dir.create_dir_all(Path::new(".sub/deep")).unwrap();
+    fs::rename(base.join("root"), base.join("moved")).unwrap();
+    fs::create_dir_all(base.join("root/another")).unwrap();
+    // The second list begins at the start again.
+    for _ in 0..2 {
+        let mut names = dir.names().unwrap();
+        names.sort();
+        assert_eq!(names, [".sub", "link"]);
+    }
+}
+
+#[test]
 fn a_directory_that_is_reached_through_a_link_can_be_followed_once() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

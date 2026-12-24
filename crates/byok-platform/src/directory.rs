@@ -103,6 +103,8 @@ enum Open {
     New,
     NewShared,
     #[cfg(windows)]
+    List,
+    #[cfg(windows)]
     Lock,
     #[cfg(windows)]
     Rename,
@@ -219,6 +221,12 @@ impl Directory {
             return Err(invalid());
         }
         Ok(file)
+    }
+
+    /// What is in it, in no order. The names are those of the open directory, whatever its path leads
+    /// to by now.
+    pub fn names(&self) -> io::Result<Vec<OsString>> {
+        sys::names(&self.0)
     }
 
     pub fn kind(&self, path: &Path) -> io::Result<Kind> {
