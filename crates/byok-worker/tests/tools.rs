@@ -359,7 +359,7 @@ async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_a
     let write = with_path("write", alias.to_str().unwrap());
     let text = scene.failed("write", write).await;
     assert!(
-        text.ends_with("Use a path relative to the working folder."),
+        text.ends_with("Use a path relative to that folder."),
         "{text}"
     );
     assert!(!alias.exists());

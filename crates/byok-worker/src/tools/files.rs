@@ -54,9 +54,6 @@ pub(super) enum Failure {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Denial {
     Outside,
-    /// The path leads inside, but does not begin like a root: in another letter case, with a short
-    /// name, or through a link.
-    OtherName,
     ReadOnly,
     Link,
 }
@@ -90,7 +87,7 @@ impl Failure {
             }
             Self::Denied(By::Task, denial) => {
                 let (reason, words) = match denial {
-                    Denial::Outside | Denial::OtherName => {
+                    Denial::Outside => {
                         ("outside_scope", "path is outside the authorized file scope")
                     }
                     Denial::ReadOnly => ("read_only", "the matched root is read-only"),
@@ -98,18 +95,18 @@ impl Failure {
                 };
                 format!("file_scope_denied: {words} ({reason}) for {tool} {given:?}")
             }
-            Self::Denied(By::User, Denial::OtherName) => format!(
-                "{given} is in the working folder, but the path does not begin with the name of that \
-                 folder. Use a path relative to the working folder."
-            ),
             Self::Denied(By::User, denial) => {
-                let link = match denial {
-                    Denial::Outside | Denial::OtherName | Denial::ReadOnly => String::new(),
+                // The path can lead inside, with a short name or in another letter case. To find that
+                // out would mean to look at a path that the agent chose.
+                let more = match denial {
+                    Denial::Outside | Denial::ReadOnly => {
+                        ". Use a path relative to that folder".to_owned()
+                    }
                     Denial::Link => format!(", and a link in {given} can lead there"),
                 };
                 format!(
                     "The user of this device does not let agents write outside the working folder \
-                     without asking{link}."
+                     without asking{more}."
                 )
             }
             Self::Changed => format!(
@@ -315,20 +312,6 @@ impl Files {
 }
 
 impl Limit {
-    /// Why a path that begins with no root is refused.
-    fn outside(&self, path: &Path) -> Denial {
-        let is_root = |at: &Path| {
-            let id = Directory::follow(at).and_then(|directory| directory.id());
-            let mut roots = self.roots.iter().map(|root| root.directory.id());
-            id.is_ok_and(|id| roots.any(|root| root.is_ok_and(|root| root == id)))
-        };
-        if self.by == By::User && path.ancestors().any(is_root) {
-            Denial::OtherName
-        } else {
-            Denial::Outside
-        }
-    }
-
     /// The deepest root above the path decides.
     fn target(&self, path: &Path, write: bool) -> Result<Target, Failure> {
         let by = self.by;
@@ -341,7 +324,7 @@ impl Limit {
         });
         let (root, below) = found
             .min_by_key(|(_, below)| below.components().count())
-            .ok_or_else(|| Failure::Denied(by, self.outside(path)))?;
+            .ok_or(Failure::Denied(by, Denial::Outside))?;
         let mut target = Target {
             by,
             directory: root.directory.open_dir(Path::new(""))?,
