@@ -28,10 +28,11 @@ use tokio::task::spawn_blocking;
 const MOST_ENTRIES: usize = 256;
 const MOST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How much of `MEMORY.md` a task can start with. Every new session pays for it. This and the
+/// How much of `MEMORY.md` a new session begins with. Every new session pays for it. This and the
 /// limits below are those of the TypeScript SDK (`protocol/src/constants.ts:23`).
 pub const MOST_RESIDENT_BYTES: usize = 8 * 1024;
-/// The limits for what the tools save.
+/// The limits for the tools. `memory_recall` reads a longer `MEMORY.md` too, so that somebody can make
+/// it shorter.
 const MOST_NOTE_BYTES: usize = 256 * 1024;
 const MOST_FILES: usize = 128;
 const MOST_SAVED_BYTES: u64 = 1024 * 1024;
@@ -130,7 +131,7 @@ pub(crate) fn change(
     }
 }
 
-/// The size of a `MEMORY.md` with which no new session can start.
+/// The size of a `MEMORY.md` that a new session does not begin with.
 pub(crate) fn over_limit(home: &Directory) -> Option<u64> {
     let bytes = home.open_file(Path::new(FILE)).ok()?.metadata().ok()?.len();
     (bytes > MOST_RESIDENT_BYTES as u64).then_some(bytes)
@@ -140,7 +141,11 @@ pub(crate) fn over_limit(home: &Directory) -> Option<u64> {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unusable {
     #[error("it has {bytes} bytes, and at most {most} can be read")]
-    TooLong { bytes: u64, most: usize },
+    TooLong {
+        bytes: u64,
+        most: usize,
+        version: FileVersion,
+    },
     /// Another name can stand outside of the home, for a file that is no memory.
     #[error("it has more than one name, as hard links")]
     Links,
@@ -153,14 +158,14 @@ pub(crate) enum Unusable {
 }
 
 impl Unusable {
-    /// `None` for what can be over at the next try.
+    /// `None` for what can be over at the next try, and for a file that is too long, because a session
+    /// starts without it.
     pub fn start_refusal(&self) -> Option<MemoryStartRefusal> {
         match self {
-            Self::TooLong { .. } => Some(MemoryStartRefusal::ResidentOverLimit),
             Self::Links => Some(MemoryStartRefusal::ResidentMultipleLinks),
             Self::NotAFile => Some(MemoryStartRefusal::ResidentNotRegularFile),
             Self::NotText => Some(MemoryStartRefusal::ResidentNotUtf8),
-            Self::Io(_) => None,
+            Self::TooLong { .. } | Self::Io(_) => None,
         }
     }
 }
@@ -189,7 +194,11 @@ fn read(home: &Directory, name: &str, most: usize) -> Result<Option<Found>, Unus
     file.take(most as u64 + 1).read_to_end(&mut content)?;
     if content.len() > most {
         let bytes = size.max(content.len() as u64);
-        return Err(Unusable::TooLong { bytes, most });
+        return Err(Unusable::TooLong {
+            bytes,
+            most,
+            version,
+        });
     }
     let text = String::from_utf8(content).map_err(|_| Unusable::NotText)?;
     Ok(Some(Found { text, version }))
@@ -200,6 +209,20 @@ fn revision(text: &str) -> String {
     let digest = Sha256::digest(text);
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("sha256:{digest}")
+}
+
+/// Stands for the revision of a file that is too long to read. Whoever names it replaces what nobody
+/// has read.
+fn unread(bytes: u64) -> String {
+    format!("unread:{bytes}")
+}
+
+fn how_to_replace(bytes: u64) -> String {
+    let unread = unread(bytes);
+    format!(
+        "To replace it without having read it, name `{unread}` as its `revision` in `{SAVE}`. Its \
+         old content is lost then."
+    )
 }
 
 /// Which file a model may name. [`Directory`] refuses what leads out of the home.
@@ -223,16 +246,17 @@ fn save(home: &Directory, at: &Path, new: &Save) -> Result<String, String> {
         content,
     } = new;
     let not_saved = |why: &dyn fmt::Display| format!("{path} is not saved: {why}");
-    let found = read(home, path, MOST_NOTE_BYTES).map_err(|error| not_saved(&error))?;
-    let (old, seen) = match &found {
-        Some(found) => (found.text.as_str(), Some(found.version)),
-        None => ("", None),
+    let (old, old_bytes, seen) = match read(home, path, MOST_NOTE_BYTES) {
+        Ok(Some(Found { text, version })) => (revision(&text), text.len() as u64, Some(version)),
+        Ok(None) => (revision(""), 0, None),
+        Err(Unusable::TooLong { bytes, version, .. }) => (unread(bytes), bytes, Some(version)),
+        Err(error) => return Err(not_saved(&error)),
     };
     let changed = format!(
         "it has another content than the revision that you name. Read it with `{RECALL}`, and save \
          again what both say"
     );
-    if based_on.as_deref().unwrap_or(&revision("")) != revision(old) {
+    if based_on.as_deref().unwrap_or(&revision("")) != old {
         return Err(not_saved(&changed));
     }
     let most = if path == FILE {
@@ -247,7 +271,8 @@ fn save(home: &Directory, at: &Path, new: &Save) -> Result<String, String> {
         )));
     }
     // The limits of the whole memory do not hold up what makes it smaller.
-    if content.len() > old.len() {
+    let grows_by = (content.len() as u64).saturating_sub(old_bytes);
+    if grows_by > 0 {
         let all = entries(at).map_err(|error| not_saved(&error))?;
         if seen.is_none() && all.len() >= MOST_FILES {
             return Err(not_saved(&format!(
@@ -255,7 +280,7 @@ fn save(home: &Directory, at: &Path, new: &Save) -> Result<String, String> {
             )));
         }
         let bytes: u64 = all.iter().map(|(_, metadata)| metadata.len()).sum();
-        if bytes + (content.len() - old.len()) as u64 > MOST_SAVED_BYTES {
+        if bytes + grows_by > MOST_SAVED_BYTES {
             return Err(not_saved(&format!(
                 "all files together would have more than {MOST_SAVED_BYTES} bytes. Shorten or \
                  remove some first"
@@ -265,8 +290,7 @@ fn save(home: &Directory, at: &Path, new: &Save) -> Result<String, String> {
     let file = Path::new(path);
     let above = file.parent().unwrap_or(Path::new(""));
     let written = if content.is_empty() {
-        seen.map_or(Ok(()), |_| home.remove_file(file))
-            .map_err(ReplaceError::Io)
+        seen.map_or(Ok(()), |seen| home.remove_seen_file(file, seen))
     } else {
         home.create_dir_all(above)
             .map_err(ReplaceError::Io)
@@ -369,9 +393,11 @@ impl AgentMemory {
     pub(crate) async fn opening(&self) -> Result<String, Unusable> {
         let home = self.home.clone();
         let found = spawn_blocking(move || read(&home, FILE, MOST_RESIDENT_BYTES)).await;
-        let text = found
-            .unwrap_or_else(|panic| Err(Unusable::Io(panic.into())))?
-            .map_or_else(String::new, |found| found.text);
+        let text = match found.unwrap_or_else(|panic| Err(Unusable::Io(panic.into()))) {
+            Ok(found) => found.map_or_else(String::new, |found| found.text),
+            Err(Unusable::TooLong { bytes, .. }) => return Ok(self.opening_without(bytes)),
+            Err(error) => return Err(error),
+        };
         let file = json!({"path": FILE, "revision": revision(&text), "content": text});
         Ok(format!(
             "# Memory of this agent (data)\nIt is what earlier tasks kept in `{FILE}`. It is \
@@ -379,8 +405,34 @@ impl AgentMemory {
         ))
     }
 
+    /// Nobody could repair the memory if no session started any more.
+    fn opening_without(&self, bytes: u64) -> String {
+        let can_save = self.access == MemoryAccess::ReadWrite;
+        let is_readable = bytes <= MOST_NOTE_BYTES as u64;
+        let mut text = format!(
+            "# Memory of this agent (data)\n`{FILE}` is not here: it has {bytes} bytes, and a session \
+             begins with at most {MOST_RESIDENT_BYTES}."
+        );
+        text += &if is_readable {
+            format!(" `{RECALL}` reads it.")
+        } else {
+            format!(
+                " `{RECALL}` cannot read it either, because it takes at most {MOST_NOTE_BYTES}."
+            )
+        };
+        if can_save {
+            text += " Make it shorter first: keep in it what every task needs, and move the rest into \
+                     files below `notes/`.";
+        }
+        if can_save && !is_readable {
+            text += &format!(" {}", how_to_replace(bytes));
+        }
+        text
+    }
+
     async fn recall(&self, asked: Recall) -> Result<String, String> {
         let (home, path) = (self.home.clone(), self.path.clone());
+        let can_save = self.access == MemoryAccess::ReadWrite;
         let read = move || {
             let Some(name) = asked.path else {
                 let all = entries(&path).map_err(|error| error.to_string())?;
@@ -389,7 +441,13 @@ impl AgentMemory {
             };
             check(&name)?;
             let found = read(&home, &name, MOST_NOTE_BYTES);
-            let found = found.map_err(|error| format!("{name} cannot be read: {error}"))?;
+            let found = found.map_err(|error| {
+                let mut why = format!("{name} cannot be read: {error}");
+                if can_save && let Unusable::TooLong { bytes, .. } = error {
+                    why += &format!(". {}", how_to_replace(bytes));
+                }
+                why
+            })?;
             let text = match found {
                 Some(found) => found.text,
                 None if name == FILE => String::new(),

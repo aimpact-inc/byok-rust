@@ -539,8 +539,8 @@ impl Scene {
     fn offer(&self, prompt: &str, changes: Value) -> Offer {
         let mut offer = offer_payload("agent-1");
         if let Agent::Scripted { .. } = self.agent {
-            // It takes no tools, and knows its prompts by their whole text.
-            offer["agentMemory"] = json!("none");
+            // It takes no tools, so it runs without memory and gets its prompts as they are.
+            offer["agentMemory"] = json!("read-write-if-admitted");
         }
         for (name, value) in changes.as_object().unwrap() {
             offer[name] = value.clone();

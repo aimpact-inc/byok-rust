@@ -145,7 +145,8 @@ impl Admission for TaskAdmission {
             result,
             toolsets,
             message,
-            memory,
+            memory: _,
+            needs_memory,
         } = self.outbox.assignment(content).await?;
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
@@ -155,7 +156,7 @@ impl Admission for TaskAdmission {
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
         launch.images = images.is_some();
-        if tools.is_some() || result.is_some() || message.is_some() || memory.is_some() {
+        if tools.is_some() || result.is_some() || message.is_some() || needs_memory {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.
             launch.mcp_servers.push(McpServer {
