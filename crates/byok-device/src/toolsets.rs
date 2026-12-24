@@ -7,8 +7,9 @@
 use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
 use crate::executions::SendMessage;
 use crate::gateway::{
-    Grant, GrantHolder, Limits, Listed, Permission, StdioServer, StdioSpec, SubmitResult, Tools,
-    stdio_validate_name,
+    Grant, GrantHolder, Limits, Listed, Permission, RemoteApprover, RemoteMcpStore,
+    RemotePermission, RemoteServer, StdioServer, StdioSpec, SubmitResult, Tools,
+    validate_mcp_server_name,
 };
 use crate::home::Homes;
 use crate::http::{Ask, HttpError, Request};
@@ -88,6 +89,29 @@ impl fmt::Debug for StdioToolset {
     }
 }
 
+/// A remote `streamable-http` MCP server configured on this device for tasks that request its
+/// toolset id. Server URLs, KeyStore credentials, and ADR-0013 allowlist entries live in
+/// [`RemoteMcpStore`].
+#[derive(Clone)]
+pub struct RemoteToolset {
+    /// What an offer asks for in `requiredToolsets`, matching the server id registered in
+    /// [`RemoteMcpStore`].
+    pub id: ToolsetId,
+    /// Optional product approval callback invoked when a remote tool is not on the device
+    /// allowlist. When `None`, non-allowlisted tools fail closed.
+    pub approver: Option<Arc<dyn RemoteApprover>>,
+    /// Optional [`ToolGate`] enforced in addition to the ADR-0013 allowlist and approval gate.
+    pub gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl fmt::Debug for RemoteToolset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteToolset")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BadToolset {
     #[error("there are two toolsets with the id {0}, or too many")]
@@ -101,12 +125,19 @@ pub enum BadToolset {
     Path(String),
     #[error("{0} is not an absolute path")]
     Absolute(String),
+    #[error("remote MCP toolset error: {0}")]
+    Remote(String),
 }
 
 #[derive(Clone, Debug)]
 enum Entry {
     Host(Arc<Toolset>),
     Stdio(Arc<StdioToolset>),
+    Remote {
+        store: RemoteMcpStore,
+        toolset: Arc<RemoteToolset>,
+        expected_name: String,
+    },
 }
 
 /// The toolsets of this device.
@@ -194,7 +225,7 @@ impl Toolsets {
         let mut ids: Vec<ToolsetId> = self.ids.to_vec();
         for toolset in toolsets {
             let id = toolset.id.as_str().to_owned();
-            if stdio_validate_name(&toolset.server).is_err()
+            if validate_mcp_server_name(&toolset.server).is_err()
                 || !self.servers.insert(server_name(&toolset.server))
             {
                 return Err(BadToolset::Server(toolset.server));
@@ -222,6 +253,64 @@ impl Toolsets {
         Ok(self)
     }
 
+    /// Creates a toolset registry containing only remote `streamable-http` MCP servers backed by
+    /// `store`.
+    pub fn remote(store: RemoteMcpStore, toolsets: Vec<RemoteToolset>) -> Result<Self, BadToolset> {
+        let empty = Self {
+            assertions: None,
+            processes: None,
+            all: BTreeMap::new(),
+            servers: reserved_servers(),
+            ids: ConfiguredToolsets::new(Vec::new()).map_err(|_| BadToolset::Id(String::new()))?,
+        };
+        empty.with_remote(store, toolsets)
+    }
+
+    /// Adds remote `streamable-http` MCP servers backed by `store` to this toolset registry,
+    /// verifying that each server is registered in `store` and enforcing unique toolset IDs and
+    /// non-colliding server names across all configured toolsets.
+    pub fn with_remote(
+        mut self,
+        store: RemoteMcpStore,
+        toolsets: Vec<RemoteToolset>,
+    ) -> Result<Self, BadToolset> {
+        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
+        for toolset in toolsets {
+            let id = toolset.id.as_str().to_owned();
+            let record = store
+                .get_server(&id)
+                .map_err(|error| BadToolset::Remote(error.to_string()))?
+                .ok_or_else(|| {
+                    BadToolset::Remote(format!(
+                        "remote MCP server `{id}` is not registered in the store"
+                    ))
+                })?;
+            if validate_mcp_server_name(&record.name).is_err()
+                || !self.servers.insert(server_name(&record.name))
+            {
+                return Err(BadToolset::Server(record.name));
+            }
+            ids.push(toolset.id.clone());
+            if self
+                .all
+                .insert(
+                    id.clone(),
+                    Entry::Remote {
+                        store: store.clone(),
+                        toolset: Arc::new(toolset),
+                        expected_name: record.name,
+                    },
+                )
+                .is_some()
+            {
+                return Err(BadToolset::Id(id));
+            }
+        }
+        let last = self.all.keys().next_back().cloned().unwrap_or_default();
+        self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
+        Ok(self)
+    }
+
     pub(crate) fn has_host_toolsets(&self) -> bool {
         self.assertions.is_some()
     }
@@ -235,8 +324,22 @@ impl Toolsets {
     /// or spawning local stdio MCP servers.
     pub(crate) fn check(&self, ids: &[ToolsetId]) -> Result<(), Refusal> {
         for id in ids {
-            if !self.all.contains_key(id.as_str()) {
+            let Some(entry) = self.all.get(id.as_str()) else {
                 return Err(not_here(id.as_str()));
+            };
+            match entry {
+                Entry::Host(_) | Entry::Stdio(_) => {}
+                Entry::Remote { store, .. } => {
+                    let exists = store.has_server(id.as_str()).map_err(|error| Refusal {
+                        reason: error.to_string(),
+                        code: None,
+                        cause: None,
+                        retryable: error.is_retryable(),
+                    })?;
+                    if !exists {
+                        return Err(not_here(id.as_str()));
+                    }
+                }
             }
         }
         Ok(())
@@ -255,10 +358,18 @@ impl Toolsets {
         let ids: BTreeSet<_> = ids.iter().map(ToolsetId::as_str).collect();
         let mut requested_host = Vec::new();
         let mut requested_stdio = Vec::new();
+        let mut requested_remote = Vec::new();
         for id in ids {
             match self.all.get(id).ok_or_else(|| not_here(id))? {
                 Entry::Host(toolset) => requested_host.push(toolset.clone()),
                 Entry::Stdio(toolset) => requested_stdio.push(toolset.clone()),
+                Entry::Remote {
+                    store,
+                    toolset,
+                    expected_name,
+                } => {
+                    requested_remote.push((store.clone(), toolset.clone(), expected_name.clone()));
+                }
             }
         }
         let assertions = if requested_host.is_empty() {
@@ -332,9 +443,64 @@ impl Toolsets {
             }
         }
 
+        let mut remote_tools: Vec<Arc<RemoteTaskTools>> =
+            Vec::with_capacity(requested_remote.len());
+        for (store, toolset, expected_name) in requested_remote {
+            match store.connect(toolset.id.as_str(), Limits::default()).await {
+                Ok(server) => {
+                    if server.name() != expected_name {
+                        let actual_name = server.name().to_owned();
+                        server.close().await;
+                        for started in stdio_tools {
+                            started.close().await;
+                        }
+                        for connected in remote_tools {
+                            connected.close().await;
+                        }
+                        return Err(Refusal {
+                            reason: format!(
+                                "remote MCP server `{}` changed name from `{expected_name}` to `{actual_name}`",
+                                toolset.id.as_str()
+                            ),
+                            code: None,
+                            cause: None,
+                            retryable: false,
+                        });
+                    }
+                    let permission = RemotePermission::with_grant(
+                        store,
+                        server.clone(),
+                        toolset.approver.clone(),
+                        grant.clone(),
+                    );
+                    remote_tools.push(Arc::new(RemoteTaskTools {
+                        id: toolset.id.clone(),
+                        server,
+                        permission,
+                        gate: toolset.gate.clone(),
+                    }));
+                }
+                Err(error) => {
+                    for started in stdio_tools {
+                        started.close().await;
+                    }
+                    for connected in remote_tools {
+                        connected.close().await;
+                    }
+                    return Err(Refusal {
+                        reason: error.to_string(),
+                        code: None,
+                        cause: None,
+                        retryable: error.is_retryable(),
+                    });
+                }
+            }
+        }
+
         Ok(TaskTools {
             tools: host_tools,
             stdio: stdio_tools,
+            remote: remote_tools,
             right: TaskRight {
                 _grant: holder,
                 _assertions: assertions.map(|(_, task_assertions)| task_assertions),
@@ -358,14 +524,18 @@ pub(crate) fn not_here(id: &str) -> Refusal {
 pub struct TaskTools {
     pub tools: Vec<Arc<HostTools>>,
     pub stdio: Vec<Arc<StdioTaskTools>>,
+    pub remote: Vec<Arc<RemoteTaskTools>>,
     pub right: TaskRight,
 }
 
 impl TaskTools {
-    /// Terminates any local stdio MCP servers opened for this task and waits until every process in
-    /// their trees is proven ended.
+    /// Terminates any local stdio MCP servers and disconnects any remote MCP servers opened for
+    /// this task.
     pub async fn close(&self) {
         for server in &self.stdio {
+            server.close().await;
+        }
+        for server in &self.remote {
             server.close().await;
         }
     }
@@ -428,6 +598,73 @@ impl Permission for StdioTaskTools {
         } else {
             Ok(self.grant.clone())
         }
+    }
+}
+
+/// One remote `streamable-http` MCP server bound to one task.
+pub struct RemoteTaskTools {
+    id: ToolsetId,
+    server: Arc<RemoteServer>,
+    permission: RemotePermission,
+    gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl fmt::Debug for RemoteTaskTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteTaskTools")
+            .field("id", &self.id)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteTaskTools {
+    /// Disconnects this remote MCP server, terminating in-flight calls and sending best-effort
+    /// HTTP `DELETE` if a session ID exists.
+    pub async fn close(&self) {
+        self.server.close().await;
+    }
+}
+
+#[async_trait]
+impl Tools for RemoteTaskTools {
+    fn listed(&self) -> Listed {
+        self.server.listed()
+    }
+
+    /// Per ADR-0013 #4, remote MCP servers never expose tools to read-only sessions even when
+    /// self-declaring `annotations.readOnlyHint: true`.
+    fn trusts_read_only_hint(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
+        self.server.call(tool, arguments).await
+    }
+
+    async fn close(&self) {
+        self.server.close().await;
+    }
+}
+
+#[async_trait]
+impl Permission for RemoteTaskTools {
+    async fn ask(&self, call: &ToolCall) -> Result<Grant, String> {
+        if let Some(gate) = &self.gate {
+            let verdict = {
+                let _guard = self.server.enter_inflight()?;
+                tokio::select! {
+                    biased;
+                    reason = self.server.wait_disconnected() => return Err(reason),
+                    verdict = gate.authorize(call) => verdict,
+                }
+            };
+            match verdict {
+                Verdict::Allow => {}
+                Verdict::Deny { reason } => return Err(reason),
+            }
+        }
+        self.permission.ask(call).await
     }
 }
 

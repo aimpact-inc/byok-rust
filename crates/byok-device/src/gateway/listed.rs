@@ -33,13 +33,7 @@ struct Hints {
 struct Known {
     name: String,
     #[serde(default)]
-    annotations: KnownHints,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct KnownHints {
-    read_only_hint: bool,
+    annotations: Option<Value>,
 }
 
 impl Listed {
@@ -136,16 +130,27 @@ impl Listed {
         }
     }
 
-    /// Only the tools that say of themselves that they only read, and those that are in `also`. What
-    /// stays keeps its bytes.
-    pub(super) fn for_read_only(self, also: impl Fn(&str) -> bool) -> Result<Self, OpenError> {
+    /// Only the tools that say of themselves that they only read (when `trust_read_only_hint` is
+    /// true), and those that are in `also`. What stays keeps its bytes.
+    pub(super) fn for_read_only(
+        self,
+        trust_read_only_hint: bool,
+        also: impl Fn(&str) -> bool,
+    ) -> Result<Self, OpenError> {
         let all: Vec<&RawValue> =
             serde_json::from_str(&self.tools).map_err(|error| self.no_list(&error))?;
         let mut kept = Vec::with_capacity(all.len());
         for tool in &all {
             let known: Known =
                 serde_json::from_str(tool.get()).map_err(|error| self.no_list(&error))?;
-            if known.annotations.read_only_hint || also(&known.name) {
+            let read_only_hint = trust_read_only_hint
+                && known
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get("readOnlyHint"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if read_only_hint || also(&known.name) {
                 kept.push(tool.get());
             }
         }
