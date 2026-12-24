@@ -17,6 +17,7 @@ use byok_host::http::{Environment as _, Settings};
 use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
 use byok_store::{FileBlobs, SqliteStore, StoreError};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use support::server::Machine;
@@ -92,6 +93,8 @@ fn profile(instructions: &str) -> Profile {
 struct Bots {
     scene: Scene,
     turns: Turns,
+    /// How many messages the owner wrote.
+    said: Cell<usize>,
 }
 
 impl Bots {
@@ -119,7 +122,11 @@ impl Bots {
         let scene = Scene::with(agent, Coordinator::serving(host).await).await;
         let at = (scene.installation.clone(), scene.target.clone());
         seat.0.set(at).unwrap();
-        Self { scene, turns }
+        Self {
+            scene,
+            turns,
+            said: Cell::new(0),
+        }
     }
 
     async fn say(&self, thread: &ThreadId, text: &str) -> TurnId {
@@ -131,7 +138,9 @@ impl Bots {
             1 << 20,
         );
         let coalesce = coalesce.unwrap();
-        let id = TurnId::new(format!("message-{now}")).unwrap();
+        // The clock can give two messages the same number, and then the second is a repetition.
+        self.said.set(self.said.get() + 1);
+        let id = TurnId::new(format!("message-{}", self.said.get())).unwrap();
         let said = Said {
             thread: thread.clone(),
             new: id.clone(),
