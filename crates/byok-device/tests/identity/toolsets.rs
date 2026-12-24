@@ -1,6 +1,6 @@
 //! The tools of a product, from the offer to the product's service on the Host.
 
-use crate::connection::{paired, transport};
+use crate::connection::{outbox, paired, transport};
 use crate::device::{Device, Nothing};
 use crate::host::{Host, PRODUCT, SERVICE, TENANT};
 use async_trait::async_trait;
@@ -16,11 +16,11 @@ use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::device::{Execution, Message, Offer, Report};
-use byok_kernel::{AgentId, AttemptId, Executor, MessageId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, TurnEnd, UserInput,
+    SessionRef, StillRunning, ToolCall, TurnEnd, UserInput,
 };
 use byok_store::{SqliteJournal, SqliteProfileStore};
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
@@ -148,6 +148,20 @@ impl Outbox for Post {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
 
+    fn encode_closed(&self, _: &Execution, _: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        unreachable!("no agent here asks")
+    }
+
     fn encode_message(
         &self,
         _attempt: &AttemptId,
@@ -204,8 +218,8 @@ impl Stage {
             runtimes,
             BTreeMap::new(),
             false,
-            transport.blobs(),
-            profiles,
+            Arc::new(transport.blobs()),
+            outbox(&transport, directory.path(), profiles).await,
         );
         Self {
             host,

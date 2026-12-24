@@ -11,6 +11,7 @@
 mod bundle;
 mod chain;
 mod fingerprint;
+pub mod http;
 mod keys;
 mod pairing;
 
@@ -18,7 +19,7 @@ use std::fmt;
 
 pub use bundle::MemberBundle;
 pub use chain::{
-    AnchorError, Anchored, ChainError, ChainFailure, Change, MAX_CHAIN_ENTRIES,
+    AnchorError, Anchored, ChainEntry, ChainError, ChainFailure, Change, Effect, MAX_CHAIN_ENTRIES,
     MAX_CHAIN_ENTRY_BYTES, MemberChain, ScopePolicy,
 };
 pub use fingerprint::approval_code;

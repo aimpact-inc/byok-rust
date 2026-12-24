@@ -15,7 +15,7 @@ use byok_device::restart::{RestartNeeded, Stuck};
 use byok_kernel::device::{
     Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId, MessageId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
@@ -59,7 +59,7 @@ fn descriptor() -> Descriptor {
 fn steer(text: &str) -> Steer {
     Steer {
         message: format!("message {text}"),
-        sealed: false,
+        sealed: None,
         text: text.into(),
         images: None,
     }
@@ -312,8 +312,22 @@ impl Outbox for Seams {
         self.0.note("encode");
         match self.0.plan.unsealable.get(tries) {
             Some(why) => Err(*why),
-            None => Ok(format!("{offer}: {:?}", execution.report().unwrap())),
+            None => Ok(self.encode_closed(execution, offer)),
         }
+    }
+
+    fn encode_closed(&self, execution: &Execution, offer: &str) -> String {
+        format!("{offer}: {:?}", execution.report().unwrap())
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: byok_runtime::ToolCall,
+    ) -> Result<(), Unsealable> {
+        unreachable!("no agent here asks")
     }
 
     fn encode_message(
@@ -428,7 +442,6 @@ impl Device {
         match self.sent().await {
             Outgoing::Execution { message, bytes, .. } => (message, bytes),
             outgoing @ (Outgoing::Event(_)
-            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }
             | Outgoing::RefuseSteer { .. }) => panic!("{outgoing:?}"),
         }
@@ -436,10 +449,9 @@ impl Device {
 
     async fn refused_steer(&mut self) -> (String, NotSteered) {
         match self.sent().await {
-            Outgoing::RefuseSteer { message, cause } => (message, cause),
+            Outgoing::RefuseSteer { message, cause, .. } => (message, cause),
             outgoing @ (Outgoing::Event(_)
             | Outgoing::Execution { .. }
-            | Outgoing::AskHost { .. }
             | Outgoing::TellHost { .. }) => panic!("{outgoing:?}"),
         }
     }

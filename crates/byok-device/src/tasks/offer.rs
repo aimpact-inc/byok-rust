@@ -1,13 +1,14 @@
 //! What a plain offer asks this device to do.
 
 use crate::executions::{Declined, Refusal};
+use crate::sealed::SealedTask;
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, InputImages, ToolsetId, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
-    AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
-    TaskLimits, TerminalProjection,
+    AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SealedOffer,
+    SessionSelection, TaskLimits, TerminalProjection,
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::{Envelope, Payload, ResultContract};
@@ -58,24 +59,13 @@ impl fmt::Debug for Assignment {
 
 impl Assignment {
     /// Reads the content that [`Tasks`](super::Tasks) stores with an offer. Whatever this device
-    /// cannot do is declined here, before a claim.
+    /// cannot do is declined here, before a claim. This knows no keys, so it declines every sealed
+    /// offer. [`TaskOutbox::assignment`](super::TaskOutbox::assignment) has them.
     pub fn read(content: &str) -> Result<Self, Declined> {
         match Stored::read(content).offer {
             Offer::Plain(offer) => Self::plain(offer.into_inner()),
             Offer::Sealed(offer) => {
-                let categories = &offer.sealing.categories;
-                // Also when others stand beside them. A task must not run and then keep to itself
-                // what it was told to send sealed.
-                for (category, name) in [
-                    (SealedCategory::AgentMessage, "agent-message"),
-                    (SealedCategory::MemoryProjection, "memory-projection"),
-                ] {
-                    if categories.contains(category) {
-                        return Err(missing(format!("sealing of {name}")));
-                    }
-                }
-                // The place for the keys of the scope: the offer that they open goes to
-                // `Self::plain`.
+                supported(&offer)?;
                 Err(Declined::Unopenable(OpenFault::KeyUnavailable))
             }
         }
@@ -170,6 +160,38 @@ impl Assignment {
     }
 }
 
+/// Also when others stand beside them. A task must not run and then keep to itself what it was told to
+/// send sealed.
+pub(super) fn supported(offer: &SealedOffer) -> Result<(), Declined> {
+    for (category, name) in [
+        (SealedCategory::AgentMessage, "agent-message"),
+        (SealedCategory::MemoryProjection, "memory-projection"),
+    ] {
+        if offer.sealing.categories.contains(category) {
+            return Err(missing(format!("sealing of {name}")));
+        }
+    }
+    if offer
+        .sealing
+        .categories
+        .contains(SealedCategory::TaskOutput)
+    {
+        // The Host gets both beside the report, and neither has a sealed form here. It writes these
+        // terms itself: nothing that the client sealed covers them.
+        if offer.terms.message_egress.is_some() {
+            return Err(missing(
+                "a plain message of an agent whose output is sealed",
+            ));
+        }
+        if offer.terms.required_toolsets.is_some() {
+            return Err(missing(
+                "tools of the Host for an agent whose output is sealed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn never(code: DeclineCode, reason: impl Into<String>) -> Declined {
     Declined::Unable(Refusal {
         reason: reason.into(),
@@ -187,6 +209,7 @@ fn missing(what: impl fmt::Display) -> Declined {
 /// The offer of an execution, as the journal keeps it.
 pub(super) struct Stored {
     pub id: Uuid,
+    pub task: NonEmpty,
     pub offer: Offer,
 }
 
@@ -195,8 +218,13 @@ impl Stored {
         let envelope = Envelope::decode(content).ok();
         let stored = envelope.and_then(|envelope| {
             let id = Uuid::new(envelope.id()).ok()?;
+            let task = NonEmpty::new(envelope.task_id()?).ok()?;
             match envelope.typed() {
-                Ok(Payload::TaskOffer(offer)) => Some(Self { id, offer: *offer }),
+                Ok(Payload::TaskOffer(offer)) => Some(Self {
+                    id,
+                    task,
+                    offer: *offer,
+                }),
                 _ => None,
             }
         });
@@ -204,5 +232,13 @@ impl Stored {
             unreachable!("only an offer that was read is stored")
         };
         stored
+    }
+
+    /// The terms under which the messages of the task are sealed.
+    pub fn sealed_task(&self) -> Option<SealedTask> {
+        match &self.offer {
+            Offer::Plain(_) => None,
+            Offer::Sealed(offer) => Some(SealedTask::new(self.task.clone(), offer)),
+        }
     }
 }

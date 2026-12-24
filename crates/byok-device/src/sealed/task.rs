@@ -20,8 +20,10 @@ pub struct SealedTask {
     id: NonEmpty,
     sealing: TaskSealing,
     agent: AgentRef,
-    /// The steers that were opened. The Host may send one again under another message id.
+    /// The ids of the steers that were opened. They are sealed, and the Host chooses the id of a
+    /// message, so only this one says whether a steer came before.
     steers: Mutex<BTreeSet<String>>,
+    steering: tokio::sync::Mutex<()>,
 }
 
 impl SealedTask {
@@ -35,6 +37,7 @@ impl SealedTask {
                 profile_revision: agent.profile_revision.as_str().to_owned(),
             },
             steers: Mutex::default(),
+            steering: tokio::sync::Mutex::default(),
         }
     }
 
@@ -44,6 +47,11 @@ impl SealedTask {
 
     pub fn seals_output(&self) -> bool {
         self.sealing.categories.contains(SealedCategory::TaskOutput)
+    }
+
+    /// The turn of one steer. The next one waits until it is dropped.
+    pub async fn steers_in_order(&self) -> impl Drop {
+        self.steering.lock().await
     }
 
     /// Lets the Host deliver a steer again that did not reach the runtime.

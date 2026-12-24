@@ -16,10 +16,14 @@ use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
     Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
 };
+use byok_device::sealed::{Custody, PairingVerification};
 use byok_platform::machine::machine_id;
+use byok_store::SqliteMemberStore;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
 use byok_wire::v9::http::{DeviceName, SecretText};
 use device::{Device, Fault, until_stopped};
+use getrandom::SysRng;
+use getrandom::rand_core::UnwrapErr;
 use host::{Host, Stop, TENANT};
 use std::fs;
 use std::sync::mpsc::channel;
@@ -222,6 +226,23 @@ async fn the_code_of_a_finished_pairing_gives_the_installation_again() {
     assert!(matches!(revoked, Err(IdentityError::Revoked)));
     let again = identity.pair(&code).await;
     assert!(matches!(again, Err(IdentityError::CodeRejected)));
+}
+
+#[tokio::test]
+async fn a_new_pairing_ends_the_member_also_under_the_same_ids() {
+    let (host, device) = (Host::start(), Device::new());
+    let identity = device.open(&host.url);
+    let first = identity.pair(&host.code()).await.unwrap();
+    let store = SqliteMemberStore::open(&device.root().join("members")).unwrap();
+    let custody = Custody::of(&identity, Arc::new(device.secrets()), Arc::new(store)).unwrap();
+    let typed = PairingVerification::generate(&mut UnwrapErr(SysRng));
+    custody.begin(&typed).await.unwrap();
+    assert_eq!(device.stored().len(), 3);
+
+    host.state().registrations = 0;
+    let second = identity.pair(&host.code()).await.unwrap();
+    assert_eq!(second, first);
+    assert_eq!(device.stored().len(), 1);
 }
 
 #[tokio::test]

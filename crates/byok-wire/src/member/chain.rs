@@ -177,6 +177,61 @@ struct Shred {
     scope_id: NonEmpty,
 }
 
+/// One entry as a Host reads it. Its signature and its place in a chain are not verified, so it
+/// proves nothing: [`MemberChain::apply`] does that at every member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainEntry {
+    pub tenant_id: NonEmpty,
+    pub seq: Positive,
+    pub effect: Effect,
+    /// The canonical JSON text, so two texts of one entry are equal.
+    pub text: String,
+}
+
+/// What a Host does because of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// The scope ended, and nobody needs its key packages any more.
+    Shred(NonEmpty),
+    /// Packages for an older KEM key of the member are of no use.
+    Rotate(MemberId, Positive),
+}
+
+impl ChainEntry {
+    pub fn from_json(text: &str) -> Result<Self, ChainFailure> {
+        let raw: Value = serde_json::from_str(text).map_err(|_| ChainFailure::Entry)?;
+        let text = canonical_json(&raw).map_err(|_| ChainFailure::Entry)?;
+        if text.len() > MAX_CHAIN_ENTRY_BYTES {
+            return Err(ChainFailure::TooLong);
+        }
+        let entry: Entry = object::object(raw).map_err(|_| ChainFailure::Entry)?;
+        entry.check()?;
+        let effect = match entry.op.as_str() {
+            "shred" => Effect::Shred(subject::<Shred>(entry.subject)?.scope_id),
+            "rotate" => {
+                let rotate: Rotate = subject(entry.subject)?;
+                Effect::Rotate(rotate.member_id, rotate.kem_epoch)
+            }
+            _ => Effect::None,
+        };
+        Ok(Self {
+            tenant_id: entry.tenant_id,
+            seq: entry.seq,
+            effect,
+            text,
+        })
+    }
+}
+
+impl Entry {
+    /// What the types of the fields do not say.
+    fn check(&self) -> Result<(), ChainFailure> {
+        let valid = (self.seq.get() == 1) == self.prev.is_none() && OPS.contains(&self.op.as_str());
+        valid.then_some(()).ok_or(ChainFailure::Entry)
+    }
+}
+
 const OPS: [&str; 5] = ["add", "remove", "rotate", "scope-policy", "shred"];
 
 fn subject<'de, T: Deserialize<'de>>(subject: Map<String, Value>) -> Result<T, ChainFailure> {
@@ -204,10 +259,8 @@ fn verify_entry(
 ) -> Result<(Entry, ContentHash), ChainFailure> {
     let input = signing_input(raw.clone())?;
     let entry: Entry = object::object(Value::Object(raw)).map_err(|_| ChainFailure::Entry)?;
-    if (entry.seq.get() == 1) != entry.prev.is_none()
-        || !OPS.contains(&entry.op.as_str())
-        || entry.signer != MemberId::of(signer)
-    {
+    entry.check()?;
+    if entry.signer != MemberId::of(signer) {
         return Err(ChainFailure::Entry);
     }
     if !signature_matches(signer, &[DOMAIN, input.as_bytes()], &entry.sig) {

@@ -18,8 +18,8 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
-use byok_kernel::{AgentId, AttemptId, Digest, InstallationId, MessageId, TenantId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, InstallationId, MessageId, TenantId};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef, ToolCall};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
     execute, offer,
@@ -31,7 +31,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::sleep;
 
 const PROMPT: &str = "SCRIPTED_PROMPT";
@@ -69,6 +69,7 @@ struct World {
     journal: SqliteJournal,
     workers: Workers,
     outgoing: mpsc::UnboundedSender<Outgoing>,
+    questions: mpsc::UnboundedSender<(ApprovalId, ToolCall)>,
 }
 
 impl World {
@@ -154,6 +155,21 @@ impl Outbox for World {
         Ok(format!("{now} {:?} {text:?}", execution.report().unwrap()))
     }
 
+    fn encode_closed(&self, _execution: &Execution, _offer: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        approval: ApprovalId,
+        call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        self.questions.send((approval, call)).unwrap();
+        Ok(())
+    }
+
     fn encode_message(
         &self,
         _attempt: &AttemptId,
@@ -201,7 +217,9 @@ struct Device {
     world: Arc<World>,
     executions: Executions,
     outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    questions: mpsc::UnboundedReceiver<(ApprovalId, ToolCall)>,
     store: SqliteStore,
+    writing: Arc<Mutex<()>>,
 }
 
 impl Device {
@@ -211,12 +229,14 @@ impl Device {
         let homes = root.recover().await;
         stop.at("nobody left", None).await;
         let (sender, outgoing) = mpsc::unbounded_channel();
+        let (asker, questions) = mpsc::unbounded_channel();
         let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
         let world = Arc::new(World {
             stage: Stage(stage.0.clone()),
             journal: journal(stage),
             workers: homes.workers(program.into()),
             outgoing: sender,
+            questions: asker,
         });
         let workspaces = AgentWorkspaces::new(&homes, world.clone());
         let stopping = Stopping {
@@ -233,7 +253,9 @@ impl Device {
             world,
             executions: opened.await.unwrap(),
             outgoing,
+            questions,
             store: SqliteStore::open(&stage.path("store")).unwrap(),
+            writing: stop.writing.clone(),
         }
     }
 
@@ -245,6 +267,7 @@ impl Device {
         loop {
             tokio::select! {
                 Some(outgoing) = self.outgoing.recv() => self.receive(outgoing, prompt).await,
+                Some((approval, call)) = self.questions.recv() => self.asked(approval, call).await,
                 () = sleep(Duration::from_millis(10)) => {
                     let ended = matches!(
                         self.world.stored().await.execution.phase(),
@@ -252,6 +275,8 @@ impl Device {
                     );
                     let released = !notes(&self.world.stage, "released").is_empty();
                     if ended && (released || nothing_held) {
+                        // The last write may stand at its point, and then the device stays.
+                        drop(self.writing.lock().await);
                         return;
                     }
                 }
@@ -298,6 +323,20 @@ impl Device {
         }
     }
 
+    async fn asked(&self, approval: ApprovalId, call: ToolCall) {
+        let execution = self.world.stored().await.execution;
+        assert!(
+            execution.report().is_some()
+                || matches!(execution.phase(), Phase::Running { approvals, .. } if approvals.contains(&approval))
+        );
+        assert_eq!(call.name, "write");
+        let reason = "not today".into();
+        let verdict = Verdict::Deny { reason };
+        let attempt = attempt();
+        let decided = self.executions.host_decided(&attempt, approval, verdict);
+        decided.await.unwrap();
+    }
+
     async fn receive(&self, outgoing: Outgoing, prompt: &str) {
         let stored = self.world.stored().await;
         let phase = stored.execution.phase();
@@ -336,20 +375,6 @@ impl Device {
                     Message::Settle { .. } => self.executions.report_answered(&attempt()),
                 }
             }
-            Outgoing::AskHost { approval, call, .. } => {
-                assert!(
-                    ended
-                        || matches!(phase, Phase::Running { approvals, .. } if approvals.contains(&approval))
-                );
-                assert_eq!(call.name, "write");
-                let reason = "not today".into();
-                let verdict = Verdict::Deny { reason };
-                let decided = self
-                    .executions
-                    .host_decided(&attempt(), approval, verdict)
-                    .await;
-                decided.unwrap();
-            }
             Outgoing::TellHost { .. } | Outgoing::RefuseSteer { .. } => panic!("{outgoing:?}"),
         }
     }
@@ -362,6 +387,8 @@ impl Device {
 struct Stop {
     stage: PathBuf,
     point: Option<String>,
+    /// Held from the start of a write until it is past its point.
+    writing: Arc<Mutex<()>>,
 }
 
 impl Stop {
@@ -395,6 +422,7 @@ impl Journal for Stopping {
 
     async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
         let write = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        let _writing = self.stop.writing.lock().await;
         let writing = Some(&entry.execution);
         self.stop.at(&format!("{write} before"), writing).await;
         self.journal.commit(entry).await?;
@@ -430,6 +458,7 @@ async fn device() {
     let stop = Stop {
         stage: stage.0.clone(),
         point: std::env::var(POINT).ok(),
+        writing: Arc::default(),
     };
     let device = Device::open(&stage, &stop).await;
     if stop.point.as_deref() == Some(REFUSED) {

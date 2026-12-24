@@ -22,6 +22,7 @@ mod homes;
 mod host;
 mod limits;
 mod live;
+mod members;
 mod messages;
 pub(crate) mod secret;
 mod tool_calls;
@@ -147,7 +148,7 @@ impl fmt::Debug for App {
     }
 }
 
-/// Every body but a batch of messages.
+/// Every body but a list, such as a batch of messages.
 const SMALL_BODY: usize = 16 * 1024;
 
 impl App {
@@ -192,6 +193,7 @@ impl App {
             (&Method::PUT, path) if path.starts_with(homes::PATH) => {
                 self.home_taken(parts, body).await
             }
+            (_, path) if members::serves(path) => self.members(parts, body).await,
             _ => self.blob(parts, body).await,
         }
     }

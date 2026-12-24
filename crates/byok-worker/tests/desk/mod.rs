@@ -14,7 +14,7 @@ use byok_device::restart::RestartNeeded;
 use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::device::{Execution, Message, Offer, Report};
-use byok_kernel::{AgentId, AttemptId, MessageId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
 use byok_runtime::SessionRef;
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
@@ -124,6 +124,20 @@ impl Outbox for Post {
         _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
+    }
+
+    fn encode_closed(&self, _execution: &Execution, _offer: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: byok_runtime::ToolCall,
+    ) -> Result<(), Unsealable> {
+        unreachable!("no agent here asks")
     }
 
     fn encode_message(

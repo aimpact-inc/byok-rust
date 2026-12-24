@@ -1,6 +1,6 @@
 //! What a task gets to run with, and the instruction that lies at the Host.
 
-use crate::connection::{paired, transport};
+use crate::connection::{outbox, paired, transport};
 use crate::device::{Device, Nothing};
 use crate::host::{Host, TENANT};
 use byok_device::admission::TaskAdmission;
@@ -62,10 +62,11 @@ impl Desk {
         let candidates = vec![agent("plain", false), agent("able", true)];
         let runtimes = Runtimes::new(candidates, Arc::new(providers));
         let blobs = transport.blobs();
+        let outbox = outbox(&transport, directory.path(), profiles.clone()).await;
         let env = BTreeMap::from([("NAME".into(), "value".into())]);
         Self {
             host,
-            admission: TaskAdmission::new(runtimes, env, true, blobs.clone(), profiles.clone()),
+            admission: TaskAdmission::new(runtimes, env, true, Arc::new(blobs.clone()), outbox),
             blobs,
             profiles,
             place: Place {

@@ -2,9 +2,12 @@
 //!
 //! It never fails a task. What has no room is cut or left out.
 
+use super::offer::Stored;
+use super::protect;
 use crate::blobs::{BlobError, Upload};
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
+use crate::sealed::{Membership, SealedTask};
 use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::{BlobRef, ToolCallId};
@@ -14,7 +17,6 @@ use byok_wire::v9::event::{
 };
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{PlainProgress, Progress};
-use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{Count, Payload, SafeInteger};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
@@ -28,6 +30,8 @@ use uuid::Uuid;
 /// Host can only lower them.
 const MOST_EVENTS: usize = 10;
 const MOST_BATCH_BYTES: usize = 256 * 1024;
+/// The content of a sealed batch and its frame stay inline, because progress goes to no blob.
+const MOST_SEALED_BYTES: usize = MOST_BATCH_BYTES - AROUND;
 const MOST_EVENT_BYTES: usize = 64 * 1024;
 const PAUSE: Duration = Duration::from_millis(250);
 
@@ -61,8 +65,6 @@ struct Waiting {
 }
 
 struct Stream {
-    /// The long values of its tools may lie at the Host as they are.
-    uploads: bool,
     /// The Host knows that the work has started, so progress can follow.
     started: bool,
     seq: i64,
@@ -75,6 +77,8 @@ struct Stream {
     last: u64,
     /// A timer will send what is here.
     armed: bool,
+    /// `None` in a plain task.
+    sealed: Option<Arc<SealedTask>>,
 }
 
 /// The streams of the executions between their claims and their reports.
@@ -85,6 +89,7 @@ struct Shared {
     post: Post,
     speaker: Speaker,
     uploads: Option<Arc<dyn Upload>>,
+    members: Membership,
     streams: Mutex<HashMap<AttemptId, Stream>>,
     deaf_until: Mutex<Option<Instant>>,
 }
@@ -95,13 +100,23 @@ impl Streams {
             post,
             speaker,
             uploads,
+            members: Membership::default(),
             streams: Mutex::default(),
             deaf_until: Mutex::default(),
         }))
     }
 
-    pub fn open(&self, attempt: &AttemptId, offer: &Offer) {
-        let activity = offer
+    /// For streams that nobody else has yet.
+    pub fn with_keys(self, members: Membership) -> Self {
+        let Some(shared) = Arc::into_inner(self.0) else {
+            unreachable!("only a new outbox gets keys")
+        };
+        Self(Arc::new(Shared { members, ..shared }))
+    }
+
+    pub fn open(&self, attempt: &AttemptId, stored: &Stored) {
+        let activity = stored
+            .offer
             .terms()
             .egress_policy
             .as_ref()
@@ -113,8 +128,6 @@ impl Streams {
         });
         let (pause, bytes) = asked.unwrap_or((PAUSE, MOST_EVENT_BYTES));
         let stream = Stream {
-            // A sealed task leaves nothing at the Host that the Host can read.
-            uploads: matches!(offer, Offer::Plain(_)),
             started: false,
             seq: 0,
             pause: pause.min(PAUSE),
@@ -123,6 +136,7 @@ impl Streams {
             events: Vec::new(),
             last: 0,
             armed: false,
+            sealed: stored.sealed_task().map(Arc::new),
         };
         self.lock().insert(attempt.clone(), stream);
     }
@@ -132,6 +146,11 @@ impl Streams {
             stream.started = true;
             self.send(attempt, stream);
         }
+    }
+
+    /// The sealed task behind an attempt that is claimed and has no report yet.
+    pub fn sealed_task(&self, attempt: &AttemptId) -> Option<Arc<SealedTask>> {
+        self.lock().get(attempt)?.sealed.clone()
     }
 
     pub fn flush(&self, attempt: &AttemptId) {
@@ -204,7 +223,8 @@ impl Streams {
     /// Puts the whole value of the last event to the Host.
     fn upload(&self, attempt: &AttemptId, stream: &mut Stream, content: String) {
         let running = stream.events.iter().filter(|event| event.upload.is_some());
-        let has_room = stream.uploads && running.count() < MOST_UPLOADS;
+        // A sealed task leaves nothing at the Host that the Host can read.
+        let has_room = stream.sealed.is_none() && running.count() < MOST_UPLOADS;
         let uploads = self.0.uploads.clone().filter(|_| has_room);
         let last = stream.events.last_mut();
         let Some((uploads, last)) = uploads.zip(last.filter(|last| last.id == stream.last)) else {
@@ -242,7 +262,10 @@ impl Streams {
         if !stream.started {
             return;
         }
-        let (most_events, most_bytes) = self.limits();
+        let (most_events, mut most_bytes) = self.limits();
+        if stream.sealed.is_some() {
+            most_bytes = most_bytes.min(MOST_SEALED_BYTES);
+        }
         let ready = stream
             .events
             .iter()
@@ -265,10 +288,15 @@ impl Streams {
                 unreachable!("nobody counts so far")
             };
             let progress = Progress::Plain(PlainProgress { seq, events });
+            let keys = self.0.members.keyring();
+            let Ok(progress) = protect(keys.as_deref(), stream.sealed.as_deref(), progress.into())
+            else {
+                continue;
+            };
             let id = Uuid::new_v4().to_string();
             let task = Some(attempt.as_str().to_owned());
             // An envelope that was just made can be read.
-            let _ = self.0.post.send(frame(id, task, &progress.into()));
+            let _ = self.0.post.send(frame(id, task, &progress));
         }
     }
 

@@ -19,7 +19,7 @@ use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{Descriptor, Runtime as _};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::ClientVersion;
-use byok_wire::v9::{Count, MessageType, Payload};
+use byok_wire::v9::{Count, List, MessageType, Payload};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -148,7 +148,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         unreachable!()
     };
     let introduction = Introduction {
-        capabilities: hello.capabilities.clone(),
+        capabilities: List::new(hello.capabilities.to_vec()).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: hello.harnesses.clone(),
         runtime_unavailable: None,
@@ -166,7 +166,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         post,
         transport.speaker(),
         Some(Arc::new(transport.blobs())),
-        profiles.clone(),
+        profiles,
     ));
     let root = DeviceRoot::open(&place.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
@@ -183,8 +183,8 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         runtimes,
         BTreeMap::new(),
         false,
-        transport.blobs(),
-        profiles,
+        Arc::new(transport.blobs()),
+        outbox.clone(),
     );
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));

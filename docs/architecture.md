@@ -125,9 +125,17 @@ sequenceDiagram
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
 - 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
 - claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
-- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。密文任务不传。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。
 
-加密的部分有两个固定位置：打开 offer 在 `Assignment::read`，加密终态在 `tasks.rs` 的 `protect`。现在没有密钥，要求加密的任务一律用 `sealed_key_unavailable` 拒绝。
+加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
+
+设备要先成为成员，才打得开加密的任务：
+
+1. `byok pair --e2ee` 配对以后，把密钥放进密钥库，十分钟后作废。重新配对会先删掉旧的成员密钥，所以旧的信任不会延续。
+2. `byok run` 向 Host 登记自己的公钥包，用这个密钥证明是用户手里的那台设备。客户端核对以后把设备写进成员链，再用同一个密钥回答。Host 不知道密钥，所以换不掉任何一边的公钥。
+3. 设备验证回答和成员链，记下链头，才在能力列表里加上 `sealed-payload-v1`，并重新发一次 hello。以后每次启动都从头验证一遍，链比记下的短就拒绝，所以 Host 收不回设备已经看到的移除。设备还没看到的，Host 仍然可以瞒着。
+
+验证完之前到的加密任务先等着，不认领也不拒绝。没有人批准过的设备直接拒绝。被移除、过了十分钟或者 Host 拒绝登记时，设备照常跑不加密的任务，并在日志里写明原因。
 
 数据库文件只有本用户能读（0600，WAL 和 SHM 相同）；权限更宽的旧文件在打开时收紧。device root 里的目录都是 0700，root 本身别人能读时也一样。Windows 上权限来自所在目录，由调用方选只有本用户能读的目录，比如 `%LOCALAPPDATA%` 里的。
 
@@ -201,13 +209,13 @@ sequenceDiagram
 
 | 命令 | 做什么 |
 | --- | --- |
-| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到 |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到。加 `--e2ee` 时输入客户端显示的 `<配对码>.<密钥>`，设备就能收加密的任务；密钥那一段不发给 Host |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
 | `byok service install`、`start`、`stop`、`restart`、`status`、`uninstall` | 把 `byok run` 装成当前用户的后台服务：macOS 用 launchd，Linux 用 systemd 用户单元，Windows 还没有。`--name` 给服务换名字，同一台机器上的第二台设备要用另一个 |
 | `byok doctor` | 检查密钥库、配对、Host、后台服务和每个 agent，写出问题和修复命令。不改设备上的东西，只向 Host 要一次 token。有问题时退出码是 1 |
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
-| `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱和账本，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
+| `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱、账本、说明和成员记录，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
 - `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
 - 后台服务随用户登录启动，异常退出后 10 秒重启。连续早退时等待时间翻倍，最长 15 分钟，跑满 10 分钟后归零。没有配对、参数错误或被 Host 拒绝时不再重启，等人执行 `byok service start`。停止时最多等 60 秒，让 agent 先结束。
@@ -328,7 +336,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 - 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
 - 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
 
-不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝。
+不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝；输出要加密的任务也不能带 `messageEgress` 或产品的工具，因为这两样会以明文到 Host，而且这些条款是 Host 自己写的，客户端的密封管不到。这种任务带 `homeAccess` 时照跑，但只报 `unmeasured`，不说哪些文件变了，因为文件名是 agent 起的。
 
 ### 产品自己的工具
 

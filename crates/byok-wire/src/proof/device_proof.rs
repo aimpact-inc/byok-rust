@@ -14,6 +14,8 @@ use crate::v9::http::TenantId;
 /// The HTTP header that carries the base64url envelope.
 pub const DEVICE_PROOF_HEADER: &str = "x-byok-device-proof";
 pub const MAX_DEVICE_PROOF_HEADER_BYTES: usize = 16 * 1024;
+/// The name and the epoch of the key that a pairing registers. A device has no other one.
+pub const DEVICE_PROOF_KEY: (&str, u64) = ("identity", 0);
 
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60_000;
 const MAX_LIFETIME_MS: u64 = 15 * 60_000;
