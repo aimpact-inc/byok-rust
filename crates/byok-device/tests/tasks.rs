@@ -763,7 +763,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
             "steer": true, "resume": true, "approvalInteractive": false,
-            "images": false, "mcpToolsets": true,
+            "images": false, "mcpToolsets": true, "skills": false,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
@@ -1252,7 +1252,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
         ),
-        (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "homeAccess": "memory-reader", "agentMemory": "read-write" }),
             "agent_memory_selection_invalid",

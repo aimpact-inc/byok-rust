@@ -716,6 +716,7 @@ impl RawWorker {
             file_scope: None,
             read_only: false,
             images: false,
+            skills: Vec::new(),
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

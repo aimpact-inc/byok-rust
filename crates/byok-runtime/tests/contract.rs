@@ -1,7 +1,7 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
     Descriptor, FileRoot, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    SessionRef, ToolCall, ToolGate, Verdict, open, probe,
+    SessionRef, Skill, ToolCall, ToolGate, Verdict, open, probe,
 };
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ fn launch() -> Launch {
         file_scope: None,
         read_only: false,
         images: false,
+        skills: Vec::new(),
     }
 }
 
@@ -54,7 +55,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 11] = [
+    let cases: [(&str, Launch); 12] = [
         (
             "resume",
             Launch {
@@ -117,6 +118,17 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "images",
             Launch {
                 images: true,
+                ..launch()
+            },
+        ),
+        (
+            "skills",
+            Launch {
+                skills: vec![Skill {
+                    id: "review".into(),
+                    name: "Review".into(),
+                    dir: "/scratch/skills/0-review".into(),
+                }],
                 ..launch()
             },
         ),

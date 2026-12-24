@@ -10,6 +10,7 @@ use byok_device::home::DeviceRoot;
 use byok_device::profiles::{Profiles, ProjectionError};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::skills::{SKILL_SELECTION_CAPABILITY, Skills};
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId, Executor};
@@ -55,6 +56,7 @@ impl Desk {
                 read_only: can,
                 images: can,
                 instructions: can,
+                skills: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -72,7 +74,7 @@ impl Desk {
             place: Place {
                 home: "/home".into(),
                 reads: None,
-                scratch: directory.path().into(),
+                scratch: directory.path().canonicalize().unwrap(),
                 state: "/state".into(),
             },
             _directory: directory,
@@ -441,4 +443,88 @@ async fn a_content_goes_to_the_host_in_three_steps() {
         assert!(matches!(upload().await, Err(BlobError::Unavailable(_))));
         assert!(desk.host.state().forced.is_empty());
     }
+}
+
+#[tokio::test]
+async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_before_claim() {
+    use byok_device::connection::Introduction;
+    use byok_device::runtimes::Scan;
+    use byok_wire::v9::common::SkillId;
+
+    let mut desk = Desk::new().await;
+    // Without a skill library configured, requiredSkills is declined before claim.
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["review"] }))
+                .await
+        ),
+        (Some("offer_capability_missing".into()), false)
+    );
+
+    let lib_dir = desk
+        ._directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("skills-lib");
+    let review_dir = lib_dir.join("review");
+    fs::create_dir_all(&review_dir).unwrap();
+    fs::write(
+        review_dir.join("SKILL.md"),
+        "---\nname: Code Review\ndescription: Review diffs\nallowed-tools: Bash\n---\nCheck edge cases.\n",
+    )
+    .unwrap();
+    fs::write(review_dir.join("notes.txt"), "extra").unwrap();
+
+    let skills = Skills::from_root(&lib_dir).unwrap();
+    assert!(skills.contains(&SkillId::new("review").unwrap()));
+    desk.admission = desk.admission.with_skills(skills);
+
+    let intro = Introduction::of_tasks("0.0.0", Scan::default())
+        .unwrap()
+        .with_skills()
+        .unwrap();
+    assert!(
+        intro
+            .capabilities
+            .iter()
+            .any(|cap| cap == SKILL_SELECTION_CAPABILITY)
+    );
+
+    // Unknown skill declines with fixed code before claim.
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["absent"] }))
+                .await
+        ),
+        (Some("offer_capability_missing".into()), false)
+    );
+
+    // Known skill on capable runtime projects sanitized SKILL.md into scratch.
+    let work = desk
+        .admit_with(&json!({ "requiredSkills": ["review"] }))
+        .await
+        .unwrap();
+    assert_eq!(work.launch.skills.len(), 1);
+    let projected = &work.launch.skills[0];
+    assert_eq!(projected.id, "review");
+    assert_eq!(projected.name, "Code Review");
+    assert!(projected.dir.starts_with(&desk.place.scratch));
+    let staged_md = fs::read_to_string(projected.dir.join("SKILL.md")).unwrap();
+    assert!(!staged_md.contains("allowed-tools"), "{staged_md}");
+    assert!(staged_md.contains("Check edge cases."), "{staged_md}");
+    assert_eq!(
+        fs::read_to_string(projected.dir.join("notes.txt")).unwrap(),
+        "extra"
+    );
+
+    // Modifying a pinned file after pinning declines with context_hash_mismatch before claim.
+    fs::write(review_dir.join("notes.txt"), "tampered").unwrap();
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["review"] }))
+                .await
+        ),
+        (Some("context_hash_mismatch".into()), false)
+    );
 }
