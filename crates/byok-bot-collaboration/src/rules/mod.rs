@@ -13,6 +13,7 @@ mod budget;
 mod card;
 pub mod channel;
 mod deed;
+pub mod dream;
 mod question;
 mod quote;
 mod report;
