@@ -190,8 +190,21 @@ impl ScopeKeyPackage {
         serde_json::to_string(&self.0).expect("every field has a JSON form")
     }
 
+    /// What the package says it is the key of. [`Self::open`] compares it.
+    pub fn scope(&self) -> ScopeEpoch {
+        ScopeEpoch {
+            tenant_id: self.0.tenant_id.clone(),
+            scope_id: self.0.scope_id.clone(),
+            epoch: self.0.epoch,
+        }
+    }
+
     pub fn key_id(&self) -> &SealedKeyId {
         &self.0.key_id
+    }
+
+    pub fn recipient(&self) -> &MemberId {
+        &self.0.recipient
     }
 
     /// Unverified: use it to look the sender up on the verified chain.

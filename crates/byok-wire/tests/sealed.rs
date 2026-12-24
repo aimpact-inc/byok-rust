@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
+use byok_wire::member::http::{ClientRelay, Registration};
 use byok_wire::member::{
     AnchorError, ChainError, ChainFailure, Change, MAX_CHAIN_ENTRIES, MAX_CHAIN_ENTRY_BYTES,
     MemberBundle, MemberChain, MemberError, MemberId, MemberKeys, PairingVerification,
@@ -879,12 +880,14 @@ fn approval_codes_are_those_of_the_vectors() {
     }
 }
 
+fn vectors_bundle(name: &Value) -> &'static Value {
+    &named(&RULES["members"], name)["bundle"]
+}
+
 #[test]
 fn pairing_verifies_both_bundles() {
     let vectors = &RULES["pairing"];
-    let bundle = |name: &Value| {
-        MemberBundle::from_json(&named(&RULES["members"], name)["bundle"].to_string()).unwrap()
-    };
+    let bundle = |name: &Value| MemberBundle::from_json(&vectors_bundle(name).to_string()).unwrap();
     let pairing = |hex_text: &Value| {
         PairingVerification::generate(&mut ScriptedRng::new(&[&hex(text(hex_text))]))
     };
@@ -894,6 +897,32 @@ fn pairing_verifies_both_bundles() {
     assert_eq!(device_mac.unwrap(), text(&vectors["deviceMac"]));
     let client_mac = secret.client_mac(&client, &head(&vectors["chainHead"]));
     assert_eq!(client_mac.unwrap(), text(&vectors["clientMac"]));
+    let (own, clients) = (
+        json!({ "member": vectors_bundle(&vectors["device"]), "mac": vectors["deviceMac"] }),
+        json!({
+            "member": vectors_bundle(&vectors["client"]),
+            "mac": vectors["clientMac"],
+            "chainHead": vectors["chainHead"],
+        }),
+    );
+    let same = |text: String, body: &Value| serde_json::from_str::<Value>(&text).unwrap() == *body;
+    let registration = Registration::from_json(&own.to_string()).unwrap();
+    assert!(same(registration.to_json(), &own));
+    let relay = ClientRelay::from_json(&clients.to_string()).unwrap();
+    assert!(same(relay.to_json(), &clients));
+    assert_eq!(
+        (relay.client, relay.head),
+        (client.clone(), head(&vectors["chainHead"]))
+    );
+    // Each side has its own form.
+    assert_eq!(ClientRelay::from_json(&own.to_string()), None);
+    let mut client_as_device = clients.clone();
+    client_as_device
+        .as_object_mut()
+        .unwrap()
+        .remove("chainHead");
+    assert_eq!(Registration::from_json(&client_as_device.to_string()), None);
+
     let wrong_side = secret.client_mac(&device, &head(&vectors["chainHead"]));
     assert_eq!(wrong_side, Err(MemberError::PairingSide));
     let wrong_side = secret.device_mac(&non_empty("tenant-1"), &client);

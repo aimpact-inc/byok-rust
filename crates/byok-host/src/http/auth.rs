@@ -238,6 +238,7 @@ impl App {
         } = revocation;
         let now = self.environment.now();
         self.runs.retire(tenant, installation, cause, now).await?;
+        self.forget_member(tenant, installation).await?;
         self.runs.forget_homes(tenant, installation).await?;
         Ok(self.runs.store.forget(revocation).await?)
     }
