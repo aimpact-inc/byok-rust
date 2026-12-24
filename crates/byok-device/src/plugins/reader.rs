@@ -530,18 +530,9 @@ fn open_source_root(source: &Path) -> Result<Directory, PluginError> {
 }
 
 fn is_symlink_open_error(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::InvalidInput {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(62) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if error.raw_os_error() == Some(40) {
-        return true;
-    }
-    false
+    error.kind() == io::ErrorKind::InvalidInput
+        || (cfg!(target_os = "macos") && error.raw_os_error() == Some(62))
+        || (cfg!(target_os = "linux") && error.raw_os_error() == Some(40))
 }
 
 fn audit_package_tree(
