@@ -489,6 +489,9 @@ fn walk(steps: &[Step]) -> Vec<Table> {
                     }),
                 }
                 for view in after {
+                    // A rule that repeats without a limit would make this walk endless.
+                    let most = view.run.submission().retry.delays.len() + 1;
+                    assert!(view.run.attempts().count() <= most, "too many attempts");
                     if seen.insert(view.clone()) {
                         tables.push(table(view));
                     }
