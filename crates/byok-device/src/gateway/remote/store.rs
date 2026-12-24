@@ -217,10 +217,33 @@ impl From<RemoteError> for OpenError {
 #[derive(Clone)]
 pub struct RemoteMcpStore(Arc<StoreInner>);
 
+#[derive(Default)]
+struct LiveRegistry {
+    handles: HashMap<String, Vec<Weak<RemoteServer>>>,
+    generations: HashMap<String, u64>,
+}
+
+impl LiveRegistry {
+    fn generation(&self, id: &str) -> u64 {
+        self.generations.get(id).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, id: &str) -> Vec<Arc<RemoteServer>> {
+        let generation = self.generations.entry(id.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        self.handles
+            .remove(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|weak| weak.upgrade())
+            .collect()
+    }
+}
+
 struct StoreInner {
     directory: Mutex<Directory>,
     secrets: Box<dyn Secrets>,
-    live: Mutex<HashMap<String, Vec<Weak<RemoteServer>>>>,
+    live: Mutex<LiveRegistry>,
     /// Keeps the device root lock alive alongside `Homes` / `Providers` / `Identity`.
     _lock: DeviceRoot,
 }
@@ -264,12 +287,16 @@ impl RemoteMcpStore {
         let previous = index.servers.get(id).cloned();
         let old_url = previous.as_ref().map(|entry| entry.url.clone());
         let same_url = old_url.as_deref() == Some(validated.url.as_str());
+        let auth_changed = previous
+            .as_ref()
+            .is_some_and(|entry| entry.auth != validated.auth);
 
-        let mut next_slot = previous
+        let mut old_slot = previous
             .as_ref()
             .and_then(|entry| entry.secret_slot.clone());
+        let mut next_slot: Option<SecretSlot> = None;
         let mut pending_write: Option<(String, Zeroizing<Vec<u8>>)> = None;
-        let mut delete_old_secret = false;
+        let mut delete_old_slot: Option<SecretSlot> = None;
         let mut has_secret = false;
 
         match (&validated.auth, secret) {
@@ -277,9 +304,7 @@ impl RemoteMcpStore {
                 return Err(RemoteError::UnexpectedSecret);
             }
             (RemoteAuth::None, RemoteSecretChange::Keep | RemoteSecretChange::Clear) => {
-                if next_slot.is_some() {
-                    delete_old_secret = true;
-                }
+                delete_old_slot = old_slot.take();
             }
             (
                 RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. },
@@ -287,11 +312,15 @@ impl RemoteMcpStore {
             ) => {
                 validate_secret(&validated.auth, &secret)?;
                 let encoded = SecretEntry::encode(&validated.url, &secret)?;
-                let slot = match next_slot.take() {
-                    Some(slot) => slot,
-                    None => SecretSlot::new()?,
+                let mut slot = if same_url {
+                    match old_slot.take() {
+                        Some(slot) => slot,
+                        None => SecretSlot::new()?,
+                    }
+                } else {
+                    delete_old_slot = old_slot.take();
+                    SecretSlot::new()?
                 };
-                let mut slot = slot;
                 slot.stores.insert(self.place());
                 let key_name = slot.key_name();
                 next_slot = Some(slot);
@@ -302,24 +331,31 @@ impl RemoteMcpStore {
                 if !same_url {
                     return Err(RemoteError::NothingToKeep);
                 }
-                let Some(slot) = &next_slot else {
+                let Some(slot) = old_slot.take() else {
                     return Err(RemoteError::NothingToKeep);
                 };
-                let existing = self.read_secret_for(id, &validated.url, slot)?;
+                let existing = self.read_secret_for(id, &validated.url, &slot)?;
                 let Some(existing) = existing else {
                     return Err(RemoteError::NothingToKeep);
                 };
                 validate_secret(&validated.auth, &existing)?;
+                next_slot = Some(slot);
                 has_secret = true;
             }
             (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, RemoteSecretChange::Clear) => {
-                if next_slot.is_some() {
-                    delete_old_secret = true;
-                }
+                delete_old_slot = old_slot.take();
             }
         }
 
-        if delete_old_secret && let Some(mut slot) = next_slot.take() {
+        let mut disconnected = false;
+        let secret_or_auth_changed =
+            auth_changed || delete_old_slot.is_some() || pending_write.is_some();
+        if previous.is_some() && (!same_url || secret_or_auth_changed) {
+            self.mark_live_disconnected(id, "remote MCP server configuration changed");
+            disconnected = true;
+        }
+
+        if let Some(mut slot) = delete_old_slot {
             self.0.secrets.delete(&slot.key_name())?;
             slot.stores.remove(&self.place());
             if !slot.stores.is_empty() {
@@ -339,10 +375,6 @@ impl RemoteMcpStore {
         // crash in between never orphans an unreachable secret in KeyStore.
         index.write(&directory, seen)?;
 
-        if let Some((key_name, encoded)) = pending_write {
-            self.0.secrets.write(&key_name, &encoded)?;
-        }
-
         if let Some(old_url) = old_url
             && old_url != validated.url.as_str()
         {
@@ -353,7 +385,13 @@ impl RemoteMcpStore {
                     allowlist.write(&directory, allow_seen)?;
                 }
             }
-            self.mark_live_disconnected(id, "remote MCP server configuration changed");
+            if !disconnected {
+                self.mark_live_disconnected(id, "remote MCP server configuration changed");
+            }
+        }
+
+        if let Some((key_name, encoded)) = pending_write {
+            self.0.secrets.write(&key_name, &encoded)?;
         }
 
         Ok(RemoteServerRecord {
@@ -458,28 +496,34 @@ impl RemoteMcpStore {
     ) -> Result<Arc<RemoteServer>, RemoteError> {
         let store = self.clone();
         let owned_id = id.to_owned();
-        let (spec, secret) = spawn_blocking(move || store.load_for_connect(&owned_id))
+        let (spec, secret, generation) = spawn_blocking(move || store.load_for_connect(&owned_id))
             .await
             .map_err(|error| RemoteError::Transport(format!("load task failed: {error}")))??;
         let server = RemoteServer::connect(spec, secret, limits).await?;
-        let mut live = lock(&self.0.live);
-        let handles = live.entry(id.to_owned()).or_default();
-        handles.retain(|weak| weak.strong_count() > 0);
-        handles.push(Arc::downgrade(&server));
+        let stale = {
+            let mut live = lock(&self.0.live);
+            if live.generation(id) != generation {
+                true
+            } else {
+                let handles = live.handles.entry(id.to_owned()).or_default();
+                handles.retain(|weak| weak.strong_count() > 0);
+                handles.push(Arc::downgrade(&server));
+                false
+            }
+        };
+        if stale {
+            server.close().await;
+            return Err(RemoteError::Transport(format!(
+                "remote MCP server `{id}` was modified or disconnected during connect"
+            )));
+        }
         Ok(server)
     }
 
     /// Disconnects all active [`RemoteServer`] connections opened for `id`, terminating in-flight
     /// calls, rejecting future calls, and sending best-effort HTTP `DELETE` for active MCP sessions.
     pub async fn disconnect(&self, id: &str) {
-        let active: Vec<Arc<RemoteServer>> = {
-            let mut live = lock(&self.0.live);
-            live.remove(id)
-                .into_iter()
-                .flatten()
-                .filter_map(|weak| weak.upgrade())
-                .collect()
-        };
+        let active = lock(&self.0.live).invalidate(id);
         for server in active {
             server.close().await;
         }
@@ -512,6 +556,32 @@ impl RemoteMcpStore {
             allowlist.write(&directory, seen)?;
         }
         Ok(())
+    }
+
+    /// Atomically persists `(server.url(), tool)` only if `server` has not been disconnected while
+    /// holding `directory`, preventing `AlwaysAllow` from resurrecting allowlist entries after a
+    /// concurrent `remove_server` or URL-changing `put_server`.
+    pub(super) fn allow_if_open(
+        &self,
+        server: &RemoteServer,
+        tool: &str,
+    ) -> Result<Result<(), String>, RemoteError> {
+        let canonical = canonicalize_url(server.url())?;
+        validate_tool_name(tool)?;
+        let directory = self.directory();
+        if let Some(reason) = server.closed_reason() {
+            return Ok(Err(reason));
+        }
+        let (mut allowlist, seen) = AllowlistFile::read(&directory)?;
+        let inserted = allowlist
+            .entries
+            .entry(canonical.into())
+            .or_default()
+            .insert(tool.to_owned());
+        if inserted {
+            allowlist.write(&directory, seen)?;
+        }
+        Ok(Ok(()))
     }
 
     /// Removes one `(canonical_server_url, tool)` entry from the device allowlist.
@@ -567,9 +637,10 @@ impl RemoteMcpStore {
     fn load_for_connect(
         &self,
         id: &str,
-    ) -> Result<(RemoteSpec, Option<RemoteSecret>), RemoteError> {
+    ) -> Result<(RemoteSpec, Option<RemoteSecret>, u64), RemoteError> {
         validate_id(id)?;
         let directory = self.directory();
+        let generation = lock(&self.0.live).generation(id);
         let (index, _) = ServersIndex::read(&directory)?;
         let entry = index
             .servers
@@ -597,6 +668,7 @@ impl RemoteMcpStore {
                 headers: BTreeMap::new(),
             },
             secret,
+            generation,
         ))
     }
 
@@ -637,14 +709,7 @@ impl RemoteMcpStore {
     }
 
     fn mark_live_disconnected(&self, id: &str, reason: &str) {
-        let active: Vec<Arc<RemoteServer>> = {
-            let mut live = lock(&self.0.live);
-            live.remove(id)
-                .into_iter()
-                .flatten()
-                .filter_map(|weak| weak.upgrade())
-                .collect()
-        };
+        let active = lock(&self.0.live).invalidate(id);
         for server in active {
             server.mark_disconnected(reason);
         }

@@ -78,7 +78,7 @@ pub(super) fn parse_jsonrpc_message(
                     ))
                 };
             }
-            if let Some(error) = object.get("error") {
+            if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
                 let msg = error
                     .get("message")
@@ -115,7 +115,7 @@ pub(super) fn format_reqwest_error(error: reqwest::Error) -> String {
 struct SseParser {
     line_buf: Vec<u8>,
     saw_cr: bool,
-    started: bool,
+    first_line_done: bool,
     event_type: Option<String>,
     data_buf: String,
     has_data: bool,
@@ -127,14 +127,7 @@ impl SseParser {
         chunk: &[u8],
         expected_id: u64,
     ) -> Result<Option<Result<Value, String>>, SseError> {
-        let mut slice = chunk;
-        if !self.started && !slice.is_empty() {
-            self.started = true;
-            if let Some(stripped) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                slice = stripped;
-            }
-        }
-        for &byte in slice {
+        for &byte in chunk {
             if self.saw_cr {
                 self.saw_cr = false;
                 if byte == b'\n' {
@@ -161,10 +154,17 @@ impl SseParser {
 
     fn finish_line(&mut self, expected_id: u64) -> Result<Option<Result<Value, String>>, SseError> {
         if self.line_buf.is_empty() {
+            self.first_line_done = true;
             return self.dispatch_event(expected_id);
         }
-        let line = std::str::from_utf8(&self.line_buf)
+        let raw_line = std::str::from_utf8(&self.line_buf)
             .map_err(|_| SseError::Protocol("SSE stream contained invalid UTF-8".into()))?;
+        let line = if !self.first_line_done {
+            self.first_line_done = true;
+            raw_line.strip_prefix('\u{FEFF}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         if !line.starts_with(':') {
             let (field, raw_value) = match line.split_once(':') {
                 Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
@@ -214,5 +214,23 @@ impl SseParser {
             JsonRpcOutcome::RpcError(message) => Ok(Some(Err(message))),
             JsonRpcOutcome::Ignore => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sse_parser_strips_bom_split_across_chunks_and_ignores_null_error() {
+        let mut parser = SseParser::default();
+        assert!(parser.feed(&[0xEF], 1).unwrap().is_none());
+        assert!(parser.feed(&[0xBB], 1).unwrap().is_none());
+        let body =
+            b"\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true},\"error\":null}\n\n";
+        let outcome = parser.feed(body, 1).unwrap().unwrap().unwrap();
+        assert_eq!(outcome, json!({"ok": true}));
     }
 }

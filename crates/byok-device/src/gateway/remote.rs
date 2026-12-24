@@ -183,13 +183,11 @@ impl Permission for RemotePermission {
             full_name: call.name.clone(),
             arguments: call.arguments.clone(),
         };
-        let decision = {
-            let _guard = self.server.enter_inflight()?;
-            tokio::select! {
-                biased;
-                reason = self.server.wait_disconnected() => return Err(reason),
-                decision = approver.decide(&request) => decision,
-            }
+        let _guard = self.server.enter_inflight()?;
+        let decision = tokio::select! {
+            biased;
+            reason = self.server.wait_disconnected() => return Err(reason),
+            decision = approver.decide(&request) => decision,
         };
         if let Some(reason) = self.server.closed_reason() {
             return Err(reason);
@@ -197,13 +195,14 @@ impl Permission for RemotePermission {
         match decision {
             ApprovalDecision::AllowOnce => Ok(self.grant.clone()),
             ApprovalDecision::AlwaysAllow => {
-                let server_url = self.server.url().to_owned();
+                let server = self.server.clone();
                 let tool_owned = tool.to_owned();
                 let store = self.store.clone();
-                spawn_blocking(move || store.allow(&server_url, &tool_owned))
+                let persisted = spawn_blocking(move || store.allow_if_open(&server, &tool_owned))
                     .await
                     .map_err(|error| format!("failed to persist remote MCP allowlist: {error}"))?
                     .map_err(|error| format!("failed to persist remote MCP allowlist: {error}"))?;
+                persisted?;
                 Ok(self.grant.clone())
             }
             ApprovalDecision::Deny(reason) => Err(reason),
@@ -347,7 +346,8 @@ impl RemoteServer {
             self.name
         ));
         loop {
-            let notified = self.drained.notified();
+            let mut notified = std::pin::pin!(self.drained.notified());
+            notified.as_mut().enable();
             if lock(&self.state).active_calls == 0 {
                 break;
             }
@@ -548,6 +548,15 @@ impl RemoteServer {
             .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
+            if status.as_u16() == 404 && session_id.is_some() {
+                let reason = format!(
+                    "remote MCP server `{}` session expired (HTTP 404)",
+                    self.name
+                );
+                lock(&self.state).session_id = None;
+                self.mark_disconnected(&reason);
+                return Err(RemoteError::Protocol(reason));
+            }
             return Err(classify_http_status(&self.name, status.as_u16()));
         }
 

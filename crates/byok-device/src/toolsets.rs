@@ -136,6 +136,7 @@ enum Entry {
     Remote {
         store: RemoteMcpStore,
         toolset: Arc<RemoteToolset>,
+        expected_name: String,
     },
 }
 
@@ -297,6 +298,7 @@ impl Toolsets {
                     Entry::Remote {
                         store: store.clone(),
                         toolset: Arc::new(toolset),
+                        expected_name: record.name,
                     },
                 )
                 .is_some()
@@ -361,8 +363,12 @@ impl Toolsets {
             match self.all.get(id).ok_or_else(|| not_here(id))? {
                 Entry::Host(toolset) => requested_host.push(toolset.clone()),
                 Entry::Stdio(toolset) => requested_stdio.push(toolset.clone()),
-                Entry::Remote { store, toolset } => {
-                    requested_remote.push((store.clone(), toolset.clone()));
+                Entry::Remote {
+                    store,
+                    toolset,
+                    expected_name,
+                } => {
+                    requested_remote.push((store.clone(), toolset.clone(), expected_name.clone()));
                 }
             }
         }
@@ -439,9 +445,28 @@ impl Toolsets {
 
         let mut remote_tools: Vec<Arc<RemoteTaskTools>> =
             Vec::with_capacity(requested_remote.len());
-        for (store, toolset) in requested_remote {
+        for (store, toolset, expected_name) in requested_remote {
             match store.connect(toolset.id.as_str(), Limits::default()).await {
                 Ok(server) => {
+                    if server.name() != expected_name {
+                        let actual_name = server.name().to_owned();
+                        server.close().await;
+                        for started in stdio_tools {
+                            started.close().await;
+                        }
+                        for connected in remote_tools {
+                            connected.close().await;
+                        }
+                        return Err(Refusal {
+                            reason: format!(
+                                "remote MCP server `{}` changed name from `{expected_name}` to `{actual_name}`",
+                                toolset.id.as_str()
+                            ),
+                            code: None,
+                            cause: None,
+                            retryable: false,
+                        });
+                    }
                     let permission = RemotePermission::with_grant(
                         store,
                         server.clone(),

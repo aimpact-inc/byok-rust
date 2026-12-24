@@ -33,13 +33,7 @@ struct Hints {
 struct Known {
     name: String,
     #[serde(default)]
-    annotations: KnownHints,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct KnownHints {
-    read_only_hint: bool,
+    annotations: Option<Value>,
 }
 
 impl Listed {
@@ -149,7 +143,14 @@ impl Listed {
         for tool in &all {
             let known: Known =
                 serde_json::from_str(tool.get()).map_err(|error| self.no_list(&error))?;
-            if (trust_read_only_hint && known.annotations.read_only_hint) || also(&known.name) {
+            let read_only_hint = trust_read_only_hint
+                && known
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get("readOnlyHint"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if read_only_hint || also(&known.name) {
                 kept.push(tool.get());
             }
         }

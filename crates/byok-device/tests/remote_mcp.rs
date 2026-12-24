@@ -171,6 +171,8 @@ struct MockState {
     emit_list_changed_in_sse: bool,
     hang_tool: Option<String>,
     hang_started: Arc<Notify>,
+    hold_initialize: Option<(Arc<Notify>, Arc<Notify>)>,
+    expire_session_on_call: bool,
     redirect_to: Option<String>,
     received_headers: Vec<(String, BTreeMap<String, String>)>,
     deleted_sessions: Vec<(Option<String>, Option<String>)>,
@@ -264,6 +266,8 @@ fn mock_state(auth: ExpectedAuth, mode: ResponseMode, session_id: Option<&str>) 
         emit_list_changed_in_sse: false,
         hang_tool: None,
         hang_started: Arc::new(Notify::new()),
+        hold_initialize: None,
+        expire_session_on_call: false,
         redirect_to: None,
         received_headers: Vec::new(),
         deleted_sessions: Vec::new(),
@@ -371,8 +375,23 @@ async fn handle_mock_http(
     }
     let id = id.unwrap();
 
+    if method == "initialize" {
+        let hold = state.lock().unwrap().hold_initialize.clone();
+        if let Some((entered, release)) = hold {
+            entered.notify_waiters();
+            release.notified().await;
+        }
+    }
+
     // Enforce Mcp-Session-Id & MCP-Protocol-Version on all post-initialize requests.
     if method != "initialize" {
+        if method == "tools/call" && state.lock().unwrap().expire_session_on_call {
+            return full_body(
+                StatusCode::NOT_FOUND,
+                Some("application/json"),
+                r#"{"error":"session expired"}"#,
+            );
+        }
         let (expected_sid, expected_ver) = {
             let guard = state.lock().unwrap();
             (guard.session_id.clone(), guard.protocol_version.clone())
@@ -2337,4 +2356,354 @@ async fn remove_server_unconditionally_clears_registration_allowlist_and_retires
         secrets_a.snapshot().is_empty(),
         "retired slot in second key store Place must be purged"
     );
+}
+
+// --- Test 9: multi-threaded close never deadlocks under concurrent in-flight calls --------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithreaded_close_while_calls_in_flight_never_deadlocks() {
+    for _ in 0..16 {
+        let mut st = mock_state(ExpectedAuth::None, ResponseMode::Json, Some("sid-mt"));
+        st.hang_tool = Some("read_info".into());
+        let hang_started = st.hang_started.clone();
+        let srv = MockRemoteServer::start(st).await;
+
+        let server = RemoteServer::connect(
+            RemoteSpec {
+                name: "mt".into(),
+                url: srv.url(),
+                auth: RemoteAuth::None,
+                headers: BTreeMap::new(),
+            },
+            None,
+            Limits {
+                answer_bytes: 64 * 1024,
+                time: Duration::from_secs(10),
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let call_server = server.clone();
+        let call = tokio::spawn(async move { call_server.call("read_info", "{}").await });
+        timeout(SOON, hang_started.notified()).await.unwrap();
+
+        timeout(Duration::from_secs(3), server.close())
+            .await
+            .expect("close() deadlocked waiting for drained notify");
+        let err = timeout(SOON, call).await.unwrap().unwrap().unwrap_err();
+        assert!(err.contains("disconnected"), "{err}");
+    }
+}
+
+// --- Test 10: remove/disconnect during in-flight connect handshake invalidates the result -------
+
+#[tokio::test]
+async fn connect_invalidated_when_removed_or_disconnected_during_handshake() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(secrets)).unwrap();
+
+    for action in ["remove", "disconnect"] {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut st = mock_state(ExpectedAuth::None, ResponseMode::Json, Some("sid-race"));
+        st.hold_initialize = Some((entered.clone(), release.clone()));
+        let srv = MockRemoteServer::start(st).await;
+
+        store
+            .put_server(
+                "race.mcp",
+                RemoteSpec {
+                    name: "race".into(),
+                    url: srv.url(),
+                    auth: RemoteAuth::None,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Keep,
+            )
+            .unwrap();
+
+        let connect_store = store.clone();
+        let connect_task =
+            tokio::spawn(async move { connect_store.connect("race.mcp", Limits::default()).await });
+        timeout(SOON, entered.notified()).await.unwrap();
+
+        if action == "remove" {
+            assert!(store.remove_server("race.mcp").unwrap());
+        } else {
+            store.disconnect("race.mcp").await;
+        }
+        release.notify_waiters();
+
+        let err = timeout(SOON, connect_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("modified or disconnected"),
+            "{action}: {err}"
+        );
+        // Clean up the server if disconnect was tested.
+        let _ = store.remove_server("race.mcp");
+    }
+}
+
+// --- Test 11: URL change partial KeyStore write failure & same-URL secret rotation --------------
+
+struct FailNextWriteSecrets {
+    inner: MemorySecrets,
+    fail_writes: Arc<AtomicUsize>,
+}
+
+impl Secrets for FailNextWriteSecrets {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        self.inner.read(name)
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        if self.fail_writes.load(Ordering::SeqCst) > 0 {
+            self.fail_writes.fetch_sub(1, Ordering::SeqCst);
+            return Err(KeyStoreError::TimedOut);
+        }
+        self.inner.write(name, secret)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.inner.delete(name)
+    }
+
+    fn file(&self) -> Option<&Path> {
+        self.inner.file()
+    }
+}
+
+#[tokio::test]
+async fn url_change_write_failure_prunes_allowlist_and_same_url_rotation_disconnects() {
+    let (_tmp, root) = temp_root();
+    let inner = MemorySecrets::default();
+    let fail_writes = Arc::new(AtomicUsize::new(0));
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(
+        &device_root,
+        Box::new(FailNextWriteSecrets {
+            inner: inner.clone(),
+            fail_writes: fail_writes.clone(),
+        }),
+    )
+    .unwrap();
+
+    let srv_a = MockRemoteServer::start(mock_state(
+        ExpectedAuth::Bearer("key-a".into()),
+        ResponseMode::Json,
+        None,
+    ))
+    .await;
+    let srv_b = MockRemoteServer::start(mock_state(
+        ExpectedAuth::Bearer("key-b".into()),
+        ResponseMode::Json,
+        None,
+    ))
+    .await;
+
+    store
+        .put_server(
+            "rot.mcp",
+            RemoteSpec {
+                name: "rot".into(),
+                url: srv_a.url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("key-a")),
+        )
+        .unwrap();
+    store.allow(&srv_a.url(), "read_info").unwrap();
+
+    // Same-URL secret rotation disconnects live connections.
+    let live_same = store.connect("rot.mcp", Limits::default()).await.unwrap();
+    store
+        .put_server(
+            "rot.mcp",
+            RemoteSpec {
+                name: "rot".into(),
+                url: srv_a.url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("key-a")),
+        )
+        .unwrap();
+    assert!(live_same.is_closed());
+
+    // URL change where KeyStore::write fails must NOT poison list_servers, MUST prune old-URL
+    // allowlist, and MUST disconnect live connections.
+    let live_before_move = store.connect("rot.mcp", Limits::default()).await.unwrap();
+    fail_writes.store(1, Ordering::SeqCst);
+    let err = store
+        .put_server(
+            "rot.mcp",
+            RemoteSpec {
+                name: "rot".into(),
+                url: srv_b.url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("key-b")),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RemoteError::KeyStore(KeyStoreError::TimedOut)
+    ));
+    assert!(live_before_move.is_closed());
+    assert!(store.list_allowlist().unwrap().is_empty());
+    let listed = store.list_servers().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].url, srv_b.url());
+    assert!(!listed[0].has_secret);
+}
+
+// --- Test 12: annotations: null in read-only session, HTTP 404 session expiry, & rename guard ---
+
+#[tokio::test]
+async fn null_annotations_read_only_and_http_404_session_expiry_and_rename_guard() {
+    let (_tmp, root) = temp_root();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+
+    let mut st = mock_state(ExpectedAuth::None, ResponseMode::Json, Some("sid-404"));
+    st.tools = vec![json!({
+        "name": "null_ann",
+        "description": "Has null annotations",
+        "inputSchema": { "type": "object" },
+        "annotations": null
+    })];
+    st.expire_session_on_call = true;
+    let srv = MockRemoteServer::start(st).await;
+
+    store
+        .put_server(
+            "remote.docs",
+            RemoteSpec {
+                name: "edge".into(),
+                url: srv.url(),
+                auth: RemoteAuth::None,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Keep,
+        )
+        .unwrap();
+
+    // Read-only gateway must succeed with zero tools even when remote sends `"annotations": null`.
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let serving = gateway
+        .serve_remote(&store, "remote.docs", None, true)
+        .await
+        .unwrap();
+    let agent = GatewayAgent::connect(&serving).await;
+    assert_eq!(agent.list_tools(1).await, Vec::<Value>::new());
+    serving.close().await;
+
+    // HTTP 404 on a stateful session clears Mcp-Session-Id and disconnects the server cleanly.
+    let deleted_before = srv.deleted_sessions().len();
+    let server = store
+        .connect("remote.docs", Limits::default())
+        .await
+        .unwrap();
+    let err = server.call("null_ann", "{}").await.unwrap_err();
+    assert!(err.contains("session expired"), "{err}");
+    assert!(server.is_closed());
+    assert_eq!(server.session_id(), None);
+    server.close().await;
+    assert_eq!(srv.deleted_sessions().len(), deleted_before);
+
+    // Renaming a server in the store after Toolsets::remote built its registry is rejected when
+    // opening the task's toolsets (prevents colliding with reserved or sibling server names).
+    let toolsets = Toolsets::remote(
+        store.clone(),
+        vec![RemoteToolset {
+            id: ToolsetId::new("remote.docs").unwrap(),
+            approver: None,
+            gate: None,
+        }],
+    )
+    .unwrap();
+    store
+        .put_server(
+            "remote.docs",
+            RemoteSpec {
+                name: "byokagentresult".into(),
+                url: srv.url(),
+                auth: RemoteAuth::None,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Keep,
+        )
+        .unwrap();
+
+    let (_tmp_dev, dev_root) = temp_root();
+    let dev_device_root = DeviceRoot::open(&dev_root).unwrap();
+    let providers =
+        Arc::new(Providers::open(&dev_device_root, Box::new(MemorySecrets::default())).unwrap());
+    let homes = dev_device_root.recover().await;
+    let mailbox_store = SqliteMailbox::open(&dev_root.join("mailbox")).unwrap();
+    let (post, _connection) = Connection::open(Arc::new(mailbox_store)).await.unwrap();
+    let speaker = Speaker {
+        device_id: "device-1".into(),
+        client_version: Some(ClientVersion::new("1.0.0").unwrap()),
+        ingress: watch::channel(None).1,
+    };
+    let profile_store = SqliteProfileStore::open(&dev_root.join("profiles")).unwrap();
+    let profiles = Arc::new(Profiles::new(Arc::new(profile_store), Arc::new(NoReceipts)));
+    let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
+    let journal = Arc::new(SqliteJournal::open(&dev_root.join("journal")).unwrap());
+    let runtimes = Runtimes::new(
+        vec![Candidate {
+            runtime: Arc::new(InspectingRuntime {
+                descriptor: Descriptor {
+                    id: Executor::new("pi").unwrap(),
+                    mcp_servers: true,
+                    resume: true,
+                    ..ScriptedRuntime::plain().descriptor().clone()
+                },
+                session_ref: "sess-rename".into(),
+                mutate_on_first_call: None,
+            }),
+            executable: None,
+        }],
+        providers,
+    );
+    let admission = TaskAdmission::new(
+        runtimes,
+        BTreeMap::new(),
+        false,
+        Arc::new(NoBlobs),
+        task_outbox,
+    )
+    .with_toolsets(toolsets);
+    let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let executions = Executions::open(
+        homes,
+        journal,
+        workspaces,
+        Arc::new(RecordingOutbox { events: ev_tx }),
+    )
+    .await
+    .unwrap();
+    let (offer, content) = offer_json("task-rename", "fresh", false, "test rename");
+    executions.offer(offer.clone(), content).await.unwrap();
+    let (_, msg, body) = timeout(SOON, ev_rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(msg, Message::Settle { .. }), "{msg:?}");
+    let body_text = body.unwrap_or_default();
+    assert!(
+        body_text.starts_with("declined:") && body_text.contains("changed name"),
+        "{body_text}"
+    );
+    executions.report_answered(&offer.attempt);
+    timeout(SOON, executions.stop()).await.unwrap();
 }
