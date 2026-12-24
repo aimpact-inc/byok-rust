@@ -85,6 +85,13 @@ pub enum Why {
     NoFreshKey,
 }
 
+impl Why {
+    /// The content itself has no fault that is known. It can open at another try.
+    pub fn is_passing(&self) -> bool {
+        matches!(self, Self::Host(_) | Self::Member(MemberError::Store(_)))
+    }
+}
+
 /// A content that must not be used.
 #[derive(Debug, thiserror::Error)]
 #[error("{why}")]

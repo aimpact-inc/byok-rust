@@ -293,7 +293,7 @@ fn refusal(reason: &str) -> Declined {
 
 #[async_trait]
 impl Admission for Anybody {
-    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+    async fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
         if content == "unreadable" {
             return Err(refusal(content));
         }

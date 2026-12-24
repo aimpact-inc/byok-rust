@@ -139,6 +139,9 @@ pub enum Declined {
     /// The offer seals something, and this device cannot open its input or seal its output. The Host
     /// gets a fixed code, because a reason would have to be sealed too.
     Unopenable(OpenFault),
+    /// Nobody can say yet, because the Host did not answer. The offer is asked about again, and until
+    /// then it is neither claimed nor declined. The journal has it, also after a restart.
+    NotYet,
 }
 
 /// Why a report has no bytes. Another report takes its place, and nothing of this one is sent or
@@ -1117,10 +1120,25 @@ fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
 
 async fn admit(at: At, offer: Offer, content: String) {
     let start = Instant::now();
-    let admitted = match at.shared.workspaces.admit(&offer, &content).await {
-        // An error releases what the admission holds, because it ends the execution.
-        Ok(work) => at.shared.same_tools(&at, &work).await.map(|()| work),
-        Err(declined) => Err(declined),
+    let mut stops = at.shared.stops.subscribe();
+    let mut tries = 0;
+    let admitted = loop {
+        match at.shared.workspaces.admit(&offer, &content).await {
+            Err(Declined::NotYet) => {}
+            // An error releases what the admission holds, because it ends the execution.
+            Ok(work) => break at.shared.same_tools(&at, &work).await.map(|()| work),
+            Err(declined) => break Err(declined),
+        }
+        tokio::select! {
+            // The next start asks again.
+            () = until(&mut stops) => return,
+            () = sleep(pause(tries)) => tries += 1,
+        }
+        let entry = at.shared.journal.load(&at.attempt).await;
+        if matches!(entry, Ok(Some(entry)) if entry.execution.report().is_some()) {
+            // Cancelled in the meantime.
+            return;
+        }
     };
     at.give(match admitted {
         Ok(work) => {
@@ -1146,6 +1164,7 @@ async fn admit(at: At, offer: Offer, content: String) {
         }
         // The kernel refuses that input when nothing is sealed, and the Host would never hear.
         Err(Declined::Unopenable(fault)) => fail(fault.code(), false),
+        Err(Declined::NotYet) => unreachable!("it was asked about again"),
     });
 }
 
