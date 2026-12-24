@@ -1,7 +1,7 @@
 //! One question to the app server of Codex, before a session.
 
 use oar::McpServer;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -31,10 +31,7 @@ pub(super) async fn dead_servers(
     cwd: &Path,
     ours: &[byok_runtime::McpServer],
 ) -> io::Result<Vec<McpServer>> {
-    let params = json!({"cwd": cwd, "includeLayers": false});
-    let answer = ask(command(program, cwd), "config/read", params).await?;
-    let config = answer["config"].as_object();
-    let config = config.ok_or_else(|| silent("config/read"))?;
+    let config = config(program, cwd).await?;
     let servers = config.get("mcp_servers").and_then(Value::as_object);
     let on = servers
         .into_iter()
@@ -58,6 +55,23 @@ pub(super) async fn dead_servers(
         })
     });
     dead.collect()
+}
+
+/// Whether the user has said what a command may write, in the old way or as a set of permissions.
+pub(super) async fn names_a_sandbox(program: &Path, cwd: &Path) -> io::Result<bool> {
+    let config = config(program, cwd).await?;
+    let mut settings = ["sandbox_mode", "default_permissions"].iter();
+    Ok(settings.any(|name| config.get(*name).is_some_and(|value| !value.is_null())))
+}
+
+/// The configuration that a session in `cwd` gets.
+async fn config(program: &Path, cwd: &Path) -> io::Result<Map<String, Value>> {
+    let params = json!({"cwd": cwd, "includeLayers": false});
+    let mut answer = ask(command(program, cwd), "config/read", params).await?;
+    match answer["config"].take() {
+        Value::Object(config) => Ok(config),
+        _ => Err(silent("config/read")),
+    }
 }
 
 pub(super) async fn ask(mut command: Command, method: &str, params: Value) -> io::Result<Value> {

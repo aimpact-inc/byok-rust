@@ -8,8 +8,8 @@
 4. 每个 session 一个 worker 进程，由设备启动。它是单独的可执行文件 `byok-worker`，和 `byok` 放在同一个目录，一起发布。启动参数和 provider key 经私有管道交付。worker 再经标准输入把 key 交给 pi-runtime。
 5. pi-runtime 没有自带的读写和命令工具，只使用 byok 注册的工具。文件、命令和 Host 的 MCP 工具都由 worker 执行。
 6. 环境变量由设备算好后整份传入，driver 不读自己的环境。默认继承用户环境，去掉 `CLAUDECODE` 和 `BYOK_*`，临时目录指向受管目录。
-7. 工具审批默认交给 agent 和用户自己的配置，它要问而没有人回答的，当场算拒绝，任务接着做。Host 可以选择接管，接管后每次调用都要过 `ToolGate`；做不到的 runtime 直接拒绝启动。
-   用户可以在设备上打开“不问直接执行”（`Launch::without_asking`），也随时可以收回。打开以后，Codex 不问，也不用沙箱；Claude Code 跳过询问。用户自己写的规则仍然有效：禁止的照样禁止，Claude Code 的 `ask` 规则没有人回答就拒绝。只读的主对话和 `ToolGate` 都不受它影响。它只在设备上，不进 wire：Host 不能设，offer 带了没见过的字段一律在认领前拒绝。产品要给用户这个开关，得先让用户明确同意。
+7. 工具审批默认交给 agent 和用户自己的配置。用户没有另外规定时，agent 可以写自己的工作目录，也可以查网页；其他要问的事没有人回答，当场算拒绝，任务接着做。Host 可以选择接管，接管后每次调用都要过 `ToolGate`；做不到的 runtime 直接拒绝启动。
+   用户可以在设备上打开“不问直接执行”（`Launch::without_asking`），也随时可以收回。打开以后，Codex 不问，也不用沙箱；Claude Code 跳过询问。用户自己写的规则仍然有效：禁止的照样禁止，Claude Code 的 `ask` 规则没有人回答就拒绝。只读的主对话和 `ToolGate` 都不受它影响。它现在也管不到内置 Pi 的命令，Pi 从来不问（[#284](https://github.com/aimpact-inc/byok-rust/issues/284)）。它只在设备上，不进 wire：Host 不能设，offer 带了没见过的字段一律在认领前拒绝。产品要给用户这个开关，得先让用户明确同意。
 8. `close()` 返回成功，等于证明这个 session 的进程全部结束。证明不了就返回错误，workspace 继续锁住。
 9. 失败要注明证据来自结构化信号还是文本，并归到 wire v9 的一个失败分类。模型能写出来的文本不算证明，也不能用来分类；没有结构化原因就写“未知”。
 10. 内置 agent 的工具有用户的全部权限，和 Codex、Claude Code 一样，默认不限制在工作目录里。只有任务点名了范围，文件工具才拒绝范围之外的路径。命令不受范围限制，所以有范围的任务必须由 Host 接管审批。
@@ -30,6 +30,7 @@
 - shell 工具和 agent 跑在一起。放进 daemon，agent 就和设备密钥、账本处在同一个进程。
 - `oar` 默认读宿主环境：`Launch.clean` 默认是 `false`，也没有对外的开关。独立进程只带我们给的环境，问题一次解决。
 - `oar` 对 ACP 类 agent 没设审批策略时，默认选 `allow_always`（`src/runtimes/acp/approvals.rs`）。byok 在合约里把“谁来批”写清楚，不依赖上游默认值。
+- 默认就能写工作目录，因为写不了的话，定时整理记忆这类任务什么也没写却算成功，用户也会为了得到一个文件就打开开关。Codex 在用户没有信任过的目录里默认只读，所以用户没有写 `sandbox_mode` 时，worker 给它 `workspace-write`：命令在沙箱里跑，写不到别处，也不能联网。Claude Code 用 `acceptEdits`。能读文件又能开网页的 agent 可以把内容发出去，这一点和以前一样。
 - 打开开关后 Codex 必须连沙箱一起去掉。用户没有配置过沙箱时，只关掉询问的 Codex 写不了 Agent home，也调不了设备的工具，等于没有开（Codex 0.179.0，2026-12-24 实测）。代价是用户自己写的 `sandbox_mode` 这时也不生效。
 - 会话记得自己开始时有没有打开开关，不一样就换新会话。Codex 恢复会话时沿用存下来的权限：实测收回以后恢复旧会话，它照样写文件。
 - pi-runtime 的每次工具调用都是一条发给 worker 的请求，所以 `ToolGate` 对它天然成立。

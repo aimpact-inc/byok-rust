@@ -182,14 +182,17 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     session.control.close().await.unwrap();
 }
 
-/// The device decides about these tools, so Claude Code does not. It still refuses everything else that
-/// the user did not allow, and what the user wants to be asked about.
+/// The device decides about these tools, so Claude Code does not, and web pages are open, also for an
+/// agent that only reads. It still refuses every other command that the user did not allow, and what
+/// the user wants to be asked about.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real Claude Code in BYOK_TEST_CLAUDE"]
 async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
     let rig = Rig::new(&CLAUDE);
-    for ask_first in [&[][..], &["mcp__host__ask"]] {
+    let ask_first = ["mcp__host__ask", "WebSearch"];
+    for (ask_first, read_only) in [(&[][..], false), (&[], true), (&ask_first, false)] {
         let mut launch = rig.launch();
+        launch.read_only = read_only;
         let settings = json!({"permissions": {"allow": [], "ask": ask_first}});
         let file = rig.stage.path("home/.claude/settings.json");
         fs::write(file, settings.to_string()).unwrap();
@@ -202,10 +205,19 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         let answered = text(&events).contains(TOOL_ANSWER);
         assert_eq!(answered, ask_first.is_empty(), "{events:?}");
-        let file = rig.stage.path("workspace/file");
-        let (events, end) = ask(&mut session, "[[run touch file]]").await;
-        assert_eq!(end, TurnEnd::Completed, "{events:?}");
-        assert!(!file.exists(), "{events:?}");
+        let (events, _) = ask(&mut session, r#"[[use WebSearch {"query":"rust"}]]"#).await;
+        let is_open = |event: &Event| matches!(event, Event::ToolEnded { failed: false, .. });
+        assert_eq!(
+            events.iter().any(is_open),
+            ask_first.is_empty(),
+            "{events:?}"
+        );
+        if !read_only {
+            let file = rig.stage.path("workspace/file");
+            let (events, end) = ask(&mut session, "[[run sh -c 'echo >file']]").await;
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+            assert!(!file.exists(), "{events:?}");
+        }
         session.control.close().await.unwrap();
     }
 }
@@ -519,8 +531,8 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
     }
 }
 
-/// The user has decided nothing but one command that no agent may run. Without the switch nobody
-/// answers, and the agent goes on at once.
+/// The user has decided nothing but one command that no agent may run. Without the switch the agent
+/// writes in its working directory. Nobody answers when it asks for more, and it goes on at once.
 async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
     for (name, without_asking) in [("asks", false), ("free", true)] {
         let mut launch = rig.launch();
@@ -532,12 +544,14 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
             let is_plea = call.contains("require_escalated");
             let (events, end) = ask(&mut session, format!("[[use {call}]]")).await;
             assert_eq!(end, TurnEnd::Completed, "{events:?}");
-            assert_eq!(
-                file.exists(),
-                without_asking && !is_plea,
-                "{file:?} {events:?}"
-            );
+            assert_eq!(file.exists(), !is_plea, "{file:?} {events:?}");
         }
+        let outside = rig.stage.path(&format!("home/{name}"));
+        // The shell of Git for Windows takes such a path.
+        let path = outside.display().to_string().replace('\\', "/");
+        let (events, end) = ask(&mut session, format!("[[run touch {path}]]")).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert_eq!(outside.exists(), without_asking, "{events:?}");
         let (events, end) = ask(&mut session, "[[run touch forbidden]]").await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(
@@ -546,6 +560,21 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
         );
         session.control.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+async fn codex_stays_in_the_sandbox_that_its_user_chose() {
+    let rig = Rig::new(&CODEX);
+    let launch = rig.launch();
+    let file = rig.stage.path("home/.codex/config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    fs::write(&file, config.replace("danger-full-access", "read-only")).unwrap();
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[run touch file]]").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(!rig.stage.path("workspace/file").exists(), "{events:?}");
+    session.control.close().await.unwrap();
 }
 
 /// It cannot leave such a server out, so it does not begin, and says which one it is.

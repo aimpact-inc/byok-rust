@@ -74,13 +74,19 @@ struct Agent {
     oldest: &'static str,
     /// The arguments that make the agent take the key over its stdin and keep it in memory.
     provider_key: Option<&'static [&'static str]>,
-    /// The configuration of the user decides, and nobody answers a question.
+    /// The rules of the user decide, and nobody answers a question. Without a rule the agent writes in
+    /// its working directory and opens web pages.
     own_rules: Permissions,
+    /// More arguments for `own_rules`, unless the configuration of the user names a sandbox.
+    sandbox: &'static [&'static str],
     /// See [`Launch::without_asking`].
     without_asking: Permissions,
-    /// The arguments after which the agent runs every tool of these MCP servers without asking. The
-    /// device asks for those itself. What the user forbids stays forbidden.
-    allow_servers: fn(&[&str]) -> Vec<String>,
+    /// See [`Launch::read_only`]. What the user allows the agent otherwise does not count.
+    only_reads: Permissions,
+    user_servers: UserServers,
+    /// The arguments after which the agent opens web pages and runs every tool of these MCP servers
+    /// without asking. The device asks for the servers itself. What the user forbids stays forbidden.
+    allow: fn(&[&str]) -> Vec<String>,
     without_proxy: WithoutProxy,
     /// See [`Turns`].
     names_inputs: bool,
@@ -89,7 +95,6 @@ struct Agent {
     account: Account,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
-    read_only: ReadOnly,
 }
 
 /// How `oar` starts an agent. It turns the questions of an agent off when it is not told otherwise.
@@ -100,42 +105,14 @@ struct Permissions {
     env: &'static [(&'static str, &'static str)],
 }
 
-/// How an agent is kept from every change. What the user allows it otherwise does not count.
+/// What an agent that only reads gets in place of the MCP servers of its user, because nobody here
+/// knows what those do.
 #[derive(Clone, Copy, Debug)]
-enum ReadOnly {
-    /// Codex gets no shell, although it then reads no files: a command that a rule of the user allows
-    /// runs outside of every sandbox. The read-only sandbox is for its other tools.
-    WithoutShell,
-    /// The built-in tools that Claude Code keeps. A list of those that it may not use would miss the
-    /// next one that runs commands.
-    Tools(&'static str),
-}
-
-impl ReadOnly {
-    fn apply(self, options: &mut SessionOptions) {
-        match self {
-            Self::WithoutShell => {
-                // `oar` then also turns the questions of Codex off, because nobody would answer them,
-                // and repeats the sandbox when it resumes a session.
-                options.native_permissions = None;
-                let sandbox = Some("read-only".into());
-                options.env.insert("OAR_CODEX_SANDBOX".into(), sandbox);
-                for setting in [
-                    "features.shell_tool=false",
-                    "features.plugins=false",
-                    "features.apps=false",
-                ] {
-                    options.launch_args.extend(["-c".into(), setting.into()]);
-                }
-            }
-            Self::Tools(tools) => {
-                options.launch_args.push(format!("--tools={tools}"));
-                options.user_configuration = Some(UserConfiguration::Partial {
-                    exclude: vec![ConfigurationCategory::Mcp],
-                });
-            }
-        }
-    }
+enum UserServers {
+    /// See [`app_server::dead_servers`].
+    Dead,
+    /// `oar` leaves them out.
+    None,
 }
 
 const CODEX: Agent = Agent {
@@ -147,6 +124,9 @@ const CODEX: Agent = Agent {
         args: &[],
         env: &[],
     },
+    // Without it Codex only reads in a directory that the user has not named as trusted, and nobody
+    // has named the home of an agent.
+    sandbox: &["-c", "sandbox_mode=\"workspace-write\""],
     // With the sandbox that Codex has by default it could not even write into the home of the agent,
     // and it would refuse the tools of the device.
     without_asking: Permissions {
@@ -154,9 +134,27 @@ const CODEX: Agent = Agent {
         args: &[],
         env: &[("OAR_CODEX_SANDBOX", "danger-full-access")],
     },
-    // Codex has a setting for this, but `oar` replaces every other setting of a server that it adds.
-    // So Codex asks for a tool that does not say of itself that it is harmless, and is refused.
-    allow_servers: |_| Vec::new(),
+    // `oar` then also turns the questions of Codex off, because nobody would answer them, and repeats
+    // the sandbox when it resumes a session. Codex gets no shell, although it then reads no files: a
+    // command that a rule of the user allows runs outside of every sandbox. The sandbox is for its
+    // other tools.
+    only_reads: Permissions {
+        native: None,
+        args: &[
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.apps=false",
+        ],
+        env: &[("OAR_CODEX_SANDBOX", "read-only")],
+    },
+    user_servers: UserServers::Dead,
+    // Its web search does not ask. Codex has a setting for the servers, but `oar` replaces every other
+    // setting of a server that it adds. So Codex asks for a tool that does not say of itself that it is
+    // harmless, and is refused.
+    allow: |_| Vec::new(),
     without_proxy: WithoutProxy {
         files: without_proxy::env_file,
         settings: None,
@@ -165,7 +163,6 @@ const CODEX: Agent = Agent {
     counts_cache_apart: false,
     account: Account::AppServer,
     reports_mcp: true,
-    read_only: ReadOnly::WithoutShell,
 };
 
 const CLAUDE: Agent = Agent {
@@ -173,21 +170,35 @@ const CLAUDE: Agent = Agent {
     oldest: "2.1.353",
     provider_key: None,
     // `oar` cannot leave the mode to the user here, so `defaultMode` of the user does not apply. The
-    // rules of the user do, and everything else is denied.
+    // rules of the user do, and what this mode would ask about is denied.
     own_rules: Permissions {
         native: None,
-        args: &["--permission-mode", "default"],
+        args: &["--permission-mode", "acceptEdits"],
         env: &[],
     },
+    sandbox: &[],
     without_asking: Permissions {
         native: None,
         args: &[],
         env: &[],
     },
-    allow_servers: |names| {
+    // The tools that it keeps. A list of those that it may not use would miss the next one that runs
+    // commands.
+    only_reads: Permissions {
+        native: None,
+        args: &[
+            "--permission-mode",
+            "default",
+            "--tools=Read,Glob,Grep,WebFetch,WebSearch,TodoWrite,ToolSearch",
+        ],
+        env: &[],
+    },
+    user_servers: UserServers::None,
+    allow: |names| {
         let servers = names.iter().map(|name| format!("mcp__{name}"));
-        let servers = servers.collect::<Vec<_>>().join(",");
-        vec![format!("--allowedTools={servers}")]
+        let web = ["WebFetch", "WebSearch"].map(String::from);
+        let allowed: Vec<_> = web.into_iter().chain(servers).collect();
+        vec![format!("--allowedTools={}", allowed.join(","))]
     },
     without_proxy: WithoutProxy {
         files: without_proxy::claude_settings,
@@ -197,7 +208,6 @@ const CLAUDE: Agent = Agent {
     counts_cache_apart: true,
     account: Account::AuthStatus,
     reports_mcp: false,
-    read_only: ReadOnly::Tools("Read,Glob,Grep,WebFetch,WebSearch,TodoWrite,ToolSearch"),
 };
 
 impl Agent {
@@ -288,9 +298,9 @@ impl Agent {
         installation: &Installation,
         launch: &Launch,
     ) -> Result<Vec<McpServer>, OpenError> {
-        match self.read_only {
-            ReadOnly::WithoutShell if launch.read_only => {}
-            ReadOnly::WithoutShell | ReadOnly::Tools(_) => return Ok(Vec::new()),
+        match self.user_servers {
+            UserServers::Dead if launch.read_only => {}
+            UserServers::Dead | UserServers::None => return Ok(Vec::new()),
         }
         let asked =
             app_server::dead_servers(command(installation)?, &launch.cwd, &launch.mcp_servers);
@@ -300,12 +310,37 @@ impl Agent {
         }
     }
 
-    fn options(&self, launch: Launch, dead: Vec<McpServer>) -> Result<SessionOptions, OpenError> {
+    /// What the user decided about a sandbox wins, whatever it is.
+    async fn sandbox(
+        &self,
+        installation: &Installation,
+        launch: &Launch,
+    ) -> Result<&'static [&'static str], OpenError> {
+        if self.sandbox.is_empty() || launch.read_only || launch.without_asking {
+            return Ok(&[]);
+        }
+        let asked = app_server::names_a_sandbox(command(installation)?, &launch.cwd);
+        match timeout(ASKED_WITHIN, asked).await {
+            Ok(Ok(true)) => Ok(&[]),
+            Ok(Ok(false)) => Ok(self.sandbox),
+            Ok(Err(error)) => Err(OpenError::Failed(error.to_string())),
+            Err(_) => Err(OpenError::Failed("the agent names no sandbox".into())),
+        }
+    }
+
+    fn options(
+        &self,
+        launch: Launch,
+        dead: Vec<McpServer>,
+        sandbox: &[&str],
+    ) -> Result<SessionOptions, OpenError> {
         let exempt = match &launch.mcp_servers[..] {
             [] => None,
             _ => Some(self.without_proxy.of(&launch)?),
         };
-        let permissions = if launch.without_asking && !launch.read_only {
+        let permissions = if launch.read_only {
+            &self.only_reads
+        } else if launch.without_asking {
             &self.without_asking
         } else {
             &self.own_rules
@@ -318,21 +353,23 @@ impl Agent {
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
-        let args = permissions.args.iter();
+        let args = permissions.args.iter().chain(sandbox);
         let args = args.chain(key_args.into_iter().flatten());
         options.launch_args = args.map(ToString::to_string).collect();
+        let names = launch.mcp_servers.iter().map(|server| &*server.name);
+        let allowed = (self.allow)(&names.collect::<Vec<_>>());
+        options.launch_args.extend(allowed);
         if let Some((env, args)) = exempt {
-            let names = launch.mcp_servers.iter().map(|server| &*server.name);
-            let allowed = (self.allow_servers)(&names.collect::<Vec<_>>());
-            options.launch_args.extend(allowed);
             options.launch_args.extend(args);
             options.env = env;
         }
         for (name, value) in permissions.env {
             options.env.insert((*name).into(), Some((*value).into()));
         }
-        if launch.read_only {
-            self.read_only.apply(&mut options);
+        if launch.read_only && matches!(self.user_servers, UserServers::None) {
+            options.user_configuration = Some(UserConfiguration::Partial {
+                exclude: vec![ConfigurationCategory::Mcp],
+            });
         }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
@@ -394,7 +431,8 @@ impl Runtime for Cli {
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
         let dead = self.agent.dead_servers(&installation, &launch).await?;
-        let options = self.agent.options(launch, dead)?;
+        let sandbox = self.agent.sandbox(&installation, &launch).await?;
+        let options = self.agent.options(launch, dead, sandbox)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
