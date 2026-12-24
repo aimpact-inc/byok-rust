@@ -19,6 +19,8 @@ const ROLE: &str = "TOOL_ROLE";
 
 pub fn launch(stage: &Stage) -> Launch {
     let mut launch = stage.launch();
+    // Otherwise no command runs.
+    launch.without_asking = true;
     let names = ["PATH", "SystemRoot", "ProgramFiles"];
     // See `byok_platform::shell`: a stage that is gone would be the `/tmp` of the other tests.
     let shared: &[&str] = if cfg!(windows) { &["TEMP", "TMP"] } else { &[] };

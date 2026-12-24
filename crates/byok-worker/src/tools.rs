@@ -1,8 +1,16 @@
 //! The tools of the built-in agent, as [Pi](https://github.com/earendil-works/pi) has them.
 //!
-//! `read`, `bash`, `edit` and `write` have the rights of the user, on every path, as the tools of
-//! other coding agents do. Only a task that names a [scope](Launch::file_scope) keeps the file
-//! tools inside it.
+//! `read` and `web_fetch` are always open. What `bash`, `edit` and `write` may do is a decision of the
+//! user or of the Host:
+//!
+//! - While the user lets the agents [work without asking](Launch::without_asking), they have the rights
+//!   of the user, on every path.
+//! - Otherwise nobody answers a question, so `bash` is refused, and `edit` and `write` stay in the
+//!   working directory. No command passes: to tell the harmless ones would mean to judge the text of a
+//!   shell command, and no sandbox would catch a wrong guess.
+//! - With a [`ToolGate`](byok_runtime::ToolGate) the Host decides about each call instead.
+//!
+//! A task that names a [scope](Launch::file_scope) keeps all the file tools inside it.
 //!
 //! **`bash` is no sandbox, also with a scope.** A command reads and writes every file of the user
 //! and uses the network, and no check of a path can change that. So a scope is only taken together
@@ -29,7 +37,7 @@ mod write;
 
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::{FileRoot, Launch, StillRunning};
-use files::Files;
+use files::{By, Files};
 pub(crate) use image::attached;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -191,6 +199,7 @@ pub struct Tools(Arc<Session>);
 
 struct Session {
     cwd: PathBuf,
+    runs_commands: bool,
     /// For the output of commands that is too long for an answer.
     scratch: PathBuf,
     files: Files,
@@ -231,19 +240,32 @@ impl Tools {
     /// Commands get `launch.env` and nothing of the environment of this process. A variable that
     /// holds the provider key or the address of an MCP server is left out.
     ///
-    /// Without a scope the file tools may use every path. With one, they stay in its directories
-    /// and follow no link there.
+    /// With a scope the file tools stay in its directories and follow no link there. The same holds
+    /// for changes, in the working directory, when nobody answers for the user. It does not make the
+    /// temporary directory writable: the skills of the task are there, and nothing but a command needs
+    /// a place for files of its own.
     pub fn open(launch: &Launch, trees: Arc<ProcessTrees>) -> io::Result<Self> {
         let cwd = std::path::absolute(&launch.cwd)?;
         // A command that wrote too much is answered with the name of a file there.
         let scratch = std::path::absolute(&launch.scratch)?;
-        let scope = launch.file_scope.clone().map(|mut roots| {
-            roots.push(FileRoot {
-                path: scratch.clone(),
-                writable: false,
-            });
-            roots
-        });
+        let may_do_all = launch.without_asking || launch.tool_gate.is_some();
+        let limit = match &launch.file_scope {
+            Some(roots) => {
+                let mut roots = roots.clone();
+                roots.push(FileRoot {
+                    path: scratch.clone(),
+                    writable: false,
+                });
+                Some((By::Task, roots))
+            }
+            None if may_do_all => None,
+            None => {
+                let path = cwd.clone();
+                let writable = true;
+                Some((By::User, vec![FileRoot { path, writable }]))
+            }
+        };
+        let limit = limit.as_ref().map(|(by, roots)| (*by, &**roots));
         let key = launch.provider_key.iter().map(|key| key.expose());
         let servers = launch.mcp_servers.iter().map(|server| &*server.url);
         let secrets: Vec<&str> = key.chain(servers).filter(|s| !s.is_empty()).collect();
@@ -261,8 +283,9 @@ impl Tools {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         Ok(Self(Arc::new(Session {
-            files: Files::new(cwd.clone(), &launch.env, scope.as_deref())?,
+            files: Files::new(cwd.clone(), &launch.env, limit)?,
             cwd,
+            runs_commands: may_do_all,
             scratch,
             env,
             trees,

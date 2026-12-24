@@ -1133,6 +1133,41 @@ mod with_a_fake {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn runs_a_command_only_when_the_user_lets_it_and_goes_on_otherwise() {
+        for without_asking in [false, true] {
+            let rig = Rig::new();
+            let mut launch = rig.launch_of(FAKE.into());
+            launch.env.extend(tool_stage::launch(&rig.stage).env);
+            launch.env.insert(stage::FAKE_PI.into(), "1".into());
+            launch.without_asking = without_asking;
+            let mut session = rig.open(launch).await.unwrap();
+            let calls = [
+                ("bash", json!({"command": "echo it ran | tee ../home/ran"})),
+                ("write", json!({"path": "../home/note", "content": "a"})),
+            ];
+            for ((tool, arguments), file) in calls.into_iter().zip(["ran", "note"]) {
+                let (events, end) = ask(&mut session, format!("use {tool} {arguments}")).await;
+                assert_eq!(end, TurnEnd::Completed);
+                let refusal = "The user of this device does not let agents";
+                let told = text(&events);
+                assert_eq!(told.starts_with(refusal), !without_asking, "{told}");
+                let file = rig.stage.path("home").join(file);
+                assert_eq!(file.exists(), without_asking, "{file:?}");
+            }
+            session.control.close().await.unwrap();
+            let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+            let frames = heard
+                .lines()
+                .map(|line| -> Value { serde_json::from_str(line).unwrap() });
+            let answers = frames.filter(|frame| frame["type"] == "external_tool_response");
+            let failed: Vec<_> = answers
+                .map(|frame| frame["result"]["isError"] == true)
+                .collect();
+            assert_eq!(failed, [!without_asking; 2]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn has_no_tool_that_changes_something_when_it_is_read_only() {
         let rig = Rig::new();
         let host = Host::start(&rig, plain(), Some("seen"));

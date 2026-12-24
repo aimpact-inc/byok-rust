@@ -30,9 +30,14 @@ fn scene() -> Scene {
 
 /// The paths of the scope are on the stage, with whether they can be written.
 fn scene_with(scope: Option<&[(&str, bool)]>) -> Scene {
+    scene_of(scope, true)
+}
+
+fn scene_of(scope: Option<&[(&str, bool)]>, without_asking: bool) -> Scene {
     let directory = tempfile::tempdir().unwrap();
     let stage = Stage(directory.path().to_owned());
     let mut launch = launch(&stage);
+    launch.without_asking = without_asking;
     launch.env.insert("HOME".into(), stage.0.clone().into());
     fs::create_dir(stage.path("out")).unwrap();
     let root = |(path, writable): &(&str, bool)| {
@@ -322,6 +327,58 @@ async fn without_a_scope_every_path_can_be_used_also_through_a_link() {
     fs::remove_file(&note).unwrap();
     let text = scene.failed("write", with_path("write", "file-link")).await;
     assert!(text.contains("ENOENT") && !note.exists(), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_asked() {
+    let scene = scene_of(None, false);
+    let outside = scene.stage.path("out/note");
+    fs::write(&outside, "secret").unwrap();
+    link(&scene.stage.path("out"), &scene.path("directory-link"));
+    link(&outside, &scene.path("file-link"));
+    let absolute = outside.to_str().unwrap().to_owned();
+    for path in [
+        &*absolute,
+        "../out/note",
+        "../out/new/note",
+        "~/out/note",
+        "../scratch/note",
+        "directory-link/note",
+        "directory-link/new/note",
+        "file-link",
+    ] {
+        for tool in ["edit", "write"] {
+            let text = scene.failed(tool, with_path(tool, path)).await;
+            let says = "The user of this device does not let agents write outside";
+            assert!(text.starts_with(says), "{tool} {path}: {text}");
+        }
+    }
+    for path in [&*absolute, "directory-link/note", "file-link"] {
+        assert_eq!(scene.ok("read", with_path("read", path)).await, "secret");
+    }
+    let text = scene
+        .failed("bash", json!({ "command": "touch ran" }))
+        .await;
+    assert_eq!(
+        text,
+        "The user of this device does not let agents run commands without asking."
+    );
+    assert!(!scene.path("ran").exists());
+    assert_eq!(
+        fs::read_dir(scene.stage.path("out")).unwrap().count(),
+        1,
+        "something is new"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"secret");
+
+    let inside = scene.path("note").to_str().unwrap().to_owned();
+    for path in ["new/deep/note", &inside] {
+        scene.ok("write", with_path("write", path)).await;
+        assert_eq!(fs::read(scene.path(path)).unwrap(), b"changed");
+    }
+    fs::write(&inside, "secret").unwrap();
+    scene.ok("edit", with_path("edit", "note")).await;
+    assert_eq!(fs::read(&inside).unwrap(), b"changed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

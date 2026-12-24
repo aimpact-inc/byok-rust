@@ -1,7 +1,7 @@
 //! Where a path leads, and which files a call may use.
 //!
-//! Without a scope the tools have the rights of the user, on every path. With one, a file is opened
-//! from the handle of a directory of the scope, one name at a time and through no link. So nothing
+//! Without a [`Limit`] the tools have the rights of the user, on every path. With one, a file is opened
+//! from the handle of one of its directories, one name at a time and through no link. So nothing
 //! outside is reached, also when a name is swapped during the call.
 
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError};
@@ -17,7 +17,22 @@ use unicode_normalization::UnicodeNormalization;
 pub(super) struct Files {
     cwd: PathBuf,
     home: Option<PathBuf>,
-    scope: Option<Vec<Root>>,
+    limit: Option<Limit>,
+}
+
+/// The only directories that a call may use.
+struct Limit {
+    by: By,
+    roots: Vec<Root>,
+}
+
+/// Who keeps a call inside its directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    /// The task names a scope. It holds for every file tool.
+    Task,
+    /// The user wants to be asked about more, and nobody asks. It holds for changes.
+    User,
 }
 
 struct Root {
@@ -31,16 +46,17 @@ struct Root {
 #[derive(Debug)]
 pub(super) enum Failure {
     Io(io::Error),
-    /// The reason, for programs and in words.
-    Denied(&'static str, &'static str),
+    Denied(By, Denial),
     /// Somebody else has changed the file since it was read.
     Changed,
 }
 
-const OUTSIDE: Failure =
-    Failure::Denied("outside_scope", "path is outside the authorized file scope");
-const READ_ONLY: Failure = Failure::Denied("read_only", "the matched root is read-only");
-const LINK: Failure = Failure::Denied("symlink", "a symlink is not allowed in a scoped path");
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Denial {
+    Outside,
+    ReadOnly,
+    Link,
+}
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
@@ -69,8 +85,25 @@ impl Failure {
                 let path = path.map(|path| format!(" '{}'", path.display()));
                 format!("{code}: {words}, {operation}{}", path.unwrap_or_default())
             }
-            Self::Denied(reason, words) => {
+            Self::Denied(By::Task, denial) => {
+                let (reason, words) = match denial {
+                    Denial::Outside => {
+                        ("outside_scope", "path is outside the authorized file scope")
+                    }
+                    Denial::ReadOnly => ("read_only", "the matched root is read-only"),
+                    Denial::Link => ("symlink", "a symlink is not allowed in a scoped path"),
+                };
                 format!("file_scope_denied: {words} ({reason}) for {tool} {given:?}")
+            }
+            Self::Denied(By::User, denial) => {
+                let link = match denial {
+                    Denial::Outside | Denial::ReadOnly => String::new(),
+                    Denial::Link => format!(", and a link in {given} can lead there"),
+                };
+                format!(
+                    "The user of this device does not let agents write outside the working folder \
+                     without asking{link}."
+                )
             }
             Self::Changed => format!(
                 "Somebody else changed {given} during this call. It keeps what they wrote. Read it \
@@ -108,6 +141,8 @@ fn not_regular() -> io::Error {
 /// A file that can be replaced.
 #[derive(Debug)]
 pub(super) struct Target {
+    /// Who does not want a link in the path.
+    by: By,
     directory: Directory,
     path: PathBuf,
 }
@@ -116,7 +151,7 @@ impl Files {
     pub(super) fn new(
         cwd: PathBuf,
         env: &BTreeMap<OsString, OsString>,
-        scope: Option<&[FileRoot]>,
+        limit: Option<(By, &[FileRoot])>,
     ) -> io::Result<Self> {
         let home = ["USERPROFILE", "HOME"].iter().find_map(|name| {
             let home = env.get(std::ffi::OsStr::new(name))?;
@@ -130,11 +165,14 @@ impl Files {
                 writable: root.writable,
             })
         };
-        let scope = scope.map(|roots| roots.iter().map(open).collect::<io::Result<_>>());
+        let limit = limit.map(|(by, roots)| {
+            let roots = roots.iter().map(open).collect::<io::Result<_>>()?;
+            Ok::<_, io::Error>(Limit { by, roots })
+        });
         Ok(Self {
             cwd,
             home,
-            scope: scope.transpose()?,
+            limit: limit.transpose()?,
         })
     }
 
@@ -195,8 +233,10 @@ impl Files {
     }
 
     fn open_exactly(&self, path: &Path) -> Result<File, Failure> {
-        if self.scope.is_some() {
-            return self.in_scope(path, false)?.open();
+        if let Some(limit) = &self.limit
+            && limit.by == By::Task
+        {
+            return limit.target(path, false)?.open();
         }
         // Looked at first, because to open a pipe can take forever.
         let metadata = fs::metadata(path)?;
@@ -211,8 +251,8 @@ impl Files {
 
     /// Creates the directories above a file.
     pub(super) fn create_parents(&self, path: &Path) -> Result<(), Failure> {
-        if self.scope.is_some() {
-            let target = self.in_scope(path, true)?;
+        if let Some(limit) = &self.limit {
+            let target = limit.target(path, true)?;
             let parent = target.path.parent().unwrap_or(Path::new(""));
             let created = target.directory.create_shared_dir_all(parent);
             created.map_err(|error| target.explain(error))?;
@@ -222,10 +262,10 @@ impl Files {
         Ok(())
     }
 
-    /// The file that a change of `path` is for. Without a scope that is what a link leads to.
+    /// The file that a change of `path` is for. Without a limit that is what a link leads to.
     pub(super) fn target(&self, path: &Path) -> Result<Target, Failure> {
-        if self.scope.is_some() {
-            return self.in_scope(path, true);
+        if let Some(limit) = &self.limit {
+            return limit.target(path, true);
         }
         let is_directory = || io::Error::from(io::ErrorKind::IsADirectory);
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -245,15 +285,18 @@ impl Files {
             return Err(is_directory().into());
         };
         Ok(Target {
+            by: By::Task,
             directory: Directory::follow(parent)?,
             path: name.into(),
         })
     }
+}
 
+impl Limit {
     /// The deepest root above the path decides.
-    fn in_scope(&self, path: &Path, write: bool) -> Result<Target, Failure> {
-        let roots = self.scope.iter().flatten();
-        let found = roots.flat_map(|root| {
+    fn target(&self, path: &Path, write: bool) -> Result<Target, Failure> {
+        let by = self.by;
+        let found = self.roots.iter().flat_map(|root| {
             let below = root
                 .paths
                 .iter()
@@ -262,8 +305,9 @@ impl Files {
         });
         let (root, below) = found
             .min_by_key(|(_, below)| below.components().count())
-            .ok_or(OUTSIDE)?;
+            .ok_or(Failure::Denied(by, Denial::Outside))?;
         let mut target = Target {
+            by,
             directory: root.directory.open_dir(Path::new(""))?,
             path: below.into(),
         };
@@ -276,7 +320,7 @@ impl Files {
         {
             directory = next;
             let id = directory.id()?;
-            for root in self.scope.iter().flatten() {
+            for root in &self.roots {
                 if root.directory.id()? == id {
                     writable = root.writable;
                     target.directory = directory.open_dir(Path::new(""))?;
@@ -285,7 +329,7 @@ impl Files {
             }
         }
         if write && !writable {
-            return Err(READ_ONLY);
+            return Err(Failure::Denied(by, Denial::ReadOnly));
         }
         Ok(target)
     }
@@ -312,7 +356,7 @@ impl Target {
         for part in self.path.components() {
             seen.push(part);
             match self.directory.kind(&seen) {
-                Ok(Kind::Link) => return LINK,
+                Ok(Kind::Link) => return Failure::Denied(self.by, Denial::Link),
                 Ok(Kind::Directory) => {}
                 Ok(Kind::Other) => return not_regular().into(),
                 Ok(Kind::File) | Err(_) => return error.into(),

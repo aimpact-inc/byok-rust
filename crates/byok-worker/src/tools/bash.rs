@@ -25,6 +25,10 @@ const HELD: usize = 2 * MAX_BYTES;
 /// A command that never stops writing must not fill the disk.
 const MAX_SAVED: u64 = 1 << 30;
 
+/// The model can pass it on to the user.
+const NOT_ALLOWED: &str =
+    "The user of this device does not let agents run commands without asking.";
+
 #[derive(Deserialize)]
 pub(super) struct Bash {
     command: String,
@@ -295,6 +299,9 @@ impl Call for Bash {
     }
 
     fn run(self: Box<Self>, session: &Session, stop: &Stop) -> Result<Answer, String> {
+        if !session.runs_commands {
+            return Err(NOT_ALLOWED.into());
+        }
         let cwd = &session.cwd;
         if !cwd.exists() {
             return Err(format!(

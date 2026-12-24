@@ -86,9 +86,9 @@ pub struct Launch {
     pub mcp_servers: Vec<McpServer>,
     /// `None` leaves tool permission to the agent and the configuration of its user.
     pub tool_gate: Option<Arc<dyn ToolGate>>,
-    /// The only directories that the file tools may use. `None` means every path of the user. It does
-    /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
-    /// is named.
+    /// The only directories that the file tools may use. With `None` the task names no limit of its own.
+    /// It does not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it
+    /// if it is named.
     pub file_scope: Option<Vec<FileRoot>>,
     /// The agent only reads and coordinates. It cannot change a file or run a command that does, and it
     /// gets no MCP server of its user, because nobody here knows what those do. It can call every tool
@@ -96,7 +96,8 @@ pub struct Launch {
     /// not look. A launch that resumes a session names the same value.
     pub read_only: bool,
     /// The user of the device lets the agent do what it would otherwise ask them about. Without it the
-    /// configuration of the user decides, and what nobody answers is refused. It does not weaken a
+    /// configuration of the user decides, and what nobody answers is refused. An agent without such a
+    /// configuration then runs no command and changes files only in `cwd`. It does not weaken a
     /// `tool_gate`, and `read_only` wins over it. A launch that resumes a session names the same value,
     /// because an agent can keep the permissions that its session began with.
     pub without_asking: bool,
