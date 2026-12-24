@@ -349,7 +349,7 @@ async fn an_offer_gets_its_tools_or_is_declined_before_the_claim() {
 #[tokio::test]
 async fn every_answer_of_the_service_tells_the_model_whether_the_tool_ran() {
     let stage = Stage::new().await;
-    let TaskTools { tools, right } = stage.tools(TOOLSET, &auto()).await.unwrap();
+    let TaskTools { tools, right, .. } = stage.tools(TOOLSET, &auto()).await.unwrap();
     let ok = |text: &str| Ok(text.to_owned());
     let failed = |text: &str| Err(text.to_owned());
     let refused = || (403, r#"{"error":"not your order"}"#.to_owned());
