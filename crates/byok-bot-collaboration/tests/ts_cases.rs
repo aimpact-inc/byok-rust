@@ -64,8 +64,8 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     (
         "a message with the authority of a Bot",
         4,
-        "`admitUserInput` merges text that the Host wrote. `Command::Send` holds only the words of a \
-         person. The Host uses `Command::Trigger` with `Authority::Bot`, which joins nothing",
+        "`admitUserInput` takes text that the Host wrote, and no command here does. \
+         `Command::Send` holds only the words of a person",
     ),
 ];
 
