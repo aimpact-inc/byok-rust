@@ -12,12 +12,19 @@
 //! | What | Where |
 //! | --- | --- |
 //! | The signing key and the KEM keys of the member | One entry of the key store |
+//! | The secret of a pairing that waits for its client, and when it began | Another entry. It is worth nothing after ten minutes. |
 //! | The first bundle, the key of the approver, the `add` of this device and the newest verified head | One record of the [`MemberStore`](byok_store::MemberStore) |
 //! | The chain and the scope keys | Memory. The Host has the chain and the wrapped keys |
 //! | How new the content is that each scope key opened | Memory. Opening the stored offer again tells it |
 //!
 //! # A crash between two writes
 //!
+//! - A new enrollment deletes both entries before it is written. A device that dies between the two is
+//!   no member, and finishes the pairing at the next start.
+//! - The secret of the pairing is written after the enrollment of the identity. A device that dies
+//!   between the two is paired and no member, and only a new pairing helps.
+//! - It is deleted after the record is written. A device that dies between the two is a member, and
+//!   the next start deletes it. Until then every start goes on with the same pairing.
 //! - The keys are written before the Host gets the bundle. A device that dies then has keys and no
 //!   record: it is no member, and [`Custody::enroll`] gives the same bundle again.
 //! - The record is written when the approval is verified. Until then a record names the member of an
@@ -27,11 +34,16 @@
 //! - A key store that lost the entry leaves a record without keys. Only a new pairing helps.
 
 mod custody;
+mod http;
 mod keyring;
+mod membership;
 mod task;
 
-pub use custody::{Custody, Member, MemberError, Relay};
-pub use keyring::{Keyring, MemberHost, Refusal, Unreachable, Why};
+pub use byok_wire::member::PairingVerification;
+pub use custody::{Custody, Member, MemberError};
+pub use keyring::{Keyring, MemberHost, NoData, Refusal, Why};
+pub use membership::Membership;
+pub(crate) use membership::State;
 pub use task::SealedTask;
 
 use getrandom::SysRng;

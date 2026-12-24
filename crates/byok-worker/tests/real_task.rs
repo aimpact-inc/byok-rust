@@ -25,10 +25,14 @@ mod support;
 #[path = "../../byok-cli/tests/stage/with_files.rs"]
 mod with_files;
 
+use byok_device::tasks::SEALED_CAPABILITY;
 use byok_host::runs::Work;
 use byok_kernel::InstallationId;
 use byok_kernel::run::{Home, Retry};
 use byok_store::{Entry, Journal as _, SqliteJournal};
+use byok_wire::proof::AgentRef;
+use byok_wire::v9::common::NonEmpty;
+use byok_wire::v9::offer::Offer;
 use byok_wire::v9::terminal::{Complete, PlainComplete};
 use byok_wire::v9::{Envelope, MessageType, Payload};
 use real::{OWN_KEY, Rig};
@@ -43,12 +47,15 @@ use std::pin::Pin;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
+use support::client::{Client, has_stored, secret};
 use support::server::Coordinator;
 use support::{PRODUCT, attempt, offer_payload, run_id, tenant};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep};
 
 const OWNER: &str = "a";
+/// What only the client and the device read. It is in no other text.
+const WORDS: &str = "what only the members read";
 /// What `byok run` says when nothing is left of the last start.
 const RUNS: &str = "byok: running with";
 
@@ -99,6 +106,10 @@ fn with_an_agent(name: &str, agent: impl Fn() -> Agent + Copy + 'static) -> Chec
 
 fn scripted() -> Checks {
     let mut checks = with_an_agent("scripted", Agent::scripted);
+    checks.push((
+        "a_sealed_task_tells_the_host_nothing".into(),
+        Box::new(|| Box::pin(a_sealed_task_tells_the_host_nothing())),
+    ));
     // Nothing on Windows asks one process to stop, and there no agent outlives its worker.
     if cfg!(unix) {
         checks.push((
@@ -523,6 +534,10 @@ impl Scene {
     }
 
     async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
+        self.give(run, self.offer(prompt, changes)).await;
+    }
+
+    fn offer(&self, prompt: &str, changes: Value) -> Offer {
         let mut offer = offer_payload("agent-1");
         for (name, value) in changes.as_object().unwrap() {
             offer[name] = value.clone();
@@ -533,10 +548,14 @@ impl Scene {
         let Payload::TaskOffer(offer) = offer.unwrap() else {
             unreachable!()
         };
+        *offer
+    }
+
+    async fn give(&self, run: &str, offer: Offer) {
         let work = Work {
             run: run_id(run),
             installation: self.installation.clone(),
-            offer: *offer,
+            offer,
             home: Home::Writer,
             wait: 60 * 60_000,
             retry: Retry::default(),
@@ -758,6 +777,65 @@ async fn a_kill_at_work_is_reported(agent: Agent) {
     device.stop(running).await;
     assert_eq!(scene.answers(), [scene.agent.answer()]);
     assert_eq!(scene.agent.tasks(), 2, "nothing ran twice");
+}
+
+/// The client approves the device while it runs. After a kill the device verifies the chain again,
+/// and the offer is there before it did.
+async fn a_sealed_task_tells_the_host_nothing() {
+    let mut scene = Scene::new(Agent::scripted()).await;
+    let (secret, mut client) = (secret(), Client::new(OWNER));
+    let code = scene.coordinator.host.code(OWNER).await;
+    let typed = secret.to_input(&NonEmpty::new(code).unwrap());
+    let server = scene.coordinator.server.clone();
+    let before = scene.device.log().len();
+    let pair = ["pair", &server, "--product", PRODUCT, "--e2ee"];
+    scene.device.tell(&pair, &typed).await;
+    let said = scene.device.log().split_off(before);
+    let id = said.split("Paired as device ").nth(1).unwrap();
+    let id = id.split_whitespace().next().unwrap().to_owned();
+    scene.installation = InstallationId::new(id.as_str()).unwrap();
+    let (device, host) = (&scene.device, &scene.coordinator.host);
+
+    let running = scene.start();
+    client.approve(host, &id, &secret).await;
+    let hello = || scene.coordinator.hello.lock().unwrap().clone();
+    let is_member = async || hello().is_some_and(|hello| hello.contains(SEALED_CAPABILITY));
+    device.until("the device is a member", is_member).await;
+    let [_, endless] = scene.agent.prompts();
+    let give = async |run: &str, prompt: &str| {
+        let offer = scene.offer(prompt, json!({}));
+        let sealed = client.seal(&format!("{run}.1"), &id, offer);
+        scene.give(run, sealed).await;
+    };
+    give("run-1", endless).await;
+    let is_at_work = async || scene.arrived("task.started") > 0 && scene.agent.is_at_work();
+    device.until("the agent is at work", is_at_work).await;
+    device.kill(running);
+
+    give("run-2", WORDS).await;
+    let running = scene.start();
+    let killed = scene.outcome("run-1").await;
+    assert!(killed.contains("\"interrupted\""), "{killed}");
+    scene.assert_completed("run-2").await;
+    device.stop(running).await;
+    scene.agent.assert_gone();
+    let complete = scene.results().pop().unwrap();
+    let complete = Payload::decode(MessageType::TaskComplete, &complete).unwrap();
+    let Payload::TaskComplete(complete) = complete else {
+        unreachable!()
+    };
+    let Complete::Sealed(complete) = *complete else {
+        panic!("in plain")
+    };
+    let agent = complete.evidence.agent_ref.as_ref().unwrap();
+    let agent = AgentRef {
+        agent_id: agent.agent_id.as_str().into(),
+        profile_revision: agent.profile_revision.as_str().into(),
+    };
+    let opened = client.open("run-2.1", &id, agent, &complete.sealed);
+    assert_eq!(opened["summary"], WORDS);
+    assert!(!has_stored(host, WORDS));
+    assert!(!device.log().contains(WORDS));
 }
 
 /// The network loses the reports until the device is killed.

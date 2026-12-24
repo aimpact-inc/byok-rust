@@ -126,8 +126,25 @@ impl Client {
 
     /// To drop the future ends the connection, and with it a long poll.
     pub async fn send(&self, request: &Request<'_>) -> Result<Answer, HttpError> {
+        self.converse(request, None).await
+    }
+
+    /// With one more header, a name and its value.
+    pub(crate) async fn send_with(
+        &self,
+        request: &Request<'_>,
+        header: (&str, &str),
+    ) -> Result<Answer, HttpError> {
+        self.converse(request, Some(header)).await
+    }
+
+    async fn converse(
+        &self,
+        request: &Request<'_>,
+        header: Option<(&str, &str)>,
+    ) -> Result<Answer, HttpError> {
         let conversation = async {
-            let response = self.start(request).await.map_err(network)?;
+            let response = self.start(request, header).await.map_err(network)?;
             read(response, request.max_answer_bytes, text).await
         };
         within(request.deadline, conversation).await
@@ -175,7 +192,11 @@ impl Client {
         url.filter(allowed).ok_or(HttpError::ServerUrl(refused))
     }
 
-    async fn start(&self, request: &Request<'_>) -> reqwest::Result<Response> {
+    async fn start(
+        &self,
+        request: &Request<'_>,
+        header: Option<(&str, &str)>,
+    ) -> reqwest::Result<Response> {
         let mut url = self.origin.clone();
         let (path, query) = match request.path.split_once('?') {
             Some((path, query)) => (path, Some(query)),
@@ -199,6 +220,9 @@ impl Client {
         }
         if let Some(key) = request.idempotency_key {
             builder = builder.header("idempotency-key", key);
+        }
+        if let Some((name, value)) = header {
+            builder = builder.header(name, value);
         }
         builder.send().await
     }

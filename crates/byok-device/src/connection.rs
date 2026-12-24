@@ -18,7 +18,7 @@ use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex}
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::profiles::Profiles;
 use crate::runtimes::Scan;
-use crate::tasks::CAPABILITIES;
+use crate::tasks::{CAPABILITIES, SEALED_CAPABILITY};
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
 use byok_store::ProfileStore;
@@ -34,6 +34,7 @@ use byok_wire::v9::{
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -62,13 +63,15 @@ const MOST_DECLARATION_BYTES: usize = 64 * 1024;
 const MAILBOX: &str = "mailbox-";
 const JOURNAL: &str = "journal-";
 const PROFILES: &str = "profiles-";
+const MEMBERS: &str = "members-";
 const DATABASE: &str = ".sqlite";
 
 /// What this device can do, as every hello says it. A hello leaves out the tools of the product
 /// when the Host does not declare them, see [`Introduction::with_toolsets`].
 #[derive(Clone, Debug)]
 pub struct Introduction {
-    pub capabilities: List<String, 0, 64>,
+    /// Without [`SEALED_CAPABILITY`], which comes and goes with the membership of the device.
+    pub capabilities: List<String, 0, 63>,
     pub client_version: Option<ClientVersion>,
     pub harnesses: Inventory<HarnessInfo>,
     pub runtime_unavailable: Option<Inventory<UnavailableHarness>>,
@@ -89,8 +92,8 @@ impl Introduction {
     }
 }
 
-/// Removes the mailbox, the journal and the profiles of a pairing that has ended, because they may
-/// hold results of the user and nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
+/// Removes the databases of a pairing that has ended, because they may hold results of the user and
+/// nobody takes them any more. Call it after [`forget`](crate::identity::forget) or
 /// after another pairing took its place, and never before: a pairing without its journal would do
 /// again what the Host delivers again.
 ///
@@ -106,9 +109,10 @@ pub fn remove_files(root: &Path, ended: &StoredPairing) -> io::Result<()> {
     Ok(())
 }
 
-/// The names of the mailbox, of the journal and of the profiles of a pairing.
-pub fn files(pairing: &StoredPairing) -> [String; 3] {
-    [MAILBOX, JOURNAL, PROFILES].map(|kind| file(kind, &pairing.origin, &pairing.installation))
+/// The names of the mailbox, of the journal, of the profiles and of the member record of a pairing.
+pub fn files(pairing: &StoredPairing) -> [String; 4] {
+    [MAILBOX, JOURNAL, PROFILES, MEMBERS]
+        .map(|kind| file(kind, &pairing.origin, &pairing.installation))
 }
 
 /// Whether the root has such a file of any pairing.
@@ -164,6 +168,10 @@ impl Session {
         self.identity.client()
     }
 
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
     pub fn installation(&self) -> &Installation {
         &self.installation
     }
@@ -205,6 +213,8 @@ pub struct HttpTransport {
     /// Has seen what the last hello said.
     introduced: Mutex<watch::Receiver<Introduction>>,
     ingress: watch::Sender<Option<ActivityIngress>>,
+    /// Whether this device is a member that opens sealed content.
+    is_member: AtomicBool,
 }
 
 impl HttpTransport {
@@ -219,6 +229,7 @@ impl HttpTransport {
             introduction,
             introduced: Mutex::new(introduced),
             ingress: watch::Sender::default(),
+            is_member: AtomicBool::new(false),
         })
     }
 
@@ -226,6 +237,16 @@ impl HttpTransport {
     /// with it.
     pub fn introduce(&self, introduction: Introduction) {
         self.introduction.send_replace(introduction);
+    }
+
+    /// Adds [`SEALED_CAPABILITY`] to the introduction, or takes it back.
+    pub(crate) fn announce_sealed(&self, is_member: bool) {
+        self.is_member.store(is_member, Ordering::SeqCst);
+        self.introduction.send_modify(|_| {});
+    }
+
+    pub(crate) fn session(&self) -> Session {
+        self.session.clone()
     }
 
     /// What the messages of the tasks say about this installation, and what the Host asks of them.
@@ -276,6 +297,11 @@ impl HttpTransport {
     /// The name of the file for the [`Self::profiles`]. Another Host counts their revisions anew.
     pub fn profiles_file(&self) -> String {
         self.file(PROFILES)
+    }
+
+    /// The name of the file for the record of the [`Custody`](crate::sealed::Custody).
+    pub fn members_file(&self) -> String {
+        self.file(MEMBERS)
     }
 
     fn file(&self, kind: &str) -> String {
@@ -330,12 +356,17 @@ impl HttpTransport {
             };
             capabilities = others;
         }
+        let mut capabilities = capabilities.to_vec();
+        if self.is_member.load(Ordering::SeqCst) {
+            capabilities.push(SEALED_CAPABILITY.to_owned());
+        }
         let version = ProtocolVersion::new(VERSION as i64).and_then(|version| {
             let versions = List::new(vec![version])?;
-            Ok((versions, SafeInteger::new(cursor.get())?))
+            let capabilities = List::new(capabilities)?;
+            Ok((versions, capabilities, SafeInteger::new(cursor.get())?))
         });
-        let Ok((protocol_versions, cursor)) = version else {
-            unreachable!("both numbers are small enough")
+        let Ok((protocol_versions, capabilities, cursor)) = version else {
+            unreachable!("the numbers are small enough, and the list has room for one more")
         };
         Hello {
             protocol_versions,
@@ -484,7 +515,7 @@ fn database(file: &str) -> Option<&str> {
     let of_sqlite = ["-wal", "-shm", "-journal"];
     let database = of_sqlite.iter().find_map(|end| file.strip_suffix(end));
     let database = database.unwrap_or(file);
-    let name = [MAILBOX, JOURNAL, PROFILES]
+    let name = [MAILBOX, JOURNAL, PROFILES, MEMBERS]
         .iter()
         .find_map(|kind| database.strip_prefix(kind))?;
     let digest = name.strip_suffix(DATABASE)?;

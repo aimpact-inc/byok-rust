@@ -5,6 +5,8 @@
 //! [`DeviceRoot`] keeps a second process away from the root, but not from a copy of it: both name
 //! the same entry, and a machine that uses both has one identity open twice.
 //!
+//! The entries next to it, with the member keys, belong to [`crate::sealed`] and go with it.
+//!
 //! What a pairing writes, and what a process that dies leaves behind:
 //!
 //! 1. The new key and the exact request, beside the enrollment that is still valid. Dead before the
@@ -62,6 +64,7 @@ pub trait Secrets: Send + Sync {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError>;
     /// Replaces the secret in one step.
     fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
+    /// An absent secret is already deleted.
     fn delete(&self, name: &str) -> Result<(), KeyStoreError>;
     /// `None` when it is the store of the system, and else the file that it is.
     fn file(&self) -> Option<&Path> {
@@ -196,6 +199,31 @@ impl Stored {
     }
 }
 
+/// The entry with the member keys of this root, and the one with the secret of a pairing whose
+/// member nobody approved yet. [`crate::sealed`] writes both.
+fn member_entries(slot: &str) -> [String; 2] {
+    let keys = format!("{slot}-member");
+    let pairing = pairing_entry(&keys);
+    [keys, pairing]
+}
+
+pub(crate) fn pairing_entry(keys: &str) -> String {
+    format!("{keys}-pairing")
+}
+
+fn delete_member(secrets: &dyn Secrets, slot: &str) -> Result<()> {
+    for entry in member_entries(slot) {
+        secrets.delete(&entry)?;
+    }
+    Ok(())
+}
+
+/// Ends the member first: while the entry of the identity is there, somebody can call this again.
+fn delete(secrets: &dyn Secrets, slot: &str) -> Result<()> {
+    delete_member(secrets, slot)?;
+    Ok(secrets.delete(slot)?)
+}
+
 /// [`Identity::unpair`] for somebody who does not know the Host, also when nobody can decode the
 /// entry. It gives what the entry said, which is nothing when nobody can decode it, and `None` when
 /// `secrets` had no entry: the pairing may be in another key store.
@@ -207,7 +235,7 @@ pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<Option<Stored>
         return Ok(None);
     };
     let entry = Entry::decode(&bytes).unwrap_or_default();
-    secrets.delete(&slot)?;
+    delete(secrets, &slot)?;
     Ok(Some(Stored::of(entry)))
 }
 
@@ -291,9 +319,20 @@ impl Identity {
     }
 
     pub fn installation(&self) -> Option<Installation> {
+        self.pairing().map(|pairing| pairing.installation)
+    }
+
+    pub fn pairing(&self) -> Option<StoredPairing> {
         let state = self.0.state();
         let enrollment = state.entry.as_ref()?.enrollment.as_ref()?;
-        Some(enrollment.installation.clone())
+        Some(enrollment.pairing())
+    }
+
+    /// The name of the entry for the member keys of this root, see
+    /// [`Custody`](crate::sealed::Custody).
+    pub(crate) fn member_entry(&self) -> String {
+        let [keys, _] = member_entries(&self.0.slot);
+        keys
     }
 
     /// To the only Host that this identity speaks to.
@@ -408,7 +447,8 @@ impl Identity {
         .await
     }
 
-    /// Forgets the key, the pairing and an unfinished one. The Host is not told: only it can revoke.
+    /// Forgets the key, the pairing, an unfinished one and the member keys. The Host is not told: only
+    /// it can revoke.
     pub async fn unpair(&self) -> Result<()> {
         self.converse(|inner| async move { inner.save(Entry::default(), State::forget).await })
             .await
@@ -551,7 +591,15 @@ impl Inner {
             state.token = Some(token);
             state.paired_with = Some(code);
         };
-        self.save(entry, then).await?;
+        let inner = self.clone();
+        finished(spawn_blocking(move || {
+            // The Host chooses the ids, and may give the old ones again. The old keys would then go on
+            // with the chain that they trusted, and not with the client of this pairing. Dead after
+            // this, the device is no member, and still has the attempt.
+            delete_member(&*inner.secrets, &inner.slot)?;
+            inner.write(entry, then)
+        }))
+        .await?;
         Ok(installation)
     }
 
@@ -627,7 +675,7 @@ impl Inner {
     /// nothing can come between the two.
     fn write(&self, entry: Entry, then: impl FnOnce(&mut State)) -> Result<()> {
         if entry.enrollment.is_none() && entry.attempt.is_none() {
-            self.secrets.delete(&self.slot)?;
+            delete(&*self.secrets, &self.slot)?;
         } else {
             self.secrets.write(&self.slot, &entry.encode())?;
         }

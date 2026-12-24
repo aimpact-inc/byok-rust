@@ -1,6 +1,7 @@
 //! A coordinator with real SQLite files, and a device that knows only the wire.
 #![allow(dead_code)] // Each test binary uses its own part.
 
+pub mod client;
 pub mod server;
 
 use async_trait::async_trait;
