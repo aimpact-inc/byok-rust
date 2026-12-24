@@ -15,6 +15,10 @@
 use super::super::Limits;
 use super::super::mcp::validate_server_name;
 use super::RemoteServer;
+use super::oauth::{
+    OAuthLoginOptions, OAuthOpener, OAuthRuntime, OAuthTokens, build_oauth_http_client,
+    execute_browser_login,
+};
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
 use crate::providers::Place;
@@ -38,7 +42,11 @@ const SERVERS_FILE: &str = "remote-mcp-servers";
 const ALLOWLIST_FILE: &str = "remote-mcp-allowlist";
 const FILE_VERSION: u32 = 1;
 const SECRET_ENTRY_VERSION: u32 = 1;
+const OAUTH_SECRET_ENTRY_VERSION: u32 = 1;
 const MAX_AUTH_HEADER_BYTES: usize = 64;
+const MAX_OAUTH_CLIENT_ID_BYTES: usize = 256;
+const MAX_OAUTH_SCOPES: usize = 32;
+const MAX_OAUTH_SCOPE_BYTES: usize = 128;
 
 /// Headers that must never be overridden by an API-key authentication header.
 const FORBIDDEN_AUTH_HEADERS: &[&str] = &[
@@ -81,8 +89,9 @@ impl fmt::Debug for RemoteSecret {
 
 /// Authentication method for a remote `streamable-http` MCP server.
 ///
-/// Only unauthenticated and API-key / bearer-token modes are supported. Secret values never live in
-/// specs or plaintext files; they are stored exclusively in `KeyStore`.
+/// Supports unauthenticated, static API-key / bearer-token, and interactive browser OAuth 2.1
+/// (`PKCE S256`) modes. Credentials never live in specs or plaintext files; they are stored
+/// exclusively in `KeyStore`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RemoteAuth {
@@ -94,6 +103,18 @@ pub enum RemoteAuth {
     ApiKey {
         /// Validated HTTP header name (never contains the secret value).
         header: String,
+    },
+    /// Authenticates via interactive browser OAuth 2.1 (`PKCE S256`) using tokens stored
+    /// exclusively in `KeyStore` via [`RemoteMcpStore::login_oauth`] and refreshed automatically.
+    OAuth {
+        /// Optional pre-configured OAuth client ID. When `None`, Dynamic Client Registration
+        /// (RFC 7591) is used during [`RemoteMcpStore::login_oauth`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        /// Optional explicit OAuth scopes requested during authorization. When empty, uses the
+        /// scopes advertised by `WWW-Authenticate` or Protected Resource Metadata.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scopes: Vec<String>,
     },
 }
 
@@ -194,6 +215,8 @@ pub enum RemoteError {
     Random,
     #[error(transparent)]
     KeyStore(#[from] KeyStoreError),
+    #[error("remote MCP OAuth failed: {0}")]
+    OAuth(String),
     #[error("{0}")]
     Transport(String),
     #[error("{0}")]
@@ -244,6 +267,7 @@ struct StoreInner {
     directory: Mutex<Directory>,
     secrets: Box<dyn Secrets>,
     live: Mutex<LiveRegistry>,
+    refresh_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Keeps the device root lock alive alongside `Homes` / `Providers` / `Identity`.
     _lock: DeviceRoot,
 }
@@ -264,6 +288,7 @@ impl RemoteMcpStore {
             directory: Mutex::new(directory),
             secrets,
             live: Mutex::default(),
+            refresh_locks: Mutex::default(),
             _lock: root.share(),
         })))
     }
@@ -343,6 +368,27 @@ impl RemoteMcpStore {
                 has_secret = true;
             }
             (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, RemoteSecretChange::Clear) => {
+                delete_old_slot = old_slot.take();
+            }
+            (RemoteAuth::OAuth { .. }, RemoteSecretChange::Set(_)) => {
+                return Err(RemoteError::UnexpectedSecret);
+            }
+            (RemoteAuth::OAuth { .. }, RemoteSecretChange::Keep) => {
+                if !same_url || auth_changed {
+                    return Err(RemoteError::NothingToKeep);
+                }
+                let Some(slot) = old_slot.take() else {
+                    return Err(RemoteError::NothingToKeep);
+                };
+                let existing =
+                    self.read_oauth_tokens_for(id, &validated.url, &validated.auth, &slot)?;
+                if existing.is_none() {
+                    return Err(RemoteError::NothingToKeep);
+                }
+                next_slot = Some(slot);
+                has_secret = true;
+            }
+            (RemoteAuth::OAuth { .. }, RemoteSecretChange::Clear) => {
                 delete_old_slot = old_slot.take();
             }
         }
@@ -512,6 +558,33 @@ impl RemoteMcpStore {
         Ok(changed)
     }
 
+    /// Performs interactive browser OAuth 2.1 (`PKCE S256`) login for a server registered with
+    /// [`RemoteAuth::OAuth`], discovering RFC 9728 / RFC 8414 metadata, optionally running RFC 7591
+    /// Dynamic Client Registration, listening on `http://127.0.0.1:<ephemeral>/callback`, and
+    /// persisting the resulting tokens exclusively in `KeyStore` bound to the canonical URL.
+    pub async fn login_oauth(
+        &self,
+        id: &str,
+        options: OAuthLoginOptions,
+        opener: &dyn OAuthOpener,
+    ) -> Result<RemoteServerRecord, RemoteError> {
+        let store = self.clone();
+        let owned_id = id.to_owned();
+        let (canonical_url, auth) = spawn_blocking(move || store.prepare_oauth_login(&owned_id))
+            .await
+            .map_err(|error| {
+                RemoteError::Transport(format!("OAuth prepare task failed: {error}"))
+            })??;
+
+        let tokens = execute_browser_login(id, &canonical_url, &auth, &options, opener).await?;
+
+        let store = self.clone();
+        let owned_id = id.to_owned();
+        spawn_blocking(move || store.commit_oauth_login(&owned_id, &canonical_url, &auth, &tokens))
+            .await
+            .map_err(|error| RemoteError::Transport(format!("OAuth commit task failed: {error}")))?
+    }
+
     /// Connects to a registered remote `streamable-http` MCP server using its stored metadata and
     /// KeyStore-held credential, completing `initialize` and `tools/list`.
     pub async fn connect(
@@ -521,10 +594,39 @@ impl RemoteMcpStore {
     ) -> Result<Arc<RemoteServer>, RemoteError> {
         let store = self.clone();
         let owned_id = id.to_owned();
-        let (spec, secret, generation) = spawn_blocking(move || store.load_for_connect(&owned_id))
+        let loaded = spawn_blocking(move || store.load_for_connect(&owned_id))
             .await
             .map_err(|error| RemoteError::Transport(format!("load task failed: {error}")))??;
-        let server = RemoteServer::connect(spec, secret, limits).await?;
+        let (server, generation) = match loaded {
+            LoadedConnect::Static {
+                spec,
+                secret,
+                generation,
+            } => (
+                RemoteServer::connect(spec, secret, limits).await?,
+                generation,
+            ),
+            LoadedConnect::OAuth {
+                spec,
+                canonical_url,
+                tokens,
+                generation,
+            } => {
+                let client = build_oauth_http_client(is_loopback_url(&canonical_url))?;
+                let oauth = Arc::new(OAuthRuntime::new(
+                    self.clone(),
+                    id.to_owned(),
+                    canonical_url,
+                    generation,
+                    client,
+                    *tokens,
+                ));
+                (
+                    RemoteServer::connect_oauth(spec, oauth, limits).await?,
+                    generation,
+                )
+            }
+        };
         let stale = {
             let mut live = lock(&self.0.live);
             if live.generation(id) != generation {
@@ -659,10 +761,152 @@ impl RemoteMcpStore {
         Ok(entries)
     }
 
-    fn load_for_connect(
+    pub(super) fn oauth_refresh_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock(&self.0.refresh_locks);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&created));
+        created
+    }
+
+    fn prepare_oauth_login(&self, id: &str) -> Result<(Url, RemoteAuth), RemoteError> {
+        validate_id(id)?;
+        let directory = self.directory();
+        let (index, _) = ServersIndex::read(&directory)?;
+        let entry = index
+            .servers
+            .get(id)
+            .ok_or_else(|| RemoteError::UnknownServer(id.to_owned()))?;
+        if !matches!(entry.auth, RemoteAuth::OAuth { .. }) {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` is not configured for OAuth authentication"
+            )));
+        }
+        let canonical = canonicalize_url(&entry.url)?;
+        let auth = validate_auth(&entry.auth)?;
+        Ok((canonical, auth))
+    }
+
+    fn commit_oauth_login(
         &self,
         id: &str,
-    ) -> Result<(RemoteSpec, Option<RemoteSecret>, u64), RemoteError> {
+        expected_url: &Url,
+        expected_auth: &RemoteAuth,
+        tokens: &OAuthTokens,
+    ) -> Result<RemoteServerRecord, RemoteError> {
+        let encoded = OAuthSecretEntry::encode(expected_url, tokens)?;
+        let directory = self.directory();
+        let (mut index, seen) = ServersIndex::read(&directory)?;
+        let Some(existing) = index.servers.get(id).cloned() else {
+            return Err(RemoteError::UnknownServer(id.to_owned()));
+        };
+        if existing.url != expected_url.as_str() || &existing.auth != expected_auth {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` configuration changed during OAuth login"
+            )));
+        }
+        let _ = self.purge_retired_slots(&mut index)?;
+        let mut slot = match existing.secret_slot {
+            Some(slot) => slot,
+            None => SecretSlot::new()?,
+        };
+        slot.stores.insert(self.place());
+        let key_name = slot.key_name();
+        let name = existing.name.clone();
+        let auth = existing.auth.clone();
+        index.servers.insert(
+            id.to_owned(),
+            StoredServer {
+                name: existing.name,
+                url: existing.url,
+                auth: existing.auth,
+                secret_slot: Some(slot),
+            },
+        );
+        // Crash-safe order (same as `put_server`): invalidate live handles and persist index
+        // before writing KeyStore entry so an in-flight refresh cannot race and overwrite it.
+        self.mark_live_disconnected(id, "remote MCP OAuth credentials updated");
+        index.write(&directory, seen)?;
+        self.0.secrets.write(&key_name, &encoded)?;
+
+        Ok(RemoteServerRecord {
+            id: id.to_owned(),
+            name,
+            url: expected_url.as_str().to_owned(),
+            auth,
+            has_secret: true,
+        })
+    }
+
+    pub(super) fn load_oauth_tokens_checked(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        expected_url: &Url,
+    ) -> Result<OAuthTokens, RemoteError> {
+        validate_id(id)?;
+        let directory = self.directory();
+        if lock(&self.0.live).generation(id) != expected_generation {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` was modified or disconnected"
+            )));
+        }
+        let (index, _) = ServersIndex::read(&directory)?;
+        let entry = index
+            .servers
+            .get(id)
+            .ok_or_else(|| RemoteError::UnknownServer(id.to_owned()))?;
+        if entry.url != expected_url.as_str() || !matches!(entry.auth, RemoteAuth::OAuth { .. }) {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` configuration changed"
+            )));
+        }
+        let slot = entry
+            .secret_slot
+            .as_ref()
+            .ok_or_else(|| RemoteError::MissingSecret(id.to_owned()))?;
+        self.read_oauth_tokens_for(id, expected_url, &entry.auth, slot)?
+            .ok_or_else(|| RemoteError::MissingSecret(id.to_owned()))
+    }
+
+    pub(super) fn persist_refreshed_oauth(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        expected_url: &Url,
+        tokens: &OAuthTokens,
+    ) -> Result<(), RemoteError> {
+        let encoded = OAuthSecretEntry::encode(expected_url, tokens)?;
+        let directory = self.directory();
+        if lock(&self.0.live).generation(id) != expected_generation {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` was modified or disconnected during token refresh"
+            )));
+        }
+        let (mut index, seen) = ServersIndex::read(&directory)?;
+        let Some(entry) = index.servers.get_mut(id) else {
+            return Err(RemoteError::UnknownServer(id.to_owned()));
+        };
+        if entry.url != expected_url.as_str() || !matches!(entry.auth, RemoteAuth::OAuth { .. }) {
+            return Err(RemoteError::OAuth(format!(
+                "remote MCP server `{id}` configuration changed during token refresh"
+            )));
+        }
+        let Some(slot) = entry.secret_slot.as_mut() else {
+            return Err(RemoteError::MissingSecret(id.to_owned()));
+        };
+        let key_name = slot.key_name();
+        if slot.stores.insert(self.place()) {
+            index.write(&directory, seen)?;
+        }
+        self.0.secrets.write(&key_name, &encoded)?;
+        Ok(())
+    }
+
+    fn load_for_connect(&self, id: &str) -> Result<LoadedConnect, RemoteError> {
         validate_id(id)?;
         let directory = self.directory();
         let generation = lock(&self.0.live).generation(id);
@@ -672,8 +916,17 @@ impl RemoteMcpStore {
             .get(id)
             .ok_or_else(|| RemoteError::UnknownServer(id.to_owned()))?;
         let canonical = canonicalize_url(&entry.url)?;
-        let secret = match &entry.auth {
-            RemoteAuth::None => None,
+        match &entry.auth {
+            RemoteAuth::None => Ok(LoadedConnect::Static {
+                spec: RemoteSpec {
+                    name: entry.name.clone(),
+                    url: canonical.into(),
+                    auth: RemoteAuth::None,
+                    headers: BTreeMap::new(),
+                },
+                secret: None,
+                generation,
+            }),
             RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. } => {
                 let slot = entry
                     .secret_slot
@@ -682,19 +935,38 @@ impl RemoteMcpStore {
                 let secret = self
                     .read_secret_for(id, &canonical, slot)?
                     .ok_or_else(|| RemoteError::MissingSecret(id.to_owned()))?;
-                Some(secret)
+                Ok(LoadedConnect::Static {
+                    spec: RemoteSpec {
+                        name: entry.name.clone(),
+                        url: canonical.into(),
+                        auth: entry.auth.clone(),
+                        headers: BTreeMap::new(),
+                    },
+                    secret: Some(secret),
+                    generation,
+                })
             }
-        };
-        Ok((
-            RemoteSpec {
-                name: entry.name.clone(),
-                url: canonical.into(),
-                auth: entry.auth.clone(),
-                headers: BTreeMap::new(),
-            },
-            secret,
-            generation,
-        ))
+            RemoteAuth::OAuth { .. } => {
+                let slot = entry
+                    .secret_slot
+                    .as_ref()
+                    .ok_or_else(|| RemoteError::MissingSecret(id.to_owned()))?;
+                let tokens = self
+                    .read_oauth_tokens_for(id, &canonical, &entry.auth, slot)?
+                    .ok_or_else(|| RemoteError::MissingSecret(id.to_owned()))?;
+                Ok(LoadedConnect::OAuth {
+                    spec: RemoteSpec {
+                        name: entry.name.clone(),
+                        url: canonical.as_str().to_owned(),
+                        auth: entry.auth.clone(),
+                        headers: BTreeMap::new(),
+                    },
+                    canonical_url: canonical,
+                    tokens: Box::new(tokens),
+                    generation,
+                })
+            }
+        }
     }
 
     fn record_of(&self, id: &str, entry: &StoredServer) -> Result<RemoteServerRecord, RemoteError> {
@@ -704,7 +976,10 @@ impl RemoteMcpStore {
             (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, Some(slot)) => {
                 self.read_secret_for(id, &canonical, slot)?.is_some()
             }
-            (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, None) => false,
+            (RemoteAuth::OAuth { .. }, Some(slot)) => self
+                .read_oauth_tokens_for(id, &canonical, &entry.auth, slot)?
+                .is_some(),
+            (_, None) => false,
         };
         Ok(RemoteServerRecord {
             id: id.to_owned(),
@@ -731,6 +1006,47 @@ impl RemoteMcpStore {
             return Err(RemoteError::InvalidKeyStoreEntry(id.to_owned()));
         }
         Ok(Some(RemoteSecret(entry.secret)))
+    }
+
+    fn read_oauth_tokens_for(
+        &self,
+        id: &str,
+        canonical_url: &Url,
+        auth: &RemoteAuth,
+        slot: &SecretSlot,
+    ) -> Result<Option<OAuthTokens>, RemoteError> {
+        let Some(bytes) = self.0.secrets.read(&slot.key_name())?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        // Never quote KeyStore bytes on parse failure so secrets cannot leak into error strings.
+        let entry: OAuthSecretEntry = serde_json::from_slice(&bytes)
+            .map_err(|_| RemoteError::InvalidKeyStoreEntry(id.to_owned()))?;
+        if entry.version != OAUTH_SECRET_ENTRY_VERSION
+            || entry.url_sha256 != url_sha256(canonical_url)
+        {
+            return Err(RemoteError::InvalidKeyStoreEntry(id.to_owned()));
+        }
+        if let RemoteAuth::OAuth {
+            client_id: Some(expected_client_id),
+            ..
+        } = auth
+            && entry.client_id != *expected_client_id
+        {
+            return Err(RemoteError::InvalidKeyStoreEntry(id.to_owned()));
+        }
+        let tokens = OAuthTokens {
+            access_token: entry.access_token,
+            refresh_token: entry.refresh_token,
+            expires_at: entry.expires_at,
+            client_id: entry.client_id,
+            client_secret: entry.client_secret,
+            token_endpoint: entry.token_endpoint,
+            resource: entry.resource,
+        };
+        tokens
+            .validate(canonical_url)
+            .map_err(|_| RemoteError::InvalidKeyStoreEntry(id.to_owned()))?;
+        Ok(Some(tokens))
     }
 
     fn mark_live_disconnected(&self, id: &str, reason: &str) {
@@ -838,7 +1154,46 @@ pub(super) fn validate_auth(auth: &RemoteAuth) -> Result<RemoteAuth, RemoteError
             }
             Ok(RemoteAuth::ApiKey { header: lower })
         }
+        RemoteAuth::OAuth { client_id, scopes } => {
+            if let Some(cid) = client_id
+                && (cid.is_empty()
+                    || cid.len() > MAX_OAUTH_CLIENT_ID_BYTES
+                    || cid.chars().any(char::is_control))
+            {
+                return Err(RemoteError::OAuth("OAuth client_id is invalid".into()));
+            }
+            if scopes.len() > MAX_OAUTH_SCOPES {
+                return Err(RemoteError::OAuth(format!(
+                    "OAuth scopes exceed maximum of {MAX_OAUTH_SCOPES} entries"
+                )));
+            }
+            for scope in scopes {
+                validate_scope_token(scope)?;
+            }
+            Ok(RemoteAuth::OAuth {
+                client_id: client_id.clone(),
+                scopes: scopes.clone(),
+            })
+        }
     }
+}
+
+pub(super) fn validate_scope_token(scope: &str) -> Result<(), RemoteError> {
+    if scope.is_empty() || scope.len() > MAX_OAUTH_SCOPE_BYTES {
+        return Err(RemoteError::OAuth(
+            "OAuth scope token has invalid length".into(),
+        ));
+    }
+    // RFC 6749 §3.3 scope-token: %x21 / %x23-5B / %x5D-7E (printable ASCII excluding space, ", \).
+    if !scope
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b))
+    {
+        return Err(RemoteError::OAuth(
+            "OAuth scope token contains invalid characters".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_secret(
@@ -855,7 +1210,7 @@ pub(super) fn validate_secret(
         return Err(RemoteError::TooLong);
     }
     match auth {
-        RemoteAuth::None => Err(RemoteError::UnexpectedSecret),
+        RemoteAuth::None | RemoteAuth::OAuth { .. } => Err(RemoteError::UnexpectedSecret),
         RemoteAuth::BearerToken => {
             let value = Zeroizing::new(format!("Bearer {raw}"));
             let mut header_value = HeaderValue::from_str(&value)
@@ -895,6 +1250,60 @@ fn url_sha256(url: &Url) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+enum LoadedConnect {
+    Static {
+        spec: RemoteSpec,
+        secret: Option<RemoteSecret>,
+        generation: u64,
+    },
+    OAuth {
+        spec: RemoteSpec,
+        canonical_url: Url,
+        tokens: Box<OAuthTokens>,
+        generation: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OAuthSecretEntry {
+    version: u32,
+    url_sha256: String,
+    access_token: Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<Zeroizing<String>>,
+    token_endpoint: String,
+    resource: String,
+}
+
+impl OAuthSecretEntry {
+    fn encode(url: &Url, tokens: &OAuthTokens) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+        let entry = Self {
+            version: OAUTH_SECRET_ENTRY_VERSION,
+            url_sha256: url_sha256(url),
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            expires_at: tokens.expires_at,
+            client_id: tokens.client_id.clone(),
+            client_secret: tokens.client_secret.clone(),
+            token_endpoint: tokens.token_endpoint.clone(),
+            resource: tokens.resource.clone(),
+        };
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&entry).map_err(|_| RemoteError::InvalidSecret("cannot encode"))?,
+        );
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(RemoteError::TooLong);
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Serialize, Deserialize)]

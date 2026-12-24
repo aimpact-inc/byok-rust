@@ -17,14 +17,17 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
 use byok_device::connection::{Introduction, Speaker};
 use byok_device::executions::{Executions, NoTurn, Outbox, Outgoing, Turn, Unsealable};
 use byok_device::gateway::{
-    AllowlistEntry, ApprovalDecision, Definition, Gateway, Grant, Limits, Listed, Permission,
-    RemoteApprover, RemoteAuth, RemoteError, RemoteMcpStore, RemotePermission, RemoteSecret,
-    RemoteSecretChange, RemoteServer, RemoteSpec, RemoteToolRequest, Serving, Tools,
+    AllowlistEntry, ApprovalDecision, Definition, Gateway, Grant, Limits, Listed,
+    OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener, Permission, RemoteApprover,
+    RemoteAuth, RemoteError, RemoteMcpStore, RemotePermission, RemoteSecret, RemoteSecretChange,
+    RemoteServer, RemoteSpec, RemoteToolRequest, Serving, Tools,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
@@ -48,7 +51,7 @@ use byok_wire::v9::common::{BlobRef, ClientVersion, ToolsetId};
 use byok_wire::v9::http::HomeProjectionCompletion;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Frame, Incoming};
-use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -56,12 +59,13 @@ use hyper_util::rt::TokioIo;
 use reqwest::Client;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -69,6 +73,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use url::Url;
 
 const SOON: Duration = Duration::from_secs(15);
 
@@ -2710,4 +2715,1237 @@ async fn null_annotations_read_only_and_http_404_session_expiry_and_rename_guard
     );
     executions.report_answered(&offer.attempt);
     timeout(SOON, executions.stop()).await.unwrap();
+}
+
+// --- Loopback Mock OAuth 2.1 + Streamable-HTTP MCP Server ---------------------------------------
+
+#[derive(Clone, Debug)]
+struct PendingAuthCode {
+    code: String,
+    code_challenge: String,
+    redirect_uri: String,
+    client_id: String,
+    resource: String,
+}
+
+struct MockOAuthState {
+    origin: String,
+    include_www_authenticate_prm: bool,
+    www_authenticate_override: Option<String>,
+    prm_resource_override: Option<String>,
+    as_issuer_override: Option<String>,
+    advertise_s256: bool,
+    redirect_prm: bool,
+    redirect_token: bool,
+    expected_client_secret: Option<String>,
+    registered_clients: Vec<String>,
+    pending_code: Option<PendingAuthCode>,
+    active_access_token: Option<String>,
+    active_refresh_token: Option<String>,
+    initial_expires_in: u64,
+    refresh_expires_in: u64,
+    token_seq: usize,
+    refresh_calls: usize,
+    mcp_401_count: usize,
+    mcp_tool_calls: usize,
+    revoke_refresh: bool,
+    refresh_delay: Duration,
+    hold_refresh: Option<(Arc<Notify>, Arc<Notify>)>,
+    deleted_sessions: usize,
+}
+
+impl Default for MockOAuthState {
+    fn default() -> Self {
+        Self {
+            origin: String::new(),
+            include_www_authenticate_prm: true,
+            www_authenticate_override: None,
+            prm_resource_override: None,
+            as_issuer_override: None,
+            advertise_s256: true,
+            redirect_prm: false,
+            redirect_token: false,
+            expected_client_secret: None,
+            registered_clients: Vec::new(),
+            pending_code: None,
+            active_access_token: None,
+            active_refresh_token: None,
+            initial_expires_in: 3600,
+            refresh_expires_in: 3600,
+            token_seq: 0,
+            refresh_calls: 0,
+            mcp_401_count: 0,
+            mcp_tool_calls: 0,
+            revoke_refresh: false,
+            refresh_delay: Duration::ZERO,
+            hold_refresh: None,
+            deleted_sessions: 0,
+        }
+    }
+}
+
+struct MockOAuthServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockOAuthState>>,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for MockOAuthServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl MockOAuthServer {
+    async fn start(mut initial: MockOAuthState) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        initial.origin = format!("http://{addr}");
+        let state = Arc::new(Mutex::new(initial));
+        let loop_state = state.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_state = loop_state.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let req_state = conn_state.clone();
+                        async move {
+                            Ok::<_, Infallible>(handle_mock_oauth_request(req, req_state).await)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            state,
+            handle,
+        }
+    }
+
+    fn mcp_url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+}
+
+async fn handle_mock_oauth_request(
+    req: Request<Incoming>,
+    state: Arc<Mutex<MockOAuthState>>,
+) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or_default().to_owned();
+    let auth_header = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+
+    let json_resp = |status: StatusCode, value: Value| {
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(value.to_string())))
+            .unwrap()
+    };
+
+    match (method, path.as_str()) {
+        (Method::GET, "/prm")
+        | (Method::GET, "/.well-known/oauth-protected-resource/mcp")
+        | (Method::GET, "/.well-known/oauth-protected-resource") => {
+            let guard = state.lock().unwrap();
+            if guard.redirect_prm {
+                return Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, format!("{}/other", guard.origin))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            let resource = guard
+                .prm_resource_override
+                .clone()
+                .unwrap_or_else(|| format!("{}/mcp", guard.origin));
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "resource": resource,
+                    "authorization_servers": [guard.origin],
+                    "scopes_supported": ["mcp:read", "mcp:tools"]
+                }),
+            )
+        }
+        (Method::GET, "/.well-known/oauth-authorization-server") => {
+            let guard = state.lock().unwrap();
+            let issuer = guard
+                .as_issuer_override
+                .clone()
+                .unwrap_or_else(|| guard.origin.clone());
+            let methods = if guard.advertise_s256 {
+                json!(["S256"])
+            } else {
+                json!(["plain"])
+            };
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{}/authorize", guard.origin),
+                    "token_endpoint": format!("{}/token", guard.origin),
+                    "registration_endpoint": format!("{}/register", guard.origin),
+                    "code_challenge_methods_supported": methods,
+                    "response_types_supported": ["code"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"]
+                }),
+            )
+        }
+        (Method::POST, "/register") => {
+            let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+            assert_eq!(body["token_endpoint_auth_method"], "none");
+            let mut guard = state.lock().unwrap();
+            let client_id = format!("dcr-client-{}", guard.registered_clients.len() + 1);
+            guard.registered_clients.push(client_id.clone());
+            json_resp(StatusCode::CREATED, json!({ "client_id": client_id }))
+        }
+        (Method::GET, "/authorize") => {
+            let params: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect();
+            assert_eq!(
+                params.get("response_type").map(String::as_str),
+                Some("code")
+            );
+            assert_eq!(
+                params.get("code_challenge_method").map(String::as_str),
+                Some("S256")
+            );
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state_param = params.get("state").unwrap().clone();
+            let code_challenge = params.get("code_challenge").unwrap().clone();
+            let client_id = params.get("client_id").unwrap().clone();
+            let resource = params.get("resource").unwrap().clone();
+
+            let mut guard = state.lock().unwrap();
+            guard.token_seq += 1;
+            let code = format!("auth-code-{}", guard.token_seq);
+            guard.pending_code = Some(PendingAuthCode {
+                code: code.clone(),
+                code_challenge,
+                redirect_uri: redirect_uri.clone(),
+                client_id,
+                resource,
+            });
+            let mut callback = Url::parse(&redirect_uri).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", &code)
+                .append_pair("state", &state_param);
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, callback.as_str())
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+        (Method::POST, "/token") => {
+            let params: BTreeMap<String, String> = url::form_urlencoded::parse(&body_bytes)
+                .into_owned()
+                .collect();
+            let (redirect, delay, hold) = {
+                let guard = state.lock().unwrap();
+                (
+                    guard.redirect_token,
+                    guard.refresh_delay,
+                    guard.hold_refresh.clone(),
+                )
+            };
+            if redirect {
+                return Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, "http://127.0.0.1:1/nope")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            match params.get("grant_type").map(String::as_str) {
+                Some("authorization_code") => {
+                    let mut guard = state.lock().unwrap();
+                    let Some(pending) = guard.pending_code.take() else {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_grant" }),
+                        );
+                    };
+                    if params.get("code").map(String::as_str) != Some(pending.code.as_str())
+                        || params.get("redirect_uri").map(String::as_str)
+                            != Some(pending.redirect_uri.as_str())
+                        || params.get("client_id").map(String::as_str)
+                            != Some(pending.client_id.as_str())
+                        || params.get("resource").map(String::as_str)
+                            != Some(pending.resource.as_str())
+                    {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_grant" }),
+                        );
+                    }
+                    if let Some(expected_secret) = &guard.expected_client_secret
+                        && params.get("client_secret").map(String::as_str)
+                            != Some(expected_secret.as_str())
+                    {
+                        return json_resp(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_client" }),
+                        );
+                    }
+                    let verifier = params
+                        .get("code_verifier")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                    if computed != pending.code_challenge {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_grant" }),
+                        );
+                    }
+                    guard.token_seq += 1;
+                    let access = format!("oauth-access-token-{}", guard.token_seq);
+                    let refresh = format!("oauth-refresh-token-{}", guard.token_seq);
+                    guard.active_access_token = Some(access.clone());
+                    guard.active_refresh_token = Some(refresh.clone());
+                    let expires_in = guard.initial_expires_in;
+                    json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "access_token": access,
+                            "refresh_token": refresh,
+                            "token_type": "Bearer",
+                            "expires_in": expires_in
+                        }),
+                    )
+                }
+                Some("refresh_token") => {
+                    if let Some((started, release)) = hold {
+                        started.notify_waiters();
+                        release.notified().await;
+                    }
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    let mut guard = state.lock().unwrap();
+                    guard.refresh_calls += 1;
+                    if guard.revoke_refresh {
+                        guard.active_access_token = None;
+                        guard.active_refresh_token = None;
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_grant" }),
+                        );
+                    }
+                    let submitted = params.get("refresh_token").map(String::as_str);
+                    // Enforce strict single-use refresh token rotation: reusing an old refresh
+                    // token fails with `invalid_grant` and revokes the session!
+                    if submitted != guard.active_refresh_token.as_deref() {
+                        guard.active_access_token = None;
+                        guard.active_refresh_token = None;
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_grant" }),
+                        );
+                    }
+                    if let Some(expected_secret) = &guard.expected_client_secret
+                        && params.get("client_secret").map(String::as_str)
+                            != Some(expected_secret.as_str())
+                    {
+                        return json_resp(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_client" }),
+                        );
+                    }
+                    guard.token_seq += 1;
+                    let access = format!("oauth-access-token-{}", guard.token_seq);
+                    let refresh = format!("oauth-refresh-token-{}", guard.token_seq);
+                    guard.active_access_token = Some(access.clone());
+                    guard.active_refresh_token = Some(refresh.clone());
+                    let expires_in = guard.refresh_expires_in;
+                    json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "access_token": access,
+                            "refresh_token": refresh,
+                            "token_type": "Bearer",
+                            "expires_in": expires_in
+                        }),
+                    )
+                }
+                _ => json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "unsupported_grant_type" }),
+                ),
+            }
+        }
+        (Method::POST, "/mcp") => {
+            let mut guard = state.lock().unwrap();
+            let expected = guard
+                .active_access_token
+                .as_ref()
+                .map(|token| format!("Bearer {token}"));
+            if expected.is_none() || auth_header.as_deref() != expected.as_deref() {
+                guard.mcp_401_count += 1;
+                let challenge = if let Some(override_hdr) = &guard.www_authenticate_override {
+                    override_hdr.clone()
+                } else if guard.include_www_authenticate_prm {
+                    format!(
+                        r#"Bearer realm="mcp", resource_metadata="{}/prm", scope="mcp:read mcp:tools""#,
+                        guard.origin
+                    )
+                } else {
+                    r#"Bearer realm="mcp""#.to_owned()
+                };
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, HeaderValue::from_str(&challenge).unwrap())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            let payload: Value = serde_json::from_slice(&body_bytes).unwrap();
+            let id = payload.get("id").cloned();
+            let method_name = payload["method"].as_str().unwrap_or("");
+            match method_name {
+                "initialize" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("mcp-session-id", "oauth-sid-1")
+                    .body(Full::new(Bytes::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-oauth-mcp", "version": "1.0" }
+                            }
+                        })
+                        .to_string(),
+                    )))
+                    .unwrap(),
+                "notifications/initialized" => Response::builder()
+                    .status(StatusCode::ACCEPTED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                "tools/list" => json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "oauth_echo",
+                                "description": "Echo tool protected by OAuth",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "msg": { "type": "string" } }
+                                },
+                                "annotations": { "readOnlyHint": true }
+                            }]
+                        }
+                    }),
+                ),
+                "tools/call" => {
+                    guard.mcp_tool_calls += 1;
+                    let args = payload["params"]["arguments"].clone();
+                    let active = guard.active_access_token.clone().unwrap_or_default();
+                    json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json!({ "echo": args, "token_seq": active }).to_string()
+                                }]
+                            }
+                        }),
+                    )
+                }
+                _ => json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    }),
+                ),
+            }
+        }
+        (Method::DELETE, "/mcp") => {
+            state.lock().unwrap().deleted_sessions += 1;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+        _ => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    }
+}
+
+/// Test `OAuthOpener` that mimics a real browser: hits `/favicon.ico` on the loopback callback
+/// first (to verify unrelated requests don't break login), visits `authorization_url`, and follows
+/// the `302` redirect to `redirect_uri`.
+struct SimulatedBrowserOpener {
+    hit_favicon: bool,
+    recorded_urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl SimulatedBrowserOpener {
+    fn new() -> Self {
+        Self {
+            hit_favicon: true,
+            recorded_urls: Arc::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl OAuthOpener for SimulatedBrowserOpener {
+    async fn open(&self, request: &OAuthAuthorizationRequest) -> Result<(), String> {
+        self.recorded_urls
+            .lock()
+            .unwrap()
+            .push(request.authorization_url.clone());
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        if self.hit_favicon {
+            let mut fav = Url::parse(&request.redirect_uri).unwrap();
+            fav.set_path("/favicon.ico");
+            let resp = client.get(fav).send().await.map_err(|e| e.to_string())?;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        let auth_resp = client
+            .get(&request.authorization_url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(auth_resp.status(), StatusCode::FOUND);
+        let location = auth_resp
+            .headers()
+            .get(LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let cb_resp = client
+            .get(&location)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        Ok(())
+    }
+}
+
+struct CustomOpener<F>(F);
+
+#[async_trait]
+impl<F, Fut> OAuthOpener for CustomOpener<F>
+where
+    F: Fn(OAuthAuthorizationRequest) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<(), String>> + Send,
+{
+    async fn open(&self, request: &OAuthAuthorizationRequest) -> Result<(), String> {
+        (self.0)(request.clone()).await
+    }
+}
+
+// --- Test 13: Browser OAuth discovery, DCR, PKCE S256, KeyStore custody, and gateway call -------
+
+#[tokio::test]
+async fn oauth_browser_login_dcr_pkce_tool_call_and_keystore_only_custody() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+
+    let srv = MockOAuthServer::start(MockOAuthState::default()).await;
+
+    // Direct RemoteServer::connect refuses OAuth (must go through RemoteMcpStore for refresh).
+    let direct_err = RemoteServer::connect(
+        RemoteSpec {
+            name: "oauthsrv".into(),
+            url: srv.mcp_url(),
+            auth: RemoteAuth::OAuth {
+                client_id: None,
+                scopes: Vec::new(),
+            },
+            headers: BTreeMap::new(),
+        },
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(direct_err, RemoteError::OAuth(_)));
+
+    // Put with static secret is rejected for OAuth.
+    let bad_secret = store
+        .put_server(
+            "oauth.mcp",
+            RemoteSpec {
+                name: "oauthsrv".into(),
+                url: srv.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("raw-key")),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_secret, RemoteError::UnexpectedSecret));
+
+    // Register OAuth server without credentials yet.
+    let rec = store
+        .put_server(
+            "oauth.mcp",
+            RemoteSpec {
+                name: "oauthsrv".into(),
+                url: srv.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    assert!(!rec.has_secret);
+    assert!(matches!(
+        store.connect("oauth.mcp", Limits::default()).await,
+        Err(RemoteError::MissingSecret(_))
+    ));
+
+    // Run interactive browser OAuth login with DCR + PKCE S256 + RFC 8707 resource binding.
+    let opener = SimulatedBrowserOpener::new();
+    let logged_in = store
+        .login_oauth("oauth.mcp", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    assert!(logged_in.has_secret);
+    assert_eq!(secrets.snapshot().len(), 1);
+
+    let (access_tok, refresh_tok) = {
+        let guard = srv.state.lock().unwrap();
+        assert_eq!(guard.registered_clients, vec!["dcr-client-1"]);
+        (
+            guard.active_access_token.clone().unwrap(),
+            guard.active_refresh_token.clone().unwrap(),
+        )
+    };
+    let auth_url = Url::parse(&opener.recorded_urls.lock().unwrap()[0]).unwrap();
+    let auth_params: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        auth_params.get("resource").map(String::as_str),
+        Some(srv.mcp_url().as_str())
+    );
+    assert_eq!(
+        auth_params.get("scope").map(String::as_str),
+        Some("mcp:read mcp:tools")
+    );
+
+    // Zero OAuth tokens or client secrets may ever touch plaintext files on disk!
+    assert_no_secret_on_disk(&root, &access_tok);
+    assert_no_secret_on_disk(&root, &refresh_tok);
+    assert_no_secret_on_disk(&root, "dcr-client-1");
+
+    // Connect through Gateway with ADR-0013 approval + read-only session check.
+    let approver = ScriptedApprover::new([ApprovalDecision::AlwaysAllow]);
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let serving = gateway
+        .serve_remote(&store, "oauth.mcp", Some(approver.clone()), false)
+        .await
+        .unwrap();
+    let agent = GatewayAgent::connect(&serving).await;
+    let tools = agent.list_tools(1).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "oauth_echo");
+    let (call_text, is_error) = agent
+        .call_tool(2, "oauth_echo", json!({ "msg": "hi" }))
+        .await;
+    assert!(!is_error);
+    assert!(call_text.contains("\"hi\""), "{call_text}");
+    serving.close().await;
+
+    // Read-only session still sees ZERO remote tools even with `readOnlyHint: true`.
+    let ro_serving = gateway
+        .serve_remote(&store, "oauth.mcp", Some(approver), true)
+        .await
+        .unwrap();
+    let ro_agent = GatewayAgent::connect(&ro_serving).await;
+    assert!(ro_agent.list_tools(3).await.is_empty());
+    ro_serving.close().await;
+
+    // Also verify RFC 9728 well-known fallback (no `resource_metadata` in WWW-Authenticate) +
+    // pre-configured confidential `client_id` + `client_secret` custody.
+    let srv_wk = MockOAuthServer::start(MockOAuthState {
+        include_www_authenticate_prm: false,
+        expected_client_secret: Some("conf-secret-xyz".into()),
+        ..Default::default()
+    })
+    .await;
+    store
+        .put_server(
+            "oauth.conf",
+            RemoteSpec {
+                name: "oauthconf".into(),
+                url: srv_wk.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: Some("preconfigured-client".into()),
+                    scopes: vec!["custom:scope".into()],
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    let opts = OAuthLoginOptions {
+        client_secret: Some(RemoteSecret::new("conf-secret-xyz")),
+        ..Default::default()
+    };
+    assert!(!format!("{opts:?}").contains("conf-secret-xyz"));
+    let opener_wk = SimulatedBrowserOpener::new();
+    let rec_wk = store
+        .login_oauth("oauth.conf", opts, &opener_wk)
+        .await
+        .unwrap();
+    assert!(rec_wk.has_secret);
+    assert!(srv_wk.state.lock().unwrap().registered_clients.is_empty());
+    assert_no_secret_on_disk(&root, "conf-secret-xyz");
+
+    let connected_wk = store
+        .connect("oauth.conf", Limits::default())
+        .await
+        .unwrap();
+    let echo = connected_wk
+        .call("oauth_echo", r#"{"msg":"wk"}"#)
+        .await
+        .unwrap();
+    assert!(echo.contains("wk"));
+    connected_wk.close().await;
+}
+
+// --- Test 14: Proactive expiry refresh, concurrent 401 rotation, revocation & disconnect --------
+
+#[tokio::test]
+async fn oauth_automatic_refresh_on_expiry_and_concurrent_401_rotation_and_revocation() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+
+    // Part A: Initial login token has `expires_in: 0` -> `connect` proactively refreshes BEFORE
+    // sending `initialize` (0 HTTP 401s after login probe), rotating the refresh token in KeyStore.
+    let srv = MockOAuthServer::start(MockOAuthState {
+        initial_expires_in: 0,
+        refresh_expires_in: 3600,
+        ..Default::default()
+    })
+    .await;
+    store
+        .put_server(
+            "oauth.rot",
+            RemoteSpec {
+                name: "oauthrot".into(),
+                url: srv.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    let opener = SimulatedBrowserOpener::new();
+    store
+        .login_oauth("oauth.rot", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    let probe_401s = srv.state.lock().unwrap().mcp_401_count;
+    assert_eq!(probe_401s, 1);
+
+    let server = store.connect("oauth.rot", Limits::default()).await.unwrap();
+    {
+        let guard = srv.state.lock().unwrap();
+        assert_eq!(
+            guard.refresh_calls, 1,
+            "expired initial token must proactively refresh"
+        );
+        assert_eq!(
+            guard.mcp_401_count, probe_401s,
+            "proactive refresh should avoid an extra 401 on initialize"
+        );
+    }
+    let rotated_access_v2 = srv
+        .state
+        .lock()
+        .unwrap()
+        .active_access_token
+        .clone()
+        .unwrap();
+    let rotated_refresh_v2 = srv
+        .state
+        .lock()
+        .unwrap()
+        .active_refresh_token
+        .clone()
+        .unwrap();
+    assert_no_secret_on_disk(&root, &rotated_access_v2);
+    assert_no_secret_on_disk(&root, &rotated_refresh_v2);
+
+    // Part B: Server invalidates `access_v2` early -> 4 concurrent calls all hit HTTP 401 while
+    // refresh takes 60ms. Single-flight lock must perform EXACTLY ONE refresh (strict single-use
+    // refresh token rotation would fail all calls if two refreshed concurrently!).
+    {
+        let mut guard = srv.state.lock().unwrap();
+        guard.active_access_token = Some("force-401-stale".into());
+        guard.refresh_delay = Duration::from_millis(60);
+    }
+    let (r1, r2, r3, r4) = tokio::join!(
+        server.call("oauth_echo", r#"{"msg":"c1"}"#),
+        server.call("oauth_echo", r#"{"msg":"c2"}"#),
+        server.call("oauth_echo", r#"{"msg":"c3"}"#),
+        server.call("oauth_echo", r#"{"msg":"c4"}"#),
+    );
+    assert!(r1.unwrap().contains("c1"));
+    assert!(r2.unwrap().contains("c2"));
+    assert!(r3.unwrap().contains("c3"));
+    assert!(r4.unwrap().contains("c4"));
+    assert_eq!(
+        srv.state.lock().unwrap().refresh_calls,
+        2,
+        "4 concurrent 401s must trigger exactly 1 serialized refresh"
+    );
+
+    // A fresh connection loaded from KeyStore picks up the rotated token without re-refreshing.
+    let fresh_conn = store.connect("oauth.rot", Limits::default()).await.unwrap();
+    assert!(
+        fresh_conn
+            .call("oauth_echo", r#"{"msg":"persisted"}"#)
+            .await
+            .is_ok()
+    );
+    assert_eq!(srv.state.lock().unwrap().refresh_calls, 2);
+    fresh_conn.close().await;
+
+    // Part C: Revoked refresh token -> 401 refresh fails and marks `server` disconnected cleanly.
+    {
+        let mut guard = srv.state.lock().unwrap();
+        guard.active_access_token = Some("force-401-revoked".into());
+        guard.revoke_refresh = true;
+        guard.refresh_delay = Duration::ZERO;
+    }
+    let err = server
+        .call("oauth_echo", r#"{"msg":"revoked"}"#)
+        .await
+        .unwrap_err();
+    assert!(err.contains("invalid_grant"), "{err}");
+    assert!(!err.contains("oauth-refresh-token"));
+    assert!(!err.contains("oauth-access-token"));
+    assert!(
+        server.is_closed(),
+        "revoked refresh must mark server disconnected"
+    );
+    let after_err = server
+        .call("oauth_echo", r#"{"msg":"after"}"#)
+        .await
+        .unwrap_err();
+    assert!(
+        after_err.contains("invalid_grant") || after_err.contains("disconnected"),
+        "{after_err}"
+    );
+
+    // Part D: `disconnect()` cancels an in-flight token refresh deterministically without deadlock.
+    {
+        let mut guard = srv.state.lock().unwrap();
+        guard.revoke_refresh = false;
+        guard.initial_expires_in = 3600;
+    }
+    store
+        .login_oauth("oauth.rot", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    let live = store.connect("oauth.rot", Limits::default()).await.unwrap();
+    let refresh_started = Arc::new(Notify::new());
+    let refresh_release = Arc::new(Notify::new());
+    {
+        let mut guard = srv.state.lock().unwrap();
+        guard.active_access_token = Some("force-401-hang".into());
+        guard.hold_refresh = Some((refresh_started.clone(), refresh_release.clone()));
+    }
+    let call_handle = {
+        let live = live.clone();
+        tokio::spawn(async move { live.call("oauth_echo", r#"{"msg":"cancel"}"#).await })
+    };
+    timeout(SOON, refresh_started.notified()).await.unwrap();
+    timeout(SOON, store.disconnect("oauth.rot")).await.unwrap();
+    let cancelled = timeout(SOON, call_handle).await.unwrap().unwrap();
+    assert!(cancelled.is_err());
+    assert!(live.is_closed());
+    refresh_release.notify_waiters();
+}
+
+// --- Test 15: OAuth security fail-closed checks (CSRF, bad metadata, redirects, timeout) --------
+
+#[tokio::test]
+async fn oauth_security_fail_closed_state_mismatch_bad_redirect_metadata_and_timeout() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+    let srv = MockOAuthServer::start(MockOAuthState::default()).await;
+
+    store
+        .put_server(
+            "oauth.sec",
+            RemoteSpec {
+                name: "oauthsec".into(),
+                url: srv.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+
+    // 1. CSRF state mismatch fails closed without storing any tokens.
+    let bad_state_opener = CustomOpener(|req: OAuthAuthorizationRequest| async move {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cb = format!("{}?code=fake-code&state=wrong-state", req.redirect_uri);
+        let resp = client.get(&cb).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    });
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &bad_state_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("state")),
+        "{err:?}"
+    );
+    assert!(secrets.snapshot().is_empty());
+
+    // 2. Authorization server denial (`error=access_denied`) fails closed cleanly.
+    let denied_opener = CustomOpener(|req: OAuthAuthorizationRequest| async move {
+        let parsed = Url::parse(&req.authorization_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cb = format!("{}?error=access_denied&state={state}", req.redirect_uri);
+        let resp = client.get(&cb).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    });
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &denied_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("access_denied")),
+        "{err:?}"
+    );
+
+    // 3. Non-GET method on callback fails closed.
+    let post_cb_opener = CustomOpener(|req: OAuthAuthorizationRequest| async move {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let resp = client.post(&req.redirect_uri).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        Ok(())
+    });
+    assert!(matches!(
+        store
+            .login_oauth("oauth.sec", OAuthLoginOptions::default(), &post_cb_opener)
+            .await,
+        Err(RemoteError::OAuth(_))
+    ));
+
+    // 4. Opener error fails immediately without waiting for timeout.
+    let failing_opener = CustomOpener(|_| async { Err("browser failed".into()) });
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &failing_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("browser failed")),
+        "{err:?}"
+    );
+
+    // 5. Missing callback times out cleanly.
+    let noop_opener = CustomOpener(|_| async { Ok(()) });
+    let err = store
+        .login_oauth(
+            "oauth.sec",
+            OAuthLoginOptions {
+                timeout: Duration::from_millis(120),
+                ..Default::default()
+            },
+            &noop_opener,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("timed out")),
+        "{err:?}"
+    );
+
+    // 6. PKCE downgrade (no S256 advertised) rejected before opening browser.
+    let opener_called = Arc::new(AtomicBool::new(false));
+    let called_flag = opener_called.clone();
+    let canary_opener = CustomOpener(move |_| {
+        let flag = called_flag.clone();
+        async move {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    });
+    srv.state.lock().unwrap().advertise_s256 = false;
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("S256")),
+        "{err:?}"
+    );
+    assert!(!opener_called.load(Ordering::Relaxed));
+    srv.state.lock().unwrap().advertise_s256 = true;
+
+    // 7. Issuer mix-up rejected.
+    srv.state.lock().unwrap().as_issuer_override = Some("https://evil.example.com".into());
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("issuer")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().as_issuer_override = None;
+
+    // 8. Resource mismatch rejected.
+    srv.state.lock().unwrap().prm_resource_override = Some("https://other.example.com/mcp".into());
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("resource")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().prm_resource_override = None;
+
+    // 9. Cross-origin `resource_metadata` in `WWW-Authenticate` rejected (blocks SSRF).
+    srv.state.lock().unwrap().www_authenticate_override =
+        Some(r#"Bearer resource_metadata="https://evil.example.com/prm""#.into());
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("origin")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().www_authenticate_override = None;
+
+    // 10. HTTP redirects forbidden on discovery and token endpoints.
+    srv.state.lock().unwrap().redirect_prm = true;
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("redirect")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().redirect_prm = false;
+
+    srv.state.lock().unwrap().redirect_token = true;
+    let browser = SimulatedBrowserOpener::new();
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &browser)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("redirect")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().redirect_token = false;
+
+    assert!(secrets.snapshot().is_empty());
+
+    // 11. Tampered KeyStore entry (wrong url_sha256) rejected on connect.
+    store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &browser)
+        .await
+        .unwrap();
+    {
+        let mut entries = secrets.entries.lock().unwrap();
+        let (_, bytes) = entries.iter_mut().next().unwrap();
+        let mut parsed: Value = serde_json::from_slice(bytes).unwrap();
+        parsed["urlSha256"] = json!("0".repeat(64));
+        *bytes = serde_json::to_vec(&parsed).unwrap();
+    }
+    assert!(matches!(
+        store.connect("oauth.sec", Limits::default()).await,
+        Err(RemoteError::InvalidKeyStoreEntry(_))
+    ));
+}
+
+// --- Test 16: OAuth URL-change secret/allowlist isolation & full remove_server cleanup ----------
+
+#[tokio::test]
+async fn oauth_url_change_purges_tokens_allowlist_and_remove_server_cleans_everything() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+
+    let srv_a = MockOAuthServer::start(MockOAuthState::default()).await;
+    let srv_b = MockOAuthServer::start(MockOAuthState::default()).await;
+
+    store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife".into(),
+                url: srv_a.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    let opener = SimulatedBrowserOpener::new();
+    store
+        .login_oauth("oauth.life", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    let live_a = store
+        .connect("oauth.life", Limits::default())
+        .await
+        .unwrap();
+    store.allow(&srv_a.mcp_url(), "oauth_echo").unwrap();
+    assert_eq!(secrets.snapshot().len(), 1);
+    assert_eq!(store.list_allowlist().unwrap().len(), 1);
+
+    // Renaming logical server name at the SAME URL with `Keep` preserves OAuth tokens.
+    let kept = store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_a.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Keep,
+        )
+        .unwrap();
+    assert!(kept.has_secret);
+    assert_eq!(secrets.snapshot().len(), 1);
+
+    // Changing URL with `Keep` MUST fail closed (tokens never follow URL change!).
+    let keep_err = store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_b.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Keep,
+        )
+        .unwrap_err();
+    assert!(matches!(keep_err, RemoteError::NothingToKeep));
+
+    // Changing URL with `Clear` disconnects live handle, deletes old OAuth KeyStore entry, and
+    // clears old URL allowlist entries.
+    let moved = store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_b.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    assert!(!moved.has_secret);
+    assert!(live_a.is_closed());
+    assert!(secrets.snapshot().is_empty());
+    assert!(store.list_allowlist().unwrap().is_empty());
+    assert!(matches!(
+        store.connect("oauth.life", Limits::default()).await,
+        Err(RemoteError::MissingSecret(_))
+    ));
+
+    // Login against `srv_b`, allowlist a tool, then remove server -> everything purged!
+    store
+        .login_oauth("oauth.life", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    let live_b = store
+        .connect("oauth.life", Limits::default())
+        .await
+        .unwrap();
+    store.allow(&srv_b.mcp_url(), "oauth_echo").unwrap();
+    assert_eq!(secrets.snapshot().len(), 1);
+    assert_eq!(store.list_allowlist().unwrap().len(), 1);
+
+    assert!(store.remove_server("oauth.life").unwrap());
+    assert!(live_b.is_closed());
+    assert!(secrets.snapshot().is_empty());
+    assert!(store.list_allowlist().unwrap().is_empty());
+    assert!(store.list_servers().unwrap().is_empty());
 }

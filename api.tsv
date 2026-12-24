@@ -2023,6 +2023,17 @@ byok-device	byok_device::gateway::Listed::digest	field	digest	pub byok_device::g
 byok-device	byok_device::gateway::Listed::new	method	new	pub fn byok_device::gateway::Listed::new(&str, alloc::vec::Vec<byok_device::gateway::Definition>) -> Self	all	-
 byok-device	byok_device::gateway::Listed::server	field	server	pub byok_device::gateway::Listed::server: alloc::string::String	all	-
 byok-device	byok_device::gateway::Listed::tools	field	tools	pub byok_device::gateway::Listed::tools: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthAuthorizationRequest	struct	OAuthAuthorizationRequest	pub struct byok_device::gateway::OAuthAuthorizationRequest	all	-
+byok-device	byok_device::gateway::OAuthAuthorizationRequest::authorization_url	field	authorization_url	pub byok_device::gateway::OAuthAuthorizationRequest::authorization_url: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthAuthorizationRequest::redirect_uri	field	redirect_uri	pub byok_device::gateway::OAuthAuthorizationRequest::redirect_uri: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthAuthorizationRequest::server_id	field	server_id	pub byok_device::gateway::OAuthAuthorizationRequest::server_id: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthAuthorizationRequest::server_url	field	server_url	pub byok_device::gateway::OAuthAuthorizationRequest::server_url: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthLoginOptions	struct	OAuthLoginOptions	pub struct byok_device::gateway::OAuthLoginOptions	all	-
+byok-device	byok_device::gateway::OAuthLoginOptions::client_name	field	client_name	pub byok_device::gateway::OAuthLoginOptions::client_name: alloc::string::String	all	-
+byok-device	byok_device::gateway::OAuthLoginOptions::client_secret	field	client_secret	pub byok_device::gateway::OAuthLoginOptions::client_secret: core::option::Option<byok_device::gateway::RemoteSecret>	all	-
+byok-device	byok_device::gateway::OAuthLoginOptions::timeout	field	timeout	pub byok_device::gateway::OAuthLoginOptions::timeout: core::time::Duration	all	-
+byok-device	byok_device::gateway::OAuthOpener	trait	OAuthOpener	pub trait byok_device::gateway::OAuthOpener: core::marker::Send + core::marker::Sync	all	-
+byok-device	byok_device::gateway::OAuthOpener::open	method	open	pub fn byok_device::gateway::OAuthOpener::open<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_device::gateway::OAuthAuthorizationRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-device	byok_device::gateway::Permission	trait	Permission	pub trait byok_device::gateway::Permission: core::marker::Send + core::marker::Sync	all	-
 byok-device	byok_device::gateway::Permission::ask	method	ask	pub fn byok_device::gateway::Permission::ask<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_runtime::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_device::gateway::Grant, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-device	byok_device::gateway::RemoteApprover	trait	RemoteApprover	pub trait byok_device::gateway::RemoteApprover: core::marker::Send + core::marker::Sync	all	-
@@ -2032,6 +2043,9 @@ byok-device	byok_device::gateway::RemoteAuth::ApiKey	variant	ApiKey	pub byok_dev
 byok-device	byok_device::gateway::RemoteAuth::ApiKey::header	field	header	pub byok_device::gateway::RemoteAuth::ApiKey::header: alloc::string::String	all	-
 byok-device	byok_device::gateway::RemoteAuth::BearerToken	variant	BearerToken	pub byok_device::gateway::RemoteAuth::BearerToken	all	-
 byok-device	byok_device::gateway::RemoteAuth::None	variant	None	pub byok_device::gateway::RemoteAuth::None	all	-
+byok-device	byok_device::gateway::RemoteAuth::OAuth	variant	OAuth	pub byok_device::gateway::RemoteAuth::OAuth	all	-
+byok-device	byok_device::gateway::RemoteAuth::OAuth::client_id	field	client_id	pub byok_device::gateway::RemoteAuth::OAuth::client_id: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::gateway::RemoteAuth::OAuth::scopes	field	scopes	pub byok_device::gateway::RemoteAuth::OAuth::scopes: alloc::vec::Vec<alloc::string::String>	all	-
 byok-device	byok_device::gateway::RemoteError	enum	RemoteError	pub enum byok_device::gateway::RemoteError	all	-
 byok-device	byok_device::gateway::RemoteError::FixedHeaders	variant	FixedHeaders	pub byok_device::gateway::RemoteError::FixedHeaders	all	-
 byok-device	byok_device::gateway::RemoteError::InvalidAuthHeader	variant	InvalidAuthHeader	pub byok_device::gateway::RemoteError::InvalidAuthHeader(&'static str)	all	-
@@ -2044,6 +2058,7 @@ byok-device	byok_device::gateway::RemoteError::InvalidUrl	variant	InvalidUrl	pub
 byok-device	byok_device::gateway::RemoteError::KeyStore	variant	KeyStore	pub byok_device::gateway::RemoteError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
 byok-device	byok_device::gateway::RemoteError::MissingSecret	variant	MissingSecret	pub byok_device::gateway::RemoteError::MissingSecret(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::NothingToKeep	variant	NothingToKeep	pub byok_device::gateway::RemoteError::NothingToKeep	all	-
+byok-device	byok_device::gateway::RemoteError::OAuth	variant	OAuth	pub byok_device::gateway::RemoteError::OAuth(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Protocol	variant	Protocol	pub byok_device::gateway::RemoteError::Protocol(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Random	variant	Random	pub byok_device::gateway::RemoteError::Random	all	-
 byok-device	byok_device::gateway::RemoteError::Storage	variant	Storage	pub byok_device::gateway::RemoteError::Storage(&'static str, core::io::error::Error)	all	-
@@ -2059,6 +2074,7 @@ byok-device	byok_device::gateway::RemoteMcpStore::get_server	method	get_server	p
 byok-device	byok_device::gateway::RemoteMcpStore::is_allowed	method	is_allowed	pub fn byok_device::gateway::RemoteMcpStore::is_allowed(&self, &str, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::list_allowlist	method	list_allowlist	pub fn byok_device::gateway::RemoteMcpStore::list_allowlist(&self) -> core::result::Result<alloc::vec::Vec<byok_device::gateway::AllowlistEntry>, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::list_servers	method	list_servers	pub fn byok_device::gateway::RemoteMcpStore::list_servers(&self) -> core::result::Result<alloc::vec::Vec<byok_device::gateway::RemoteServerRecord>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::login_oauth	method	login_oauth	pub async fn byok_device::gateway::RemoteMcpStore::login_oauth(&self, &str, byok_device::gateway::OAuthLoginOptions, &dyn byok_device::gateway::OAuthOpener) -> core::result::Result<byok_device::gateway::RemoteServerRecord, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::open	method	open	pub fn byok_device::gateway::RemoteMcpStore::open(&byok_device::home::DeviceRoot, alloc::boxed::Box<dyn byok_device::identity::Secrets>) -> core::result::Result<Self, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::put_server	method	put_server	pub fn byok_device::gateway::RemoteMcpStore::put_server(&self, &str, byok_device::gateway::RemoteSpec, byok_device::gateway::RemoteSecretChange) -> core::result::Result<byok_device::gateway::RemoteServerRecord, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::remove_server	method	remove_server	pub fn byok_device::gateway::RemoteMcpStore::remove_server(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
