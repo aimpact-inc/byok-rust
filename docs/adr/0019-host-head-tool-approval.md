@@ -11,7 +11,7 @@
 1. 审批状态能不能变只由 `byok-kernel` 决定（[ADR-0003](0003-one-kernel-one-commit.md)），`byok-store` 和 `byok-host` 不得比较 `attempt.phase()` 做判断。
 2. 不改 `byok-store` 表结构版本（保持 `Format::version = 8`），也不改 `Attempt::MAX_COMMITS == 4`。
 3. 严格对齐 `crates/byok-kernel/src/device.rs:647-720` 的队头语义和 `byok-device` 的实际发包行为。
-4. 保持 `SealedAwaitApproval` 对 Host 不透明（[I9](../spec.md)）。
+4. 保持 `SealedAwaitApproval` 对 Host 不透明（[I10](../spec.md)）。
 5. 不在本 ADR 中引入 `byok-relay`（P5）或跨网络推送链路。
 
 ## 决定
@@ -62,7 +62,7 @@ Host `Decide(A1, v1)` 与设备 `ResolveLocal(A1, v2)` 可能并发发生，两�
 
 复用 `extension_rows`（`area = "approvals"`，`key = attempt_id`），仿照 `crates/byok-host/src/runs/homes.rs`：
 
-- 行内保存 `head`、`history`（有界 `MAX_SETTLED_HISTORY = 128`）、`asked_at`、原始 `request` JSON（`Payload::from(ask).encode()`，`SealedAwaitApproval` 保持字节级不透明）以及 `verdicts`（有界 FIFO `MAX_VERDICT_RECORDS = 128`）。
+- 行内保存 `head`、`history`（有界 `MAX_SETTLED_HISTORY = 128`）、`asked_at`、原始 `request` JSON（`Payload::from(ask).encode()`，`SealedAwaitApproval` 保持字节级不透明）以及 `verdicts`（有界 FIFO `MAX_VERDICTS = 128`）。
 - `byok_host::runs::Runs::pending_approval` 按 `run.attempt()` 读取行，仅在队头为 `Waiting` 时返回 `PendingApproval`。
 - `byok_host::runs::Runs::decide_approval` 经 `byok_kernel::approval` 校验后，调用 `byok_store::runs::tell` 在**同一事务**内更新 `approvals` 行并写入 `Mail::Row { area: "approvals", key: attempt_id, version: approval_id }`（仅在 `send_verdict == true` 时写入）。
 - `verdicts` 按 `approval_id` 保存 `verdict` 和 `decided_at`，即使 `A2` 覆盖了 `head`，`events.rs` 仍按 `Mail::Row.version` 确定性渲染 `task.approve`/`task.reject`（`Header.id` 由 `secret::uuid_of` 基于租户、设备、`attempt_id`、`approval_id` 派生，`ts` 取 `decided_at`，`task_id = Some(attempt_id)`，`seq = Some(delivery.seq)`），保证轮询重试字节一致。
