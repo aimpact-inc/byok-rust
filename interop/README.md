@@ -21,6 +21,6 @@ The Rust side is `crates/byok-wire/examples/interop.rs`, one JSON request and an
 ## Not covered
 
 Sealed contents and sealed blobs. This crate has their version 2, which carries the signature of the
-sender, and TypeScript follows it later. Then the vectors for it are in
-`crates/byok-wire/tests/golden/sealed-content-v2.json`. The chain and the key packages under them are
+sender, and TypeScript follows it later. Until then the vectors in
+`crates/byok-wire/tests/golden/sealed-content-v2.json` check it. The chain and the key packages are
 covered.
