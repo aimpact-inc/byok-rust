@@ -74,6 +74,7 @@ impl Forwarded<'_> {
                 Source::Forward { quote, .. } => Ok(quote.clone()),
                 Source::Owner { .. }
                 | Source::Event { .. }
+                | Source::Dream { .. }
                 | Source::Bot { .. }
                 | Source::Reports { .. }
                 | Source::Answer { .. }

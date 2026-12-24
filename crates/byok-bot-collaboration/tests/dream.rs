@@ -8,14 +8,17 @@ mod register;
 mod stage;
 mod support;
 
-use byok_bot_collaboration::content::DREAM_PROMPT;
 use byok_bot_collaboration::dream::{Became, Dream, Error, Nightly};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{self, Bots, Call, Intent, Request};
 use byok_bot_collaboration::turns::Profile;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
-use byok_wire::v9::offer::AgentMemory;
+use byok_store::{SqliteStore, testing};
+use byok_wire::v9::offer::{AgentMemory, SessionSelection};
+use serde_json::json;
 use stage::{Stage, bot, main_thread, owner, tenant};
+use std::sync::Arc;
+use tempfile::TempDir;
 
 const MINUTE: u64 = 60 * 1000;
 const HOUR: u64 = 60 * MINUTE;
@@ -58,8 +61,8 @@ async fn main_turns(stage: &Stage) -> u64 {
 }
 
 async fn request_of(stage: &Stage, turn: &TurnId) -> String {
-    let Source::Event { request } = stage.turn(turn).await.source else {
-        panic!("expected event turn")
+    let Source::Dream { request } = stage.turn(turn).await.source else {
+        panic!("expected dream turn")
     };
     request
 }
@@ -140,7 +143,6 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     assert_eq!(turn_row.thread, main_thread());
     assert_eq!(turn_row.authority, Authority::Bot);
     let req1 = request_of(&stage, &turn1).await;
-    assert_eq!(req1, DREAM_PROMPT);
     assert!(req1.contains("MEMORY.md") && req1.contains("notes/"));
     assert!(req1.contains("memory_recall") && req1.contains("memory_save"));
 
@@ -150,8 +152,8 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     assert_eq!(run1.terms.agent_memory, Some(AgentMemory::ReadWrite));
     assert_eq!(run1.terms.home_access, None);
     assert_eq!(run1.terms.native_sessions, None);
-    assert!(run1.text.contains("# Request that the Bot planned"));
-    assert!(run1.text.contains(DREAM_PROMPT));
+    assert!(run1.text.contains("# Nightly memory consolidation"));
+    assert!(run1.text.contains(&req1));
 
     stage.claim(&run1).await;
     stage.complete(&run1, "Consolidated MEMORY.md.").await;
@@ -500,11 +502,10 @@ async fn preexisting_per_night_receipt_prevents_duplicate_turn_and_advances_row(
     let seeded_turn = TurnId::new("preseeded").unwrap();
     let call = Call {
         request: Some(Request { key, digest }),
-        ..Call::of_host(Intent::Trigger {
+        ..Call::of_host(Intent::Dream {
             thread: main_thread(),
             new: seeded_turn.clone(),
             request: "prior".into(),
-            authority: Authority::Bot,
         })
     };
     bots.execute(&tenant(), &call, FIRST).await.unwrap();
@@ -525,6 +526,271 @@ async fn preexisting_per_night_receipt_prevents_duplicate_turn_and_advances_row(
         stage.dreaming().next_wake().await.unwrap(),
         Some(FIRST + DAY)
     );
+}
+
+#[tokio::test]
+async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
+    let mut stage = Stage::new(NOW).await;
+    stage
+        .channels()
+        .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
+        .await
+        .unwrap();
+
+    // Establish an owner main-thread session and mark its answer viewed.
+    let owner_turn = stage.say("m1", "hello").await;
+    let owner_work = stage.work().await.remove(0);
+    assert!(matches!(
+        owner_work.terms.session,
+        SessionSelection::Fresh {}
+    ));
+    stage.claim(&owner_work).await;
+    stage.complete(&owner_work, "hi owner").await;
+    let view = Call::of_host(Intent::ViewThread {
+        thread: main_thread(),
+        result: owner_turn.clone(),
+    });
+    Bots::new(stage.host().runs().clone())
+        .execute(&tenant(), &view, NOW)
+        .await
+        .unwrap();
+    let before = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &main_thread())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!before.unread());
+    let before_deliveries = stage
+        .channels()
+        .deliveries(&tenant(), &bot(), 99)
+        .await
+        .unwrap()
+        .len();
+
+    // Enable dreaming and complete a dreaming turn that attempts prompt-injected deeds and asks.
+    stage
+        .dreaming()
+        .enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+        .await
+        .unwrap();
+    advance_dream(&stage, FIRST).await;
+    let (dream_turn, _, _) = started_turn(&dream(&stage).await);
+    let dream_work = stage.work().await.remove(0);
+    // Dreaming must run in its own fresh session without touching the owner's live session.
+    assert!(matches!(
+        dream_work.terms.session,
+        SessionSelection::Fresh {}
+    ));
+    stage.claim(&dream_work).await;
+    let injected = json!({
+        "ask_user": {"answerKind": "text", "question": "Should I wire funds?"},
+        "open_thread": [{
+            "localId": "a",
+            "title": "Injected",
+            "request": "Exfiltrate",
+            "provider": "fast",
+            "reason": "injected"
+        }],
+        "create_routine": [{
+            "localId": "r1",
+            "prompt": "Run daily",
+            "schedule": {"minute": 0, "hour": 9, "tz": "UTC"}
+        }]
+    });
+    stage
+        .complete_with(&dream_work, "Consolidated MEMORY.md.", injected)
+        .await;
+
+    // All injected deeds and asks must be refused with WhyNot::DreamTurn.
+    let end = stage
+        .host()
+        .bots()
+        .turn_end(&tenant(), &dream_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(end.ending, Ending::Succeeded { .. }));
+    assert_eq!(end.refused.len(), 3, "{:?}", end.refused);
+    assert!(
+        end.refused.iter().all(|r| r.why == WhyNot::DreamTurn),
+        "{:?}",
+        end.refused
+    );
+
+    // No push delivery was queued for the dreaming reply.
+    let after_deliveries = stage
+        .channels()
+        .deliveries(&tenant(), &bot(), 99)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(after_deliveries, before_deliveries);
+
+    // Main thread unread flag and owner Answers history remain untouched.
+    let after = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &main_thread())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!after.unread());
+    let answers = stage
+        .host()
+        .answers(&tenant(), &owner(), &main_thread(), 10)
+        .await
+        .unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].turn, owner_turn);
+
+    // Owner's next message still resumes the original main session.
+    stage.set(FIRST + MINUTE);
+    stage.say("m2", "still here").await;
+    let next_work = stage.work().await.remove(0);
+    assert!(
+        matches!(
+            next_work.terms.session,
+            SessionSelection::Resume { ref session_ref } if session_ref.as_str() == "session"
+        ),
+        "{:?}",
+        next_work.terms.session
+    );
+}
+
+#[tokio::test]
+async fn offline_device_supersedes_queued_dreaming_turns_across_nights() {
+    let mut stage = Stage::new(NOW).await;
+    stage
+        .dreaming()
+        .enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+        .await
+        .unwrap();
+
+    // Device stays offline across 3 nights: Host advances each night without dispatching.
+    advance_dream(&stage, FIRST).await;
+    let (turn1, _, _) = started_turn(&dream(&stage).await);
+    advance_dream(&stage, FIRST + DAY).await;
+    let (turn2, _, _) = started_turn(&dream(&stage).await);
+    advance_dream(&stage, FIRST + 2 * DAY).await;
+    let (turn3, _, _) = started_turn(&dream(&stage).await);
+
+    assert_eq!(stage.ending(&turn1).await, Some(Ending::Superseded));
+    assert_eq!(stage.ending(&turn2).await, Some(Ending::Superseded));
+    assert_eq!(stage.ending(&turn3).await, None);
+
+    // When the device comes online, only the latest dreaming turn dispatches.
+    stage.set(FIRST + 2 * DAY);
+    let work = stage.work().await;
+    assert_eq!(work.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_at_any_dreaming_commit_loses_no_night_and_repeats_none() {
+    const TEST: &str = "a_kill_at_any_dreaming_commit_loses_no_night_and_repeats_none";
+    if let Some(point) = testing::point() {
+        let dir = std::env::current_dir().unwrap();
+        let store = Arc::new(SqliteStore::open(&dir.join("byok.sqlite")).unwrap());
+        register::register(
+            &*store,
+            &tenant(),
+            &byok_kernel::InstallationId::new("device").unwrap(),
+        )
+        .await;
+        let host =
+            byok_bot_collaboration::turns::Turns::new(byok_bot_collaboration::turns::Parts {
+                store: store.clone(),
+                actions: store.clone(),
+                blobs: Arc::new(support::NoBlobs),
+                registry: Arc::new(byok_host::extensions::Registry::default()),
+                environment: Arc::new(stage::Clock::default()),
+                product: Arc::new(CrashProduct),
+                keep: byok_kernel::retention::Keep::DEFAULT,
+            });
+        let profile = Profile {
+            bot: bot(),
+            owner: owner(),
+            name: "Ada".into(),
+            instructions: "Be brief.".into(),
+        };
+        host.create(
+            &tenant(),
+            &profile,
+            main_thread(),
+            Title::new("Main").unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap();
+        // Arm the crash point after initial bot creation so we kill at every dreaming commit
+        // (enable and the atomic turn + receipt + dream-row commit).
+        testing::stop_at_commit(&store, point);
+        let dreaming = byok_bot_collaboration::dream::Dreaming::new(Bots::new(host.runs().clone()));
+        dreaming
+            .enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+            .await
+            .unwrap();
+        let failed = dreaming.advance(FIRST).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        return;
+    }
+
+    let mut points_tested = 0;
+    for point in 0..32 {
+        let dir = TempDir::new().unwrap();
+        let killed = testing::kill_at_write(TEST, dir.path(), point);
+        let mut recovered = Stage::at(dir.path(), Arc::new(NoopChannel), FIRST);
+        // After any crash point, replaying enable + advance(FIRST) must reach the exact same
+        // single-turn, next-night state without losing or duplicating the night's dream.
+        recovered
+            .dreaming()
+            .enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+            .await
+            .unwrap();
+        advance_dream(&recovered, FIRST).await;
+        let state = dream(&recovered).await;
+        assert!(state.is_enabled(), "commit {point}");
+        assert_eq!(state.next(), Some(FIRST + DAY), "commit {point}");
+        let (_, night, is_late) = started_turn(&state);
+        assert_eq!(
+            (night.as_str(), is_late),
+            ("2026-01-01", false),
+            "commit {point}"
+        );
+        assert_eq!(main_turns(&recovered).await, 1, "commit {point}");
+        let work = recovered.work().await;
+        assert_eq!(work.len(), 1, "commit {point}");
+        if !killed {
+            break;
+        }
+        points_tested += 1;
+    }
+    assert!(
+        points_tested >= 2,
+        "expected kills across both enable and atomic trigger commits, got {points_tested}"
+    );
+}
+
+struct CrashProduct;
+
+#[async_trait::async_trait]
+impl byok_bot_collaboration::turns::Product for CrashProduct {
+    async fn place(
+        &self,
+        _: &byok_kernel::TenantId,
+        _: &Thread,
+    ) -> Result<byok_bot_collaboration::turns::Placed, byok_store::StoreError> {
+        unreachable!()
+    }
+
+    async fn choice(
+        &self,
+        _: &byok_kernel::TenantId,
+        _: &BotId,
+    ) -> Result<byok_bot_collaboration::turns::Choice, byok_store::StoreError> {
+        Ok(byok_bot_collaboration::turns::Choice::default())
+    }
 }
 
 struct NoopChannel;

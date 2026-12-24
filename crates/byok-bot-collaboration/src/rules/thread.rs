@@ -128,6 +128,8 @@ pub struct Queued {
     pub block: Option<Block>,
     /// How many of its runs a device did not start: 0 or 1.
     pub tries: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dream: bool,
 }
 
 /// Which work goes first. A lane goes ahead of the lanes below it. What runs is never interrupted.
@@ -158,6 +160,8 @@ pub struct Running {
     pub lane: Lane,
     /// See [`Queued::tries`].
     pub tries: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dream: bool,
     pub run: RunId,
     pub since: u64,
     /// When the device took the run. Until then the run only waits for the device.
@@ -735,6 +739,7 @@ impl Thread {
     pub(super) fn add(&mut self, new: New, now: u64) -> Result<Turn, Refusal> {
         // An answer of the owner is a root of its own.
         let is_default = matches!(new.source, Source::Answer { .. }) && new.root != new.id;
+        let is_dream = matches!(new.source, Source::Dream { .. });
         let queued = Queued {
             turn: new.id.clone(),
             root: new.root.clone(),
@@ -743,6 +748,7 @@ impl Thread {
             joins_until: new.joins_until,
             block: None,
             tries: 0,
+            is_dream,
         };
         let ordinal = self.enqueue(queued, is_default && self.is_main())?;
         Ok(Turn {
@@ -877,6 +883,24 @@ impl Thread {
         Ok(old
             .map(|queued| end(queued.turn, Ending::Superseded, now))
             .collect())
+    }
+
+    /// Drops any nightly dreaming turn that still waits so an offline device never piles up
+    /// multiple stale consolidation turns.
+    pub(super) fn supersede_dream(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
+        let queue = &mut self.open()?.queue;
+        let next = queue.first().map(|queued| queued.turn.clone());
+        let old = queue.extract_if(.., |queued| queued.is_dream);
+        let rows: Vec<Row> = old
+            .map(|queued| end(queued.turn, Ending::Superseded, now))
+            .collect();
+        if !rows.is_empty() {
+            if queue.first().map(|queued| &queued.turn) != next.as_ref() {
+                self.unblock();
+            }
+            self.stop_joining_when_idle();
+        }
+        Ok(rows)
     }
 
     /// Ends everything that waits. The last result stays: what never started has none.
@@ -1054,37 +1078,46 @@ impl Thread {
         }
         let next = open.queue.remove(0);
         let mut effects = Vec::new();
-        let free = SessionSlot::None { reset: None };
-        let session = match std::mem::replace(&mut open.session, free) {
-            SessionSlot::Idle {
-                device: holder,
-                setup: before,
-                session,
-            } => {
-                let moved = (holder != device).then_some(Reset::DeviceChanged);
-                match before.reset_by(&setup).or(moved) {
-                    None => Plan::Resume { session },
-                    Some(reset) => {
-                        effects.push(Effect::Release {
-                            device: holder,
-                            session,
-                        });
-                        Plan::Fresh { reset: Some(reset) }
+        let session = if next.is_dream {
+            // Dreaming runs in its own fresh session so the owner's live main session stays
+            // untouched.
+            Plan::Fresh { reset: None }
+        } else {
+            let free = SessionSlot::None { reset: None };
+            let session = match std::mem::replace(&mut open.session, free) {
+                SessionSlot::Idle {
+                    device: holder,
+                    setup: before,
+                    session,
+                } => {
+                    let moved = (holder != device).then_some(Reset::DeviceChanged);
+                    match before.reset_by(&setup).or(moved) {
+                        None => Plan::Resume { session },
+                        Some(reset) => {
+                            effects.push(Effect::Release {
+                                device: holder,
+                                session,
+                            });
+                            Plan::Fresh { reset: Some(reset) }
+                        }
                     }
                 }
+                SessionSlot::None { reset } => Plan::Fresh { reset },
+                // Nothing runs, so no turn has the session.
+                SessionSlot::Lent => Plan::Fresh { reset: None },
+            };
+            if keeps_session {
+                open.session = SessionSlot::Lent;
             }
-            SessionSlot::None { reset } => Plan::Fresh { reset },
-            // Nothing runs, so no turn has the session.
-            SessionSlot::Lent => Plan::Fresh { reset: None },
+            session
         };
-        if keeps_session {
-            open.session = SessionSlot::Lent;
-        }
         if !is_main && self.provider.is_none() {
             self.provider = Some(setup.provider.clone());
             self.replaces = replaces;
         }
-        self.account = Some(setup.account.clone());
+        if !next.is_dream {
+            self.account = Some(setup.account.clone());
+        }
         effects.push(Effect::StartRun {
             run: run.clone(),
             turn: next.turn.clone(),
@@ -1095,6 +1128,7 @@ impl Thread {
             root: next.root,
             lane: next.lane,
             tries: next.tries,
+            is_dream: next.is_dream,
             run,
             since: now,
             claimed_at: None,
@@ -1149,9 +1183,11 @@ impl Thread {
             self.origin == Origin::Routine && lane == Lane::Background && root == turn
         };
         let waits = |other: &Queued| is_occurrence(other.lane, &other.root, &other.turn);
+        let superseded = (is_occurrence(running.lane, &running.root, &running.turn)
+            && open.queue.iter().any(waits))
+            || (running.is_dream && open.queue.iter().any(|other| other.is_dream));
         let mut rows = Vec::new();
-        if is_occurrence(running.lane, &running.root, &running.turn) && open.queue.iter().any(waits)
-        {
+        if superseded {
             // A newer one took its place, as in [`Self::supersede`].
             rows.push(end(running.turn, Ending::Superseded, now));
         } else {
@@ -1165,6 +1201,7 @@ impl Thread {
                 joins_until: None,
                 block: None,
                 tries: running.tries + 1,
+                is_dream: running.is_dream,
             };
             open.queue
                 .insert(behind.unwrap_or(open.queue.len()), returned);
@@ -1215,6 +1252,18 @@ impl Thread {
             device: running.device.clone(),
             session,
         };
+        if running.is_dream {
+            effects.extend(session.map(release));
+            self.unblock();
+            self.stop_joining_when_idle();
+            let row = Row::TurnEnd(TurnEnd {
+                turn: running.turn,
+                at: now,
+                ending,
+                refused,
+            });
+            return (vec![row], effects);
+        }
         let (reset, resumed) = match running.session {
             Plan::Fresh { reset } => (reset, None),
             Plan::Resume { session } => (None, Some(session)),

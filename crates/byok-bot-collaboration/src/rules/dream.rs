@@ -19,8 +19,9 @@ pub const DEFAULT_MINUTE: i8 = 0;
 
 /// A start that comes later than this after its planned time says so.
 const LATE_MS: u64 = 60_000;
-/// A missed night older than this is skipped rather than replayed.
-const MISSED_MS: u64 = 24 * 60 * 60 * 1000;
+/// A missed night older than this is skipped rather than replayed, so a late catch-up never runs
+/// right before the next night's occurrence.
+const MISSED_MS: u64 = 12 * 60 * 60 * 1000;
 
 /// One local calendar date (`YYYY-MM-DD`) in a Bot's dreaming time zone.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -185,7 +186,7 @@ impl Nightly {
 /// Whether nightly memory consolidation is enabled for a Bot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum State {
+enum State {
     /// Default. Never wakes and never starts a dreaming turn.
     Disabled {
         /// Kept from when dreaming was enabled, if ever.
@@ -257,10 +258,6 @@ impl Dream {
         &self.bot
     }
 
-    pub fn state(&self) -> &State {
-        &self.state
-    }
-
     pub fn is_enabled(&self) -> bool {
         match self.state {
             State::Disabled { .. } => false,
@@ -289,7 +286,7 @@ impl Dream {
 
     /// Durable per-night deduplication key for [`super::Request`].
     pub fn request_key(&self, schedule: &Nightly, night: &Night) -> String {
-        format!("dream/{}/{}/{night}", self.bot, schedule.tz())
+        format!("dream/{:?}/{}/{night}", self.bot.as_str(), schedule.tz())
     }
 
     /// Enables dreaming with `schedule` (or updates its schedule while enabled). Repeating with
@@ -734,7 +731,7 @@ mod tests {
             );
             assert_eq!(
                 dream.request_key(&sched_3, &start.night),
-                format!("dream/bot/UTC/{}", start.night)
+                format!("dream/\"bot\"/UTC/{}", start.night)
             );
             let turn_id = turn(&format!("d{day}"));
             dream = dream.passed(
@@ -823,6 +820,24 @@ mod tests {
         assert_eq!(start.night.as_str(), "2026-01-11");
         assert_eq!(start.planned, FIRST + 10 * DAY);
         assert!(start.is_late);
+
+        // A late catch-up 23h59m after a missed night is outside the 12h catch-up window and
+        // skips so dreaming cannot fire twice 60s apart on the same night.
+        let near_next = FIRST + DAY - 60_000;
+        assert_eq!(dream.come(near_next), Some(Come::Skip));
+        let after_skip = dream.passed(None, near_next);
+        assert_eq!(after_skip.next(), Some(FIRST + DAY));
+
+        // Bot IDs containing `/` cannot collide with timezone segments in `request_key`.
+        let slash_bot = bot_with("bot/Etc", Standing::Active);
+        let plain_bot = bot_with("bot", Standing::Active);
+        let d_plain = Dream::off(plain_bot.id().clone());
+        let d_slash = Dream::off(slash_bot.id().clone());
+        let night = Night::new("2026-01-01").unwrap();
+        assert_ne!(
+            d_plain.request_key(&Nightly::new(3, 0, "Etc/GMT").unwrap(), &night),
+            d_slash.request_key(&Nightly::new(3, 0, "GMT").unwrap(), &night),
+        );
 
         // Suspended refusal records Nothing and advances to next night while staying enabled.
         let suspended = dream.refused(start.clone(), Refusal::BotSuspended, back);
@@ -913,7 +928,7 @@ mod tests {
             "2026-11-02"
         );
 
-        // 25-hour Fall Back day: missed > 24h before next 03:00 skips instead of double-dreaming.
+        // 25-hour Fall Back day: missed > 12h before next 03:00 skips instead of double-dreaming.
         let ny_300 = Nightly::new(3, 0, "America/New_York").unwrap();
         // 2026-10-31 04:00:00 UTC (00:00 EDT).
         let oct_31_midnight_edt = 1_793_419_200_000;

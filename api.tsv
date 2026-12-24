@@ -200,7 +200,6 @@ byok-bot-collaboration	byok_bot_collaboration::content::Cause	enum	Cause	pub enu
 byok-bot-collaboration	byok_bot_collaboration::content::Cause::Answer	variant	Answer	pub byok_bot_collaboration::content::Cause::Answer(byok_bot_collaboration::rules::Question, byok_bot_collaboration::rules::QuestionEnd)	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Cause::Card	variant	Card	pub byok_bot_collaboration::content::Cause::Card(byok_bot_collaboration::rules::Card, byok_bot_collaboration::rules::CardEnd)	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Cause::Reports	variant	Reports	pub byok_bot_collaboration::content::Cause::Reports(alloc::vec::Vec<byok_bot_collaboration::content::Reported>)	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::DREAM_PROMPT	constant	DREAM_PROMPT	pub const byok_bot_collaboration::content::DREAM_PROMPT: &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Earlier	struct	Earlier	pub struct byok_bot_collaboration::content::Earlier	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Earlier::reply	field	reply	pub byok_bot_collaboration::content::Earlier::reply: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Earlier::request	field	request	pub byok_bot_collaboration::content::Earlier::request: alloc::string::String	all	-
@@ -270,7 +269,6 @@ byok-bot-collaboration	byok_bot_collaboration::content::ThreadState::model	field
 byok-bot-collaboration	byok_bot_collaboration::content::ThreadState::status	field	status	pub byok_bot_collaboration::content::ThreadState::status: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::ThreadState::title	field	title	pub byok_bot_collaboration::content::ThreadState::title: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Unfit	struct	Unfit	pub struct byok_bot_collaboration::content::Unfit(_)	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::dream_request	function	dream_request	pub fn byok_bot_collaboration::content::dream_request(&byok_bot_collaboration::rules::dream::Nightly, &byok_bot_collaboration::rules::dream::Start) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::ended	function	ended	pub fn byok_bot_collaboration::content::ended(&byok_bot_collaboration::rules::Card, &byok_bot_collaboration::rules::CardEnd) -> core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::introduction	function	introduction	pub fn byok_bot_collaboration::content::introduction(&str, &str) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::message	function	message	pub fn byok_bot_collaboration::content::message(&str, core::option::Option<&byok_bot_collaboration::content::State>, &[alloc::string::String], &[alloc::string::String]) -> alloc::string::String	all	-
@@ -283,9 +281,6 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Became::Nothing::why	field
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn	variant	Turn	pub byok_bot_collaboration::dream::Became::Turn	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn::is_late	field	is_late	pub byok_bot_collaboration::dream::Became::Turn::is_late: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn::turn	field	turn	pub byok_bot_collaboration::dream::Became::Turn::turn: byok_bot_collaboration::TurnId	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Come	enum	Come	pub enum byok_bot_collaboration::dream::Come	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Come::Skip	variant	Skip	pub byok_bot_collaboration::dream::Come::Skip	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Come::Start	variant	Start	pub byok_bot_collaboration::dream::Come::Start(byok_bot_collaboration::rules::dream::Start)	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DEFAULT_HOUR	constant	DEFAULT_HOUR	pub const byok_bot_collaboration::dream::DEFAULT_HOUR: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DEFAULT_MINUTE	constant	DEFAULT_MINUTE	pub const byok_bot_collaboration::dream::DEFAULT_MINUTE: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dream	struct	Dream	pub struct byok_bot_collaboration::dream::Dream	all	-
@@ -301,7 +296,6 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Dream::passed	method	passe
 byok-bot-collaboration	byok_bot_collaboration::dream::Dream::refused	method	refused	pub fn byok_bot_collaboration::rules::dream::Dream::refused(&self, byok_bot_collaboration::rules::dream::Start, byok_bot_collaboration::rules::Refusal, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dream::request_key	method	request_key	pub fn byok_bot_collaboration::rules::dream::Dream::request_key(&self, &byok_bot_collaboration::rules::dream::Nightly, &byok_bot_collaboration::rules::dream::Night) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dream::schedule	method	schedule	pub fn byok_bot_collaboration::rules::dream::Dream::schedule(&self) -> core::option::Option<&byok_bot_collaboration::rules::dream::Nightly>	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Dream::state	method	state	pub fn byok_bot_collaboration::rules::dream::Dream::state(&self) -> &byok_bot_collaboration::rules::dream::State	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dreaming	struct	Dreaming	pub struct byok_bot_collaboration::dream::Dreaming	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dreaming::advance	method	advance	pub async fn byok_bot_collaboration::dream::Dreaming::advance(&self, u64) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::WakingRow, byok_bot_collaboration::dream::Error)>, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dreaming::disable	method	disable	pub async fn byok_bot_collaboration::dream::Dreaming::disable(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::BotId) -> core::result::Result<byok_bot_collaboration::rules::dream::Dream, byok_bot_collaboration::dream::Error>	all	-
@@ -331,16 +325,6 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Passed	struct	Passed	pub s
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::became	field	became	pub byok_bot_collaboration::dream::Passed::became: byok_bot_collaboration::rules::dream::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::night	field	night	pub byok_bot_collaboration::dream::Passed::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::planned	field	planned	pub byok_bot_collaboration::dream::Passed::planned: u64	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Start	struct	Start	pub struct byok_bot_collaboration::dream::Start	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Start::is_late	field	is_late	pub byok_bot_collaboration::dream::Start::is_late: bool	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Start::night	field	night	pub byok_bot_collaboration::dream::Start::night: byok_bot_collaboration::rules::dream::Night	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::Start::planned	field	planned	pub byok_bot_collaboration::dream::Start::planned: u64	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State	enum	State	pub enum byok_bot_collaboration::dream::State	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State::Disabled	variant	Disabled	pub byok_bot_collaboration::dream::State::Disabled	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State::Disabled::schedule	field	schedule	pub byok_bot_collaboration::dream::State::Disabled::schedule: core::option::Option<byok_bot_collaboration::rules::dream::Nightly>	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State::Enabled	variant	Enabled	pub byok_bot_collaboration::dream::State::Enabled	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State::Enabled::next	field	next	pub byok_bot_collaboration::dream::State::Enabled::next: core::option::Option<u64>	all	-
-byok-bot-collaboration	byok_bot_collaboration::dream::State::Enabled::schedule	field	schedule	pub byok_bot_collaboration::dream::State::Enabled::schedule: byok_bot_collaboration::rules::dream::Nightly	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine	module	routine	pub mod byok_bot_collaboration::routine	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Error	enum	Error	pub enum byok_bot_collaboration::routine::Error	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Error::Bot	variant	Bot	pub byok_bot_collaboration::routine::Error::Bot(byok_bot_collaboration::store::Error)	all	-
@@ -532,6 +516,11 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::CreateBot	variant
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CreateBot::bot	field	bot	pub byok_bot_collaboration::rules::Command::CreateBot::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CreateBot::main	field	main	pub byok_bot_collaboration::rules::Command::CreateBot::main: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CreateBot::title	field	title	pub byok_bot_collaboration::rules::Command::CreateBot::title: byok_bot_collaboration::rules::Title	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Dream	variant	Dream	pub byok_bot_collaboration::rules::Command::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Dream::bot	field	bot	pub byok_bot_collaboration::rules::Command::Dream::bot: &'a byok_bot_collaboration::rules::Bot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Dream::new	field	new	pub byok_bot_collaboration::rules::Command::Dream::new: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Dream::request	field	request	pub byok_bot_collaboration::rules::Command::Dream::request: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Dream::thread	field	thread	pub byok_bot_collaboration::rules::Command::Dream::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::End	variant	End	pub byok_bot_collaboration::rules::Command::End	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::End::bot	field	bot	pub byok_bot_collaboration::rules::Command::End::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::End::device	field	device	pub byok_bot_collaboration::rules::Command::End::device: &'a byok_bot_collaboration::rules::Slots	all	-
@@ -910,6 +899,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::QuestionEnding::Answered::
 byok-bot-collaboration	byok_bot_collaboration::rules::QuestionEnding::Closed	variant	Closed	pub byok_bot_collaboration::rules::QuestionEnding::Closed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Queued	struct	Queued	pub struct byok_bot_collaboration::rules::Queued	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Queued::block	field	block	pub byok_bot_collaboration::rules::Queued::block: core::option::Option<byok_bot_collaboration::rules::Block>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Queued::is_dream	field	is_dream	pub byok_bot_collaboration::rules::Queued::is_dream: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Queued::joins_until	field	joins_until	pub byok_bot_collaboration::rules::Queued::joins_until: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Queued::lane	field	lane	pub byok_bot_collaboration::rules::Queued::lane: byok_bot_collaboration::rules::Lane	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Queued::root	field	root	pub byok_bot_collaboration::rules::Queued::root: byok_bot_collaboration::TurnId	all	-
@@ -1077,6 +1067,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Running	struct	Running	pub
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::cancelling	field	cancelling	pub byok_bot_collaboration::rules::Running::cancelling: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::claimed_at	field	claimed_at	pub byok_bot_collaboration::rules::Running::claimed_at: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::device	field	device	pub byok_bot_collaboration::rules::Running::device: byok_kernel::ids::InstallationId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Running::is_dream	field	is_dream	pub byok_bot_collaboration::rules::Running::is_dream: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::lane	field	lane	pub byok_bot_collaboration::rules::Running::lane: byok_bot_collaboration::rules::Lane	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::root	field	root	pub byok_bot_collaboration::rules::Running::root: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Running::run	field	run	pub byok_bot_collaboration::rules::Running::run: byok_kernel::ids::RunId	all	-
@@ -1125,6 +1116,8 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Source::Bot	variant	Bot	pu
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Bot::request	field	request	pub byok_bot_collaboration::rules::Source::Bot::request: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Bot::thread	field	thread	pub byok_bot_collaboration::rules::Source::Bot::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Bot::turn	field	turn	pub byok_bot_collaboration::rules::Source::Bot::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Source::Dream	variant	Dream	pub byok_bot_collaboration::rules::Source::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Source::Dream::request	field	request	pub byok_bot_collaboration::rules::Source::Dream::request: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Event	variant	Event	pub byok_bot_collaboration::rules::Source::Event	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Event::request	field	request	pub byok_bot_collaboration::rules::Source::Event::request: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Source::Forward	variant	Forward	pub byok_bot_collaboration::rules::Source::Forward	all	-
@@ -1218,6 +1211,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::TitleError	struct	TitleErr
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn	struct	Turn	pub struct byok_bot_collaboration::rules::Turn	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::authority	field	authority	pub byok_bot_collaboration::rules::Turn::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::id	field	id	pub byok_bot_collaboration::rules::Turn::id: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Turn::is_dream	method	is_dream	pub fn byok_bot_collaboration::rules::Turn::is_dream(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::ordinal	field	ordinal	pub byok_bot_collaboration::rules::Turn::ordinal: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::root	field	root	pub byok_bot_collaboration::rules::Turn::root: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::source	field	source	pub byok_bot_collaboration::rules::Turn::source: byok_bot_collaboration::rules::Source	all	-
@@ -1254,6 +1248,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot	enum	WhyNot	pub enu
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::AlwaysAsk	variant	AlwaysAsk	pub byok_bot_collaboration::rules::WhyNot::AlwaysAsk	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::BotStopped	variant	BotStopped	pub byok_bot_collaboration::rules::WhyNot::BotStopped	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::BudgetExhausted	variant	BudgetExhausted	pub byok_bot_collaboration::rules::WhyNot::BudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::DreamTurn	variant	DreamTurn	pub byok_bot_collaboration::rules::WhyNot::DreamTurn	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::FromOutside	variant	FromOutside	pub byok_bot_collaboration::rules::WhyNot::FromOutside	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::LimitReached	variant	LimitReached	pub byok_bot_collaboration::rules::WhyNot::LimitReached	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::MainThread	variant	MainThread	pub byok_bot_collaboration::rules::WhyNot::MainThread	all	-
@@ -1399,7 +1394,6 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream::passed	metho
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream::refused	method	refused	pub fn byok_bot_collaboration::rules::dream::Dream::refused(&self, byok_bot_collaboration::rules::dream::Start, byok_bot_collaboration::rules::Refusal, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream::request_key	method	request_key	pub fn byok_bot_collaboration::rules::dream::Dream::request_key(&self, &byok_bot_collaboration::rules::dream::Nightly, &byok_bot_collaboration::rules::dream::Night) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream::schedule	method	schedule	pub fn byok_bot_collaboration::rules::dream::Dream::schedule(&self) -> core::option::Option<&byok_bot_collaboration::rules::dream::Nightly>	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream::state	method	state	pub fn byok_bot_collaboration::rules::dream::Dream::state(&self) -> &byok_bot_collaboration::rules::dream::State	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Night	struct	Night	pub struct byok_bot_collaboration::rules::dream::Night(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Night::as_str	method	as_str	pub fn byok_bot_collaboration::rules::dream::Night::as_str(&self) -> &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Night::new	method	new	pub fn byok_bot_collaboration::rules::dream::Night::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_bot_collaboration::rules::dream::NightError>	all	-
@@ -1422,12 +1416,6 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start	struct	Start	
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::is_late	field	is_late	pub byok_bot_collaboration::rules::dream::Start::is_late: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::night	field	night	pub byok_bot_collaboration::rules::dream::Start::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::planned	field	planned	pub byok_bot_collaboration::rules::dream::Start::planned: u64	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State	enum	State	pub enum byok_bot_collaboration::rules::dream::State	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State::Disabled	variant	Disabled	pub byok_bot_collaboration::rules::dream::State::Disabled	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State::Disabled::schedule	field	schedule	pub byok_bot_collaboration::rules::dream::State::Disabled::schedule: core::option::Option<byok_bot_collaboration::rules::dream::Nightly>	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State::Enabled	variant	Enabled	pub byok_bot_collaboration::rules::dream::State::Enabled	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State::Enabled::next	field	next	pub byok_bot_collaboration::rules::dream::State::Enabled::next: core::option::Option<u64>	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::dream::State::Enabled::schedule	field	schedule	pub byok_bot_collaboration::rules::dream::State::Enabled::schedule: byok_bot_collaboration::rules::dream::Nightly	all	-
 byok-bot-collaboration	byok_bot_collaboration::store	module	store	pub mod byok_bot_collaboration::store	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Act	struct	Act	pub struct byok_bot_collaboration::store::Act	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Act::card	field	card	pub byok_bot_collaboration::store::Act::card: byok_bot_collaboration::CardId	all	-
@@ -1544,6 +1532,10 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::DecideCard::card	f
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::DecideCard::new	field	new	pub byok_bot_collaboration::store::Intent::DecideCard::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::DecideCard::shown	field	shown	pub byok_bot_collaboration::store::Intent::DecideCard::shown: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::DecideCard::verdict	field	verdict	pub byok_bot_collaboration::store::Intent::DecideCard::verdict: byok_bot_collaboration::rules::Verdict	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Dream	variant	Dream	pub byok_bot_collaboration::store::Intent::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Dream::new	field	new	pub byok_bot_collaboration::store::Intent::Dream::new: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Dream::request	field	request	pub byok_bot_collaboration::store::Intent::Dream::request: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Dream::thread	field	thread	pub byok_bot_collaboration::store::Intent::Dream::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::EndAction	variant	EndAction	pub byok_bot_collaboration::store::Intent::EndAction	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::EndAction::card	field	card	pub byok_bot_collaboration::store::Intent::EndAction::card: byok_bot_collaboration::CardId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::EndAction::new	field	new	pub byok_bot_collaboration::store::Intent::EndAction::new: byok_bot_collaboration::TurnId	all	-

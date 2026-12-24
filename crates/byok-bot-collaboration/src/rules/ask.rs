@@ -143,6 +143,8 @@ pub enum WhyNot {
     TooMany,
     /// The Host does not let this action be allowed for good.
     AlwaysAsk,
+    /// The turn consolidates memory and may not open threads, change routines or ask the owner.
+    DreamTurn,
 }
 
 impl About {
@@ -223,6 +225,9 @@ impl Asking<'_> {
     fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), WhyNot> {
         if self.bot.takes_work().is_err() {
             return Err(WhyNot::BotStopped);
+        }
+        if self.turn.is_dream() {
+            return Err(WhyNot::DreamTurn);
         }
         if !thread.is_open() {
             return Err(WhyNot::ThreadClosed);

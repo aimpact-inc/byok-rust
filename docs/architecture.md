@@ -524,7 +524,7 @@ sequenceDiagram
 `byok_bot_collaboration::dream::Dreaming` 负责每晚整理一次共享记忆，规则全部在 `rules/dream.rs`：
 
 - **默认关闭。** 主人显式打开前没有行、没有唤醒时间，永远不会触发回合，也不会调用模型。
-- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个后台回合（`Authority::Bot`，因而拿到 `Home::Writer` 与 `AgentMemory::ReadWrite`，并保持只读协调者约束）。开始回合、写入按夜去重的请求回执（`dream/<bot>/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，因而拿到 `Home::Writer` 与 `AgentMemory::ReadWrite`，并保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
 - **关掉立刻停止。** 关闭会把唤醒时间清成 `None`，并保留最近一次处理的日期；同一晚关掉再打开或改时间，也不会在同一晚触发第二次。
 - **离线补跑与停用。** Host 离线多晚后只补跑最近一晚（24 小时内），不连补多晚。Bot 暂停时跳过并推进到下一晚；Bot 归档后永久关闭。不做 Pi 原生会话做梦（见 [ADR-0012](adr/0012-placement-of-remaining-features.md)）。
 
