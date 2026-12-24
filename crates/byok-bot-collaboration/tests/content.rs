@@ -7,7 +7,7 @@ use byok_bot_collaboration::content::*;
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, ThreadId, TurnId};
 use byok_wire::v9::json::Json;
-use byok_wire::v9::offer::{Instruction, Offer, SessionSelection};
+use byok_wire::v9::offer::{AgentMemory, Instruction, Offer, SessionSelection};
 use byok_wire::v9::terminal::ResultDocument;
 use serde_json::json;
 
@@ -19,6 +19,7 @@ fn opening(role: Role) -> Opening {
     Opening {
         bot: BotId::new("bot").unwrap(),
         role,
+        memory: role.memory(Authority::Owner),
         target: sample("model", "one").terms().target.clone(),
         toolsets: None,
         tools_version: "1".into(),
@@ -105,6 +106,7 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
             let toolsets = vec![byok_wire::v9::common::ToolsetId::new("notes").unwrap()];
             opening.toolsets = Some(byok_wire::v9::UniqueList::new(toolsets).unwrap());
         }),
+        change(|opening| opening.memory = AgentMemory::None),
         change(|opening| opening.tools_version = "2".into()),
         change(|opening| opening.actions[0].description = "Sends two".into()),
         change(|opening| opening.actions.push(proposable("mail/delete"))),

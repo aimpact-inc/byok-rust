@@ -25,7 +25,7 @@ use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
 use byok_wire::v9::http::HomeProjectionOutcome;
-use byok_wire::v9::offer::{HomeAccess, Instruction, Offer, SessionSelection};
+use byok_wire::v9::offer::{AgentMemory, HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::future::pending;
@@ -559,8 +559,9 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     let host = stage.host();
     let answers = host.answers(&tenant(), &owner(), &main, 9).await;
     assert_eq!(answers.unwrap()[0].threads.len(), 1);
-    let access = work.offer.terms().home_access;
-    assert_eq!(access, Some(HomeAccess::MemoryReader));
+    let terms = work.offer.terms();
+    assert_eq!(terms.home_access, Some(HomeAccess::MemoryReader));
+    assert_eq!(terms.agent_memory, Some(AgentMemory::Read));
     assert!(
         work.text()
             .ends_with("# Request of the main thread\nthe work")
