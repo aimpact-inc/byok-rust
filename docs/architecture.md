@@ -47,7 +47,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
-**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
+**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
 - 内置 Pi 只留 `read`、`web_fetch` 和 `todo`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
@@ -350,6 +350,8 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 `Serving::close` 等所有调用都停下才返回，之后才能释放 workspace。默认上限是请求 4 MiB、答案 1 MiB、一个会话同时 64 次调用、每次 120 秒，等用户点头的时间也算在内。
 
 本机 stdio MCP server 也由网关启动和托管（`gateway::StdioServer`、`gateway::StdioSpec`、`gateway::GatePermission` 与 `toolsets::StdioToolset`）：通过设备共用的 `ProcessTrees` 以 `env_clear()` 启动，只传入显式声明的环境变量，不继承设备或 agent 的环境；工具列表在 `initialize` 与 `tools/list` 后按名字排序并计入会话摘要（I12）；调用先经过 `ToolGate` / `Permission` 拒绝则不执行；任务结束时由 `Serving::close` 确认整棵进程树退出后再释放 workspace，设备被强杀时在 Windows 上随 Job 退出、在 Unix 上于重启 `DeviceRoot::recover` 清理孤儿树。
+
+远端 `streamable-http` MCP server 由网关连接与托管（`gateway::RemoteServer`、`gateway::RemoteMcpStore`、`gateway::RemotePermission`、`gateway::RemoteApprover` 与 `toolsets::RemoteToolset`）：支持无认证以及 API Key / Bearer Token 认证（凭据只保存在系统密钥库 `KeyStore` 并绑定规范化 URL 的 SHA-256，不落明文文件、日志或 `Debug`，且拒绝规范里携带固定 `headers` 与 HTTP 重定向，见 [ADR-0013](adr/0013-plugin-package.md)）；`POST` 同时支持 `application/json` 和 `text/event-stream` 应答，传播 `MCP-Protocol-Version` 与 `Mcp-Session-Id`，并执行 `Limits.answer_bytes` 和 `Limits.time`；允许名单按 `(canonical_server_url, tool_name)` 原子持久化在设备根目录（Host 不能经 wire 修改），命中则直接执行，未命中则经审批回调决定 `AllowOnce`、`AlwaysAllow` 或 `Deny`，URL 变更后旧项失效，删掉 server 时同步清除其允许名单与密钥库条目；断开时中止在途调用、尽力发送 `DELETE` 并确定性拒绝后续调用；工具列表在会话开启时经 `Listed::from_mcp_tools` 固化并在续接时校验摘要（I12）；只读会话拿不到任何远端工具（即便远端自报 `readOnlyHint: true`）。
 
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 

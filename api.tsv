@@ -1875,6 +1875,13 @@ byok-device	byok_device::executions::Workspaces::release	method	release	pub fn b
 byok-device	byok_device::executions::Workspaces::session_opened	method	session_opened	pub fn byok_device::executions::Workspaces::session_opened<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AttemptId, &'life2 byok_runtime::SessionRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
 byok-device	byok_device::executions::Workspaces::watches_memory	method	watches_memory	pub fn byok_device::executions::Workspaces::watches_memory(&self, &byok_kernel::ids::AttemptId) -> bool	all	-
 byok-device	byok_device::gateway	module	gateway	pub mod byok_device::gateway	all	-
+byok-device	byok_device::gateway::AllowlistEntry	struct	AllowlistEntry	pub struct byok_device::gateway::AllowlistEntry	all	-
+byok-device	byok_device::gateway::AllowlistEntry::server_url	field	server_url	pub byok_device::gateway::AllowlistEntry::server_url: alloc::string::String	all	-
+byok-device	byok_device::gateway::AllowlistEntry::tool	field	tool	pub byok_device::gateway::AllowlistEntry::tool: alloc::string::String	all	-
+byok-device	byok_device::gateway::ApprovalDecision	enum	ApprovalDecision	pub enum byok_device::gateway::ApprovalDecision	all	-
+byok-device	byok_device::gateway::ApprovalDecision::AllowOnce	variant	AllowOnce	pub byok_device::gateway::ApprovalDecision::AllowOnce	all	-
+byok-device	byok_device::gateway::ApprovalDecision::AlwaysAllow	variant	AlwaysAllow	pub byok_device::gateway::ApprovalDecision::AlwaysAllow	all	-
+byok-device	byok_device::gateway::ApprovalDecision::Deny	variant	Deny	pub byok_device::gateway::ApprovalDecision::Deny(alloc::string::String)	all	-
 byok-device	byok_device::gateway::Definition	struct	Definition	pub struct byok_device::gateway::Definition	all	-
 byok-device	byok_device::gateway::Definition::description	field	description	pub byok_device::gateway::Definition::description: alloc::string::String	all	-
 byok-device	byok_device::gateway::Definition::input_schema	field	input_schema	pub byok_device::gateway::Definition::input_schema: alloc::boxed::Box<serde_json::raw::RawValue>	all	-
@@ -1888,6 +1895,7 @@ byok-device	byok_device::gateway::Gateway	struct	Gateway	pub struct byok_device:
 byok-device	byok_device::gateway::Gateway::open	method	open	pub async fn byok_device::gateway::Gateway::open(byok_device::gateway::Limits) -> core::io::error::Result<Self>	all	-
 byok-device	byok_device::gateway::Gateway::open_in	method	open_in	pub async fn byok_device::gateway::Gateway::open_in(&byok_device::home::Homes, byok_device::gateway::Limits) -> core::io::error::Result<Self>	all	-
 byok-device	byok_device::gateway::Gateway::serve	method	serve	pub fn byok_device::gateway::Gateway::serve(&self, alloc::sync::Arc<dyn byok_device::gateway::Tools>, alloc::sync::Arc<dyn byok_device::gateway::Permission>, bool) -> core::result::Result<byok_device::gateway::Serving, byok_runtime::OpenError>	all	-
+byok-device	byok_device::gateway::Gateway::serve_remote	method	serve_remote	pub async fn byok_device::gateway::Gateway::serve_remote(&self, &byok_device::gateway::RemoteMcpStore, &str, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, bool) -> core::result::Result<byok_device::gateway::Serving, byok_runtime::OpenError>	all	-
 byok-device	byok_device::gateway::Gateway::serve_stdio	method	serve_stdio	pub async fn byok_device::gateway::Gateway::serve_stdio(&self, byok_device::gateway::StdioSpec, alloc::sync::Arc<dyn byok_device::gateway::Permission>, bool) -> core::result::Result<byok_device::gateway::Serving, byok_runtime::OpenError>	all	-
 byok-device	byok_device::gateway::Grant	struct	Grant	pub struct byok_device::gateway::Grant(_)	all	-
 byok-device	byok_device::gateway::Grant::new	method	new	pub fn byok_device::gateway::Grant::new() -> (byok_device::gateway::GrantHolder, Self)	all	-
@@ -1904,6 +1912,79 @@ byok-device	byok_device::gateway::Listed::server	field	server	pub byok_device::g
 byok-device	byok_device::gateway::Listed::tools	field	tools	pub byok_device::gateway::Listed::tools: alloc::string::String	all	-
 byok-device	byok_device::gateway::Permission	trait	Permission	pub trait byok_device::gateway::Permission: core::marker::Send + core::marker::Sync	all	-
 byok-device	byok_device::gateway::Permission::ask	method	ask	pub fn byok_device::gateway::Permission::ask<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_runtime::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_device::gateway::Grant, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-device	byok_device::gateway::RemoteApprover	trait	RemoteApprover	pub trait byok_device::gateway::RemoteApprover: core::marker::Send + core::marker::Sync	all	-
+byok-device	byok_device::gateway::RemoteApprover::decide	method	decide	pub fn byok_device::gateway::RemoteApprover::decide<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_device::gateway::RemoteToolRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_device::gateway::ApprovalDecision> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-device	byok_device::gateway::RemoteAuth	enum	RemoteAuth	pub enum byok_device::gateway::RemoteAuth	all	-
+byok-device	byok_device::gateway::RemoteAuth::ApiKey	variant	ApiKey	pub byok_device::gateway::RemoteAuth::ApiKey	all	-
+byok-device	byok_device::gateway::RemoteAuth::ApiKey::header	field	header	pub byok_device::gateway::RemoteAuth::ApiKey::header: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteAuth::BearerToken	variant	BearerToken	pub byok_device::gateway::RemoteAuth::BearerToken	all	-
+byok-device	byok_device::gateway::RemoteAuth::None	variant	None	pub byok_device::gateway::RemoteAuth::None	all	-
+byok-device	byok_device::gateway::RemoteError	enum	RemoteError	pub enum byok_device::gateway::RemoteError	all	-
+byok-device	byok_device::gateway::RemoteError::FixedHeaders	variant	FixedHeaders	pub byok_device::gateway::RemoteError::FixedHeaders	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidAuthHeader	variant	InvalidAuthHeader	pub byok_device::gateway::RemoteError::InvalidAuthHeader(&'static str)	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidId	variant	InvalidId	pub byok_device::gateway::RemoteError::InvalidId	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidKeyStoreEntry	variant	InvalidKeyStoreEntry	pub byok_device::gateway::RemoteError::InvalidKeyStoreEntry(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidSecret	variant	InvalidSecret	pub byok_device::gateway::RemoteError::InvalidSecret(&'static str)	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidServerName	variant	InvalidServerName	pub byok_device::gateway::RemoteError::InvalidServerName(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidToolName	variant	InvalidToolName	pub byok_device::gateway::RemoteError::InvalidToolName	all	-
+byok-device	byok_device::gateway::RemoteError::InvalidUrl	variant	InvalidUrl	pub byok_device::gateway::RemoteError::InvalidUrl(&'static str)	all	-
+byok-device	byok_device::gateway::RemoteError::KeyStore	variant	KeyStore	pub byok_device::gateway::RemoteError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
+byok-device	byok_device::gateway::RemoteError::MissingSecret	variant	MissingSecret	pub byok_device::gateway::RemoteError::MissingSecret(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteError::NothingToKeep	variant	NothingToKeep	pub byok_device::gateway::RemoteError::NothingToKeep	all	-
+byok-device	byok_device::gateway::RemoteError::Protocol	variant	Protocol	pub byok_device::gateway::RemoteError::Protocol(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteError::Random	variant	Random	pub byok_device::gateway::RemoteError::Random	all	-
+byok-device	byok_device::gateway::RemoteError::Storage	variant	Storage	pub byok_device::gateway::RemoteError::Storage(&'static str, core::io::error::Error)	all	-
+byok-device	byok_device::gateway::RemoteError::TooLong	variant	TooLong	pub byok_device::gateway::RemoteError::TooLong	all	-
+byok-device	byok_device::gateway::RemoteError::Transport	variant	Transport	pub byok_device::gateway::RemoteError::Transport(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteError::UnexpectedSecret	variant	UnexpectedSecret	pub byok_device::gateway::RemoteError::UnexpectedSecret	all	-
+byok-device	byok_device::gateway::RemoteError::UnknownServer	variant	UnknownServer	pub byok_device::gateway::RemoteError::UnknownServer(alloc::string::String)	all	-
+byok-device	byok_device::gateway::RemoteMcpStore	struct	RemoteMcpStore	pub struct byok_device::gateway::RemoteMcpStore(_)	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::allow	method	allow	pub fn byok_device::gateway::RemoteMcpStore::allow(&self, &str, &str) -> core::result::Result<(), byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::connect	method	connect	pub async fn byok_device::gateway::RemoteMcpStore::connect(&self, &str, byok_device::gateway::Limits) -> core::result::Result<alloc::sync::Arc<byok_device::gateway::RemoteServer>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::disconnect	method	disconnect	pub async fn byok_device::gateway::RemoteMcpStore::disconnect(&self, &str)	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::get_server	method	get_server	pub fn byok_device::gateway::RemoteMcpStore::get_server(&self, &str) -> core::result::Result<core::option::Option<byok_device::gateway::RemoteServerRecord>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::is_allowed	method	is_allowed	pub fn byok_device::gateway::RemoteMcpStore::is_allowed(&self, &str, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::list_allowlist	method	list_allowlist	pub fn byok_device::gateway::RemoteMcpStore::list_allowlist(&self) -> core::result::Result<alloc::vec::Vec<byok_device::gateway::AllowlistEntry>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::list_servers	method	list_servers	pub fn byok_device::gateway::RemoteMcpStore::list_servers(&self) -> core::result::Result<alloc::vec::Vec<byok_device::gateway::RemoteServerRecord>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::open	method	open	pub fn byok_device::gateway::RemoteMcpStore::open(&byok_device::home::DeviceRoot, alloc::boxed::Box<dyn byok_device::identity::Secrets>) -> core::result::Result<Self, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::put_server	method	put_server	pub fn byok_device::gateway::RemoteMcpStore::put_server(&self, &str, byok_device::gateway::RemoteSpec, byok_device::gateway::RemoteSecretChange) -> core::result::Result<byok_device::gateway::RemoteServerRecord, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::remove_server	method	remove_server	pub fn byok_device::gateway::RemoteMcpStore::remove_server(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::revoke	method	revoke	pub fn byok_device::gateway::RemoteMcpStore::revoke(&self, &str, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::revoke_url	method	revoke_url	pub fn byok_device::gateway::RemoteMcpStore::revoke_url(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemotePermission	struct	RemotePermission	pub struct byok_device::gateway::RemotePermission	all	-
+byok-device	byok_device::gateway::RemotePermission::new	method	new	pub fn byok_device::gateway::RemotePermission::new(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>) -> (byok_device::gateway::GrantHolder, Self)	all	-
+byok-device	byok_device::gateway::RemotePermission::with_grant	method	with_grant	pub fn byok_device::gateway::RemotePermission::with_grant(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, byok_device::gateway::Grant) -> Self	all	-
+byok-device	byok_device::gateway::RemoteSecret	struct	RemoteSecret	pub struct byok_device::gateway::RemoteSecret(_)	all	-
+byok-device	byok_device::gateway::RemoteSecret::expose	method	expose	pub fn byok_device::gateway::RemoteSecret::expose(&self) -> &str	all	-
+byok-device	byok_device::gateway::RemoteSecret::new	method	new	pub fn byok_device::gateway::RemoteSecret::new(impl core::convert::Into<alloc::string::String>) -> Self	all	-
+byok-device	byok_device::gateway::RemoteSecretChange	enum	RemoteSecretChange	pub enum byok_device::gateway::RemoteSecretChange	all	-
+byok-device	byok_device::gateway::RemoteSecretChange::Clear	variant	Clear	pub byok_device::gateway::RemoteSecretChange::Clear	all	-
+byok-device	byok_device::gateway::RemoteSecretChange::Keep	variant	Keep	pub byok_device::gateway::RemoteSecretChange::Keep	all	-
+byok-device	byok_device::gateway::RemoteSecretChange::Set	variant	Set	pub byok_device::gateway::RemoteSecretChange::Set(byok_device::gateway::RemoteSecret)	all	-
+byok-device	byok_device::gateway::RemoteServer	struct	RemoteServer	pub struct byok_device::gateway::RemoteServer	all	-
+byok-device	byok_device::gateway::RemoteServer::close	method	close	pub async fn byok_device::gateway::RemoteServer::close(&self)	all	-
+byok-device	byok_device::gateway::RemoteServer::connect	method	connect	pub async fn byok_device::gateway::RemoteServer::connect(byok_device::gateway::RemoteSpec, core::option::Option<byok_device::gateway::RemoteSecret>, byok_device::gateway::Limits) -> core::result::Result<alloc::sync::Arc<Self>, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteServer::is_closed	method	is_closed	pub fn byok_device::gateway::RemoteServer::is_closed(&self) -> bool	all	-
+byok-device	byok_device::gateway::RemoteServer::name	method	name	pub fn byok_device::gateway::RemoteServer::name(&self) -> &str	all	-
+byok-device	byok_device::gateway::RemoteServer::session_id	method	session_id	pub fn byok_device::gateway::RemoteServer::session_id(&self) -> core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::gateway::RemoteServer::url	method	url	pub fn byok_device::gateway::RemoteServer::url(&self) -> &str	all	-
+byok-device	byok_device::gateway::RemoteServerRecord	struct	RemoteServerRecord	pub struct byok_device::gateway::RemoteServerRecord	all	-
+byok-device	byok_device::gateway::RemoteServerRecord::auth	field	auth	pub byok_device::gateway::RemoteServerRecord::auth: byok_device::gateway::RemoteAuth	all	-
+byok-device	byok_device::gateway::RemoteServerRecord::has_secret	field	has_secret	pub byok_device::gateway::RemoteServerRecord::has_secret: bool	all	-
+byok-device	byok_device::gateway::RemoteServerRecord::id	field	id	pub byok_device::gateway::RemoteServerRecord::id: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteServerRecord::name	field	name	pub byok_device::gateway::RemoteServerRecord::name: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteServerRecord::url	field	url	pub byok_device::gateway::RemoteServerRecord::url: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteSpec	struct	RemoteSpec	pub struct byok_device::gateway::RemoteSpec	all	-
+byok-device	byok_device::gateway::RemoteSpec::auth	field	auth	pub byok_device::gateway::RemoteSpec::auth: byok_device::gateway::RemoteAuth	all	-
+byok-device	byok_device::gateway::RemoteSpec::headers	field	headers	pub byok_device::gateway::RemoteSpec::headers: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>	all	-
+byok-device	byok_device::gateway::RemoteSpec::name	field	name	pub byok_device::gateway::RemoteSpec::name: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteSpec::url	field	url	pub byok_device::gateway::RemoteSpec::url: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest	struct	RemoteToolRequest	pub struct byok_device::gateway::RemoteToolRequest	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::arguments	field	arguments	pub byok_device::gateway::RemoteToolRequest::arguments: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::full_name	field	full_name	pub byok_device::gateway::RemoteToolRequest::full_name: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::server	field	server	pub byok_device::gateway::RemoteToolRequest::server: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::server_url	field	server_url	pub byok_device::gateway::RemoteToolRequest::server_url: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::tool	field	tool	pub byok_device::gateway::RemoteToolRequest::tool: alloc::string::String	all	-
 byok-device	byok_device::gateway::Serving	struct	Serving	pub struct byok_device::gateway::Serving	all	-
 byok-device	byok_device::gateway::Serving::address	method	address	pub fn byok_device::gateway::Serving::address(&self) -> &byok_runtime::McpServer	all	-
 byok-device	byok_device::gateway::Serving::close	method	close	pub async fn byok_device::gateway::Serving::close(self)	all	-
@@ -1928,6 +2009,7 @@ byok-device	byok_device::gateway::Tools::close	method	close	pub fn byok_device::
 byok-device	byok_device::gateway::Tools::is_for_read_only	method	is_for_read_only	pub fn byok_device::gateway::Tools::is_for_read_only(&self, &str) -> bool	all	-
 byok-device	byok_device::gateway::Tools::listed	method	listed	pub fn byok_device::gateway::Tools::listed(&self) -> byok_device::gateway::Listed	all	-
 byok-device	byok_device::gateway::Tools::needs_arguments	method	needs_arguments	pub fn byok_device::gateway::Tools::needs_arguments(&self) -> bool	all	-
+byok-device	byok_device::gateway::Tools::trusts_read_only_hint	method	trusts_read_only_hint	pub fn byok_device::gateway::Tools::trusts_read_only_hint(&self) -> bool	all	-
 byok-device	byok_device::home	module	home	pub mod byok_device::home	all	-
 byok-device	byok_device::home::Access	enum	Access	pub enum byok_device::home::Access	all	-
 byok-device	byok_device::home::Access::MemoryCommit	variant	MemoryCommit	pub byok_device::home::Access::MemoryCommit	all	-
@@ -2403,8 +2485,15 @@ byok-device	byok_device::toolsets::BadToolset::Absolute	variant	Absolute	pub byo
 byok-device	byok_device::toolsets::BadToolset::Audience	variant	Audience	pub byok_device::toolsets::BadToolset::Audience(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Id	variant	Id	pub byok_device::toolsets::BadToolset::Id(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Path	variant	Path	pub byok_device::toolsets::BadToolset::Path(alloc::string::String)	all	-
+byok-device	byok_device::toolsets::BadToolset::Remote	variant	Remote	pub byok_device::toolsets::BadToolset::Remote(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Server	variant	Server	pub byok_device::toolsets::BadToolset::Server(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::HostTools	struct	HostTools	pub struct byok_device::toolsets::HostTools	all	-
+byok-device	byok_device::toolsets::RemoteTaskTools	struct	RemoteTaskTools	pub struct byok_device::toolsets::RemoteTaskTools	all	-
+byok-device	byok_device::toolsets::RemoteTaskTools::close	method	close	pub async fn byok_device::toolsets::RemoteTaskTools::close(&self)	all	-
+byok-device	byok_device::toolsets::RemoteToolset	struct	RemoteToolset	pub struct byok_device::toolsets::RemoteToolset	all	-
+byok-device	byok_device::toolsets::RemoteToolset::approver	field	approver	pub byok_device::toolsets::RemoteToolset::approver: core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>	all	-
+byok-device	byok_device::toolsets::RemoteToolset::gate	field	gate	pub byok_device::toolsets::RemoteToolset::gate: core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>	all	-
+byok-device	byok_device::toolsets::RemoteToolset::id	field	id	pub byok_device::toolsets::RemoteToolset::id: byok_wire::v9::common::ToolsetId	all	-
 byok-device	byok_device::toolsets::StdioTaskTools	struct	StdioTaskTools	pub struct byok_device::toolsets::StdioTaskTools	all	-
 byok-device	byok_device::toolsets::StdioTaskTools::close	method	close	pub async fn byok_device::toolsets::StdioTaskTools::close(&self)	all	-
 byok-device	byok_device::toolsets::StdioToolset	struct	StdioToolset	pub struct byok_device::toolsets::StdioToolset	all	-
@@ -2419,6 +2508,7 @@ byok-device	byok_device::toolsets::TASK_CONTEXT_CAPABILITY	constant	TASK_CONTEXT
 byok-device	byok_device::toolsets::TaskRight	struct	TaskRight	pub struct byok_device::toolsets::TaskRight	all	-
 byok-device	byok_device::toolsets::TaskTools	struct	TaskTools	pub struct byok_device::toolsets::TaskTools	all	-
 byok-device	byok_device::toolsets::TaskTools::close	method	close	pub async fn byok_device::toolsets::TaskTools::close(&self)	all	-
+byok-device	byok_device::toolsets::TaskTools::remote	field	remote	pub byok_device::toolsets::TaskTools::remote: alloc::vec::Vec<alloc::sync::Arc<byok_device::toolsets::RemoteTaskTools>>	all	-
 byok-device	byok_device::toolsets::TaskTools::right	field	right	pub byok_device::toolsets::TaskTools::right: byok_device::toolsets::TaskRight	all	-
 byok-device	byok_device::toolsets::TaskTools::stdio	field	stdio	pub byok_device::toolsets::TaskTools::stdio: alloc::vec::Vec<alloc::sync::Arc<byok_device::toolsets::StdioTaskTools>>	all	-
 byok-device	byok_device::toolsets::TaskTools::tools	field	tools	pub byok_device::toolsets::TaskTools::tools: alloc::vec::Vec<alloc::sync::Arc<byok_device::toolsets::HostTools>>	all	-
@@ -2430,7 +2520,9 @@ byok-device	byok_device::toolsets::Toolset::path	field	path	pub byok_device::too
 byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> &byok_wire::v9::common::ConfiguredToolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::new	method	new	pub fn byok_device::toolsets::Toolsets::new(byok_device::assertions::Assertions, alloc::vec::Vec<byok_device::toolsets::Toolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::remote	method	remote	pub fn byok_device::toolsets::Toolsets::remote(byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::stdio	method	stdio	pub fn byok_device::toolsets::Toolsets::stdio(&byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::with_remote	method	with_remote	pub fn byok_device::toolsets::Toolsets::with_remote(self, byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::with_stdio	method	with_stdio	pub fn byok_device::toolsets::Toolsets::with_stdio(self, &byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::worker	module	worker	pub mod byok_device::worker	all	-
 byok-device	byok_device::worker::WorkerRuntime	struct	WorkerRuntime	pub struct byok_device::worker::WorkerRuntime	all	-

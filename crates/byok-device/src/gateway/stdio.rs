@@ -6,6 +6,9 @@
 //! device process is killed abruptly, Windows Job Objects terminate the tree immediately and
 //! Unix restarts reap recorded orphans during [`crate::home::DeviceRoot::recover`].
 
+use super::mcp::{
+    HANDSHAKE_CAP, MAX_PAGES, MAX_TOOLS, format_call_result, validate_server_name as check_name,
+};
 use super::{Grant, GrantHolder, Limits, Listed, Permission, Tools};
 use crate::home::Homes;
 use crate::restart::{Restart, RestartNeeded};
@@ -32,12 +35,8 @@ const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OBSERVATION_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
-const MAX_TOOLS: usize = 128;
-const MAX_PAGES: usize = 128;
 const WRITER_QUEUE: usize = 128;
-const HANDSHAKE_CAP: Duration = Duration::from_secs(30);
 const END_WITHIN: Duration = Duration::from_secs(10);
-const MAX_SERVER_NAME_LEN: usize = 56;
 
 /// Specification for one local stdio MCP server launched by the gateway.
 #[derive(Clone)]
@@ -561,7 +560,7 @@ impl Tools for StdioServer {
             Ok(Err(message)) => return Err(message),
             Err(_) => return Err(self.closed_or_default()),
         };
-        format_call_result(result)
+        format_call_result("stdio", result)
     }
 
     async fn close(&self) {
@@ -597,13 +596,8 @@ impl Drop for InFlight<'_> {
 }
 
 pub(crate) fn validate_server_name(name: &str) -> Result<(), StdioStartError> {
-    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
-    if name.is_empty() || name.len() > MAX_SERVER_NAME_LEN || !name.bytes().all(is_plain) {
-        return Err(StdioStartError::authority(format!(
-            "invalid stdio MCP server name `{name}`"
-        )));
-    }
-    Ok(())
+    check_name(name)
+        .map_err(|_| StdioStartError::authority(format!("invalid stdio MCP server name `{name}`")))
 }
 
 fn into_async_pipes(pipes: Pipes) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
@@ -855,60 +849,5 @@ fn classify_rpc_error(message: &str) -> StdioStartError {
         StdioStartError::authority(message)
     } else {
         StdioStartError::transport(message)
-    }
-}
-
-fn format_call_result(result: Value) -> Result<String, String> {
-    let Some(object) = result.as_object() else {
-        return Err("the stdio MCP server returned an invalid tools/call result".into());
-    };
-    let is_error = object
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut parts = Vec::new();
-    if let Some(content) = object.get("content").and_then(Value::as_array) {
-        for item in content {
-            match item.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        parts.push(text.to_owned());
-                    }
-                }
-                Some("resource") => {
-                    if let Some(text) = item
-                        .get("resource")
-                        .and_then(|res| res.get("text"))
-                        .and_then(Value::as_str)
-                    {
-                        parts.push(text.to_owned());
-                    } else if let Ok(text) = serde_json::to_string(item) {
-                        parts.push(text);
-                    }
-                }
-                Some(_) | None => {
-                    if let Ok(text) = serde_json::to_string(item) {
-                        parts.push(text);
-                    }
-                }
-            }
-        }
-    }
-    if parts.is_empty()
-        && let Some(structured) = object.get("structuredContent")
-        && !structured.is_null()
-        && let Ok(text) = serde_json::to_string(structured)
-    {
-        parts.push(text);
-    }
-    let text = parts.join("\n");
-    if is_error {
-        Err(if text.is_empty() {
-            "the tool returned an error".into()
-        } else {
-            text
-        })
-    } else {
-        Ok(text)
     }
 }
