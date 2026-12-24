@@ -319,6 +319,7 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
         assert_eq!(bots.end(turn).await, Ending::Cancelled);
     }
     device.stop(running).await;
+    device.assert_wrote_no_key();
     let log = bots.scene.coordinator.log.lock().unwrap().clone();
     let is_declined = |line: &String| line.starts_with("task.decline");
     assert!(!log.iter().any(is_declined), "{log:#?}");
