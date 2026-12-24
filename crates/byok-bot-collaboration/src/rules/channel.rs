@@ -198,7 +198,9 @@ pub fn contents(
             if end.turn == turn.id && matches!(end.ending, Ending::Succeeded { .. }))
     });
     let mut contents = Vec::new();
-    let text = text.filter(|text| has_succeeded && thread.is_main() && !text.trim().is_empty());
+    let text = text.filter(|text| {
+        has_succeeded && thread.is_main() && !turn.is_dream() && !text.trim().is_empty()
+    });
     if let Some(text) = text {
         contents.push(("answer".to_owned(), Content::Answer { text: text.into() }));
     }

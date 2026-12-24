@@ -178,11 +178,17 @@ impl Context {
             Source::Reports { of } => Some(Cause::Reports(reported(store, tenant, of).await?)),
             Source::Owner { .. }
             | Source::Event { .. }
+            | Source::Dream { .. }
             | Source::Bot { .. }
             | Source::Forward { .. } => None,
         };
-        let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
-        earlier.retain(|answer| thread.remembers(&answer.turn, answer.ordinal));
+        let earlier = if turn.is_dream() {
+            Vec::new()
+        } else {
+            let mut earlier = answers(store, tenant, thread.id(), HISTORY_TURNS as u32 + 1).await?;
+            earlier.retain(|answer| thread.remembers(&answer.turn, answer.ordinal));
+            earlier
+        };
         let (items, _) = load::<News>(store, tenant, thread.id().as_str()).await?;
         let items = items.map(|news| news.items).unwrap_or_default();
         let (mut refused, mut news) = (Vec::new(), Vec::new());
@@ -458,7 +464,8 @@ impl Listener for Ear {
     ) -> Result<Vec<RowChange>, StoreError> {
         let Followed { store, tenant, .. } = ended.step;
         let mut rows = Vec::new();
-        if let Some(Heard::Ended { text, unfit, .. }) = heard
+        if !ended.turn.is_dream()
+            && let Some(Heard::Ended { text, unfit, .. }) = heard
             && let Some(text) = text
         {
             let context = Context::load(store, tenant, ended.thread, ended.turn).await?;
@@ -491,9 +498,11 @@ impl Listener for Ear {
             }
         }
         rows.extend(home_after(&ended).await?);
-        let mut new = news::untold(made);
-        new.extend(is_refused.then(|| Item::Refused(ended.turn.id.clone())));
-        rows.extend(News::after(store, tenant, ended.thread.id(), &read, new).await?);
+        if !ended.turn.is_dream() {
+            let mut new = news::untold(made);
+            new.extend(is_refused.then(|| Item::Refused(ended.turn.id.clone())));
+            rows.extend(News::after(store, tenant, ended.thread.id(), &read, new).await?);
+        }
         let text = match heard {
             Some(Heard::Ended { text, .. }) => text.as_deref(),
             Some(Heard::NotStarted { .. }) | None => None,

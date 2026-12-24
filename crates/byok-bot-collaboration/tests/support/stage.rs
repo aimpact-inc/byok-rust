@@ -7,6 +7,7 @@ use crate::support::{self, NoBlobs, offer};
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
+use byok_bot_collaboration::dream::Dreaming;
 use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
@@ -231,6 +232,10 @@ impl Stage {
 
     pub fn routines(&self) -> Routines {
         Routines::new(Bots::new(self.host().runs().clone()))
+    }
+
+    pub fn dreaming(&self) -> Dreaming {
+        Dreaming::new(Bots::new(self.host().runs().clone()))
     }
 
     /// The owner writes in the main thread.

@@ -164,6 +164,11 @@ pub enum Intent {
         request: String,
         authority: Authority,
     },
+    Dream {
+        thread: ThreadId,
+        new: TurnId,
+        request: String,
+    },
     Forward {
         thread: ThreadId,
         new: TurnId,
@@ -1178,7 +1183,7 @@ impl Loaded {
                     loaded.joinable = rows.read(turn.as_str()).await?;
                 }
             }
-            Intent::Trigger { thread, new, .. } => {
+            Intent::Trigger { thread, new, .. } | Intent::Dream { thread, new, .. } => {
                 loaded.with_bot(rows, thread).await?;
                 rows.new_row::<Turn>(new.as_str()).await?;
             }
@@ -1460,6 +1465,12 @@ impl Loaded {
                 new: new.clone(),
                 request: request.clone(),
                 authority: *authority,
+            },
+            Intent::Dream { new, request, .. } => Command::Dream {
+                bot: the_bot()?,
+                thread: the_thread()?,
+                new: new.clone(),
+                request: request.clone(),
             },
             Intent::Forward {
                 new, what, note, ..

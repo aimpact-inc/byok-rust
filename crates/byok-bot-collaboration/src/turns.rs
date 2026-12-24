@@ -459,6 +459,7 @@ impl Turns {
             // Of the Host.
             | Intent::CreateBot { .. }
             | Intent::Trigger { .. }
+            | Intent::Dream { .. }
             | Intent::Report { .. }
             | Intent::Withdraw { .. }
             | Intent::Block { .. }

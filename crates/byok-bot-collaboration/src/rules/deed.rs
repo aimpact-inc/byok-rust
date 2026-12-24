@@ -139,6 +139,7 @@ impl Turn {
                 own_root && self.authority == Authority::Owner
             }
             Source::Event { .. }
+            | Source::Dream { .. }
             | Source::Action { .. }
             | Source::Bot { .. }
             | Source::Forward { .. }
@@ -210,6 +211,9 @@ impl Doing<'_> {
         } = self.asking;
         if let Some(why) = self.asking.stopped(own) {
             return Err(why);
+        }
+        if turn.is_dream() {
+            return Err(WhyNot::DreamTurn);
         }
         // Only the owner gives work. This stands before every deed, so a new one is refused too.
         if turn.authority == Authority::Outside {
