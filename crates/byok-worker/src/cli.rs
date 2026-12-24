@@ -16,6 +16,7 @@ mod turns;
 mod without_proxy;
 
 use crate::Driver;
+use crate::skills::{CODEX_SKILL_ARGS, StagedCodex, stage_claude, stage_codex, validate};
 use app_server::Rules;
 use async_trait::async_trait;
 use byok_kernel::Executor;
@@ -33,10 +34,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use subscription::Account;
 use tokio::process::Command;
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
 use turns::{Running, Turns};
 use without_proxy::WithoutProxy;
@@ -101,6 +103,13 @@ struct Agent {
     account: Account,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
+    skills: SkillsMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SkillsMode {
+    WorkspaceAgentsDir,
+    ClaudePluginDir,
 }
 
 /// How `oar` starts an agent. It turns the questions of an agent off when it is not told otherwise.
@@ -175,6 +184,7 @@ const CODEX: Agent = Agent {
     counts_cache_apart: false,
     account: Account::AppServer,
     reports_mcp: true,
+    skills: SkillsMode::WorkspaceAgentsDir,
 };
 
 const CLAUDE: Agent = Agent {
@@ -221,6 +231,7 @@ const CLAUDE: Agent = Agent {
     counts_cache_apart: true,
     account: Account::AuthStatus,
     reports_mcp: false,
+    skills: SkillsMode::ClaudePluginDir,
 };
 
 impl Agent {
@@ -244,6 +255,7 @@ impl Agent {
             provider: false,
             subscription: true,
             images: true,
+            skills: true,
         }
     }
 
@@ -354,7 +366,7 @@ impl Agent {
         &self,
         launch: Launch,
         dead: Vec<McpServer>,
-        rules: &[&str],
+        more_args: Vec<String>,
     ) -> Result<SessionOptions, OpenError> {
         let exempt = match &launch.mcp_servers[..] {
             [] => None,
@@ -375,10 +387,11 @@ impl Agent {
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
-        let args = permissions.args.iter().chain(rules);
+        let args = permissions.args.iter();
         let args = args.chain(key_args.into_iter().flatten());
         options.launch_args = (self.without_project)(&options.cwd);
         options.launch_args.extend(args.map(ToString::to_string));
+        options.launch_args.extend(more_args);
         let names = launch.mcp_servers.iter().map(|server| &*server.name);
         let allowed = (self.allow)(&names.collect::<Vec<_>>());
         options.launch_args.extend(allowed);
@@ -437,6 +450,10 @@ impl Runtime for Cli {
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let check = launch.clone();
+        spawn_blocking(move || validate(&check))
+            .await
+            .map_err(|error| OpenError::Failed(error.to_string()))??;
         let found = self.agent.installation(&launch).await?;
         Ok(Found {
             executable: command(&found)?.to_owned(),
@@ -456,7 +473,36 @@ impl Runtime for Cli {
         let dead = self.agent.dead_servers(&installation, &launch).await?;
         let rules = self.agent.rules(&installation, &launch).await?;
         let present = rules.present.filter(|_| launch.resume.is_some());
-        let options = self.agent.options(launch, dead, &rules.args)?;
+        let mode = self.agent.skills;
+        let staging = launch.clone();
+        let (skill_args, staged_codex) = spawn_blocking(move || match mode {
+            SkillsMode::ClaudePluginDir => {
+                let args = match stage_claude(&staging)? {
+                    Some(dir) => {
+                        let dir = dir.to_str().ok_or_else(|| {
+                            OpenError::Failed("the skills plugin path is not Unicode".into())
+                        })?;
+                        vec!["--plugin-dir".into(), dir.to_owned()]
+                    }
+                    None => Vec::new(),
+                };
+                Ok::<_, OpenError>((args, None))
+            }
+            SkillsMode::WorkspaceAgentsDir => {
+                let staged = stage_codex(&staging)?;
+                let args = if staged.is_some() {
+                    CODEX_SKILL_ARGS.map(str::to_owned).to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((args, staged))
+            }
+        })
+        .await
+        .map_err(|error| OpenError::Failed(error.to_string()))??;
+        let rules = rules.args.into_iter().map(ToString::to_string);
+        let more_args = rules.chain(skill_args).collect();
+        let options = self.agent.options(launch, dead, more_args)?;
         let runtime = oar::runtime(self.agent.id).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
@@ -488,6 +534,7 @@ impl Runtime for Cli {
             session,
             turns,
             _subscription: subscription,
+            staged_codex: Mutex::new(staged_codex),
         });
         Ok(Session { control, events })
     }
@@ -555,6 +602,7 @@ struct CliControl {
     session: oar::Session,
     turns: Arc<Turns>,
     _subscription: Subscription,
+    staged_codex: Mutex<Option<StagedCodex>>,
 }
 
 impl fmt::Debug for CliControl {
@@ -694,6 +742,14 @@ impl Control for CliControl {
         self.turns.close();
         let disposed = tokio::time::timeout(DISPOSE_WITHIN, self.session.dispose()).await;
         self.turns.finish("the session is closed");
+        let staged = self
+            .staged_codex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut staged) = staged {
+            let _ = spawn_blocking(move || staged.clean()).await;
+        }
         Err(StillRunning(match disposed {
             Ok(Ok(())) => "a tool of the agent may have detached a process".into(),
             Ok(Err(error)) => error.to_string(),

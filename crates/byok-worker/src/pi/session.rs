@@ -829,6 +829,7 @@ mod tests {
                 read_only: false,
                 without_asking: false,
                 images: true,
+                skills: Vec::new(),
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());

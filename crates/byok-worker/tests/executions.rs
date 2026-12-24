@@ -209,6 +209,7 @@ impl Workspaces for Seams {
                 read_only: false,
                 without_asking: false,
                 images: false,
+                skills: Vec::new(),
             },
             prompt: prompt.into(),
             host_approves: false,

@@ -418,6 +418,7 @@ impl Workspaces for World {
                 read_only: false,
                 without_asking: false,
                 images: false,
+                skills: Vec::new(),
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,

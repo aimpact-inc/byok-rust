@@ -75,6 +75,7 @@ impl Place {
             read_only: false,
             without_asking: false,
             images: false,
+            skills: Vec::new(),
         }
     }
 }

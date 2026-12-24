@@ -35,6 +35,7 @@ fn descriptor() -> Descriptor {
         images: true,
         mcp_servers: true,
         usage_per_request: true,
+        skills: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }

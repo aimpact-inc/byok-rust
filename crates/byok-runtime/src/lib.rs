@@ -50,6 +50,8 @@ pub struct Descriptor {
     pub subscription: bool,
     /// The runtime takes the images of a [`UserInput`], see [`Launch::images`].
     pub images: bool,
+    /// The runtime accepts task-scoped [`Skill`] packs projected into [`Launch::scratch`].
+    pub skills: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -102,6 +104,21 @@ pub struct Launch {
     /// the same value, whether or not it brings an image, because it can change how earlier images are
     /// sent.
     pub images: bool,
+    /// Verified local skills projected into [`Self::scratch`] for this execution.
+    pub skills: Vec<Skill>,
+}
+
+/// One verified local skill projected into [`Launch::scratch`] for a single execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    /// Logical skill identifier requested by the offer.
+    pub id: String,
+    /// Display name declared in `SKILL.md` frontmatter.
+    pub name: String,
+    /// Canonical directory inside [`Launch::scratch`] holding sanitized `SKILL.md` and companion
+    /// files (without symlinks).
+    #[serde(with = "pipe::path")]
+    pub dir: PathBuf,
 }
 
 /// A directory that a task may use, with everything below it.
@@ -722,6 +739,7 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             "subscription",
         ),
         (launch.images, can.images, "images"),
+        (!launch.skills.is_empty(), can.skills, "skills"),
     ] {
         if requested && !supported {
             return Err(OpenError::Unsupported(option.into()));

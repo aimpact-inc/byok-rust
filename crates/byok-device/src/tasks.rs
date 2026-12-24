@@ -138,7 +138,7 @@ pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabil
         mcp_toolsets: Some(runtime.mcp_servers),
         resume: Some(runtime.resume),
         approval_interactive: Some(runtime.tool_gate && host_approves),
-        skills: None,
+        skills: Some(runtime.skills),
         message_draft: None,
         tool_authorization_auto: None,
         durable_lane: None,

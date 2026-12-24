@@ -86,6 +86,7 @@ impl Stage {
             read_only: false,
             without_asking: false,
             images: false,
+            skills: Vec::new(),
         }
     }
 
@@ -256,6 +257,7 @@ pub fn descriptor() -> Descriptor {
         tool_gate: true,
         provider_key: true,
         images: true,
+        skills: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }

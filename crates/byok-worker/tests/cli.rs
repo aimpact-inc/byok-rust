@@ -21,7 +21,7 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    ToolText, TurnEnd, UserInput, open, probe,
+    Skill, ToolText, TurnEnd, UserInput, open, probe,
 };
 use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
@@ -135,6 +135,7 @@ tests! {
     tells_a_subscription_from_a_key
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
+    delivers_skills_without_touching_user_config
 }
 
 #[cfg(unix)]
@@ -978,6 +979,40 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     let found = rig.stage.files_with(MARKER);
     let of_codex = |file: &String| file.starts_with("home/.codex/");
     assert!(found.iter().all(of_codex), "{found:?}");
+}
+
+async fn delivers_skills_without_touching_user_config(rig: Rig) {
+    const DESCRIPTION: &str = "SKILL-CANARY-CLI-M45";
+    let mut launch = rig.launch();
+    let skill_dir = launch.scratch.join("skills/0-review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: review\ndescription: {DESCRIPTION}\n---\nCheck edge cases.\n"),
+    )
+    .unwrap();
+    launch.skills = vec![Skill {
+        id: "review".into(),
+        name: "review".into(),
+        dir: skill_dir,
+    }];
+    let mut session = rig.open(launch).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say hi]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+    let asked = rig.model.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|(_, body)| body.to_string().contains(DESCRIPTION)),
+        "{asked:#?}"
+    );
+    assert!(!rig.stage.path("workspace/.agents").exists());
+    let found = rig.stage.files_with(DESCRIPTION);
+    assert!(
+        found.iter().all(|file| file.starts_with("scratch/")),
+        "skill leaked outside scratch: {found:?}"
+    );
 }
 
 /// Claude Code does not tell whether it reached the server.

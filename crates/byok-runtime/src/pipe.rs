@@ -16,7 +16,7 @@
 
 use crate::{
     ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found, McpServer, OpenError,
-    Provider, ProviderKey, ProviderPreset, SessionRef, ToolCall, UserInput, Verdict,
+    Provider, ProviderKey, ProviderPreset, SessionRef, Skill, ToolCall, UserInput, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -149,6 +149,7 @@ pub struct Launch {
     pub read_only: bool,
     pub without_asking: bool,
     pub images: bool,
+    pub skills: Vec<Skill>,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
 }

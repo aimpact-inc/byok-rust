@@ -437,6 +437,7 @@ impl WorkerRuntime {
             read_only,
             without_asking,
             images,
+            skills,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -461,6 +462,7 @@ impl WorkerRuntime {
             read_only,
             without_asking,
             images,
+            skills,
             provider_key: provider_key.is_some(),
         };
         Parts {

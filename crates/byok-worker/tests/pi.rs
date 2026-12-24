@@ -24,8 +24,8 @@ use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
     McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, Session,
-    SessionRef, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput,
-    Verdict, open, probe,
+    SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
+    UserInput, Verdict, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -1852,6 +1852,74 @@ async fn discovers_providers_and_models_through_worker() {
     );
     assert!(is_empty(scratch));
     server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn delivers_pinned_skills_to_pi_without_touching_home() {
+    const CANARY: &str = "SKILL-CANARY-M45";
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let skill_dir = launch.scratch.join("skills/0-review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: Code Review\ndescription: Review diffs\n---\n{CANARY}\n"),
+    )
+    .unwrap();
+    launch.skills = vec![Skill {
+        id: "review".into(),
+        name: "Code Review".into(),
+        dir: skill_dir,
+    }];
+
+    let mut session = rig.open(launch.clone()).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say one]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    let (_, end) = ask(&mut session, "[[say two]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+
+    // Resume in a fresh scratch directory with identical skill content: prompt cache stays intact.
+    let fresh_scratch = rig.stage.path("scratch-resume");
+    let fresh_skill_dir = fresh_scratch.join("skills/0-review");
+    fs::create_dir_all(&fresh_skill_dir).unwrap();
+    fs::write(
+        fresh_skill_dir.join("SKILL.md"),
+        format!("---\nname: Code Review\ndescription: Review diffs\n---\n{CANARY}\n"),
+    )
+    .unwrap();
+    let mut resumed = launch.clone();
+    resumed.scratch = fresh_scratch;
+    resumed.resume = Some(session.control.session_ref());
+    resumed.skills = vec![Skill {
+        id: "review".into(),
+        name: "Code Review".into(),
+        dir: fresh_skill_dir.clone(),
+    }];
+    let mut session = rig.open(resumed.clone()).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say three]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+
+    let bodies = rig.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].to_string().contains("## Code Review"));
+    assert!(bodies[0].to_string().contains(CANARY));
+    go_on(&bodies);
+    assert!(is_empty(rig.stage.path("home")));
+
+    // Resuming with changed skill content is refused.
+    fs::write(
+        fresh_skill_dir.join("SKILL.md"),
+        "---\nname: Code Review\ndescription: Review diffs\n---\nCHANGED\n",
+    )
+    .unwrap();
+    let refused = rig.open(resumed).await.unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::NotResumable(reason) if reason.contains("other skills")),
+        "{refused:?}"
+    );
 }
 
 #[test]

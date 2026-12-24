@@ -18,6 +18,7 @@ use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex}
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::profiles::Profiles;
 use crate::runtimes::Scan;
+use crate::skills::SKILL_SELECTION_CAPABILITY;
 use crate::tasks::{CAPABILITIES, SEALED_CAPABILITY};
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
@@ -151,6 +152,21 @@ impl Introduction {
         Ok(Self {
             capabilities: List::new(capabilities)?,
             configured_toolsets: Some(toolsets.ids().clone()),
+            ..self
+        })
+    }
+
+    /// Announces that this device can resolve `requiredSkills` offers from its local skill library.
+    pub fn with_skills(self) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        if !capabilities
+            .iter()
+            .any(|cap| cap == SKILL_SELECTION_CAPABILITY)
+        {
+            capabilities.push(SKILL_SELECTION_CAPABILITY.to_owned());
+        }
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
             ..self
         })
     }
