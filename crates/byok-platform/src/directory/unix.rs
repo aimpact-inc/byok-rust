@@ -1,12 +1,13 @@
 #![allow(unsafe_code)]
 
 use super::{DirectoryId, Kind, Open, invalid};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::ops::ControlFlow;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Components, Path, PathBuf};
 
@@ -90,6 +91,62 @@ fn succeeded(result: libc::c_int) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+struct Stream(*mut libc::DIR);
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the stream is open, and nobody uses it any more.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn clear_errno() {
+    // SAFETY: the address belongs to this thread and is always valid.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        libc::__error().write(0);
+        #[cfg(not(target_os = "macos"))]
+        libc::__errno_location().write(0);
+    }
+}
+
+pub(super) fn each_name<B>(
+    directory: &File,
+    mut each: impl FnMut(OsString) -> ControlFlow<B>,
+) -> io::Result<ControlFlow<B>> {
+    // A handle of its own, because the place in the list belongs to the handle.
+    let own = open(directory, OsStr::new("."), Open::Directory)?;
+    // SAFETY: the descriptor is that of an open directory.
+    let stream = unsafe { libc::fdopendir(own.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // It belongs to the stream now.
+    let _ = own.into_raw_fd();
+    let stream = Stream(stream);
+    loop {
+        // The end and an error look the same but for this.
+        clear_errno();
+        // SAFETY: the stream is open, and only this thread knows it.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(0) => Ok(ControlFlow::Continue(())),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: the entry is valid until the next call, and its name ends in a NUL. The entry can be
+        // shorter than its type, so there is no reference to the whole of it.
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        if ![c".", c".."].contains(&name)
+            && let ControlFlow::Break(why) = each(OsString::from_vec(name.to_bytes().to_vec()))
+        {
+            return Ok(ControlFlow::Break(why));
+        }
     }
 }
 

@@ -155,13 +155,10 @@ fn real_agents() -> Checks {
                 )))
             }),
         ));
-        // Pi has no questions of its own.
-        if !agent.needs_profile {
-            checks.push((
-                format!("{}::the_user_can_let_it_work_without_asking", agent.id),
-                Box::new(|| Box::pin(the_user_can_let_it_work_without_asking(Rig::new(agent)))),
-            ));
-        }
+        checks.push((
+            format!("{}::the_user_can_let_it_work_without_asking", agent.id),
+            Box::new(|| Box::pin(the_user_can_let_it_work_without_asking(Rig::new(agent)))),
+        ));
         checks.push((
             format!("{}::a_bot_works_and_stops", agent.id),
             Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::Real(Rig::new(agent))))),

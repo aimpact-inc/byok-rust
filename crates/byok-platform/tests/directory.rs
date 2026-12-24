@@ -3,6 +3,7 @@
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError, links};
 use std::fs;
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 #[test]
@@ -78,6 +79,33 @@ fn with_link(base: &Path) -> (Directory, std::path::PathBuf) {
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(&outside, &link).unwrap();
     (dir, outside)
+}
+
+#[test]
+fn the_names_are_those_of_the_open_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (dir, _) = with_link(&base);
+    dir.create_dir_all(Path::new(".sub/deep")).unwrap();
+    fs::rename(base.join("root"), base.join("moved")).unwrap();
+    fs::create_dir_all(base.join("root/another")).unwrap();
+    // The second list begins at the start again.
+    for _ in 0..2 {
+        let mut names = Vec::new();
+        let each = |name| {
+            names.push(name);
+            ControlFlow::<()>::Continue(())
+        };
+        assert!(dir.each_name(each).unwrap().is_continue());
+        names.sort();
+        assert_eq!(names, [".sub", "link"]);
+    }
+    let mut count = 0;
+    let stopped = dir.each_name(|_| {
+        count += 1;
+        ControlFlow::Break("enough")
+    });
+    assert_eq!((stopped.unwrap(), count), (ControlFlow::Break("enough"), 1));
 }
 
 #[test]

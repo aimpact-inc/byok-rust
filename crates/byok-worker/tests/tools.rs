@@ -30,9 +30,14 @@ fn scene() -> Scene {
 
 /// The paths of the scope are on the stage, with whether they can be written.
 fn scene_with(scope: Option<&[(&str, bool)]>) -> Scene {
+    scene_of(scope, true)
+}
+
+fn scene_of(scope: Option<&[(&str, bool)]>, without_asking: bool) -> Scene {
     let directory = tempfile::tempdir().unwrap();
     let stage = Stage(directory.path().to_owned());
     let mut launch = launch(&stage);
+    launch.without_asking = without_asking;
     launch.env.insert("HOME".into(), stage.0.clone().into());
     fs::create_dir(stage.path("out")).unwrap();
     let root = |(path, writable): &(&str, bool)| {
@@ -325,6 +330,109 @@ async fn without_a_scope_every_path_can_be_used_also_through_a_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_asked() {
+    let scene = scene_of(None, false);
+    let outside = scene.stage.path("out/note");
+    fs::write(&outside, "secret").unwrap();
+    link(&scene.stage.path("out"), &scene.path("directory-link"));
+    link(&outside, &scene.path("file-link"));
+    let absolute = outside.to_str().unwrap().to_owned();
+    for path in [
+        &*absolute,
+        "../out/note",
+        "../out/new/note",
+        "~/out/note",
+        "../scratch/note",
+        "directory-link/note",
+        "directory-link/new/note",
+        "file-link",
+    ] {
+        for tool in ["edit", "write"] {
+            let text = scene.failed(tool, with_path(tool, path)).await;
+            let says = "The user of this device does not let agents write outside";
+            assert!(text.starts_with(says), "{tool} {path}: {text}");
+        }
+    }
+    // Another name of the working folder, as another letter case is on some volumes.
+    link(&scene.stage.path("workspace"), &scene.stage.path("alias"));
+    let alias = scene.stage.path("alias/new/note");
+    let write = with_path("write", alias.to_str().unwrap());
+    let text = scene.failed("write", write).await;
+    assert!(
+        text.ends_with("Use a path relative to that folder."),
+        "{text}"
+    );
+    assert!(!alias.exists());
+    for path in [&*absolute, "directory-link/note", "file-link"] {
+        assert_eq!(scene.ok("read", with_path("read", path)).await, "secret");
+    }
+    fs::write(scene.stage.path("long"), "x".repeat(60 * 1024)).unwrap();
+    let text = scene.ok("read", json!({ "path": "../long" })).await;
+    assert_eq!(text, "[Line 1 is 60.0KB, exceeds 50.0KB limit]");
+    let text = scene
+        .failed("bash", json!({ "command": "touch ran" }))
+        .await;
+    assert_eq!(
+        text,
+        "The user of this device does not let agents run commands without asking. To see what is in \
+         a folder, read the folder."
+    );
+    assert!(!scene.path("ran").exists());
+    assert_eq!(
+        fs::read_dir(scene.stage.path("out")).unwrap().count(),
+        1,
+        "something is new"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"secret");
+
+    let inside = scene.path("note").to_str().unwrap().to_owned();
+    for path in ["new/deep/note", &inside] {
+        scene.ok("write", with_path("write", path)).await;
+        assert_eq!(fs::read(scene.path(path)).unwrap(), b"changed");
+    }
+    fs::write(&inside, "secret").unwrap();
+    scene.ok("edit", with_path("edit", "note")).await;
+    assert_eq!(fs::read(&inside).unwrap(), b"changed");
+}
+
+/// Pi refuses to read a folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_is_read_as_its_entries() {
+    for without_asking in [false, true] {
+        let scene = scene_of(None, without_asking);
+        fs::create_dir_all(scene.path("d/sub/deep")).unwrap();
+        for name in ["b", "a", ".hidden"] {
+            fs::write(scene.path("d").join(name), "secret").unwrap();
+        }
+        link(&scene.stage.path("out"), &scene.path("d/link"));
+        let read = async |arguments: Value| scene.ok("read", arguments).await;
+        let all = read(json!({ "path": "d" })).await;
+        assert_eq!(all, ".hidden\na\nb\nlink\nsub/");
+        let part = read(json!({ "path": "d", "offset": 2, "limit": 2 })).await;
+        let note = "[2 more lines in file. Use offset=4 to continue.]";
+        assert_eq!(part, format!("a\nb\n\n{note}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_many_entries_is_cut_like_a_file() {
+    let scene = scene();
+    let folder = scene.path("d");
+    fs::create_dir(&folder).unwrap();
+    for number in 0..2003 {
+        fs::write(folder.join(format!("{number:04}")), "").unwrap();
+    }
+    fs::create_dir(folder.join("2003")).unwrap();
+    let text = scene.ok("read", json!({ "path": "d" })).await;
+    let end = "\n1999\n\n[Showing lines 1-2000 of 2004. Use offset=2001 to continue.]";
+    assert!(text.starts_with("0000\n0001\n") && text.ends_with(end));
+    let rest = scene
+        .ok("read", json!({ "path": "d", "offset": 2001 }))
+        .await;
+    assert_eq!(rest, "2000\n2001\n2002\n2003/");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_scope_keeps_the_file_tools_inside() {
     let scene = scene_with(Some(&[("workspace", true), ("out", false)]));
     let secret = scene.stage.path("private");
@@ -361,6 +469,21 @@ async fn a_scope_keeps_the_file_tools_inside() {
             let denied = text.starts_with("file_scope_denied: ") && text.contains(reason);
             assert!(denied, "{tool} {path}: {text}");
         }
+    }
+    for (path, reason) in [
+        ("..", "outside_scope"),
+        ("../private", "outside_scope"),
+        ("directory-link", "symlink"),
+    ] {
+        let text = scene.failed("read", with_path("read", path)).await;
+        let denied = text.starts_with("file_scope_denied: ") && text.contains(reason);
+        assert!(denied, "{path}: {text}");
+    }
+    for (path, entries) in [
+        (".", "directory-link\nfile-link\ninner-link\nnote"),
+        ("../out", "note"),
+    ] {
+        assert_eq!(scene.ok("read", with_path("read", path)).await, entries);
     }
     let inside = scene.path("note").to_str().unwrap().to_owned();
     for path in ["../out/note", "note", &inside] {
@@ -416,6 +539,7 @@ async fn a_link_that_is_swapped_in_during_a_call_leads_nowhere() {
     let scene = scene_with(Some(&[("workspace", true)]));
     let outside = scene.stage.path("out");
     fs::write(outside.join("note"), "secret").unwrap();
+    fs::write(outside.join("a secret name"), "").unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let swapping = std::thread::spawn({
         let (directory, aside) = (scene.path("d"), scene.path("aside"));
@@ -436,18 +560,19 @@ async fn a_link_that_is_swapped_in_during_a_call_leads_nowhere() {
 
     let deadline = Instant::now() + stage::LONG;
     // How often each tool found the directory, and how often it did not.
-    let mut counts = [[0; 2]; 2];
+    let mut counts = [[0; 2]; 3];
     while counts.iter().flatten().any(|count| *count < 20) {
         assert!(Instant::now() < deadline, "{counts:?}");
-        for (tool, counts) in ["write", "read"].into_iter().zip(&mut counts) {
-            let answer = scene.call(tool, with_path(tool, "d/note")).await;
+        let calls = [("write", "d/note"), ("read", "d/note"), ("read", "d")];
+        for ((tool, path), counts) in calls.into_iter().zip(&mut counts) {
+            let answer = scene.call(tool, with_path(tool, path)).await;
             assert!(!answer.text.contains("secret"), "{tool}: {}", answer.text);
             counts[usize::from(answer.failed)] += 1;
         }
     }
     done.store(true, Ordering::Relaxed);
     swapping.join().unwrap();
-    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
     assert_eq!(fs::read(outside.join("note")).unwrap(), b"secret");
 }
 

@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -18,16 +19,18 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
-    FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_TRAVERSE, FileDispositionInfoEx, FileFullDirectoryInfo, FileIdInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -130,6 +133,11 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Open) -> io::Result<File> 
         Open::CreateDirectory | Open::CreateSharedDirectory => {
             (TRAVERSE, FILE_OPEN_IF, FILE_DIRECTORY_FILE)
         }
+        Open::List => (
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        ),
         Open::Read => (FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::ReadWrite => (read_write, FILE_OPEN, FILE_NON_DIRECTORY_FILE),
         Open::CreateReadWrite | Open::Lock => (read_write, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE),
@@ -200,6 +208,66 @@ fn create(
     })?;
     // SAFETY: on success NtCreateFile transfers a fresh handle to the caller.
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+pub(super) fn each_name<B>(
+    directory: &File,
+    mut each: impl FnMut(OsString) -> ControlFlow<B>,
+) -> io::Result<ControlFlow<B>> {
+    // Without a name the kernel opens the directory itself again. The other handles may not list it.
+    let own = open(directory, OsStr::new(""), Open::List)?;
+    let mut is_first = true;
+    // Words, because an entry should begin at one.
+    let mut buffer = vec![0_u64; 8 * 1024];
+    loop {
+        // SAFETY: the handle stays open, and the pointer and the length describe the buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                own.as_raw_handle(),
+                FileFullDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer.as_slice()) as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            let code = error.raw_os_error().unwrap_or_default() as u32;
+            // The first read of a directory without even `.`, such as the root of an empty volume,
+            // finds no file. Later it would be a real error.
+            let is_empty = is_first && code == ERROR_FILE_NOT_FOUND;
+            return if is_empty || code == ERROR_NO_MORE_FILES {
+                Ok(ControlFlow::Continue(()))
+            } else {
+                Err(error)
+            };
+        }
+        is_first = false;
+        let mut at = 0;
+        loop {
+            // SAFETY: the call has filled the buffer with entries, each with its whole name, and `at`
+            // is where one of them begins. Some file systems do not align them, whatever the
+            // documentation says (rust-lang/rust#104530), so nothing here relies on it.
+            let (name, next) = unsafe {
+                let entry = buffer.as_ptr().byte_add(at).cast::<FILE_FULL_DIR_INFO>();
+                let bytes = (&raw const (*entry).FileNameLength).read_unaligned();
+                let name = (&raw const (*entry).FileName).cast::<u16>();
+                let units = 0..bytes as usize / size_of::<u16>();
+                let name: Vec<u16> = units.map(|unit| name.add(unit).read_unaligned()).collect();
+                let next = (&raw const (*entry).NextEntryOffset).read_unaligned();
+                (OsString::from_wide(&name), next)
+            };
+            if name != "."
+                && name != ".."
+                && let ControlFlow::Break(why) = each(name)
+            {
+                return Ok(ControlFlow::Break(why));
+            }
+            if next == 0 {
+                break;
+            }
+            at += next as usize;
+        }
+    }
 }
 
 pub(super) fn kind(parent: &File, name: &OsStr) -> io::Result<Kind> {

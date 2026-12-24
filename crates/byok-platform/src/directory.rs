@@ -20,6 +20,7 @@ mod sys;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Component, Components, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -102,6 +103,8 @@ enum Open {
     CreateReadWrite,
     New,
     NewShared,
+    #[cfg(windows)]
+    List,
     #[cfg(windows)]
     Lock,
     #[cfg(windows)]
@@ -219,6 +222,16 @@ impl Directory {
             return Err(invalid());
         }
         Ok(file)
+    }
+
+    /// Gives `each` what is in it, in no order, until that is all or `each` breaks. The names are those
+    /// of the open directory, whatever its path leads to by now. A read of the system that hangs, as
+    /// on a server that is gone, cannot be stopped from here.
+    pub fn each_name<B>(
+        &self,
+        each: impl FnMut(OsString) -> ControlFlow<B>,
+    ) -> io::Result<ControlFlow<B>> {
+        sys::each_name(&self.0, each)
     }
 
     pub fn kind(&self, path: &Path) -> io::Result<Kind> {

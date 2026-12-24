@@ -304,15 +304,6 @@
     {
       "tool": "read",
       "arguments": {
-        "path": "."
-      },
-      "files": {},
-      "failed": true,
-      "text": "EISDIR: illegal operation on a directory, read"
-    },
-    {
-      "tool": "read",
-      "arguments": {
         "path": "a/b"
       },
       "files": {

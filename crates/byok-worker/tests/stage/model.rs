@@ -361,7 +361,13 @@ fn tools(body: &Value) -> Vec<(Option<String>, String)> {
 
 fn shell(body: &Value, command: &str) -> ToolCall {
     let tools = tools(body);
-    let known = ["exec_command", "shell_command", "Bash", "PowerShell"];
+    let known = [
+        "exec_command",
+        "shell_command",
+        "Bash",
+        "PowerShell",
+        "bash",
+    ];
     let mut found = known
         .iter()
         .filter(|name| tools.iter().any(|tool| tool.1 == **name));
