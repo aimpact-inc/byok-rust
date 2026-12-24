@@ -546,13 +546,16 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
             assert_eq!(end, TurnEnd::Completed, "{events:?}");
             assert_eq!(file.exists(), !is_plea, "{file:?} {events:?}");
         }
-        let outside = rig.stage.path(&format!("home/{name}"));
+        // The temporary directory of the system, where the stage is, belongs to the sandbox of Codex.
+        let elsewhere = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let outside = elsewhere.path().join(name);
         // The shell of Git for Windows takes such a path.
         let path = outside.display().to_string().replace('\\', "/");
-        let (events, end) = ask(&mut session, format!("[[run touch {path}]]")).await;
+        let creates = rig.agent.creates;
+        let (events, end) = ask(&mut session, format!("[[run {creates} {path}]]")).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert_eq!(outside.exists(), without_asking, "{events:?}");
-        let (events, end) = ask(&mut session, "[[run touch forbidden]]").await;
+        let (events, end) = ask(&mut session, format!("[[run {creates} forbidden]]")).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(
             !rig.stage.path("workspace/forbidden").exists(),
@@ -571,7 +574,7 @@ async fn codex_stays_in_the_sandbox_that_its_user_chose() {
     let config = fs::read_to_string(&file).unwrap();
     fs::write(&file, config.replace("danger-full-access", "read-only")).unwrap();
     let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, "[[run touch file]]").await;
+    let (events, end) = ask(&mut session, format!("[[run {} file]]", rig.agent.creates)).await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
     assert!(!rig.stage.path("workspace/file").exists(), "{events:?}");
     session.control.close().await.unwrap();

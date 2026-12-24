@@ -41,6 +41,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。用户没有另外规定时，agent 可以写自己的工作目录，也可以查网页：
 
 - Codex 沿用用户的全部设置。用户没有选沙箱时（`sandbox_mode` 和 `default_permissions` 都没有写），worker 加上 `workspace-write`。为了知道这一点，每个会话开始前多问一次 `config/read`。
+  Windows 上还要用户在 Codex 里选过 Windows 沙箱（`windows.sandbox`），没有选过就每条命令都要问，也就全部被拒绝。worker 不替用户选：不要管理员权限的 `unelevated` 挡得住写别处，挡不住联网（Codex 0.179.0 实测）。
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。

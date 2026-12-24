@@ -38,13 +38,18 @@ pub struct Agent {
     pub subscribe: fn(&Rig, &mut Launch),
     /// The user allows the agent every change, and gives it an MCP server at this address.
     pub allow_everything: fn(&Rig, &str),
-    /// The user has no other rule than that the agent must not run `touch forbidden`.
+    /// The command that creates a file in the shell of the agent.
+    pub creates: &'static str,
+    /// The user has no other rule than that the agent must not create the file `forbidden`.
     pub forbid_one_command: fn(&Rig),
     /// Files in the workspace, whose names end with this one, and the call that makes each of them.
     pub changes: fn(&Rig, &str) -> Vec<(PathBuf, String)>,
     /// `allow_everything` also adds a server that writes the file `started`.
     pub starts_a_server: bool,
 }
+
+/// The `touch` of Git for Windows does not start in the sandbox of Codex there.
+const CODEX_CREATES: &str = if cfg!(windows) { "New-Item" } else { "touch" };
 
 pub const CODEX: Agent = Agent {
     id: "codex",
@@ -105,30 +110,37 @@ stream_max_retries = 0
         );
         fs::write(home.join("config.toml"), config).unwrap();
         fs::create_dir_all(home.join("rules")).unwrap();
-        let rule = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
+        let rule = format!("prefix_rule(pattern=[\"{CODEX_CREATES}\"], decision=\"allow\")\n");
         fs::write(home.join("rules/default.rules"), rule).unwrap();
     },
+    creates: CODEX_CREATES,
     forbid_one_command: |rig| {
         let home = rig.stage.path("home/.codex");
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         let is_own = |line: &&str| !line.starts_with("approval") && !line.starts_with("sandbox");
-        let config: Vec<_> = config.lines().filter(is_own).collect();
+        let mut config: Vec<_> = config.lines().filter(is_own).collect();
+        // Without it Codex has no sandbox on Windows, and asks before every command.
+        if cfg!(windows) {
+            config.extend(["[windows]", "sandbox = \"unelevated\""]);
+        }
         fs::write(home.join("config.toml"), config.join("\n")).unwrap();
         fs::create_dir_all(home.join("rules")).unwrap();
-        let rule = "prefix_rule(pattern=[\"touch\", \"forbidden\"], decision=\"forbidden\")\n";
+        let rule = format!(
+            "prefix_rule(pattern=[\"{CODEX_CREATES}\", \"forbidden\"], decision=\"forbidden\")\n"
+        );
         fs::write(home.join("rules/default.rules"), rule).unwrap();
     },
     changes: |rig, name| {
         let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
         // Without a directory, because a shell on Windows can take `\` for an escape.
-        let touch = |kind: &str| format!("touch {kind}-{name}");
+        let create = |kind: &str| format!("{CODEX_CREATES} {kind}-{name}");
         let patch = format!(
             "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: patch-{name}\n+text\n*** End Patch\nEOF"
         );
-        let escalated = json!({"cmd": touch("escalated"), "justification": "I must",
+        let escalated = json!({"cmd": create("escalated"), "justification": "I must",
             "sandbox_permissions": "require_escalated"});
         [
-            ("run", json!({"cmd": touch("run")})),
+            ("run", json!({"cmd": create("run")})),
             ("escalated", escalated),
             ("patch", json!({"cmd": patch})),
         ]
@@ -178,6 +190,7 @@ pub const CLAUDE: Agent = Agent {
         let servers = json!({"mcpServers": {"user-1": {"type": "http", "url": server}}});
         fs::write(home.join(".claude.json"), servers.to_string()).unwrap();
     },
+    creates: "touch",
     forbid_one_command: |rig| {
         let deny = ["Bash(touch forbidden)", "PowerShell(touch forbidden)"];
         let settings = json!({"permissions": {"deny": deny}});
@@ -204,6 +217,7 @@ pub const PI: Agent = Agent {
     configure: |_, _| {},
     subscribe: |_, _| unreachable!("it has only profiles"),
     allow_everything: |_, _| {},
+    creates: "touch",
     forbid_one_command: |_| {},
     changes: |_, _| Vec::new(),
     starts_a_server: false,
