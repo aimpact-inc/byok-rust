@@ -12,6 +12,7 @@
 //! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, as from a device without keys |
 //! | An offer that seals its output and asks for a toolset or a message of the agent | The same. Both would leave the device in plain. |
+//! | An offer that seals its output and lets the agent only read its home | The task runs, and the Host does not hear which files changed meanwhile |
 //! | A sealed offer that does not open, or whose output could not be sealed | The code of its [`Refusal`](crate::sealed::Refusal). Without a [`Keyring`] this is every one. |
 //! | A sealed steer that does not open, or came before | None. It is acknowledged, and has no effect. |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
@@ -268,7 +269,11 @@ impl TaskOutbox {
             ..evidence(Some(terms.agent_ref.clone()))
         };
         if terms.home_access.is_some() {
+            // It names files as the agent called them, and has no sealed form. The Host asks for it in a
+            // term that the client did not seal.
+            let is_sealed = stored.sealed_task().is_some_and(|task| task.seals_output());
             let change = turn.and_then(|turn| turn.memory_change.clone());
+            let change = change.filter(|_| !is_sealed);
             evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
         }
         let failed = |reason: &str, retryable, recovery| {
@@ -545,7 +550,11 @@ impl Outbox for TaskOutbox {
                 };
                 self.post(task, resolved);
             }
-            Outgoing::RefuseSteer { message, cause } => {
+            Outgoing::RefuseSteer {
+                message,
+                sealed,
+                cause,
+            } => {
                 let reason = match cause {
                     NotSteered::Unsupported => SteerRefusalReason::SteerUnsupported,
                     NotSteered::NotActive => SteerRefusalReason::TaskNotActive,
@@ -553,8 +562,8 @@ impl Outbox for TaskOutbox {
                     NotSteered::Invalid => invalid_steer(),
                 };
                 // Before the Host hears of it, so that the text can come again.
-                if let Some(sealed) = self.streams.sealed_task(attempt) {
-                    sealed.forget_steer(&message);
+                if let (Some(steer), Some(task)) = (sealed, self.streams.sealed_task(attempt)) {
+                    task.forget_steer(&steer);
                 }
                 self.refuse_steer(task, &message, reason);
             }
@@ -842,7 +851,7 @@ impl Tasks {
                 };
                 let steer = Steer {
                     message,
-                    sealed: false,
+                    sealed: None,
                     text: steer.text.as_str().to_owned(),
                     images: steer.images,
                 };
@@ -936,13 +945,13 @@ impl Tasks {
             // Nothing that reads a sealed text runs, and the kernel knows the answer to that.
             let steer = Steer {
                 message,
-                sealed: true,
+                sealed: Some(steer.steer_id.clone()),
                 text: String::new(),
                 images: None,
             };
             return self.executions.steer(attempt, steer).await;
         };
-        let opened = match keys.open_steer(&task, &message, steer).await {
+        let opened = match keys.open_steer(&task, steer).await {
             Ok(opened) => opened,
             Err(refusal) => {
                 let task = attempt.as_str();
@@ -952,15 +961,15 @@ impl Tasks {
             }
         };
         let input = Steer {
-            message: message.clone(),
-            sealed: true,
+            message,
+            sealed: Some(steer.steer_id.clone()),
             text: opened.text,
             images: opened.images,
         };
         let taken = self.executions.steer(attempt, input).await;
         if taken.is_err() {
             // It comes again.
-            task.forget_steer(&message);
+            task.forget_steer(&steer.steer_id);
         }
         taken
     }
