@@ -3,18 +3,24 @@
 
 use async_trait::async_trait;
 use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
+use byok_device::gateway::Tools as _;
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
+use byok_device::memory::MemoryAccess;
 use byok_device::restart::RestartNeeded;
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
 use byok_runtime::testing::ScriptedRuntime;
+use byok_runtime::{Descriptor, Runtime as _};
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
@@ -279,6 +285,17 @@ fn a_reader_goes_on_where_its_session_was() {
     assert!(!root.join("readers/a/first").exists());
 }
 
+/// The result of a future that is ready now.
+async fn now<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    poll_fn(|context| {
+        Poll::Ready(match Pin::new(&mut *future).poll(context) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        })
+    })
+    .await
+}
+
 /// Whoever "reads" is a reader. Declines what cannot be read, and what is "refused".
 struct Anybody;
 
@@ -300,6 +317,7 @@ impl Admission for Anybody {
         Ok(HomeUse {
             is_reader: content == "reads",
             resume: None,
+            memory: Some(MemoryAccess::ReadWrite),
         })
     }
 
@@ -309,13 +327,17 @@ impl Admission for Anybody {
         }
         Ok(Work {
             images: None,
-            runtime: Arc::new(ScriptedRuntime::plain()),
+            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+                mcp_servers: true,
+                ..ScriptedRuntime::plain().descriptor().clone()
+            })),
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),
             host_approves: false,
             result: None,
             tools: None,
             message: None,
+            memory: None,
             time_limit: None,
         })
     }
@@ -340,9 +362,16 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     assert!(format!("{refused:?}").contains("unreadable"), "{refused:?}");
     let work = workspaces.admit(&first, "reads").await.unwrap();
     assert_eq!(work.launch.cwd, home.join(".byok/runs/r1"));
-    assert_eq!(workspaces.memory_change(&writer.attempt).await, None);
+    assert_eq!(
+        workspaces.memory_evidence(&writer.attempt).await.change,
+        None
+    );
     let change = async |of: &Offer| {
-        let change = workspaces.memory_change(&of.attempt).await.unwrap();
+        let change = workspaces
+            .memory_evidence(&of.attempt)
+            .await
+            .change
+            .unwrap();
         format!("{change:?}")
     };
     assert_eq!(change(&first).await, "Unchanged");
@@ -370,6 +399,47 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     assert_eq!(change(&second).await, "Unmeasured");
     workspaces.release(&first).await;
     workspaces.release(&second).await;
+}
+
+/// The gateway drops a call when its task ends, and the save goes on.
+#[test]
+fn the_next_writer_waits_for_a_save_of_the_last_one() {
+    let (_temp, root) = storage();
+    let homes = homes(&root);
+    let workspaces = AgentWorkspaces::new(&homes, Arc::new(Anybody));
+    let offer = |id: &str| Offer {
+        attempt: AttemptId::new(id).unwrap(),
+        agent: AgentId::new("a").unwrap(),
+        seals_input: false,
+        seals_output: false,
+    };
+    let (first, next) = (offer("first"), offer("next"));
+    // Everything that blocks comes one after the other, so a test can hold it up.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build();
+    runtime.unwrap().block_on(async {
+        let memory = workspaces.admit(&first, "").await.unwrap().memory.unwrap();
+        let (go_on, held_up) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held_up.recv());
+        let save = r#"{"path":"MEMORY.md","content":"one"}"#;
+        let mut call = memory.call("memory_save", save);
+        assert!(now(&mut call).await.is_none());
+        drop(call);
+        workspaces.expect_release(&first.attempt, true);
+        let mut release = workspaces.release(&first);
+        assert!(now(&mut release).await.is_none());
+        let mut admit = workspaces.admit(&next, "");
+        assert!(now(&mut admit).await.is_none());
+        go_on.send(()).unwrap();
+        let ((), admitted) = tokio::join!(release, admit);
+        admitted.unwrap();
+        blocker.await.unwrap().unwrap();
+        assert_eq!(fs::read(root.join("agents/a/MEMORY.md")).unwrap(), b"one");
+        let late = memory.call("memory_save", r#"{"path":"notes/a","content":"late"}"#);
+        assert!(late.await.unwrap_err().contains("the task is over"));
+        workspaces.release(&next).await;
+    });
 }
 
 #[test]

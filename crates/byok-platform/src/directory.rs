@@ -75,6 +75,12 @@ impl FileVersion {
     }
 }
 
+/// How many names an open file has. Another one can stand outside of the directory in which the file
+/// was found.
+pub fn links(file: &File) -> io::Result<u64> {
+    sys::links(file)
+}
+
 /// The file has kept its old contents.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplaceError {
@@ -285,6 +291,17 @@ impl Directory {
         sys::remove(&parent.0, leaf)
     }
 
+    /// Removes a regular file that is still the one that was `seen`. As in [`Self::replace_file`], a
+    /// write between the look and the removal is lost.
+    pub fn remove_seen_file(&self, path: &Path, seen: FileVersion) -> Result<(), ReplaceError> {
+        let (parent, leaf) = self.parent(path)?;
+        let now = parent.current(leaf)?;
+        if now.as_ref().map(FileVersion::of).transpose()? != Some(seen) {
+            return Err(ReplaceError::Changed);
+        }
+        Ok(sys::remove(&parent.0, leaf)?)
+    }
+
     /// Moves whatever has the name, also a directory with all that it holds, into another directory
     /// of the same volume. A link moves itself, and not what it leads to.
     pub fn move_to(&self, path: &Path, to: &Self, new: &Path) -> io::Result<()> {
@@ -317,7 +334,14 @@ impl Directory {
         sys::id(&self.0)
     }
 
-    /// The open directory, to ask for its owner and mode, or to make a new name in it durable.
+    /// Waits until the names in it are on the disk, such as the one of a replaced file. Windows has no
+    /// such call for a directory. NTFS writes names in order, so after a crash the old ones can come
+    /// back there, but never a part of a change.
+    pub fn sync(&self) -> io::Result<()> {
+        sys::sync(&self.0)
+    }
+
+    /// The open directory, to ask for its owner and mode.
     pub fn as_file(&self) -> &File {
         &self.0
     }

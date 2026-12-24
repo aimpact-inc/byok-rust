@@ -424,6 +424,7 @@ impl Workspaces for World {
             result: None,
             tools: None,
             message: (prompt == REPLY).then_some(100),
+            memory: None,
         })
     }
 
@@ -439,7 +440,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         _turn: Option<&Turn>,
-        _refusal: Option<&executions::Refusal>,
+        _no_turn: Option<&executions::NoTurn>,
         _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let executor = match execution.phase() {

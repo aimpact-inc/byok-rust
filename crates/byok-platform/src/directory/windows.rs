@@ -25,9 +25,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx,
-    FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
-    SetFileInformationByHandle, VOLUME_NAME_NONE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
+    FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -306,6 +306,27 @@ pub(super) fn stored_name(file: &File, _given: &OsStr) -> io::Result<OsString> {
 /// A new file takes its access control list from the directory. A read-only file never gets here,
 /// because it cannot be opened for writing.
 pub(super) fn copy_mode(_from: &File, _to: &File) -> io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn links(file: &File) -> io::Result<u64> {
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: file stays open and the buffer has the type and size required by FileStandardInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.NumberOfLinks.into())
+}
+
+pub(super) fn sync(_directory: &File) -> io::Result<()> {
     Ok(())
 }
 

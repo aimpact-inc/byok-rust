@@ -46,7 +46,7 @@ use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{
     Approve, AwaitApproval, Progress, SealedSteer, Steer, SteerRefusalReason,
 };
-use byok_wire::v9::offer::{Offer, SealedOffer};
+use byok_wire::v9::offer::{AgentMemory, Offer, SealedOffer};
 use byok_wire::v9::sealed::{
     Ciphertext, RoutineRef, SealedCategories, SealedCategory, SealedChainHead, SealedFields,
     SealedInput, TaskSealing,
@@ -436,6 +436,7 @@ fn binding(
 fn offer(categories: &[SealedCategory], epoch: i64, sealed: Option<SealedInput>) -> SealedOffer {
     let plain = r#"{"agentRef":{"agentId":"agent-1","profileRevision":"rev-1"},
         "target":{"lane":"auto"},"session":{"mode":"fresh"},"instruction":"in plain",
+        "agentMemory":"none",
         "egressPolicy":{"policyRevision":"r",
             "activity":{"delivery":"latest-value","maxCoalesceMs":1,"maxEventBytes":16384},
             "reliable":{"maxPendingEventsPerAgent":1,"maxPendingBytesPerAgent":1,
@@ -1263,6 +1264,8 @@ async fn device_that_stops(
         executable: None,
     };
     let root = DeviceRoot::open(&path.join("root")).unwrap();
+    // No memory that a task could begin with. Only an offer that asks for it meets it.
+    fs::create_dir_all(path.join("root/agents/agent-1/MEMORY.md")).unwrap();
     let providers = Providers::open(&root, Box::<Vault>::default()).unwrap();
     let runtimes = Runtimes::new(vec![agent], Arc::new(providers));
     let blobs = Arc::new(Image);
@@ -1331,6 +1334,16 @@ async fn nothing_of_a_sealed_task_leaves_the_device_in_plain() {
     let content = json!({ "reason": REPORT_UNSEALABLE });
     assert_eq!(read(&fail, "task.fail", None), content);
     assert_silent(&line);
+
+    // What is wrong with the memory is for the client alone.
+    let mut offer = stage.offer();
+    offer.terms.agent_memory = Some(AgentMemory::Read);
+    let (line, _directory) = device_with(&stage, offer).await;
+    let fail = line.until(MessageType::TaskFail).await;
+    let reason = read(&fail, "task.fail", None)["reason"].to_string();
+    assert!(reason.contains("not a regular file"), "{reason}");
+    let fail: Value = serde_json::from_str(&fail.encode()).unwrap();
+    assert_eq!(fail["failure"], json!({ "class": "unknown" }));
 }
 
 /// The Host writes these terms, and the client does not see them.

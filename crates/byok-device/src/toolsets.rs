@@ -8,6 +8,7 @@ use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
 use crate::executions::SendMessage;
 use crate::gateway::{Grant, GrantHolder, Listed, Permission, SubmitResult, Tools};
 use crate::http::{Ask, HttpError, Request};
+use crate::memory::AgentMemory;
 use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
@@ -75,7 +76,8 @@ fn server_name(name: &str) -> String {
 
 impl Toolsets {
     pub fn new(assertions: Assertions, toolsets: Vec<Toolset>) -> Result<Self, BadToolset> {
-        let own = [SubmitResult::NAME, SendMessage::NAME].map(|name| name.split("__").nth(1));
+        let own = [SubmitResult::NAME, SendMessage::NAME, AgentMemory::RECALL];
+        let own = own.map(|name| name.split("__").nth(1));
         let mut servers: HashSet<_> = own.into_iter().flatten().map(server_name).collect();
         let ids: Vec<_> = toolsets.iter().map(|toolset| toolset.id.clone()).collect();
         let mut all = BTreeMap::new();

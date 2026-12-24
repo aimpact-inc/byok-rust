@@ -148,6 +148,14 @@ fn real_agents() -> Checks {
             Box::new(|| Box::pin(the_instructions_of_the_host_stay(Rig::new(agent)))),
         ));
         checks.push((
+            format!("{}::a_session_begins_with_what_another_one_saved", agent.id),
+            Box::new(|| {
+                Box::pin(a_session_begins_with_what_another_one_saved(Rig::new(
+                    agent,
+                )))
+            }),
+        ));
+        checks.push((
             format!("{}::a_bot_works_and_stops", agent.id),
             Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::Real(Rig::new(agent))))),
         ));
@@ -530,6 +538,10 @@ impl Scene {
 
     fn offer(&self, prompt: &str, changes: Value) -> Offer {
         let mut offer = offer_payload("agent-1");
+        if let Agent::Scripted { .. } = self.agent {
+            // It takes no tools, so it runs without memory and gets its prompts as they are.
+            offer["agentMemory"] = json!("read-write-if-admitted");
+        }
         for (name, value) in changes.as_object().unwrap() {
             offer[name] = value.clone();
         }
@@ -758,6 +770,40 @@ async fn the_instructions_of_the_host_stay(rig: Rig) {
         assert!(body.contains("say one"), "{body}");
         assert!(body.contains(projection::PERSONA), "{body}");
     }
+}
+
+#[cfg(unix)]
+async fn a_session_begins_with_what_another_one_saved(rig: Rig) {
+    const FACT: &str = "the pier is closed";
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let running = scene.start();
+    let ask = async |run: &str, prompt: &str, changes: Value| {
+        scene.submit_with(run, prompt, changes).await;
+        scene.assert_completed(run).await;
+        let Agent::Real(rig) = &scene.agent else {
+            unreachable!()
+        };
+        rig.model.asked().pop().unwrap().1
+    };
+    let save = json!({ "path": "MEMORY.md", "content": FACT });
+    ask("run-1", &format!("[[save {save}]]"), json!({})).await;
+    let first = ask("run-2", "[[say one]]", json!({})).await;
+    let session = scene.completes().pop().unwrap().session_ref;
+    let resume = json!({ "session": { "mode": "resume", "sessionRef": session } });
+    let second = ask("run-3", "[[say two]]", resume).await;
+    for body in [&first, &second] {
+        assert_eq!(body.to_string().matches(FACT).count(), 1, "{body}");
+        for fixed in ["system", "instructions", "tools"] {
+            assert!(!body[fixed].to_string().contains(FACT), "{body}");
+        }
+    }
+    for fixed in ["instructions", "tools"] {
+        assert_eq!(first[fixed], second[fixed]);
+    }
+    let reads = json!({ "agentMemory": "read" });
+    let body = ask("run-4", "[[say three]]", reads).await.to_string();
+    assert!(body.contains(FACT) && !body.contains("memory_save"));
+    scene.device.stop(running).await;
 }
 
 async fn a_kill_at_work_is_reported(agent: Agent) {
