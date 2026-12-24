@@ -3,14 +3,21 @@
 
 #![allow(clippy::unwrap_used)]
 
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
-use byok_wire::v9::{Mismatch, ResultSchema};
+use byok_wire::v9::{Mismatch, ResultContract, ResultSchema, UnknownContract};
 
-fn schema(text: &str) -> ResultSchema {
-    ResultSchema::new(Json::parse(text).unwrap()).unwrap()
+fn contract(name: &str, schema: &str) -> Result<ResultContract, UnknownContract> {
+    let schema = ResultSchema::new(Json::parse(schema).unwrap()).unwrap();
+    ResultContract::new(&TerminalContract::new(name).unwrap(), schema)
 }
 
-fn mismatches(schema: &ResultSchema, result: &str) -> Vec<Mismatch> {
+/// Of a product, so only the schema counts.
+fn schema(text: &str) -> ResultContract {
+    contract("report.v1", text).unwrap()
+}
+
+fn mismatches(schema: &ResultContract, result: &str) -> Vec<Mismatch> {
     let result = Json::parse(result).unwrap();
     let text = result.to_text();
     match schema.admit(result) {
@@ -152,5 +159,79 @@ fn a_result_and_the_list_of_its_mismatches_are_bounded() {
         let bytes: usize = found.iter().map(|it| it.to_string().len() + 1).sum();
         assert!(bytes <= 4_096, "{bytes}");
         assert_eq!(found.len() > 5, item == "1", "{found:?}");
+    }
+}
+
+/// The verdicts are those of `botTurnOutcomeRuleIssues` of the TypeScript version.
+#[test]
+fn the_outcome_of_a_bot_turn_has_rules_beyond_its_schema() {
+    const ANY: &str = r#"{"type":"object"}"#;
+    let known = contract("bot-turn-outcome.v4", ANY).unwrap();
+    for other in ["bot-turn-outcome.v3", "bot-turn-outcome.v5"] {
+        assert!(contract(other, ANY).is_err(), "{other}");
+    }
+    let routine = |fields: &str| {
+        let schedule = format!(r#"{{"minute":0,"hour":9,"tz":"Asia/Shanghai"{fields}}}"#);
+        format!(r#"{{"create_routine":[{{"schedule":{schedule}}}]}}"#)
+    };
+    let react = |emoji: &str| format!(r#"{{"react":[{{"messageRef":"m","emoji":"{emoji}"}}]}}"#);
+    let question =
+        |rest: &str| format!(r#"{{"ask_user":{{"options":[{{"id":"a"}},{{"id":"b"}}],{rest}}}}}"#);
+    for good in [
+        r#"{"confirmable_action":[{"draft":{"text":" "}}]}"#.into(),
+        r#"{"retitle_thread":[{"threadId":"a"},{"threadId":"b"}],"resolve_thread":[{"threadId":"a"}]}"#.into(),
+        r#"{"react":[{"messageRef":"m","emoji":"👍"},{"messageRef":"n","emoji":"👍"}]}"#.into(),
+        r#"{"update_routine":[{"routineId":"r","prompt":"x"}]}"#.into(),
+        question(r#""recommended":"a","expires":{"default":"b"}"#),
+        react("❤️"),
+        react("👍🏽"),
+        react("🇺🇸"),
+        react("1️⃣"),
+        react("👨‍👩‍👧‍👦"),
+        react("🏽"),
+        routine(""),
+        routine(r#","daysOfWeek":["mon","fri"]"#),
+        routine(r#","dayOfMonth":31"#),
+        routine(r#","dayOfMonth":28,"month":2"#),
+    ] {
+        assert_eq!(mismatches(&known, &good), [], "{good}");
+    }
+
+    let schedule = "/create_routine/0/schedule";
+    let emoji = "/react/0/emoji";
+    for (bad, pointer) in [
+        // U+FEFF is a space for JavaScript.
+        ("{\"status_note\":\" \u{feff}\"}".into(), "/status_note"),
+        (r#"{"confirmable_action":[{"draft":" ","summary":" "}]}"#.into(), "/confirmable_action/0/summary"),
+        (r#"{"open_thread":[{"localId":"a"},{"localId":"b"},{"localId":"a"}]}"#.into(), "/open_thread/2/localId"),
+        (r#"{"message_thread":[{"threadId":"a"},{"threadId":"a"}]}"#.into(), "/message_thread/1/threadId"),
+        (r#"{"cancel_routine":[{"routineId":"a"},{"routineId":"a"}]}"#.into(), "/cancel_routine/1/routineId"),
+        (r#"{"forward_to_thread":[{"messageRef":"m","threadId":"a"},{"messageRef":"m","threadId":"a","note":"x"}]}"#.into(), "/forward_to_thread/1"),
+        (r#"{"react":[{"messageRef":"m","emoji":"👍"},{"messageRef":"m","emoji":"👍"}]}"#.into(), "/react/1"),
+        (r#"{"update_routine":[{"routineId":"r"}]}"#.into(), "/update_routine/0"),
+        (r#"{"ask_user":{"options":[{"id":"a"},{"id":"a"}]}}"#.into(), "/ask_user/options/1/id"),
+        (question(r#""recommended":"c""#), "/ask_user/recommended"),
+        (question(r#""expires":{"default":"c"}"#), "/ask_user/expires/default"),
+        (react("a"), emoji),
+        (react("1"), emoji),
+        (react("❤"), emoji),
+        (react("👍👎"), emoji),
+        (react("👍 "), emoji),
+        // It is one, but too long.
+        (react("👩🏻‍❤️‍💋‍👨🏽"), emoji),
+        (routine(r#","daysOfWeek":["mon"],"dayOfMonth":1"#), schedule),
+        (routine(r#","daysOfWeek":["mon","mon"]"#), schedule),
+        (routine(r#","month":2"#), schedule),
+        (routine(r#","dayOfMonth":31,"month":4"#), schedule),
+        (routine(r#","dayOfMonth":29,"month":2"#), schedule),
+        (routine(r#","dayOfMonth":1.5"#), schedule),
+        (routine(r#","cron":"0 9 * * *""#), schedule),
+        (routine("").replace("Asia/Shanghai", "Mars/Phobos"), schedule),
+        (routine("").replace("Asia/Shanghai", "Factory"), schedule),
+    ] {
+        let found = mismatches(&known, &bad);
+        assert_eq!(found.len(), 1, "{bad}: {found:?}");
+        assert_eq!(found[0].pointer, pointer, "{found:?}");
+        assert_eq!(mismatches(&schema(ANY), &bad), [], "another contract has no such rule");
     }
 }

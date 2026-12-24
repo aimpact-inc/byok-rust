@@ -13,9 +13,9 @@ use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
 use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::Report;
-use byok_kernel::device::{Execution, Message, Offer};
-use byok_kernel::{AgentId, ApprovalId, AttemptId};
+use byok_kernel::device::{Execution, Message, Offer, Report};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
+use byok_runtime::SessionRef;
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -99,11 +99,15 @@ impl Admission for Admit {
         }
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
+            images: None,
             runtime: Arc::new(runtimes.remove(0)),
             launch,
             prompt: prompt.into(),
             host_approves: false,
             time_limit: None,
+            result: None,
+            tools: None,
+            message: None,
         })
     }
 }
@@ -117,6 +121,7 @@ impl Outbox for Post {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
     }
@@ -133,6 +138,17 @@ impl Outbox for Post {
         _call: byok_runtime::ToolCall,
     ) -> Result<(), Unsealable> {
         unreachable!("no agent here asks")
+    }
+
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
     }
 
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
@@ -197,7 +213,7 @@ impl Desk {
         };
         match &message {
             Message::Claim { .. } => self.executions.claim_accepted(&attempt),
-            Message::Start => {}
+            Message::Start | Message::Say(_) => {}
             Message::Settle { .. } => self.executions.report_answered(&attempt),
         }
         (attempt, message)

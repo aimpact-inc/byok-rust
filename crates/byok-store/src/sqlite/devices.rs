@@ -1,5 +1,6 @@
-use super::{SqliteStore, backend, tell};
+use super::SqliteStore;
 use crate::StoreError;
+use crate::adapter::backend;
 use crate::devices::{
     AccessToken, Device, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
@@ -235,7 +236,7 @@ impl DeviceStore for SqliteStore {
                     ..
                 } = &enrolled
                 {
-                    tell(&news, &former.tenant, &former.installation);
+                    news.tell(&former.tenant, &former.installation);
                 }
                 Ok(enrolled)
             })
@@ -297,6 +298,31 @@ impl DeviceStore for SqliteStore {
         write.await
     }
 
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let (id, word) = (id.clone(), word.to_owned());
+        let write = self.database.run(move |connection| {
+            let transaction = write(connection)?;
+            if device_by_id(&transaction, id.as_str())?.is_none() {
+                return Ok(false);
+            }
+            transaction.execute("DELETE FROM nonces WHERE expires_at <= ?1", params![now])?;
+            let added = transaction.execute(
+                "INSERT INTO nonces (installation, nonce, expires_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+                params![id.as_str(), word, expires_at],
+            )?;
+            transaction.commit()?;
+            Ok(added == 1)
+        });
+        write.await
+    }
+
     async fn token_holder(
         &self,
         token: &SecretHash,
@@ -320,7 +346,7 @@ impl DeviceStore for SqliteStore {
             let transaction = write(connection)?;
             let found = revoke(&transaction, &revocation)?;
             transaction.commit()?;
-            tell(&news, &revocation.tenant, &revocation.installation);
+            news.tell(&revocation.tenant, &revocation.installation);
             Ok(found)
         });
         write.await

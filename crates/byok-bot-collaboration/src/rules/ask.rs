@@ -5,7 +5,7 @@ use super::card::Step;
 use super::thread::New;
 use super::{
     Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
-    Row, Rule, Source, Thread, Turn,
+    Root, Row, Rule, Source, Target, Thread, Turn,
 };
 use crate::{CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -20,13 +20,33 @@ pub const ASKS_MAX: usize = 16;
 pub enum Ask {
     Question {
         question: QuestionId,
+        /// Of [`About`], like that of a card.
+        root: TurnId,
         /// When the default answer holds.
         expires_at: Option<u64>,
     },
     Card {
         card: CardId,
+        root: TurnId,
         step: Step,
     },
+}
+
+impl Ask {
+    /// The work that waits for this.
+    pub fn root(&self) -> &TurnId {
+        match self {
+            Self::Question { root, .. } | Self::Card { root, .. } => root,
+        }
+    }
+
+    /// The owner has to say something.
+    pub(super) fn is_pending(&self) -> bool {
+        match self {
+            Self::Question { .. } => true,
+            Self::Card { step, .. } => matches!(step, Step::Pending { .. }),
+        }
+    }
 }
 
 /// Which turn asked, and whom.
@@ -36,6 +56,8 @@ pub struct About {
     pub turn: TurnId,
     /// The budget that pays for what follows.
     pub root: TurnId,
+    /// Whether the main thread hears how the work ends. See [`Root`].
+    pub of_main: bool,
     /// Of the turn that asked.
     pub authority: Authority,
     /// Only this person can answer.
@@ -53,16 +75,17 @@ pub enum NewAsk {
     /// The Bot wants to do something outside.
     Action {
         id: CardId,
-        /// Of the action with its kind, summary and draft, as the owner's device computes it from
-        /// what it shows.
+        /// Of the action with its kind, account, summary and draft, as the owner's device computes
+        /// it from what it shows.
         digest: String,
         action: Action,
     },
-    /// The Bot asks the owner to allow an action for good.
+    /// The Bot asks the owner to allow an action on an account for good.
     Rule {
         id: CardId,
         digest: String,
         kind: Kind,
+        target: Target,
         reason: String,
     },
 }
@@ -88,7 +111,10 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WhyNot {
+    /// The owner stopped the Bot before the turn ended.
     BotStopped,
+    /// The owner stopped the turn, which was done before the stop reached the device.
+    TurnStopped,
     ThreadClosed,
     /// The main thread directs the others. It does not act itself and nobody directs it.
     MainThread,
@@ -98,6 +124,11 @@ pub enum WhyNot {
     OnlyObserves,
     /// The Bot has no such thread.
     NoThread,
+    /// The Bot has no such routine, or it has ended.
+    NoRoutine,
+    TooManyRoutines,
+    /// It is not a message of the owner that this turn can use.
+    NoMessage,
     /// The Bot cannot use this model now.
     NoProvider,
     /// The Bot has enough threads with open work.
@@ -106,7 +137,7 @@ pub enum WhyNot {
     LimitReached,
     BudgetExhausted,
     QueueFull,
-    /// The turn works on content from outside, which can ask but cannot act.
+    /// The turn works on content from outside, and only the owner gives work.
     FromOutside,
     /// The owner has enough to answer in this thread.
     TooMany,
@@ -162,13 +193,14 @@ impl Asking<'_> {
     pub(super) fn open(
         &self,
         thread: &mut Thread,
+        root: &Root,
         asks: Vec<NewAsk>,
         now: u64,
     ) -> (Vec<Row>, Vec<Refused>) {
         let (mut rows, mut refused) = (Vec::new(), Vec::new());
         for new in asks {
             match self.check(thread, &new) {
-                Ok(()) => rows.push(self.open_one(thread, new, now)),
+                Ok(()) => rows.push(self.open_one(thread, root, new, now)),
                 Err(why) => refused.push(Refused {
                     wanted: new.wanted(),
                     why,
@@ -176,6 +208,16 @@ impl Asking<'_> {
             }
         }
         (rows, refused)
+    }
+
+    /// Why the owner does not want more work to follow from the running turn.
+    pub(super) fn stopped(&self, thread: &Thread) -> Option<WhyNot> {
+        let running = thread.running()?;
+        if self.bot.has_stopped_since(running.since) {
+            Some(WhyNot::BotStopped)
+        } else {
+            running.cancelling.then_some(WhyNot::TurnStopped)
+        }
     }
 
     fn check(&self, thread: &Thread, new: &NewAsk) -> Result<(), WhyNot> {
@@ -205,11 +247,12 @@ impl Asking<'_> {
         }
     }
 
-    fn open_one(&self, thread: &mut Thread, new: NewAsk, now: u64) -> Row {
+    fn open_one(&self, thread: &mut Thread, root: &Root, new: NewAsk, now: u64) -> Row {
         let about = About {
             thread: thread.id().clone(),
             turn: self.turn.id.clone(),
-            root: self.turn.root.clone(),
+            root: root.id().clone(),
+            of_main: root.of_main,
             authority: self.turn.authority,
             owner: self.owner.clone(),
         };
@@ -218,6 +261,11 @@ impl Asking<'_> {
             about: about.clone(),
             digest,
             proposal,
+        };
+        let waits = |card: CardId, step: Step| Ask::Card {
+            card,
+            root: root.id().clone(),
+            step,
         };
         let (ask, row) = match new {
             NewAsk::Question { id, text, answers } => {
@@ -231,28 +279,37 @@ impl Asking<'_> {
                 let expires_at = default.map(|default| now.saturating_add(default.after_ms));
                 let ask = Ask::Question {
                     question: id,
+                    root: root.id().clone(),
                     expires_at,
                 };
                 (ask, Row::Question(question))
             }
             NewAsk::Action { id, digest, action } => {
-                let covers = |rule: &&Rule| rule.covers(self.owner, self.bot.id(), &action.kind);
+                let covers = |rule: &&Rule| {
+                    rule.covers(self.owner, self.bot.id(), &action.kind, &action.target)
+                };
                 // An owner who stopped the turn wants to see what it still asks for.
-                let stopping = thread.running().is_some_and(|running| running.cancelling);
+                let stopping = self.stopped(thread).is_some();
                 let rule = self.rules.iter().find(covers).filter(|_| !stopping);
                 let step = Step::new(rule, now);
                 let row = Row::Card(card(id.clone(), digest, Proposal::Action(action)));
-                (Ask::Card { card: id, step }, row)
+                (waits(id, step), row)
             }
             NewAsk::Rule {
                 id,
                 digest,
                 kind,
+                target,
                 reason,
             } => {
                 let step = Step::new(None, now);
-                let row = Row::Card(card(id.clone(), digest, Proposal::Rule { kind, reason }));
-                (Ask::Card { card: id, step }, row)
+                let proposal = Proposal::Rule {
+                    kind,
+                    target,
+                    reason,
+                };
+                let row = Row::Card(card(id.clone(), digest, proposal));
+                (waits(id, step), row)
             }
         };
         thread.ask(ask);

@@ -4,11 +4,13 @@
 
 use async_trait::async_trait;
 use byok_device::gateway::{
-    Definition, Gateway, Grant, GrantHolder, Limits, Permission, Serving, SubmitResult, Tools,
+    Definition, Gateway, Grant, GrantHolder, Limits, Listed, Permission, Serving, SubmitResult,
+    Tools,
 };
 use byok_runtime::{OpenError, ToolCall};
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -41,7 +43,7 @@ impl Drop for Stopped {
 
 #[async_trait]
 impl Tools for Shelf {
-    fn definitions(&self) -> Vec<Definition> {
+    fn listed(&self) -> Listed {
         let definition = |name: &&str| Definition {
             name: (*name).into(),
             description: format!("Does {name}"),
@@ -49,7 +51,7 @@ impl Tools for Shelf {
             only_reads: *name == "echo",
             is_harmless: false,
         };
-        self.names.iter().map(definition).collect()
+        Listed::new("host", self.names.iter().map(definition).collect())
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
@@ -134,7 +136,7 @@ impl Rig {
 
     fn serve(&self) -> Serving {
         let shelf = self.shelf(&["wait", "echo", "long", "fail"], SCHEMA);
-        let serving = self.gateway.serve("host", shelf, self.grants.clone(), None);
+        let serving = self.gateway.serve(shelf, self.grants.clone(), false);
         serving.unwrap()
     }
 
@@ -323,13 +325,13 @@ async fn a_call_ends_when_nobody_waits_for_it() {
 #[tokio::test]
 async fn the_model_always_reads_the_same_about_the_tools() {
     let rig = Rig::new(Limits::default()).await;
-    let serve = |names: &[&'static str], schema, began_with| {
+    let serve = |names: &[&'static str], schema| {
         let shelf = rig.shelf(names, schema);
-        rig.gateway
-            .serve("host", shelf, rig.grants.clone(), began_with)
+        rig.gateway.serve(shelf, rig.grants.clone(), false)
     };
-    let first = serve(&["wait", "echo"], SCHEMA, None).unwrap();
-    let again = serve(&["echo", "wait"], SCHEMA, Some(first.digest())).unwrap();
+    let first = serve(&["wait", "echo"], SCHEMA).unwrap();
+    let again = serve(&["echo", "wait"], SCHEMA).unwrap();
+    assert_eq!(first.digest(), again.digest());
     let mut lists = Vec::new();
     for serving in [&first, &again, &first] {
         let agent = Agent::connect(serving).await;
@@ -348,8 +350,8 @@ async fn the_model_always_reads_the_same_about_the_tools() {
         (&["echo"][..], SCHEMA),
         (&["echo", "wait"], r#"{"type":"object"}"#),
     ] {
-        let refused = serve(names, schema, Some(first.digest())).unwrap_err();
-        assert!(matches!(refused, OpenError::NotResumable(_)), "{refused}");
+        let changed = serve(names, schema).unwrap();
+        assert_ne!(first.digest(), changed.digest());
     }
     for names in [&["echo", "echo"][..], &["a tool"], &[""], &["x"; 65]] {
         let name = names.join("");
@@ -358,9 +360,31 @@ async fn the_model_always_reads_the_same_about_the_tools() {
         } else {
             names.to_vec()
         };
-        let refused = serve(&names, SCHEMA, None).unwrap_err();
+        let refused = serve(&names, SCHEMA).unwrap_err();
         assert!(matches!(refused, OpenError::Failed(_)), "{refused}");
     }
+}
+
+#[tokio::test]
+async fn an_agent_that_only_reads_has_no_tool_that_changes_something() {
+    let rig = Rig::new(Limits::default()).await;
+    let shelf = rig.shelf(&["wait", "echo", "fail"], SCHEMA);
+    let serve = |read_only| {
+        let serving = rig
+            .gateway
+            .serve(shelf.clone(), rig.grants.clone(), read_only);
+        serving.unwrap()
+    };
+    let first = serve(true);
+    let agent = Agent::connect(&first).await;
+    let (_, list) = agent.ask(1, "tools/list", json!({})).await;
+    assert_eq!(list.matches("\"name\"").count(), 1, "{list}");
+    let echo = agent.call(2, "echo", json!({"z": "one"})).await;
+    assert_eq!(echo, (r#"{"z":"one"}"#.into(), false));
+    let (_, refused) = agent.ask(3, "tools/call", json!({"name": "fail"})).await;
+    assert!(refused.contains("there is no such tool"), "{refused}");
+    assert_eq!(serve(true).digest(), first.digest());
+    assert_ne!(serve(false).digest(), first.digest());
 }
 
 #[tokio::test]
@@ -464,14 +488,13 @@ const SUBMITTED: &str = r#"{"type":"object","properties":{"z":{"type":"string"},
 #[tokio::test]
 async fn an_agent_submits_one_result_that_follows_the_schema() {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
-    let schema = |text| ResultSchema::new(Json::parse(text).unwrap()).unwrap();
-    let submitted = |text| SubmitResult::new("report.v1", schema(text));
-    for contract in ["bot-turn-outcome.v4", "bot-turn-outcome.v5"] {
-        let refused = SubmitResult::new(contract, schema(SUBMITTED));
-        assert!(refused.is_err(), "its rules would not run");
-    }
-    let submit = Arc::new(submitted(SUBMITTED).unwrap());
-    let serving = gateway.serve(SubmitResult::SERVER, submit.clone(), submit.clone(), None);
+    let submitted = |text| {
+        let contract = TerminalContract::new("report.v1").unwrap();
+        let schema = ResultSchema::new(Json::parse(text).unwrap()).unwrap();
+        SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
+    };
+    let submit = Arc::new(submitted(SUBMITTED));
+    let serving = gateway.serve(submit.clone(), submit.clone(), true);
     let serving = serving.unwrap();
     let agent = Agent::connect(&serving).await;
     let (_, list) = agent.ask(1, "tools/list", json!({})).await;
@@ -509,9 +532,9 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
     let result = submit.result().unwrap();
     assert_eq!(*result.json(), Json::parse(r#"{"a":1,"z":"one"}"#).unwrap());
 
-    let optional = submitted(r#"{"type":"object","additionalProperties":false}"#).unwrap();
+    let optional = submitted(r#"{"type":"object","additionalProperties":false}"#);
     assert_eq!(optional.result().unwrap().json().to_text(), "{}");
-    let open = submitted(r#"{"type":"object"}"#).unwrap();
+    let open = submitted(r#"{"type":"object"}"#);
     for same in [r#"{"b":2,"a":1}"#, r#"{"a":1,"b":2}"#] {
         assert!(open.call("submit_result", same).await.is_ok());
     }
@@ -520,4 +543,30 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
     let refused = optional.call("submit_result", r#"{"a":1}"#).await;
     assert!(refused.is_err());
     assert_eq!(optional.result(), None, "the agent had something to say");
+
+    // Also when the server refuses the call before it reaches the tool.
+    let limits = Limits {
+        request_bytes: 300,
+        ..Limits::default()
+    };
+    let gateway = Gateway::open(limits).await.unwrap();
+    let long = json!({"name": "submit_result", "arguments": {"a": "a".repeat(300)}});
+    for (call, refusal) in [
+        (None, None),
+        (Some(json!({"name": "submit_result"})), Some(StatusCode::OK)),
+        (Some(long), Some(StatusCode::PAYLOAD_TOO_LARGE)),
+    ] {
+        let submit = Arc::new(submitted(r#"{"type":"object"}"#));
+        let serving = gateway.serve(submit.clone(), submit.clone(), true);
+        let serving = serving.unwrap();
+        let agent = Agent::connect(&serving).await;
+        agent.ask(1, "tools/list", json!({})).await;
+        let is_nothing = call.is_none();
+        if let Some(call) = call {
+            let (status, _) = agent.ask(2, "tools/call", call).await;
+            assert_eq!(Some(status), refusal);
+        }
+        serving.close().await;
+        assert_eq!(submit.result().is_some(), is_nothing, "{refusal:?}");
+    }
 }

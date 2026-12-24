@@ -70,7 +70,13 @@ impl App {
             token,
         };
         let now = self.environment.now();
-        match self.store.enroll(enrollment, now).await.map_err(internal)? {
+        match self
+            .runs
+            .store
+            .enroll(enrollment, now)
+            .await
+            .map_err(internal)?
+        {
             Enrolled::CodeRefused => Ok(code_refused()),
             Enrolled::Outdated { current } => {
                 let current = current.map(DeviceDigest::new).transpose();
@@ -107,7 +113,8 @@ impl App {
         };
         let nonce = secret::random_text(&*self.environment);
         let now = self.environment.now();
-        self.store
+        self.runs
+            .store
             .add_nonce(&device.installation, &nonce, now + NONCE_MS, now)
             .await
             .map_err(internal)?;
@@ -130,6 +137,7 @@ impl App {
         }
         let (access_token, token) = self.new_token();
         let redeemed = self
+            .runs
             .store
             .redeem_nonce(
                 &device.installation,
@@ -153,7 +161,7 @@ impl App {
         let Ok(id) = InstallationId::new(id) else {
             return Ok(None);
         };
-        self.store.device(&id).await.map_err(internal)
+        self.runs.store.device(&id).await.map_err(internal)
     }
 
     fn new_token(&self) -> (SecretText, AccessToken) {
@@ -181,14 +189,16 @@ impl App {
             .map(|(_, token)| secret::hash(token))
             .ok_or_else(unauthorized)?;
         let holder = self
+            .runs
             .store
             .token_holder(&token, self.environment.now())
             .await;
         Ok(holder.map_err(internal)?.ok_or_else(unauthorized)?)
     }
 
-    /// Ends the access of a device and closes its open runs. Returns `false` when the tenant
-    /// has no such device. After an error, the same call finishes the work.
+    /// Ends the access of a device, closes its open runs and removes the texts that it was given for
+    /// its agents. Returns `false` when the tenant has no such device. After an error, the same call
+    /// finishes the work.
     pub async fn revoke(
         &self,
         tenant: &TenantId,
@@ -199,7 +209,7 @@ impl App {
             installation: installation.clone(),
             cause: "device_revoked".into(),
         };
-        let found = self.store.revoke(&revocation).await?;
+        let found = self.runs.store.revoke(&revocation).await?;
         if found {
             self.close(&revocation).await?;
         }
@@ -211,7 +221,7 @@ impl App {
     /// One that fails stops no other one, and stays for the next call.
     pub async fn finish_revocations(&self) -> Result<Vec<(Revocation, RunError)>, StoreError> {
         let mut failed = Vec::new();
-        for revocation in self.store.revocations().await? {
+        for revocation in self.runs.store.revocations().await? {
             if let Err(error) = self.close(&revocation).await {
                 failed.push((revocation, error));
             }
@@ -219,7 +229,7 @@ impl App {
         Ok(failed)
     }
 
-    /// Takes one commit for each run, so the record of the revocation goes last.
+    /// Takes one commit for each run and each text, so the record of the revocation goes last.
     async fn close(&self, revocation: &Revocation) -> Result<(), RunError> {
         let Revocation {
             tenant,
@@ -227,7 +237,8 @@ impl App {
             cause,
         } = revocation;
         let now = self.environment.now();
-        self.runs().retire(tenant, installation, cause, now).await?;
-        Ok(self.store.forget(revocation).await?)
+        self.runs.retire(tenant, installation, cause, now).await?;
+        self.runs.forget_homes(tenant, installation).await?;
+        Ok(self.runs.store.forget(revocation).await?)
     }
 }

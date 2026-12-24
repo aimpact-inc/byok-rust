@@ -7,11 +7,13 @@
 use super::ask::Asking;
 use super::thread::New;
 use super::{
-    Authority, Lane, Limits, Mode, Origin, Refused, Root, Row, Source, Thread, Title, Turn, Wanted,
-    WhyNot,
+    Authority, Edit, Lane, Limits, Mode, OpenRoutines, Origin, Prompt, Refused, Root, Routine, Row,
+    Source, Thread, Title, Turn, Wanted, WhyNot,
 };
 use crate::{ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Threads that all work of one root opens.
 pub const OPENED_PER_ROOT: usize = 4;
@@ -23,6 +25,12 @@ pub const CONTINUED_PER_THREAD: usize = 4;
 pub const CONTINUED_PER_ROOT: usize = 16;
 /// Threads of one Bot that have work or wait for the owner. A Bot opens no more then.
 pub const ACTIVE_THREADS_MAX: usize = 16;
+
+/// Messages that one turn passes on.
+pub const FORWARDS_PER_TURN: usize = 4;
+pub const REACTIONS_PER_TURN: usize = 3;
+/// Different reactions of the Bot to one message.
+pub const REACTIONS_PER_MESSAGE: usize = 8;
 
 /// One thing to do. The Host checked its form and gave it identifiers that are not in use.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,6 +52,21 @@ pub enum Deed {
         turn: TurnId,
         text: String,
     },
+    /// Passes on a message of the owner that this turn answers, in the owner's words.
+    Forward {
+        thread: ThreadId,
+        turn: TurnId,
+        message: String,
+        note: Option<String>,
+    },
+    /// Answers a message of the owner in this thread with an emoji. The Host checked that it is
+    /// one.
+    React {
+        /// The turn of the message.
+        turn: TurnId,
+        message: String,
+        emoji: String,
+    },
     /// Goes on in the same thread with another turn.
     Continue {
         turn: TurnId,
@@ -59,6 +82,16 @@ pub enum Deed {
         provider: String,
         reason: String,
     },
+    /// Starts work at planned times, in a new thread.
+    Plan {
+        thread: ThreadId,
+        schedule: Schedule,
+        prompt: Prompt,
+    },
+    EditRoutine {
+        thread: ThreadId,
+        edit: Edit,
+    },
 }
 
 /// What the deeds of one turn can touch and what limits them.
@@ -66,6 +99,12 @@ pub enum Deed {
 pub struct Reach<'a> {
     /// The threads that the deeds name, as far as they exist.
     pub threads: &'a [Thread],
+    /// The turns whose messages get a reaction, as far as they exist.
+    pub reacted: &'a [Reacted],
+    /// The routines that the deeds name, as far as they exist.
+    pub routines: &'a [Routine],
+    /// Of the Bot, when it ever had one.
+    pub open_routines: Option<&'a OpenRoutines>,
     /// How many threads of the Bot satisfy [`Thread::is_active`].
     pub active: usize,
     /// The models that the Bot can use now.
@@ -74,16 +113,34 @@ pub struct Reach<'a> {
     pub limits: &'a Limits,
 }
 
+/// A turn, and how the Bot reacted to its messages so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reacted {
+    pub turn: Turn,
+    pub reactions: Option<Reactions>,
+}
+
+/// The reactions of the Bot to the messages of one turn, in the order in which it gave them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Reactions {
+    pub turn: TurnId,
+    pub to: BTreeMap<String, Vec<String>>,
+}
+
 impl Turn {
     /// The owner said or answered something, and this turn works on just that.
-    fn is_asked_by_owner(&self) -> bool {
+    pub(super) fn is_asked_by_owner(&self) -> bool {
         // The default answer of a question stays in the root of the turn that asked.
         let own_root = self.root == self.id;
         match self.source {
             Source::Owner { .. } | Source::Answer { .. } => {
                 own_root && self.authority == Authority::Owner
             }
-            Source::Event { .. } | Source::Action { .. } | Source::Bot { .. } => false,
+            Source::Event { .. }
+            | Source::Action { .. }
+            | Source::Bot { .. }
+            | Source::Forward { .. }
+            | Source::Reports { .. } => false,
         }
     }
 }
@@ -103,8 +160,13 @@ impl Asking<'_> {
             root,
             now,
             woken: 0,
+            forwards: 0,
+            reacted: 0,
             changed: Vec::new(),
             turns: Vec::new(),
+            reactions: Vec::new(),
+            routines: Vec::new(),
+            open_routines: None,
         };
         let mut refused = Vec::new();
         for deed in deeds {
@@ -115,19 +177,28 @@ impl Asking<'_> {
         }
         let threads = doing.changed.into_iter().map(Row::Thread);
         let turns = doing.turns.into_iter().map(Row::Turn);
-        (threads.chain(turns).collect(), refused)
+        let reactions = doing.reactions.into_iter().map(Row::Reactions);
+        let routines = doing.routines.into_iter().map(Row::Routine);
+        let open_routines = doing.open_routines.into_iter().map(Row::OpenRoutines);
+        let rows = threads.chain(turns).chain(reactions).chain(routines);
+        (rows.chain(open_routines).collect(), refused)
     }
 }
 
 /// The work of [`Asking::carry_out`]. A deed sees what those before it changed.
-struct Doing<'a> {
-    asking: &'a Asking<'a>,
+pub(super) struct Doing<'a> {
+    pub(super) asking: &'a Asking<'a>,
     root: &'a mut Root,
-    now: u64,
+    pub(super) now: u64,
     /// Threads that had no work before.
     woken: usize,
+    forwards: usize,
+    reacted: usize,
     changed: Vec<Thread>,
     turns: Vec<Turn>,
+    reactions: Vec<Reactions>,
+    pub(super) routines: Vec<Routine>,
+    pub(super) open_routines: Option<OpenRoutines>,
 }
 
 impl Doing<'_> {
@@ -135,15 +206,19 @@ impl Doing<'_> {
         let Asking {
             bot, turn, reach, ..
         } = self.asking;
-        if bot.takes_work().is_err() {
-            return Err(WhyNot::BotStopped);
+        if let Some(why) = self.asking.stopped(own) {
+            return Err(why);
+        }
+        // Only the owner gives work. This stands before every deed, so a new one is refused too.
+        if turn.authority == Authority::Outside {
+            return Err(WhyNot::FromOutside);
         }
         if !own.is_open() {
             return Err(WhyNot::ThreadClosed);
         }
         match (deed, own.is_main()) {
             (Deed::Continue { .. }, true) => return Err(WhyNot::MainThread),
-            (Deed::Continue { .. }, false) | (_, true) => {}
+            (Deed::Continue { .. }, false) | (Deed::React { .. }, _) | (_, true) => {}
             (_, false) => return Err(WhyNot::OnlyMain),
         }
         let changed = match deed {
@@ -188,6 +263,50 @@ impl Doing<'_> {
                 self.root.messages += 1;
                 target
             }
+            Deed::Forward {
+                thread,
+                turn: new,
+                message,
+                note,
+            } => {
+                self.forwards += 1;
+                if self.forwards > FORWARDS_PER_TURN {
+                    return Err(WhyNot::LimitReached);
+                }
+                let quote = turn.quote(message).ok_or(WhyNot::NoMessage)?;
+                let mut target = self.target(thread)?;
+                // Saying it twice in one result is a slip and not a second request.
+                let said = |turn: &Turn| {
+                    turn.thread == *thread
+                        && matches!(&turn.source, Source::Forward { quote: it, .. } if *it == quote)
+                };
+                if self.turns.iter().any(said) {
+                    return Ok(());
+                }
+                self.affordable(true)?;
+                let note = note.clone();
+                let new = New {
+                    id: new.clone(),
+                    root: self.root.id().clone(),
+                    lane: Lane::Background,
+                    authority: quote.authority,
+                    source: Source::Forward { quote, note },
+                    joins_until: None,
+                };
+                self.give(&mut target, new)?;
+                target
+            }
+            Deed::React {
+                turn: of,
+                message,
+                emoji,
+            } => {
+                self.reacted += 1;
+                if self.reacted > REACTIONS_PER_TURN {
+                    return Err(WhyNot::LimitReached);
+                }
+                return self.react(own.id(), of, message, emoji);
+            }
             Deed::Continue { turn: new, request } => {
                 // One turn has one next step.
                 if self.turns.iter().any(|turn| turn.thread == *own.id()) {
@@ -217,9 +336,46 @@ impl Doing<'_> {
                 target.retarget(provider.clone(), reason.clone());
                 target
             }
+            Deed::Plan {
+                thread,
+                schedule,
+                prompt,
+            } => self.plan(thread, schedule, prompt)?,
+            Deed::EditRoutine { thread, edit } => return self.edit_routine(thread, edit),
         };
         self.changed.retain(|thread| thread.id() != changed.id());
         self.changed.push(changed);
+        Ok(())
+    }
+
+    fn react(
+        &mut self,
+        own: &ThreadId,
+        of: &TurnId,
+        message: &str,
+        emoji: &str,
+    ) -> Result<(), WhyNot> {
+        let heard = self.asking.reach.reacted;
+        let heard = heard.iter().find(|heard| heard.turn.id == *of);
+        let heard = heard
+            .filter(|heard| heard.turn.thread == *own && heard.turn.quote(message).is_some())
+            .ok_or(WhyNot::NoMessage)?;
+        let done = self.reactions.iter().find(|row| row.turn == *of);
+        let stored = heard.reactions.as_ref().filter(|row| row.turn == *of);
+        let mut row = done.or(stored).cloned().unwrap_or(Reactions {
+            turn: of.clone(),
+            to: BTreeMap::new(),
+        });
+        let given = row.to.entry(message.to_owned()).or_default();
+        if given.iter().any(|it| it == emoji) {
+            return Ok(());
+        }
+        if given.len() >= REACTIONS_PER_MESSAGE {
+            return Err(WhyNot::LimitReached);
+        }
+        given.push(emoji.to_owned());
+        self.reactions.retain(|row| row.turn != *of);
+        self.reactions.push(row);
         Ok(())
     }
 
@@ -231,7 +387,7 @@ impl Doing<'_> {
         }
     }
 
-    fn affordable(&self, below_limit: bool) -> Result<(), WhyNot> {
+    pub(super) fn affordable(&self, below_limit: bool) -> Result<(), WhyNot> {
         if !below_limit {
             Err(WhyNot::LimitReached)
         } else if self.root.exhausted(self.asking.reach.limits, self.now) {

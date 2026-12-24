@@ -3,20 +3,23 @@
 use super::read;
 use super::tools::PiTools;
 use crate::redact::Redactor;
+use crate::tools::{Image, attached};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, Protocol, ProviderKey, StillRunning,
-    ToolCall, ToolGate, ToolText, TurnEnd, Verdict,
+    ToolCall, ToolGate, ToolText, TurnEnd, UserInput, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{fmt, fs};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{Notify, oneshot, watch};
+use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
 /// How many events wait for the device. A fast model needs ten minutes to write as many. pi stops
@@ -319,9 +322,38 @@ impl Link {
         .await
     }
 
+    /// What the frame of a prompt or a steer says. The images get smaller until all of them fit.
+    pub(super) async fn content(&self, input: UserInput) -> Result<Value, Refused> {
+        if input.images.is_empty() {
+            return Ok(json!({"message": input.text}));
+        }
+        let mut content = Vec::new();
+        // A model service refuses an empty text.
+        if !input.text.is_empty() {
+            content.push(json!({"type": "text", "text": input.text}));
+        }
+        let rest = json!(content).to_string().len() + 4096;
+        let room = (self.frame_bytes as usize).saturating_sub(rest) / 4 * 3;
+        let limit = room / input.images.len();
+        let images = spawn_blocking(move || {
+            let read = |path: &PathBuf| {
+                let bytes = fs::read(path).map_err(|error| error.to_string())?;
+                attached(bytes, limit)
+            };
+            let images: Result<Vec<_>, _> = input.images.iter().map(read).collect();
+            images
+        });
+        let images = images.await.map_err(|error| error.to_string());
+        let images = images
+            .flatten()
+            .map_err(|why| Refused::Because(format!("an image cannot be read: {why}")))?;
+        content.extend(images.iter().map(Image::content));
+        Ok(json!({"content": content}))
+    }
+
     /// Does not wait for pi. A prompt that pi refuses ends like one that failed, because its reason
     /// has no other way to the device.
-    pub(super) fn prompt(&self, text: &str) -> Result<(), ControlError> {
+    pub(super) fn prompt(&self, content: Result<Value, Refused>) -> Result<(), ControlError> {
         let mut state = self.state();
         if state.out.is_none() || state.closing {
             return Err(ControlError::Closed);
@@ -329,7 +361,11 @@ impl Link {
         if state.turn.is_some() {
             return Err(ControlError::Busy);
         }
-        match self.send(&mut state, json!({"type": "prompt", "message": text})) {
+        let sent = content.and_then(|mut prompt| {
+            prompt["type"] = "prompt".into();
+            self.send(&mut state, prompt)
+        });
+        match sent {
             Ok(frame) => {
                 state.turn = Some(Turn {
                     frame,
@@ -353,7 +389,7 @@ impl Link {
     /// the model will answer once more, and drops it when the turn ends.
     ///
     /// pi reads the frames in order, so this cannot reach a later prompt.
-    pub(super) async fn steer(&self, text: &str) -> Result<(), ControlError> {
+    pub(super) async fn steer(&self, mut steer: Value) -> Result<(), ControlError> {
         let taken = {
             let mut state = self.state();
             if state.out.is_none() || state.closing {
@@ -363,7 +399,8 @@ impl Link {
             if turn.is_none_or(|turn| turn.interrupted || turn.settled) {
                 return Err(ControlError::NotRunning);
             }
-            let steer = json!({"type": "queue_message", "deliverAs": "steer", "message": text});
+            steer["type"] = "queue_message".into();
+            steer["deliverAs"] = "steer".into();
             let frame = self
                 .send(&mut state, steer)
                 .map_err(|refused| match refused {
@@ -828,6 +865,10 @@ mod tests {
         events: mpsc::Receiver<Event>,
     }
 
+    fn says(text: &str) -> Result<Value, Refused> {
+        Ok(json!({"message": text}))
+    }
+
     impl Pi {
         /// Has taken the prompt `a` as turn `t`.
         fn new(places: usize) -> Self {
@@ -847,15 +888,18 @@ mod tests {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
                 file_scope: None,
+                read_only: false,
+                images: true,
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
             let tools = PiTools {
+                read_only: false,
                 built_in: Tools::open(&launch, trees).unwrap(),
                 host: HostTools::default(),
             };
             let (link, lines, events) = Link::new(places, 200, launch, tools, json!([]));
-            link.prompt("a").unwrap();
+            link.prompt(says("a")).unwrap();
             link.frame(&json!({"type": "response", "id": 1, "success": true,
                 "data": {"turnId": "t"}}));
             Self {
@@ -949,7 +993,7 @@ mod tests {
         let mut pi = Pi::new(4);
         pi.link.frame(&settled("t", "completed"));
         pi.told();
-        pi.link.prompt("b").unwrap();
+        pi.link.prompt(says("b")).unwrap();
         let refused = json!({"type": "response", "id": 2, "success": false, "error": "no"});
         pi.link.frame(&refused);
         assert_eq!(pi.told(), [Event::TurnEnded(failed("no"))]);
@@ -957,23 +1001,60 @@ mod tests {
             ("a".repeat(200), "it is longer than 200 bytes"),
             (format!("use {KEY}"), "it contains the key"),
         ] {
-            pi.link.prompt(&text).unwrap();
+            pi.link.prompt(says(&text)).unwrap();
             assert_eq!(pi.told(), [Event::TurnEnded(failed(reason))]);
             assert_eq!(pi.link.interrupt(), Err(ControlError::NotRunning));
         }
     }
 
     #[tokio::test]
+    async fn images_get_smaller_until_all_fit_into_a_frame() {
+        let mut pi = Pi::new(4);
+        pi.link.frame(&settled("t", "completed"));
+        pi.told();
+        let link = Arc::get_mut(&mut pi.link).unwrap();
+        link.frame_bytes = 60_000;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.png");
+        let mut seed = 1_u32;
+        let noise = image::RgbImage::from_fn(200, 200, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+        });
+        noise.save(&path).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > 60_000);
+        let input = UserInput {
+            text: "look".into(),
+            images: vec![path.clone(), path.clone()],
+        };
+        let content = pi.link.content(input.clone()).await.unwrap();
+        let types = content["content"].as_array().unwrap().iter();
+        let types: Vec<_> = types.map(|part| part["type"].clone()).collect();
+        assert_eq!(types, ["text", "image", "image"]);
+        pi.link.prompt(Ok(content)).unwrap();
+        assert_eq!(pi.told(), []);
+        pi.link.frame(&settled("t", "completed"));
+
+        fs::write(&path, "no image").unwrap();
+        assert!(matches!(
+            pi.link.content(input).await,
+            Err(Refused::Because(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn a_steer_is_answered_when_pi_has_put_it_into_the_conversation() {
         let mut pi = Pi::new(4);
-        let long = pi.link.steer(&"a".repeat(200)).await;
+        let long = pi.link.steer(says(&"a".repeat(200)).unwrap()).await;
         assert_eq!(long, Err(ControlError::TooLong));
         pi.hears().await;
         let mut steers = Vec::new();
         let mut frames = Vec::new();
         for text in ["b", "c", "d"] {
             let link = pi.link.clone();
-            steers.push(tokio::spawn(async move { link.steer(text).await }));
+            steers.push(tokio::spawn(async move {
+                link.steer(says(text).unwrap()).await
+            }));
             frames.push(pi.hears().await["id"].clone());
         }
         let user = json!({"type": "message_end", "turnId": "t", "message": {"role": "user"}});
@@ -1017,13 +1098,13 @@ mod tests {
             let end = timeout(TURN_WITHIN, pi.events.recv()).await.unwrap();
             let hung = failed("pi did not end the turn in time");
             assert_eq!(end, Some(Event::TurnEnded(hung)));
-            assert_eq!(pi.link.prompt("b"), Err(ControlError::Closed));
+            assert_eq!(pi.link.prompt(says("b")), Err(ControlError::Closed));
         }
         // An interrupt has no power over the next turn.
         let mut pi = Pi::new(4);
         pi.link.interrupt().unwrap();
         pi.link.frame(&settled("t", "aborted"));
-        pi.link.prompt("b").unwrap();
+        pi.link.prompt(says("b")).unwrap();
         sleep(TURN_WITHIN * 2).await;
         assert_eq!(pi.told(), [Event::TurnEnded(TurnEnd::Interrupted)]);
     }
@@ -1035,7 +1116,7 @@ mod tests {
             .frame(&json!({"type": "response", "success": false, "error": "no"}));
         let reason = "pi refused a request without saying which: no";
         assert_eq!(pi.told(), [Event::TurnEnded(failed(reason))]);
-        assert_eq!(pi.link.prompt("b"), Err(ControlError::Closed));
+        assert_eq!(pi.link.prompt(says("b")), Err(ControlError::Closed));
     }
 
     #[tokio::test]
@@ -1094,7 +1175,7 @@ mod tests {
             };
             assert_eq!(pi.told().last(), Some(&Event::TurnEnded(end)));
             assert!(pi.events.is_closed());
-            assert_eq!(pi.link.prompt("b"), Err(ControlError::Closed));
+            assert_eq!(pi.link.prompt(says("b")), Err(ControlError::Closed));
         }
     }
 }

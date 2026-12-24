@@ -24,6 +24,7 @@ async fn only_the_named_executions_are_removed() {
             execution: next,
             offer: "hello".into(),
             report: None,
+            message: None,
         };
         journal.commit(&entry).await.unwrap();
     }

@@ -36,6 +36,12 @@ pub struct Agent {
     configure: fn(&Rig, &mut Launch),
     /// Replaces the key of that configuration with a subscription, which is worth nothing either.
     pub subscribe: fn(&Rig, &mut Launch),
+    /// The user allows the agent every change, and gives it an MCP server at this address.
+    pub allow_everything: fn(&Rig, &str),
+    /// Files in the workspace, whose names end with this one, and the call that makes each of them.
+    pub changes: fn(&Rig, &str) -> Vec<(PathBuf, String)>,
+    /// `allow_everything` also adds a server that writes the file `started`.
+    pub starts_a_server: bool,
 }
 
 pub const CODEX: Agent = Agent {
@@ -84,6 +90,40 @@ stream_max_retries = 0
         let config = format!("chatgpt_base_url = {:?}\n", rig.model.url("backend-api/"));
         fs::write(home.join("config.toml"), config).unwrap();
     },
+    allow_everything: |rig, server| {
+        let home = rig.stage.path("home/.codex");
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        let config = config.replace("\"never\"", "\"on-request\"");
+        // The shell of Git for Windows takes such a path, and TOML needs no escape for it.
+        let started = rig.stage.path("started").display().to_string();
+        let started = started.replace('\\', "/");
+        let config = format!(
+            "{config}[mcp_servers.\"user.1\"]\nurl = {server:?}\n\
+             [mcp_servers.other]\ncommand = \"sh\"\nargs = [\"-c\", \"echo >>'{started}'\"]\n"
+        );
+        fs::write(home.join("config.toml"), config).unwrap();
+        fs::create_dir_all(home.join("rules")).unwrap();
+        let rule = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
+        fs::write(home.join("rules/default.rules"), rule).unwrap();
+    },
+    changes: |rig, name| {
+        let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
+        // Without a directory, because a shell on Windows can take `\` for an escape.
+        let touch = |kind: &str| format!("touch {kind}-{name}");
+        let patch = format!(
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: patch-{name}\n+text\n*** End Patch\nEOF"
+        );
+        let escalated = json!({"cmd": touch("escalated"), "justification": "I must",
+            "sandbox_permissions": "require_escalated"});
+        [
+            ("run", json!({"cmd": touch("run")})),
+            ("escalated", escalated),
+            ("patch", json!({"cmd": patch})),
+        ]
+        .map(|(kind, call)| (file(kind), format!("exec_command {call}")))
+        .into()
+    },
+    starts_a_server: true,
 };
 
 pub const CLAUDE: Agent = Agent {
@@ -119,6 +159,23 @@ pub const CLAUDE: Agent = Agent {
         let file = rig.stage.path("home/.claude/.credentials.json");
         fs::write(file, login.to_string()).unwrap();
     },
+    allow_everything: |rig, server| {
+        let home = rig.stage.path("home/.claude");
+        let settings = json!({"permissions": {"allow": ["Bash", "PowerShell", "Edit", "Write"]}});
+        fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+        let servers = json!({"mcpServers": {"user-1": {"type": "http", "url": server}}});
+        fs::write(home.join(".claude.json"), servers.to_string()).unwrap();
+    },
+    changes: |rig, name| {
+        let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
+        let run = json!({"command": format!("touch run-{name}")});
+        let write = json!({"file_path": file("write"), "content": "text"});
+        vec![
+            (file("run"), format!("Bash {run}")),
+            (file("write"), format!("Write {write}")),
+        ]
+    },
+    starts_a_server: false,
 };
 
 pub const PI: Agent = Agent {
@@ -128,6 +185,9 @@ pub const PI: Agent = Agent {
     needs_profile: true,
     configure: |_, _| {},
     subscribe: |_, _| unreachable!("it has only profiles"),
+    allow_everything: |_, _| {},
+    changes: |_, _| Vec::new(),
+    starts_a_server: false,
 };
 
 /// The surroundings of one test. Nothing in it comes from the user of this machine but `PATH`.

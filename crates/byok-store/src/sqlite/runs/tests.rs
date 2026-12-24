@@ -2,15 +2,21 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use super::SqliteStore;
-use crate::runs::{RunError, RunStore, execute, report, submit};
+use crate::runs::{RunError, RunStore, execute, forget, report, submit};
 use crate::testing::{self, Meter, Work, dump};
 use crate::{Applied, AttemptStore};
 use byok_kernel::attempt::{self, Report};
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Command, Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, Lane, RunId, TenantId};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
+use tokio::task::JoinSet;
+
+const FILE: &str = "byok.sqlite";
 
 fn tenant() -> TenantId {
     TenantId::new("tenant-1").unwrap()
@@ -38,6 +44,7 @@ enum Step {
     Submit(String),
     Execute(String, Command),
     Report(String, attempt::Command),
+    Forget(String),
 }
 
 fn request(id: &str) -> Submission {
@@ -63,6 +70,17 @@ async fn take(store: &SqliteStore, step: Step, now: u64) -> Result<Applied, RunE
         }
         Step::Report(id, command) => {
             report(store, &tenant, &AttemptId::new(id).unwrap(), command, now).await
+        }
+        Step::Forget(id) => {
+            let id = RunId::new(id).unwrap();
+            let had = store.request(&tenant, &id).await?;
+            forget(store, &tenant, &id, Keep::DEFAULT, now).await?;
+            let is_gone = store.request(&tenant, &id).await? != had;
+            Ok(if is_gone {
+                Applied::Committed
+            } else {
+                Applied::Replayed
+            })
         }
     }
 }
@@ -119,6 +137,9 @@ fn completed() -> Report {
 fn readers() -> InstallationId {
     InstallationId::new("installation-2").unwrap()
 }
+
+/// Everything of a [`past`] ended before the period that is over at this time.
+const WEEK: u64 = 8 * 24 * 60 * 60 * 1000;
 
 /// How much the store has seen.
 #[derive(Clone, Copy)]
@@ -181,7 +202,7 @@ async fn past(path: &Path, before: Past) {
 /// Every command once, on an Agent with this past.
 async fn costs(before: Past) -> Vec<(String, Work)> {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("byok.sqlite");
+    let path = dir.path().join(FILE);
     past(&path, before).await;
     let meter = Meter::new(SqliteStore::open(&path).unwrap());
     let mut costs = Vec::new();
@@ -204,6 +225,8 @@ async fn costs(before: Past) -> Vec<(String, Work)> {
         (settle("queued-3.1", Report::Cancelled), 110),
         // The deadline of the runs that wait has passed.
         (wake("queued-4"), 2_000_000),
+        (Step::Forget("old-0".into()), WEEK),
+        (submission("old-0"), WEEK),
     ];
     for (step, now) in steps {
         let name = format!("{step:?}");
@@ -215,6 +238,9 @@ async fn costs(before: Past) -> Vec<(String, Work)> {
     let (work, due) = meter.measure(store.due(2_000_000, None, 2)).await;
     assert_eq!(due.unwrap().len(), 2);
     costs.push(("due".into(), work));
+    let (work, ended) = meter.measure(store.ended(WEEK, None, 2)).await;
+    assert_eq!(ended.unwrap().len(), 2);
+    costs.push(("ended".into(), work));
     let (work, next) = meter.measure(store.next_wake()).await;
     assert_eq!(next.unwrap(), Some(1_000_020));
     costs.push(("next_wake".into(), work));
@@ -273,7 +299,7 @@ async fn no_command_costs_more_after_ten_times_the_past() {
     }
 }
 
-/// Covers a retry, a successor, and a cancellation before and after a claim.
+/// Covers a retry, a successor, a cancellation before and after a claim, and a clean-up.
 fn story() -> Vec<(Step, u64)> {
     vec![
         (submission("a"), 0),
@@ -290,20 +316,50 @@ fn story() -> Vec<(Step, u64)> {
         (claim("c.1"), 140),
         (cancel("c"), 150),
         (settle("c.1", Report::Cancelled), 160),
+        (Step::Forget("a".into()), WEEK),
+        (Step::Forget("c".into()), WEEK),
     ]
 }
 
 async fn victim(path: &Path, point: usize) {
     let store = open(path);
+    testing::relax(&store);
     testing::stop_at_write(&store, point);
     for (step, now) in story() {
         take(&store, step, now).await.unwrap();
     }
 }
 
-#[tokio::test]
+/// Kills a process at one write and goes on after it. `None` when the process came to its end.
+async fn kill(test: &str, point: usize, states: &[Vec<String>]) -> Option<usize> {
+    let complete = states.last().unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    if !testing::kill_at_write(test, dir.path(), point) {
+        assert_eq!(&dump(&path), complete);
+        return None;
+    }
+    // Each step is there as a whole or not at all.
+    let left = dump(&path);
+    let reached = states.iter().position(|state| state == &left);
+    let reached = reached.unwrap_or_else(|| panic!("half a step at write {point}: {left:#?}"));
+    // Nobody knows which answers were lost, so everything is said again.
+    let store = SqliteStore::open(&path).unwrap();
+    testing::relax(&store);
+    for (step, now) in story() {
+        match take(&store, step, now).await {
+            Ok(_) | Err(RunError::Refused(_)) => {}
+            Err(error) => panic!("write {point}: {error}"),
+        }
+    }
+    assert_eq!(&dump(&path), complete, "after a kill at write {point}");
+    Some(reached)
+}
+
+/// It stops at each statement and not only at each commit, so it also shows that half a
+/// transaction is undone. The tests of the crates above rely on that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
-    const FILE: &str = "byok.sqlite";
     if let Some(point) = testing::point() {
         return victim(Path::new(FILE), point).await;
     }
@@ -317,35 +373,32 @@ async fn a_kill_at_any_write_loses_no_run_and_repeats_no_attempt() {
         assert_eq!(take(&store, step, now).await.unwrap(), Applied::Committed);
         states.push(dump(&path));
     }
-    let complete = states.last().unwrap();
 
     let module = module_path!().split_once("::").unwrap().1;
     let this = format!("{module}::a_kill_at_any_write_loses_no_run_and_repeats_no_attempt");
-    let mut reached = vec![0; states.len()];
-    for point in 0.. {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(FILE);
-        let killed = testing::kill_at_write(&this, dir.path(), point);
-        if !killed {
-            assert_eq!(&dump(&path), complete);
-            break;
-        }
-
-        // Each step is there as a whole or not at all.
-        let left = dump(&path);
-        let step = states.iter().position(|state| state == &left);
-        reached[step.unwrap_or_else(|| panic!("half a step at write {point}: {left:#?}"))] += 1;
-        // Nobody knows which answers were lost, so everything is said again.
-        let store = SqliteStore::open(&path).unwrap();
-        for (step, now) in story() {
-            match take(&store, step, now).await {
-                Ok(_) | Err(RunError::Refused(_)) => {}
-                Err(error) => panic!("write {point}: {error}"),
+    let shared = Arc::new((this, states, AtomicUsize::new(0)));
+    let mut killers = JoinSet::new();
+    for _ in 0..8 {
+        let shared = shared.clone();
+        killers.spawn(async move {
+            let (this, states, next) = &*shared;
+            let mut reached = vec![0; states.len()];
+            while let Some(state) = kill(this, next.fetch_add(1, Ordering::Relaxed), states).await {
+                reached[state] += 1;
             }
+            reached
+        });
+    }
+    let mut reached = vec![0; shared.1.len()];
+    for part in killers.join_all().await {
+        for (sum, count) in reached.iter_mut().zip(part) {
+            *sum += count;
         }
-        assert_eq!(&dump(&path), complete, "after a kill at write {point}");
     }
     let mut out = std::io::stderr();
     writeln!(out, "kills that left each state: {reached:?}").unwrap();
-    assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
+    // More than the two around its commit.
+    let inside = reached[..reached.len() - 1].iter();
+    assert!(inside.copied().all(|count| count > 2), "{reached:?}");
+    assert!(reached.last() > Some(&0), "{reached:?}");
 }

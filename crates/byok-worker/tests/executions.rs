@@ -7,20 +7,19 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer,
-    Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
+    Declined, Executions, MOST_OUTPUT_BYTES, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE,
+    Refusal, Steer, Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Runner, decide,
+    Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, TurnEnd,
+    Runtime, Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
 };
 use byok_store::{Entry, Journal, SqliteJournal};
 use byok_wire::v9::lifecycle::DeclineCode;
@@ -28,11 +27,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
+
+/// In the place of the moments at which the turns began.
+static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn attempt() -> AttemptId {
     AttemptId::new("attempt-1").unwrap()
@@ -59,6 +61,7 @@ fn steer(text: &str) -> Steer {
         message: format!("message {text}"),
         sealed: false,
         text: text.into(),
+        images: None,
     }
 }
 
@@ -79,6 +82,8 @@ struct Plan {
     refusal: Option<ControlError>,
     /// The session opens only when its execution has its report.
     slow_start: bool,
+    /// Admission waits for a permit of [`Script::opens`].
+    slow_admission: bool,
     /// Admission finds that the sealed input does not open.
     unopenable: Option<OpenFault>,
     /// Admission declines with a code.
@@ -166,6 +171,10 @@ impl fmt::Debug for Seams {
 impl Workspaces for Seams {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         self.0.enter("admit");
+        if self.0.plan.slow_admission {
+            self.0.note("admitting");
+            self.0.opens.acquire().await.unwrap().forget();
+        }
         if let Some(fault) = self.0.plan.unopenable {
             return Err(Declined::Unopenable(fault));
         }
@@ -178,6 +187,7 @@ impl Workspaces for Seams {
             }));
         }
         Ok(Work {
+            images: None,
             runtime: Arc::new(self.clone()),
             launch: Launch {
                 cwd: PathBuf::new(),
@@ -195,10 +205,15 @@ impl Workspaces for Seams {
                 mcp_servers: Vec::new(),
                 tool_gate: None,
                 file_scope: None,
+                read_only: false,
+                images: false,
             },
             prompt: prompt.into(),
             host_approves: false,
             time_limit: self.0.plan.time_limit,
+            result: None,
+            tools: None,
+            message: None,
         })
     }
 
@@ -243,12 +258,12 @@ impl Control for Seams {
         SessionRef("scripted".into())
     }
 
-    async fn prompt(&self, _text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, _input: UserInput) -> Result<(), ControlError> {
         self.0.enter("prompt");
         Ok(())
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
+    async fn steer(&self, UserInput { text, .. }: UserInput) -> Result<(), ControlError> {
         self.0.enter("steer");
         self.0.note(format!("steer {text}"));
         if let Some(refusal) = &self.0.plan.refusal {
@@ -278,12 +293,19 @@ impl Outbox for Seams {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         self.0.enter("encode");
         if !execution.offer().seals_output {
             return Ok(match refusal.and_then(|refusal| refusal.code.as_ref()) {
                 Some(code) => code.as_str().into(),
-                None => format!("{turn:?}"),
+                None => {
+                    let turn = turn.cloned().map(|turn| Turn {
+                        began: *BEGAN,
+                        ..turn
+                    });
+                    format!("{turn:?}")
+                }
             });
         }
         let tries = self.0.count("encode");
@@ -308,6 +330,17 @@ impl Outbox for Seams {
         unreachable!("no agent here asks")
     }
 
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
         if let Some(call) = &mut *self.0.unacknowledged.lock().unwrap() {
             assert!(!poll(call), "acknowledged before {outgoing:?}");
@@ -321,7 +354,7 @@ impl Outbox for Seams {
                 Report::Cancelled => "cancelled",
                 Report::Interrupted => "interrupted",
                 Report::Failed { .. } => "failed",
-                Report::Completed { .. } => "completed",
+                Report::Completed => "completed",
                 Report::Declined { .. } => "declined",
             });
         }
@@ -354,6 +387,7 @@ impl Device {
                 execution,
                 offer: String::new(),
                 report: None,
+                message: None,
             };
             journal.commit(&entry).await.unwrap();
         }
@@ -406,9 +440,7 @@ impl Device {
 
     async fn next_with_report(&mut self) -> (Message, Option<String>) {
         match self.sent().await {
-            Outgoing::Execution {
-                message, report, ..
-            } => (message, report),
+            Outgoing::Execution { message, bytes, .. } => (message, bytes),
             outgoing @ (Outgoing::Event(_)
             | Outgoing::TellHost { .. }
             | Outgoing::RefuseSteer { .. }) => panic!("{outgoing:?}"),
@@ -492,7 +524,7 @@ async fn steers_reach_the_runtime_one_by_one_in_order_and_hold_up_no_cancellatio
         assert_eq!(script.log(), ["steer 1"]);
         script.answers.add_permits(2);
         script.until("steer 3").await;
-        executions.cancel(&attempt).await
+        executions.cancel(&attempt, None).await
     };
     let answers = tokio::join!(
         executions.steer(&attempt, steer("1")),
@@ -521,7 +553,7 @@ async fn a_message_takes_effect_with_its_first_poll() {
     device.script.answers.add_permits(1);
     assert!(!poll(&mut Box::pin(executions.steer(&attempt, steer("1")))));
     device.script.until("steer 1").await;
-    assert!(!poll(&mut Box::pin(executions.cancel(&attempt))));
+    assert!(!poll(&mut Box::pin(executions.cancel(&attempt, None))));
     device.script.until("released").await;
 }
 
@@ -569,7 +601,7 @@ async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
     };
     let mut device = Device::open(None, plan).await;
     device.claim().await;
-    device.executions.cancel(&attempt()).await.unwrap();
+    device.executions.cancel(&attempt(), None).await.unwrap();
     device.script.opens.add_permits(1);
     device.script.until("released").await;
     assert_eq!(device.script.log(), ["proven", "cancelled", "released"]);
@@ -580,27 +612,34 @@ async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
 
 #[tokio::test(start_paused = true)]
 async fn a_report_holds_the_session_and_what_its_turn_used() {
-    let turn = |text: &str, usage, failure| {
+    let turn = |text: &str, usages: Vec<Usage>, failure| {
         let turn = Turn {
             session: SessionRef("scripted".into()),
             text: text.into(),
             reply: text.into(),
-            usage,
+            last_usage: usages.last().copied(),
+            usages,
+            more_usages: false,
+            usage_per_request: false,
+            began: *BEGAN,
             failure,
+            memory_change: None,
+            document: None,
         };
         Some(format!("{:?}", Some(turn)))
     };
     let mut device = Device::open(None, Plan::default()).await;
     device.run().await;
     device.complete().await;
-    let usage = Usage {
-        input_tokens: Some(7),
-        output_tokens: Some(2),
-        cache_read_tokens: Some(4),
-        cache_write_tokens: None,
+    let usage = |input_tokens, cache_write_tokens| Usage {
+        input_tokens: Some(input_tokens),
+        output_tokens: Some(1),
+        cache_read_tokens: Some(2),
+        cache_write_tokens,
     };
+    let usages = vec![usage(3, None), usage(4, Some(1))];
     let (_, report) = device.next_with_report().await;
-    assert_eq!(report, turn("all done", Some(usage), None));
+    assert_eq!(report, turn("all done", usages, None));
 
     let mut device = Device::open(None, Plan::default()).await;
     device.run().await;
@@ -615,14 +654,17 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
     device.script.event(end).await;
     assert_eq!(
         device.next_with_report().await.1,
-        turn("", None, Some(quota()))
+        turn("", Vec::new(), Some(quota()))
     );
 
     // A turn that is cut off, and an execution without a session.
     let mut device = Device::open(None, Plan::default()).await;
     device.run().await;
-    device.executions.cancel(&attempt()).await.unwrap();
-    assert_eq!(device.next_with_report().await.1, turn("", None, None));
+    device.executions.cancel(&attempt(), None).await.unwrap();
+    assert_eq!(
+        device.next_with_report().await.1,
+        turn("", Vec::new(), None)
+    );
     let mut device = Device::open(Some(running()), Plan::default()).await;
     assert_eq!(device.next_with_report().await.1, Some("None".into()));
 }
@@ -675,6 +717,36 @@ async fn an_execution_fails_at_its_time_limit() {
     };
     let expected = Report::Failed {
         reason: "resource limit exceeded: maxDurationMs of 3000".into(),
+        retryable: false,
+    };
+    assert_eq!(report, &expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_execution_fails_at_its_output_limit() {
+    let mut device = Device::open(None, Plan::default()).await;
+    device.run().await;
+    let part = MOST_OUTPUT_BYTES / 8;
+    // A tool may read much more than the Host sees of it.
+    for _ in 0..10 {
+        let output = Some(ToolText::Whole("a".repeat(part)));
+        let ended = Event::ToolEnded {
+            call: "1".into(),
+            failed: false,
+            output,
+        };
+        device.script.event(ended).await;
+    }
+    for _ in 0..8 {
+        let delta = "a".repeat(part);
+        device.script.event(Event::Text { delta }).await;
+    }
+    let message = device.next().await;
+    let Message::Settle { report, .. } = &message else {
+        panic!("{message:?}")
+    };
+    let expected = Report::Failed {
+        reason: "resource limit exceeded: maxTaskOutputBytes of 67108864".into(),
         retryable: false,
     };
     assert_eq!(report, &expected);
@@ -787,7 +859,7 @@ async fn a_worker_that_does_not_close_keeps_its_workspace() {
     };
     let mut device = Device::open(None, plan).await;
     device.run().await;
-    device.executions.cancel(&attempt()).await.unwrap();
+    device.executions.cancel(&attempt(), None).await.unwrap();
     device.script.until("released").await;
     let unproven = ["unproven"; 3];
     let ended = ["proven", "cancelled", "released"];
@@ -806,6 +878,32 @@ async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
     sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_waits_for_an_admission_and_takes_nothing_new() {
+    let mut device = Device::open(
+        None,
+        Plan {
+            slow_admission: true,
+            ..Plan::default()
+        },
+    )
+    .await;
+    device
+        .executions
+        .offer(offer(), "work".into())
+        .await
+        .unwrap();
+    device.script.until("admitting").await;
+    let executions = device.executions.clone();
+    let mut stop = Box::pin(executions.stop());
+    let early = timeout(Duration::from_millis(50), &mut stop).await;
+    assert!(early.is_err(), "the admission goes on");
+    device.script.opens.add_permits(1);
+    timeout(Duration::from_secs(60), stop).await.unwrap();
+    // The offer stays for the next start.
+    assert!(device.outgoing.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -829,13 +927,13 @@ async fn a_panic_is_reported_and_releases_nothing() {
         }
         if matches!(call, "encode" | "close") {
             assert_eq!(device.next().await, Message::Start);
-            let cancelled = device.executions.cancel(&attempt()).await;
+            let cancelled = device.executions.cancel(&attempt(), None).await;
             assert_eq!(cancelled.is_ok(), call == "close");
         }
         let why = stuck(&mut device.restart).await;
         assert_eq!(why, Stuck::Panicked, "{call}");
         if call == "start" {
-            device.executions.cancel(&attempt()).await.unwrap();
+            device.executions.cancel(&attempt(), None).await.unwrap();
         }
         sleep(Duration::from_secs(10)).await;
         assert_eq!(device.script.log(), Vec::<String>::new(), "{call}");

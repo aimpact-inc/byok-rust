@@ -37,11 +37,18 @@ pub struct Descriptor {
     pub instructions: bool,
     /// The runtime keeps its file tools inside [`Launch::file_scope`].
     pub file_scope: bool,
+    /// The runtime can keep its agent from every change, see [`Launch::read_only`]. Such an agent may
+    /// be unable to read files too: Codex loses its shell, and has nothing else that reads.
+    pub read_only: bool,
     /// The runtime takes its model service from [`Launch::provider`] and not from a configuration of
     /// its own, so every launch has to name one.
     pub provider: bool,
+    /// The runtime sends an [`Event::Usage`] for each request to its model, and not one for the turn.
+    pub usage_per_request: bool,
     /// The runtime can tell whether it uses a subscription of its user, see [`Launch::subscription`].
     pub subscription: bool,
+    /// The runtime takes the images of a [`UserInput`], see [`Launch::images`].
+    pub images: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -80,6 +87,15 @@ pub struct Launch {
     /// not hold for commands, so it is refused without a `tool_gate`. `cwd` only belongs to it if it
     /// is named.
     pub file_scope: Option<Vec<FileRoot>>,
+    /// The agent only reads and coordinates. It cannot change a file or run a command that does, and it
+    /// gets no MCP server of its user, because nobody here knows what those do. It can call every tool
+    /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
+    /// not look. A launch that resumes a session names the same value.
+    pub read_only: bool,
+    /// The model sees images, so a [`UserInput`] may have some. A launch that resumes a session names
+    /// the same value, whether or not it brings an image, because it can change how earlier images are
+    /// sent.
+    pub images: bool,
 }
 
 /// A directory that a task may use, with everything below it.
@@ -138,6 +154,31 @@ pub enum Protocol {
 /// The native session of a runtime. It never leaves the device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRef(pub String);
+
+/// What a user says to the agent at one time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInput {
+    pub text: String,
+    /// Absolute paths of PNG, JPEG, GIF or WebP files, each with the extension of its type. They stay
+    /// until the session is closed, because an agent can read one after it has taken the input.
+    #[serde(with = "pipe::paths")]
+    pub images: Vec<PathBuf>,
+}
+
+impl From<String> for UserInput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for UserInput {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
 
 /// A loopback MCP server. The URL holds the capability, so it is redacted in logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,12 +286,14 @@ pub enum Event {
     /// What the requests to the model used since the last event of this kind. `None` is a number that
     /// the agent does not know, which is not the same as zero.
     Usage {
-        /// Everything that the model read, with the parts that a cache gave or took.
+        /// What the model read, as wire v9 counts it for this runtime: Claude Code leaves out the parts
+        /// that a cache gave or took, and Codex and pi have them in it. A product adds them up by the
+        /// runtime, so every driver brings its numbers into that form.
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
-        /// The part of the input that came from the cache of the service.
+        /// What came from the cache of the service.
         cache_read_tokens: Option<u64>,
-        /// The part of the input that the service put into its cache.
+        /// What the service put into its cache.
         cache_write_tokens: Option<u64>,
     },
     /// Sent exactly once for every accepted prompt.
@@ -359,7 +402,8 @@ pub enum ControlError {
     Busy,
     #[error("the session is closed")]
     Closed,
-    #[error("the runtime cannot steer")]
+    /// It cannot steer, or it cannot take this image.
+    #[error("the runtime does not support it")]
     Unsupported,
     #[error("the text is too long for the runtime")]
     TooLong,
@@ -402,10 +446,10 @@ pub trait Runtime: Send + Sync {
 #[async_trait]
 pub trait Control: fmt::Debug + Send + Sync {
     fn session_ref(&self) -> SessionRef;
-    async fn prompt(&self, text: String) -> Result<(), ControlError>;
-    /// `Ok` when the agent has the text for good, which can take until a running tool has ended.
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError>;
+    /// `Ok` when the agent has the input for good, which can take until a running tool has ended.
     /// [`ControlError::NotRunning`] also when the turn has ended without it.
-    async fn steer(&self, text: String) -> Result<(), ControlError>;
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError>;
     async fn interrupt(&self) -> Result<(), ControlError>;
     /// `Ok` proves that every process of the session has ended. The call can be repeated.
     async fn close(&self) -> Result<(), StillRunning>;
@@ -462,6 +506,7 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             "instructions",
         ),
         (launch.file_scope.is_some(), can.file_scope, "file_scope"),
+        (launch.read_only, can.read_only, "read_only"),
         (launch.provider.is_some(), can.provider, "provider"),
         (
             launch.model.is_some() && launch.provider.is_some(),
@@ -473,6 +518,7 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             can.subscription && launch.provider_key.is_none(),
             "subscription",
         ),
+        (launch.images, can.images, "images"),
     ] {
         if requested && !supported {
             return Err(OpenError::Unsupported(option.into()));

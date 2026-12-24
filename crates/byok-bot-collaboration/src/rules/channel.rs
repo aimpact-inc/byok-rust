@@ -1,0 +1,536 @@
+//! Talks over a channel: who is heard, what the owner is told, and one message on its way out.
+
+use super::{Ending, Proposal, Row, Thread, Turn};
+use crate::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+const MAX_ATTEMPTS: u32 = 3;
+const PAUSE_MS: u64 = 1_000;
+/// Nobody waits longer for the platform. The owner can send the message again.
+const MAX_PAUSE_MS: u64 = 60_000;
+
+/// Who sent a message, from authenticated data of the platform. A name or a text proves nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sender {
+    /// The adapter knows which person of the product this account belongs to.
+    Person(PersonId),
+    /// The platform shows what this Host sent.
+    Ourselves {
+        delivery: String,
+    },
+    OtherBot,
+    NotVerified,
+}
+
+/// Why a message starts nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unheard {
+    /// Nobody could verify who sent it.
+    NotVerified,
+    NotTheOwner,
+    /// Bots must not set each other off.
+    FromBot,
+    /// Nobody can say yet who may talk with a Bot in a group.
+    InGroup,
+}
+
+/// A message that came in, without its text: that stands in the turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Received {
+    /// The same platform message has the same key.
+    pub key: String,
+    pub thread: ThreadId,
+    pub channel: String,
+    /// The id of the message on the platform.
+    pub message: String,
+    pub at: u64,
+    pub became: Became,
+}
+
+/// The owner can see what became of every message of a person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "became", content = "turn", rename_all = "snake_case")]
+pub enum Became {
+    /// It has not reached its thread. The platform delivers it again.
+    Nothing,
+    /// The turn that answers it.
+    Turn(TurnId),
+    Unheard(Unheard),
+}
+
+/// The latest messages in one conversation that started nothing. They have a row of their own, so
+/// nobody else can change what the Host keeps of a message of the owner, or fill its store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strangers {
+    pub thread: ThreadId,
+    /// The oldest first.
+    messages: Vec<Received>,
+}
+
+impl Strangers {
+    pub const MAX: usize = 50;
+    pub const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+    pub fn none(thread: ThreadId) -> Self {
+        let messages = Vec::new();
+        Self { thread, messages }
+    }
+
+    /// With one more. One that comes again changes nothing.
+    pub fn with(&self, message: Received, now: u64) -> Self {
+        let mut next = self.recent(now);
+        if !next.messages.iter().any(|known| known.key == message.key) {
+            next.messages.push(message);
+        }
+        let more = next.messages.len().saturating_sub(Self::MAX);
+        next.messages.drain(..more);
+        next
+    }
+
+    /// Without those that are too old.
+    pub fn recent(&self, now: u64) -> Self {
+        let mut next = self.clone();
+        let is_recent = |message: &Received| message.at.saturating_add(Self::KEPT_MS) > now;
+        next.messages.retain(is_recent);
+        next
+    }
+
+    /// When the next one is too old.
+    pub fn forget_at(&self) -> Option<u64> {
+        let oldest = self.messages.iter().map(|message| message.at).min();
+        oldest.map(|at| at.saturating_add(Self::KEPT_MS))
+    }
+
+    pub fn messages(&self) -> &[Received] {
+        &self.messages
+    }
+}
+
+/// Only the owner of the Bot gives it work, and only in a conversation of the two.
+pub fn hear(sender: &Sender, is_in_group: bool, owner: &PersonId) -> Result<(), Unheard> {
+    match sender {
+        Sender::NotVerified => Err(Unheard::NotVerified),
+        _ if is_in_group => Err(Unheard::InGroup),
+        Sender::OtherBot | Sender::Ourselves { .. } => Err(Unheard::FromBot),
+        Sender::Person(by) if by == owner => Ok(()),
+        Sender::Person(_) => Err(Unheard::NotTheOwner),
+    }
+}
+
+/// By which way a message leaves. It names the row that says whether the way is still open.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "by", content = "id", rename_all = "snake_case")]
+pub enum Route {
+    /// As the answer to the message of the owner with this key.
+    Reply(String),
+    /// To the address that the owner allowed, by the id of the permission.
+    Push(String),
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reply(id) => write!(f, "reply/{id}"),
+            Self::Push(id) => write!(f, "push/{id}"),
+        }
+    }
+}
+
+/// The way of a new message, and why it is closed. `answer` says also whether the message of the
+/// owner can still be answered. When it cannot, and he allowed no others, the new one waits closed
+/// until he sends it again.
+pub fn way_out(
+    answer: Option<((Route, String), bool)>,
+    push: Option<(Route, String)>,
+) -> Option<((Route, String), Option<NoRoute>)> {
+    match (answer, push) {
+        (Some((way, true)), _) | (None, Some(way)) | (Some((_, false)), Some(way)) => {
+            Some((way, None))
+        }
+        (Some((way, false)), None) => Some((way, Some(NoRoute::TooLate))),
+        (None, None) => None,
+    }
+}
+
+/// What the owner reads. The product writes the words around it, and the link to the thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "content", rename_all = "snake_case")]
+pub enum Content {
+    Answer {
+        text: String,
+    },
+    Question {
+        question: QuestionId,
+        text: String,
+    },
+    Card {
+        card: CardId,
+        /// Words of the Bot. The card has the whole proposal.
+        summary: String,
+    },
+    /// Another thread than the main one waits for the owner. What it asks stands in the thread.
+    NeedsYou {
+        thread: ThreadId,
+        title: String,
+        why: Waits,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waits {
+    Question,
+    Card,
+}
+
+/// What a turn that ends has for the owner, each with a name. `text` is its answer, and `made` is
+/// what the decision that ends it wrote.
+pub fn contents(
+    thread: &Thread,
+    turn: &Turn,
+    text: Option<&str>,
+    made: &[Row],
+) -> Vec<(String, Content)> {
+    let has_succeeded = made.iter().any(|row| {
+        matches!(row, Row::TurnEnd(end)
+            if end.turn == turn.id && matches!(end.ending, Ending::Succeeded { .. }))
+    });
+    let mut contents = Vec::new();
+    let text = text.filter(|text| has_succeeded && thread.is_main() && !text.trim().is_empty());
+    if let Some(text) = text {
+        contents.push(("answer".to_owned(), Content::Answer { text: text.into() }));
+    }
+    for row in made {
+        let (id, why, content) = match row {
+            Row::Question(question) => {
+                let content = Content::Question {
+                    question: question.id.clone(),
+                    text: question.text.clone(),
+                };
+                (question.id.as_str(), Waits::Question, content)
+            }
+            Row::Card(card) => {
+                let summary = match &card.proposal {
+                    Proposal::Action(action) => &action.summary,
+                    Proposal::Rule { reason, .. } => reason,
+                };
+                let content = Content::Card {
+                    card: card.id.clone(),
+                    summary: summary.clone(),
+                };
+                (card.id.as_str(), Waits::Card, content)
+            }
+            Row::Bot(_)
+            | Row::Thread(_)
+            | Row::Turn(_)
+            | Row::TurnEnd(_)
+            | Row::Root(_)
+            | Row::Slots(_)
+            | Row::QuestionEnd(_)
+            | Row::CardEnd(_)
+            | Row::Rule(_)
+            | Row::Receipt(_)
+            | Row::Reactions(_)
+            | Row::Routine(_)
+            | Row::OpenRoutines(_) => continue,
+        };
+        if thread.is_main() {
+            contents.push((id.to_owned(), content));
+        } else if !contents.iter().any(|(what, _)| what == "needs_you") {
+            // The owner has to open the thread in any case, so one of these is enough.
+            let content = Content::NeedsYou {
+                thread: thread.id().clone(),
+                title: thread.title().as_str().into(),
+                why,
+            };
+            contents.push(("needs_you".into(), content));
+        }
+    }
+    contents
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Delivery {
+    /// The platform gets it as its idempotency key.
+    pub id: String,
+    pub bot: BotId,
+    /// The turn that made it.
+    pub turn: TurnId,
+    pub created_at: u64,
+    pub channel: String,
+    pub content: Content,
+    /// The one that the owner sent again with this one.
+    pub again: Option<String>,
+    pub(crate) route: Route,
+    pub(crate) state: State,
+    pub(crate) attempts: u32,
+    /// The owner sent it again. What becomes of this one is history.
+    pub(crate) is_replaced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum State {
+    Waiting {
+        at: u64,
+    },
+    /// After this time nobody sends it any more, and nobody knows whether it arrived.
+    Sending {
+        until: u64,
+    },
+    Arrived {
+        message: Option<String>,
+    },
+    Refused(Refused),
+}
+
+/// Why a message certainly did not arrive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum Refused {
+    /// The platform did not take it. The owner reads `words`, which say what he can do.
+    Platform { code: String, words: String },
+    /// It got lost on the way each time. The owner can send it again.
+    Lost,
+    /// Too late for an answer to the message of the owner, and he has allowed no other messages.
+    /// He can allow them and send it again.
+    TooLate,
+    /// The owner switched these messages off.
+    SwitchedOff,
+}
+
+/// What the owner sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown<'a> {
+    OnItsWay,
+    Arrived,
+    Refused(&'a Refused),
+    /// Perhaps it did not arrive. The reason stands in the record of its action, because the owner
+    /// can do the same in every case: look, and send it again.
+    Unknown,
+}
+
+/// Why one attempt certainly sent nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "failed", rename_all = "snake_case")]
+pub enum Failed {
+    Platform {
+        code: String,
+        words: String,
+        /// Whether to try again, and after how long.
+        again: Option<u64>,
+    },
+    NotThere,
+    NoRoute(NoRoute),
+}
+
+/// Why the way of a message is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoRoute {
+    TooLate,
+    SwitchedOff,
+}
+
+impl From<NoRoute> for Refused {
+    fn from(why: NoRoute) -> Self {
+        match why {
+            NoRoute::TooLate => Self::TooLate,
+            NoRoute::SwitchedOff => Self::SwitchedOff,
+        }
+    }
+}
+
+impl Delivery {
+    pub fn new(
+        id: String,
+        turn: &Turn,
+        bot: BotId,
+        content: Content,
+        (route, channel): (Route, String),
+        now: u64,
+    ) -> Self {
+        Self {
+            id,
+            bot,
+            turn: turn.id.clone(),
+            created_at: now,
+            channel,
+            content,
+            again: None,
+            route,
+            state: State::Waiting { at: now },
+            attempts: 0,
+            is_replaced: false,
+        }
+    }
+
+    /// The same content on another way. For the platform it is a new message.
+    fn anew(&self, id: String, (route, channel): (Route, String), now: u64) -> Self {
+        Self {
+            id,
+            created_at: now,
+            channel,
+            route,
+            attempts: 0,
+            is_replaced: false,
+            ..self.with(State::Waiting { at: now })
+        }
+    }
+
+    /// The message is not lost with the time for an answer, when the owner allowed others.
+    pub fn instead(&self, id: String, push: (Route, String), now: u64) -> Option<Self> {
+        let is_too_late = self.state == State::Refused(Refused::TooLate);
+        is_too_late.then(|| self.anew(id, push, now))
+    }
+
+    /// The owner sends it again: the old one and the new one. `None` when it arrived, is on its
+    /// way, or was sent again before.
+    pub fn again(&self, id: String, way: (Route, String), now: u64) -> Option<(Self, Self)> {
+        if !self.can_be_replaced(now) {
+            return None;
+        }
+        let new = Self {
+            again: Some(self.id.clone()),
+            ..self.anew(id, way, now)
+        };
+        let old = Self {
+            is_replaced: true,
+            ..self.clone()
+        };
+        Some((old, new))
+    }
+
+    pub fn shown(&self, now: u64) -> Shown<'_> {
+        match &self.state {
+            State::Waiting { .. } => Shown::OnItsWay,
+            State::Sending { until } if now < *until => Shown::OnItsWay,
+            State::Sending { .. } => Shown::Unknown,
+            State::Arrived { .. } => Shown::Arrived,
+            State::Refused(why) => Shown::Refused(why),
+        }
+    }
+
+    /// The id of the message on the platform, when it told one.
+    pub fn message(&self) -> Option<&str> {
+        match &self.state {
+            State::Arrived { message } => message.as_deref(),
+            State::Waiting { .. } | State::Sending { .. } | State::Refused(_) => None,
+        }
+    }
+
+    /// It can still use its route.
+    pub fn is_open(&self) -> bool {
+        match self.state {
+            State::Waiting { .. } => true,
+            State::Sending { .. } => !self.is_replaced,
+            State::Arrived { .. } | State::Refused(_) => false,
+        }
+    }
+
+    fn with(&self, state: State) -> Self {
+        Self {
+            state,
+            ..self.clone()
+        }
+    }
+
+    pub fn is_due(&self, now: u64) -> bool {
+        self.waits_until().is_some_and(|at| at <= now)
+    }
+
+    /// The next attempt.
+    pub fn sending(&self, until: u64) -> Self {
+        Self {
+            attempts: self.attempts + 1,
+            ..self.with(State::Sending { until })
+        }
+    }
+
+    /// Nobody sends this attempt any more. `None` when that is no news.
+    pub fn unclear(&self, attempt: u32, now: u64) -> Option<Self> {
+        let is_sending = matches!(self.state, State::Sending { until } if until > now);
+        let is_it = is_sending && self.attempts == attempt;
+        is_it.then(|| self.with(State::Sending { until: now }))
+    }
+
+    /// An attempt has ended. `None` when it does not count any more: an echo was faster, or
+    /// another attempt runs.
+    pub fn ended(
+        &self,
+        attempt: u32,
+        end: Result<Option<String>, Failed>,
+        now: u64,
+    ) -> Option<Self> {
+        let is_sending = matches!(self.state, State::Sending { .. });
+        if !is_sending || self.attempts != attempt {
+            return None;
+        }
+        let failed = match end {
+            Ok(message) => return Some(self.with(State::Arrived { message })),
+            // The new one is on its way.
+            Err(_) if self.is_replaced => return None,
+            Err(failed) => failed,
+        };
+        let (again, refused) = match failed {
+            Failed::Platform { code, words, again } => (again, Refused::Platform { code, words }),
+            Failed::NotThere => (Some(0), Refused::Lost),
+            Failed::NoRoute(why) => (None, why.into()),
+        };
+        let pause = again.map(|after| after.max(PAUSE_MS << (self.attempts.clamp(1, 8) - 1)));
+        let pause = pause.filter(|pause| self.attempts < MAX_ATTEMPTS && *pause <= MAX_PAUSE_MS);
+        Some(self.with(match pause {
+            Some(pause) => State::Waiting {
+                at: now.saturating_add(pause),
+            },
+            None => State::Refused(refused),
+        }))
+    }
+
+    /// The platform shows the message. `None` when it cannot be this one, or that is no news.
+    pub fn echoed(&self, message: &str) -> Option<Self> {
+        let can_be_there = match &self.state {
+            State::Waiting { .. } => self.attempts > 0,
+            State::Sending { .. } => true,
+            State::Arrived { message } => message.is_none(),
+            State::Refused(_) => false,
+        };
+        let message = Some(message.to_owned());
+        can_be_there.then(|| self.with(State::Arrived { message }))
+    }
+
+    /// Its way is closed. Only one that waits finds that out.
+    pub fn refused(&self, why: NoRoute) -> Self {
+        self.with(State::Refused(why.into()))
+    }
+
+    /// The owner can send it again: it did not arrive, or nobody knows.
+    pub fn can_be_replaced(&self, now: u64) -> bool {
+        self.can_be_replaced_from().is_some_and(|from| from <= now)
+    }
+
+    /// From when [`Self::can_be_replaced`] says so, if nothing changes until then.
+    pub(crate) fn can_be_replaced_from(&self) -> Option<u64> {
+        match self.state {
+            _ if self.is_replaced => None,
+            State::Refused(_) => Some(self.created_at),
+            State::Sending { until } => Some(until),
+            State::Waiting { .. } | State::Arrived { .. } => None,
+        }
+    }
+
+    /// Nothing can happen to it any more.
+    pub fn is_settled(&self) -> bool {
+        matches!(self.state, State::Arrived { .. } | State::Refused(_))
+    }
+
+    /// It waits for its first or next attempt.
+    pub fn waits_until(&self) -> Option<u64> {
+        match self.state {
+            State::Waiting { at } => Some(at),
+            State::Sending { .. } | State::Arrived { .. } | State::Refused(_) => None,
+        }
+    }
+}

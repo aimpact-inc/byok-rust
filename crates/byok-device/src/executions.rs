@@ -7,29 +7,44 @@
 //! The task keeps what does not survive a restart: the launch, and the worker with the tool calls
 //! that wait. While an execution has neither, it lives in the journal alone.
 
+mod message;
+mod servers;
+
+use crate::blobs::BlobError;
+use crate::gateway::{Gateway, Limits, Serving};
 use crate::home::Homes;
+use crate::images::Images;
 use crate::mailbox::pause;
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
+use crate::toolsets::{TaskRight, TaskTools};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Ending, Execution, Input, Message, NotSteered, Offer, OpenFault, Phase,
     decide,
 };
-use byok_kernel::{ApprovalId, AttemptId, Digest};
+use byok_kernel::{ApprovalId, AttemptId, Digest, MessageId};
 use byok_runtime::{
-    Control, ControlError, Event, FailureClass, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, TurnEnd, Verdict, open_unless,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
+    ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    UserInput, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
+use byok_wire::v9::ResultContract;
+use byok_wire::v9::common::InputImages;
 use byok_wire::v9::http::EventsPollQuery;
-use sha2::{Digest as _, Sha256};
+use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
+pub(crate) use message::SendMessage;
+use servers::Servers;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::sleep;
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep};
 
 /// How many executions the journal keeps, although they have ended. An offer that comes again must
 /// find its execution, or its work is done twice.
@@ -49,6 +64,20 @@ pub trait Workspaces: Send + Sync {
     /// Checks that this device can run the offer, and locks its workspace. After a restart the
     /// same offer can come again. After an error nothing is held.
     async fn admit(&self, offer: &Offer, content: &str) -> Result<Work, Declined>;
+
+    /// The execution works in this session, and a later one may go on with it.
+    async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
+
+    /// Whether the report says what the execution did to the memory of its agent, because it may
+    /// only read it.
+    fn watches_memory(&self, _attempt: &AttemptId) -> bool {
+        false
+    }
+
+    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
+    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
+        None
+    }
 
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
     /// restart. An execution can end while [`Workspaces::admit`] still runs for it: then this comes
@@ -70,8 +99,18 @@ pub struct Work {
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
+    /// `None` when the model sees no images.
+    pub images: Option<Images>,
     /// The execution fails when it is not over this long after its start.
     pub time_limit: Option<Duration>,
+    /// The execution completes only with a result that follows it. The agent gets a tool to submit
+    /// one, beside [`Launch::mcp_servers`].
+    pub result: Option<ResultContract>,
+    /// Of the product. The agent gets them like that tool, until the report is fixed.
+    pub tools: Option<TaskTools>,
+    /// The task owes the Host a message of at most so many bytes, and completes only when the Host
+    /// has accepted it. The agent gets a tool to send it.
+    pub message: Option<usize>,
 }
 
 impl fmt::Debug for Work {
@@ -81,6 +120,16 @@ impl fmt::Debug for Work {
             .field("host_approves", &self.host_approves)
             .finish_non_exhaustive()
     }
+}
+
+/// What a claim can say of its admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub runtime: Descriptor,
+    /// See [`Work::host_approves`].
+    pub host_approves: bool,
+    /// From the start of the admission to its end, with the wait for the home of the agent.
+    pub took: Duration,
 }
 
 /// Why this device does not run an offer.
@@ -110,27 +159,57 @@ pub enum Unsealable {
     TooLong,
 }
 
+/// An execution whose events have more bytes than this fails. Somebody pays for an agent that never
+/// stops talking, and the device holds all of its text until the end. The same as in the TypeScript
+/// SDK (`task-runner/constants.ts:10`).
+pub const MOST_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// No more than this of a tool value counts, because the Host sees no more of it.
+const MOST_COUNTED_BYTES: usize = 64 * 1024;
+
 /// The reason of the failure that takes the place of an [`Unsealable::Report`].
 pub const REPORT_UNSEALABLE: &str = "terminal_result_unsealable";
 
 /// The reason of the failure that takes the place of an [`Unsealable::TooLong`].
 pub const REPORT_TOO_LONG: &str = "terminal_result_too_large";
 
+/// The reason of the failure when the Host refuses the message that the task owes it.
+pub const MESSAGE_REFUSED: &str = "the Host refused the message of the agent";
+
+/// How the reason begins when a turn ends without the result that [`Work::result`] asks for.
+pub const RESULT_NOT_SUBMITTED: &str = "result_not_submitted";
+
+/// How many steps of its usage a report has room for.
+pub const MOST_USAGES: usize = 256;
+
 /// What the agent did for an execution until its report was fixed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
     pub text: String,
     /// The part of it after the last tool call, which is the answer without the talk on the way.
     pub reply: String,
-    /// `None` when the runtime has reported nothing.
-    pub usage: Option<Usage>,
+    /// Each [`Event::Usage`] in its order, up to [`MOST_USAGES`].
+    pub usages: Vec<Usage>,
+    /// The last one of all, which the list may no longer hold.
+    pub last_usage: Option<Usage>,
+    /// The list has not all of them.
+    pub more_usages: bool,
+    /// See [`Descriptor::usage_per_request`].
+    pub usage_per_request: bool,
+    /// When the device began to start the agent.
+    pub began: Instant,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
+    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// the turn, because that report does not wait for the end of the agent.
+    pub memory_change: Option<MemoryChange>,
+    /// A completed execution has it when [`Work::result`] asks for one.
+    pub document: Option<ResultDocument>,
 }
 
-/// The sums of [`Event::Usage`]. A sum with an unknown part is unknown.
+/// An [`Event::Usage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
@@ -139,24 +218,13 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
 }
 
-impl Usage {
-    fn plus(self, more: Self) -> Self {
-        let sum = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
-        Self {
-            input_tokens: sum(self.input_tokens, more.input_tokens),
-            output_tokens: sum(self.output_tokens, more.output_tokens),
-            cache_read_tokens: sum(self.cache_read_tokens, more.cache_read_tokens),
-            cache_write_tokens: sum(self.cache_write_tokens, more.cache_write_tokens),
-        }
-    }
-}
-
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
     /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
-    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`].
+    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`],
+    /// and `cancel_reason` that of the cancellation that fixed the report.
     ///
     /// When the execution seals its output, these bytes are sealed. After an error it gets another
     /// report.
@@ -166,6 +234,7 @@ pub trait Outbox: Send + Sync {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable>;
 
     /// Makes the bytes of a report that is no more than a closed code. In an execution that seals its
@@ -182,6 +251,19 @@ pub trait Outbox: Send + Sync {
         call: ToolCall,
     ) -> Result<(), Unsealable>;
 
+    /// Makes the bytes of a message that the agent has for the Host. They are stored, so this
+    /// happens once. `offer` is the stored content of the offer, which asks for the message. `None`
+    /// when the Host cannot take it, for example because the runtime gave its session a name that
+    /// is too long.
+    fn encode_message(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        session: &SessionRef,
+        message: &MessageId,
+        body: &str,
+    ) -> Option<String>;
+
     /// Delivers in order, and repeats until the coordinator answers. Whatever a message of the
     /// coordinator causes to be sent comes here before that message is acknowledged.
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing);
@@ -193,8 +275,11 @@ pub enum Outgoing {
         message: Message,
         /// The stored content of the offer.
         offer: String,
-        /// The stored bytes of a [`Message::Settle`].
-        report: Option<String>,
+        /// The stored bytes of a [`Message::Say`] or [`Message::Settle`].
+        bytes: Option<String>,
+        /// With a [`Message::Claim`], unless it goes out again after the start of the work or of
+        /// the device.
+        admitted: Option<Admitted>,
     },
     /// What the agent does. The first one can come before the [`Message::Start`], and the last one
     /// after the report. It may be lost.
@@ -211,12 +296,13 @@ pub enum Outgoing {
 }
 
 /// Text for a running turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Steer {
     /// The id of the message that brought it.
     pub message: String,
     pub sealed: bool,
     pub text: String,
+    pub images: Option<InputImages>,
 }
 
 /// The message has not taken effect, or nobody knows. The coordinator must send it again.
@@ -226,10 +312,10 @@ pub struct Unacknowledged;
 
 /// The executions of one installation. The methods take what the coordinator says.
 ///
-/// [`Self::offer`], [`Self::cancel`], [`Self::steer`] and [`Self::host_decided`] put the message
-/// into the queue of its execution when they are polled for the first time, before they wait for
-/// anything. So the messages keep the order of these first polls, and a call that is dropped after
-/// its first poll still takes effect.
+/// [`Self::offer`], [`Self::cancel`], [`Self::steer`], [`Self::host_decided`] and
+/// [`Self::message_decided`] put the message into the queue of its execution when they are polled for
+/// the first time, before they wait for anything. So the messages keep the order of these first
+/// polls, and a call that is dropped after its first poll still takes effect.
 #[derive(Clone)]
 pub struct Executions(Arc<Shared>);
 
@@ -261,7 +347,10 @@ impl Executions {
             journal,
             workspaces,
             outbox,
-            tasks: Mutex::default(),
+            gateway: OnceCell::new(),
+            parts: Mutex::default(),
+            part_ended: Notify::new(),
+            stops: watch::Sender::new(false),
             trouble: watch::Sender::default(),
         });
         // Nothing is held for one that has ended, because this process is new.
@@ -269,6 +358,26 @@ impl Executions {
             shared.give(&execution.offer().attempt, Given::from(Input::Recover));
         }
         Ok(Self(shared))
+    }
+
+    /// Ends the work of every execution, because the device stops. When it returns, no worker is
+    /// left but those of [`Homes::restart_needed`], not even one that an admission asked, and the
+    /// outbox has the reports. It waits for a worker that is not proven ended yet, so limit the time.
+    ///
+    /// From its first poll on no offer is taken, so the Host keeps it. An offer without a claim stays
+    /// in the journal for the next start.
+    pub async fn stop(&self) {
+        let shared = &self.0;
+        shared.stops.send_replace(true);
+        loop {
+            let mut ended = pin!(shared.part_ended.notified());
+            ended.as_mut().enable();
+            let is_stuck = |attempt: &AttemptId| shared.homes.restart().is_stuck(attempt);
+            if lock(&shared.parts).are_over(is_stuck) {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// The latest reason why a write or a stop has to be repeated. Every failure is a change. What
@@ -291,8 +400,17 @@ impl Executions {
     }
 
     /// Queued by its first poll, see [`Executions`].
-    pub async fn cancel(&self, attempt: &AttemptId) -> Result<(), Unacknowledged> {
-        self.message(attempt, Input::Cancel.into()).await
+    /// The report repeats the reason.
+    pub async fn cancel(
+        &self,
+        attempt: &AttemptId,
+        reason: Option<String>,
+    ) -> Result<(), Unacknowledged> {
+        let given = Given {
+            cancel_reason: reason,
+            ..Input::Cancel.into()
+        };
+        self.message(attempt, given).await
     }
 
     /// A steer that the runtime takes or refuses is acknowledged then, not at the end of the turn.
@@ -315,6 +433,19 @@ impl Executions {
         verdict: device::Verdict,
     ) -> Result<(), Unacknowledged> {
         let input = Input::HostDecided { approval, verdict };
+        self.message(attempt, input.into()).await
+    }
+
+    /// What the Host did with a message of the agent. See [`Input::MessageDecided`].
+    ///
+    /// Queued by its first poll, see [`Executions`].
+    pub async fn message_decided(
+        &self,
+        attempt: &AttemptId,
+        message: Option<MessageId>,
+        accepted: bool,
+    ) -> Result<(), Unacknowledged> {
+        let input = Input::MessageDecided { message, accepted };
         self.message(attempt, input.into()).await
     }
 
@@ -363,11 +494,15 @@ struct Given {
     content: String,
     /// With [`Input::Steer`].
     steer: Option<Steer>,
-    /// With [`Input::Admitted`].
-    work: Option<Work>,
+    /// With [`Input::Admitted`], and how long that took.
+    work: Option<(Work, Duration)>,
     /// With an [`Input::Fail`] of the admission.
     refusal: Option<Refusal>,
-    /// Dropped when the message has to come again.
+    /// With [`Input::Cancel`].
+    cancel_reason: Option<String>,
+    /// With [`Input::Say`].
+    body: Option<String>,
+    /// Dropped when the message has to come again, or when the agent may not say anything.
     acknowledge: Option<oneshot::Sender<()>>,
 }
 
@@ -379,6 +514,8 @@ impl From<Input> for Given {
             steer: None,
             work: None,
             refusal: None,
+            cancel_reason: None,
+            body: None,
             acknowledge: None,
         }
     }
@@ -389,8 +526,62 @@ fn fail(reason: impl Into<String>, retryable: bool) -> Given {
     Input::Fail { reason, retryable }.into()
 }
 
+/// After the claim. The next try of a content that is not what the offer says gets the same one.
+fn no_image(error: &BlobError) -> Given {
+    let reason = format!("an input image cannot be read: {error}");
+    let invalid = matches!(error, BlobError::Mismatch | BlobError::TooLong(_));
+    let refusal = invalid.then(|| Refusal {
+        reason: reason.clone(),
+        code: Some(DeclineCode::InvalidRequest),
+        cause: None,
+        retryable: false,
+    });
+    Given {
+        refusal,
+        ..fail(reason, !invalid)
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Returns when it is `true`, or when nobody can say so any more.
+async fn until(is_true: &mut watch::Receiver<bool>) {
+    let _ = is_true.wait_for(|is_true| *is_true).await;
+}
+
+/// What of the executions runs, or can still start something.
+#[derive(Default)]
+struct Parts {
+    /// At most one for an execution. It removes itself under the lock, when nothing waits.
+    tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
+    /// How many admissions go on. The task of an execution does not wait for its own.
+    admissions: usize,
+}
+
+impl Parts {
+    /// A stuck execution ends only with this process.
+    fn are_over(&self, is_stuck: impl Fn(&AttemptId) -> bool) -> bool {
+        self.tasks.keys().all(is_stuck) && self.admissions == 0
+    }
+}
+
+/// Counts an admission until it is dropped, also by a panic.
+struct Admitting(Arc<Shared>);
+
+impl Admitting {
+    fn new(shared: &Arc<Shared>) -> Self {
+        lock(&shared.parts).admissions += 1;
+        Self(shared.clone())
+    }
+}
+
+impl Drop for Admitting {
+    fn drop(&mut self) {
+        lock(&self.0.parts).admissions -= 1;
+        self.0.part_ended.notify_waiters();
+    }
 }
 
 struct Shared {
@@ -399,8 +590,12 @@ struct Shared {
     journal: Arc<dyn Journal>,
     workspaces: Arc<dyn Workspaces>,
     outbox: Arc<dyn Outbox>,
-    /// At most one task for an execution. It removes itself under this lock, when nothing waits.
-    tasks: Mutex<BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>>,
+    /// Opened for the first execution that needs it.
+    gateway: OnceCell<Gateway>,
+    parts: Mutex<Parts>,
+    part_ended: Notify,
+    /// Becomes `true` once, in [`Executions::stop`].
+    stops: watch::Sender<bool>,
     trouble: watch::Sender<String>,
 }
 
@@ -408,8 +603,12 @@ impl Shared {
     /// The queue has no bound of its own: a worker gives few facts, and everything else waits for
     /// an answer.
     fn give(self: &Arc<Self>, attempt: &AttemptId, given: Given) {
-        let mut tasks = lock(&self.tasks);
-        let task = tasks.entry(attempt.clone()).or_insert_with(|| {
+        let mut parts = lock(&self.parts);
+        let begins = matches!(given.input, Input::Offer(_) | Input::Admitted(_));
+        if begins && *self.stops.borrow() {
+            return;
+        }
+        let task = parts.tasks.entry(attempt.clone()).or_insert_with(|| {
             let (task, inputs) = mpsc::unbounded_channel();
             let at = At {
                 shared: self.clone(),
@@ -420,6 +619,49 @@ impl Shared {
         });
         // This fails only after a panic of the task, and then nothing is acknowledged.
         let _ = task.send(given);
+    }
+
+    /// Refuses to resume a session whose tools have changed: its whole history would cost the full
+    /// price again. The Host hears it before the claim and can begin another session.
+    async fn same_tools(&self, at: &At, work: &Work) -> Result<(), Declined> {
+        let Some(session) = &work.launch.resume else {
+            return Ok(());
+        };
+        let began_with = loop {
+            match self.journal.session_tools(&session.0).await {
+                Ok(tools) => break tools,
+                Err(error) => self.again(error).await,
+            }
+        };
+        let refusal = match Servers::new(at, work).digest() {
+            Ok(tools) if tools == began_with => return Ok(()),
+            Ok(_) => Refusal::lost_session("the session began with other tools"),
+            Err(error) => Refusal {
+                reason: error.to_string(),
+                code: None,
+                cause: None,
+                retryable: false,
+            },
+        };
+        Err(Declined::Unable(refusal))
+    }
+
+    async fn serve(
+        &self,
+        servers: &Servers,
+        key: Option<&ProviderKey>,
+    ) -> Result<Vec<Serving>, OpenError> {
+        if servers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let open = || Gateway::open(Limits::default());
+        let gateway = self.gateway.get_or_try_init(open).await;
+        let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
+        let servings = servers.open(gateway)?;
+        let key = key.map(ProviderKey::expose);
+        let addresses = servings.iter().map(Serving::secret);
+        servers.keep_back(key.into_iter().chain(addresses));
+        Ok(servings)
     }
 
     async fn again(&self, error: impl fmt::Display) {
@@ -453,6 +695,7 @@ impl At {
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
         self.shared.homes.restart().need(cause);
+        self.shared.part_ended.notify_waiters();
     }
 
     /// Runs a part of the execution. Nobody waits for it, so this reports its panic.
@@ -484,12 +727,29 @@ impl At {
             work: None,
             worker: None,
         };
-        while let Some(given) = inputs.recv().await {
+        let mut stops = task.at.shared.stops.subscribe();
+        let mut is_told = false;
+        loop {
+            let is_working = task.work.is_some() || task.worker.is_some();
+            let given = tokio::select! {
+                biased;
+                // First, because it can be the end of the work.
+                given = inputs.recv() => match given {
+                    Some(given) => given,
+                    None => return,
+                },
+                () = until(&mut stops), if is_working && !is_told => {
+                    is_told = true;
+                    // An agent that was started may have done something.
+                    fail("the device was stopped", task.worker.is_none())
+                }
+            };
             task.take(given).await;
             if task.work.is_none() && task.worker.is_none() {
-                let mut tasks = lock(&task.at.shared.tasks);
+                let mut parts = lock(&task.at.shared.parts);
                 if inputs.is_empty() {
-                    tasks.remove(&task.at.attempt);
+                    parts.tasks.remove(&task.at.attempt);
+                    task.at.shared.part_ended.notify_waiters();
                     return;
                 }
             }
@@ -502,17 +762,29 @@ struct Task {
     /// What the journal holds.
     entry: Option<Entry>,
     /// Between the admission and the start.
-    work: Option<Work>,
+    work: Option<(Work, Duration)>,
     /// Between the start and the proof that it ended.
     worker: Option<Worker>,
 }
 
 struct Worker {
     tools: Arc<Tools>,
+    /// To the tools of the product.
+    right: Option<TaskRight>,
     /// The report is fixed, so nothing more has to start.
     ended: watch::Sender<bool>,
+    /// The Host accepted what the agent said.
+    accepted: watch::Sender<bool>,
     started: watch::Receiver<Option<Started>>,
     steers: mpsc::UnboundedSender<Waiting>,
+}
+
+/// The other ends of a [`Worker`].
+struct Reins {
+    ended: watch::Receiver<bool>,
+    accepted: watch::Receiver<bool>,
+    started: watch::Sender<Option<Started>>,
+    steers: mpsc::UnboundedReceiver<Waiting>,
 }
 
 /// A steer, and how to acknowledge it.
@@ -544,12 +816,22 @@ impl Task {
             mut steer,
             work,
             refusal,
+            cancel_reason,
+            body,
             mut acknowledge,
         } = given;
-        let (decision, report) = self.decide(input, &content, refusal.as_ref());
+        let message = match (&input, body) {
+            (Input::Say(message), Some(body)) => match self.encode_message(message, &body) {
+                Some(bytes) => Some(bytes),
+                None => return,
+            },
+            _ => None,
+        };
+        let (decision, report) =
+            self.decide(input, &content, refusal.as_ref(), cancel_reason.as_deref());
         let effects = match decision {
             Decision::Commit { next, effects } => {
-                self.persist(next, content, report).await;
+                self.persist(next, content, report, message).await;
                 if work.is_some() {
                     self.work = work;
                 }
@@ -572,47 +854,84 @@ impl Task {
                     let Entry {
                         execution, offer, ..
                     } = self.stored();
-                    at.spawn(admit(at.clone(), execution.offer().clone(), offer.clone()));
+                    let admission = admit(at.clone(), execution.offer().clone(), offer.clone());
+                    let admitting = Admitting::new(shared);
+                    at.spawn(async move {
+                        admission.await;
+                        drop(admitting);
+                    });
                 }
                 Effect::Send(message) => {
                     let stored = self.stored();
-                    let report = match &message {
+                    let bytes = match &message {
                         Message::Settle { .. } => stored.report.clone(),
+                        Message::Say(_) => stored.message.clone(),
                         Message::Claim { .. } | Message::Start => None,
                     };
+                    let admitted = match &message {
+                        Message::Claim { .. } => self.work.as_ref(),
+                        Message::Say(_) | Message::Settle { .. } | Message::Start => None,
+                    };
+                    let admitted = admitted.map(|(work, took)| Admitted {
+                        runtime: Descriptor {
+                            images: work.images.is_some(),
+                            ..work.runtime.descriptor().clone()
+                        },
+                        host_approves: work.host_approves,
+                        took: *took,
+                    });
+                    let is_said = matches!(message, Message::Say(_));
                     let outgoing = Outgoing::Execution {
                         message,
                         offer: stored.offer.clone(),
-                        report,
+                        bytes,
+                        admitted,
                     };
                     shared.outbox.send(&at.attempt, outgoing);
+                    // The agent waits for this. After a restart nobody does.
+                    if is_said && let Some(acknowledge) = acknowledge.take() {
+                        let _ = acknowledge.send(());
+                    }
                 }
                 Effect::StartWorker => {
-                    let Some(work) = self.work.take() else {
+                    let Some((mut work, _)) = self.work.take() else {
                         unreachable!("a claim from before a restart is never started")
                     };
+                    let servers = Servers::new(at, &work);
+                    let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
+                        own: servers.own_tools(),
                         calls: Mutex::default(),
                     });
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
+                    let (accepted, acceptance) = watch::channel(false);
                     let tools_of = tools.clone();
                     if let Some(limit) = work.time_limit {
                         at.spawn(end_after(at.clone(), limit, end.clone()));
                     }
-                    at.spawn(run_worker(at.clone(), work, tools_of, end, sender, queue));
+                    let reins = Reins {
+                        ended: end,
+                        accepted: acceptance,
+                        started: sender,
+                        steers: queue,
+                    };
+                    at.spawn(run_worker(at.clone(), work, tools_of, servers, reins));
                     self.worker = Some(Worker {
                         tools,
+                        right,
                         ended,
+                        accepted,
                         started,
                         steers,
                     });
                 }
                 Effect::RevokeTools => {
                     shared.workspaces.expect_release(&at.attempt, true);
-                    if let Some(worker) = &self.worker {
+                    if let Some(worker) = &mut self.worker {
+                        worker.right = None;
                         worker.ended.send_replace(true);
                         worker.tools.revoke();
                     }
@@ -657,6 +976,14 @@ impl Task {
                         let _ = worker.steers.send((steer, acknowledge.take()));
                     }
                 }
+                Effect::MessageDecided { accepted } => {
+                    if !accepted {
+                        // Nobody will read what the agent does now.
+                        at.give(fail(MESSAGE_REFUSED, false));
+                    } else if let Some(worker) = &self.worker {
+                        worker.accepted.send_replace(true);
+                    }
+                }
                 Effect::RefuseSteer(cause) => {
                     if let Some(Steer { message, .. }) = steer.take() {
                         at.refuse_steer(message, cause);
@@ -673,6 +1000,7 @@ impl Task {
         input: Input,
         content: &str,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
@@ -686,7 +1014,7 @@ impl Task {
             Some((next, _)) => {
                 let turn = turn.as_deref().map(lock);
                 outbox
-                    .encode(next, offer, turn.as_deref(), refusal)
+                    .encode(next, offer, turn.as_deref(), refusal, cancel_reason)
                     .map(Some)
             }
             None => Ok(None),
@@ -712,20 +1040,36 @@ impl Task {
         (decision, report)
     }
 
+    /// `None` also when no agent runs any more.
+    fn encode_message(&self, message: &MessageId, body: &str) -> Option<String> {
+        let turn = self.worker.as_ref().and_then(Worker::turn)?;
+        let session = lock(&turn).session.clone();
+        let (outbox, attempt) = (&self.at.shared.outbox, &self.at.attempt);
+        outbox.encode_message(attempt, &self.stored().offer, &session, message, body)
+    }
+
     /// Returns when the next state is stored. Until then the input has not happened.
-    async fn persist(&mut self, execution: Execution, content: String, report: Option<String>) {
+    async fn persist(
+        &mut self,
+        execution: Execution,
+        content: String,
+        report: Option<String>,
+        message: Option<String>,
+    ) {
         let shared = &self.at.shared;
         let entry = match self.entry.take() {
             // The bytes are made once: a write that failed may have reached the disk.
             Some(entry) => Entry {
                 execution,
                 report: entry.report.or(report),
+                message: entry.message.or(message),
                 ..entry
             },
             None => Entry {
                 execution,
                 offer: content,
                 report,
+                message,
             },
         };
         while let Err(error) = shared.journal.commit(&entry).await {
@@ -757,12 +1101,22 @@ fn fixed(decision: &Decision) -> Option<(&Execution, &Ending)> {
     }
 }
 
+/// Stands for the tools of all servers of a session, in the order in which it has them. `None` when it
+/// has none.
+fn of_session<'a>(digests: impl Iterator<Item = &'a Digest>) -> Option<Digest> {
+    let digests: Vec<_> = digests.map(Digest::as_str).collect();
+    Digest::new(digests.join(" ")).ok()
+}
+
 async fn admit(at: At, offer: Offer, content: String) {
+    let start = Instant::now();
     let mut tries = 0;
     let admitted = loop {
         match at.shared.workspaces.admit(&offer, &content).await {
             Err(Declined::NotYet) => {}
-            admitted => break admitted,
+            // An error releases what the admission holds, because it ends the execution.
+            Ok(work) => break at.shared.same_tools(&at, &work).await.map(|()| work),
+            Err(declined) => break Err(declined),
         }
         sleep(pause(tries)).await;
         tries += 1;
@@ -780,7 +1134,7 @@ async fn admit(at: At, offer: Offer, content: String) {
                 steer: runtime.steer,
             };
             Given {
-                work: Some(work),
+                work: Some((work, start.elapsed())),
                 ..Input::Admitted(runner).into()
             }
         }
@@ -802,8 +1156,7 @@ async fn admit(at: At, offer: Offer, content: String) {
 
 async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
     tokio::select! {
-        // It fails when nothing of the worker is left.
-        _ = ended.wait_for(|ended| *ended) => {}
+        () = until(&mut ended) => {}
         () = sleep(limit) => at.give(fail(
             format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
             false,
@@ -812,29 +1165,73 @@ async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
 }
 
 /// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
-async fn run_worker(
-    at: At,
-    work: Work,
-    tools: Arc<Tools>,
-    ended: watch::Receiver<bool>,
-    started: watch::Sender<Option<Started>>,
-    steers: mpsc::UnboundedReceiver<Waiting>,
-) {
+async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, reins: Reins) {
+    let Reins {
+        mut ended,
+        mut accepted,
+        started,
+        steers,
+    } = reins;
     let Work {
         runtime,
         mut launch,
         prompt,
         host_approves,
+        images,
         time_limit: _,
+        result: _,
+        tools: _,
+        message: _,
     } = work;
+    let began = Instant::now();
+    let usage_per_request = runtime.descriptor().usage_per_request;
     if host_approves {
         launch.tool_gate = Some(tools);
     }
-    let Session {
-        control,
-        mut events,
-    } = match open_unless(&*runtime, launch, ended.clone()).await {
-        Ok(session) => session,
+    let files = async {
+        match &images {
+            Some(images) => images.files(images.of_prompt.as_ref()).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let files = tokio::select! {
+        biased;
+        // Its report is fixed, so it hears of no failure.
+        () = until(&mut ended) => Ok(Vec::new()),
+        files = files => files,
+    };
+    let prompt = match files {
+        Ok(images) => UserInput {
+            text: prompt,
+            images,
+        },
+        Err(error) => {
+            at.give(no_image(&error));
+            started.send_replace(Some(Started::Nothing));
+            return;
+        }
+    };
+    let opened = match at
+        .shared
+        .serve(&servers, launch.provider_key.as_ref())
+        .await
+    {
+        Ok(served) => {
+            let addresses = served.iter().map(|serving| serving.address().clone());
+            launch.mcp_servers.extend(addresses);
+            let session = open_unless(&*runtime, launch, ended.clone()).await;
+            session.map(|session| (session, served))
+        }
+        Err(error) => Err(error),
+    };
+    let (
+        Session {
+            control,
+            mut events,
+        },
+        served,
+    ) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             at.give(fail(
                 error.to_string(),
@@ -851,30 +1248,65 @@ async fn run_worker(
             return;
         }
     };
+    let session = control.session_ref();
+    at.shared
+        .workspaces
+        .session_opened(&at.attempt, &session)
+        .await;
     let turn = Arc::new(Mutex::new(Turn {
-        session: control.session_ref(),
+        session,
         text: String::new(),
         reply: String::new(),
-        usage: None,
+        usages: Vec::new(),
+        last_usage: None,
+        more_usages: false,
+        usage_per_request,
+        began,
         failure: None,
+        memory_change: None,
+        document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
     // The session opened too late. The agent must not begin, because that costs money.
     if *ended.borrow() {
         return;
     }
+    // Before the agent reads the tools: later nobody knows what the session began with.
+    if let Some(tools) = of_session(served.iter().map(Serving::digest)) {
+        let session = control.session_ref();
+        let journal = &at.shared.journal;
+        while let Err(error) = journal.keep_session_tools(&session.0, &tools).await {
+            at.shared.again(error).await;
+            if *ended.borrow() {
+                return;
+            }
+        }
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
     if let Err(error) = control.prompt(prompt).await {
-        return at.give(fail(error.to_string(), false));
+        return end_turn(&at, &*control, &turn, fail(error.to_string(), false)).await;
     }
-    at.spawn(steer_in_order(at.clone(), control, steers));
+    at.spawn(steer_in_order(
+        at.clone(),
+        control.clone(),
+        images,
+        steers,
+        ended.clone(),
+    ));
 
-    let end = loop {
+    let mut output = 0;
+    let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
         };
+        output += weight(&event);
+        if output > MOST_OUTPUT_BYTES {
+            let reason =
+                format!("resource limit exceeded: maxTaskOutputBytes of {MOST_OUTPUT_BYTES}");
+            return end_turn(&at, &*control, &turn, fail(reason, false)).await;
+        }
         match &event {
             Event::Text { delta } => {
                 let mut turn = lock(&turn);
@@ -894,7 +1326,12 @@ async fn run_worker(
                     cache_write_tokens: *cache_write_tokens,
                 };
                 let mut turn = lock(&turn);
-                turn.usage = Some(turn.usage.map_or(more, |usage| usage.plus(more)));
+                turn.last_usage = Some(more);
+                if turn.usages.len() < MOST_USAGES {
+                    turn.usages.push(more);
+                } else {
+                    turn.more_usages = true;
+                }
             }
             Event::ToolStarted { .. } | Event::ToolEnded { .. } => lock(&turn).reply.clear(),
             Event::TurnEnded(_) => {}
@@ -914,24 +1351,93 @@ async fn run_worker(
             break end;
         }
     };
+    for serving in served {
+        serving.close().await;
+    }
+    let has_answered = matches!(end, Some(TurnEnd::Completed));
+    if let (Some(TurnEnd::Completed), Some(submit)) = (&end, &servers.submit) {
+        let document = submit.result();
+        if document.is_none() {
+            end = Some(TurnEnd::Failed {
+                message: format!(
+                    "{RESULT_NOT_SUBMITTED}: the turn ended without a result that follows the \
+                     contract of the offer"
+                ),
+                evidence: Evidence::Structured,
+                class: FailureClass::OutputSchema,
+            });
+        }
+        lock(&turn).document = document;
+    }
+    // Also without the result: the user reads the answer, and learns from the report what is missing.
+    if has_answered && let Some(message) = &servers.message {
+        let answer = {
+            let turn = lock(&turn);
+            let has_reply = !turn.reply.trim().is_empty();
+            (if has_reply { &turn.reply } else { &turn.text }).clone()
+        };
+        let sent = message.or(&answer).await;
+        if matches!(end, Some(TurnEnd::Completed)) {
+            match sent {
+                Ok(()) => tokio::select! {
+                    () = until(&mut accepted) => {}
+                    // A refusal, among others. The report is fixed, so nobody needs this end.
+                    () = until(&mut ended) => return,
+                },
+                Err(message) => {
+                    end = Some(TurnEnd::Failed {
+                        message,
+                        evidence: Evidence::Structured,
+                        class: FailureClass::Unknown,
+                    });
+                }
+            }
+        }
+    }
     lock(&turn).failure = match &end {
         Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
         None => Some(FailureClass::RuntimeExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
-    at.give(match end {
-        Some(TurnEnd::Completed) => {
-            let digest = Sha256::digest(&lock(&turn).text);
-            let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            let Ok(digest) = Digest::new(format!("sha256:{digest}")) else {
-                unreachable!("the digest is not empty")
-            };
-            Input::Completed { result: digest }.into()
-        }
+    let end = match end {
+        Some(TurnEnd::Completed) => Input::Completed.into(),
         Some(TurnEnd::Failed { message, .. }) => fail(message, false),
         Some(TurnEnd::Interrupted) => fail("the turn was interrupted", false),
         None => fail("the session ended inside its turn", false),
-    });
+    };
+    end_turn(&at, &*control, &turn, end).await;
+}
+
+/// The report says what the agent did to the memory, so for such an execution it waits until no
+/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
+    let workspaces = &at.shared.workspaces;
+    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
+        let change = workspaces.memory_change(&at.attempt).await;
+        lock(turn).memory_change = change;
+    }
+    at.give(end);
+}
+
+/// About as many bytes as the Host gets for the event.
+fn weight(event: &Event) -> usize {
+    /// For the names of its fields.
+    const AROUND: usize = 64;
+    let tool = |text: &Option<ToolText>| {
+        let bytes = match text {
+            Some(ToolText::Whole(text)) => text.len(),
+            Some(ToolText::Cut { head, tail, .. }) => head.len() + tail.len(),
+            None => 0,
+        };
+        bytes.min(MOST_COUNTED_BYTES)
+    };
+    AROUND
+        + match event {
+            Event::Text { delta } => delta.len(),
+            Event::ToolStarted { input, .. } => tool(input),
+            Event::ToolEnded { output, .. } => tool(output),
+            Event::Usage { .. } | Event::TurnEnded(_) => 0,
+        }
 }
 
 /// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
@@ -956,21 +1462,63 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
     at.give(Input::WorkerStopped.into());
 }
 
+/// The images of a steer. While the Host does not answer, the steer waits.
+async fn steered(
+    images: &Images,
+    shown: &InputImages,
+    ended: &mut watch::Receiver<bool>,
+) -> Result<Vec<PathBuf>, NotSteered> {
+    let files = async {
+        let mut tries = 0;
+        loop {
+            match images.files(Some(shown)).await {
+                Err(BlobError::Unavailable(_)) => sleep(pause(tries)).await,
+                files => return files.map_err(|_| NotSteered::Invalid),
+            }
+            tries += 1;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = until(ended) => Err(NotSteered::NotActive),
+        files = files => files,
+    }
+}
+
 /// Hands one steer after the other to the runtime, until the worker is gone.
 async fn steer_in_order(
     at: At,
     control: Arc<dyn Control>,
+    images: Option<Images>,
     mut steers: mpsc::UnboundedReceiver<Waiting>,
+    mut ended: watch::Receiver<bool>,
 ) {
-    while let Some((Steer { message, text, .. }, acknowledge)) = steers.recv().await {
-        if let Err(error) = control.steer(text).await {
-            let cause = match error {
-                ControlError::Unsupported => NotSteered::Unsupported,
-                ControlError::TooLong => NotSteered::TooLong,
-                ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
-                    NotSteered::NotActive
-                }
-            };
+    while let Some((steer, acknowledge)) = steers.recv().await {
+        let Steer {
+            message,
+            sealed: _,
+            text,
+            images: shown,
+        } = steer;
+        let files = match (&images, &shown) {
+            (_, None) => Ok(Vec::new()),
+            (None, Some(_)) => Err(NotSteered::Unsupported),
+            (Some(images), Some(shown)) => steered(images, shown, &mut ended).await,
+        };
+        let steered = match files {
+            Ok(images) => control
+                .steer(UserInput { text, images })
+                .await
+                .map_err(|error| match error {
+                    ControlError::Unsupported => NotSteered::Unsupported,
+                    ControlError::TooLong => NotSteered::TooLong,
+                    ControlError::NotRunning | ControlError::Busy | ControlError::Closed => {
+                        NotSteered::NotActive
+                    }
+                }),
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = steered {
             at.refuse_steer(message, cause);
         }
         if let Some(acknowledge) = acknowledge {
@@ -983,6 +1531,8 @@ async fn steer_in_order(
 #[derive(Debug)]
 struct Tools {
     at: At,
+    /// The tools that the device itself gives the agent, by name.
+    own: Vec<&'static str>,
     calls: Mutex<Calls>,
 }
 
@@ -1022,6 +1572,10 @@ impl ToolGate for Tools {
         let (answer, answered) = oneshot::channel();
         {
             let mut calls = lock(&self.calls);
+            // What they take goes to the Host anyway.
+            if !calls.revoked && self.own.contains(&&*call.name) {
+                return Verdict::Allow;
+            }
             calls.last += 1;
             let Ok(approval) = ApprovalId::new(calls.last.to_string()) else {
                 unreachable!("a number is not empty")
