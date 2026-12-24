@@ -16,7 +16,7 @@ fn every_golden_envelope_survives_byte_for_byte() {
         assert_eq!(envelope.encode().unwrap(), line, "line {}", index + 1);
         seen.insert(envelope.message_type());
     }
-    assert_eq!(ENVELOPES.lines().count(), 562);
+    assert_eq!(ENVELOPES.lines().count(), 772);
     assert_eq!(seen.len(), MessageType::ALL.len(), "a type has no golden");
 }
 

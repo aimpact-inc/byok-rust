@@ -5028,6 +5028,38 @@ byok-wire	byok_wire::v9::http::HomeProjectionStatus::Pending	variant	Pending	pub
 byok-wire	byok_wire::v9::http::HomeProjectionStatus::Stale	variant	Stale	pub byok_wire::v9::http::HomeProjectionStatus::Stale	all	-
 byok-wire	byok_wire::v9::http::HomeProjectionStatus::as_str	method	as_str	pub fn byok_wire::v9::http::HomeProjectionStatus::as_str(self) -> &'static str	all	-
 byok-wire	byok_wire::v9::http::HomeProjectionStatus::new	method	new	pub fn byok_wire::v9::http::HomeProjectionStatus::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest	enum	InputPreparationCompletionRequest	pub enum byok_wire::v9::http::InputPreparationCompletionRequest	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared	variant	Prepared	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::agent_ref	field	agent_ref	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::agent_ref: byok_wire::v9::common::AgentRef	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::policy_revision	field	policy_revision	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::policy_revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::profile_id	field	profile_id	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::profile_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::receipt	field	receipt	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::receipt: alloc::boxed::Box<byok_wire::v9::Checked<byok_wire::v9::input_preparation::PreparationReceipt>>	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::request_id	field	request_id	pub byok_wire::v9::http::InputPreparationCompletionRequest::Prepared::request_id: byok_wire::v9::common::Uuid	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected	variant	Rejected	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::agent_ref	field	agent_ref	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::agent_ref: byok_wire::v9::common::AgentRef	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::policy_revision	field	policy_revision	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::policy_revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::profile_id	field	profile_id	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::profile_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::reason	field	reason	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::reason: byok_wire::v9::input_preparation::PreparationRejectionReason	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::request_id	field	request_id	pub byok_wire::v9::http::InputPreparationCompletionRequest::Rejected::request_id: byok_wire::v9::common::Uuid	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::path	method	path	pub fn byok_wire::v9::http::InputPreparationCompletionRequest::path(&self) -> alloc::string::String	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::request_id	method	request_id	pub fn byok_wire::v9::http::InputPreparationCompletionRequest::request_id(&self) -> &byok_wire::v9::common::Uuid	all	-
+byok-wire	byok_wire::v9::http::InputPreparationCompletionRequest::tag	method	tag	pub fn byok_wire::v9::http::InputPreparationCompletionRequest::tag(&self) -> &'static str	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback	struct	InputPreparationReadback	pub struct byok_wire::v9::http::InputPreparationReadback	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::agent_ref	field	agent_ref	pub byok_wire::v9::http::InputPreparationReadback::agent_ref: byok_wire::v9::common::AgentRef	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::device_id	field	device_id	pub byok_wire::v9::http::InputPreparationReadback::device_id: byok_wire::v9::common::NonEmpty	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::policy_revision	field	policy_revision	pub byok_wire::v9::http::InputPreparationReadback::policy_revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::profile_id	field	profile_id	pub byok_wire::v9::http::InputPreparationReadback::profile_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::request_id	field	request_id	pub byok_wire::v9::http::InputPreparationReadback::request_id: byok_wire::v9::common::Uuid	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::state	field	state	pub byok_wire::v9::http::InputPreparationReadback::state: byok_wire::v9::http::InputPreparationReadbackState	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadback::tenant_id	field	tenant_id	pub byok_wire::v9::http::InputPreparationReadback::tenant_id: byok_wire::v9::common::NonEmpty	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState	enum	InputPreparationReadbackState	pub enum byok_wire::v9::http::InputPreparationReadbackState	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Pending	variant	Pending	pub byok_wire::v9::http::InputPreparationReadbackState::Pending	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Prepared	variant	Prepared	pub byok_wire::v9::http::InputPreparationReadbackState::Prepared	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Prepared::completed_at	field	completed_at	pub byok_wire::v9::http::InputPreparationReadbackState::Prepared::completed_at: byok_wire::v9::common::Timestamp	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Prepared::receipt	field	receipt	pub byok_wire::v9::http::InputPreparationReadbackState::Prepared::receipt: alloc::boxed::Box<byok_wire::v9::Checked<byok_wire::v9::input_preparation::PreparationReceipt>>	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Rejected	variant	Rejected	pub byok_wire::v9::http::InputPreparationReadbackState::Rejected	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Rejected::completed_at	field	completed_at	pub byok_wire::v9::http::InputPreparationReadbackState::Rejected::completed_at: byok_wire::v9::common::Timestamp	all	-
+byok-wire	byok_wire::v9::http::InputPreparationReadbackState::Rejected::reason	field	reason	pub byok_wire::v9::http::InputPreparationReadbackState::Rejected::reason: byok_wire::v9::input_preparation::PreparationRejectionReason	all	-
 byok-wire	byok_wire::v9::http::InvalidCodeCode	enum	InvalidCodeCode	pub enum byok_wire::v9::http::InvalidCodeCode	all	-
 byok-wire	byok_wire::v9::http::InvalidCodeCode::Invalid	variant	Invalid	pub byok_wire::v9::http::InvalidCodeCode::Invalid	all	-
 byok-wire	byok_wire::v9::http::InvalidCodeCode::as_str	method	as_str	pub fn byok_wire::v9::http::InvalidCodeCode::as_str(self) -> &'static str	all	-
@@ -5137,6 +5169,17 @@ byok-wire	byok_wire::v9::input_preparation::AccountingPolicy::revision	field	rev
 byok-wire	byok_wire::v9::input_preparation::AccountingPolicy::ruled_residual_keys	field	ruled_residual_keys	pub byok_wire::v9::input_preparation::AccountingPolicy::ruled_residual_keys: byok_wire::v9::List<byok_wire::v9::common::OpaqueId, 0, 64>	all	-
 byok-wire	byok_wire::v9::input_preparation::AccountingPolicy::ruled_runtime	field	ruled_runtime	pub byok_wire::v9::input_preparation::AccountingPolicy::ruled_runtime: byok_wire::v9::common::OpaqueId	all	-
 byok-wire	byok_wire::v9::input_preparation::AccountingPolicy::ruled_target	field	ruled_target	pub byok_wire::v9::input_preparation::AccountingPolicy::ruled_target: byok_wire::v9::input_preparation::CounterTarget	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary	struct	ArtifactSummary	pub struct byok_wire::v9::input_preparation::ArtifactSummary	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::envelope_digest	field	envelope_digest	pub byok_wire::v9::input_preparation::ArtifactSummary::envelope_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::observation_digest	field	observation_digest	pub byok_wire::v9::input_preparation::ArtifactSummary::observation_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::projection	field	projection	pub byok_wire::v9::input_preparation::ArtifactSummary::projection: byok_wire::v9::input_preparation::PreparationProjection	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::projection_bytes	field	projection_bytes	pub byok_wire::v9::input_preparation::ArtifactSummary::projection_bytes: byok_wire::v9::Count	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::request_bytes	field	request_bytes	pub byok_wire::v9::input_preparation::ArtifactSummary::request_bytes: byok_wire::v9::Count	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::request_digest	field	request_digest	pub byok_wire::v9::input_preparation::ArtifactSummary::request_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::residual	field	residual	pub byok_wire::v9::input_preparation::ArtifactSummary::residual: byok_wire::v9::List<byok_wire::v9::input_preparation::ResidualKey, 0, 64>	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::tool_binding_digest	field	tool_binding_digest	pub byok_wire::v9::input_preparation::ArtifactSummary::tool_binding_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::tool_manifest_digest	field	tool_manifest_digest	pub byok_wire::v9::input_preparation::ArtifactSummary::tool_manifest_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ArtifactSummary::tool_names	field	tool_names	pub byok_wire::v9::input_preparation::ArtifactSummary::tool_names: alloc::vec::Vec<byok_wire::v9::common::OpaqueId>	all	-
 byok-wire	byok_wire::v9::input_preparation::BlobContextDocument	struct	BlobContextDocument	pub struct byok_wire::v9::input_preparation::BlobContextDocument	all	-
 byok-wire	byok_wire::v9::input_preparation::BlobContextDocument::blob_ref	field	blob_ref	pub byok_wire::v9::input_preparation::BlobContextDocument::blob_ref: byok_wire::v9::common::BlobRef	all	-
 byok-wire	byok_wire::v9::input_preparation::BlobContextDocument::content_hash	field	content_hash	pub byok_wire::v9::input_preparation::BlobContextDocument::content_hash: byok_wire::v9::common::ContentHash	all	-
@@ -5149,12 +5192,48 @@ byok-wire	byok_wire::v9::input_preparation::CacheRetention::new	method	new	pub f
 byok-wire	byok_wire::v9::input_preparation::ContextDocument	enum	ContextDocument	pub enum byok_wire::v9::input_preparation::ContextDocument	all	-
 byok-wire	byok_wire::v9::input_preparation::ContextDocument::Blob	variant	Blob	pub byok_wire::v9::input_preparation::ContextDocument::Blob(byok_wire::v9::Checked<byok_wire::v9::input_preparation::BlobContextDocument>)	all	-
 byok-wire	byok_wire::v9::input_preparation::ContextDocument::Inline	variant	Inline	pub byok_wire::v9::input_preparation::ContextDocument::Inline(byok_wire::v9::input_preparation::InlineContextDocument)	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterAuthority	enum	CounterAuthority	pub enum byok_wire::v9::input_preparation::CounterAuthority	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterAuthority::Provider	variant	Provider	pub byok_wire::v9::input_preparation::CounterAuthority::Provider	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterAuthority::TestFixture	variant	TestFixture	pub byok_wire::v9::input_preparation::CounterAuthority::TestFixture	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterAuthority::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::CounterAuthority::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterAuthority::new	method	new	pub fn byok_wire::v9::input_preparation::CounterAuthority::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterCoverage	struct	CounterCoverage	pub struct byok_wire::v9::input_preparation::CounterCoverage	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterCoverage::covered	field	covered	pub byok_wire::v9::input_preparation::CounterCoverage::covered: bool	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterCoverage::reason	field	reason	pub byok_wire::v9::input_preparation::CounterCoverage::reason: core::option::Option<byok_wire::v9::input_preparation::CoverageReason>	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence	struct	CounterEvidence	pub struct byok_wire::v9::input_preparation::CounterEvidence	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::authority	field	authority	pub byok_wire::v9::input_preparation::CounterEvidence::authority: byok_wire::v9::input_preparation::CounterAuthority	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::called_at	field	called_at	pub byok_wire::v9::input_preparation::CounterEvidence::called_at: byok_wire::v9::common::Timestamp	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::completed_at	field	completed_at	pub byok_wire::v9::input_preparation::CounterEvidence::completed_at: byok_wire::v9::common::Timestamp	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::coverage	field	coverage	pub byok_wire::v9::input_preparation::CounterEvidence::coverage: byok_wire::v9::input_preparation::CounterCoverage	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::method	field	method	pub byok_wire::v9::input_preparation::CounterEvidence::method: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::method_version	field	method_version	pub byok_wire::v9::input_preparation::CounterEvidence::method_version: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::provider_evidence	field	provider_evidence	pub byok_wire::v9::input_preparation::CounterEvidence::provider_evidence: byok_wire::v9::input_preparation::CounterProviderEvidence	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::target	field	target	pub byok_wire::v9::input_preparation::CounterEvidence::target: byok_wire::v9::input_preparation::CounterTarget	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterEvidence::value	field	value	pub byok_wire::v9::input_preparation::CounterEvidence::value: byok_wire::v9::Count	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderAssertion	struct	CounterProviderAssertion	pub struct byok_wire::v9::input_preparation::CounterProviderAssertion	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderAssertion::http_status	field	http_status	pub byok_wire::v9::input_preparation::CounterProviderAssertion::http_status: byok_wire::v9::SafeInteger	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderAssertion::response_digest	field	response_digest	pub byok_wire::v9::input_preparation::CounterProviderAssertion::response_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderAssertion::usage_fields	field	usage_fields	pub byok_wire::v9::input_preparation::CounterProviderAssertion::usage_fields: byok_wire::v9::input_preparation::UsageFields	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderEvidence	struct	CounterProviderEvidence	pub struct byok_wire::v9::input_preparation::CounterProviderEvidence	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderEvidence::asserted	field	asserted	pub byok_wire::v9::input_preparation::CounterProviderEvidence::asserted: byok_wire::v9::input_preparation::CounterProviderAssertion	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderEvidence::endpoint	field	endpoint	pub byok_wire::v9::input_preparation::CounterProviderEvidence::endpoint: byok_wire::v9::input_preparation::OpaqueText	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderEvidence::model_id	field	model_id	pub byok_wire::v9::input_preparation::CounterProviderEvidence::model_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::CounterProviderEvidence::projection_digest	field	projection_digest	pub byok_wire::v9::input_preparation::CounterProviderEvidence::projection_digest: byok_wire::v9::input_preparation::HexDigest	all	-
 byok-wire	byok_wire::v9::input_preparation::CounterTarget	struct	CounterTarget	pub struct byok_wire::v9::input_preparation::CounterTarget	all	-
 byok-wire	byok_wire::v9::input_preparation::CounterTarget::endpoint	field	endpoint	pub byok_wire::v9::input_preparation::CounterTarget::endpoint: byok_wire::v9::input_preparation::OpaqueText	all	-
 byok-wire	byok_wire::v9::input_preparation::CounterTarget::model_id	field	model_id	pub byok_wire::v9::input_preparation::CounterTarget::model_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::CoverageReason	struct	CoverageReason	pub struct byok_wire::v9::input_preparation::CoverageReason(_)	all	-
+byok-wire	byok_wire::v9::input_preparation::CoverageReason::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::CoverageReason::as_str(&self) -> &str	all	-
+byok-wire	byok_wire::v9::input_preparation::CoverageReason::new	method	new	pub fn byok_wire::v9::input_preparation::CoverageReason::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
 byok-wire	byok_wire::v9::input_preparation::EffortToken	struct	EffortToken	pub struct byok_wire::v9::input_preparation::EffortToken(_)	all	-
 byok-wire	byok_wire::v9::input_preparation::EffortToken::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::EffortToken::as_str(&self) -> &str	all	-
 byok-wire	byok_wire::v9::input_preparation::EffortToken::new	method	new	pub fn byok_wire::v9::input_preparation::EffortToken::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::GitCommit	struct	GitCommit	pub struct byok_wire::v9::input_preparation::GitCommit(_)	all	-
+byok-wire	byok_wire::v9::input_preparation::GitCommit::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::GitCommit::as_str(&self) -> &str	all	-
+byok-wire	byok_wire::v9::input_preparation::GitCommit::new	method	new	pub fn byok_wire::v9::input_preparation::GitCommit::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::HexDigest	struct	HexDigest	pub struct byok_wire::v9::input_preparation::HexDigest(_)	all	-
+byok-wire	byok_wire::v9::input_preparation::HexDigest::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::HexDigest::as_str(&self) -> &str	all	-
+byok-wire	byok_wire::v9::input_preparation::HexDigest::new	method	new	pub fn byok_wire::v9::input_preparation::HexDigest::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
 byok-wire	byok_wire::v9::input_preparation::InlineContext	struct	InlineContext	pub struct byok_wire::v9::input_preparation::InlineContext(_)	all	-
 byok-wire	byok_wire::v9::input_preparation::InlineContext::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::InlineContext::as_str(&self) -> &str	all	-
 byok-wire	byok_wire::v9::input_preparation::InlineContext::new	method	new	pub fn byok_wire::v9::input_preparation::InlineContext::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
@@ -5202,6 +5281,16 @@ byok-wire	byok_wire::v9::input_preparation::ModelInput::new	method	new	pub fn by
 byok-wire	byok_wire::v9::input_preparation::OpaqueText	struct	OpaqueText	pub struct byok_wire::v9::input_preparation::OpaqueText(_)	all	-
 byok-wire	byok_wire::v9::input_preparation::OpaqueText::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::OpaqueText::as_str(&self) -> &str	all	-
 byok-wire	byok_wire::v9::input_preparation::OpaqueText::new	method	new	pub fn byok_wire::v9::input_preparation::OpaqueText::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity	struct	PackageRuntimeIdentity	pub struct byok_wire::v9::input_preparation::PackageRuntimeIdentity	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::closure_digest	field	closure_digest	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::closure_digest: byok_wire::v9::input_preparation::HexDigest	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::compiler_version	field	compiler_version	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::compiler_version: byok_wire::v9::Count	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::envelope_format	field	envelope_format	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::envelope_format: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::package_name	field	package_name	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::package_name: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::package_version	field	package_version	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::package_version: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::provenance_digest	field	provenance_digest	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::provenance_digest: byok_wire::v9::input_preparation::HexDigest	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::request_format	field	request_format	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::request_format: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::tarball_integrity	field	tarball_integrity	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::tarball_integrity: byok_wire::v9::input_preparation::TarballIntegrity	all	-
+byok-wire	byok_wire::v9::input_preparation::PackageRuntimeIdentity::upstream_commit	field	upstream_commit	pub byok_wire::v9::input_preparation::PackageRuntimeIdentity::upstream_commit: byok_wire::v9::common::OpaqueId	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationModel	struct	PreparationModel	pub struct byok_wire::v9::input_preparation::PreparationModel	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationModel::api	field	api	pub byok_wire::v9::input_preparation::PreparationModel::api: byok_wire::v9::input_preparation::ModelApi	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationModel::base_url	field	base_url	pub byok_wire::v9::input_preparation::PreparationModel::base_url: byok_wire::v9::input_preparation::OpaqueText	all	-
@@ -5221,18 +5310,124 @@ byok-wire	byok_wire::v9::input_preparation::PreparationOptions::max_tokens	field
 byok-wire	byok_wire::v9::input_preparation::PreparationOptions::reasoning_effort	field	reasoning_effort	pub byok_wire::v9::input_preparation::PreparationOptions::reasoning_effort: core::option::Option<byok_wire::v9::input_preparation::ThinkingLevel>	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationOptions::temperature	field	temperature	pub byok_wire::v9::input_preparation::PreparationOptions::temperature: core::option::Option<byok_wire::v9::json::Number>	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationOptions::tool_choice	field	tool_choice	pub byok_wire::v9::input_preparation::PreparationOptions::tool_choice: core::option::Option<byok_wire::v9::input_preparation::ToolChoice>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationProjection	struct	PreparationProjection	pub struct byok_wire::v9::input_preparation::PreparationProjection	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationProjection::digest	field	digest	pub byok_wire::v9::input_preparation::PreparationProjection::digest: byok_wire::v9::input_preparation::HexDigest	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationProjection::kind	field	kind	pub byok_wire::v9::input_preparation::PreparationProjection::kind: byok_wire::v9::input_preparation::ProjectionKind	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationProjection::version	field	version	pub byok_wire::v9::input_preparation::PreparationProjection::version: byok_wire::v9::Int<3, 3>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt	struct	PreparationReceipt	pub struct byok_wire::v9::input_preparation::PreparationReceipt	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::artifact	field	artifact	pub byok_wire::v9::input_preparation::PreparationReceipt::artifact: core::option::Option<byok_wire::v9::input_preparation::ArtifactSummary>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::artifact_expires_at	field	artifact_expires_at	pub byok_wire::v9::input_preparation::PreparationReceipt::artifact_expires_at: byok_wire::v9::common::Timestamp	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::binding	field	binding	pub byok_wire::v9::input_preparation::PreparationReceipt::binding: byok_wire::v9::input_preparation::ReceiptBinding	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::counter	field	counter	pub byok_wire::v9::input_preparation::PreparationReceipt::counter: core::option::Option<byok_wire::v9::input_preparation::CounterEvidence>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::detail	field	detail	pub byok_wire::v9::input_preparation::PreparationReceipt::detail: core::option::Option<byok_wire::v9::common::OpaqueId>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::readiness_reasons	field	readiness_reasons	pub byok_wire::v9::input_preparation::PreparationReceipt::readiness_reasons: byok_wire::v9::List<byok_wire::v9::input_preparation::ReadinessReason, 0, 16>	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::ready	field	ready	pub byok_wire::v9::input_preparation::PreparationReceipt::ready: bool	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::reference	field	reference	pub byok_wire::v9::input_preparation::PreparationReceipt::reference: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationReceipt::state	field	state	pub byok_wire::v9::input_preparation::PreparationReceipt::state: byok_wire::v9::input_preparation::PreparationState	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason	enum	PreparationRejectionReason	pub enum byok_wire::v9::input_preparation::PreparationRejectionReason	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::AuthorityUnavailable	variant	AuthorityUnavailable	pub byok_wire::v9::input_preparation::PreparationRejectionReason::AuthorityUnavailable	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::BadRequest	variant	BadRequest	pub byok_wire::v9::input_preparation::PreparationRejectionReason::BadRequest	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::Cancelled	variant	Cancelled	pub byok_wire::v9::input_preparation::PreparationRejectionReason::Cancelled	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::ContextHashMismatch	variant	ContextHashMismatch	pub byok_wire::v9::input_preparation::PreparationRejectionReason::ContextHashMismatch	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::ContextUnresolvable	variant	ContextUnresolvable	pub byok_wire::v9::input_preparation::PreparationRejectionReason::ContextUnresolvable	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::CounterInterrupted	variant	CounterInterrupted	pub byok_wire::v9::input_preparation::PreparationRejectionReason::CounterInterrupted	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::CounterUnavailable	variant	CounterUnavailable	pub byok_wire::v9::input_preparation::PreparationRejectionReason::CounterUnavailable	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::DeadlineElapsed	variant	DeadlineElapsed	pub byok_wire::v9::input_preparation::PreparationRejectionReason::DeadlineElapsed	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::DurableWriteFailed	variant	DurableWriteFailed	pub byok_wire::v9::input_preparation::PreparationRejectionReason::DurableWriteFailed	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::InputPreparationRecordLogUnsupported	variant	InputPreparationRecordLogUnsupported	pub byok_wire::v9::input_preparation::PreparationRejectionReason::InputPreparationRecordLogUnsupported	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::InputPreparationUnconfigured	variant	InputPreparationUnconfigured	pub byok_wire::v9::input_preparation::PreparationRejectionReason::InputPreparationUnconfigured	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::LimitExceeded	variant	LimitExceeded	pub byok_wire::v9::input_preparation::PreparationRejectionReason::LimitExceeded	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::NotFound	variant	NotFound	pub byok_wire::v9::input_preparation::PreparationRejectionReason::NotFound	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::ObservationDrift	variant	ObservationDrift	pub byok_wire::v9::input_preparation::PreparationRejectionReason::ObservationDrift	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::PolicyRevisionMismatch	variant	PolicyRevisionMismatch	pub byok_wire::v9::input_preparation::PreparationRejectionReason::PolicyRevisionMismatch	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::RequestConflict	variant	RequestConflict	pub byok_wire::v9::input_preparation::PreparationRejectionReason::RequestConflict	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::RpcFrameTooLarge	variant	RpcFrameTooLarge	pub byok_wire::v9::input_preparation::PreparationRejectionReason::RpcFrameTooLarge	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::RuntimeIdentityUnavailable	variant	RuntimeIdentityUnavailable	pub byok_wire::v9::input_preparation::PreparationRejectionReason::RuntimeIdentityUnavailable	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::ScopeDenied	variant	ScopeDenied	pub byok_wire::v9::input_preparation::PreparationRejectionReason::ScopeDenied	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::ToolsetsUnobservable	variant	ToolsetsUnobservable	pub byok_wire::v9::input_preparation::PreparationRejectionReason::ToolsetsUnobservable	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::UnsupportedInput	variant	UnsupportedInput	pub byok_wire::v9::input_preparation::PreparationRejectionReason::UnsupportedInput	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::PreparationRejectionReason::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationRejectionReason::new	method	new	pub fn byok_wire::v9::input_preparation::PreparationRejectionReason::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSelection	struct	PreparationSelection	pub struct byok_wire::v9::input_preparation::PreparationSelection	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSelection::model	field	model	pub byok_wire::v9::input_preparation::PreparationSelection::model: byok_wire::v9::input_preparation::PreparationModel	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSelection::options	field	options	pub byok_wire::v9::input_preparation::PreparationSelection::options: byok_wire::v9::input_preparation::PreparationOptions	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSource	struct	PreparationSource	pub struct byok_wire::v9::input_preparation::PreparationSource	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSource::digest	field	digest	pub byok_wire::v9::input_preparation::PreparationSource::digest: byok_wire::v9::common::OpaqueId	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparationSource::revision	field	revision	pub byok_wire::v9::input_preparation::PreparationSource::revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState	enum	PreparationState	pub enum byok_wire::v9::input_preparation::PreparationState	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::Cancelled	variant	Cancelled	pub byok_wire::v9::input_preparation::PreparationState::Cancelled	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::CounterInterrupted	variant	CounterInterrupted	pub byok_wire::v9::input_preparation::PreparationState::CounterInterrupted	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::Counting	variant	Counting	pub byok_wire::v9::input_preparation::PreparationState::Counting	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::Failed	variant	Failed	pub byok_wire::v9::input_preparation::PreparationState::Failed	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::Prepared	variant	Prepared	pub byok_wire::v9::input_preparation::PreparationState::Prepared	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::Reserved	variant	Reserved	pub byok_wire::v9::input_preparation::PreparationState::Reserved	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::PreparationState::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::PreparationState::new	method	new	pub fn byok_wire::v9::input_preparation::PreparationState::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory	enum	PreparedMemory	pub enum byok_wire::v9::input_preparation::PreparedMemory	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory::None	variant	None	pub byok_wire::v9::input_preparation::PreparedMemory::None	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory::Read	variant	Read	pub byok_wire::v9::input_preparation::PreparedMemory::Read	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory::ReadWrite	variant	ReadWrite	pub byok_wire::v9::input_preparation::PreparedMemory::ReadWrite	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::PreparedMemory::as_str(self) -> &'static str	all	-
 byok-wire	byok_wire::v9::input_preparation::PreparedMemory::new	method	new	pub fn byok_wire::v9::input_preparation::PreparedMemory::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::ProgramRuntimeIdentity	struct	ProgramRuntimeIdentity	pub struct byok_wire::v9::input_preparation::ProgramRuntimeIdentity	all	-
+byok-wire	byok_wire::v9::input_preparation::ProgramRuntimeIdentity::commit	field	commit	pub byok_wire::v9::input_preparation::ProgramRuntimeIdentity::commit: byok_wire::v9::input_preparation::GitCommit	all	-
+byok-wire	byok_wire::v9::input_preparation::ProgramRuntimeIdentity::name	field	name	pub byok_wire::v9::input_preparation::ProgramRuntimeIdentity::name: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ProgramRuntimeIdentity::version	field	version	pub byok_wire::v9::input_preparation::ProgramRuntimeIdentity::version: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ProjectionKind	enum	ProjectionKind	pub enum byok_wire::v9::input_preparation::ProjectionKind	all	-
+byok-wire	byok_wire::v9::input_preparation::ProjectionKind::ContentComplete	variant	ContentComplete	pub byok_wire::v9::input_preparation::ProjectionKind::ContentComplete	all	-
+byok-wire	byok_wire::v9::input_preparation::ProjectionKind::Unknown	variant	Unknown	pub byok_wire::v9::input_preparation::ProjectionKind::Unknown	all	-
+byok-wire	byok_wire::v9::input_preparation::ProjectionKind::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::ProjectionKind::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::ProjectionKind::new	method	new	pub fn byok_wire::v9::input_preparation::ProjectionKind::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason	enum	ReadinessReason	pub enum byok_wire::v9::input_preparation::ReadinessReason	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::AccountingPolicyInapplicable	variant	AccountingPolicyInapplicable	pub byok_wire::v9::input_preparation::ReadinessReason::AccountingPolicyInapplicable	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::AccountingPolicyMissing	variant	AccountingPolicyMissing	pub byok_wire::v9::input_preparation::ReadinessReason::AccountingPolicyMissing	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::ArtifactExpired	variant	ArtifactExpired	pub byok_wire::v9::input_preparation::ReadinessReason::ArtifactExpired	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::Cancelled	variant	Cancelled	pub byok_wire::v9::input_preparation::ReadinessReason::Cancelled	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::CounterAuthorityNotProduction	variant	CounterAuthorityNotProduction	pub byok_wire::v9::input_preparation::ReadinessReason::CounterAuthorityNotProduction	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::CounterCoverageIncomplete	variant	CounterCoverageIncomplete	pub byok_wire::v9::input_preparation::ReadinessReason::CounterCoverageIncomplete	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::CounterInterrupted	variant	CounterInterrupted	pub byok_wire::v9::input_preparation::ReadinessReason::CounterInterrupted	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::Failed	variant	Failed	pub byok_wire::v9::input_preparation::ReadinessReason::Failed	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::NotPrepared	variant	NotPrepared	pub byok_wire::v9::input_preparation::ReadinessReason::NotPrepared	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::ProjectionUnknown	variant	ProjectionUnknown	pub byok_wire::v9::input_preparation::ReadinessReason::ProjectionUnknown	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::RequestContentNotText	variant	RequestContentNotText	pub byok_wire::v9::input_preparation::ReadinessReason::RequestContentNotText	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::ResidualNotRuled	variant	ResidualNotRuled	pub byok_wire::v9::input_preparation::ReadinessReason::ResidualNotRuled	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::RuntimeContractSuperseded	variant	RuntimeContractSuperseded	pub byok_wire::v9::input_preparation::ReadinessReason::RuntimeContractSuperseded	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::ReadinessReason::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::ReadinessReason::new	method	new	pub fn byok_wire::v9::input_preparation::ReadinessReason::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding	struct	ReceiptBinding	pub struct byok_wire::v9::input_preparation::ReceiptBinding	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::accounting_policy_ref	field	accounting_policy_ref	pub byok_wire::v9::input_preparation::ReceiptBinding::accounting_policy_ref: core::option::Option<byok_wire::v9::input_preparation::AccountingPolicy>	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::agent_memory	field	agent_memory	pub byok_wire::v9::input_preparation::ReceiptBinding::agent_memory: byok_wire::v9::input_preparation::PreparedMemory	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::agent_ref	field	agent_ref	pub byok_wire::v9::input_preparation::ReceiptBinding::agent_ref: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::device_id	field	device_id	pub byok_wire::v9::input_preparation::ReceiptBinding::device_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::policy_revision	field	policy_revision	pub byok_wire::v9::input_preparation::ReceiptBinding::policy_revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::profile_id	field	profile_id	pub byok_wire::v9::input_preparation::ReceiptBinding::profile_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::profile_revision	field	profile_revision	pub byok_wire::v9::input_preparation::ReceiptBinding::profile_revision: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::request_digest	field	request_digest	pub byok_wire::v9::input_preparation::ReceiptBinding::request_digest: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::runtime	field	runtime	pub byok_wire::v9::input_preparation::ReceiptBinding::runtime: byok_wire::v9::input_preparation::RuntimeIdentity	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::scope_id	field	scope_id	pub byok_wire::v9::input_preparation::ReceiptBinding::scope_id: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::source	field	source	pub byok_wire::v9::input_preparation::ReceiptBinding::source: byok_wire::v9::input_preparation::PreparationSource	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::target	field	target	pub byok_wire::v9::input_preparation::ReceiptBinding::target: byok_wire::v9::input_preparation::CounterTarget	all	-
+byok-wire	byok_wire::v9::input_preparation::ReceiptBinding::terminal_projection	field	terminal_projection	pub byok_wire::v9::input_preparation::ReceiptBinding::terminal_projection: core::option::Option<byok_wire::v9::offer::TerminalProjection>	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualKey	struct	ResidualKey	pub struct byok_wire::v9::input_preparation::ResidualKey	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualKey::key	field	key	pub byok_wire::v9::input_preparation::ResidualKey::key: byok_wire::v9::common::OpaqueId	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualKey::value_class	field	value_class	pub byok_wire::v9::input_preparation::ResidualKey::value_class: byok_wire::v9::input_preparation::ResidualValueClass	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass	enum	ResidualValueClass	pub enum byok_wire::v9::input_preparation::ResidualValueClass	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::Boolean	variant	Boolean	pub byok_wire::v9::input_preparation::ResidualValueClass::Boolean	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::BoundedInteger	variant	BoundedInteger	pub byok_wire::v9::input_preparation::ResidualValueClass::BoundedInteger	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::BoundedNumber	variant	BoundedNumber	pub byok_wire::v9::input_preparation::ResidualValueClass::BoundedNumber	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::ClosedEnum	variant	ClosedEnum	pub byok_wire::v9::input_preparation::ResidualValueClass::ClosedEnum	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::Constant	variant	Constant	pub byok_wire::v9::input_preparation::ResidualValueClass::Constant	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::FiniteNumber	variant	FiniteNumber	pub byok_wire::v9::input_preparation::ResidualValueClass::FiniteNumber	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::NonemptyString	variant	NonemptyString	pub byok_wire::v9::input_preparation::ResidualValueClass::NonemptyString	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::ObjectShape	variant	ObjectShape	pub byok_wire::v9::input_preparation::ResidualValueClass::ObjectShape	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::ResidualValueClass::as_str(self) -> &'static str	all	-
+byok-wire	byok_wire::v9::input_preparation::ResidualValueClass::new	method	new	pub fn byok_wire::v9::input_preparation::ResidualValueClass::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::RuntimeIdentity	enum	RuntimeIdentity	pub enum byok_wire::v9::input_preparation::RuntimeIdentity	all	-
+byok-wire	byok_wire::v9::input_preparation::RuntimeIdentity::Package	variant	Package	pub byok_wire::v9::input_preparation::RuntimeIdentity::Package(byok_wire::v9::input_preparation::PackageRuntimeIdentity)	all	-
+byok-wire	byok_wire::v9::input_preparation::RuntimeIdentity::Program	variant	Program	pub byok_wire::v9::input_preparation::RuntimeIdentity::Program(byok_wire::v9::input_preparation::ProgramRuntimeIdentity)	all	-
+byok-wire	byok_wire::v9::input_preparation::TarballIntegrity	struct	TarballIntegrity	pub struct byok_wire::v9::input_preparation::TarballIntegrity(_)	all	-
+byok-wire	byok_wire::v9::input_preparation::TarballIntegrity::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::TarballIntegrity::as_str(&self) -> &str	all	-
+byok-wire	byok_wire::v9::input_preparation::TarballIntegrity::new	method	new	pub fn byok_wire::v9::input_preparation::TarballIntegrity::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
 byok-wire	byok_wire::v9::input_preparation::ThinkingFormat	enum	ThinkingFormat	pub enum byok_wire::v9::input_preparation::ThinkingFormat	all	-
 byok-wire	byok_wire::v9::input_preparation::ThinkingFormat::AntLing	variant	AntLing	pub byok_wire::v9::input_preparation::ThinkingFormat::AntLing	all	-
 byok-wire	byok_wire::v9::input_preparation::ThinkingFormat::Baseten	variant	Baseten	pub byok_wire::v9::input_preparation::ThinkingFormat::Baseten	all	-
@@ -5269,6 +5464,12 @@ byok-wire	byok_wire::v9::input_preparation::ToolChoice::Auto	variant	Auto	pub by
 byok-wire	byok_wire::v9::input_preparation::ToolChoice::None	variant	None	pub byok_wire::v9::input_preparation::ToolChoice::None	all	-
 byok-wire	byok_wire::v9::input_preparation::ToolChoice::as_str	method	as_str	pub fn byok_wire::v9::input_preparation::ToolChoice::as_str(self) -> &'static str	all	-
 byok-wire	byok_wire::v9::input_preparation::ToolChoice::new	method	new	pub fn byok_wire::v9::input_preparation::ToolChoice::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields	struct	UsageFields	pub struct byok_wire::v9::input_preparation::UsageFields(_)	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields::get	method	get	pub fn byok_wire::v9::input_preparation::UsageFields::get(&self, &str) -> core::option::Option<byok_wire::v9::json::Number>	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields::is_empty	method	is_empty	pub fn byok_wire::v9::input_preparation::UsageFields::is_empty(&self) -> bool	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields::iter	method	iter	pub fn byok_wire::v9::input_preparation::UsageFields::iter(&self) -> impl core::iter::traits::iterator::Iterator<Item = (&byok_wire::v9::common::OpaqueId, byok_wire::v9::json::Number)>	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields::len	method	len	pub fn byok_wire::v9::input_preparation::UsageFields::len(&self) -> usize	all	-
+byok-wire	byok_wire::v9::input_preparation::UsageFields::new	method	new	pub fn byok_wire::v9::input_preparation::UsageFields::new(impl core::iter::traits::collect::IntoIterator<Item = (byok_wire::v9::common::OpaqueId, byok_wire::v9::json::Number)>) -> Self	all	-
 byok-wire	byok_wire::v9::json	module	json	pub mod byok_wire::v9::json	all	-
 byok-wire	byok_wire::v9::json::Json	enum	Json	pub enum byok_wire::v9::json::Json	all	-
 byok-wire	byok_wire::v9::json::Json::Array	variant	Array	pub byok_wire::v9::json::Json::Array(alloc::vec::Vec<byok_wire::v9::json::Json>)	all	-

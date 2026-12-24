@@ -62,8 +62,12 @@ bodies!(
 );
 
 mod blob;
+mod preparation;
 mod projection;
 pub use blob::{BlobDownloadUrlResponse, CreateBlobRequest, CreateBlobResponse};
+pub use preparation::{
+    InputPreparationCompletionRequest, InputPreparationReadback, InputPreparationReadbackState,
+};
 pub use projection::{
     HomeProjectionCompletion, HomeProjectionOutcome, HomeProjectionReadback, HomeProjectionStatus,
 };
