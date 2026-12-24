@@ -10,6 +10,7 @@ pub mod keys;
 mod pairing;
 mod provider;
 mod run;
+mod search;
 mod secret;
 mod service;
 
@@ -68,6 +69,9 @@ enum Action {
     /// Stop `byok run` before you change one
     #[command(subcommand)]
     Provider(provider::Action),
+    /// Device-local BYOK web search policy and keys for search-capable agents such as the built-in Pi
+    #[command(subcommand)]
+    Search(search::Action),
     /// `byok run` in the background, by launchd on macOS or systemd on Linux
     Service(service::Options),
     /// Looks for what keeps this device from its work, and says how to repair it. Changes nothing
@@ -181,6 +185,7 @@ fn act(
         Action::Service(options) => service::act(options, &place, &config, open_keys),
         Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
         Action::Provider(action) => provider::act(action, &config, &root, open_keys),
+        Action::Search(action) => search::act(action, &root, open_keys),
         Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
 }

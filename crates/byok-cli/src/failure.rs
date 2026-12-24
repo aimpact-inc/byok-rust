@@ -5,6 +5,7 @@ use byok_device::http::HttpError;
 use byok_device::identity::IdentityError;
 use byok_device::providers::ProviderError;
 use byok_device::sealed::MemberError;
+use byok_device::search::SearchError;
 use byok_platform::key_store::KeyStoreError;
 use std::fmt::Display;
 use std::process::ExitCode;
@@ -121,6 +122,31 @@ impl From<ProviderError> for Failure {
             | ProviderError::NothingToKeep
             | ProviderError::TooLong => Exit::Usage,
             ProviderError::Refused(_) | ProviderError::Index(_) | ProviderError::Random => {
+                Exit::Failed
+            }
+        };
+        Self::new(exit, error)
+    }
+}
+
+impl From<SearchError> for Failure {
+    fn from(error: SearchError) -> Self {
+        let exit = match error {
+            SearchError::KeyStore(error) => return error.into(),
+            SearchError::Entry => {
+                let hint =
+                    "`byok search clear` removes it, or configure it again with `byok search`";
+                return Self::new(Exit::Failed, error).hint(hint);
+            }
+            SearchError::Invalid(_)
+            | SearchError::InvalidSlot(_)
+            | SearchError::UnknownSlot(_)
+            | SearchError::MissingChange(_)
+            | SearchError::KeyRequired(_)
+            | SearchError::NothingToKeep(_)
+            | SearchError::Key
+            | SearchError::TooLong => Exit::Usage,
+            SearchError::MissingKey(_) | SearchError::Index(_) | SearchError::Random => {
                 Exit::Failed
             }
         };

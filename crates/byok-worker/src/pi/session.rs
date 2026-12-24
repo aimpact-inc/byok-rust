@@ -38,7 +38,7 @@ pub(super) struct Link {
     state: Mutex<State>,
     changed: Notify,
     protocol: Option<Protocol>,
-    key: Option<ProviderKey>,
+    secrets: Vec<ProviderKey>,
     redactor: Redactor,
     gate: Option<Arc<dyn ToolGate>>,
     tools: PiTools,
@@ -165,12 +165,26 @@ impl Link {
             closing: false,
             reason: String::new(),
         };
-        let redactor = Redactor::new(launch.provider_key.as_ref(), &launch.mcp_servers);
+        let redactor = Redactor::with_search(
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+            &launch.mcp_servers,
+        );
+        let secrets = launch
+            .provider_key
+            .into_iter()
+            .chain(
+                launch
+                    .search_keys
+                    .slots()
+                    .flat_map(|(_, list)| list.iter().cloned()),
+            )
+            .collect();
         let link = Self {
             state: Mutex::new(state),
             changed: Notify::new(),
             protocol: launch.provider.map(|provider| provider.protocol),
-            key: launch.provider_key,
+            secrets,
             redactor,
             gate: launch.tool_gate,
             tools,
@@ -197,7 +211,7 @@ impl Link {
             return Err(Refused::TooLong(self.frame_bytes));
         }
         // pi would refuse it without saying which frame it means.
-        if self.key.as_ref().is_some_and(|key| quotes(&line, key)) {
+        if self.secrets.iter().any(|key| quotes(&line, key)) {
             return Err(Refused::Because("it contains the key".into()));
         }
         if stdin.try_send(line.into_bytes()).is_err() {
@@ -830,6 +844,8 @@ mod tests {
                 without_asking: false,
                 images: true,
                 skills: Vec::new(),
+                search: None,
+                search_keys: byok_runtime::SearchKeys::default(),
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());

@@ -12,6 +12,7 @@ use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, stored};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Runtimes, Scan};
+use byok_device::search::{KeyStateView, Search};
 use byok_platform::key_store::KeyStoreError;
 use byok_platform::service::{Service, ServiceError, State};
 use std::collections::BTreeMap;
@@ -76,7 +77,7 @@ impl Secrets for NoSecrets {
 struct Paired {
     pairing: StoredPairing,
     /// `None` while another process has the lock of the root.
-    device: Option<(Identity, Providers)>,
+    device: Option<(Identity, Providers, Search)>,
 }
 
 pub(crate) fn act(
@@ -108,17 +109,46 @@ pub(crate) fn act(
     let runtime = runtime()?;
     runtime.block_on(async {
         let mut providers = None;
+        let mut search = None;
         if let Some(Paired { pairing, device }) = paired {
             match device {
                 None => report.good("byok runs with this device root now"),
-                Some((identity, own)) => {
+                Some((identity, own, web_search)) => {
                     look_at_the_host(&mut report, &pairing, &identity).await;
                     providers = Some(own);
+                    search = Some(web_search);
                 }
             }
         }
+        if let Some(web_search) = &search {
+            match web_search.status() {
+                Ok(None) => {}
+                Ok(Some(configured)) => {
+                    let missing: Vec<_> = configured
+                        .slots
+                        .iter()
+                        .filter(|slot| slot.state == KeyStateView::Missing)
+                        .map(|slot| slot.slot.as_str())
+                        .collect();
+                    if missing.is_empty() {
+                        report.good("Web search is configured");
+                    } else {
+                        report.run(
+                            format!("Web search is missing key(s): {}", missing.join(", ")),
+                            "search tool --provider <PROVIDER>",
+                        );
+                    }
+                }
+                Err(error) => report.run(
+                    format!("Web search cannot be read: {error}"),
+                    "search clear",
+                ),
+            }
+        }
         match program {
-            Ok(program) => look_at_the_agents(&mut report, config, program, env, providers).await,
+            Ok(program) => {
+                look_at_the_agents(&mut report, config, program, env, providers, search).await
+            }
             Err(failure) => {
                 report.bad(failure.text, "Install byok again");
                 Ok(())
@@ -172,7 +202,8 @@ fn look_at_the_pairing(
         let settings = pairing::settings_of(&pairing)?;
         let identity = Identity::open(&locked, settings, open_keys()?)?;
         let providers = Providers::open(&locked, open_keys()?)?;
-        Ok((identity, providers))
+        let search = Search::open(&locked, open_keys()?)?;
+        Ok((identity, providers, search))
     })();
     let device = match device {
         Ok(device) => Some(device),
@@ -270,6 +301,7 @@ async fn look_at_the_agents(
     program: PathBuf,
     env: BTreeMap<OsString, OsString>,
     providers: Option<Providers>,
+    search: Option<Search>,
 ) -> Result<(), Failure> {
     let failed = |error: std::io::Error| Failure::new(Exit::Failed, error);
     // The device root is not touched, because agents of the last run may still work there.
@@ -294,7 +326,10 @@ async fn look_at_the_agents(
             Providers::open(&DeviceRoot::open(&place.join("none"))?, Box::new(NoSecrets))?
         }
     };
-    let runtimes = Runtimes::new(candidates, Arc::new(providers));
+    let mut runtimes = Runtimes::new(candidates, Arc::new(providers));
+    if let Some(search) = search {
+        runtimes = runtimes.with_search(Arc::new(search));
+    }
     let scan = runtimes.scan(&homes, env, HOST_APPROVES).await;
     let Scan {
         usable,

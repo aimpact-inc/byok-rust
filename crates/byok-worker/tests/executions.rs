@@ -210,6 +210,8 @@ impl Workspaces for Seams {
                 without_asking: false,
                 images: false,
                 skills: Vec::new(),
+                search: None,
+                search_keys: byok_runtime::SearchKeys::default(),
             },
             prompt: prompt.into(),
             host_approves: false,

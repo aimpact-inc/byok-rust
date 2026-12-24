@@ -25,6 +25,22 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         let read = io::stdin().take(length).read_to_string(&mut key);
         assert_eq!(read.unwrap() as u64, length);
     }
+    let mut search_keys = serde_json::Map::new();
+    if args
+        .iter()
+        .any(|arg| arg == "--rpc-startup-search-credential")
+    {
+        say(&json!({"type": "startup_search_credential_request"}));
+        let mut length = [0; 4];
+        io::stdin().read_exact(&mut length).unwrap();
+        let length = u32::from_be_bytes(length).into();
+        let mut raw = String::new();
+        let read = io::stdin().take(length).read_to_string(&mut raw);
+        assert_eq!(read.unwrap() as u64, length);
+        if let Value::Object(map) = serde_json::from_str::<Value>(&raw).unwrap() {
+            search_keys = map;
+        }
+    }
     let contract = if config["model"] == "next contract" {
         2
     } else {
@@ -42,6 +58,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let left = directory.join("left.json");
     let mut pi = Pi {
         key,
+        search_keys,
         pending: fs::read(&left).map_or(json!([]), |left| serde_json::from_slice(&left).unwrap()),
         turn: left.exists().then(|| "old".to_owned()),
         left,
@@ -73,6 +90,7 @@ fn say(frame: &Value) {
 
 struct Pi {
     key: String,
+    search_keys: serde_json::Map<String, Value>,
     /// The calls without a result, as in the file that an earlier process left.
     pending: Value,
     left: PathBuf,
@@ -170,6 +188,15 @@ impl Pi {
             }
             "quote" => {
                 let reason = format!("the provider does not know {}", self.key);
+                self.settle("failed", Some(&reason));
+            }
+            "quote_search" => {
+                let value = &self.search_keys[rest];
+                let secret = value
+                    .as_str()
+                    .or_else(|| value.as_array().and_then(|list| list[0].as_str()))
+                    .unwrap_or_default();
+                let reason = format!("search failed with {secret}");
                 self.settle("failed", Some(&reason));
             }
             // One call was handed over and one was not.

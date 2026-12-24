@@ -107,6 +107,7 @@ impl ScriptedRuntime {
             subscription: false,
             images: false,
             skills: false,
+            search: false,
         })
     }
 }

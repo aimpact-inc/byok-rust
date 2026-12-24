@@ -27,8 +27,8 @@ use byok_kernel::device::{
 use byok_kernel::{ApprovalId, AttemptId, Digest, MessageId};
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
-    ProviderKey, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
-    UserInput, Verdict, open_unless,
+    ProviderKey, Runtime, SearchKeys, Session, SessionRef, StillRunning, ToolCall, ToolGate,
+    ToolText, TurnEnd, UserInput, Verdict, open_unless,
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
@@ -690,6 +690,7 @@ impl Shared {
         &self,
         servers: &Servers,
         key: Option<&ProviderKey>,
+        search_keys: &SearchKeys,
     ) -> Result<Vec<Serving>, OpenError> {
         if servers.is_empty() {
             return Ok(Vec::new());
@@ -700,7 +701,11 @@ impl Shared {
         let servings = servers.open(gateway)?;
         let key = key.map(ProviderKey::expose);
         let addresses = servings.iter().map(Serving::secret);
-        servers.keep_back(key.into_iter().chain(addresses));
+        servers.keep_back(
+            key.into_iter()
+                .chain(search_keys.secrets())
+                .chain(addresses),
+        );
         Ok(servings)
     }
 
@@ -1307,7 +1312,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     };
     let opened = match at
         .shared
-        .serve(&servers, launch.provider_key.as_ref())
+        .serve(&servers, launch.provider_key.as_ref(), &launch.search_keys)
         .await
     {
         Ok(served) => {
