@@ -3,7 +3,7 @@
 
 mod support;
 
-use byok_bot_collaboration::content::*;
+use byok_bot_collaboration::content::{self, *};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, ThreadId, TurnId};
 use byok_wire::v9::json::Json;
@@ -83,6 +83,19 @@ fn a_message_says_the_role_and_nothing_else_that_stays_the_same() {
         schemas.dedup();
         assert_eq!(schemas.len(), 1);
     }
+}
+
+/// The introduction tells the Bot what to do while `models` is empty, so a message has to show that.
+#[test]
+fn a_message_shows_that_no_model_can_take_a_thread() {
+    let state = content::State::Main {
+        mode: Mode::Auto,
+        threads: Vec::new(),
+        models: Vec::new(),
+        routines: Vec::new(),
+    };
+    let text = message("do it", Some(&state), &[], &[]);
+    assert!(text.contains(r#""models":[]"#), "{text}");
 }
 
 #[test]
