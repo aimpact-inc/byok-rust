@@ -13,7 +13,7 @@ use byok_bot_collaboration::store::{Bots, Call, Error, Find, Intent, PassOn, Req
 use byok_bot_collaboration::turns::{
     Approved, Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
-use byok_bot_collaboration::views::{UNCLEAR_MS, Views};
+use byok_bot_collaboration::views::{Listed, UNCLEAR_MS, Views};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::extensions::{
     self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
@@ -28,6 +28,7 @@ use byok_wire::v9::http::HomeProjectionOutcome;
 use byok_wire::v9::offer::{AgentMemory, HomeAccess, Instruction, Offer, SessionSelection};
 use byok_wire::v9::{MessageType, Payload};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::future::pending;
 use std::pin::Pin;
 use std::slice;
@@ -64,6 +65,8 @@ struct Settings {
     model: &'static str,
     /// What the owner wrote about the model.
     note: Option<&'static str>,
+    /// The owner picked another one, which cannot take work.
+    replaces: Option<Replaced>,
     /// The account that the actions can use.
     account: Option<&'static str>,
 }
@@ -110,11 +113,13 @@ impl Product for Fixed {
     }
 
     async fn choice(&self, _: &TenantId, _: &BotId) -> Result<Choice, StoreError> {
+        let settings = self.0.lock().unwrap().clone();
         Ok(Choice {
             models: vec![Model {
                 id: "fast".into(),
-                note: self.0.lock().unwrap().note.map(Into::into),
+                note: settings.note.map(Into::into),
             }],
+            replaces: settings.replaces,
             accounts: vec![content::Account {
                 action: SEND.into(),
                 id: "a".into(),
@@ -288,6 +293,7 @@ impl Stage {
             device_limit: 16,
             model: "model",
             note: None,
+            replaces: None,
             account: Some("a"),
         };
         let stage = Self {
@@ -590,6 +596,53 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
     assert!(second.text().contains("\"last\":\"all of it\""));
+}
+
+#[tokio::test]
+async fn a_new_thread_says_which_picked_model_it_replaces() {
+    let mut stage = Stage::new().await;
+    let picked = Replaced {
+        picked: "best".into(),
+        reason: WhyReplaced::ReauthRequired,
+    };
+    stage.settings.lock().unwrap().replaces = Some(picked.clone());
+    // The owner names a model only for the second thread.
+    for (id, provider) in [("first", None), ("second", Some("fast"))] {
+        let thread = ThreadId::new(id).unwrap();
+        let open = Intent::OpenThread {
+            bot: BotId::new("bot").unwrap(),
+            id: thread.clone(),
+            routine: false,
+            title: Title::new(id).unwrap(),
+            provider: provider.map(Into::into),
+        };
+        stage.command(&owner(), open).await.unwrap();
+        let (host, first) = (stage.host(), said(thread, id, "do it"));
+        host.say(&tenant(), &owner(), first, stage.now)
+            .await
+            .unwrap();
+    }
+    assert_eq!(stage.offers().await.len(), 2);
+    let open = json!({"open_thread": [{
+        "localId": "a", "title": "third", "request": "the work", "provider": "fast", "reason": "x",
+    }]});
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    stage
+        .complete(&main, "third does it", "s1", Some(open))
+        .await;
+
+    let (views, tenant, owner) = (Views::new(stage.store()), tenant(), owner());
+    let of = (&BotId::new("bot").unwrap(), Listed::All);
+    let all = views.threads(&tenant, &owner, of, None, 9).await.unwrap();
+    let mut shown = BTreeMap::new();
+    for view in &all.items {
+        assert_eq!(view.thread.provider(), Some("fast"));
+        shown.insert(view.thread.title().as_str(), view.thread.replaces());
+    }
+    let picked = Some(&picked);
+    let expected = [("first", picked), ("second", None), ("third", picked)];
+    assert_eq!(shown, BTreeMap::from(expected));
 }
 
 #[tokio::test]

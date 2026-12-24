@@ -37,6 +37,8 @@ cargo test --package <改到的 crate> --locked
 cargo xtask arch
 ```
 
+改了公开接口，先跑 `cargo xtask api`，把生成的 `api.tsv` 一起提交，否则 `cargo xtask arch` 失败。
+
 PR 和 main 都不自动跑 CI。全量测试在里程碑手动触发 `CI` 工作流。
 
 提交信息和 PR 不写 AI 署名。

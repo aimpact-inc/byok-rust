@@ -1,7 +1,8 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
     Descriptor, FileRoot, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    SessionRef, Skill, ToolCall, ToolGate, Verdict, open, probe,
+    SearchFallback, SearchKeys, SearchRoute, SearchToolBackend, SearchToolProvider,
+    SearchToolTarget, SessionRef, Skill, ToolCall, ToolGate, Verdict, WebSearch, open, probe,
 };
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ fn launch() -> Launch {
         without_asking: false,
         images: false,
         skills: Vec::new(),
+        search: None,
+        search_keys: SearchKeys::default(),
     }
 }
 
@@ -56,7 +59,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 12] = [
+    let mut search_keys = SearchKeys::default();
+    search_keys.insert(
+        "tavily".into(),
+        vec![ProviderKey::new("tvly-secret".into())],
+    );
+    let cases: [(&str, Launch); 13] = [
         (
             "resume",
             Launch {
@@ -130,6 +138,27 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
                     name: "Review".into(),
                     dir: "/scratch/skills/0-review".into(),
                 }],
+                ..launch()
+            },
+        ),
+        (
+            "search",
+            Launch {
+                search: Some(WebSearch {
+                    route: SearchRoute::Auto {
+                        fallback: SearchFallback::Tool(SearchToolBackend::Single {
+                            target: SearchToolTarget {
+                                provider: SearchToolProvider::Tavily,
+                                endpoint: None,
+                                credential: None,
+                            },
+                            count: None,
+                        }),
+                        engine: None,
+                    },
+                    max_searches: None,
+                }),
+                search_keys,
                 ..launch()
             },
         ),
@@ -214,4 +243,46 @@ async fn a_launch_names_the_one_model_that_the_runtime_needs() {
         refused.map(drop),
         Err(OpenError::Missing("provider".into()))
     );
+}
+
+#[tokio::test]
+async fn search_is_refused_when_a_tool_gate_is_active_or_policy_is_missing() {
+    let runtime = ScriptedRuntime::new(Descriptor {
+        search: true,
+        tool_gate: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    });
+    let search = WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: SearchToolTarget {
+                provider: SearchToolProvider::Tavily,
+                endpoint: None,
+                credential: None,
+            },
+            count: Some(4),
+        }),
+        max_searches: None,
+    };
+    let gated = Launch {
+        search: Some(search.clone()),
+        tool_gate: Some(Arc::new(DenyAll)),
+        ..launch()
+    };
+    assert_eq!(
+        open(&runtime, gated).await.map(drop),
+        Err(OpenError::Unsupported("search".into()))
+    );
+    let mut keys = SearchKeys::default();
+    keys.insert("tavily".into(), vec![ProviderKey::new("tvly-only".into())]);
+    let missing_policy = Launch {
+        search_keys: keys,
+        ..launch()
+    };
+    assert_eq!(
+        open(&runtime, missing_policy).await.map(drop),
+        Err(OpenError::Missing("search".into()))
+    );
+    let roundtrip: WebSearch =
+        serde_json::from_str(&serde_json::to_string(&search).unwrap()).unwrap();
+    assert_eq!(roundtrip, search);
 }

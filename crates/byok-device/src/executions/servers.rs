@@ -41,6 +41,9 @@ impl Servers {
         for tools in work.tools.iter().flat_map(|tools| &tools.stdio) {
             servers.push(tools.clone());
         }
+        for tools in work.tools.iter().flat_map(|tools| &tools.remote) {
+            servers.push(tools.clone());
+        }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
             servers.push(message.clone());
@@ -146,6 +149,10 @@ impl Tools for Discreet {
 
     fn needs_arguments(&self) -> bool {
         self.tools.needs_arguments()
+    }
+
+    fn trusts_read_only_hint(&self) -> bool {
+        self.tools.trusts_read_only_hint()
     }
 
     fn is_for_read_only(&self, tool: &str) -> bool {

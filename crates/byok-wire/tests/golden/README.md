@@ -1,14 +1,14 @@
 # Golden fixtures of wire v9
 
 Copied unchanged from `packages/protocol/src/__tests__/golden/` in
-[aimpact-inc/byok-sdk](https://github.com/aimpact-inc/byok-sdk) at commit `ed772a78ef022ee0a330516a0c6e88235be3a189` (Apache-2.0).
+[aimpact-inc/byok-sdk](https://github.com/aimpact-inc/byok-sdk) at commit `52a63fe122cba3e11187dca0d50c2d8989724ec9` (Apache-2.0).
 The TypeScript SDK is the authority. Replace the files as a whole; never edit a line.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.envelopes.ndjson` | `b550aae26b88e95929cc94e4ec422c24dcf7fdd2a139b64a62b0ea7ffd4a7955` | `golden_v9.rs` |
-| `v9.http.ndjson` | `d266c84a91805691101494e1a705d0f83a0190f91329a9f94bc9a95ac98a6451` | `payloads.rs` |
-| `wire-v9.schema.json` | `8d2429ae4610a2f9ae4ed2ea45c77626853ac42e549b285c2aa0156abb847c7c` | M1, not read yet |
+| `v9.envelopes.ndjson` | `9290fe0bed3c0793514fa3a83debed14bd7c637a126e2c04c1e2889b18829439` | `golden_v9.rs` |
+| `v9.http.ndjson` | `7befec0b1796afa305383465b2b7d86b61614f2538bb861905c67aaea67595fa` | `payloads.rs` |
+| `wire-v9.schema.json` | `d76b248b6f4f4bf25209fd36dc02b9fd7b521df336896f307daad7d132148298` | M1, not read yet |
 
 ## Payloads and HTTP bodies
 
@@ -16,12 +16,12 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.outputs.ndjson` | `bcd69e6bbaed8b98ab25812dc935f739f5d34340b142ae9fd32027e244e88de0` | `payloads.rs` |
-| `v9.http-outputs.ndjson` | `a0a0755fccef5a2b3a8be379d6640fc6d1f156942ae9af2ed789415f3f5b257f` | `payloads.rs` |
-| `v9.cases.ndjson` | `041a5727795daad4ef4193285c7871e56c875552b9e434b6c92ee201390271b0` | `payloads.rs` |
+| `v9.outputs.ndjson` | `5c0e13d298438e95707c57ee96d39526a36a7724855d3980473d6b2951f64e0a` | `payloads.rs` |
+| `v9.http-outputs.ndjson` | `f6deae5f9103dc48401d4766fe207cacacf01d5cb15f78276339e5182631a02d` | `payloads.rs` |
+| `v9.cases.ndjson` | `d241645ac5c38ed03d9e23d64eb14f0af98cd7f78dcdeb9207def2800aab8a6c` | `payloads.rs` |
 
-- `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each golden envelope. Of 562 lines, 233 are `unchanged` and 329 have the same values in schema key order.
-- `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 46 lines, 38 are `unchanged` and 8 are in schema key order.
+- `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each active golden envelope. `v9.envelopes.ndjson` has 772 lines: 210 carry retired version 1 sealed members (kept as release evidence, refused on `sealed.v`) and 562 are active, of which 233 are `unchanged` and 329 have the same values in schema key order.
+- `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 119 lines, 103 are `unchanged` and 16 are in schema key order.
 - `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
 Two more inputs that TypeScript takes and this crate refuses have no row in the file:
@@ -34,18 +34,14 @@ An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritte
 To replace these files, export the TypeScript sources, link their packages, and run the script:
 
 ```bash
-git -C <byok-sdk> archive ed772a78e packages/protocol | tar x -C <export>
+git -C <byok-sdk> archive 52a63fe12 packages/protocol | tar x -C <export>
 ln -s <byok-sdk>/packages/protocol/node_modules <export>/packages/protocol/node_modules
 bun crates/byok-wire/tests/golden/generate-payloads.ts <export>
 ```
 
-These files hold sealed members of version 1, which this crate refuses. `payloads.rs` reads them as
-version 2: it changes `v` and adds a `sig` of 64 zero bytes in memory, and the files stay as they are.
-Only the shape of the member is checked there.
-
 # Golden fixtures of the signed bytes
 
-Copied unchanged from `packages/core/src/__tests__/golden/` at the same commit.
+Copied unchanged from `packages/core/src/__tests__/golden/` at commit `ed772a78ef022ee0a330516a0c6e88235be3a189`.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |

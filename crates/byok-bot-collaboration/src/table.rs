@@ -1,4 +1,5 @@
-//! What [`channel`](crate::channel) and [`routine`](crate::routine) do with the rows of their own.
+//! What [`channel`](crate::channel), [`dream`](crate::dream) and [`routine`](crate::routine) do
+//! with the rows of their own.
 
 use crate::store::rows::{Record, decode};
 use crate::turns::Profile;

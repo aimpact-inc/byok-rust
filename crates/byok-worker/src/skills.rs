@@ -432,6 +432,8 @@ mod tests {
             without_asking: false,
             images: false,
             skills: Vec::new(),
+            search: None,
+            search_keys: byok_runtime::SearchKeys::default(),
         }
     }
 
@@ -450,7 +452,7 @@ mod tests {
     #[test]
     fn delivers_skills_for_pi_claude_and_codex_and_cleans_up() {
         let root = tempfile::tempdir().unwrap();
-        let base = root.path().canonicalize().unwrap();
+        let base = Directory::full_path(&root.path().canonicalize().unwrap()).unwrap();
         let mut launch = make_launch(&base);
         launch.skills.push(staged_skill(
             &launch.scratch,
@@ -472,7 +474,7 @@ mod tests {
 
         // 2. Claude Code --plugin-dir bundle inside scratch.
         let plugin_dir = stage_claude(&launch).unwrap().unwrap();
-        assert!(plugin_dir.starts_with(&launch.scratch));
+        assert!(plugin_dir.starts_with(Directory::full_path(&launch.scratch).unwrap()));
         assert!(plugin_dir.join(".claude-plugin/plugin.json").is_file());
         assert!(plugin_dir.join("skills/0-review/SKILL.md").is_file());
         assert_eq!(

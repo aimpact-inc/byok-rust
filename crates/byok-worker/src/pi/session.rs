@@ -38,7 +38,7 @@ pub(super) struct Link {
     state: Mutex<State>,
     changed: Notify,
     protocol: Option<Protocol>,
-    key: Option<ProviderKey>,
+    secrets: Vec<ProviderKey>,
     redactor: Redactor,
     gate: Option<Arc<dyn ToolGate>>,
     tools: PiTools,
@@ -165,12 +165,26 @@ impl Link {
             closing: false,
             reason: String::new(),
         };
-        let redactor = Redactor::new(launch.provider_key.as_ref(), &launch.mcp_servers);
+        let redactor = Redactor::with_search(
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+            &launch.mcp_servers,
+        );
+        let secrets = launch
+            .provider_key
+            .into_iter()
+            .chain(
+                launch
+                    .search_keys
+                    .slots()
+                    .flat_map(|(_, list)| list.iter().cloned()),
+            )
+            .collect();
         let link = Self {
             state: Mutex::new(state),
             changed: Notify::new(),
             protocol: launch.provider.map(|provider| provider.protocol),
-            key: launch.provider_key,
+            secrets,
             redactor,
             gate: launch.tool_gate,
             tools,
@@ -197,7 +211,7 @@ impl Link {
             return Err(Refused::TooLong(self.frame_bytes));
         }
         // pi would refuse it without saying which frame it means.
-        if self.key.as_ref().is_some_and(|key| quotes(&line, key)) {
+        if self.secrets.iter().any(|key| quotes(&line, key)) {
             return Err(Refused::Because("it contains the key".into()));
         }
         if stdin.try_send(line.into_bytes()).is_err() {
@@ -554,11 +568,15 @@ impl Link {
                 self.event(state, Event::ToolStarted { call, name, input });
             }
             "tool_execution_end" => {
-                let (call, failed) = (text("toolCallId"), frame["isError"] == true);
+                let (call, name, failed) = (
+                    text("toolCallId"),
+                    text("toolName"),
+                    frame["isError"] == true,
+                );
                 let ended = Event::ToolEnded {
                     call,
                     failed,
-                    output: output(&frame["result"]),
+                    output: output(&name, &frame["result"], failed),
                 };
                 self.event(state, ended);
             }
@@ -703,13 +721,76 @@ impl Link {
     }
 }
 
-fn output(result: &Value) -> Option<ToolText> {
+/// Maximum JSON-escaped bytes of `content` kept inside the wire `task.progress` projection of a
+/// `todo` tool result so 200 tasks plus display text never spill the 64 KiB progress event budget.
+const TODO_PROGRESS_CONTENT_BYTES: usize = 4 * 1024;
+
+fn output(tool_name: &str, result: &Value, failed: bool) -> Option<ToolText> {
+    // pi-runtime wraps an external tool's raw response in `result.details.externalToolResult`.
+    // Project successful `todo` calls onto wire v9's `output.result.details.tasks` contract so
+    // Host `todo_progress` folds Pi's step counts without exposing `details` to the model.
+    if tool_name == "todo"
+        && !failed
+        && let Some(raw) = result
+            .get("details")
+            .and_then(|details| details.get("externalToolResult"))
+        && raw.get("isError") != Some(&Value::Bool(true))
+        && let Some(details) = raw.get("details")
+        && details.get("tasks").is_some_and(Value::is_array)
+    {
+        let content = bounded_todo_content(&result["content"]);
+        return Some(ToolText::Whole(
+            json!({
+                "result": {
+                    "content": content,
+                    "details": details,
+                }
+            })
+            .to_string(),
+        ));
+    }
     let parts = result["content"].as_array()?.iter().map(|part| {
         let kind = part["mimeType"].as_str().or(part["type"].as_str());
         let text = part["text"].as_str().map(ToOwned::to_owned);
         text.unwrap_or_else(|| format!("[{}]", kind.unwrap_or("unknown")))
     });
     Some(ToolText::Whole(parts.collect::<Vec<_>>().join("\n")))
+}
+
+fn bounded_todo_content(content: &Value) -> Value {
+    if content.to_string().len() <= TODO_PROGRESS_CONTENT_BYTES {
+        return content.clone();
+    }
+    let joined = content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let escaped_len = |ch: char| match ch {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
+    };
+    let budget = TODO_PROGRESS_CONTENT_BYTES.saturating_sub(32);
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in joined.char_indices() {
+        let need = escaped_len(ch);
+        if used + need > budget {
+            break;
+        }
+        used += need;
+        end = idx + ch.len_utf8();
+    }
+    let mut text = String::with_capacity(end + 3);
+    text.push_str(&joined[..end]);
+    text.push_str("...");
+    json!([{"type": "text", "text": text}])
 }
 
 /// pi says that a run failed in a field of its own, never in what the model wrote.
@@ -830,6 +911,8 @@ mod tests {
                 without_asking: false,
                 images: true,
                 skills: Vec::new(),
+                search: None,
+                search_keys: byok_runtime::SearchKeys::default(),
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
@@ -1129,5 +1212,115 @@ mod tests {
             assert!(pi.events.is_closed());
             assert_eq!(pi.link.prompt(says("b")), Err(ControlError::Closed));
         }
+    }
+
+    #[test]
+    fn todo_tool_execution_end_projects_details_for_wire_progress_and_skips_errors_and_other_tools()
+    {
+        use byok_wire::v9::common::ToolCallId;
+        use byok_wire::v9::event::{AgentEvent, TodoProgress, ToolValue, todo_progress};
+        use byok_wire::v9::json::Json;
+
+        let pi = Pi::new(16);
+        let todo_result = json!({
+            "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+            "details": {
+                "externalToolResult": {
+                    "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+                    "isError": false,
+                    "details": {
+                        "action": "update",
+                        "nextId": 6,
+                        "tasks": [
+                            {"id": 1, "subject": "a", "status": "completed"},
+                            {"id": 2, "subject": "b", "status": "completed"},
+                            {"id": 3, "subject": "c", "status": "completed"},
+                            {"id": 4, "subject": "d", "status": "in_progress"},
+                            {"id": 5, "subject": "e", "status": "pending"}
+                        ]
+                    }
+                }
+            }
+        });
+        let Some(ToolText::Whole(projected)) = output("todo", &todo_result, false) else {
+            panic!("expected projected json output");
+        };
+        let events = [
+            AgentEvent::ToolUse {
+                agent_path: None,
+                tool: "todo".into(),
+                mcp: None,
+                input: Some(
+                    ToolValue::new(Json::parse(r#"{"action":"update"}"#).unwrap()).unwrap(),
+                ),
+                tool_call_id: Some(ToolCallId::new("call-1").unwrap()),
+                spill: None,
+            },
+            AgentEvent::ToolResult {
+                agent_path: None,
+                tool: "todo".into(),
+                mcp: None,
+                output: Some(ToolValue::new(Json::parse(&projected).unwrap()).unwrap()),
+                tool_call_id: Some(ToolCallId::new("call-1").unwrap()),
+                is_error: Some(false),
+                spill: None,
+            },
+        ];
+        assert_eq!(
+            todo_progress(&events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // Failed todo call stays plain text (never projects details).
+        assert_eq!(
+            output("todo", &todo_result, true),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        // Non-todo tools (e.g. MCP servers) never have custom `details` projected onto output.
+        assert_eq!(
+            output("mcp__host__ask", &todo_result, false),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        // Raw externalToolResult marked isError=true or missing tasks[] stays plain text.
+        let mut raw_error = todo_result.clone();
+        raw_error["details"]["externalToolResult"]["isError"] = json!(true);
+        assert_eq!(
+            output("todo", &raw_error, false),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        let mut missing_tasks = todo_result.clone();
+        missing_tasks["details"]["externalToolResult"]["details"] = json!({"action": "list"});
+        assert_eq!(
+            output("todo", &missing_tasks, false),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        // Oversized content is bounded in the wire projection while preserving `details.tasks`.
+        let mut big_content = todo_result;
+        big_content["content"] = json!([{"type": "text", "text": "\"".repeat(20_000)}]);
+        let Some(ToolText::Whole(bounded)) = output("todo", &big_content, false) else {
+            panic!("expected projected json output");
+        };
+        assert!(
+            bounded.len() < TODO_PROGRESS_CONTENT_BYTES + 1024,
+            "projected output too large: {}",
+            bounded.len()
+        );
+        let parsed: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(
+            parsed["result"]["details"]["tasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        drop(pi);
     }
 }

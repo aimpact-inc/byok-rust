@@ -67,7 +67,7 @@ impl Tracked {
     }
 
     pub(super) fn keep(&mut self, table: &Table, found: Found) {
-        if system::ADOPTS && table.runs(self.root()) {
+        if system::ADOPTS && table.adopts(self.root()) {
             self.strangers = table
                 .iter()
                 .filter(|entry| !found.holds(entry.id.pid) && table.has_ancestors(entry))
@@ -87,7 +87,7 @@ impl Tracked {
     /// at two looks creates nothing any more, also while its owner still holds it.
     pub(super) fn can_have_created(&self, table: &Table, orphan: &Entry) -> bool {
         self.empty < 2
-            && !table.runs(self.root())
+            && !table.adopts(self.root())
             && orphan.id.start >= self.root().start
             && !self.strangers.contains(&orphan.id)
     }

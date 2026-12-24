@@ -8,6 +8,8 @@
 //! opened again must have the same words, see [`Gateway::serve`].
 
 mod listed;
+mod mcp;
+mod remote;
 mod server;
 mod stdio;
 mod submit_result;
@@ -23,6 +25,12 @@ use byok_runtime::{McpServer, OpenError, ToolCall};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+pub(crate) use mcp::validate_server_name as validate_mcp_server_name;
+pub use remote::{
+    AllowlistEntry, ApprovalDecision, RemoteApprover, RemoteAuth, RemoteError, RemoteMcpStore,
+    RemotePermission, RemoteSecret, RemoteSecretChange, RemoteServer, RemoteServerRecord,
+    RemoteSpec, RemoteToolRequest,
+};
 use serde_json::value::RawValue;
 use server::Server;
 use std::collections::HashMap;
@@ -31,7 +39,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
-pub(crate) use stdio::validate_server_name as stdio_validate_name;
 pub use stdio::{GatePermission, StdioServer, StdioSpec};
 pub use submit_result::SubmitResult;
 use tokio::net::{TcpListener, TcpStream};
@@ -76,6 +83,13 @@ pub trait Tools: Send + Sync {
     /// them out when the model writes an empty text.
     fn needs_arguments(&self) -> bool {
         false
+    }
+
+    /// Whether an agent that only reads may trust `annotations.readOnlyHint` from this server's
+    /// tool definitions. Remote MCP servers return `false` per ADR-0013 #4 because a remote
+    /// server's self-declared `readOnlyHint` is untrusted.
+    fn trusts_read_only_hint(&self) -> bool {
+        true
     }
 
     /// Whether an agent that only reads gets this tool, although its definition does not say that it
@@ -246,6 +260,40 @@ impl Gateway {
         }
     }
 
+    /// Connects to a registered remote `streamable-http` MCP server in `store` (loading any API
+    /// key or bearer token exclusively from `KeyStore`), enforces the device-persisted URL-bound
+    /// allowlist and `approver`, and serves it over this gateway for one session.
+    ///
+    /// If serving fails after connecting, the remote MCP session is closed before returning the
+    /// error. Per ADR-0013 #4, when `read_only` is `true`, zero remote tools are exposed even when
+    /// the remote server declares `annotations.readOnlyHint: true`.
+    pub async fn serve_remote(
+        &self,
+        store: &RemoteMcpStore,
+        id: &str,
+        approver: Option<Arc<dyn RemoteApprover>>,
+        read_only: bool,
+    ) -> Result<Serving, OpenError> {
+        let remote = store
+            .connect(id, self.limits)
+            .await
+            .map_err(OpenError::from)?;
+        let (session, open) = Grant::new();
+        let permission = Arc::new(RemotePermission::with_grant(
+            store.clone(),
+            remote.clone(),
+            approver,
+            open.clone(),
+        ));
+        match self.serve_with(remote.clone(), permission, read_only, session, open) {
+            Ok(serving) => Ok(serving),
+            Err(error) => {
+                remote.close().await;
+                Err(error)
+            }
+        }
+    }
+
     /// Opens a server for one session. `read_only` is that of the launch, see
     /// [`byok_runtime::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
     /// first launch before it resumes a session: with other tools, or other words about them, its
@@ -257,6 +305,17 @@ impl Gateway {
         read_only: bool,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
+        self.serve_with(tools, permission, read_only, session, open)
+    }
+
+    fn serve_with(
+        &self,
+        tools: Arc<dyn Tools>,
+        permission: Arc<dyn Permission>,
+        read_only: bool,
+        session: GrantHolder,
+        open: Grant,
+    ) -> Result<Serving, OpenError> {
         let listed = listed(&*tools, read_only)?;
         let server = Server::new(&listed, tools, permission, self.limits, open)?;
         let Listed {
@@ -290,7 +349,9 @@ pub(crate) fn listed(tools: &dyn Tools, read_only: bool) -> Result<Listed, OpenE
     if !read_only {
         return Ok(listed);
     }
-    listed.for_read_only(|tool| tools.is_for_read_only(tool))
+    listed.for_read_only(tools.trusts_read_only_hint(), |tool| {
+        tools.is_for_read_only(tool)
+    })
 }
 
 /// The tools of one session. Dropping it makes the address worthless and ends the calls that run.

@@ -21,6 +21,7 @@ const NOTHING: Reach<'static> = Reach {
     open_routines: None,
     active: 0,
     providers: &[],
+    replaces: None,
     limits: &Limits::DEFAULT,
 };
 
@@ -40,11 +41,6 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
         "a result that is applied twice",
         2,
         "`Command::End` finds no run",
-    ),
-    (
-        "an answer of the owner charged to another root",
-        4,
-        "a test of TS adds it by hand; no command makes one",
     ),
     ("an emoji that is not one", 13, "B-3, at the border"),
     (
@@ -69,8 +65,9 @@ const NOT_PORTED: &[(&str, usize, &str)] = &[
     ("cost limits", 5, "dropped: nothing reports a cost"),
     (
         "a message with the authority of a Bot",
-        2,
-        "dropped: no command makes one",
+        4,
+        "`admitUserInput` takes text that the Host wrote, and no command here does. \
+         `Command::Send` holds only the words of a person",
     ),
 ];
 
@@ -122,23 +119,6 @@ const DIFFERENCES: &[Difference] = &[
         rule: "applyTurnOutcome",
         results: &[(1, "[]", "[\"no bot_stopped\"]")],
         why: "TS writes a line for the audit. Here the end of the turn says what was not asked.",
-    },
-    Difference {
-        rule: "expireQuestions",
-        results: &[
-            (
-                1,
-                "[\"a by expiry, own root, owner\"]",
-                "[\"a by expiry, same root, owner\"]",
-            ),
-            (
-                1,
-                "[\"b by expiry, own root, owner\"]",
-                "[\"b by expiry, same root, owner\"]",
-            ),
-        ],
-        why: "The Bot chose the default answer itself, so the turn stays in the budget and the \
-              authority of the turn that asked.",
     },
     Difference {
         rule: "applyBotForward",
@@ -216,7 +196,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 728);
+    assert_eq!(matches, 745);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -380,7 +360,8 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     let row = json!({
         "id": id, "bot": "bot", "origin": origin, "title": row["title"],
         "created_at": row["createdAt"], "turns": turns_so_far,
-        "provider": row["provider"], "provider_reason": row["reason"], "state": state, "running": running,
+        "provider": row["provider"], "provider_reason": row["reason"],
+        "replaces": row["providerFallback"], "state": state, "running": running,
         "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since, "untold": [],
     });
     serde_json::from_value(row).unwrap()
@@ -585,6 +566,11 @@ fn with_asks(thread: &Thread, asks: &[Value]) -> Thread {
     serde_json::from_value(row).unwrap()
 }
 
+/// The model that the owner picked, and why the thread has another one.
+fn replaced(fallback: &Value) -> Option<Replaced> {
+    serde_json::from_value(fallback.clone()).unwrap()
+}
+
 fn status(case: &Value) -> Result<(String, String), &'static str> {
     let (row, facts, result) = (
         &case["args"]["thread"],
@@ -717,6 +703,8 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
         let reset = reset.as_ref().and_then(string);
         here += &format!(" {} {paths:?} {reset:?}", thread.unread());
     }
+    ts += &format!(" {:?}", replaced(&result["providerFallback"]).as_ref());
+    here += &format!(" {:?}", thread.replaces());
     Ok((ts, here))
 }
 
@@ -1032,9 +1020,6 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
     if ["user", "routine"].contains(&text(&turn["source"])) && turn["root"] != id {
         return Err("a turn charged to another root");
     }
-    if turn["source"] == "answer" && turn["root"] != id {
-        return Err("an answer of the owner charged to another root");
-    }
     let row = thread(state, thread_id, &Value::Null);
     let bot = bot(Standing::Active);
     let command = match text(&turn["source"]) {
@@ -1180,6 +1165,7 @@ fn start<'a>(
             opening: "1".into(),
             can_resume: true,
         },
+        replaces: None,
         room: Room {
             workers: &slots[0],
             device: &slots[1],
@@ -1283,6 +1269,7 @@ fn slot(case: &Value) -> Result<(String, String), &'static str> {
 
 // Coalescing.
 
+/// The limits that hold, with the default of each one that is not given, or the one that is refused.
 fn policy(case: &Value) -> (String, String) {
     let given = &case["args"][0];
     let value = |name: &str, default: u64| match &given[name] {
@@ -1293,10 +1280,30 @@ fn policy(case: &Value) -> (String, String) {
     let items = value("maxItems", Coalesce::MAX_MESSAGES as u64).unwrap() as usize;
     let bytes = value("maxBytes", Coalesce::MAX_BYTES as u64).unwrap() as usize;
     let context = number(&case["args"][1]) as usize;
-    // A fraction of a millisecond has no value of the type.
-    let policy = window.map(|window| Coalesce::new(window, items, bytes, context));
-    let here = policy.is_some_and(|policy| policy.is_ok());
-    (case["error"].is_null().to_string(), here.to_string())
+    let here = match window.map(|window| Coalesce::new(window, items, bytes, context)) {
+        Some(Ok(policy)) => format!("{policy:?}"),
+        Some(Err(error)) => error.to_string(),
+        // A fraction of a millisecond has no value of the type.
+        None => "window_ms is out of range".into(),
+    };
+    let ts = match case["error"].as_str() {
+        // Written out, because `Coalesce` cannot hold a value beyond the limits.
+        None => format!(
+            "Coalesce {{ window_ms: {}, max_messages: {}, max_bytes: {} }}",
+            case["result"]["windowMs"], case["result"]["maxItems"], case["result"]["maxBytes"]
+        ),
+        Some(error) => {
+            let names = [
+                ("windowMs", "window_ms"),
+                ("maxItems", "max_messages"),
+                ("maxBytes", "max_bytes"),
+            ];
+            let refused = |(name, _): &&(&str, &str)| error.contains(name);
+            let (_, name) = names.iter().find(refused).unwrap();
+            format!("{name} is out of range")
+        }
+    };
+    (ts, here)
 }
 
 /// What one more message does: `(turn, messages, whether more can join)`.
@@ -1901,23 +1908,33 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
         "authority": turn["authority"], "owner": "owner", "of_main": true });
     let active = bot(Standing::Active);
     let decision = if turn["source"] == "answer" {
-        let ask = json!({ "ask": "question", "root": "r", "question": "q", "expires_at": null });
-        let question =
-            json!({ "id": "q", "about": about, "text": "", "answers": { "answers": "text" } });
-        let end = QuestionEnd {
-            question: QuestionId::new("q").unwrap(),
-            at: 0,
-            ending: QuestionEnding::Closed,
+        let value = json!({ "answerKind": "single_choice", "recommended": "yes", "undoable": true,
+            "options": [{ "id": "yes", "label": "Yes" }, { "id": "no", "label": "No" }],
+            "expires": { "default": "yes", "minutes": 10 } });
+        let question = Question {
+            id: QuestionId::new("q").unwrap(),
+            about: serde_json::from_value(about).unwrap(),
+            text: String::new(),
+            answers: answers(&value).unwrap(),
+        };
+        // `isOwnerAnswer` in `rules/turn.ts`: only the default stays in the root of the question.
+        let is_default = turn["root"] != id;
+        let ask = json!({ "ask": "question", "root": "r", "question": "q",
+            "expires_at": if is_default { 0 } else { 1 } });
+        let answer = OnQuestion::Answer {
+            by: owner(),
+            answer: "yes".into(),
+            end: None,
         };
         let command = Command::Question {
             bot: &active,
             thread: &with_asks(row, &[ask]),
-            question: &serde_json::from_value(question).unwrap(),
+            question: &question,
             new: turn_id(id),
-            step: OnQuestion::Answer {
-                by: owner(),
-                answer: "yes".into(),
-                end: Some(&end),
+            step: if is_default {
+                OnQuestion::Expire
+            } else {
+                answer
             },
         };
         decide(command, 0)
@@ -2447,6 +2464,10 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     };
     let providers = args["providers"].as_array().unwrap().iter();
     let providers: Vec<String> = providers.map(|key| text(key).to_owned()).collect();
+    // The case has the answer of the Host about the picked model only in the thread that got it.
+    let opened = after["threads"].as_object().unwrap().iter();
+    let mut opened = opened.filter(|(id, _)| before["threads"][id.as_str()].is_null());
+    let replaces = opened.find_map(|(_, row)| replaced(&row["providerFallback"]));
     let reach = Reach {
         threads: &threads,
         reacted: &reacted,
@@ -2454,6 +2475,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         open_routines: None,
         active: number(&args["active"]) as usize,
         providers: &providers,
+        replaces: replaces.as_ref(),
         limits: &limits,
     };
     let items = args["items"].as_array().unwrap();
@@ -2782,7 +2804,8 @@ fn shown(place: String, thread: &Thread) -> String {
     let (title, provider) = (thread.title().as_str(), thread.provider());
     let by_bot = matches!(thread.origin(), Origin::Bot { .. });
     let reason = thread.provider_reason();
-    format!("{place} {title} {provider:?} {reason:?} {by_bot}")
+    let replaces = thread.replaces();
+    format!("{place} {title} {provider:?} {reason:?} {replaces:?} {by_bot}")
 }
 
 /// The messages of a turn, or what it quotes.

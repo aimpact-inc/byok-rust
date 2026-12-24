@@ -23,9 +23,10 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
-    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, Session,
-    SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
-    UserInput, Verdict, open, probe,
+    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, SearchKeys,
+    SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, Session, SessionRef,
+    Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput,
+    Verdict, WebSearch, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -247,6 +248,62 @@ fn text(events: &[Event]) -> String {
     texts.collect()
 }
 
+fn push_wire_tool_events(
+    wire_events: &mut Vec<byok_wire::v9::event::AgentEvent>,
+    events: &[Event],
+) {
+    use byok_wire::v9::common::ToolCallId;
+    use byok_wire::v9::event::{AgentEvent, ToolValue};
+    use byok_wire::v9::json::Json;
+
+    let mut names = std::collections::HashMap::<String, String>::new();
+    for event in events {
+        match event {
+            Event::ToolStarted { call, name, input } => {
+                names.insert(call.clone(), name.clone());
+                let input = input.as_ref().and_then(|value| match value {
+                    ToolText::Whole(raw) => Json::parse(raw)
+                        .ok()
+                        .and_then(|parsed| ToolValue::new(parsed).ok()),
+                    ToolText::Cut { .. } => None,
+                });
+                wire_events.push(AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: name.clone(),
+                    mcp: None,
+                    input,
+                    tool_call_id: ToolCallId::new(call.clone()).ok(),
+                    spill: None,
+                });
+            }
+            Event::ToolEnded {
+                call,
+                failed,
+                output,
+            } => {
+                let tool = names.remove(call).unwrap_or_default();
+                let output = output.as_ref().and_then(|value| match value {
+                    ToolText::Whole(raw) => {
+                        let json = Json::parse(raw).unwrap_or_else(|_| Json::String(raw.clone()));
+                        ToolValue::new(json).ok()
+                    }
+                    ToolText::Cut { .. } => None,
+                });
+                wire_events.push(AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool,
+                    mcp: None,
+                    output,
+                    tool_call_id: ToolCallId::new(call.clone()).ok(),
+                    is_error: Some(*failed),
+                    spill: None,
+                });
+            }
+            Event::Text { .. } | Event::Usage { .. } | Event::TurnEnded(_) => {}
+        }
+    }
+}
+
 /// An MCP server whose tools write a line into a file whenever they run. It lists them in another
 /// order every time, and `look` answers only when it runs twice at the same time. It also is a model
 /// that first wants two calls at once.
@@ -462,7 +519,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.0"));
+    assert_eq!(found.version.as_deref(), Some("0.1.1"));
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
@@ -581,7 +638,16 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(
             names,
-            ["bash", "edit", ASK, LOOK, "read", "web_fetch", "write"]
+            [
+                "bash",
+                "edit",
+                ASK,
+                LOOK,
+                "read",
+                "todo",
+                "web_fetch",
+                "write"
+            ]
         );
     }
     let bodies = rig.bodies();
@@ -1188,6 +1254,11 @@ mod with_a_fake {
                 "there is no such tool",
             ),
             ("read", json!({"path": "note"}), "as it was"),
+            (
+                "todo",
+                json!({"action": "create", "subject": "Plan review"}),
+                "Created #1: Plan review (pending)",
+            ),
             (ASK, json!({"text": "hello"}), "seen"),
         ] {
             let told = allow(&mut session, &questions, tool, arguments).await;
@@ -1202,7 +1273,113 @@ mod with_a_fake {
         let tools = tools.next().unwrap();
         let names = tools["tools"].as_array().unwrap().iter();
         let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read", "web_fetch", ASK, LOOK]);
+        assert_eq!(names, ["read", "web_fetch", "todo", ASK, LOOK]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn todo_passes_the_gate_isolates_state_and_emits_progress() {
+        use byok_wire::v9::event::{AgentEvent, TodoProgress, todo_progress};
+
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (launch_cfg, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch_cfg).await.unwrap();
+
+        let batch_create = json!({
+            "action": "create",
+            "tasks": [
+                {"subject": "Step 1"},
+                {"subject": "Step 2"},
+                {"subject": "Step 3"},
+                {"subject": "Step 4"},
+                {"subject": "Step 5"}
+            ]
+        });
+
+        // 1. ToolGate refusal must NOT mutate session todo state.
+        session
+            .control
+            .prompt(format!("use todo {batch_create}").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "todo");
+        answer
+            .send(Verdict::Deny {
+                reason: "nobody may edit todos".into(),
+            })
+            .unwrap();
+        let (denied_events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&denied_events), "nobody may edit todos");
+        assert!(
+            denied_events
+                .iter()
+                .any(|event| matches!(event, Event::ToolEnded { failed: true, .. }))
+        );
+
+        let listed = allow(&mut session, &questions, "todo", json!({"action": "list"})).await;
+        assert_eq!(listed, "No tasks");
+
+        // Helper collecting wire AgentEvents across turns to fold via byok-wire::todo_progress.
+        let mut wire_events: Vec<AgentEvent> = Vec::new();
+        let allow_and_record =
+            async |session: &mut Session, wire_events: &mut Vec<AgentEvent>, arguments: Value| {
+                session
+                    .control
+                    .prompt(format!("use todo {arguments}").into())
+                    .await
+                    .unwrap();
+                let (call, answer) = question(&questions).await;
+                assert_eq!(call.name, "todo");
+                answer.send(Verdict::Allow).unwrap();
+                let (events, end) = turn(&mut session.events).await;
+                assert_eq!(end, TurnEnd::Completed);
+                push_wire_tool_events(wire_events, &events);
+                text(&events)
+            };
+
+        // 2. Create 5 tasks, complete 3, start 1 -> folds to 3/5.
+        allow_and_record(&mut session, &mut wire_events, batch_create).await;
+        for id in [1_u64, 2, 3] {
+            allow_and_record(
+                &mut session,
+                &mut wire_events,
+                json!({"action": "update", "id": id, "status": "completed"}),
+            )
+            .await;
+        }
+        allow_and_record(
+            &mut session,
+            &mut wire_events,
+            json!({"action": "update", "id": 4, "status": "in_progress"}),
+        )
+        .await;
+        assert_eq!(
+            todo_progress(&wire_events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // 3. Invalid call fails closed and does NOT overwrite the 3/5 progress snapshot.
+        let err_text = allow_and_record(
+            &mut session,
+            &mut wire_events,
+            json!({"action": "update", "id": 1, "status": "pending"}),
+        )
+        .await;
+        assert!(err_text.contains("illegal transition"), "{err_text}");
+        assert_eq!(
+            todo_progress(&wire_events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // 4. Clearing empties the task list and resets progress to None.
+        let cleared =
+            allow_and_record(&mut session, &mut wire_events, json!({"action": "clear"})).await;
+        assert_eq!(cleared, "Cleared 5 tasks");
+        assert_eq!(todo_progress(&wire_events), None);
+
+        session.control.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1357,6 +1534,67 @@ mod with_a_fake {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn delivers_search_credentials_separately_and_pins_search_config() {
+        const SEARCH_KEY: &str = "tvly-secret-9c21-0000000000";
+        let rig = Rig::new();
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        let policy = WebSearch {
+            route: SearchRoute::Tool(SearchToolBackend::Single {
+                target: SearchToolTarget {
+                    provider: SearchToolProvider::Tavily,
+                    endpoint: None,
+                    credential: None,
+                },
+                count: Some(5),
+            }),
+            max_searches: Some(2),
+        };
+        let mut search_keys = SearchKeys::default();
+        search_keys.insert("tavily".into(), vec![ProviderKey::new(SEARCH_KEY.into())]);
+        launch.search = Some(policy.clone());
+        launch.search_keys = search_keys;
+
+        let runtime = rig.runtime(&launch).await;
+        probe(&runtime, launch.clone()).await.unwrap();
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let pi_json = fs::read_to_string(rig.stage.path("scratch/pi.json")).unwrap();
+        assert!(pi_json.contains("\"search\""), "{pi_json}");
+        assert!(!pi_json.contains(SEARCH_KEY), "{pi_json}");
+        let (events, end) = ask(&mut session, "quote_search tavily").await;
+        assert!(
+            matches!(end, TurnEnd::Failed { ref message, .. } if message.contains("[redacted]") && !message.contains(SEARCH_KEY)),
+            "{end:?} {events:?}"
+        );
+        let session_ref = session.control.session_ref();
+        session.control.close().await.unwrap();
+        assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
+
+        let mut resumed = launch.clone();
+        resumed.resume = Some(session_ref);
+        let session = rig.open(resumed.clone()).await.unwrap();
+        session.control.close().await.unwrap();
+
+        resumed.search = Some(WebSearch {
+            route: SearchRoute::Tool(SearchToolBackend::Single {
+                target: SearchToolTarget {
+                    provider: SearchToolProvider::Tavily,
+                    endpoint: None,
+                    credential: None,
+                },
+                count: Some(3),
+            }),
+            max_searches: Some(2),
+        });
+        let refused = rig.open(resumed).await.unwrap_err();
+        assert!(
+            matches!(&refused, OpenError::NotResumable(reason) if reason.contains("another search configuration")),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn no_call_runs_after_an_interrupt_and_a_pi_that_hangs_ends() {
         let rig = Rig::new();
         let host = Host::start(&rig, plain(), Some("seen"));
@@ -1436,9 +1674,21 @@ mod with_a_fake {
         let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
         assert_eq!(
             names,
-            ["read", "bash", "edit", "write", "web_fetch", ASK, LOOK]
+            [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "web_fetch",
+                "todo",
+                ASK,
+                LOOK
+            ]
         );
-        assert_eq!(parallel, [true, false, false, false, true, false, true]);
+        assert_eq!(
+            parallel,
+            [true, false, false, false, true, false, false, true]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1956,6 +2206,231 @@ async fn delivers_pinned_skills_to_pi_without_touching_home() {
         matches!(&refused, OpenError::NotResumable(reason) if reason.contains("other skills")),
         "{refused:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn real_pi_todo_tool_passes_gate_and_emits_wire_progress() {
+    use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+    let rig = Rig::new();
+    let (gate, questions) = gate();
+    let mut launch = rig.launch();
+    launch.tool_gate = Some(gate);
+    let mut session = rig.open(launch).await.unwrap();
+
+    let batch_create = json!({
+        "action": "create",
+        "tasks": [
+            {"subject": "Step 1"},
+            {"subject": "Step 2"},
+            {"subject": "Step 3"},
+            {"subject": "Step 4"},
+            {"subject": "Step 5"}
+        ]
+    });
+
+    // Gate denial leaves todo state empty.
+    session
+        .control
+        .prompt(format!("[[use todo {batch_create}]]").into())
+        .await
+        .unwrap();
+    let (call, answer) = question(&questions).await;
+    assert_eq!(call.name, "todo");
+    answer
+        .send(Verdict::Deny {
+            reason: "todo denied".into(),
+        })
+        .unwrap();
+    let (denied_events, end) = turn(&mut session.events).await;
+    assert_eq!(end, TurnEnd::Completed);
+    assert!(text(&denied_events).contains("todo denied"));
+
+    let mut wire_events = Vec::new();
+    for args in [
+        json!({"action": "list"}),
+        batch_create,
+        json!({"action": "update", "id": 1, "status": "completed"}),
+        json!({"action": "update", "id": 2, "status": "completed"}),
+        json!({"action": "update", "id": 3, "status": "completed"}),
+        json!({"action": "update", "id": 4, "status": "in_progress"}),
+    ] {
+        session
+            .control
+            .prompt(format!("[[use todo {args}]]").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "todo");
+        answer.send(Verdict::Allow).unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        if args["action"] == "list" {
+            assert!(text(&events).contains("No tasks"), "{}", text(&events));
+        }
+        push_wire_tool_events(&mut wire_events, &events);
+    }
+    assert_eq!(
+        todo_progress(&wire_events),
+        Some(TodoProgress { done: 3, total: 5 })
+    );
+    // Provider requests never include host-private `details`.
+    for body in rig.bodies() {
+        assert!(!body.to_string().contains("externalToolResult"), "{body}");
+    }
+    session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn executes_tavily_tool_search_with_separate_startup_credential() {
+    const MODEL_KEY: &str = "sk-model-search-test-0001";
+    const SEARCH_KEY: &str = "tvly-search-test-9999";
+    let rig = Rig::new();
+    let seen_search_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_capture = seen_search_auth.clone();
+    let server = std::thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+            let mut length = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() <= 2 {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap_or(0),
+                        "authorization" => auth = value.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            if length > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            if path == "/tavily/search" {
+                auth_capture.lock().unwrap().push(auth);
+                let payload = json!({
+                    "results": [{
+                        "title": "Rust Lang",
+                        "url": "https://www.rust-lang.org/",
+                        "content": "A systems programming language."
+                    }]
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                continue;
+            }
+            let sse = if index == 0 {
+                let chunk1 = json!({
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "web_search",
+                                    "arguments": "{\"query\":\"rust programming language\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                });
+                format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+            } else {
+                let body_str = String::from_utf8_lossy(&body);
+                assert!(body_str.contains("Rust Lang"), "{body_str}");
+                let chunk1 = json!({
+                    "id": "c2",
+                    "object": "chat.completion.chunk",
+                    "created": 2,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "content": "search ok" },
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "c2",
+                    "object": "chat.completion.chunk",
+                    "created": 2,
+                    "model": "test-model",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                });
+                format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let mut launch = rig.launch();
+    let mut model = provider(format!("http://127.0.0.1:{port}/v1"));
+    model.protocol = Protocol::OpenAiChat;
+    launch.provider = Some(model);
+    launch.provider_key = Some(ProviderKey::new(MODEL_KEY.into()));
+    launch.search = Some(WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: SearchToolTarget {
+                provider: SearchToolProvider::Tavily,
+                endpoint: Some(format!("http://127.0.0.1:{port}/tavily/search")),
+                credential: None,
+            },
+            count: Some(3),
+        }),
+        max_searches: Some(2),
+    });
+    let mut search_keys = SearchKeys::default();
+    search_keys.insert("tavily".into(), vec![ProviderKey::new(SEARCH_KEY.into())]);
+    launch.search_keys = search_keys;
+
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "search rust").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains("search ok"), "{events:?}");
+    session.control.close().await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(
+        *seen_search_auth.lock().unwrap(),
+        vec![format!("Bearer {SEARCH_KEY}")]
+    );
+    assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
 }
 
 #[test]

@@ -79,6 +79,8 @@ struct Agent {
     oldest: &'static str,
     /// The arguments that make the agent take the key over its stdin and keep it in memory.
     provider_key: Option<&'static [&'static str]>,
+    /// Arguments passed in every mode (for example enabling Codex's `update_plan` tool).
+    extra_args: &'static [&'static str],
     /// The rules of the user decide, and nobody answers a question. Without a rule the agent writes in
     /// its working directory and opens web pages.
     own_rules: Permissions,
@@ -134,6 +136,8 @@ const CODEX: Agent = Agent {
     id: "codex",
     oldest: "0.179.0",
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
+    // Codex >= 0.174 disables update_plan by default; enable it so turn/plan/updated reports todo progress.
+    extra_args: &["-c", "tools.update_plan.enabled=true"],
     own_rules: Permissions {
         native: Some("inherit"),
         args: &[],
@@ -191,6 +195,7 @@ const CLAUDE: Agent = Agent {
     id: "claude",
     oldest: "2.1.353",
     provider_key: None,
+    extra_args: &[],
     // `oar` cannot leave the mode to the user here, so `defaultMode` of the user does not apply. The
     // rules of the user do, and what this mode would ask about is denied.
     own_rules: Permissions {
@@ -219,8 +224,8 @@ const CLAUDE: Agent = Agent {
     without_project: |_| vec!["--setting-sources=user".into()],
     allow: |names| {
         let servers = names.iter().map(|name| format!("mcp__{name}"));
-        let web = ["WebFetch", "WebSearch"].map(String::from);
-        let allowed: Vec<_> = web.into_iter().chain(servers).collect();
+        let built_in = ["WebFetch", "WebSearch", "TodoWrite"].map(String::from);
+        let allowed: Vec<_> = built_in.into_iter().chain(servers).collect();
         vec![format!("--allowedTools={}", allowed.join(","))]
     },
     without_proxy: WithoutProxy {
@@ -256,6 +261,7 @@ impl Agent {
             subscription: true,
             images: true,
             skills: true,
+            search: false,
         }
     }
 
@@ -387,8 +393,11 @@ impl Agent {
         options.retained_bytes = Some(RETAINED_BYTES);
         options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
-        let args = permissions.args.iter();
-        let args = args.chain(key_args.into_iter().flatten());
+        let args = self
+            .extra_args
+            .iter()
+            .chain(permissions.args.iter())
+            .chain(key_args.into_iter().flatten());
         options.launch_args = (self.without_project)(&options.cwd);
         options.launch_args.extend(args.map(ToString::to_string));
         options.launch_args.extend(more_args);

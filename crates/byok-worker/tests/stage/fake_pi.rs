@@ -3,6 +3,7 @@
 
 use crate::stage::{HEARD, INSTRUCTIONS};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -25,6 +26,22 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         let read = io::stdin().take(length).read_to_string(&mut key);
         assert_eq!(read.unwrap() as u64, length);
     }
+    let mut search_keys = serde_json::Map::new();
+    if args
+        .iter()
+        .any(|arg| arg == "--rpc-startup-search-credential")
+    {
+        say(&json!({"type": "startup_search_credential_request"}));
+        let mut length = [0; 4];
+        io::stdin().read_exact(&mut length).unwrap();
+        let length = u32::from_be_bytes(length).into();
+        let mut raw = String::new();
+        let read = io::stdin().take(length).read_to_string(&mut raw);
+        assert_eq!(read.unwrap() as u64, length);
+        if let Value::Object(map) = serde_json::from_str::<Value>(&raw).unwrap() {
+            search_keys = map;
+        }
+    }
     let contract = if config["model"] == "next contract" {
         2
     } else {
@@ -42,12 +59,14 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let left = directory.join("left.json");
     let mut pi = Pi {
         key,
+        search_keys,
         pending: fs::read(&left).map_or(json!([]), |left| serde_json::from_slice(&left).unwrap()),
         turn: left.exists().then(|| "old".to_owned()),
         left,
         prompt: String::new(),
         turns: 0,
         open: 0,
+        pending_tools: BTreeMap::new(),
         results: Vec::new(),
     };
     let stage = crate::stage();
@@ -73,6 +92,7 @@ fn say(frame: &Value) {
 
 struct Pi {
     key: String,
+    search_keys: serde_json::Map<String, Value>,
     /// The calls without a result, as in the file that an earlier process left.
     pending: Value,
     left: PathBuf,
@@ -81,6 +101,8 @@ struct Pi {
     turns: usize,
     /// How many calls run.
     open: usize,
+    /// Pending external tool calls by `requestId` -> `(toolCallId, toolName)`.
+    pending_tools: BTreeMap<String, (String, String)>,
     results: Vec<String>,
 }
 
@@ -120,9 +142,42 @@ impl Pi {
         match kind {
             "prompt" => self.begin(),
             "external_tool_response" => {
-                let result = frame["result"]["content"][0]["text"].as_str();
-                let result = result.or(frame["error"].as_str()).unwrap();
-                self.results.push(result.into());
+                let request_id = frame["requestId"].as_str().unwrap().to_owned();
+                let (is_error, wire_result, text) = if let Some(error) = frame["error"].as_str() {
+                    (
+                        true,
+                        json!({"content": [{"type": "text", "text": error}], "details": null}),
+                        error.to_owned(),
+                    )
+                } else {
+                    let raw = frame["result"].clone();
+                    let is_error = raw["isError"] == true;
+                    let text = raw["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let details = if is_error {
+                        Value::Null
+                    } else {
+                        json!({"externalToolResult": raw})
+                    };
+                    (
+                        is_error,
+                        json!({"content": raw["content"], "details": details}),
+                        text,
+                    )
+                };
+                if let Some((call_id, tool_name)) = self.pending_tools.remove(&request_id) {
+                    say(&json!({
+                        "type": "tool_execution_end",
+                        "turnId": self.turn,
+                        "toolCallId": call_id,
+                        "toolName": tool_name,
+                        "isError": is_error,
+                        "result": wire_result,
+                    }));
+                }
+                self.results.push(text);
                 self.open -= 1;
                 if self.open == 0 {
                     let text = std::mem::take(&mut self.results).join(",");
@@ -155,21 +210,30 @@ impl Pi {
             }
             "ask" => {
                 self.open = 1;
-                request("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
+                self.dispatch("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
             }
             "use" => {
                 let (tool, arguments) = rest.split_once(' ').unwrap();
                 self.open = 1;
-                request("0", tool, &serde_json::from_str(arguments).unwrap());
+                self.dispatch("0", tool, &serde_json::from_str(arguments).unwrap());
             }
             "look" => {
                 self.open = rest.parse().unwrap();
                 for call in 0..self.open {
-                    request(&call.to_string(), LOOK, &json!({}));
+                    self.dispatch(&call.to_string(), LOOK, &json!({}));
                 }
             }
             "quote" => {
                 let reason = format!("the provider does not know {}", self.key);
+                self.settle("failed", Some(&reason));
+            }
+            "quote_search" => {
+                let value = &self.search_keys[rest];
+                let secret = value
+                    .as_str()
+                    .or_else(|| value.as_array().and_then(|list| list[0].as_str()))
+                    .unwrap_or_default();
+                let reason = format!("search failed with {secret}");
                 self.settle("failed", Some(&reason));
             }
             // One call was handed over and one was not.
@@ -185,6 +249,20 @@ impl Pi {
             "hang" | "late" | "endless" => self.write("on"),
             _ => panic!("{prompt}"),
         }
+    }
+
+    fn dispatch(&mut self, id: &str, tool: &str, arguments: &Value) {
+        let call_id = format!("call-{}-{id}", self.turns);
+        say(&json!({
+            "type": "tool_execution_start",
+            "turnId": self.turn,
+            "toolCallId": call_id,
+            "toolName": tool,
+            "args": arguments,
+        }));
+        self.pending_tools
+            .insert(id.to_owned(), (call_id, tool.to_owned()));
+        request(id, tool, arguments);
     }
 
     fn write(&self, text: &str) {

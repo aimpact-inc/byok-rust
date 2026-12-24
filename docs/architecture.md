@@ -48,9 +48,9 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
-**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
+**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
-- 内置 Pi 只留 `read` 和 `web_fetch`。
+- 内置 Pi 只留 `read`、`web_fetch` 和 `todo`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
@@ -66,6 +66,30 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 **本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 runtime 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
+
+## 公开接口的清单
+
+[api.tsv](../api.tsv) 列出 `architecture.toml` 里每个 crate 的公开接口，由 `cargo xtask api` 生成，不手改。`cargo xtask arch` 核对它和代码是否一致。byok-sdk 按固定的提交读它，对照 TS 的名字。
+
+第一行是列名，后面每行一项，用制表符分开：
+
+| 列 | 意思 |
+| --- | --- |
+| `crate` | `architecture.toml` 里的名字 |
+| `path` | 完整的公开路径，从 crate 的库名开始 |
+| `kind` | `module`、`struct`、`enum`、`variant`、`field`、`trait`、`function`、`method`、`constant`、`type_alias`、`assoc_const`、`assoc_type`、`use` 等 |
+| `name` | 路径的最后一段 |
+| `signature` | 编译器读到的声明 |
+| `os` | 哪些系统有它，用逗号分开；`all` 是三个都有 |
+| `features` | 要打开哪个 Cargo feature 才有它；`-` 是不用打开。用逗号分开几个时，打开其中一个就有 |
+
+- 数据来自固定工具链的 rustdoc JSON，所以宏生成的项、`pub use` 和可见性都由编译器判断。这份 JSON 的格式还不稳定，换工具链时 `public-api` 要一起换，格式对不上就报错。
+- 标了 `#[doc(hidden)]` 的项也在里面。
+- 有 feature 的 crate，不开 feature 读一遍，每个 feature 单独打开再各读一遍，`features` 这一列由比较得出，不解析 `cfg`。一个 feature 只是因为打开了另一个才有这一项时，只写后一个：`testing` 会打开 `sqlite`，所以 `SqliteStore` 写 `sqlite`。要同时打开几个才有的项，或者打开后反而没有的项，这一列写不出来，命令报错。
+- 一项从几个路径都能用到，就每个路径一行。签名里的类型写它定义的位置，可能是私有模块，例如 `byok_kernel::ids::TenantId`，所以按路径那一列找名字，不从签名里找。路径不是唯一的键：泛型不同的几个 `impl` 可以有同名的方法，例如 `byok_wire::proof::Envelope::verify` 有三行。
+- 另一个 crate 的项在这里是 `use`，签名写出它原来的路径，字段和方法在原来的 crate 里找。
+- 没有单独的行：`impl` 和它给 trait 写的方法，元组结构的字段（签名里有）。所以删掉一个类型的 trait 实现，这里看不出来。
+- `byok-platform` 在每台机器上都按 Linux、macOS 和 Windows 各读一遍，`os` 这一列由此得出。其他 crate 只按本机读一遍，它们的公开接口不能随系统变。
 
 ## 一次任务
 
@@ -135,7 +159,7 @@ sequenceDiagram
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
 - 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
 - claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
-- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；内置 Pi 的 `todo` 工具把每次成功调用的完整任务列表放进 `details.tasks`，经 `pi/session.rs` 投影为 `output.result.details.tasks`；三者共用 `byok_wire::v9::event::todo_progress` 折叠成 `{ done, total }`。
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
@@ -248,9 +272,9 @@ sequenceDiagram
 
 ## 内置 agent 的工具
 
-内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write` 和 `web_fetch`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。
+内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。
 
-只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`todo` 改写本会话状态所以非并行，但在只读模式（`Launch::read_only`）下仍予放行。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** `read` 能读用户的每个文件。`bash`、`edit` 和 `write` 看用户有没有打开“不问直接执行”：
 
@@ -336,6 +360,8 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 `Serving::close` 等所有调用都停下才返回，之后才能释放 workspace。默认上限是请求 4 MiB、答案 1 MiB、一个会话同时 64 次调用、每次 120 秒，等用户点头的时间也算在内。
 
 本机 stdio MCP server 也由网关启动和托管（`gateway::StdioServer`、`gateway::StdioSpec`、`gateway::GatePermission` 与 `toolsets::StdioToolset`）：通过设备共用的 `ProcessTrees` 以 `env_clear()` 启动，只传入显式声明的环境变量，不继承设备或 agent 的环境；工具列表在 `initialize` 与 `tools/list` 后按名字排序并计入会话摘要（I12）；调用先经过 `ToolGate` / `Permission` 拒绝则不执行；任务结束时由 `Serving::close` 确认整棵进程树退出后再释放 workspace，设备被强杀时在 Windows 上随 Job 退出、在 Unix 上于重启 `DeviceRoot::recover` 清理孤儿树。
+
+远端 `streamable-http` MCP server 由网关连接与托管（`gateway::RemoteServer`、`gateway::RemoteMcpStore`、`gateway::RemotePermission`、`gateway::RemoteApprover` 与 `toolsets::RemoteToolset`）：支持无认证以及 API Key / Bearer Token 认证（凭据只保存在系统密钥库 `KeyStore` 并绑定规范化 URL 的 SHA-256，不落明文文件、日志或 `Debug`，且拒绝规范里携带固定 `headers` 与 HTTP 重定向，见 [ADR-0013](adr/0013-plugin-package.md)）；`POST` 同时支持 `application/json` 和 `text/event-stream` 应答，传播 `MCP-Protocol-Version` 与 `Mcp-Session-Id`，并执行 `Limits.answer_bytes` 和 `Limits.time`；允许名单按 `(canonical_server_url, tool_name)` 原子持久化在设备根目录（Host 不能经 wire 修改），命中则直接执行，未命中则经审批回调决定 `AllowOnce`、`AlwaysAllow` 或 `Deny`，URL 变更后旧项失效，删掉 server 时同步清除其允许名单与密钥库条目；断开时中止在途调用、尽力发送 `DELETE` 并确定性拒绝后续调用；工具列表在会话开启时经 `Listed::from_mcp_tools` 固化并在续接时校验摘要（I12）；只读会话拿不到任何远端工具（即便远端自报 `readOnlyHint: true`）。
 
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 
@@ -504,6 +530,15 @@ sequenceDiagram
 - Bot 暂停时到点不开始，行里留下原因；Bot 归档了，定时任务也就结束。
 - 一个 Bot 最多 8 个没结束的定时任务。没结束的任务让它的线程保持打开。
 - Bot 自己也能建、改和结束定时任务，规则在 `rules/routine.rs`：只有主线程可以，外面来的内容不可以，只观察的 Bot 要主人开口才能建、改或结束。建它的回合有多大权限，每次开始就有多大权限；Bot 改了主人的任务，权限降到 Bot 的。
+
+### 做梦
+
+`byok_bot_collaboration::dream::Dreaming` 负责每晚整理一次共享记忆，规则全部在 `rules/dream.rs`：
+
+- **默认关闭。** 主人显式打开前没有行、没有唤醒时间，永远不会触发回合，也不会调用模型。
+- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，因而拿到 `Home::Writer` 与 `AgentMemory::ReadWrite`，并保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **关掉立刻停止。** 关闭会把唤醒时间清成 `None`，并保留最近一次处理的日期；同一晚关掉再打开或改时间，也不会在同一晚触发第二次。
+- **离线补跑与停用。** Host 离线多晚后只补跑最近一晚（12 小时内），不连补多晚。Bot 暂停时跳过并推进到下一晚；Bot 归档后永久关闭。不做 Pi 原生会话做梦（见 [ADR-0012](adr/0012-placement-of-remaining-features.md)）。
 
 ### 渠道
 

@@ -12,8 +12,8 @@ use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::{BlobRef, ToolCallId};
 use byok_wire::v9::event::{
-    AgentEvent, ReceivedEvent, Spill, SpilledBytes, SpilledContentType, SpilledField, ToolValue,
-    UnstoredReason,
+    AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, Spill, SpilledBytes, SpilledContentType,
+    SpilledField, ToolValue, UnstoredReason, is_readable_todo_result,
 };
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{PlainProgress, Progress};
@@ -204,8 +204,9 @@ impl Streams {
             if stream.started {
                 self.send(attempt, stream);
             } else if bytes > MOST_BATCH_BYTES {
-                // The start waits for the disk, and the view of it can wait no longer.
-                stream.events.clear();
+                // The start waits for the disk, and the view of it can wait no longer. Keep the
+                // latest harness todo call so its step counts still reach the Host.
+                stream.clear_keeping_latest_todo();
             }
         } else if stream.started && !stream.armed {
             stream.armed = true;
@@ -312,6 +313,77 @@ impl Streams {
 }
 
 impl Stream {
+    /// Drops buffered pre-start events on overflow while keeping the latest readable harness todo
+    /// call (`todo`, `TodoWrite`, `update_plan`) and any latest still-pending todo call so Host
+    /// progress counts are not lost without retaining completed or failed calls as pending.
+    fn clear_keeping_latest_todo(&mut self) {
+        let mut latest_pair: Option<(Option<usize>, usize)> = None;
+        let mut latest_unnamed_use: HashMap<&str, usize> = HashMap::new();
+        let mut pending_uses: HashMap<&str, usize> = HashMap::new();
+        for (index, item) in self.events.iter().enumerate() {
+            match &item.event {
+                AgentEvent::ToolUse {
+                    tool, tool_call_id, ..
+                } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                    if let Some(id) = tool_call_id {
+                        pending_uses.insert(id.as_str(), index);
+                    } else {
+                        latest_unnamed_use.insert(tool.as_str(), index);
+                    }
+                }
+                AgentEvent::ToolResult {
+                    tool, tool_call_id, ..
+                } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                    let matched = tool_call_id
+                        .as_ref()
+                        .and_then(|id| pending_uses.remove(id.as_str()))
+                        .or_else(|| latest_unnamed_use.remove(tool.as_str()));
+                    let matched_event = matched.map(|i| &self.events[i].event);
+                    if is_readable_todo_result(&item.event, matched_event) {
+                        latest_pair = Some((matched, index));
+                    }
+                }
+                AgentEvent::Progress { .. }
+                | AgentEvent::ToolUse { .. }
+                | AgentEvent::ToolResult { .. }
+                | AgentEvent::Artifact { .. }
+                | AgentEvent::TurnEnd {}
+                | AgentEvent::ServiceTier { .. }
+                | AgentEvent::Error { .. }
+                | AgentEvent::SubagentStart { .. }
+                | AgentEvent::SubagentEnd { .. }
+                | AgentEvent::Usage { .. } => {}
+            }
+        }
+        let latest_pending_use = pending_uses
+            .values()
+            .copied()
+            .chain(latest_unnamed_use.values().copied())
+            .filter(|&i| {
+                matches!(
+                    &self.events[i].event,
+                    AgentEvent::ToolUse { spill: None, .. }
+                )
+            })
+            .max();
+        let mut keep = [None, None, None];
+        if let Some((use_idx, res_idx)) = latest_pair {
+            keep[0] = use_idx;
+            keep[1] = Some(res_idx);
+        }
+        if let Some(pending_idx) = latest_pending_use
+            && keep.iter().all(|kept| *kept != Some(pending_idx))
+        {
+            keep[2] = Some(pending_idx);
+        }
+        let mut index = 0usize;
+        self.events.retain(|_| {
+            let retain = keep.contains(&Some(index));
+            index += 1;
+            retain
+        });
+    }
+
     /// Every upload that still runs ends, and its event says so.
     fn give_up(&mut self) {
         let late = BlobError::Unavailable("it took too long".to_owned());
@@ -613,4 +685,283 @@ fn end_of(text: &str, mut room: usize) -> &str {
         !fits
     });
     &text[before.map_or(0, |(index, character)| index + character.len_utf8())..]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn waiting(id: u64, event: AgentEvent) -> Waiting {
+        Waiting {
+            id,
+            event,
+            bytes: 32,
+            upload: None,
+        }
+    }
+
+    fn todo_use(call_id: &str) -> AgentEvent {
+        AgentEvent::ToolUse {
+            agent_path: None,
+            tool: "TodoWrite".into(),
+            mcp: None,
+            input: Some(
+                ToolValue::new(Json::parse(r#"{"todos":[{"status":"completed"}]}"#).unwrap())
+                    .unwrap(),
+            ),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            spill: None,
+        }
+    }
+
+    fn todo_result(call_id: &str, is_error: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            agent_path: None,
+            tool: "TodoWrite".into(),
+            mcp: None,
+            output: Some(ToolValue::new(Json::String("ok".into())).unwrap()),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            is_error: Some(is_error),
+            spill: None,
+        }
+    }
+
+    fn empty_stream() -> Stream {
+        Stream {
+            started: false,
+            seq: 0,
+            pause: PAUSE,
+            event_bytes: MOST_EVENT_BYTES,
+            tools: HashMap::new(),
+            events: Vec::new(),
+            last: 0,
+            armed: false,
+            sealed: None,
+        }
+    }
+
+    #[test]
+    fn overflow_drops_failed_todo_use_and_keeps_active_pending_use() {
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(1, todo_use("ok-1")),
+            waiting(2, todo_result("ok-1", false)),
+            waiting(3, todo_use("pending-2")),
+            waiting(4, todo_use("failed-3")),
+            waiting(5, todo_result("failed-3", true)),
+        ];
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept, [1, 2, 3]);
+
+        // When no call is pending, a subsequent failed call is not kept either.
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(1, todo_use("ok-1")),
+            waiting(2, todo_result("ok-1", false)),
+            waiting(3, todo_use("failed-2")),
+            waiting(4, todo_result("failed-2", true)),
+        ];
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept, [1, 2]);
+    }
+
+    #[test]
+    fn overflow_keeps_latest_pi_todo_result_and_drops_failed_todo() {
+        use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+        let pi_output = serde_json::json!({
+            "result": {
+                "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+                "details": {
+                    "action": "update",
+                    "nextId": 6,
+                    "tasks": [
+                        {"id": 1, "subject": "one", "status": "completed"},
+                        {"id": 2, "subject": "two", "status": "completed"},
+                        {"id": 3, "subject": "three", "status": "completed"},
+                        {"id": 4, "subject": "four", "status": "in_progress"},
+                        {"id": 5, "subject": "five", "status": "pending"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let mut stream = empty_stream();
+        let room = stream.event_bytes;
+        let feed = |stream: &mut Stream, event: Event| {
+            for (translated, _) in stream.translate(event, room) {
+                stream.keep(translated, room);
+            }
+        };
+        feed(
+            &mut stream,
+            Event::ToolStarted {
+                call: "pi-todo-1".into(),
+                name: "todo".into(),
+                input: Some(ToolText::Whole(
+                    r#"{"action":"update","id":3,"status":"completed"}"#.into(),
+                )),
+            },
+        );
+        feed(
+            &mut stream,
+            Event::ToolEnded {
+                call: "pi-todo-1".into(),
+                failed: false,
+                output: Some(ToolText::Whole(pi_output)),
+            },
+        );
+        // Subsequent failed todo call and >256 KiB of text before start.
+        feed(
+            &mut stream,
+            Event::ToolStarted {
+                call: "pi-todo-2".into(),
+                name: "todo".into(),
+                input: Some(ToolText::Whole(
+                    r#"{"action":"update","id":1,"status":"pending"}"#.into(),
+                )),
+            },
+        );
+        feed(
+            &mut stream,
+            Event::ToolEnded {
+                call: "pi-todo-2".into(),
+                failed: true,
+                output: Some(ToolText::Whole("illegal transition".into())),
+            },
+        );
+        for _ in 0..8 {
+            feed(
+                &mut stream,
+                Event::Text {
+                    delta: "x".repeat(40_000),
+                },
+            );
+        }
+        let buffered_bytes: usize = stream.events.iter().map(|item| item.bytes).sum();
+        assert!(buffered_bytes > MOST_BATCH_BYTES);
+
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<&AgentEvent> = stream.events.iter().map(|item| &item.event).collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            todo_progress(kept),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+    }
+
+    #[test]
+    fn overflow_does_not_evict_valid_todo_for_malformed_or_spilled_unnamed_call() {
+        use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+        let valid_output = serde_json::json!({
+            "result": {
+                "details": {
+                    "tasks": [
+                        {"id": 1, "subject": "a", "status": "completed"},
+                        {"id": 2, "subject": "b", "status": "pending"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(
+                1,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    input: None,
+                    tool_call_id: Some(ToolCallId::new("ok").unwrap()),
+                    spill: None,
+                },
+            ),
+            waiting(
+                2,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::parse(&valid_output).unwrap()).unwrap()),
+                    tool_call_id: Some(ToolCallId::new("ok").unwrap()),
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+            // Malformed non-error todo result must NOT evict the valid 1/2 snapshot.
+            waiting(
+                3,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::String("not-details".into())).unwrap()),
+                    tool_call_id: Some(ToolCallId::new("bad").unwrap()),
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+            // Spilled unnamed TodoWrite supersedes an earlier unnamed TodoWrite and must not
+            // match or stay pending.
+            waiting(
+                4,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    input: Some(
+                        ToolValue::new(Json::parse(r#"{"todos":[{"status":"pending"}]}"#).unwrap())
+                            .unwrap(),
+                    ),
+                    tool_call_id: None,
+                    spill: None,
+                },
+            ),
+            waiting(
+                5,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    input: None,
+                    tool_call_id: None,
+                    spill: Some(Spill {
+                        field: SpilledField::Input,
+                        total_bytes: Count::new(100).unwrap(),
+                        omitted_bytes: Count::new(50).unwrap(),
+                        content_type: SpilledContentType::Json,
+                        bytes: SpilledBytes::NotStored(UnstoredReason::new("too long").unwrap()),
+                    }),
+                },
+            ),
+            waiting(
+                6,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::String("ok".into())).unwrap()),
+                    tool_call_id: None,
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+        ];
+
+        stream.clear_keeping_latest_todo();
+        let kept_ids: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept_ids, [1, 2]);
+        let kept: Vec<&AgentEvent> = stream.events.iter().map(|item| &item.event).collect();
+        assert_eq!(
+            todo_progress(kept),
+            Some(TodoProgress { done: 1, total: 2 })
+        );
+    }
 }

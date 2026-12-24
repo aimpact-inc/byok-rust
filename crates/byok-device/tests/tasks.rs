@@ -1707,6 +1707,162 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     assert_eq!(device.host.received("task.progress").len(), 1);
 }
 
+#[tokio::test]
+async fn codex_and_claude_todo_progress_reaches_the_host() {
+    use byok_wire::v9::event::{TodoProgress, received_todo_progress};
+    use byok_wire::v9::lifecycle::Progress;
+    use byok_wire::v9::{MessageType, Payload};
+
+    let codex_plan = json!({
+        "explanation": "Finishing task",
+        "plan": [
+            { "step": "one", "status": "completed" },
+            { "step": "two", "status": "completed" },
+            { "step": "three", "status": "completed" },
+            { "step": "four", "status": "in_progress" },
+            { "step": "five", "status": "pending" }
+        ]
+    })
+    .to_string();
+    let claude_todos = json!({
+        "todos": [
+            { "content": "one", "status": "completed" },
+            { "content": "two", "status": "completed" },
+            { "content": "three", "status": "completed" },
+            { "content": "four", "status": "in_progress" },
+            { "content": "five", "status": "pending" }
+        ]
+    })
+    .to_string();
+
+    for (call, tool, input, output) in [
+        (
+            "codex:update_plan:7",
+            "update_plan",
+            codex_plan,
+            r#"{"status":"completed"}"#.to_owned(),
+        ),
+        (
+            "toolu_todo_1",
+            "TodoWrite",
+            claude_todos,
+            "Todos have been modified successfully".to_owned(),
+        ),
+    ] {
+        let events = vec![
+            Event::ToolStarted {
+                call: call.into(),
+                name: tool.into(),
+                input: Some(ToolText::Whole(input)),
+            },
+            Event::ToolEnded {
+                call: call.into(),
+                failed: false,
+                output: Some(ToolText::Whole(output)),
+            },
+            say("Done."),
+            end(),
+        ];
+        let device = Device::with_offer(events, "go").await;
+        device.host.until("task.complete", 1).await;
+        let mut received = Vec::new();
+        for batch in device.host.received("task.progress") {
+            let payload = Payload::decode(MessageType::TaskProgress, &batch.to_string()).unwrap();
+            let Payload::TaskProgress(progress) = payload else {
+                unreachable!("decoded TaskProgress");
+            };
+            let Progress::Plain(plain) = *progress else {
+                unreachable!("plain progress");
+            };
+            received.extend(plain.events);
+        }
+        assert_eq!(
+            received_todo_progress(&received),
+            Some(TodoProgress { done: 3, total: 5 }),
+            "tool {tool} progress did not reach Host cleanly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pi_todo_progress_reaches_the_host() {
+    use byok_wire::v9::event::{TodoProgress, received_todo_progress};
+    use byok_wire::v9::lifecycle::Progress;
+    use byok_wire::v9::{MessageType, Payload};
+
+    // Matches the exact JSON envelope emitted by `byok-worker/src/pi/session.rs` for `todo`.
+    let pi_todo_output = json!({
+        "result": {
+            "content": [{ "type": "text", "text": "Updated #3 (in_progress → completed)" }],
+            "details": {
+                "action": "update",
+                "nextId": 6,
+                "tasks": [
+                    { "id": 1, "subject": "one", "status": "completed" },
+                    { "id": 2, "subject": "two", "status": "completed" },
+                    { "id": 3, "subject": "three", "status": "completed" },
+                    { "id": 4, "subject": "four", "status": "in_progress" },
+                    { "id": 5, "subject": "five", "status": "pending" }
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let mut events = vec![
+        Event::ToolStarted {
+            call: "call-todo-1".into(),
+            name: "todo".into(),
+            input: Some(ToolText::Whole(
+                r#"{"action":"update","id":3,"status":"completed"}"#.into(),
+            )),
+        },
+        Event::ToolEnded {
+            call: "call-todo-1".into(),
+            failed: false,
+            output: Some(ToolText::Whole(pi_todo_output)),
+        },
+        // A later failed todo call (e.g. ToolGate refusal or validation error) must not clobber 3/5.
+        Event::ToolStarted {
+            call: "call-todo-2".into(),
+            name: "todo".into(),
+            input: Some(ToolText::Whole(
+                r#"{"action":"update","id":1,"status":"pending"}"#.into(),
+            )),
+        },
+        Event::ToolEnded {
+            call: "call-todo-2".into(),
+            failed: true,
+            output: Some(ToolText::Whole("illegal transition".into())),
+        },
+    ];
+    // Include >256 KiB of text output to ensure high-volume output does not lose todo progress.
+    for _ in 0..8 {
+        events.push(say(&"x".repeat(40_000)));
+    }
+    events.push(say("Done."));
+    events.push(end());
+
+    let device = Device::with_offer(events, "go").await;
+    device.host.until("task.complete", 1).await;
+    let mut received = Vec::new();
+    for batch in device.host.received("task.progress") {
+        let payload = Payload::decode(MessageType::TaskProgress, &batch.to_string()).unwrap();
+        let Payload::TaskProgress(progress) = payload else {
+            unreachable!("decoded TaskProgress");
+        };
+        let Progress::Plain(plain) = *progress else {
+            unreachable!("plain progress");
+        };
+        received.extend(plain.events);
+    }
+    assert_eq!(
+        received_todo_progress(&received),
+        Some(TodoProgress { done: 3, total: 5 }),
+        "Pi todo 3/5 progress did not reach Host cleanly"
+    );
+}
+
 /// In real time, for the same reason. The task ends only after the Host has decided about the
 /// message.
 #[tokio::test]

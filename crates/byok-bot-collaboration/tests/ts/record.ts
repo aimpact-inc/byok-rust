@@ -183,6 +183,11 @@ const rows = ({ state, thread, root, open, card, look }: Case) => {
     ...(root === undefined ? {} : { budgets: pick(state.budgets, row => row === state.budgets[root]) }) });
 };
 
+// The recording runs on machines where no Host may start. A new test that needs one fails here, and
+// SKIPPED in export.ts has to name it.
+const server = join(process.cwd(), '../server/src/index.ts'), serverModule = { ...await import(server) };
+mock.module(server, () => ({ ...serverModule, createByokServer: () => { throw new Error('The recording starts no Host'); } }));
+
 const ended = (state: any, turn: any) => state.turns[turn.id]?.conclusion !== undefined;
 
 for (const [name, functions] of Object.entries(WATCHED)) {

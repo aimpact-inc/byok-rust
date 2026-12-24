@@ -27,6 +27,9 @@ pub enum Source {
     /// Something outside the conversation happened: a schedule came due, or a product reports an
     /// event.
     Event { request: String },
+    /// Nightly memory consolidation on the main thread. Never pushes to channels, never polls the
+    /// owner or opens threads/routines, and runs in its own fresh session.
+    Dream { request: String },
     /// Another turn of the Bot asked for it. It opened this thread, gave it more work, or goes on
     /// with its own work when `thread` is this one.
     Bot {
@@ -190,6 +193,10 @@ impl Message {
 }
 
 impl Turn {
+    pub fn is_dream(&self) -> bool {
+        matches!(self.source, Source::Dream { .. })
+    }
+
     /// The images that its messages name, or the message that it passes on.
     pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
         let messages = match &self.source {
@@ -199,6 +206,7 @@ impl Turn {
                 Said::Reply { .. } => &[],
             },
             Source::Event { .. }
+            | Source::Dream { .. }
             | Source::Bot { .. }
             | Source::Reports { .. }
             | Source::Answer { .. }

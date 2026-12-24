@@ -13,6 +13,7 @@ mod budget;
 mod card;
 pub mod channel;
 mod deed;
+pub mod dream;
 mod question;
 mod quote;
 mod report;
@@ -51,8 +52,8 @@ pub use rule::{Kind, Rule, Scope, Target};
 pub use slots::{Holder, Room, SLOTS_FOR_MAIN, Slots, SlotsOf, WORKERS_PER_BOT};
 pub use thread::{
     AUTO_CLOSE_MS, Account, Block, Cleared, Idle, Lane, Last, Live, Need, Open, Origin, Plan,
-    QUEUE_MAX, Queued, QuotaNow, REVIEW_AFTER_MS, Reset, Review, Running, Setup, Shelf, State,
-    Status, Thread, Title, TitleError,
+    QUEUE_MAX, Queued, QuotaNow, REVIEW_AFTER_MS, Replaced, Reset, Review, Running, Setup, Shelf,
+    State, Status, Thread, Title, TitleError, WhyReplaced,
 };
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
@@ -123,6 +124,13 @@ pub enum Command<'a> {
         /// from outside.
         authority: Authority,
     },
+    /// Nightly memory consolidation on the Bot's main thread.
+    Dream {
+        bot: &'a Bot,
+        thread: &'a Thread,
+        new: TurnId,
+        request: String,
+    },
     /// Tells the main thread what other threads did for this root, from [`Reports::due_at`] on. A turn
     /// that waits to tell about the same root takes the news too.
     Report {
@@ -151,6 +159,8 @@ pub enum Command<'a> {
         turn: TurnId,
         run: RunId,
         setup: Setup,
+        /// For a thread that gets its model with this run.
+        replaces: Option<Replaced>,
         room: Room<'a>,
         limits: &'a Limits,
     },
@@ -512,6 +522,7 @@ impl<'a> Command<'a> {
             | Self::Send { bot, .. }
             | Self::Forward { bot, .. }
             | Self::Trigger { bot, .. }
+            | Self::Dream { bot, .. }
             | Self::Report { bot, .. }
             | Self::Withdraw { bot, .. }
             | Self::Start { bot, .. }
@@ -677,6 +688,29 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             };
             new_root(next, new, now, superseded)
         }
+        Command::Dream {
+            bot,
+            thread,
+            new,
+            request,
+        } => {
+            thread.belongs_to(&bot.id)?;
+            if !thread.is_main() {
+                return Err(Refusal::WrongRow);
+            }
+            bot.takes_work()?;
+            let mut next = thread.clone();
+            let superseded = next.supersede_dream(now)?;
+            let new = New {
+                root: new.clone(),
+                id: new,
+                lane: Lane::Background,
+                authority: Authority::Bot,
+                source: Source::Dream { request },
+                joins_until: None,
+            };
+            new_root(next, new, now, superseded)
+        }
         Command::Withdraw { bot, thread } => {
             thread.belongs_to(&bot.id)?;
             Ok(withdraw(bot, thread.clone(), now))
@@ -688,6 +722,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             turn,
             run,
             setup,
+            replaces,
             room,
             limits,
         } => {
@@ -724,7 +759,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 // whoever frees one finds it.
                 return Ok(commit(vec![Row::Thread(next)], Reply::Done));
             }
-            let effects = next.start(run, setup, installation.clone(), now)?;
+            let effects = next.start(run, setup, replaces, installation.clone(), now)?;
             let mut rows = vec![Row::Thread(next), Row::Slots(device.with(&thread.id))];
             if !main {
                 rows.push(Row::Slots(workers.with(&thread.id)));

@@ -20,10 +20,10 @@ use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
     Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError, Provider,
-    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, Session, SessionRef,
-    StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
+    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, SearchKeys, Session,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::Link;
 use std::collections::BTreeMap;
@@ -50,6 +50,8 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(4);
 const DISCOVERY_WITHIN: Duration = Duration::from_secs(30);
 /// Upper bound for one JSON catalog line returned by pi-runtime (matches pi's 4 MiB RPC limit).
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound enforced by pi-runtime on the startup search credential JSON payload.
+const MAX_SEARCH_CREDENTIAL_BYTES: usize = 65_536;
 const _: () = {
     assert!(EXIT_WITHIN.as_millis() + END_WITHIN.as_millis() < CLOSE_WITHIN.as_millis());
     assert!(CLOSE_WITHIN.as_millis() < pipe::CLOSE_WITHIN.as_millis());
@@ -112,6 +114,7 @@ fn descriptor() -> Descriptor {
         subscription: false,
         images: true,
         skills: true,
+        search: true,
     }
 }
 
@@ -148,12 +151,14 @@ fn pinned(
     launch: &Launch,
     directory: &Path,
     provider: &Provider,
+    search: &Value,
     tools: Value,
     skills: &[Value],
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
     let now = json!({
         "service": service::identity(provider, launch.images),
+        "search": search,
         "tools": tools,
         "instructions": launch.instructions,
         "skills": skills,
@@ -170,6 +175,12 @@ fn pinned(
             let reason = format!("it began with another `{name}` of the provider");
             return Err(OpenError::NotResumable(reason));
         }
+    }
+    let first_search = first.get("search").unwrap_or(&Value::Null);
+    if first_search != &now["search"] {
+        return Err(OpenError::NotResumable(
+            "it began with another search configuration".into(),
+        ));
     }
     if first["instructions"] != now["instructions"] {
         let reason = "it began with other instructions";
@@ -507,6 +518,9 @@ fn root(
     if launch.provider_key.is_some() {
         args.push("--rpc-startup-credential".into());
     }
+    if !launch.search_keys.is_empty() {
+        args.push("--rpc-startup-search-credential".into());
+    }
     Ok(Root {
         program,
         args,
@@ -522,6 +536,14 @@ fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
     let mut config = service::config(&provider, launch.provider_key.as_ref())?;
     if launch.images {
         config["inputModalities"] = json!(["text", "image"]);
+    }
+    if let Some(search) = &launch.search {
+        config["search"] = service::search_config(
+            &provider,
+            launch.provider_key.as_ref(),
+            search,
+            &launch.search_keys,
+        )?;
     }
     Ok((provider, config))
 }
@@ -552,6 +574,9 @@ impl Runtime for Pi {
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (provider, config) = configured(&launch)?;
+        if let Some(search) = &launch.search {
+            service::check_search_keys(search, &launch.search_keys)?;
+        }
         let (pin, check) = (self.pin, launch.clone());
         let (executable, release) = spawn_blocking(move || program(&check, pin))
             .await
@@ -569,7 +594,15 @@ impl Runtime for Pi {
             };
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
-            let definitions = pinned(&start, &directory, &provider, tools.definitions(), &skills)?;
+            let search = config.get("search").cloned().unwrap_or(Value::Null);
+            let definitions = pinned(
+                &start,
+                &directory,
+                &provider,
+                &search,
+                tools.definitions(),
+                &skills,
+            )?;
             let root = root(&start, executable, &session.0, &directory, config, &skills)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
@@ -656,6 +689,49 @@ async fn send_startup_credential(
     Ok(())
 }
 
+async fn send_startup_search_credential(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    keys: &SearchKeys,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SlotValue<'a> {
+        One(&'a str),
+        Many(Vec<&'a str>),
+    }
+
+    let broken = |error: io::Error| error.to_string();
+    until_bounded(
+        stdout,
+        "startup_search_credential_request",
+        MAX_CATALOG_BYTES,
+    )
+    .await?;
+    let map: BTreeMap<&str, SlotValue<'_>> = keys
+        .slots()
+        .map(|(slot, list)| {
+            let value = if list.len() == 1 {
+                SlotValue::One(list[0].expose())
+            } else {
+                SlotValue::Many(list.iter().map(ProviderKey::expose).collect())
+            };
+            (slot, value)
+        })
+        .collect();
+    let payload = zeroize::Zeroizing::new(
+        serde_json::to_vec(&map).map_err(|_| "failed to encode search credentials")?,
+    );
+    if payload.is_empty() || payload.len() > MAX_SEARCH_CREDENTIAL_BYTES {
+        return Err("search credentials payload exceeds startup frame limit".into());
+    }
+    let length = (payload.len() as u32).to_be_bytes();
+    stdin.write_all(&length).await.map_err(broken)?;
+    stdin.write_all(&payload).await.map_err(broken)?;
+    stdin.flush().await.map_err(broken)?;
+    Ok(())
+}
+
 /// Also gives the end of what pi writes to stderr, when pi has closed it.
 async fn connect(
     pipes: Pipes,
@@ -677,6 +753,9 @@ async fn connect(
         let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
         if let Some(key) = &launch.provider_key {
             send_startup_credential(&mut stdin, &mut stdout, key).await?;
+        }
+        if !launch.search_keys.is_empty() {
+            send_startup_search_credential(&mut stdin, &mut stdout, &launch.search_keys).await?;
         }
         let ready = until(&mut stdout, "ready").await?;
         release::verify_ready(&ready, session, release)?;

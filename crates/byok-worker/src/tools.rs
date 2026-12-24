@@ -32,6 +32,7 @@ mod files;
 mod image;
 mod read;
 mod text;
+mod todo;
 mod web_fetch;
 mod write;
 
@@ -87,17 +88,26 @@ pub fn definitions() -> &'static [Definition] {
             tool.reads_only = tool.name == "read";
         }
         definitions.push(web_fetch::definition());
+        definitions.push(todo::definition());
         definitions
     });
     &DEFINITIONS
 }
 
+/// Tools allowed in a [`Launch::read_only`] session. `todo` mutates only session-local task state
+/// (so it is not `reads_only` / parallel), but changes nothing outside the session.
+pub(crate) fn is_for_read_only(tool: &Definition) -> bool {
+    tool.reads_only || tool.name == "todo"
+}
+
 /// The answer to a call, for the model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     pub text: String,
     /// Only for a model that takes images.
     pub image: Option<Image>,
+    /// Host-private structured metadata (never sent to the model; used by `todo` progress folding).
+    pub details: Option<Value>,
     pub failed: bool,
 }
 
@@ -118,6 +128,7 @@ impl From<String> for Answer {
         Self {
             text,
             image: None,
+            details: None,
             failed: false,
         }
     }
@@ -177,6 +188,9 @@ fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
     let not_found = || format!("Tool {name} not found");
     let tool = definitions().iter().find(|tool| tool.name == name);
     let schema = &tool.ok_or_else(not_found)?.input_schema;
+    if name == "todo" {
+        return todo::parse(arguments).map(Prepared::Blocking);
+    }
     let arguments = arguments::checked(name, schema, arguments)?;
     match name {
         "read" => parse::<read::Read>(arguments).map(Prepared::Blocking),
@@ -207,6 +221,8 @@ struct Session {
     trees: Arc<ProcessTrees>,
     /// One change at a time, so that no call replaces what another one has just written.
     changes: Mutex<()>,
+    /// Session-scoped task list for the built-in `todo` tool.
+    todos: Mutex<todo::TodoStore>,
     calls: watch::Sender<Calls>,
     leftovers: Mutex<Vec<bash::Leftover>>,
 }
@@ -290,6 +306,7 @@ impl Tools {
             env,
             trees,
             changes: Mutex::default(),
+            todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
         })))

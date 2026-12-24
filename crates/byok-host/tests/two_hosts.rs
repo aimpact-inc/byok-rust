@@ -2,6 +2,7 @@
 //! again. Needs the server that the tests of `byok-store` describe:
 //! `BYOK_POSTGRES_URL=postgresql://postgres@127.0.0.1:5433/postgres cargo test --package byok-host
 //! --test two_hosts -- --ignored`.
+//! Set `BYOK_TEST_WORKERD` to a workerd executable to drive the same test through a local Worker.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use support::server::{Machine, serve};
 use support::{BLOBS, Device, Host, attempt, message, offer_payload, run_id, tenant, work};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_postgres::{Config, NoTls};
@@ -191,6 +192,53 @@ async fn start_another(url: &str, stage: &Path, number: usize) -> (Child, String
     }
 }
 
+/// The addressed socket belongs to workerd when testing the forwarder. Keep its process
+/// alive as long as the test can send requests to it.
+struct Endpoint {
+    address: String,
+    worker: Option<tokio::process::Child>,
+}
+
+impl Endpoint {
+    async fn open(native: String) -> Self {
+        let Some(workerd) = std::env::var_os("BYOK_TEST_WORKERD") else {
+            return Self {
+                address: native,
+                worker: None,
+            };
+        };
+        let config =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/salesko-forwarder.capnp");
+        let mut worker = tokio::process::Command::new(workerd)
+            .arg("serve")
+            .args(["--control-fd", "1", "--external-addr"])
+            .arg(format!("native={native}"))
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BufReader::new(worker.stdout.take().unwrap()).read_line(&mut ready),
+        )
+        .await
+        .expect("workerd must announce its socket")
+        .unwrap();
+        let socket: Value = serde_json::from_str(&ready).expect("workerd socket announcement");
+        assert_eq!(socket["event"], "listen");
+        assert_eq!(socket["socket"], "front");
+        let port = socket["port"].as_u64().and_then(|n| u16::try_from(n).ok());
+        let port = port.filter(|&port| port > 0).expect("workerd port");
+        Self {
+            address: format!("127.0.0.1:{port}"),
+            worker: Some(worker),
+        }
+    }
+}
+
 /// The way of the devices to the two Hosts.
 struct Network {
     addresses: [Mutex<String>; 2],
@@ -219,7 +267,7 @@ impl Network {
                 }
                 Ok(answer) if answer.is_empty() => _ = self.lost.fetch_add(1, SeqCst),
                 Ok(answer) => {
-                    let failed = ["HTTP/1.1 500 ", "HTTP/1.1 503 "];
+                    let failed = ["HTTP/1.1 500 ", "HTTP/1.1 502 ", "HTTP/1.1 503 "];
                     let failed = failed.iter().any(|status| answer.starts_with(status));
                     assert!(failed, "{line}: {answer}");
                     self.failed.fetch_add(1, SeqCst);
@@ -358,8 +406,10 @@ async fn a_host_that_is_killed_under_load_loses_nothing_and_repeats_nothing() {
     fs::write(stage.join("devices"), ids.join("\n")).unwrap();
 
     let (mut other, address) = start_another(&url, stage, 0).await;
+    let first = Endpoint::open(open(&host).await).await;
+    let mut second = Endpoint::open(address).await;
     let network = Arc::new(Network {
-        addresses: [open(&host).await.into(), address.into()],
+        addresses: [first.address.clone().into(), second.address.clone().into()],
         open: Default::default(),
         lost: Default::default(),
         failed: Default::default(),
@@ -386,7 +436,8 @@ async fn a_host_that_is_killed_under_load_loses_nothing_and_repeats_nothing() {
             other.wait().unwrap();
             let address;
             (other, address) = start_another(&url, stage, kills).await;
-            *network.addresses[1].lock().unwrap() = address;
+            second = Endpoint::open(address).await;
+            *network.addresses[1].lock().unwrap() = second.address.clone();
         }
         (kills, living.join_all().await)
     };
@@ -417,7 +468,13 @@ async fn a_host_that_is_killed_under_load_loses_nothing_and_repeats_nothing() {
     }
     assert!(kills > 0, "it was too fast for this test");
     eprintln!(
-        "{kills} Hosts killed, {} answers lost, {} requests failed",
+        "{} tasks over {}, {kills} Hosts killed, {} answers lost, {} requests failed",
+        tasks.len(),
+        if first.worker.is_some() {
+            "workerd"
+        } else {
+            "direct HTTP"
+        },
         network.lost.load(SeqCst),
         network.failed.load(SeqCst)
     );

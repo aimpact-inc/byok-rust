@@ -57,7 +57,19 @@ pub(super) struct Entry {
     pub parent: i32,
     pub session: Option<i32>,
     pub state: State,
+    /// It is on its way out and may have closed its files. Linux tells this only about the main
+    /// thread, and the others may go on.
+    pub exiting: bool,
     pub lineage: Option<Lineage>,
+}
+
+impl Entry {
+    /// Whether a root certainly takes in the orphans below it. The kernel gives them to a process
+    /// while one of its threads is not exiting, and only the main thread is known here. So `false`
+    /// means that nobody can tell: it may still adopt, or its orphans already go to the owner.
+    pub(super) fn adopts(&self) -> bool {
+        self.state != State::Ended && !self.exiting
+    }
 }
 
 #[derive(Debug)]
@@ -115,6 +127,12 @@ impl Table {
     pub(super) fn runs(&self, id: Identity) -> bool {
         self.get(id.pid)
             .is_some_and(|entry| entry.id == id && entry.state != State::Ended)
+    }
+
+    /// See [`Entry::adopts`].
+    pub(super) fn adopts(&self, id: Identity) -> bool {
+        self.get(id.pid)
+            .is_some_and(|entry| entry.id == id && entry.adopts())
     }
 }
 
