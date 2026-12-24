@@ -152,6 +152,9 @@ async fn a_sealed_step_passes_unopened() {
     });
     let mut sealed: Value = serde_json::from_str(golden.unwrap()).unwrap();
     sealed["task_id"] = json!("task.1");
+    // The golden line has version 1. This Host never checks a signature.
+    sealed["payload"]["sealed"]["v"] = json!(2);
+    sealed["payload"]["sealed"]["sig"] = json!("A".repeat(86));
     let payload = sealed["payload"].clone();
     assert_eq!(host.outcome_of(&device, sealed).await, "accepted -");
     assert_eq!(next(&mut watch).await.unwrap(), "Working");

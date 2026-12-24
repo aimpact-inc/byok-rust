@@ -73,7 +73,8 @@ pub trait Tools: Send + Sync {
     }
 
     /// Whether an agent that only reads gets this tool, although its definition does not say that it
-    /// only reads. For what changes nothing outside of the task.
+    /// only reads. For what changes nothing outside of the task, or what the offer allows such an
+    /// agent by name.
     fn is_for_read_only(&self, _tool: &str) -> bool {
         false
     }

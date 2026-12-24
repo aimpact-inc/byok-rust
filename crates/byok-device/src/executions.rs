@@ -15,6 +15,7 @@ use crate::gateway::{Gateway, Limits, Serving};
 use crate::home::Homes;
 use crate::images::Images;
 use crate::mailbox::pause;
+use crate::memory::{AgentMemory, Unusable};
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
 use crate::toolsets::{TaskRight, TaskTools};
@@ -33,8 +34,7 @@ use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::common::{InputImages, Uuid};
 use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
+use byok_wire::v9::terminal::{MemoryChange, ResultDocument, RuntimeFailure, TaskFailure};
 pub(crate) use message::SendMessage;
 use servers::Servers;
 use std::collections::BTreeMap;
@@ -68,15 +68,15 @@ pub trait Workspaces: Send + Sync {
     /// The execution works in this session, and a later one may go on with it.
     async fn session_opened(&self, _attempt: &AttemptId, _session: &SessionRef) {}
 
-    /// Whether the report says what the execution did to the memory of its agent, because it may
-    /// only read it.
+    /// Whether the report has to wait for the end of every process of the execution, because it says
+    /// what a reader of the home did to the memory of its agent.
     fn watches_memory(&self, _attempt: &AttemptId) -> bool {
         false
     }
 
-    /// How the memory of the agent has changed since the admission. `None` when nobody watches it.
-    async fn memory_change(&self, _attempt: &AttemptId) -> Option<MemoryChange> {
-        None
+    /// What the report says about the memory of the agent.
+    async fn memory_evidence(&self, _attempt: &AttemptId) -> MemoryEvidence {
+        MemoryEvidence::default()
     }
 
     /// Releases what the execution holds, if anything. The call can be repeated, also after a
@@ -111,6 +111,10 @@ pub struct Work {
     /// The task owes the Host a message of at most so many bytes, and completes only when the Host
     /// has accepted it. The agent gets a tool to send it.
     pub message: Option<usize>,
+    /// A new session begins with it, and the agent gets its tools. [`AgentWorkspaces`] sets it.
+    ///
+    /// [`AgentWorkspaces`]: crate::workspaces::AgentWorkspaces
+    pub memory: Option<Arc<AgentMemory>>,
 }
 
 impl fmt::Debug for Work {
@@ -142,6 +146,15 @@ pub enum Declined {
     /// Nobody can say yet, because the Host did not answer. The offer is asked about again, and until
     /// then it is neither claimed nor declined. The journal has it, also after a restart.
     NotYet,
+}
+
+/// Why an execution ended without a turn, beside the reason that its report has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoTurn {
+    /// The admission said no.
+    Declined(Refusal),
+    /// It was claimed, and then its agent could not start.
+    NotStarted(TaskFailure),
 }
 
 /// Why a report has no bytes. Another report takes its place, and nothing of this one is sent or
@@ -202,11 +215,19 @@ pub struct Turn {
     pub began: Instant,
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
-    /// See [`Workspaces::memory_change`]. `None` too when a cancellation or the limit of time ended
+    /// See [`Workspaces::memory_evidence`]. Empty too when a cancellation or the limit of time ended
     /// the turn, because that report does not wait for the end of the agent.
-    pub memory_change: Option<MemoryChange>,
+    pub memory: MemoryEvidence,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryEvidence {
+    /// Since the admission. Only a reader of the home has it.
+    pub change: Option<MemoryChange>,
+    /// The size of a `MEMORY.md` that a writer left too large for the next session.
+    pub over_limit: Option<u64>,
 }
 
 /// An [`Event::Usage`].
@@ -223,8 +244,8 @@ pub trait Outbox: Send + Sync {
     /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
     /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
-    /// device started. A completed execution always has one. `refusal` is that of [`Declined::Unable`],
-    /// and `cancel_reason` that of the cancellation that fixed the report.
+    /// device started. A completed execution always has one. `cancel_reason` is that of the cancellation
+    /// that fixed the report.
     ///
     /// When the execution seals its output, these bytes are sealed. After an error it gets another
     /// report.
@@ -233,7 +254,7 @@ pub trait Outbox: Send + Sync {
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
-        refusal: Option<&Refusal>,
+        no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable>;
 
@@ -499,8 +520,8 @@ struct Given {
     steer: Option<Steer>,
     /// With [`Input::Admitted`], and how long that took.
     work: Option<(Work, Duration)>,
-    /// With an [`Input::Fail`] of the admission.
-    refusal: Option<Refusal>,
+    /// With an [`Input::Fail`] before the first turn.
+    no_turn: Option<NoTurn>,
     /// With [`Input::Cancel`].
     cancel_reason: Option<String>,
     /// With [`Input::Say`].
@@ -516,7 +537,7 @@ impl From<Input> for Given {
             content: String::new(),
             steer: None,
             work: None,
-            refusal: None,
+            no_turn: None,
             cancel_reason: None,
             body: None,
             acknowledge: None,
@@ -533,15 +554,23 @@ fn fail(reason: impl Into<String>, retryable: bool) -> Given {
 fn no_image(error: &BlobError) -> Given {
     let reason = format!("an input image cannot be read: {error}");
     let invalid = matches!(error, BlobError::Mismatch | BlobError::TooLong(_));
-    let refusal = invalid.then(|| Refusal {
-        reason: reason.clone(),
-        code: Some(DeclineCode::InvalidRequest),
-        cause: None,
-        retryable: false,
-    });
+    let failure = TaskFailure::Runtime(RuntimeFailure::InvalidRequest);
     Given {
-        refusal,
+        no_turn: invalid.then_some(NoTurn::NotStarted(failure)),
         ..fail(reason, !invalid)
+    }
+}
+
+/// After the claim too. The same memory keeps every new session from its start until somebody changes
+/// it, for example in a task whose offer has `agentMemory: "none"`.
+fn no_memory(error: &Unusable) -> Given {
+    let refusal = error.start_refusal();
+    Given {
+        no_turn: refusal.map(|refusal| NoTurn::NotStarted(TaskFailure::MemoryStart(refusal))),
+        ..fail(
+            format!("the task cannot start with `MEMORY.md`: {error}"),
+            refusal.is_none(),
+        )
     }
 }
 
@@ -822,7 +851,7 @@ impl Task {
             content,
             mut steer,
             work,
-            refusal,
+            no_turn,
             cancel_reason,
             body,
             mut acknowledge,
@@ -835,7 +864,7 @@ impl Task {
             _ => None,
         };
         let (decision, report) =
-            self.decide(input, &content, refusal.as_ref(), cancel_reason.as_deref());
+            self.decide(input, &content, no_turn.as_ref(), cancel_reason.as_deref());
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 self.persist(next, content, report, message).await;
@@ -1009,7 +1038,7 @@ impl Task {
         &self,
         input: Input,
         content: &str,
-        refusal: Option<&Refusal>,
+        no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
@@ -1017,20 +1046,20 @@ impl Task {
         let outbox = &self.at.shared.outbox;
         let is_fixed = current.is_some_and(|current| current.report().is_some());
         let turn = self.worker.as_ref().and_then(Worker::turn);
-        let encode = |decision: &Decision, refusal| match fixed(decision).filter(|_| !is_fixed) {
+        let encode = |decision: &Decision, no_turn| match fixed(decision).filter(|_| !is_fixed) {
             Some((next, ending)) if next.offer().seals_output && !ending.is_sealed() => {
                 Ok(Some(outbox.encode_closed(next, offer)))
             }
             Some((next, _)) => {
                 let turn = turn.as_deref().map(lock);
                 outbox
-                    .encode(next, offer, turn.as_deref(), refusal, cancel_reason)
+                    .encode(next, offer, turn.as_deref(), no_turn, cancel_reason)
                     .map(Some)
             }
             None => Ok(None),
         };
         let decision = decide(current, input);
-        let (reason, has_key) = match encode(&decision, refusal) {
+        let (reason, has_key) = match encode(&decision, no_turn) {
             Ok(report) => return (decision, report),
             Err(Unsealable::TooLong) => (REPORT_TOO_LONG, true),
             Err(Unsealable::Report) => (REPORT_UNSEALABLE, true),
@@ -1155,7 +1184,7 @@ async fn admit(at: At, offer: Offer, content: String) {
         Err(Declined::Unable(refusal)) => {
             let given = fail(refusal.reason.clone(), refusal.retryable);
             Given {
-                refusal: Some(refusal),
+                no_turn: Some(NoTurn::Declined(refusal)),
                 ..given
             }
         }
@@ -1196,6 +1225,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         result: _,
         tools: _,
         message: _,
+        memory,
     } = work;
     let began = Instant::now();
     let usage_per_request = runtime.descriptor().usage_per_request;
@@ -1214,13 +1244,23 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         () = until(&mut ended) => Ok(Vec::new()),
         files = files => files,
     };
-    let prompt = match files {
-        Ok(images) => UserInput {
-            text: prompt,
+    let opening = match memory.filter(|_| launch.resume.is_none()) {
+        Some(memory) => memory.opening().await.map(|opening| opening + "\n\n"),
+        // A session that goes on has it already.
+        None => Ok(String::new()),
+    };
+    let input = match (files, opening) {
+        (Ok(images), Ok(opening)) => Ok(UserInput {
+            text: opening + &prompt,
             images,
-        },
-        Err(error) => {
-            at.give(no_image(&error));
+        }),
+        (Err(error), _) => Err(Box::new(no_image(&error))),
+        (_, Err(error)) => Err(Box::new(no_memory(&error))),
+    };
+    let prompt = match input {
+        Ok(prompt) => prompt,
+        Err(failed) => {
+            at.give(*failed);
             started.send_replace(Some(Started::Nothing));
             return;
         }
@@ -1277,7 +1317,7 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
         usage_per_request,
         began,
         failure: None,
-        memory_change: None,
+        memory: MemoryEvidence::default(),
         document: None,
     }));
     started.send_replace(Some(Started::Open(control.clone(), turn.clone())));
@@ -1422,13 +1462,13 @@ async fn run_worker(at: At, work: Work, tools: Arc<Tools>, servers: Servers, rei
     end_turn(&at, &*control, &turn, end).await;
 }
 
-/// The report says what the agent did to the memory, so for such an execution it waits until no
-/// process is left that could still write. [`stop_worker`] tries again when that is not proven.
+/// The report says what a reader did to the memory, so for such an execution it waits until no process
+/// is left that could still write. [`stop_worker`] tries again when that is not proven.
 async fn end_turn(at: &At, control: &dyn Control, turn: &Mutex<Turn>, end: Given) {
     let workspaces = &at.shared.workspaces;
-    if workspaces.watches_memory(&at.attempt) && control.close().await.is_ok() {
-        let change = workspaces.memory_change(&at.attempt).await;
-        lock(turn).memory_change = change;
+    if !workspaces.watches_memory(&at.attempt) || control.close().await.is_ok() {
+        let evidence = workspaces.memory_evidence(&at.attempt).await;
+        lock(turn).memory = evidence;
     }
     at.give(end);
 }
@@ -1586,7 +1626,7 @@ impl ToolGate for Tools {
         let (answer, answered) = oneshot::channel();
         {
             let mut calls = lock(&self.calls);
-            // What they take goes to the Host anyway.
+            // The offer asks for each, and says what it may do.
             if !calls.revoked && self.own.contains(&&*call.name) {
                 return Verdict::Allow;
             }

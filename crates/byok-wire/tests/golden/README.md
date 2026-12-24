@@ -39,6 +39,10 @@ ln -s <byok-sdk>/packages/protocol/node_modules <export>/packages/protocol/node_
 bun crates/byok-wire/tests/golden/generate-payloads.ts <export>
 ```
 
+These files hold sealed members of version 1, which this crate refuses. `payloads.rs` reads them as
+version 2: it changes `v` and adds a `sig` of 64 zero bytes in memory, and the files stay as they are.
+Only the shape of the member is checked there.
+
 # Golden fixtures of the signed bytes
 
 Copied unchanged from `packages/core/src/__tests__/golden/` at the same commit.
@@ -89,3 +93,26 @@ git -C <byok-sdk> archive ed772a78e packages/core | tar x -C <export>
 ln -s <byok-sdk>/packages/core/node_modules <export>/packages/core/node_modules
 bun crates/byok-wire/tests/golden/generate-sealed-cases.ts <export>
 ```
+
+# Sealed contents, version 2
+
+A sealed content carries the signature of the member that wrote it, and a receiver checks it with the
+key from the verified chain. This crate owns the vectors of this version.
+
+| File | SHA-256 | Used by |
+| --- | --- | --- |
+| `sealed-content-v2.json` | `328a55846c99c2f9cc818f82e4f636e7cc5687c948d3d991da6912b4ff3ba39d` | `sealed.rs` |
+
+`examples/sealed_vectors.rs` writes it. It takes the plaintexts, salts, nonces and defects of
+`sealed-payload-v1.json` and `sealed-cases-v1.json`, and seals and signs them with the primitives alone.
+The keys are the test keys of those files, and the signatures are deterministic, so every run gives the
+same bytes. To replace the file, run this in the root of the repository:
+
+```bash
+cargo run --locked --package byok-wire --example sealed_vectors > sealed-content-v2.json
+mv sealed-content-v2.json crates/byok-wire/tests/golden/
+```
+
+Of the version 1 files the tests still use what did not change: the padding, the canonical JSON, the
+content MAC, the members, the chain, the key packages, and the edits and verdicts of the sealed cases.
+The suite keeps its name, because the key derivation and the cipher are the same.

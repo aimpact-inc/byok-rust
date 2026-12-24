@@ -12,7 +12,7 @@ pub mod http;
 pub mod identity;
 pub mod images;
 pub mod mailbox;
-mod memory;
+pub mod memory;
 pub mod profiles;
 pub mod providers;
 pub mod restart;

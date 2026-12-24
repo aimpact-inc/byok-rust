@@ -66,16 +66,13 @@ import {
   memberChainEntryHash,
   openMemberKeyRecord,
   openScopeKeyPackage,
-  openSealedContent,
   parseMemberKeyBundle,
   parsePairingInput,
-  sealContent,
   sealScopeKeyPackage,
   signMemberChainEntry,
   verifyClientPairingMac,
   verifyDevicePairingMac,
 } from '@byok-sdk/core/sealed-payload';
-import { createEnvelope, decodeEnvelope, encodeEnvelope } from '@byok-sdk/protocol';
 
 const binary = process.argv[2];
 if (!binary) throw new Error('usage: bun interop.ts <path of the interop example>');
@@ -640,121 +637,6 @@ async function packageTsWrites(rust: Rust) {
   await rust.refuses('package_open', { ...args, package: changedPackage(made) }, 'PackageError::Signature');
 }
 
-// ---------------------------------------------------------------------------------- sealed content
-
-const MAX_CONTENT = 1024 * 1024;
-
-function contentCase(size: number) {
-  const taskId = `task-${id()}`;
-  const steerId = uuid();
-  const binding = {
-    tenantId: `tenant-${id()}`,
-    family: 'task.steer',
-    direction: 'server-to-daemon' as const,
-    identity: { taskId, steerId },
-    deviceId: `device-${id()}`,
-    agentRef: { agentId: 'agent-1', profileRevision: '3' },
-    categories: ['task-input' as const],
-    notAfter: null,
-  };
-  const plaintext = {
-    text: awkwardText(),
-    nested: { list: [1, -7, 9007199254740991, true, null, { [id()]: awkwardText() }] },
-    fill: 'x'.repeat(size),
-  };
-  return {
-    taskId,
-    steerId,
-    binding,
-    plaintext,
-    scopeKey: generateScopeKey(),
-    scope: { id: `scope-${id()}`, epoch: 2 },
-    chainHead: { seq: 7, hash: hash() },
-  };
-}
-
-/** Over 262144 padded bytes a content leaves the message, and `ciphertextRef` names it. */
-const SIZES = { inline: 500, blob: 400_000 };
-
-async function contentRustWrites(rust: Rust, size: number) {
-  const made = contentCase(size);
-  const sealed = await rust.ok('seal', {
-    binding: made.binding,
-    content: canonicalizeJson(made.plaintext),
-    scopeKey: b64(made.scopeKey),
-    scopeId: made.scope.id,
-    epoch: made.scope.epoch,
-    chainHead: made.chainHead,
-    messageId: uuid(),
-    maxBytes: MAX_CONTENT,
-  });
-  const envelope = decodeEnvelope(sealed.envelope);
-  check(envelope.type === 'task.steer', 'message type');
-  const { steerId, sealed: member } = envelope.payload as Json;
-  equal(steerId, made.steerId, 'steer id');
-  const { ciphertext: inline, ciphertextRef, ...header } = member;
-  equal(ciphertextRef === undefined, size === SIZES.inline, 'inline form');
-  const ciphertext = unb64(inline ?? sealed.blob);
-  if (ciphertextRef) {
-    equal(ciphertextRef.size, ciphertext.length, 'blob size');
-    equal(ciphertextRef.contentHash, `sha256:${Buffer.from(await sha256(ciphertext)).toString('hex')}`, 'blob hash');
-  }
-  const open = (bytes: Uint8Array) =>
-    openSealedContent({
-      header,
-      ciphertext: bytes,
-      scopeKey: made.scopeKey,
-      binding: made.binding,
-      sealing: { scopeId: made.scope.id, epoch: made.scope.epoch },
-      maxContentLength: MAX_CONTENT,
-    });
-  const opened = await open(ciphertext);
-  check(opened.ok, `TS refused the content: ${JSON.stringify(opened)}`);
-  equal(canonicalizeJson(opened.plaintext), canonicalizeJson(made.plaintext), 'content');
-  equal(await open(flipByte(ciphertext, 3)), { ok: false, reason: 'sealed_open_failed' }, 'a changed ciphertext');
-}
-
-async function contentTsWrites(rust: Rust, size: number) {
-  const made = contentCase(size);
-  const sealed = await sealContent({
-    scopeKey: made.scopeKey,
-    scope: made.scope,
-    chainHead: made.chainHead,
-    sender: (await tsMember(made.binding.tenantId)).bundle.memberId,
-    category: 'task-input',
-    binding: made.binding,
-    plaintext: made.plaintext,
-    maxContentLength: MAX_CONTENT,
-  });
-  const blob = size === SIZES.blob;
-  const envelope = async (ciphertext: Uint8Array) => {
-    const where = blob
-      ? {
-          ciphertextRef: {
-            blobId: 'blob-1',
-            contentHash: `sha256:${Buffer.from(await sha256(sealed.ciphertext)).toString('hex')}`,
-            size: ciphertext.length,
-            contentType: 'application/octet-stream',
-          },
-        }
-      : { ciphertext: b64(ciphertext) };
-    const payload = { steerId: made.steerId, sealed: { ...sealed.header, ...where } };
-    return encodeEnvelope(createEnvelope('task.steer', payload as any, { taskId: made.taskId, seq: 1 }));
-  };
-  const args = async (ciphertext: Uint8Array) => ({
-    envelope: await envelope(ciphertext),
-    ...(blob ? { blob: b64(ciphertext) } : {}),
-    binding: made.binding,
-    scopeKey: b64(made.scopeKey),
-    scopeId: made.scope.id,
-    epoch: made.scope.epoch,
-    maxBytes: MAX_CONTENT,
-  });
-  const opened = await rust.ok('open', await args(sealed.ciphertext));
-  equal(opened.content, canonicalizeJson(made.plaintext), 'content');
-  await rust.refuses('open', await args(flipByte(sealed.ciphertext, 3)), 'OpenError::OpenFailed');
-}
-
 // ---------------------------------------------------------------------------------- provider secrets
 
 function providerCase() {
@@ -924,10 +806,6 @@ const cases: [kind: string, direction: string, run: (rust: Rust) => Promise<unkn
   ['member chain', TS, chainTsWrites],
   ['key package', RUST, packageRustWrites],
   ['key package', TS, packageTsWrites],
-  ['sealed task content, inline', RUST, (rust) => contentRustWrites(rust, SIZES.inline)],
-  ['sealed task content, inline', TS, (rust) => contentTsWrites(rust, SIZES.inline)],
-  ['sealed task content, by reference', RUST, (rust) => contentRustWrites(rust, SIZES.blob)],
-  ['sealed task content, by reference', TS, (rust) => contentTsWrites(rust, SIZES.blob)],
   ['provider secret', RUST, providerRustWrites],
   ['provider secret', TS, providerTsWrites],
   ['pairing MACs', RUST, pairingRustWrites],

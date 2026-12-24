@@ -3,7 +3,7 @@
 use super::custody::{Custody, Member, MemberError};
 use async_trait::async_trait;
 use byok_kernel::device::OpenFault;
-use byok_wire::member::{MemberChain, MemberId};
+use byok_wire::member::{MemberBundle, MemberChain, MemberId, ScopePolicy};
 use byok_wire::sealed::{
     Binding, OpenError, Opened, Opener, PackageError, ScopeEpoch, ScopeKey, ScopeKeyPackage,
     SealedContent, Sealer,
@@ -212,7 +212,8 @@ impl Keyring {
         Ok(self.state().floor(sealing)?)
     }
 
-    /// Opens a content, and gives what `read` makes of it after every check of its header.
+    /// Gives what `read` makes of a content that a current member signed. Nothing of the content or its
+    /// header has an effect before its signature was checked: the Host is not even asked for a key.
     pub(super) async fn open<T>(
         &self,
         sealing: &TaskSealing,
@@ -222,38 +223,29 @@ impl Keyring {
     ) -> Result<T, Refusal> {
         let _turn = self.turn.lock().await;
         self.catch_up().await?;
-        self.state().floor(sealing)?;
-        let epoch = fields.scope.epoch;
-        if fields.scope.id != sealing.scope_id || epoch < sealing.epoch {
-            return Err(Why::Open(OpenError::PolicyMismatch).into());
-        }
-        self.fetch(&sealing.scope_id, epoch).await?;
-        let content = {
+        let scope_id = &sealing.scope_id;
+        let verified = {
             let state = self.state();
+            state.floor(sealing)?;
             let opener = Opener {
-                scope_key: &state.epoch(&sealing.scope_id, epoch)?.key,
-                scope_id: &sealing.scope_id,
+                scope_id,
                 min_epoch: sealing.epoch,
                 binding,
             };
             // A ciphertext in a blob does not open: this version downloads none.
-            let opened = opener.open(fields, None, MAX_CONTENT_BYTES);
-            read(&opened.map_err(Why::Open)?)
+            let verified = opener.verify(fields, state.sender(scope_id, fields)?, None);
+            verified.map_err(Why::Open)?
         };
-        if self.state().head()? < fields.chain_head.seq {
-            // Without the newer entries nobody can say who the sender is.
-            self.catch_up().await.map_err(|why| Refusal {
-                fault: OpenFault::OpenFailed,
-                why,
-            })?;
-        }
+        let epoch = fields.scope.epoch;
+        self.fetch(scope_id, epoch).await?;
         let mut state = self.state();
-        state.check_sender(fields)?;
-        state.floor(sealing)?;
-        let content = content.map_err(Why::Open)?;
-        if let Some(epoch) = state.epochs.get_mut(&at(&sealing.scope_id, epoch)) {
-            epoch.fresh = epoch.fresh.max(Some(fields.chain_head.seq));
-        }
+        let epoch = state.epochs.get_mut(&at(scope_id, epoch));
+        let epoch = epoch.ok_or(Why::Open(OpenError::KeyUnavailable))?;
+        let content = {
+            let opened = verified.open(&epoch.key, MAX_CONTENT_BYTES);
+            read(&opened.map_err(Why::Open)?).map_err(Why::Open)?
+        };
+        epoch.fresh = epoch.fresh.max(Some(fields.chain_head.seq));
         Ok(content)
     }
 
@@ -278,7 +270,7 @@ impl Keyring {
             scope_id: &sealing.scope_id,
             epoch,
             chain_head: &member.approval.head,
-            sender: member.keys.id(),
+            sender: &member.keys,
             category: SealedCategory::TaskOutput,
             binding,
         };
@@ -391,11 +383,6 @@ impl State {
         Ok(self.member()?.approval.head.seq)
     }
 
-    fn epoch(&self, scope_id: &NonEmpty, epoch: Positive) -> Result<&Epoch, Why> {
-        let epoch = self.epochs.get(&at(scope_id, epoch));
-        epoch.ok_or(Why::Open(OpenError::KeyUnavailable))
-    }
-
     /// The scope is one that this device may use, and the task seals at least what its policy asks
     /// for. A Host could otherwise leave a category out and get it in plain.
     fn floor(&self, sealing: &TaskSealing) -> Result<(), Why> {
@@ -413,20 +400,24 @@ impl State {
         }
     }
 
-    /// The header only claims a sender and what it saw of the chain.
-    fn check_sender(&self, fields: &SealedFields) -> Result<(), Why> {
-        let chain = &self.member().map_err(|_| Why::ForeignHead)?.chain;
+    /// The current member that the header names, when it is in the scope now and was in it at the chain
+    /// head that the header names. Only the signature says whether it wrote the content.
+    fn sender(&self, scope_id: &NonEmpty, fields: &SealedFields) -> Result<&MemberBundle, Why> {
+        let chain = &self.member()?.chain;
         let head = &fields.chain_head;
-        let sender = MemberId::new(fields.sender.as_str()).map_err(|_| Why::SenderGone)?;
         if chain.hash_at(head.seq) != Some(&head.hash) {
             return Err(Why::ForeignHead);
         }
-        if chain.member(&sender).is_none() {
-            return Err(Why::SenderGone);
-        }
-        let policy = chain.scope_at(fields.scope.id.as_str(), head.seq);
-        if policy.is_some_and(|policy| policy.members.contains(&sender)) {
-            Ok(())
+        let id = MemberId::new(fields.sender.as_str()).map_err(|_| Why::SenderGone)?;
+        let sender = chain.member(&id).ok_or(Why::SenderGone)?;
+        let policies = [
+            chain.scope(scope_id.as_str()),
+            chain.scope_at(scope_id.as_str(), head.seq),
+        ];
+        let names =
+            |policy: Option<&ScopePolicy>| policy.is_some_and(|it| it.members.contains(&id));
+        if policies.into_iter().all(names) {
+            Ok(sender)
         } else {
             Err(Why::SenderNotInScope)
         }

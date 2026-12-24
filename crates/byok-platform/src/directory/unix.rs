@@ -151,6 +151,14 @@ pub(super) fn id(file: &File) -> io::Result<DirectoryId> {
     Ok(DirectoryId(info.dev(), info.ino().into()))
 }
 
+pub(super) fn links(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.nlink())
+}
+
+pub(super) fn sync(directory: &File) -> io::Result<()> {
+    directory.sync_all()
+}
+
 #[test]
 fn releasing_a_lock_does_not_wait_for_inherited_descriptors() -> io::Result<()> {
     let temp = tempfile::tempdir()?;

@@ -129,11 +129,13 @@ sequenceDiagram
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
-设备要先成为成员，才打得开加密的任务：
+加密内容带有写它的成员的签名，收到的一方用已验证成员链里的公钥核对，核对通过以后才打开。设备密封报告时也签名。签名覆盖内容放在哪里、header、salt、nonce 和密文的 SHA-256。
+
+设备要先成为成员，才打得开加密的任务。发布的程序暂未开放这一步：`byok pair --e2ee` 直接报错，只有测试用的程序能走完。
 
 1. `byok pair --e2ee` 配对以后，把密钥放进密钥库，十分钟后作废。重新配对会先删掉旧的成员密钥，所以旧的信任不会延续。
 2. `byok run` 向 Host 登记自己的公钥包，用这个密钥证明是用户手里的那台设备。客户端核对以后把设备写进成员链，再用同一个密钥回答。Host 不知道密钥，所以换不掉任何一边的公钥。
-3. 设备验证回答和成员链，记下链头，才在能力列表里加上 `sealed-payload-v1`，并重新发一次 hello。以后每次启动都从头验证一遍，链比记下的短就拒绝，所以 Host 收不回设备已经看到的移除。设备还没看到的，Host 仍然可以瞒着。
+3. 设备验证回答和成员链，记下链头，才在能力列表里加上 `sealed-content-v2`，并重新发一次 hello。以后每次启动都从头验证一遍，链比记下的短就拒绝，所以 Host 收不回设备已经看到的移除。设备还没看到的，Host 仍然可以瞒着。
 
 验证完之前到的加密任务先等着，不认领也不拒绝。没有人批准过的设备直接拒绝。被移除、过了十分钟或者 Host 拒绝登记时，设备照常跑不加密的任务，并在日志里写明原因。
 
@@ -209,7 +211,7 @@ sequenceDiagram
 
 | 命令 | 做什么 |
 | --- | --- |
-| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到。加 `--e2ee` 时输入客户端显示的 `<配对码>.<密钥>`，设备就能收加密的任务；密钥那一段不发给 Host |
+| `byok pair <Host 地址> --product <id>` | 配对。配对码在终端里输入（不显示），或者从标准输入读一行。命令行里的配对码会被拒绝，因为同一台机器上的其他用户看得到。`--e2ee` 暂未开放 |
 | `byok run` | 接收任务并运行 agent，直到收到 SIGINT、SIGTERM 或 SIGHUP（用 `nohup` 启动时不算），或者 Host 不再接受这台设备 |
 | `byok status` | 显示本机记录的配对，不问 Host |
 | `byok service install`、`start`、`stop`、`restart`、`status`、`uninstall` | 把 `byok run` 装成当前用户的后台服务：macOS 用 launchd，Linux 用 systemd 用户单元，Windows 还没有。`--name` 给服务换名字，同一台机器上的第二台设备要用另一个 |
@@ -338,6 +340,26 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 
 不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝；输出要加密的任务也不能带 `messageEgress` 或产品的工具，因为这两样会以明文到 Host，而且这些条款是 Host 自己写的，客户端的密封管不到。这种任务带 `homeAccess` 时照跑，但只报 `unmeasured`，不说哪些文件变了，因为文件名是 agent 起的。
 
+### Agent 的记忆
+
+一个 Agent 的 home 里，`MEMORY.md` 和 `notes/` 是它的记忆，每个任务共用。读、存、比较都在 `byok_device::memory`。offer 的 `agentMemory` 决定任务能做什么：
+
+| `agentMemory` | 新会话的开头 | 工具 |
+| --- | --- | --- |
+| `none` | 没有 | 没有 |
+| `read`、`read-if-admitted`，读者没有写这一项时也是 | 当时的 `MEMORY.md` | `memory_recall` |
+| `read-write`、`read-write-if-admitted`，写者没有写这一项时也是 | 同上 | `memory_recall`、`memory_save` |
+
+读者要 `read-write`，设备用 `agent_memory_selection_invalid` 拒绝。agent 不接受 MCP server 时，写明 `read` 或 `read-write` 的 offer 被拒绝，别的照常跑，没有记忆。`agentMemoryCommit` 仍然拒绝：工具存下的内容马上生效，任务失败也留着。
+
+- **系统提示里没有记忆。** 它是第一条消息的开头，一行 JSON，标明是信息、不是指令。续接的会话只收到新内容，要看最新的就用工具读，所以已有的历史一个字节都不变（I12）。
+- **太长的 `MEMORY.md` 不挡会话。** 超过 8 KiB 时，开头写明它有多大、用 `memory_recall` 读；能存的任务还会看到要先把它改短。超过 256 KiB 就没有工具能读它，`memory_save` 用 `unread:<字节数>` 当 `revision` 才能换掉它。写者结束时文件仍然太长，报告里有 `residentMemoryOverLimit`。没有这个文件就是空的记忆。
+- **不能当记忆读的文件挡住会话。** `MEMORY.md` 有几个硬链接、不是普通文件或者不是 UTF-8，任务在认领之后、agent 启动之前失败，`failure.class` 是 `agent_memory_resident_*`。用 `agentMemory: none` 的任务可以修好它。输出加密的任务不在明文里说出这个原因。
+- **存的时候要说改的是哪一版。** `memory_recall` 给出内容的 `revision`，`memory_save` 带上它；文件已经变了就不存，模型得重读。写入先写旁边的临时文件，再替换，目录也落盘。
+- **上限和 TS 一样。** 一个文件 256 KiB，一共 128 个文件、1 MiB。只让记忆变小的保存不受后两项限制。不跟随任何链接。
+- **不问主人。** 任务的 `agentMemory` 就是许可。只读的任务看不到 `memory_save`，硬调也会被拒绝。
+- 任务交还 home 之前，设备等正在写的那次保存做完，之后的一律拒绝。
+
 ### 产品自己的工具
 
 offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定义是产品程序里的静态数据：`byok_device::toolsets::Toolset` 有名字、工具列表、audience 和一个路径。设备自己不运行这些工具，它把每次调用发给产品的服务，地址是已配对的 Host 加这个路径，并附上一份任务断言。agent 只看到网关里的一个 MCP 服务。
@@ -440,6 +462,8 @@ sequenceDiagram
 **说明先到设备，回合才开始。** 两种角色要守的规矩、名字和长期指示是 `introduction`，用 `Runs::give_home` 送到设备，每个 Run 都带着它，会话被压缩也不丢。设备没答应收下之前，线程登记等它，不占槽位；过了 `Place::wait` 或设备拒收，回合停下来让主人看到原因，设备晚些答应了会自己接着跑。`Turns::describe` 改名字或指示，下一个回合先等新的说明到设备，再开新会话。
 
 **一个会话只付一次固定部分的钱。** 工具、动作、结果的 schema 和说明的修订号在会话里不变，它们的摘要是 `Setup::opening`。续接的回合只发角色和新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。其中任何一样变了就开新会话，并带上最近 12 个回合。
+
+**线程共用一份记忆，只有主线程能存。** offer 的 `agentMemory` 对主线程是 `read-write`，对别的线程是 `read`。主人只转来别人的话时（`Authority::Outside`），主线程也是 `read`：回答仍然给主人，所以 Bot 照样知道它记着什么，但别人的话改不了它。会话的工具不能中途变，所以这一项也在 `Setup::opening` 里，这样的回合另开会话。记什么、不记什么写在 `content` 的说明里，所有线程的说明是同一份。
 
 **没有槽位的线程不轮询。** 它在自己的行上登记等哪一处，腾出槽位的那次提交留一条记号，`advance` 按等待的先后把它们启动。
 
@@ -575,7 +599,7 @@ agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把�
 
 ## 扩展
 
-第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。插件是技能、进程外的 MCP server，或者两样都有，加一份声明；用户、第三方和产品的领域能力都用它。声明说明需要什么权限，授权始终由 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md)。
+第一方和 SaaS 产品用编译期的 Rust trait 注册工具和动作。插件是一个文件夹，里面是技能、进程外的 MCP server，或者两样都有；用户、第三方和产品的领域能力都用它。包里只说有什么，授权始终由用户和 Host 决定。细节见 [ADR-0006](adr/0006-sdk-and-product-boundary.md) 和 [ADR-0013](adr/0013-plugin-package.md)。
 
 产品启动时填好一个 `byok_host::extensions::Registry`，之后不再改。登记了不等于能用：一个会话只有 `Registry::tools` 点名的工具集。
 

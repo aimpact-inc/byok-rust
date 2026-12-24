@@ -992,7 +992,13 @@ impl Turns {
             read && before.state == told.state
         });
         let tools_version = place.tools_version;
-        let opening = context.opening(&place.target, &place.toolsets, tools_version, actions);
+        let opening = context.opening(
+            turn.authority,
+            &place.target,
+            &place.toolsets,
+            tools_version,
+            actions,
+        );
         let envelope = ear::envelope(&home, place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,

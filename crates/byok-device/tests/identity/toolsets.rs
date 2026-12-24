@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use byok_device::admission::TaskAdmission;
 use byok_device::assertions::{Assertions, LIFETIME};
 use byok_device::connection::Introduction;
-use byok_device::executions::{Declined, Executions, Outbox, Outgoing, Refusal, Turn, Unsealable};
+use byok_device::executions::{
+    Declined, Executions, NoTurn, Outbox, Outgoing, Refusal, Turn, Unsealable,
+};
 use byok_device::gateway::{Definition, Listed, Tools as _};
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::identity::Identity;
@@ -142,7 +144,7 @@ impl Outbox for Post {
         _: &Execution,
         _: &str,
         turn: Option<&Turn>,
-        _: Option<&Refusal>,
+        _: Option<&NoTurn>,
         _: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
@@ -303,6 +305,7 @@ fn content(task: &str, session: &str, toolsets: &[&str], target: &Value) -> Stri
         "seq": 1,
         "payload": {
             "instruction": r#"{"order":7}"#,
+            "agentMemory": "none",
             "agentRef": { "agentId": "agent-1", "profileRevision": "3" },
             "session": { "mode": session },
             "egressPolicy": {
