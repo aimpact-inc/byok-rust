@@ -30,7 +30,7 @@
 - shell 工具和 agent 跑在一起。放进 daemon，agent 就和设备密钥、账本处在同一个进程。
 - `oar` 默认读宿主环境：`Launch.clean` 默认是 `false`，也没有对外的开关。独立进程只带我们给的环境，问题一次解决。
 - `oar` 对 ACP 类 agent 没设审批策略时，默认选 `allow_always`（`src/runtimes/acp/approvals.rs`）。byok 在合约里把“谁来批”写清楚，不依赖上游默认值。
-- 默认就能写工作目录，因为写不了的话，定时整理记忆这类任务什么也没写却算成功，用户也会为了得到一个文件就打开开关。Codex 在用户没有信任过的目录里默认只读，所以用户没有写 `sandbox_mode` 时，worker 给它 `workspace-write`：命令在沙箱里跑，除了工作目录和设备给的临时目录都写不了，也不能联网。Claude Code 用 `acceptEdits`。能读文件又能开网页的 agent 可以把内容发出去，这一点和以前一样。
+- 默认就能写工作目录，因为写不了的话，定时整理记忆这类任务什么也没写却算成功，用户也会为了得到一个文件就打开开关。Codex 在用户没有信任过的目录里默认只读，所以用户没有写 `sandbox_mode` 时，worker 给它 `workspace-write`：命令在沙箱里跑，除了工作目录和设备给的临时目录都写不了，也不能联网。Windows 上用的是 `unelevated` 沙箱，挡不住联网；这是 owner 在 2026-12-24 接受的代价，换来不用用户自己先去配置 Codex。Claude Code 用 `acceptEdits`。能读文件又能开网页的 agent 可以把内容发出去，这一点和以前一样。
 - 工作目录是 Agent home，写它的只有 agent，所以里面的 `.claude` 和 `.codex` 不算用户的配置，两个 agent 都不读。读的话，前一个 agent 留下的 hook 或 MCP 服务会在后一个 agent 的沙箱外面跑，只读的主对话也不例外（2026-12-24 实测）。代价是 Claude Code 也不读 home 里的 `CLAUDE.md` 和技能；要长期带着的说明走 `Launch::instructions`。
 - 恢复会话时，规则以用户现在的配置为准。Codex 自己会沿用会话开始时的规则，用户后来收紧了也不管（同一天实测）。
 - 打开开关后 Codex 必须连沙箱一起去掉。用户没有配置过沙箱时，只关掉询问的 Codex 写不了 Agent home，也调不了设备的工具，等于没有开（Codex 0.179.0，2026-12-24 实测）。代价是用户自己写的 `sandbox_mode` 这时也不生效。

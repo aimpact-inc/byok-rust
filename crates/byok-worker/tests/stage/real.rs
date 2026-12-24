@@ -118,11 +118,7 @@ stream_max_retries = 0
         let home = rig.stage.path("home/.codex");
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         let is_own = |line: &&str| !line.starts_with("approval") && !line.starts_with("sandbox");
-        let mut config: Vec<_> = config.lines().filter(is_own).collect();
-        // Without it Codex has no sandbox on Windows, and asks before every command.
-        if cfg!(windows) {
-            config.extend(["[windows]", "sandbox = \"unelevated\""]);
-        }
+        let config: Vec<_> = config.lines().filter(is_own).collect();
         fs::write(home.join("config.toml"), config.join("\n")).unwrap();
         fs::create_dir_all(home.join("rules")).unwrap();
         let rule = format!(

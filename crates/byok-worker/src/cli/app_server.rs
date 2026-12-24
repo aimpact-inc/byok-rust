@@ -85,6 +85,11 @@ impl Rules {
             settings["exclude_slash_tmp"] = true.into();
             present["sandboxPolicy"] = sandbox(&"workspace-write".into(), &settings)?;
         }
+        if cfg!(windows) && config["windows"]["sandbox"].is_null() {
+            // Without one Codex would ask before every command. This one needs no administrator, but
+            // it does not keep a command from the network.
+            args.extend(["-c", "windows.sandbox=\"unelevated\""]);
+        }
         Ok(Self {
             args,
             present: Some(present),
