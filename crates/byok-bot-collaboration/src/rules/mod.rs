@@ -13,6 +13,7 @@ mod budget;
 mod card;
 pub mod channel;
 mod deed;
+pub mod dream;
 mod question;
 mod quote;
 mod report;
@@ -122,6 +123,13 @@ pub enum Command<'a> {
         /// Of whoever set up a schedule, and [`Authority::Outside`] when the request holds content
         /// from outside.
         authority: Authority,
+    },
+    /// Nightly memory consolidation on the Bot's main thread.
+    Dream {
+        bot: &'a Bot,
+        thread: &'a Thread,
+        new: TurnId,
+        request: String,
     },
     /// Tells the main thread what other threads did for this root, from [`Reports::due_at`] on. A turn
     /// that waits to tell about the same root takes the news too.
@@ -514,6 +522,7 @@ impl<'a> Command<'a> {
             | Self::Send { bot, .. }
             | Self::Forward { bot, .. }
             | Self::Trigger { bot, .. }
+            | Self::Dream { bot, .. }
             | Self::Report { bot, .. }
             | Self::Withdraw { bot, .. }
             | Self::Start { bot, .. }
@@ -675,6 +684,29 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 lane: Lane::Background,
                 authority,
                 source: Source::Event { request },
+                joins_until: None,
+            };
+            new_root(next, new, now, superseded)
+        }
+        Command::Dream {
+            bot,
+            thread,
+            new,
+            request,
+        } => {
+            thread.belongs_to(&bot.id)?;
+            if !thread.is_main() {
+                return Err(Refusal::WrongRow);
+            }
+            bot.takes_work()?;
+            let mut next = thread.clone();
+            let superseded = next.supersede_dream(now)?;
+            let new = New {
+                root: new.clone(),
+                id: new,
+                lane: Lane::Background,
+                authority: Authority::Bot,
+                source: Source::Dream { request },
                 joins_until: None,
             };
             new_root(next, new, now, superseded)
