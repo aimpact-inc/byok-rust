@@ -40,7 +40,7 @@ M1 和 wire 可以并行，两边不改同一个 crate。M1.5 需要的设备端
 | M1-2 | `byok-worker` | 设备与 worker 之间的管道协议，key 只走管道 | 用标记 key 检查环境变量、命令行、子进程环境、scratch 目录和日志，全都找不到 |
 | M1-3 | `byok-worker` | `oar` driver，先做 Codex，再做 Claude Code | 真实 CLI 加本机回环模型，通过 `check_runtime`；Host 的 MCP 工具能被调用；恢复会话后历史还在 |
 | M1-4 | `byok-worker` | pi-runtime 的 RPC driver | 同上；另外 `ToolGate` 拒绝的调用没有执行；连续两轮和重开会话后，模型收到的请求开头与上次逐字节相同 |
-| M1-5 | `byok-worker` | 内置 agent 的 `read`、`bash`、`edit`、`write`，移植自 Pi | 同样的输入，定义、结果文本和截断与 TS 版 Pi 相同，不同处写明原因；默认能读写工作目录之外的文件，任务点名范围后拒绝越界，也包括经过符号链接；`ToolGate` 拒绝的调用没有执行；取消后命令的子进程全部结束 |
+| M1-5 | `byok-worker` | 内置 agent 的 `read`、`bash`、`edit`、`write`，移植自 Pi | 同样的输入，定义、结果文本和截断与 TS 版 Pi 相同，不同处写明原因；用户打开“不问直接执行”后能读写工作目录之外的文件，任务点名范围后拒绝越界，也包括经过符号链接；`ToolGate` 拒绝的调用没有执行；取消后命令的子进程全部结束 |
 
 依赖：M1-1 → M1-2 → M1-3 和 M1-4 → M1-5。M1-3 和 M1-4 可以并行。
 
