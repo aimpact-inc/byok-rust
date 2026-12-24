@@ -77,9 +77,17 @@ const SOON: Duration = Duration::from_secs(15);
 #[derive(Clone, Default)]
 struct MemorySecrets {
     entries: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    file: Option<PathBuf>,
 }
 
 impl MemorySecrets {
+    fn with_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            entries: Arc::default(),
+            file: Some(path.into()),
+        }
+    }
+
     fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
         self.entries.lock().unwrap().clone()
     }
@@ -101,6 +109,10 @@ impl Secrets for MemorySecrets {
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         self.entries.lock().unwrap().remove(name);
         Ok(())
+    }
+
+    fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 }
 
@@ -2040,4 +2052,289 @@ async fn remote_toolset_enforces_optional_tool_gate_before_prompting_approver() 
 
     executions.report_answered(&offer.attempt);
     timeout(SOON, executions.stop()).await.unwrap();
+}
+
+// --- Test 7: Disconnect cancels calls awaiting RemoteApprover::decide / ToolGate::authorize -----
+
+struct DropFlag(Arc<AtomicUsize>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct BlockingApprover {
+    entered: Arc<Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RemoteApprover for BlockingApprover {
+    async fn decide(&self, _request: &RemoteToolRequest) -> ApprovalDecision {
+        let _flag = DropFlag(self.dropped.clone());
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+}
+
+#[derive(Debug)]
+struct BlockingGate {
+    entered: Arc<Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolGate for BlockingGate {
+    async fn authorize(&self, _call: &ToolCall) -> Verdict {
+        let _flag = DropFlag(self.dropped.clone());
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn disconnect_cancels_pending_approval_and_tool_gate() {
+    let (_tmp, root) = temp_root();
+    let secrets = MemorySecrets::default();
+    let srv = MockRemoteServer::start(mock_state(
+        ExpectedAuth::None,
+        ResponseMode::Json,
+        Some("sess-pending-approval"),
+    ))
+    .await;
+
+    let opened = DeviceRoot::open(&root).unwrap();
+    let providers = Arc::new(Providers::open(&opened, Box::new(MemorySecrets::default())).unwrap());
+    let store = RemoteMcpStore::open(&opened, Box::new(secrets)).unwrap();
+    let homes = opened.recover().await;
+
+    store
+        .put_server(
+            "remote.docs",
+            RemoteSpec {
+                name: "remotedocs".into(),
+                url: srv.url(),
+                auth: RemoteAuth::None,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+
+    // Part A: disconnect while RemoteApprover::decide is pending on Gateway::serve_remote.
+    {
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let approver = Arc::new(BlockingApprover {
+            entered: entered.clone(),
+            dropped: dropped.clone(),
+        });
+        let gateway = Gateway::open(Limits::default()).await.unwrap();
+        let serving = gateway
+            .serve_remote(&store, "remote.docs", Some(approver), false)
+            .await
+            .unwrap();
+        let agent = GatewayAgent::connect(&serving).await;
+        let agent_call = agent.clone();
+        let pending = tokio::spawn(async move {
+            agent_call
+                .call_tool(1, "read_info", json!({"q": "pending-approver"}))
+                .await
+        });
+        timeout(SOON, entered.notified()).await.unwrap();
+
+        timeout(SOON, store.disconnect("remote.docs"))
+            .await
+            .unwrap();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "disconnect must drop pending RemoteApprover::decide future before returning"
+        );
+        let (text, is_err) = timeout(SOON, pending).await.unwrap().unwrap();
+        assert!(is_err && text.contains("disconnected"), "{text}");
+        assert_eq!(srv.tool_call_count(), 0);
+        assert_eq!(
+            srv.deleted_sessions(),
+            vec![(
+                Some("sess-pending-approval".into()),
+                Some("2025-11-25".into())
+            )]
+        );
+        serving.close().await;
+    }
+
+    // Part B: disconnect while ToolGate::authorize is pending in RemoteTaskTools.
+    {
+        let gate_entered = Arc::new(Notify::new());
+        let gate_dropped = Arc::new(AtomicUsize::new(0));
+        let approver = ScriptedApprover::new([ApprovalDecision::AlwaysAllow]);
+        let toolsets = Toolsets::remote(
+            store.clone(),
+            vec![RemoteToolset {
+                id: ToolsetId::new("remote.docs").unwrap(),
+                approver: Some(approver.clone()),
+                gate: Some(Arc::new(BlockingGate {
+                    entered: gate_entered.clone(),
+                    dropped: gate_dropped.clone(),
+                })),
+            }],
+        )
+        .unwrap();
+
+        let mailbox_store = SqliteMailbox::open(&root.join("mailbox")).unwrap();
+        let (post, _connection) = Connection::open(Arc::new(mailbox_store)).await.unwrap();
+        let speaker = Speaker {
+            device_id: "device-1".into(),
+            client_version: Some(ClientVersion::new("1.0.0").unwrap()),
+            ingress: watch::channel(None).1,
+        };
+        let profile_store = SqliteProfileStore::open(&root.join("profiles")).unwrap();
+        let profiles = Arc::new(Profiles::new(Arc::new(profile_store), Arc::new(NoReceipts)));
+        let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
+        let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
+
+        let runtimes = Runtimes::new(
+            vec![Candidate {
+                runtime: Arc::new(InspectingRuntime {
+                    descriptor: Descriptor {
+                        id: Executor::new("pi").unwrap(),
+                        mcp_servers: true,
+                        resume: true,
+                        ..ScriptedRuntime::plain().descriptor().clone()
+                    },
+                    session_ref: "sess-gate-disc".into(),
+                    mutate_on_first_call: None,
+                }),
+                executable: None,
+            }],
+            providers,
+        );
+
+        let admission = TaskAdmission::new(
+            runtimes,
+            BTreeMap::new(),
+            false,
+            Arc::new(NoBlobs),
+            task_outbox,
+        )
+        .with_toolsets(toolsets);
+        let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let executions = Executions::open(
+            homes,
+            journal,
+            workspaces,
+            Arc::new(RecordingOutbox { events: ev_tx }),
+        )
+        .await
+        .unwrap();
+
+        let (offer, content) = offer_json("task-gate-disc", "fresh", false, "mutate_and_call");
+        executions.offer(offer.clone(), content).await.unwrap();
+        let (_, claim, _) = timeout(SOON, ev_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
+        executions.claim_accepted(&offer.attempt);
+
+        timeout(SOON, gate_entered.notified()).await.unwrap();
+        timeout(SOON, store.disconnect("remote.docs"))
+            .await
+            .unwrap();
+        assert_eq!(
+            gate_dropped.load(Ordering::SeqCst),
+            1,
+            "disconnect must drop pending ToolGate::authorize future before returning"
+        );
+
+        let report = loop {
+            let (_, msg, bytes) = timeout(SOON, ev_rx.recv()).await.unwrap().unwrap();
+            if let Message::Settle { .. } = msg {
+                break bytes.unwrap();
+            }
+        };
+        let parsed: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(parsed["remotedocs"]["callError"], true);
+        assert!(
+            parsed["remotedocs"]["callText"]
+                .as_str()
+                .unwrap()
+                .contains("disconnected"),
+            "{parsed}"
+        );
+        assert!(approver.requests().is_empty());
+        assert_eq!(srv.tool_call_count(), 0);
+
+        executions.report_answered(&offer.attempt);
+        timeout(SOON, executions.stop()).await.unwrap();
+    }
+}
+
+// --- Test 8: remove_server clears server + allowlist even across multiple key store Places ------
+
+#[tokio::test]
+async fn remove_server_unconditionally_clears_registration_allowlist_and_retires_other_place_slots()
+{
+    let (_tmp, root) = temp_root();
+    let secrets_a = MemorySecrets::with_file("/key-store-a");
+    let secrets_b = MemorySecrets::with_file("/key-store-b");
+    let srv = MockRemoteServer::start(mock_state(
+        ExpectedAuth::Bearer("sk-multi-b".into()),
+        ResponseMode::Json,
+        None,
+    ))
+    .await;
+
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let store_a = RemoteMcpStore::open(&device_root, Box::new(secrets_a.clone())).unwrap();
+    let store_b = RemoteMcpStore::open(&device_root, Box::new(secrets_b.clone())).unwrap();
+
+    // Both key store Places write a secret for the same server id so slot.stores has 2 Places.
+    store_a
+        .put_server(
+            "multi.mcp",
+            RemoteSpec {
+                name: "multi".into(),
+                url: srv.url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("sk-multi-a")),
+        )
+        .unwrap();
+    store_b
+        .put_server(
+            "multi.mcp",
+            RemoteSpec {
+                name: "multi".into(),
+                url: srv.url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("sk-multi-b")),
+        )
+        .unwrap();
+    store_b.allow(&srv.url(), "read_info").unwrap();
+    assert_eq!(secrets_a.snapshot().len(), 1);
+    assert_eq!(secrets_b.snapshot().len(), 1);
+    assert_eq!(store_b.list_allowlist().unwrap().len(), 1);
+
+    // Removing from store_b MUST remove the server record, clear its allowlist entries, and delete
+    // store_b's secret immediately.
+    assert!(store_b.remove_server("multi.mcp").unwrap());
+    assert!(store_b.get_server("multi.mcp").unwrap().is_none());
+    assert!(store_a.get_server("multi.mcp").unwrap().is_none());
+    assert!(store_b.list_servers().unwrap().is_empty());
+    assert!(
+        store_b.list_allowlist().unwrap().is_empty(),
+        "remove_server must clear allowlist entries even when another key store Place existed"
+    );
+    assert!(secrets_b.snapshot().is_empty());
+
+    // Subsequent operation on store_a sweeps its retired slot from secrets_a too.
+    assert!(!store_a.remove_server("multi.mcp").unwrap());
+    assert!(
+        secrets_a.snapshot().is_empty(),
+        "retired slot in second key store Place must be purged"
+    );
 }

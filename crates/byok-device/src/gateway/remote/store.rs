@@ -319,13 +319,14 @@ impl RemoteMcpStore {
             }
         }
 
-        if delete_old_secret && let Some(slot) = next_slot.as_mut() {
+        if delete_old_secret && let Some(mut slot) = next_slot.take() {
             self.0.secrets.delete(&slot.key_name())?;
             slot.stores.remove(&self.place());
-            if slot.stores.is_empty() {
-                next_slot = None;
+            if !slot.stores.is_empty() {
+                index.retired_slots.push(slot);
             }
         }
+        let _ = self.purge_retired_slots(&mut index)?;
 
         let stored = StoredServer {
             name: validated.name.clone(),
@@ -400,28 +401,23 @@ impl RemoteMcpStore {
         validate_id(id)?;
         let directory = self.directory();
         let (mut index, seen) = ServersIndex::read(&directory)?;
-        let Some(entry) = index.servers.get(id).cloned() else {
+        let purged = self.purge_retired_slots(&mut index)?;
+        let Some(entry) = index.servers.remove(id) else {
+            if purged {
+                index.write(&directory, seen)?;
+            }
             return Ok(false);
         };
         self.mark_live_disconnected(id, "remote MCP server was removed");
 
         // Crash-safe order (same as `Providers::remove`): delete secret from KeyStore first so a
         // crash in between never leaves an unreachable secret behind.
-        let mut remaining_slot = entry.secret_slot.clone();
-        if let Some(slot) = remaining_slot.as_mut() {
+        if let Some(mut slot) = entry.secret_slot {
             self.0.secrets.delete(&slot.key_name())?;
             slot.stores.remove(&self.place());
-        }
-
-        let keep_in_other_store = remaining_slot
-            .as_ref()
-            .is_some_and(|slot| !slot.stores.is_empty());
-        if keep_in_other_store {
-            if let Some(existing) = index.servers.get_mut(id) {
-                existing.secret_slot = remaining_slot;
+            if !slot.stores.is_empty() {
+                index.retired_slots.push(slot);
             }
-        } else {
-            index.servers.remove(id);
         }
 
         let url_still_used = index.servers.values().any(|other| other.url == entry.url);
@@ -433,6 +429,24 @@ impl RemoteMcpStore {
         }
         index.write(&directory, seen)?;
         Ok(true)
+    }
+
+    fn purge_retired_slots(&self, index: &mut ServersIndex) -> Result<bool, RemoteError> {
+        let place = self.place();
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(index.retired_slots.len());
+        for mut slot in std::mem::take(&mut index.retired_slots) {
+            if slot.stores.contains(&place) {
+                self.0.secrets.delete(&slot.key_name())?;
+                slot.stores.remove(&place);
+                changed = true;
+            }
+            if !slot.stores.is_empty() {
+                kept.push(slot);
+            }
+        }
+        index.retired_slots = kept;
+        Ok(changed)
     }
 
     /// Connects to a registered remote `streamable-http` MCP server using its stored metadata and
@@ -823,6 +837,8 @@ impl SecretEntry {
 struct ServersIndex {
     version: u32,
     servers: BTreeMap<String, StoredServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_slots: Vec<SecretSlot>,
 }
 
 impl Default for ServersIndex {
@@ -830,6 +846,7 @@ impl Default for ServersIndex {
         Self {
             version: FILE_VERSION,
             servers: BTreeMap::new(),
+            retired_slots: Vec::new(),
         }
     }
 }

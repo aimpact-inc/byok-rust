@@ -183,7 +183,14 @@ impl Permission for RemotePermission {
             full_name: call.name.clone(),
             arguments: call.arguments.clone(),
         };
-        let decision = approver.decide(&request).await;
+        let decision = {
+            let _guard = self.server.enter_inflight()?;
+            tokio::select! {
+                biased;
+                reason = self.server.wait_disconnected() => return Err(reason),
+                decision = approver.decide(&request) => decision,
+            }
+        };
         if let Some(reason) = self.server.closed_reason() {
             return Err(reason);
         }
@@ -357,6 +364,22 @@ impl RemoteServer {
             }
         }
         self.closed_tx.send_replace(true);
+    }
+
+    pub(crate) fn enter_inflight(&self) -> Result<InFlightCall<'_>, String> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.closed_reason {
+            return Err(reason.clone());
+        }
+        state.active_calls += 1;
+        Ok(InFlightCall { server: self })
+    }
+
+    pub(crate) async fn wait_disconnected(&self) -> String {
+        let mut rx = self.closed_tx.subscribe();
+        wait_closed(&mut rx).await;
+        self.closed_reason()
+            .unwrap_or_else(|| format!("remote MCP server `{}` is disconnected", self.name))
     }
 
     fn closed_reason(&self) -> Option<String> {
@@ -660,7 +683,7 @@ impl Drop for RemoteServer {
     }
 }
 
-struct InFlightCall<'a> {
+pub(crate) struct InFlightCall<'a> {
     server: &'a RemoteServer,
 }
 

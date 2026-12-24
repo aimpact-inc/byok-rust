@@ -625,14 +625,16 @@ impl Tools for RemoteTaskTools {
 #[async_trait]
 impl Permission for RemoteTaskTools {
     async fn ask(&self, call: &ToolCall) -> Result<Grant, String> {
-        if self.server.is_closed() {
-            return Err(format!(
-                "remote MCP server `{}` is disconnected",
-                self.server.name()
-            ));
-        }
         if let Some(gate) = &self.gate {
-            match gate.authorize(call).await {
+            let verdict = {
+                let _guard = self.server.enter_inflight()?;
+                tokio::select! {
+                    biased;
+                    reason = self.server.wait_disconnected() => return Err(reason),
+                    verdict = gate.authorize(call) => verdict,
+                }
+            };
+            match verdict {
                 Verdict::Allow => {}
                 Verdict::Deny { reason } => return Err(reason),
             }
