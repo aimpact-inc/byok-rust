@@ -860,6 +860,53 @@ fn a_question_from_before_a_stop_waits_for_the_owner() {
     assert_eq!(answered.turns.len(), turns + 1);
 }
 
+#[test]
+fn a_default_answer_waits_its_turn_in_the_main_thread_until_the_owner_writes() {
+    let order = |world: &World| -> Vec<String> {
+        let queue = world.thread.queue().iter();
+        queue.map(|queued| queued.turn.to_string()).collect()
+    };
+    let expired = |origin: &str| {
+        let mut world = World::new(Authority::Bot);
+        let mut row = serde_json::to_value(&world.thread).unwrap();
+        row["origin"] = json!({ "kind": origin });
+        world.thread = serde_json::from_value(row).unwrap();
+        let world = world.event(Authority::Bot).step(&Move::Ask("q"));
+        world.step(&Move::ExpireQuestion(QuestionId::new("q").unwrap(), LATE))
+    };
+    assert_eq!(order(&expired("owner")), ["t2", "t1"]);
+    let world = expired("main");
+    assert_eq!(order(&world), ["t1", "t2"]);
+    // The news of another thread comes after it, and so it stays behind it.
+    let mut told = serde_json::to_value(root(&turn("t0"))).unwrap();
+    told["reports"] = json!({ "bot": "bot", "turns": ["w"], "authority": "bot", "since": NOW,
+        "due_at": NOW });
+    let told: Root = serde_json::from_value(told).unwrap();
+    let report = Command::Report {
+        bot: &world.bot,
+        main: &world.thread,
+        root: &told,
+        waiting: None,
+        new: turn("t3"),
+        limits: &Limits::DEFAULT,
+    };
+    let world = world.after(&Move::Reopen, decide(report, LATE).unwrap());
+    assert_eq!(order(&world), ["t1", "t2", "t3"]);
+    let message = json!({ "id": "m", "text": "Now?", "quoted": [], "images": [],
+        "received_at": LATE });
+    let write = Command::Send {
+        bot: &world.bot,
+        thread: &world.thread,
+        joinable: None,
+        new: turn("t4"),
+        sender: "owner".into(),
+        message: serde_json::from_value(message).unwrap(),
+        coalesce: None,
+    };
+    let world = world.after(&Move::Reopen, decide(write, LATE).unwrap());
+    assert_eq!(order(&world), ["t2", "t3", "t4", "t1"]);
+}
+
 /// An approved action brings a turn of its own, and that one tells the main thread. The work of
 /// another root does not wait for it.
 #[test]
