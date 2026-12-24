@@ -296,7 +296,7 @@ struct Admit(Agent);
 
 #[async_trait]
 impl Admission for Admit {
-    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+    async fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
         let assignment = Assignment::read(content)?;
         Ok(HomeUse {
             is_reader: assignment.is_reader,

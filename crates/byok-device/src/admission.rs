@@ -116,8 +116,13 @@ impl fmt::Debug for TaskAdmission {
 
 #[async_trait]
 impl Admission for TaskAdmission {
-    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
-        self.outbox.home_use(content)
+    /// Opens a sealed offer, so the home is not held while that waits for the Host, and the answer
+    /// that it is in use can be sealed.
+    async fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let Assignment {
+            is_reader, resume, ..
+        } = self.outbox.assignment(content).await?;
+        Ok(HomeUse { is_reader, resume })
     }
 
     async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
