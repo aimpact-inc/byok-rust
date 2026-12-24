@@ -1,5 +1,6 @@
 //! One category of a payload as a ciphertext with a header that the Host may read.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use p256::elliptic_curve::rand_core::CryptoRng;
@@ -9,19 +10,22 @@ use zeroize::Zeroizing;
 use super::{Binding, ScopeKey};
 use crate::base64url::{Base64, Bytes, encode};
 use crate::canonical::{canonical_bytes, canonical_content};
-use crate::crypto::{TAG_BYTES, mac};
-use crate::member::MemberId;
+use crate::crypto::{TAG_BYTES, mac, sha256, sign, signature_matches};
+use crate::member::{MemberBundle, MemberId, MemberKeys};
 use crate::padding::{frame_length, pad, unpad};
 use crate::scalar::{content_hash, digest_text};
 use crate::v9::common::{ContentHash, NonEmpty};
 use crate::v9::json::{Json, Object};
 use crate::v9::sealed::{
     Ciphertext, CiphertextRef, ContentMac, INLINE_MAX_PADDED_BYTES, PaddedLength, SealedCategory,
-    SealedChainHead, SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+    SealedChainHead, SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender,
+    SealedSignature, SealedSuite,
 };
 use crate::v9::{Count, Int, Positive};
 
+const VERSION: i64 = 2;
 const MAC_DOMAIN: &str = "byok-content-mac-v1\n";
+const SIGNATURE_DOMAIN: &[u8] = b"byok-sealed-content-v2\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {
@@ -59,7 +63,8 @@ pub struct Sealer<'a> {
     pub epoch: Positive,
     /// The head of the chain that the sender verified.
     pub chain_head: &'a SealedChainHead,
-    pub sender: &'a MemberId,
+    /// Names itself as the sender and signs the content.
+    pub sender: &'a MemberKeys,
     pub category: SealedCategory,
     pub binding: &'a Binding,
 }
@@ -107,7 +112,7 @@ pub(super) fn shared_aad(
 ) -> Map<String, Value> {
     let mut aad = Map::new();
     for (name, value) in [
-        ("v", json!(1)),
+        ("v", json!(VERSION)),
         ("suite", json!(SealedSuite::HkdfSha256Aes256Gcm.as_str())),
         ("category", json!(category.as_str())),
         ("scopeId", json!(scope.id.as_str())),
@@ -136,6 +141,12 @@ fn content_aad(fields: &SealedFields, binding: &Binding) -> Vec<u8> {
     aad.insert("paddedLength".to_owned(), json!(fields.padded_length.get()));
     aad.insert("contentMac".to_owned(), json!(fields.content_mac.as_str()));
     canonical_bytes(&Value::Object(aad))
+}
+
+/// What the sender signs after the domain. Everything after the associated data has a fixed length, so
+/// the input splits in one way.
+fn signing_input(aad: &[u8], salt: &Base64<32>, nonce: &Base64<12>, ciphertext: &[u8]) -> Vec<u8> {
+    [aad, &salt.0, &nonce.0, &sha256(&[ciphertext])].concat()
 }
 
 /// Lets a Host compare two submissions of one write without a key. No part before the content
@@ -179,23 +190,28 @@ impl Sealer<'_> {
             .ok_or(SealError::TooLarge)?;
         let (salt, nonce) = (random::<32>(rng), random::<12>(rng));
         let mut fields = SealedFields {
-            version: Int::new(1).expect("1 is the version"),
+            version: Int::new(VERSION).expect("this is the version"),
             suite: SealedSuite::HkdfSha256Aes256Gcm,
             category: self.category,
             scope: self.scope(),
             chain_head: self.chain_head.clone(),
-            sender: SealedSender::new(self.sender.as_str()).expect("the form of a member id"),
+            sender: SealedSender::new(self.sender.id().as_str()).expect("the form of a member id"),
             salt: SealedSalt::new(salt.to_string()).expect("32 bytes"),
             nonce: SealedNonce::new(nonce.to_string()).expect("12 bytes"),
             padded_length,
             content_mac: content_mac(self.scope_key, self.category, self.binding, &content),
+            signature: SealedSignature::new(Base64([0; 64]).to_string()).expect("64 bytes"),
             ciphertext: Ciphertext::Inline(String::new()),
         };
+        let aad = content_aad(&fields, self.binding);
         let ciphertext = self
             .scope_key
             .cipher(&salt.0)
-            .seal(&nonce.0, &content_aad(&fields, self.binding), &frame)
+            .seal(&nonce.0, &aad, &frame)
             .ok_or(SealError::TooLarge)?;
+        let input = signing_input(&aad, &salt, &nonce, &ciphertext);
+        let signature = sign(self.sender.signing_key(), &[SIGNATURE_DOMAIN, &input]);
+        fields.signature = SealedSignature::new(signature.to_string()).expect("64 bytes");
         if frame.len() <= INLINE_MAX_PADDED_BYTES {
             fields.ciphertext = Ciphertext::Inline(encode(&ciphertext));
             return Ok(SealedContent::Inline(fields));
@@ -242,20 +258,30 @@ pub(super) fn random<const N: usize>(rng: &mut impl CryptoRng) -> Base64<N> {
 /// What the receiver of a content knows: the frozen policy of the task and its own binding.
 #[derive(Clone, Copy, Debug)]
 pub struct Opener<'a> {
-    /// The key that the receiver holds for the scope and epoch in the header.
-    pub scope_key: &'a ScopeKey,
     pub scope_id: &'a NonEmpty,
     /// The lowest epoch that the task accepts.
     pub min_epoch: Positive,
     pub binding: &'a Binding,
 }
 
-/// An opened content. Its text is wiped on drop and prints nothing. Opening proves only that a
-/// holder of the scope key wrote the content and its header. Such a holder can name any sender and
-/// any chain head, so check both against the verified chain before you use the content.
+/// A content whose sender is certain, and that is not open yet. It is the only way to an [`Opened`].
+#[derive(Clone, Debug)]
+pub struct Verified<'a> {
+    opener: Opener<'a>,
+    fields: &'a SealedFields,
+    sender: MemberId,
+    aad: Vec<u8>,
+    salt: Base64<32>,
+    nonce: Base64<12>,
+    ciphertext: Cow<'a, [u8]>,
+}
+
+/// An opened content that its sender signed. Its text is wiped on drop and prints nothing.
 pub struct Opened<'a> {
     pub(super) opener: Opener<'a>,
+    pub(super) scope_key: &'a ScopeKey,
     pub(super) fields: &'a SealedFields,
+    sender: MemberId,
     content: Zeroizing<String>,
 }
 
@@ -271,21 +297,23 @@ impl Opened<'_> {
         &self.content
     }
 
-    /// The sender that the writer named. No signature backs it.
-    pub fn claimed_sender(&self) -> MemberId {
-        MemberId::new(self.fields.sender.as_str()).expect("the form of a member id")
+    /// The member that signed the content.
+    pub fn sender(&self) -> &MemberId {
+        &self.sender
     }
 }
 
 impl<'a> Opener<'a> {
-    /// `downloaded` holds the ciphertext when the fields name a blob, and nothing when they carry
-    /// it. The content opens as a whole or not at all.
-    pub fn open(
+    /// Checks that `sender` wrote the content for this place. It is the member that the verified
+    /// chain has for the id in the header. The scope key is needed only after that.
+    ///
+    /// `downloaded` holds the ciphertext when the fields name a blob, and nothing when they carry it.
+    pub fn verify(
         &self,
         fields: &'a SealedFields,
-        downloaded: Option<&[u8]>,
-        max_bytes: usize,
-    ) -> Result<Opened<'a>, OpenError> {
+        sender: &MemberBundle,
+        downloaded: Option<&'a [u8]>,
+    ) -> Result<Verified<'a>, OpenError> {
         let allowed = self.binding.is_valid()
             && self.binding.categories.contains(&fields.category)
             && fields.scope.id == *self.scope_id
@@ -293,29 +321,56 @@ impl<'a> Opener<'a> {
         if !allowed {
             return Err(OpenError::PolicyMismatch);
         }
-        if self.scope_key.id() != fields.scope.key_id {
-            return Err(OpenError::KeyUnavailable);
-        }
-        let inline;
         let ciphertext = match (&fields.ciphertext, downloaded) {
             (Ciphertext::Inline(text), None) => {
-                inline = Bytes::decode(text).ok_or(OpenError::OpenFailed)?;
-                inline.0.as_slice()
+                Cow::Owned(Bytes::decode(text).ok_or(OpenError::OpenFailed)?.0)
             }
-            (Ciphertext::Blob(_), Some(bytes)) => bytes,
+            (Ciphertext::Blob(_), Some(bytes)) => Cow::Borrowed(bytes),
             (Ciphertext::Inline(_), Some(_)) | (Ciphertext::Blob(_), None) => {
                 return Err(OpenError::OpenFailed);
             }
         };
         let salt = Base64::decode(fields.salt.as_str()).ok_or(OpenError::OpenFailed)?;
         let nonce = Base64::decode(fields.nonce.as_str()).ok_or(OpenError::OpenFailed)?;
-        let content = open_frame(
-            self.scope_key,
-            &salt,
-            &nonce,
-            &content_aad(fields, self.binding),
-            u64::try_from(fields.padded_length.get()).map_err(|_| OpenError::OpenFailed)?,
+        let signature = Base64::decode(fields.signature.as_str()).ok_or(OpenError::OpenFailed)?;
+        let aad = content_aad(fields, self.binding);
+        let input = signing_input(&aad, &salt, &nonce, &ciphertext);
+        let is_theirs = sender.id().as_str() == fields.sender.as_str()
+            && signature_matches(
+                sender.signing_key(),
+                &[SIGNATURE_DOMAIN, &input],
+                &signature,
+            );
+        if !is_theirs {
+            return Err(OpenError::OpenFailed);
+        }
+        Ok(Verified {
+            opener: *self,
+            fields,
+            sender: sender.id().clone(),
+            aad,
+            salt,
+            nonce,
             ciphertext,
+        })
+    }
+}
+
+impl<'a> Verified<'a> {
+    /// Opens the content as a whole or not at all. `scope_key` is the key that the receiver holds for
+    /// the scope and epoch in the header.
+    pub fn open(self, scope_key: &'a ScopeKey, max_bytes: usize) -> Result<Opened<'a>, OpenError> {
+        let fields = self.fields;
+        if scope_key.id() != fields.scope.key_id {
+            return Err(OpenError::KeyUnavailable);
+        }
+        let content = open_frame(
+            scope_key,
+            &self.salt,
+            &self.nonce,
+            &self.aad,
+            u64::try_from(fields.padded_length.get()).map_err(|_| OpenError::OpenFailed)?,
+            &self.ciphertext,
             max_bytes,
         )?;
         let content = std::str::from_utf8(&content).map_err(|_| OpenError::OpenFailed)?;
@@ -323,15 +378,16 @@ impl<'a> Opener<'a> {
         if !is_canonical(&content) {
             return Err(OpenError::OpenFailed);
         }
-        // The associated data covers the MAC, so only a member that lies about it fails here.
-        if content_mac(self.scope_key, fields.category, self.binding, &content)
-            != fields.content_mac
-        {
+        // The signature covers the MAC as a text. This checks that it is the one of the content.
+        let binding = self.opener.binding;
+        if content_mac(scope_key, fields.category, binding, &content) != fields.content_mac {
             return Err(OpenError::ContentMacMismatch);
         }
         Ok(Opened {
-            opener: *self,
+            opener: self.opener,
+            scope_key,
             fields,
+            sender: self.sender,
             content,
         })
     }

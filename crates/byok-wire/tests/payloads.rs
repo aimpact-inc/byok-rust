@@ -1,5 +1,6 @@
 //! Every verdict and output here comes from the TypeScript decoder.
-//! `tests/golden/README.md` says how `generate-payloads.ts` recorded them.
+//! `tests/golden/README.md` says how `generate-payloads.ts` recorded them, and that a sealed member is
+//! read here as version 2.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_wire::v9::agent::OpaqueJson;
@@ -24,12 +25,32 @@ use byok_wire::v9::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
-const ENVELOPES: &str = include_str!("golden/v9.envelopes.ndjson");
-const OUTPUTS: &str = include_str!("golden/v9.outputs.ndjson");
+static ENVELOPES: LazyLock<String> =
+    LazyLock::new(|| version_2(include_str!("golden/v9.envelopes.ndjson")));
+static OUTPUTS: LazyLock<String> =
+    LazyLock::new(|| version_2(include_str!("golden/v9.outputs.ndjson")));
 const HTTP: &str = include_str!("golden/v9.http.ndjson");
 const HTTP_OUTPUTS: &str = include_str!("golden/v9.http-outputs.ndjson");
-const CASES: &str = include_str!("golden/v9.cases.ndjson");
+static CASES: LazyLock<String> =
+    LazyLock::new(|| version_2(include_str!("golden/v9.cases.ndjson")));
+
+/// 64 bytes. No key is here, so nothing checks them.
+const SIGNATURE: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The lines of the TypeScript SDK with their sealed members in version 2: the number and the
+/// signature, which stands before the ciphertext. The case of an unknown version gets the old one.
+fn version_2(lines: &str) -> String {
+    lines
+        .replace(r#""v":1,"suite":"#, r#""v":2,"suite":"#)
+        .replace(r#"["sealed.v",2]"#, r#"["sealed.v",1]"#)
+        .replace(
+            r#","ciphertext"#,
+            &format!(r#","sig":"{SIGNATURE}","ciphertext"#),
+        )
+}
 
 /// The messages that must not carry a `task_id`.
 const WITHOUT_TASK_ID: [&str; 5] = [
@@ -369,6 +390,22 @@ fn expand(json: &Json) -> Json {
         ),
         _ => json.clone(),
     }
+}
+
+#[test]
+fn a_sealed_member_has_a_signature() {
+    let rows = CASES.lines().map(|line| Json::parse(line).unwrap());
+    let mut bases = rows.filter(|row| text(row, "id").is_none());
+    let base = bases.find(|row| text(row, "base") == Some("steer.sealed"));
+    let base = field(base.as_ref().unwrap(), "payload").unwrap().clone();
+    let short = Json::String(SIGNATURE[..84].to_owned());
+    let mut mismatches = Mismatches::default();
+    for (signature, rule) in [(None, "Missing"), (Some(&short), "Format")] {
+        let changed = edit(&base, "sealed.sig", signature).to_text();
+        let decoded = decode("task.steer", &changed);
+        mismatches.refused(rule, decoded, rule, Some("sealed.sig"));
+    }
+    assert!(mismatches.0.is_empty(), "{}", mismatches.0.join("\n"));
 }
 
 /// The name of the enum variant.
