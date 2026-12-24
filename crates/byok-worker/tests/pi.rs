@@ -4397,6 +4397,11 @@ mod real_pi_subagents {
         session.control.interrupt().await.unwrap();
         let (_, end) = turn(&mut session.events).await;
         assert_eq!(end, TurnEnd::Interrupted);
+        if cfg!(windows) {
+            rig.stage.until("bash actors dead after interrupt", || {
+                rig.stage.is_dead("parent") && rig.stage.is_dead("child")
+            });
+        }
         assert!(rig.stage.is_dead("parent"));
         assert!(rig.stage.is_dead("child"));
         assert!(
@@ -4413,6 +4418,11 @@ mod real_pi_subagents {
             rig.stage.is_up("parent") && rig.stage.is_up("child")
         });
         session.control.close().await.unwrap();
+        if cfg!(windows) {
+            rig.stage.until("bash actors dead after close", || {
+                rig.stage.is_dead("parent") && rig.stage.is_dead("child")
+            });
+        }
         assert!(rig.stage.is_dead("parent"));
         assert!(rig.stage.is_dead("child"));
         assert!(
@@ -4464,7 +4474,6 @@ mod real_pi_subagents {
         let rig = Rig::new();
         let fail_steps = Arc::new(AtomicUsize::new(0));
         let fs_srv = fail_steps.clone();
-        fs::write(rig.stage.path("workspace/data.txt"), "hello").unwrap();
 
         let model = MockModel::start(move |body, _, _| {
             if is_subagent_request(body) {
@@ -4482,9 +4491,9 @@ mod real_pi_subagents {
                         };
                     }
                     return ModelReply::Error {
-                        status: 429,
-                        message: "rate limited".into(),
-                        kind: "rate_limit_error",
+                        status: 400,
+                        message: "bad request on step 3".into(),
+                        kind: "invalid_request_error",
                     };
                 }
                 if results.is_empty() {
@@ -4528,26 +4537,52 @@ mod real_pi_subagents {
         });
 
         let mut launch = rig.launch();
+        fs::write(rig.stage.path("workspace/data.txt"), "hello").unwrap();
         launch.provider = Some(provider(model.base_url.clone()));
         let mut session = rig.open(launch).await.unwrap();
 
         // Parent 2 requests + 3 subagents x 2 requests = 8 Event::Usage events.
         let (ev1, end1) = ask(&mut session, "normal-8").await;
         assert_eq!(end1, TurnEnd::Completed);
-        let u1: Vec<_> = ev1
+        let mut u1_inputs: Vec<Option<u64>> = ev1
             .iter()
-            .filter(|e| matches!(e, Event::Usage { .. }))
+            .filter_map(|e| {
+                if let Event::Usage { input_tokens, .. } = e {
+                    Some(*input_tokens)
+                } else {
+                    None
+                }
+            })
             .collect();
-        assert_eq!(u1.len(), 8, "{u1:?}");
+        u1_inputs.sort_unstable();
+        assert_eq!(
+            u1_inputs,
+            vec![
+                Some(12),
+                Some(12),
+                Some(12),
+                Some(13),
+                Some(13),
+                Some(13),
+                Some(21),
+                Some(22),
+            ]
+        );
 
         // Parent 2 requests + failing subagent's 2 completed requests before 3rd fails = 4 Event::Usage.
         let (ev2, end2) = ask(&mut session, "partial").await;
         assert_eq!(end2, TurnEnd::Completed);
-        let u2: Vec<_> = ev2
+        let u2_inputs: Vec<Option<u64>> = ev2
             .iter()
-            .filter(|e| matches!(e, Event::Usage { .. }))
+            .filter_map(|e| {
+                if let Event::Usage { input_tokens, .. } = e {
+                    Some(*input_tokens)
+                } else {
+                    None
+                }
+            })
             .collect();
-        assert_eq!(u2.len(), 4, "{u2:?}");
+        assert_eq!(u2_inputs, vec![Some(40), Some(30), Some(31), Some(22)]);
         session.control.close().await.unwrap();
     }
 
