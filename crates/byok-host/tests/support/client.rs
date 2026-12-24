@@ -219,9 +219,13 @@ pub fn has_stored(host: &Host, text: &str) -> bool {
     fn files(directory: &std::path::Path, found: &mut Vec<Vec<u8>>) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            // Windows lets nobody read what is locked. The lock of the blobs is empty, and the index of
+            // SQLite over its log has no content.
+            let is_lock = name == "lock" || name.ends_with("-shm");
             if path.is_dir() {
                 files(&path, found);
-            } else {
+            } else if !is_lock {
                 found.push(std::fs::read(path).unwrap());
             }
         }
