@@ -50,7 +50,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
-- 内置 Pi 只留 `read`、`web_fetch` 和 `todo`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行）。
+- 内置 Pi 只留 `read`、`web_fetch`、`todo` 和 `subagent`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行；`subagent` 继承只读限制，传 `readOnly: false` 一律拒绝，且不向下嵌套）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
@@ -274,9 +274,9 @@ sequenceDiagram
 
 ## 内置 agent 的工具
 
-内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。
+内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。
 
-只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`todo` 改写本会话状态所以非并行，但在只读模式（`Launch::read_only`）下仍予放行。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** `read` 能读用户的每个文件。`bash`、`edit` 和 `write` 看用户有没有打开“不问直接执行”：
 
@@ -294,7 +294,7 @@ sequenceDiagram
 
 中断一轮时，正在运行的命令先结束，设备才收到这一轮的结束。`Tools::close` 结束所有留下的进程并给出证明。driver 的 `close()` 让 pi 和工具同时结束，4 秒内没有证明就返回 `StillRunning`；设备等 worker 5 秒（`pipe::CLOSE_WITHIN`），之后自己结束整棵进程树。worker 被强杀后，由设备收尾，和 agent 的进程一样。一个 session 最多有 32 条命令留着后台进程，已经跑完的在下一次 `bash` 调用时清掉。Linux 和 macOS 上，只要还有后台进程，worker 每秒至少读一次系统进程表，macOS 上这些进程每次 fork 也读一次，读一次约 1 毫秒。所有命令合用一次读取。
 
-**密钥。** 命令的环境就是 `Launch.env`，去掉值里含有 provider key 或 MCP 地址的变量。用户自己放在环境变量里的其他密钥，命令能看到。
+**密钥。** 命令和子 Agent 的环境就是 `Launch.env`，去掉值里含有 provider key、搜索密钥（`search_keys`）或 MCP 地址的变量。用户自己放在环境变量里的其他密钥，命令能看到。
 
 和 Pi 不同的地方：
 
