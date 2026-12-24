@@ -353,6 +353,16 @@ async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_a
             assert!(text.starts_with(says), "{tool} {path}: {text}");
         }
     }
+    // Another name of the working folder, as another letter case is on some volumes.
+    link(&scene.stage.path("workspace"), &scene.stage.path("alias"));
+    let alias = scene.stage.path("alias/new/note");
+    let write = with_path("write", alias.to_str().unwrap());
+    let text = scene.failed("write", write).await;
+    assert!(
+        text.ends_with("Use a path relative to the working folder."),
+        "{text}"
+    );
+    assert!(!alias.exists());
     for path in [&*absolute, "directory-link/note", "file-link"] {
         assert_eq!(scene.ok("read", with_path("read", path)).await, "secret");
     }
