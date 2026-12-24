@@ -214,7 +214,7 @@ async fn run(
         post,
         transport.speaker(),
         Some(Arc::new(transport.blobs())),
-        profiles.clone(),
+        profiles,
     ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
     let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
@@ -222,8 +222,8 @@ async fn run(
         runtimes,
         BTreeMap::new(),
         false,
-        transport.blobs(),
-        profiles,
+        Arc::new(transport.blobs()),
+        outbox.clone(),
     );
     let admission = admission.with_toolsets(toolsets(identity));
     let homes = root.recover().await;

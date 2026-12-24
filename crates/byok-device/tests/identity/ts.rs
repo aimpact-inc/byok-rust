@@ -166,7 +166,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         post,
         transport.speaker(),
         Some(Arc::new(transport.blobs())),
-        profiles.clone(),
+        profiles,
     ));
     let root = DeviceRoot::open(&place.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
@@ -183,8 +183,8 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         runtimes,
         BTreeMap::new(),
         false,
-        transport.blobs(),
-        profiles,
+        Arc::new(transport.blobs()),
+        outbox.clone(),
     );
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));

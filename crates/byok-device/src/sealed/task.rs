@@ -20,7 +20,8 @@ pub struct SealedTask {
     id: NonEmpty,
     sealing: TaskSealing,
     agent: AgentRef,
-    /// The steers that were opened. The Host may send one again under another message id.
+    /// The ids of the steers that were opened. They are sealed, and the Host chooses the id of a
+    /// message, so only this one says whether a steer came before.
     steers: Mutex<BTreeSet<String>>,
 }
 

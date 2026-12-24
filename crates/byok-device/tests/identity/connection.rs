@@ -4,12 +4,16 @@ use crate::device::Device;
 use crate::host::{Host, PRODUCT};
 use byok_device::connection::{HttpTransport, Introduction, remove_files};
 use byok_device::identity::{Identity, stored};
-use byok_device::mailbox::{Halt, Lost, Transport};
+use byok_device::mailbox::{Connection, Halt, Lost, Transport};
+use byok_device::profiles::Profiles;
+use byok_device::tasks::TaskOutbox;
+use byok_store::SqliteMailbox;
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
 use byok_wire::v9::{Count, List};
 use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +29,17 @@ fn introduction() -> Introduction {
 
 pub fn transport(identity: &Arc<Identity>) -> HttpTransport {
     HttpTransport::new(identity.clone(), introduction()).unwrap()
+}
+
+/// An outbox without a connection. `directory` keeps its mailbox.
+pub async fn outbox(
+    transport: &HttpTransport,
+    directory: &Path,
+    profiles: Arc<Profiles>,
+) -> Arc<TaskOutbox> {
+    let store = SqliteMailbox::open(&directory.join("mailbox")).unwrap();
+    let (post, _) = Connection::open(Arc::new(store)).await.unwrap();
+    Arc::new(TaskOutbox::new(post, transport.speaker(), None, profiles))
 }
 
 fn count(seq: i64) -> Count {

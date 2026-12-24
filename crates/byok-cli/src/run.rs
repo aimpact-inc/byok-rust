@@ -276,17 +276,17 @@ async fn begin(
     tell(connection.trouble(), |trouble| Some(trouble.clone()));
     let store = SqliteProfileStore::open(&path.join(transport.profiles_file())).map_err(failed)?;
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
-    let uploads = Arc::new(transport.blobs());
+    let blobs = Arc::new(transport.blobs());
     let outbox = Arc::new(TaskOutbox::new(
         post,
         transport.speaker(),
-        Some(uploads),
-        profiles.clone(),
+        Some(blobs.clone()),
+        profiles,
     ));
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, transport.blobs(), profiles);
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone());
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;

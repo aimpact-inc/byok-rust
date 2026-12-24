@@ -1,11 +1,10 @@
 //! Joins what an offer asks for with what this device can run.
 
-use crate::blobs::{BlobError, Blobs, Download as _};
+use crate::blobs::{BlobError, Download};
 use crate::executions::{Declined, Refusal, Work};
 use crate::images::Images;
-use crate::profiles::Profiles;
 use crate::runtimes::Runtimes;
-use crate::tasks::Assignment;
+use crate::tasks::{Assignment, TaskOutbox};
 use crate::toolsets::{TaskTools, Toolsets, not_here};
 use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
@@ -28,27 +27,28 @@ pub struct TaskAdmission {
     runtimes: Runtimes,
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
-    blobs: Blobs,
-    profiles: Arc<Profiles>,
+    blobs: Arc<dyn Download>,
+    outbox: Arc<TaskOutbox>,
     toolsets: Option<Toolsets>,
 }
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
-    /// use of a tool, and a runtime that cannot wait for it takes no task.
+    /// use of a tool, and a runtime that cannot wait for it takes no task. `outbox` is the one of the
+    /// executions: what opens a sealed offer also seals the report.
     pub fn new(
         runtimes: Runtimes,
         env: BTreeMap<OsString, OsString>,
         host_approves: bool,
-        blobs: Blobs,
-        profiles: Arc<Profiles>,
+        blobs: Arc<dyn Download>,
+        outbox: Arc<TaskOutbox>,
     ) -> Self {
         Self {
             runtimes,
             env,
             host_approves,
             blobs,
-            profiles,
+            outbox,
             toolsets: None,
         }
     }
@@ -117,11 +117,7 @@ impl fmt::Debug for TaskAdmission {
 #[async_trait]
 impl Admission for TaskAdmission {
     fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
-        let assignment = Assignment::read(content)?;
-        Ok(HomeUse {
-            is_reader: assignment.is_reader,
-            resume: assignment.resume,
-        })
+        self.outbox.home_use(content)
     }
 
     async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
@@ -137,11 +133,11 @@ impl Admission for TaskAdmission {
             result,
             toolsets,
             message,
-        } = Assignment::read(content)?;
+        } = self.outbox.assignment(content).await?;
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
-        let mut brief = self.profiles.brief(&agent).await?;
+        let mut brief = self.outbox.profiles().brief(&agent).await?;
         launch.instructions = brief.instructions.take();
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
@@ -186,7 +182,7 @@ impl Admission for TaskAdmission {
             images: chosen
                 .launch
                 .images
-                .then(|| Images::new(images, Arc::new(self.blobs.clone()), place.scratch.clone())),
+                .then(|| Images::new(images, self.blobs.clone(), place.scratch.clone())),
             launch: chosen.launch,
             result,
             tools,

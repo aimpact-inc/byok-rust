@@ -19,9 +19,11 @@ use byok_device::home::DeviceRoot;
 use byok_device::mailbox::{Answer, Connection, Incoming, Lost, Post, Receiver, Transport};
 use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Phase, Report};
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, MessageId, TenantId};
+use byok_kernel::{
+    AgentId, ApprovalId, AttemptId, Digest, Executor, InstallationId, MessageId, TenantId,
+};
 use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Launch, Runtime, SessionRef};
+use byok_runtime::{Descriptor, Launch, Runtime, SessionRef, ToolCall};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Letter, Mail, Mailbox, SqliteJournal,
     SqliteMailbox, SqliteStore, StoreError, Waiting, execute, offer,
@@ -452,6 +454,23 @@ impl Outbox for World {
         Ok(frame("task.complete", None, &payload))
     }
 
+    fn encode_closed(&self, _execution: &Execution, _offer: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _approval: ApprovalId,
+        _call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        self.post
+            .send(frame("task.await_approval", None, "{}"))
+            .unwrap();
+        Ok(())
+    }
+
     /// As different as the reports.
     fn encode_message(
         &self,
@@ -485,7 +504,6 @@ impl Outbox for World {
                 ..
             } => vec![bytes.unwrap()],
             Outgoing::RefuseSteer { .. } => vec![frame("task.steer_refused", None, "{}")],
-            Outgoing::AskHost { .. } => vec![frame("task.await_approval", None, "{}")],
             Outgoing::Event(_) => vec![],
             Outgoing::TellHost { .. } => panic!("{outgoing:?}"),
         };
@@ -509,7 +527,7 @@ impl Receiver for Device {
                 Payload::TaskSteer(_) => {
                     let steer = Steer {
                         message: envelope.id().into(),
-                        sealed: false,
+                        sealed: None,
                         text: "left".into(),
                         images: None,
                     };
