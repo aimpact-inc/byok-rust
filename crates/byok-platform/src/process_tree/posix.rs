@@ -79,24 +79,27 @@ impl Owned {
     }
 
     fn table(&self) -> io::Result<Table> {
-        self.steady(Table::read, |root| {
-            Ok(system::read(root.pid)?.is_some_and(|entry| entry.id == root && entry.adopts()))
-        })
+        self.steady(Table::read, system::read)
     }
 
     /// A table is not read in one instant. A root that adopts in it may have begun to exit since, and
     /// the same table can then show an orphan of it. So a root must still adopt afterwards, or the
-    /// table is read again. Each time at least one more root has begun to exit, which bounds the loop.
+    /// table is read again. That happens only when a root has begun to exit. An `exec` from another
+    /// thread takes this back, so the same root can cause it again, but only with one more `exec`.
     fn steady(
         &self,
         mut table: impl FnMut() -> io::Result<Table>,
-        mut still_adopts: impl FnMut(Identity) -> io::Result<bool>,
+        mut read: impl FnMut(i32) -> io::Result<Option<Entry>>,
     ) -> io::Result<Table> {
         'read: loop {
             let table = table()?;
             if system::ADOPTS {
                 for root in self.trees.iter().map(Tracked::root) {
-                    if table.adopts(root) && !still_adopts(root)? {
+                    if !table.adopts(root) {
+                        continue;
+                    }
+                    let now = read(root.pid)?;
+                    if !now.is_some_and(|entry| entry.id == root && entry.adopts()) {
                         continue 'read;
                     }
                 }
@@ -832,12 +835,15 @@ mod tests {
             watch: None,
             writes: false,
         };
-        // Reads the tables in turn until one is good. `died` ended while the first one was read.
-        let look_while = |owned: &mut Owned, tables: &[&[Entry]], died: &[Entry]| {
+        // Reads the tables in turn until one is good. After each one the roots are as in `now`.
+        let look_while = |owned: &mut Owned, tables: &[&[Entry]], now: &[Entry]| {
             let mut tables = tables.iter();
             let table = owned.steady(
                 || Ok(Table::new(tables.next().unwrap().to_vec())),
-                |root| Ok(died.iter().all(|entry| entry.id != root)),
+                |pid| {
+                    let mut roots = now.iter().chain([&alive, &dead]);
+                    Ok(roots.find(|entry| entry.id.pid == pid).copied())
+                },
             );
             owned.look(&table.unwrap());
             assert_eq!(tables.len(), 0);
@@ -848,6 +854,14 @@ mod tests {
                     (running.map(|entry| entry.id.pid).collect(), tree.contested)
                 })
                 .collect::<Vec<(Vec<i32>, bool)>>()
+        };
+        let exits = |root| Entry {
+            exiting: true,
+            ..root
+        };
+        let ended = |root| Entry {
+            state: State::Ended,
+            ..root
         };
         let mut owned = new();
         let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
@@ -865,10 +879,6 @@ mod tests {
 
         // A root that exits still runs, but may adopt nothing any more. What was there before it
         // began to exit does not come from it.
-        let exits = |root| Entry {
-            exiting: true,
-            ..root
-        };
         let mut owned = new();
         let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
         look(&[this, alive, dead, other]);
@@ -909,8 +919,23 @@ mod tests {
         look_while(&mut owned, &[&[this, alive, dead]], &[]);
         let stale = [this, alive, dead, orphan];
         assert_eq!(
-            look_while(&mut owned, &[&stale, &[this, alive, orphan]], &[dead]),
+            look_while(
+                &mut owned,
+                &[&stale, &[this, alive, orphan]],
+                &[ended(dead)]
+            ),
             [(vec![alive.id.pid], false), (vec![orphan.id.pid], false)]
+        );
+        // The same when it has only begun to exit.
+        let mut owned = new();
+        look_while(&mut owned, &[&[this, alive, dead]], &[]);
+        let now = exits(dead);
+        assert_eq!(
+            look_while(&mut owned, &[&stale, &[this, alive, now, orphan]], &[now]),
+            [
+                (vec![alive.id.pid], false),
+                (vec![dead.id.pid, orphan.id.pid], false)
+            ]
         );
         // The same while the other root is dead already and its tree is being ended.
         let mut owned = new();
@@ -918,7 +943,7 @@ mod tests {
         owned.trees[1].ending = true;
         let stale = [this, alive, orphan];
         assert_eq!(
-            look_while(&mut owned, &[&stale, &[this, orphan]], &[alive]),
+            look_while(&mut owned, &[&stale, &[this, orphan]], &[ended(alive)]),
             [(vec![], true), (vec![], true)]
         );
     }
