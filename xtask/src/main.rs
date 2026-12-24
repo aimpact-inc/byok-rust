@@ -42,6 +42,7 @@ struct Package {
     name: String,
     manifest_path: std::path::PathBuf,
     dependencies: Vec<Dependency>,
+    features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +232,7 @@ mod tests {
                     kind: kind.map(Into::into),
                 })
                 .collect(),
+            features: BTreeMap::new(),
         }
     }
 

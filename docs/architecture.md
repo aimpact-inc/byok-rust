@@ -61,14 +61,25 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 [api.tsv](../api.tsv) 列出 `architecture.toml` 里每个 crate 的公开接口，由 `cargo xtask api` 生成，不手改。`cargo xtask arch` 核对它和代码是否一致。byok-sdk 按固定的提交读它，对照 TS 的名字。
 
-第一行是列名，后面每行一项，用制表符分开：crate、完整路径、种类、名字、签名、系统。
+第一行是列名，后面每行一项，用制表符分开：
+
+| 列 | 意思 |
+| --- | --- |
+| `crate` | `architecture.toml` 里的名字 |
+| `path` | 完整的公开路径，从 crate 的库名开始 |
+| `kind` | `module`、`struct`、`enum`、`variant`、`field`、`trait`、`function`、`method`、`constant`、`type_alias`、`assoc_const`、`assoc_type`、`use` 等 |
+| `name` | 路径的最后一段 |
+| `signature` | 编译器读到的声明 |
+| `os` | 哪些系统有它，用逗号分开；`all` 是三个都有 |
+| `features` | 要打开哪个 Cargo feature 才有它；`-` 是不用打开。用逗号分开几个时，打开其中一个就有 |
 
 - 数据来自固定工具链的 rustdoc JSON，所以宏生成的项、`pub use` 和可见性都由编译器判断。这份 JSON 的格式还不稳定，换工具链时 `public-api` 要一起换，格式对不上就报错。
-- 所有 feature 都打开，带 `testing` 的项也在里面，标了 `#[doc(hidden)]` 的也在。
+- 标了 `#[doc(hidden)]` 的项也在里面。
+- 有 feature 的 crate，不开 feature 读一遍，每个 feature 单独打开再各读一遍，`features` 这一列由比较得出，不解析 `cfg`。一个 feature 只是因为打开了另一个才有这一项时，只写后一个：`testing` 会打开 `sqlite`，所以 `SqliteStore` 写 `sqlite`。要同时打开几个才有的项，或者打开后反而没有的项，这一列写不出来，命令报错。
 - 一项从几个路径都能用到，就每个路径一行。签名里的类型写它定义的位置，可能是私有模块，例如 `byok_kernel::ids::TenantId`，所以按路径那一列找名字，不从签名里找。路径不是唯一的键：泛型不同的几个 `impl` 可以有同名的方法，例如 `byok_wire::proof::Envelope::verify` 有三行。
 - 另一个 crate 的项在这里是 `use`，签名写出它原来的路径，字段和方法在原来的 crate 里找。
 - 没有单独的行：`impl` 和它给 trait 写的方法，元组结构的字段（签名里有）。所以删掉一个类型的 trait 实现，这里看不出来。
-- `byok-platform` 在每台机器上都按 Linux、macOS 和 Windows 各读一遍，最后一列写哪些系统有它，三个都有就写 `all`。其他 crate 只按本机读一遍，它们的公开接口不能随系统变。
+- `byok-platform` 在每台机器上都按 Linux、macOS 和 Windows 各读一遍，`os` 这一列由此得出。其他 crate 只按本机读一遍，它们的公开接口不能随系统变。
 
 ## 一次任务
 

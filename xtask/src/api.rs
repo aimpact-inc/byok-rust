@@ -1,15 +1,15 @@
 //! `api.tsv`: one line for each public item of the crates. docs/architecture.md explains it.
 
-use crate::{Metadata, output};
+use crate::{Metadata, Package, output};
 use public_api::tokens::Token;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const FILE: &str = "api.tsv";
-const HEADER: &str = "crate\tpath\tkind\tname\tsignature\tos\n";
+const HEADER: &str = "crate\tpath\tkind\tname\tsignature\tos\tfeatures\n";
 
 /// What `public-api` reads. The toolchain writes one version and names it in the JSON.
 const FORMAT: u64 = 61;
@@ -35,9 +35,16 @@ pub const RUSTDOC: &str = "XTASK_RUSTDOC";
 
 /// The JSON of rustdoc is unstable, and this variable opens it on the pinned toolchain. Only rustdoc
 /// may see it: the build scripts of dependencies look at it too, and then build something else.
+///
+/// Cargo names one directory for every set of features, and does not see that one overwrites the JSON
+/// of another. So the directory comes from `document`, in the flags.
 pub fn rustdoc(program: &OsStr) -> ExitCode {
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(at) = arguments.iter().position(|argument| argument == "-o") {
+        arguments.drain(at..arguments.len().min(at + 2));
+    }
     let status = Command::new(program)
-        .args(std::env::args_os().skip(1))
+        .args(arguments)
         .env("RUSTC_BOOTSTRAP", "1")
         .status();
     match status {
@@ -58,14 +65,14 @@ struct Row {
 }
 
 impl Row {
-    fn line(&self, package: &str, systems: &str) -> String {
+    fn line(&self, package: &str, systems: &str, features: &str) -> String {
         let Self {
             path,
             kind,
             signature,
         } = self;
         let name = path.rsplit("::").next().unwrap_or(path);
-        format!("{package}\t{path}\t{kind}\t{name}\t{signature}\t{systems}\n")
+        format!("{package}\t{path}\t{kind}\t{name}\t{signature}\t{systems}\t{features}\n")
     }
 }
 
@@ -174,58 +181,122 @@ fn rows(file: &Path) -> Result<BTreeSet<Row>, String> {
     Ok(rows)
 }
 
-fn document(arguments: &[&str]) -> Result<(), String> {
+/// Which features give a row: one of those in the text is enough. `read` gives the rows without a
+/// feature, or with one and those that it turns on.
+///
+/// This asks the compiler, because the JSON does not say it for every item: a private module can need
+/// a feature and hold an `impl` of a public type.
+fn with_features(
+    all: BTreeSet<Row>,
+    features: &BTreeMap<String, Vec<String>>,
+    read: impl Fn(Option<&str>) -> Result<BTreeSet<Row>, String>,
+) -> Result<BTreeMap<Row, String>, String> {
+    if features.is_empty() {
+        return Ok(all.into_iter().map(|row| (row, "-".into())).collect());
+    }
+    let without = read(None)?;
+    let mut with = BTreeMap::new();
+    for feature in features.keys() {
+        with.insert(feature.as_str(), read(Some(feature))?);
+    }
+    if let Some(row) = without
+        .iter()
+        .chain(with.values().flatten())
+        .find(|row| !all.contains(row))
+    {
+        return Err(format!("a feature removes or changes `{}`", row.signature));
+    }
+    let give = |row: &Row| {
+        if without.contains(row) {
+            return Ok("-".into());
+        }
+        let has = |feature: &str| with.get(feature).is_some_and(|rows| rows.contains(row));
+        // It gives the row only through another one, which stands for it.
+        let is_indirect = |feature: &str| features[feature].iter().any(|on| has(on));
+        let direct = with.keys().filter(|f| has(f) && !is_indirect(f));
+        let direct = direct.copied().collect::<Vec<_>>();
+        if direct.is_empty() {
+            return Err(format!(
+                "`{}` needs several features at once",
+                row.signature
+            ));
+        }
+        Ok(direct.join(","))
+    };
+    let mut rows = BTreeMap::new();
+    for row in all {
+        let features = give(&row)?;
+        rows.insert(row, features);
+    }
+    Ok(rows)
+}
+
+/// Writes the JSON of the packages that `arguments` select into `directory`.
+fn document(directory: &Path, arguments: &[&str]) -> Result<(), String> {
     let mut cargo = Command::new(env!("CARGO"));
     let this = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut flags = FLAGS.join("\x1f");
+    flags.push_str("\x1f--out-dir=");
+    flags.push_str(
+        directory
+            .to_str()
+            .ok_or("the target directory is no UTF-8")?,
+    );
     cargo
         .env("RUSTDOC", this)
         .env(RUSTDOC, real_rustdoc())
-        .env("RUSTDOCFLAGS", FLAGS.join(" "));
-    let common = [
-        "doc",
-        "--quiet",
-        "--locked",
-        "--no-deps",
-        "--lib",
-        "--all-features",
-    ];
+        .env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
+    let common = ["doc", "--quiet", "--locked", "--no-deps", "--lib"];
     output(cargo, &[&common, arguments].concat()).map(drop)
 }
 
-fn real_rustdoc() -> std::path::PathBuf {
+fn real_rustdoc() -> PathBuf {
     let name = format!("rustdoc{}", std::env::consts::EXE_SUFFIX);
     Path::new(env!("CARGO")).with_file_name(name)
 }
 
 fn generate(metadata: &Metadata) -> Result<String, String> {
-    document(&["--workspace", "--exclude", "xtask", "--exclude", PLATFORM])?;
-    let targets = SYSTEMS.map(|(_, target)| ["--target", target]).concat();
-    document(&[&["--package", PLATFORM], &targets[..]].concat())?;
-
-    let read = |directory: &str, package: &str| {
-        let file = format!("{}.json", package.replace('-', "_"));
-        rows(&metadata.target_directory.join(directory).join(file))
+    let directory = metadata.target_directory.join("api");
+    let read = |directory: &Path, package: &Package| {
+        rows(&directory.join(format!("{}.json", package.name.replace('-', "_"))))
     };
+    let all = directory.join("all");
+    let others = ["--workspace", "--exclude", "xtask", "--exclude", PLATFORM];
+    document(&all, &[&others[..], &["--all-features"]].concat())?;
+
     let mut lines = BTreeSet::new();
-    for package in metadata.packages.iter().map(|package| &package.name) {
-        if package == "xtask" {
+    for package in metadata.packages.iter().filter(|p| p.name != "xtask") {
+        let name = package.name.as_str();
+        if name != PLATFORM {
+            let rows = with_features(read(&all, package)?, &package.features, |feature| {
+                let directory = directory.join(name).join(feature.unwrap_or("-"));
+                let arguments = ["--package", name, "--no-default-features", "--features"];
+                document(
+                    &directory,
+                    &[&arguments[..], &[feature.unwrap_or("")]].concat(),
+                )?;
+                read(&directory, package)
+            })?;
+            lines.extend(rows.iter().map(|(row, given)| row.line(name, "all", given)));
             continue;
         }
-        if package != PLATFORM {
-            let rows = read("doc", package)?;
-            lines.extend(rows.iter().map(|row| row.line(package, "all")));
-            continue;
+        if !package.features.is_empty() {
+            return Err(format!(
+                "{PLATFORM} has features, and nothing reads them yet"
+            ));
         }
         let mut systems = BTreeMap::<Row, Vec<&str>>::new();
         for (system, target) in SYSTEMS {
-            for row in read(&format!("{target}/doc"), package)? {
+            let directory = directory.join(system);
+            document(&directory, &["--package", name, "--target", target])?;
+            for row in read(&directory, package)? {
                 systems.entry(row).or_default().push(system);
             }
         }
         lines.extend(systems.iter().map(|(row, systems)| {
             let on_all = systems.len() == SYSTEMS.len();
             let systems = if on_all { "all" } else { &systems.join(",") };
-            row.line(package, systems)
+            row.line(name, systems, "-")
         }));
     }
     Ok(HEADER.to_owned() + &String::from_iter(lines))
@@ -258,13 +329,18 @@ pub fn check(metadata: &Metadata) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn rows_of(source: &str) -> Result<BTreeSet<Row>, String> {
+    fn rows_of(source: &str, features: &[&str]) -> Result<BTreeSet<Row>, String> {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("sample.rs");
         std::fs::write(&file, source).unwrap();
         let status = Command::new(real_rustdoc())
             .env("RUSTC_BOOTSTRAP", "1")
             .args(FLAGS)
+            .args(
+                features
+                    .iter()
+                    .map(|name| format!("--cfg=feature=\"{name}\"")),
+            )
             .args(["--edition=2024", "--crate-type=lib", "--out-dir"])
             .arg(directory.path())
             .arg(&file)
@@ -306,6 +382,7 @@ mod tests {
                 fn draw(&self) -> Result<(), u8> { hidden::internal(); Ok(()) }
             }
             ",
+            &[],
         );
         let rows = rows.unwrap();
         let found: Vec<_> = rows
@@ -341,8 +418,57 @@ mod tests {
     }
 
     #[test]
+    fn a_row_names_the_features_that_give_it() {
+        let features = [("a", vec![]), ("b", vec![]), ("more", vec!["a".to_owned()])];
+        let features = features.map(|(name, on)| (name.to_owned(), on)).into();
+        let given = |source: &str| {
+            with_features(
+                rows_of(source, &["a", "b", "more"])?,
+                &features,
+                |feature| match feature {
+                    Some("more") => rows_of(source, &["a", "more"]),
+                    feature => rows_of(source, feature.as_slice()),
+                },
+            )
+        };
+        let source = r#"
+            pub struct Always;
+            #[cfg(feature = "a")]
+            mod private {
+                pub struct Reached;
+                impl super::Always { pub fn extended(&self) {} }
+            }
+            #[cfg(feature = "a")]
+            pub use private::Reached;
+            #[cfg(any(feature = "a", feature = "b"))]
+            pub fn either() {}
+            #[cfg(feature = "more")]
+            pub fn only_more() {}
+        "#;
+        let rows = given(source).unwrap();
+        let found: Vec<_> = rows
+            .iter()
+            .map(|(row, features)| format!("{} {features}", row.path))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "sample -",
+                "sample::Always -",
+                "sample::Always::extended a",
+                "sample::Reached a",
+                "sample::either a,b",
+                "sample::only_more more",
+            ]
+        );
+
+        let error = given(r#"#[cfg(all(feature = "a", feature = "b"))] pub fn both() {}"#);
+        assert!(error.unwrap_err().contains("several features"));
+    }
+
+    #[test]
     fn what_cannot_be_listed_is_an_error() {
-        let error = rows_of("pub use std::path::*;").unwrap_err();
+        let error = rows_of("pub use std::path::*;", &[]).unwrap_err();
         assert!(error.contains("has no path"), "{error}");
     }
 }
