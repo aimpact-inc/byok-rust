@@ -159,7 +159,7 @@ impl Client {
             scope_id: &name(SCOPE),
             epoch: Positive::new(1).unwrap(),
             chain_head: self.chain.head().unwrap(),
-            sender: self.keys.id(),
+            sender: &self.keys,
             category: SealedCategory::TaskInput,
             binding: &binding,
         };
@@ -182,15 +182,17 @@ impl Client {
         Offer::Sealed(Checked::new(sealed).unwrap())
     }
 
-    /// The content of a `task.complete`.
+    /// The content of a `task.complete`, which the device signed.
     pub fn open(&self, task: &str, device: &str, agent: AgentRef, sealed: &SealedFields) -> Value {
         let opener = Opener {
-            scope_key: &self.key,
             scope_id: &name(SCOPE),
             min_epoch: Positive::new(1).unwrap(),
             binding: &self.binding(MessageType::TaskComplete, task, device, agent),
         };
-        let opened = opener.open(sealed, None, MOST).unwrap();
+        let mut members = self.chain.members();
+        let device = members.find(|member| member.device_id() == Some(device));
+        let verified = opener.verify(sealed, device.unwrap(), None).unwrap();
+        let opened = verified.open(&self.key, MOST).unwrap();
         serde_json::from_str(opened.as_json()).unwrap()
     }
 }

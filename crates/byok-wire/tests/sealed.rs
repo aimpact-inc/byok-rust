@@ -1,5 +1,6 @@
 //! Members, sealed contents and provider secrets against the vectors and verdicts of the
-//! TypeScript SDK.
+//! TypeScript SDK. The contents are its plaintexts and defects under version 2, which
+//! `examples/sealed_vectors.rs` sealed.
 
 #![allow(clippy::unwrap_used)]
 
@@ -14,8 +15,7 @@ use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
 use byok_wire::member::http::{ClientRelay, Registration};
 use byok_wire::member::{
     AnchorError, ChainError, ChainFailure, Change, MAX_CHAIN_ENTRIES, MAX_CHAIN_ENTRY_BYTES,
-    MemberBundle, MemberChain, MemberError, MemberId, MemberKeys, PairingVerification,
-    approval_code,
+    MemberBundle, MemberChain, MemberError, MemberKeys, PairingVerification, approval_code,
 };
 use byok_wire::proof::{AgentRef, canonical_json};
 use byok_wire::provider_secret::{
@@ -30,7 +30,8 @@ use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::sealed::{
     Ciphertext, ContentMac, PaddedLength, SealedCategories, SealedCategory, SealedChainHead,
-    SealedFields, SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSuite,
+    SealedFields, SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSignature,
+    SealedSuite,
 };
 use byok_wire::v9::{Int, Positive};
 use serde_json::{Value, json};
@@ -47,6 +48,7 @@ macro_rules! golden {
 
 golden! {
     PAYLOAD = "sealed-payload-v1.json";
+    CONTENT = "sealed-content-v2.json";
     RULES = "member-rules-v1.json";
     PROVIDER = "provider-secret-v1.canonical.json";
     CASES = "sealed-cases-v1.json";
@@ -120,6 +122,17 @@ fn case_keys(name: &str) -> MemberKeys {
     MemberKeys::from_record(text(&CASES["records"][name])).unwrap()
 }
 
+/// The member of the vectors with this id.
+fn member_keys(id: &Value) -> MemberKeys {
+    let members = list(&PAYLOAD["members"]).iter();
+    let mut keys = members.map(|member| vector_keys(member, "tenant-1", None, 1));
+    let known = keys.find(|keys| keys.id().as_str() == *id);
+    known.unwrap_or_else(|| {
+        let mut keys = ["client", "device"].into_iter().map(case_keys);
+        keys.find(|keys| keys.id().as_str() == *id).unwrap()
+    })
+}
+
 fn scope_key(bytes: &Value) -> ScopeKey {
     ScopeKey::generate(&mut ScriptedRng::new(&[&hex(text(bytes))]))
 }
@@ -185,6 +198,7 @@ fn fields(header: &Value, ciphertext: String) -> SealedFields {
         nonce: SealedNonce::new(text(&header["nonce"])).unwrap(),
         padded_length: PaddedLength::new(header["paddedLength"].as_i64().unwrap()).unwrap(),
         content_mac: ContentMac::new(text(&header["contentMac"])).unwrap(),
+        signature: SealedSignature::new(text(&header["sig"])).unwrap(),
         ciphertext: Ciphertext::Inline(ciphertext),
     }
 }
@@ -199,24 +213,23 @@ fn verdict(name: &Value) -> OpenError {
     }
 }
 
-/// Opens `{ header, ciphertext, binding, sealing, maxContentLength }` and gives the content.
-fn open(key: &ScopeKey, case: &Value, ciphertext: String) -> Result<String, OpenError> {
+/// Opens `{ header, ciphertext, binding, sealing, maxContentLength }` and gives the content. The key
+/// of the sender is the one of the member that the header names.
+fn open(key: &ScopeKey, case: &Value) -> Result<String, OpenError> {
     let Some(binding) = binding(&case["binding"]) else {
         return Err(OpenError::PolicyMismatch);
     };
     let sealing = &case["sealing"];
     let opener = Opener {
-        scope_key: key,
         scope_id: &non_empty(text(&sealing["scopeId"])),
         min_epoch: positive(sealing["epoch"].as_i64().unwrap()),
         binding: &binding,
     };
+    let sealed = fields(&case["header"], text(&case["ciphertext"]).to_owned());
+    let sender = member_keys(&case["header"]["sender"]).bundle();
     opener
-        .open(
-            &fields(&case["header"], ciphertext),
-            None,
-            size(&case["maxContentLength"]),
-        )
+        .verify(&sealed, &sender, None)?
+        .open(key, size(&case["maxContentLength"]))
         .map(|opened| opened.as_json().to_owned())
 }
 
@@ -242,27 +255,23 @@ fn plaintext(case: &Value) -> Value {
     }
 }
 
-fn assert_bytes(actual: &[u8], case: &Value) {
-    match case.get("ciphertext") {
-        Some(expected) => assert_eq!(actual, hex(text(expected))),
-        None => {
-            let digest = Sha256::digest(actual).to_vec();
-            assert_eq!(digest, hex(text(&case["ciphertextSha256"])));
-        }
-    }
+fn sha256(bytes: &[u8]) -> ContentHash {
+    let digest = Sha256::digest(bytes);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    ContentHash::new(format!("sha256:{digest}")).unwrap()
 }
 
 // Contents -----------------------------------------------------------------
 
-/// The tag of a ciphertext covers the associated data, so equal bytes prove those too.
+/// The signature covers the associated data and the ciphertext, so an equal one proves those too.
 #[test]
 fn contents_and_blobs_are_those_of_the_vectors() {
     let key = scope_key(&PAYLOAD["scopeKey"]["key"]);
     assert_eq!(key.id().as_str(), text(&PAYLOAD["scopeKey"]["keyId"]));
-    for case in list(&PAYLOAD["sealed"]) {
+    for case in list(&CONTENT["sealed"]) {
         let binding = binding(&case["binding"]).unwrap();
         let scope_id = non_empty(text(&case["scope"]["id"]));
-        let sender = MemberId::new(text(&case["header"]["sender"])).unwrap();
+        let sender = member_keys(&case["header"]["sender"]);
         let sealer = Sealer {
             scope_key: &key,
             scope_id: &scope_id,
@@ -282,20 +291,22 @@ fn contents_and_blobs_are_those_of_the_vectors() {
         let Ciphertext::Inline(ciphertext) = &sealed.ciphertext else {
             panic!("{}", case["name"]);
         };
-        assert_bytes(&URL_SAFE_NO_PAD.decode(ciphertext).unwrap(), case);
+        if let Some(expected) = case.get("ciphertext") {
+            assert_eq!(ciphertext, expected);
+        }
         assert_eq!(sealed, fields(&case["header"], ciphertext.clone()));
 
         let opener = Opener {
-            scope_key: &key,
             scope_id: &scope_id,
             min_epoch: positive(case["sealing"]["epoch"].as_i64().unwrap()),
             binding: &binding,
         };
-        let opened = opener.open(&sealed, None, max).unwrap();
+        let verified = opener.verify(&sealed, &sender.bundle(), None).unwrap();
+        let opened = verified.open(&key, max).unwrap();
         assert_eq!(object(opened.as_json()), object(&content));
-        assert_eq!(opened.claimed_sender(), sender);
+        assert_eq!(opened.sender(), sender.id());
 
-        for blob in list(&PAYLOAD["blobs"])
+        for blob in list(&CONTENT["blobs"])
             .iter()
             .filter(|blob| blob["outer"] == case["name"])
         {
@@ -309,20 +320,20 @@ fn contents_and_blobs_are_those_of_the_vectors() {
             let mut rng =
                 ScriptedRng::new(&[&hex(text(&blob["salt"])), &hex(text(&blob["nonce"]))]);
             let sealed = sealer.seal_blob(path, &bytes, max, &mut rng).unwrap();
-            assert_bytes(&sealed.ciphertext, blob);
+            assert_eq!(sealed.content_hash.as_str(), text(&blob["contentHash"]));
             let params: Value = serde_json::from_str(&sealed.seal.to_json()).unwrap();
             assert_eq!(params, blob["params"]);
             let seal = BlobSeal::from_json(&blob["params"].to_string()).unwrap();
-            let reopened = opened.open_blob(path, &seal, &sealed.ciphertext, max);
+            let named = &sealed.content_hash;
+            let reopened = opened.open_blob(path, &seal, named, &sealed.ciphertext, max);
             assert_eq!(*reopened.unwrap(), bytes);
         }
     }
     for case in ["craftedOpenFailures", "policyOpenFailures"]
         .iter()
-        .flat_map(|name| list(&PAYLOAD[*name]))
+        .flat_map(|name| list(&CONTENT[*name]))
     {
-        let ciphertext = URL_SAFE_NO_PAD.encode(hex(text(&case["ciphertext"])));
-        let result = open(&key, case, ciphertext);
+        let result = open(&key, case);
         assert_eq!(result, Err(verdict(&case["expect"])), "{}", case["name"]);
     }
 }
@@ -331,25 +342,93 @@ fn contents_and_blobs_are_those_of_the_vectors() {
 fn a_change_of_any_field_opens_nothing() {
     let key = scope_key(&CASES["scopeKey"]);
     for case in list(&CASES["contents"]) {
-        let mut changed = CASES["contentBases"][text(&case["base"])].clone();
+        let mut changed = CONTENT["contentBases"][text(&case["base"])].clone();
         set(&mut changed, text(&case["pointer"]), &case["value"]);
-        let ciphertext = text(&changed["ciphertext"]).to_owned();
-        let result = open(&key, &changed, ciphertext).map(|_| ());
+        let result = open(&key, &changed).map(|_| ());
         let expected = match text(&case["verdict"]) {
             "opened" => Ok(()),
+            // In version 1 the receiver looked for this key. Now the signature is checked before.
+            "sealed_key_unavailable" => Err(OpenError::OpenFailed),
             _ => Err(verdict(&case["verdict"])),
         };
         assert_eq!(result, expected, "{}", case["name"]);
     }
 }
 
+/// Everything but the signature is in order.
+#[test]
+fn only_the_signature_of_the_named_sender_over_this_content_opens_it() {
+    let base = &CONTENT["contentBases"]["task"];
+    let key = scope_key(&CASES["scopeKey"]);
+    for forged in list(&CONTENT["forgedSignatures"]) {
+        let mut changed = base.clone();
+        changed["header"]["sig"] = forged["sig"].clone();
+        let result = open(&key, &changed);
+        assert_eq!(result, Err(OpenError::OpenFailed), "{}", forged["name"]);
+    }
+
+    let binding = binding(&base["binding"]).unwrap();
+    let scope_id = non_empty("scope-1");
+    let (client, device) = (case_keys("client"), case_keys("device"));
+    let chain_head = head(&base["header"]["chainHead"]);
+    let earlier = SealedChainHead {
+        seq: positive(1),
+        ..chain_head.clone()
+    };
+    let sealer = Sealer {
+        scope_key: &key,
+        scope_id: &scope_id,
+        epoch: positive(2),
+        chain_head: &chain_head,
+        sender: &client,
+        category: SealedCategory::TaskInput,
+        binding: &binding,
+    };
+    let seal = |sealer: Sealer<'_>, content, salt: [u8; 32], nonce: [u8; 12]| {
+        let mut rng = ScriptedRng::new(&[&salt, &nonce]);
+        let sealed = sealer.seal(&object(content), 100, &mut rng);
+        let SealedContent::Inline(sealed) = sealed.unwrap() else {
+            panic!("a short content is inline");
+        };
+        sealed
+    };
+    let opener = Opener {
+        scope_id: &scope_id,
+        min_epoch: positive(2),
+        binding: &binding,
+    };
+    let is_theirs = |sealed: &SealedFields, sender: &MemberKeys| {
+        let verified = opener.verify(sealed, &sender.bundle(), None);
+        verified.is_ok_and(|verified| verified.open(&key, 100).is_ok())
+    };
+    let (salt, nonce, content) = ([1; 32], [2; 12], r#"{"a":1}"#);
+    let good = seal(sealer, content, salt, nonce);
+    assert!(is_theirs(&good, &client));
+    assert!(!is_theirs(&good, &device));
+    let of_earlier = Sealer {
+        chain_head: &earlier,
+        ..sealer
+    };
+    for (change, mut sealed) in [
+        ("header", seal(of_earlier, content, salt, nonce)),
+        ("salt", seal(sealer, content, [3; 32], nonce)),
+        ("nonce", seal(sealer, content, salt, [3; 12])),
+        ("ciphertext", seal(sealer, r#"{"a":2}"#, salt, nonce)),
+    ] {
+        assert!(is_theirs(&sealed, &client), "{change}");
+        sealed.signature = good.signature.clone();
+        assert!(!is_theirs(&sealed, &client), "{change}");
+    }
+}
+
 #[test]
 fn a_content_has_one_canonical_text() {
     let key = scope_key(&CASES["scopeKey"]);
-    for case in list(&CASES["plaintexts"]) {
-        let mut sealed = CASES["contentBases"]["task"].clone();
+    for case in list(&CONTENT["plaintexts"]) {
+        let mut sealed = CONTENT["contentBases"]["task"].clone();
         sealed["header"] = case["header"].clone();
-        let result = open(&key, &sealed, text(&case["ciphertext"]).to_owned());
+        sealed["ciphertext"] = case["ciphertext"].clone();
+        let result = open(&key, &sealed);
         // TypeScript takes these two. A Rust string holds no lone surrogate, and `Json` stops at
         // 130 levels.
         let own_limit = ["lone surrogate", "140 levels"].contains(&text(&case["name"]));
@@ -370,7 +449,7 @@ fn with_opened<T>(
     let key = scope_key(&CASES["scopeKey"]);
     let scope_id = non_empty(text(&header["scope"]["id"]));
     let epoch = positive(header["scope"]["epoch"].as_i64().unwrap());
-    let sender = MemberId::new(text(&header["sender"])).unwrap();
+    let sender = member_keys(&header["sender"]);
     let sealer = Sealer {
         scope_key: &key,
         scope_id: &scope_id,
@@ -385,34 +464,44 @@ fn with_opened<T>(
         panic!("a short content is inline");
     };
     let opener = Opener {
-        scope_key: &key,
         scope_id: &scope_id,
         min_epoch: epoch,
         binding,
     };
-    then(&opener.open(&sealed, None, 100).unwrap())
+    let verified = opener.verify(&sealed, &sender.bundle(), None).unwrap();
+    then(&verified.open(&key, 100).unwrap())
 }
 
 #[test]
 fn a_blob_opens_in_its_own_place_only() {
-    for case in list(&CASES["blobs"]) {
-        let mut changed = CASES["blobBase"].clone();
-        set(&mut changed, text(&case["pointer"]), &case["value"]);
-        let binding = binding(&changed["binding"]).unwrap();
-        let result = with_opened(&changed["header"], &binding, |opened| {
+    let open = |blob: &Value, ciphertext: &[u8], named: &ContentHash| {
+        let binding = binding(&blob["binding"]).unwrap();
+        with_opened(&blob["header"], &binding, |opened| {
             opened.open_blob(
-                text(&changed["fieldPath"]),
-                &BlobSeal::from_json(&changed["params"].to_string())?,
-                &unbase64(&changed["ciphertext"]),
-                size(&changed["maxContentLength"]),
+                text(&blob["fieldPath"]),
+                &BlobSeal::from_json(&blob["params"].to_string())?,
+                named,
+                ciphertext,
+                size(&blob["maxContentLength"]),
             )
-        });
+        })
+    };
+    let base = &CONTENT["blobBase"];
+    for case in list(&CASES["blobs"]) {
+        let mut changed = base.clone();
+        set(&mut changed, text(&case["pointer"]), &case["value"]);
+        // The content names whatever is there, so only its place and its own bytes decide.
+        let ciphertext = unbase64(&changed["ciphertext"]);
+        let result = open(&changed, &ciphertext, &sha256(&ciphertext));
         if text(&case["verdict"]) == "opened" {
             assert_eq!(result.unwrap().as_slice(), b"blob bytes");
         } else {
             assert_eq!(result, Err(verdict(&case["verdict"])), "{}", case["name"]);
         }
     }
+    // The signed content names another one.
+    let result = open(base, &unbase64(&base["ciphertext"]), &sha256(b"another"));
+    assert_eq!(result, Err(OpenError::OpenFailed));
 }
 
 #[test]
@@ -421,7 +510,7 @@ fn a_long_content_travels_as_a_blob() {
     let base = &CASES["contentBases"]["task"];
     let binding = binding(&base["binding"]).unwrap();
     let scope_id = non_empty("scope-1");
-    let sender = case_keys("client").id().clone();
+    let sender = case_keys("client");
     let chain_head = head(&base["header"]["chainHead"]);
     let sealer = Sealer {
         scope_key: &key,
@@ -448,14 +537,15 @@ fn a_long_content_travels_as_a_blob() {
     byok_wire::v9::sealed::SealedInput::new(sealed.clone()).unwrap();
 
     let opener = Opener {
-        scope_key: &key,
         scope_id: &scope_id,
         min_epoch: positive(1),
         binding: &binding,
     };
-    assert!(opener.open(&sealed, Some(&ciphertext), max).is_ok());
+    let sender = sender.bundle();
+    let verified = opener.verify(&sealed, &sender, Some(&ciphertext));
+    assert!(verified.unwrap().open(&key, max).is_ok());
     for downloaded in [None, Some(&ciphertext[1..])] {
-        let result = opener.open(&sealed, downloaded, max).map(|_| ());
+        let result = opener.verify(&sealed, &sender, downloaded).map(|_| ());
         assert_eq!(result, Err(OpenError::OpenFailed));
     }
 
@@ -477,7 +567,8 @@ fn a_long_content_travels_as_a_blob() {
     let SealedContent::Inline(deepest) = nested(130).unwrap() else {
         panic!("a short content");
     };
-    assert!(opener.open(&deepest, None, max).is_ok());
+    let verified = opener.verify(&deepest, &sender, None).unwrap();
+    assert!(verified.open(&key, max).is_ok());
     assert_eq!(nested(131), Err(SealError::Content));
     let blob = sealer.seal_blob("a", b"", 1, &mut SeededRng(2, 0));
     assert_eq!(blob, Err(SealError::FieldPath));

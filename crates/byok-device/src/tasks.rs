@@ -114,7 +114,7 @@ pub const MOST_TRIES: u32 = 8;
 
 /// What a device says of itself beside [`CAPABILITIES`] while it is a member. The
 /// [`Membership`] announces it.
-pub const SEALED_CAPABILITY: &str = "sealed-payload-v1";
+pub const SEALED_CAPABILITY: &str = "sealed-content-v2";
 
 const INTERRUPTED: &str = "daemon_interrupted";
 

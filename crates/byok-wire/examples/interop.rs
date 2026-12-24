@@ -7,7 +7,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
@@ -23,22 +22,17 @@ use byok_wire::member::{
     Change, MemberBundle, MemberChain, MemberKeys, PairingVerification, approval_code,
 };
 use byok_wire::proof::{
-    AgentRef, Claims, DeviceAssertionClaims, DeviceKeyRow, DeviceProofClaims, DeviceSigningKey,
+    Claims, DeviceAssertionClaims, DeviceKeyRow, DeviceProofClaims, DeviceSigningKey,
     Envelope as Signed, ExpectedBinding, ProofLimits, ProofRequest, TaskAssertionClaims, Valid,
     VerifyError,
 };
 use byok_wire::provider_secret::{
     ModelConfig, ProvisioningConfig, ProvisioningHeader, ProvisioningRequest,
 };
-use byok_wire::sealed::{
-    Binding, IdentityValue, Opener, ScopeEpoch, ScopeKey, ScopeKeyPackage, SealedContent,
-    SealedDirection, Sealer, Target,
-};
-use byok_wire::v9::common::{ContentHash, NonEmpty, Uuid};
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{SealedSteer, Steer};
-use byok_wire::v9::sealed::{SealedCategory, SealedChainHead, SealedInput};
-use byok_wire::v9::{Envelope, Header, Payload, Positive};
+use byok_wire::sealed::{ScopeEpoch, ScopeKey, ScopeKeyPackage};
+use byok_wire::v9::Positive;
+use byok_wire::v9::common::{ContentHash, NonEmpty};
+use byok_wire::v9::sealed::{SealedCategory, SealedChainHead};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -165,39 +159,6 @@ fn scope_key(request: &Value) -> ScopeKey {
     ScopeKey::generate(&mut FixedRng(bytes(request, "scopeKey")))
 }
 
-fn binding(value: &Value) -> Binding {
-    let identity = value["identity"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(field, value)| {
-            let value = IdentityValue::Text(non_empty(value.as_str().unwrap()));
-            (field.clone(), value)
-        })
-        .collect::<BTreeMap<_, _>>();
-    Binding {
-        tenant_id: non_empty(text(value, "tenantId")),
-        family: text(value, "family").to_owned(),
-        direction: match text(value, "direction") {
-            "server-to-daemon" => SealedDirection::ServerToDaemon,
-            "daemon-to-server" => SealedDirection::DaemonToServer,
-            other => panic!("direction {other}"),
-        },
-        identity,
-        target: Target::Device(non_empty(text(value, "deviceId"))),
-        agent_ref: Some(AgentRef {
-            agent_id: text(&value["agentRef"], "agentId").to_owned(),
-            profile_revision: text(&value["agentRef"], "profileRevision").to_owned(),
-        }),
-        categories: value["categories"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| SealedCategory::new(item.as_str().unwrap()).unwrap())
-            .collect(),
-    }
-}
-
 fn sign<C: Claims>(request: &Value, rng: &mut SeededRng) -> Answer {
     let mut seed = [0; 32];
     rng.try_fill_bytes(&mut seed).unwrap();
@@ -291,80 +252,6 @@ fn apply_chain(request: &Value) -> Answer {
         .map_err(refused("ChainError"))?;
     let members: Vec<_> = chain.members().map(|member| member.id().as_str()).collect();
     Ok(json!({ "head": head_json(chain.head().unwrap()), "members": members }))
-}
-
-fn seal(request: &Value, rng: &mut SeededRng) -> Answer {
-    let binding = binding(&request["binding"]);
-    let Ok(Json::Object(content)) = Json::parse(text(request, "content")) else {
-        panic!("`content` is not an object");
-    };
-    let content: Object = content;
-    let sender = MemberKeys::generate(binding.tenant_id.clone(), None, rng);
-    let sealer = Sealer {
-        scope_key: &scope_key(request),
-        scope_id: &non_empty(text(request, "scopeId")),
-        epoch: positive(&request["epoch"]),
-        chain_head: &chain_head(&request["chainHead"]),
-        sender: sender.id(),
-        category: SealedCategory::TaskInput,
-        binding: &binding,
-    };
-    let max_bytes = usize::try_from(number(request, "maxBytes")).unwrap();
-    let sealed = sealer
-        .seal(&content, max_bytes, rng)
-        .map_err(refused("SealError"))?;
-    let (fields, blob) = match sealed {
-        SealedContent::Inline(fields) => (fields, None),
-        SealedContent::Blob(upload) => {
-            let blob = encode(upload.ciphertext());
-            let fields = upload.finish("blob-1".to_owned(), "application/octet-stream".to_owned());
-            (fields, Some(blob))
-        }
-    };
-    let steer = Steer::Sealed(SealedSteer {
-        steer_id: Uuid::new(binding_text(&binding, "steerId")).unwrap(),
-        sealed: SealedInput::new(fields).map_err(refused("PayloadError"))?,
-    });
-    let header = Header {
-        id: text(request, "messageId").to_owned(),
-        ts: "2026-12-23T00:00:00.000Z".to_owned(),
-        task_id: Some(binding_text(&binding, "taskId")),
-        session_ref: None,
-        seq: Some(1),
-    };
-    let envelope = Envelope::new(header, &Payload::from(steer)).map_err(refused("DecodeError"))?;
-    Ok(json!({ "envelope": envelope.encode().unwrap(), "blob": blob }))
-}
-
-fn binding_text(binding: &Binding, field: &str) -> String {
-    match &binding.identity[field] {
-        IdentityValue::Text(text) => text.as_str().to_owned(),
-        IdentityValue::Number(number) => number.to_string(),
-    }
-}
-
-fn open(request: &Value) -> Answer {
-    let envelope = Envelope::decode(text(request, "envelope")).map_err(refused("DecodeError"))?;
-    let payload = envelope.typed().map_err(refused("PayloadError"))?;
-    let Payload::TaskSteer(steer) = payload else {
-        panic!("not a steer");
-    };
-    let Steer::Sealed(steer) = *steer else {
-        panic!("not a sealed steer");
-    };
-    let blob = request["blob"].as_str().map(|_| bytes(request, "blob"));
-    let binding = binding(&request["binding"]);
-    let opener = Opener {
-        scope_key: &scope_key(request),
-        scope_id: &non_empty(text(request, "scopeId")),
-        min_epoch: positive(&request["epoch"]),
-        binding: &binding,
-    };
-    let max_bytes = usize::try_from(number(request, "maxBytes")).unwrap();
-    let opened = opener
-        .open(&steer.sealed, blob.as_deref(), max_bytes)
-        .map_err(refused("OpenError"))?;
-    Ok(json!({ "content": opened.as_json() }))
 }
 
 fn pairing_write(request: &Value, rng: &mut SeededRng) -> Answer {
@@ -492,8 +379,6 @@ impl State {
                     .map_err(refused("PackageError"))?;
                 Ok(json!({ "keyId": key.id().as_str() }))
             }
-            "seal" => seal(request, rng),
-            "open" => open(request),
             "provider_seal" => {
                 let header: ProvisioningHeader =
                     serde_json::from_value(request["header"].clone()).unwrap();

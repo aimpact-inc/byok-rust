@@ -1,11 +1,13 @@
 //! Tasks whose content the Host relays and cannot read. Nothing else in the crate opens or seals.
 //!
-//! A sealed content proves only that its writer holds the scope key. Before anybody uses it, the
-//! [`Keyring`] checks what it claims against the member chain that this device verified: every check
-//! has a [`Why`], and the Host learns only its [`OpenFault`](byok_kernel::device::OpenFault).
+//! A sealed content carries the signature of the member that wrote it. The [`Keyring`] finds this
+//! member on the chain that this device verified and checks the signature with its key. Until then
+//! nothing in the content or its header has an effect. Every check has a [`Why`], and the Host learns
+//! only its [`OpenFault`](byok_kernel::device::OpenFault).
 //!
 //! In the other direction [`Keyring::protect`] is the one way out for a message of a sealed task. It
-//! seals the content or gives an error, and there is no way through it for a text.
+//! seals the content and signs it as this device, or gives an error, and there is no way through it
+//! for a text.
 //!
 //! # What is where
 //!

@@ -1,5 +1,8 @@
 //! A blob field of a sealed payload. It is sealed before the content that names it, under the same
 //! key rule and with its own place in the associated data.
+//!
+//! It has no signature of its own. The content names its ciphertext by the SHA-256, so the signature
+//! of the content covers the blob too, and a blob that no signed content names does not open.
 
 use p256::elliptic_curve::rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
@@ -12,7 +15,8 @@ use crate::base64url::Base64;
 use crate::canonical::canonical_bytes;
 use crate::object;
 use crate::padding::{pad, padded_length};
-use crate::scalar::unsigned;
+use crate::scalar::{content_hash, unsigned};
+use crate::v9::common::ContentHash;
 
 /// What the content carries beside the reference to the blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ impl BlobSeal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedBlob {
     pub seal: BlobSeal,
+    /// Of `ciphertext`. It goes into the reference in the content.
+    pub content_hash: ContentHash,
     /// The bytes to upload.
     pub ciphertext: Vec<u8>,
 }
@@ -92,7 +98,7 @@ impl Sealer<'_> {
             self.category,
             &self.scope(),
             self.chain_head,
-            self.sender.as_str(),
+            self.sender.id().as_str(),
             self.binding,
         );
         let ciphertext = self
@@ -106,22 +112,25 @@ impl Sealer<'_> {
                 nonce,
                 padded_length,
             }),
+            content_hash: ContentHash::new(content_hash(&ciphertext))
+                .expect("the text of a digest"),
             ciphertext,
         })
     }
 }
 
 impl Opened<'_> {
-    /// Opens a blob that this content names. `field_path` is where the receiver found the
-    /// reference. The caller checked the hash in the reference against `ciphertext`.
+    /// Opens a blob that this content names. `field_path` is where the receiver found the reference,
+    /// and `named` the hash in it.
     pub fn open_blob(
         &self,
         field_path: &str,
         seal: &BlobSeal,
+        named: &ContentHash,
         ciphertext: &[u8],
         max_bytes: usize,
     ) -> Result<Zeroizing<Vec<u8>>, OpenError> {
-        if !is_field_path(field_path) {
+        if !is_field_path(field_path) || content_hash(ciphertext) != named.as_str() {
             return Err(OpenError::OpenFailed);
         }
         let Wire {
@@ -137,7 +146,7 @@ impl Opened<'_> {
             self.opener.binding,
         );
         open_frame(
-            self.opener.scope_key,
+            self.scope_key,
             salt,
             nonce,
             &blob_aad(aad, *padded_length, field_path),

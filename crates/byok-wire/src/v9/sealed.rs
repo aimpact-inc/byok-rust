@@ -1,6 +1,7 @@
 //! The sealed member of a payload: its outer fields, which a Host reads without a key.
 //!
-//! This module checks the container only. It does not decrypt, and it does not verify a MAC.
+//! This module checks the container only. It does not decrypt, and it verifies no MAC and no
+//! signature.
 //! TypeScript `isSealedTaskPlainOutput` (`SEALED_TASK_PLAIN_CODES`) is left to the Host and device.
 
 use super::common::{ContentHash, NonEmpty, UtcMilliseconds};
@@ -31,6 +32,7 @@ closed! {
 }
 
 closed! {
+    /// The key derivation and the cipher. Version 2 of the member has those of version 1.
     SealedSuite { HkdfSha256Aes256Gcm = "byok-sealed-v1.hkdf-sha256.aes-256-gcm", }
 }
 
@@ -52,6 +54,7 @@ text! {
     SealedSender = |text| key_name(text, 43);
     SealedSalt = |text| base64url(text, 32);
     SealedNonce = |text| base64url(text, 12);
+    SealedSignature = |text| base64url(text, 64);
     ContentMac = |text| matches(is_digest(text, "hmac-sha256:"), "a lowercase `hmac-sha256:` digest");
 }
 
@@ -142,7 +145,7 @@ impl Fields for Ciphertext {
 record! {
     /// The fields of a sealed member before its category and lengths are checked.
     strict SealedFields {
-        version: Int<1, 1> = "v",
+        version: Int<2, 2> = "v",
         suite: SealedSuite = "suite",
         category: SealedCategory = "category",
         scope: SealedScope = "scope",
@@ -152,6 +155,8 @@ record! {
         nonce: SealedNonce = "nonce",
         padded_length: PaddedLength = "paddedLength",
         content_mac: ContentMac = "contentMac",
+        /// Of the sender, over everything else here and the place of the content.
+        signature: SealedSignature = "sig",
         ciphertext: Ciphertext = ..,
     }
 }
