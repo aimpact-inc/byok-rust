@@ -263,7 +263,7 @@ function checkRun(attemptDoes) {
     const row = `submission ${s}`;
     const { id } = submission;
     if (BigInt(now) + BigInt(wait) > BigInt(maxTime)) {
-      if (decided.refusal !== 'WaitTooLong') fail(`${row}: no store can record the deadline`);
+      if (!same(decided, { decision: 'refuse', refusal: 'WaitTooLong' })) fail(`${row}: no store can record the deadline`);
       return;
     }
     const phase = before.holder ? { phase: 'queued' } : BigInt(wait) > 0n ? { phase: 'offered' } : { phase: 'waiting', until: now };
