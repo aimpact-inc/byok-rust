@@ -1,6 +1,5 @@
 //! Every verdict and output here comes from the TypeScript decoder.
-//! `tests/golden/README.md` says how `generate-payloads.ts` recorded them, and that a sealed member is
-//! read here as version 2.
+//! `tests/golden/README.md` says how `generate-payloads.ts` recorded them.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use byok_wire::v9::agent::OpaqueJson;
@@ -25,32 +24,12 @@ use byok_wire::v9::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
 
-static ENVELOPES: LazyLock<String> =
-    LazyLock::new(|| version_2(include_str!("golden/v9.envelopes.ndjson")));
-static OUTPUTS: LazyLock<String> =
-    LazyLock::new(|| version_2(include_str!("golden/v9.outputs.ndjson")));
+const ENVELOPES: &str = include_str!("golden/v9.envelopes.ndjson");
+const OUTPUTS: &str = include_str!("golden/v9.outputs.ndjson");
 const HTTP: &str = include_str!("golden/v9.http.ndjson");
 const HTTP_OUTPUTS: &str = include_str!("golden/v9.http-outputs.ndjson");
-static CASES: LazyLock<String> =
-    LazyLock::new(|| version_2(include_str!("golden/v9.cases.ndjson")));
-
-/// 64 bytes. No key is here, so nothing checks them.
-const SIGNATURE: &str =
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-/// The lines of the TypeScript SDK with their sealed members in version 2: the number and the
-/// signature, which stands before the ciphertext. The case of an unknown version gets the old one.
-fn version_2(lines: &str) -> String {
-    lines
-        .replace(r#""v":1,"suite":"#, r#""v":2,"suite":"#)
-        .replace(r#"["sealed.v",2]"#, r#"["sealed.v",1]"#)
-        .replace(
-            r#","ciphertext"#,
-            &format!(r#","sig":"{SIGNATURE}","ciphertext"#),
-        )
-}
+const CASES: &str = include_str!("golden/v9.cases.ndjson");
 
 /// The messages that must not carry a `task_id`.
 const WITHOUT_TASK_ID: [&str; 5] = [
@@ -96,7 +75,22 @@ fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
         assert_eq!(payload.message_type(), envelope.message_type());
         checked.insert(line);
     }
-    assert_eq!((checked.len(), golden.len(), unchanged), (562, 562, 233));
+    let mut retired = 0;
+    for (index, line) in golden.iter().enumerate() {
+        let number = index + 1;
+        if checked.contains(&number) {
+            continue;
+        }
+        let envelope = Envelope::decode(line).unwrap();
+        let error = envelope.typed().unwrap_err();
+        assert_eq!(error.path(), "sealed.v", "line {number}: {error}");
+        assert_eq!(error.rule(), &Rule::Integer(2, 2), "line {number}: {error}");
+        retired += 1;
+    }
+    assert_eq!(
+        (checked.len(), retired, golden.len(), unchanged),
+        (562, 210, 772, 233)
+    );
 }
 
 #[derive(Deserialize)]
@@ -127,7 +121,7 @@ fn a_golden_http_body_has_the_bytes_of_the_typescript_codec() {
     }
     assert_eq!(
         (HTTP_OUTPUTS.lines().count(), golden.len(), unchanged),
-        (46, 46, 38)
+        (119, 119, 103)
     );
     assert_eq!(surfaces.len(), GOLDEN_SURFACES);
 }
@@ -215,8 +209,21 @@ fn a_device_answers_a_home_projection() {
 }
 
 /// The golden lines have no body of a blob. The counterexamples have every surface.
-const GOLDEN_SURFACES: usize = 13;
+const GOLDEN_SURFACES: usize = 15;
 const SURFACES: usize = GOLDEN_SURFACES + 3;
+
+#[test]
+fn an_input_preparation_completion_builds_its_path() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let body = format!(
+        r#"{{"outcome":"rejected","requestId":"{id}","agentRef":{{"agentId":"a","profileRevision":"1"}},"profileId":"p","policyRevision":"r","reason":"scope_denied"}}"#
+    );
+    let completion = http::InputPreparationCompletionRequest::decode(&body).unwrap();
+    assert_eq!(
+        completion.path(),
+        format!("/byok/input-preparations/{id}/completion")
+    );
+}
 
 fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {
     fn through<T: Body>(body: &str) -> Result<String, PayloadError> {
@@ -239,6 +246,10 @@ fn body_of(surface: &str, body: &str) -> Result<String, PayloadError> {
         "CreateBlobRequest" => through::<http::CreateBlobRequest>(body),
         "CreateBlobResponse" => through::<http::CreateBlobResponse>(body),
         "BlobDownloadUrlResponse" => through::<http::BlobDownloadUrlResponse>(body),
+        "InputPreparationCompletionRequest" => {
+            through::<http::InputPreparationCompletionRequest>(body)
+        }
+        "InputPreparationReadback" => through::<http::InputPreparationReadback>(body),
         _ => panic!("an unknown surface {surface}"),
     }
 }
@@ -398,7 +409,7 @@ fn a_sealed_member_has_a_signature() {
     let mut bases = rows.filter(|row| text(row, "id").is_none());
     let base = bases.find(|row| text(row, "base") == Some("steer.sealed"));
     let base = field(base.as_ref().unwrap(), "payload").unwrap().clone();
-    let short = Json::String(SIGNATURE[..84].to_owned());
+    let short = Json::String("A".repeat(84));
     let mut mismatches = Mismatches::default();
     for (signature, rule) in [(None, "Missing"), (Some(&short), "Format")] {
         let changed = edit(&base, "sealed.sig", signature).to_text();
@@ -497,7 +508,7 @@ fn every_counterexample_has_the_typescript_verdict() {
         MessageType::ALL.len() + SURFACES,
         "a type or a surface has no base"
     );
-    assert_eq!((swept, cases), (3788, 1104));
+    assert_eq!((swept, cases), (4413, 1203));
 }
 
 fn sweep(

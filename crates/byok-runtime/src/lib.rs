@@ -52,6 +52,8 @@ pub struct Descriptor {
     pub images: bool,
     /// The runtime accepts task-scoped [`Skill`] packs projected into [`Launch::scratch`].
     pub skills: bool,
+    /// The runtime executes configurable BYOK web search declared by [`Launch::search`].
+    pub search: bool,
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -106,6 +108,10 @@ pub struct Launch {
     pub images: bool,
     /// Verified local skills projected into [`Self::scratch`] for this execution.
     pub skills: Vec<Skill>,
+    /// Optional device-configured BYOK web search policy. Refused when a [`ToolGate`] is active.
+    pub search: Option<WebSearch>,
+    /// Secret keys referenced by [`Self::search`], delivered separately over stdin.
+    pub search_keys: SearchKeys,
 }
 
 /// One verified local skill projected into [`Launch::scratch`] for a single execution.
@@ -202,12 +208,21 @@ impl Provider {
     /// Checks custom headers against size, HTTP token/value, duplicate, forbidden-name, and
     /// credential-leak rules.
     pub fn check_headers(&self, key: Option<&ProviderKey>) -> Result<(), &'static str> {
+        self.check_secrets(key.map(ProviderKey::expose))
+    }
+
+    /// Checks custom headers against all provided secret values (model and search keys).
+    pub fn check_secrets<'a>(
+        &self,
+        secrets: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), &'static str> {
         if self.headers.len() > MAX_CUSTOM_HEADERS {
             return Err("too many custom headers");
         }
-        let secret = key
-            .map(ProviderKey::expose)
-            .filter(|value| !value.is_empty());
+        let secrets: Vec<&str> = secrets
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect();
         let mut seen = BTreeSet::new();
         for (name, value) in &self.headers {
             if name.is_empty()
@@ -229,10 +244,11 @@ impl Provider {
             if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str()) {
                 return Err("custom header name is not permitted");
             }
-            if let Some(secret) = secret
-                && (name.contains(secret) || value.contains(secret))
+            if secrets
+                .iter()
+                .any(|secret| name.contains(secret) || value.contains(secret))
             {
-                return Err("custom headers must not contain the provider key");
+                return Err("custom headers must not contain a credential");
             }
         }
         Ok(())
@@ -436,6 +452,278 @@ impl ProviderKey {
 impl fmt::Debug for ProviderKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProviderKey(redacted)")
+    }
+}
+
+/// Built-in third-party HTTP search tool providers supported by [`WebSearch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchToolProvider {
+    Tavily,
+    Exa,
+    Firecrawl,
+    Parallel,
+    Perplexity,
+    Tinyfish,
+    Brave,
+    Searxng,
+}
+
+impl SearchToolProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Firecrawl => "firecrawl",
+            Self::Parallel => "parallel",
+            Self::Perplexity => "perplexity",
+            Self::Tinyfish => "tinyfish",
+            Self::Brave => "brave",
+            Self::Searxng => "searxng",
+        }
+    }
+
+    pub fn requires_key(self) -> bool {
+        !matches!(self, Self::Tinyfish | Self::Searxng)
+    }
+
+    pub fn default_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::Tavily => Some("https://api.tavily.com/search"),
+            Self::Exa => Some("https://api.exa.ai/search"),
+            Self::Firecrawl => Some("https://api.firecrawl.dev/v2/search"),
+            Self::Parallel => Some("https://api.parallel.ai/v1/search"),
+            Self::Perplexity => Some("https://api.perplexity.ai/search"),
+            Self::Tinyfish => Some("https://api.search.tinyfish.ai/"),
+            Self::Brave => Some("https://api.search.brave.com/res/v1/web/search"),
+            Self::Searxng => None,
+        }
+    }
+}
+
+/// Candidate selection order when pooling multiple HTTP search tool targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchPoolStrategy {
+    Order,
+    Random,
+}
+
+/// One HTTP search tool target and its optional endpoint/credential slot override.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchToolTarget {
+    pub provider: SearchToolProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl SearchToolTarget {
+    pub fn credential_slot(&self) -> &str {
+        self.credential
+            .as_deref()
+            .unwrap_or_else(|| self.provider.as_str())
+    }
+}
+
+/// Single-provider or pooled HTTP search tool configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SearchToolBackend {
+    Single {
+        #[serde(flatten)]
+        target: SearchToolTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    Pool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<SearchPoolStrategy>,
+        providers: Vec<SearchToolTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+}
+
+/// Auxiliary API-key model used solely to execute native web search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearcherModel {
+    pub vendor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<u32>,
+}
+
+impl SearcherModel {
+    pub fn credential_slot(&self) -> &str {
+        self.credential.as_deref().unwrap_or("searcher")
+    }
+}
+
+/// Local Magpie gateway loopback search fallback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MagpieSearch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<u32>,
+}
+
+/// Fallback backend selected when the primary model route lacks native web search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SearchFallback {
+    Tool(SearchToolBackend),
+    Searcher(SearcherModel),
+    Magpie(MagpieSearch),
+}
+
+/// Explicit search routing policy (non-secret; keys travel in [`SearchKeys`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SearchRoute {
+    Auto {
+        fallback: SearchFallback,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+    },
+    Native {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default)]
+        read_pages: bool,
+    },
+    Tool(SearchToolBackend),
+    Searcher(SearcherModel),
+}
+
+/// Non-secret device web search policy attached to a launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebSearch {
+    pub route: SearchRoute,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_searches: Option<u32>,
+}
+
+impl WebSearch {
+    /// Checks whether `slot` matches the runtime credential-slot contract (`^[A-Za-z0-9_-]{1,64}$`).
+    pub fn valid_slot(slot: &str) -> bool {
+        (1..=64).contains(&slot.len())
+            && slot
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }
+
+    /// Returns deduplicated `(slot, required)` pairs in deterministic order.
+    pub fn credential_slots(&self) -> Vec<(String, bool)> {
+        let mut slots: BTreeMap<String, bool> = BTreeMap::new();
+        let mut add = |slot: &str, required: bool| {
+            let entry = slots.entry(slot.to_owned()).or_insert(false);
+            *entry |= required;
+        };
+        let add_tool = |backend: &SearchToolBackend, add: &mut dyn FnMut(&str, bool)| match backend
+        {
+            SearchToolBackend::Single { target, .. } => {
+                add(target.credential_slot(), target.provider.requires_key());
+            }
+            SearchToolBackend::Pool { providers, .. } => {
+                for target in providers {
+                    add(target.credential_slot(), target.provider.requires_key());
+                }
+            }
+        };
+        match &self.route {
+            SearchRoute::Native { .. } => {}
+            SearchRoute::Tool(backend)
+            | SearchRoute::Auto {
+                fallback: SearchFallback::Tool(backend),
+                ..
+            } => add_tool(backend, &mut add),
+            SearchRoute::Searcher(model)
+            | SearchRoute::Auto {
+                fallback: SearchFallback::Searcher(model),
+                ..
+            } => add(model.credential_slot(), !model.local),
+            SearchRoute::Auto {
+                fallback: SearchFallback::Magpie(_),
+                ..
+            } => {}
+        }
+        slots.into_iter().collect()
+    }
+}
+
+/// Secret search keys keyed by credential slot. Never serialized into config files or printed in logs.
+#[derive(Clone, Default)]
+pub struct SearchKeys(BTreeMap<String, Vec<ProviderKey>>);
+
+impl SearchKeys {
+    pub fn new(entries: BTreeMap<String, Vec<ProviderKey>>) -> Self {
+        Self(entries)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn insert(&mut self, slot: String, keys: Vec<ProviderKey>) -> Option<Vec<ProviderKey>> {
+        self.0.insert(slot, keys)
+    }
+
+    pub fn get(&self, slot: &str) -> Option<&[ProviderKey]> {
+        self.0.get(slot).map(Vec::as_slice)
+    }
+
+    pub fn slots(&self) -> impl Iterator<Item = (&str, &[ProviderKey])> {
+        self.0
+            .iter()
+            .map(|(slot, keys)| (slot.as_str(), keys.as_slice()))
+    }
+
+    pub fn secrets(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .values()
+            .flatten()
+            .map(ProviderKey::expose)
+            .filter(|secret| !secret.is_empty())
+    }
+}
+
+impl fmt::Debug for SearchKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SearchKeys(redacted)")
     }
 }
 
@@ -740,10 +1028,18 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
         ),
         (launch.images, can.images, "images"),
         (!launch.skills.is_empty(), can.skills, "skills"),
+        (
+            launch.search.is_some() || !launch.search_keys.is_empty(),
+            can.search && launch.tool_gate.is_none(),
+            "search",
+        ),
     ] {
         if requested && !supported {
             return Err(OpenError::Unsupported(option.into()));
         }
+    }
+    if !launch.search_keys.is_empty() && launch.search.is_none() {
+        return Err(OpenError::Missing("search".into()));
     }
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));

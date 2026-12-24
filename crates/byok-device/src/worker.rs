@@ -285,10 +285,14 @@ impl Worker {
         &mut self,
         launch: pipe::Launch,
         key: Option<byok_runtime::ProviderKey>,
+        search_keys: byok_runtime::SearchKeys,
         descriptor: &Descriptor,
     ) -> Result<SessionRef, OpenError> {
         let launch = ToWorker::Launch(Box::new(launch));
-        let frames = std::iter::once(launch).chain(key.map(ToWorker::Key));
+        let search_frame = (!search_keys.is_empty()).then_some(ToWorker::SearchKeys(search_keys));
+        let frames = std::iter::once(launch)
+            .chain(key.map(ToWorker::Key))
+            .chain(search_frame);
         let ToDevice::Opened(session) = self.ask(frames, descriptor).await? else {
             return Err(unexpected());
         };
@@ -366,11 +370,14 @@ impl Runtime for WorkerRuntime {
             env,
             mut launch,
             provider_key,
+            search_keys,
             ..
         } = self.parts(launch);
-        // Nobody needs the key to look for an agent.
+        // Nobody needs the keys to look for an agent.
         drop(provider_key);
+        drop(search_keys);
         launch.provider_key = false;
+        launch.search_keys = false;
         let mut worker = self.workers.start(env, launch.cwd.clone().into()).await?;
         let found = worker.probe(launch, &self.descriptor).await;
         worker.tree.end().await?;
@@ -391,11 +398,12 @@ impl Runtime for WorkerRuntime {
             env,
             launch,
             provider_key,
+            search_keys,
             tool_gate,
         } = self.parts(launch);
         let mut worker = self.workers.start(env, launch.cwd.clone().into()).await?;
         let opened = tokio::select! {
-            opened = worker.open(launch, provider_key, &self.descriptor) => opened,
+            opened = worker.open(launch, provider_key, search_keys, &self.descriptor) => opened,
             _ = ended.wait_for(|ended| *ended) => Err(failed("the start was given up")),
         };
         match opened {
@@ -413,6 +421,7 @@ struct Parts {
     env: BTreeMap<OsString, OsString>,
     launch: pipe::Launch,
     provider_key: Option<byok_runtime::ProviderKey>,
+    search_keys: byok_runtime::SearchKeys,
     tool_gate: Option<Arc<dyn ToolGate>>,
 }
 
@@ -438,11 +447,14 @@ impl WorkerRuntime {
             without_asking,
             images,
             skills,
+            search,
+            search_keys,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
         env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
         env.extend(temporary.map(|name| (name.into(), scratch.clone().into())));
+        let has_search_keys = !search_keys.is_empty();
         let to_worker = pipe::Launch {
             runtime: self.descriptor.id.clone(),
             records: self.workers.records.clone().into(),
@@ -463,12 +475,15 @@ impl WorkerRuntime {
             without_asking,
             images,
             skills,
+            search,
             provider_key: provider_key.is_some(),
+            search_keys: has_search_keys,
         };
         Parts {
             env,
             launch: to_worker,
             provider_key,
+            search_keys,
             tool_gate,
         }
     }

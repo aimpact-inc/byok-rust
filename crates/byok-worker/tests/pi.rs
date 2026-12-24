@@ -23,9 +23,10 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
-    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, Session,
-    SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
-    UserInput, Verdict, open, probe,
+    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, SearchKeys,
+    SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, Session, SessionRef,
+    Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput,
+    Verdict, WebSearch, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -517,7 +518,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.0"));
+    assert_eq!(found.version.as_deref(), Some("0.1.1"));
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
@@ -1497,6 +1498,67 @@ mod with_a_fake {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn delivers_search_credentials_separately_and_pins_search_config() {
+        const SEARCH_KEY: &str = "tvly-secret-9c21-0000000000";
+        let rig = Rig::new();
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        let policy = WebSearch {
+            route: SearchRoute::Tool(SearchToolBackend::Single {
+                target: SearchToolTarget {
+                    provider: SearchToolProvider::Tavily,
+                    endpoint: None,
+                    credential: None,
+                },
+                count: Some(5),
+            }),
+            max_searches: Some(2),
+        };
+        let mut search_keys = SearchKeys::default();
+        search_keys.insert("tavily".into(), vec![ProviderKey::new(SEARCH_KEY.into())]);
+        launch.search = Some(policy.clone());
+        launch.search_keys = search_keys;
+
+        let runtime = rig.runtime(&launch).await;
+        probe(&runtime, launch.clone()).await.unwrap();
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let pi_json = fs::read_to_string(rig.stage.path("scratch/pi.json")).unwrap();
+        assert!(pi_json.contains("\"search\""), "{pi_json}");
+        assert!(!pi_json.contains(SEARCH_KEY), "{pi_json}");
+        let (events, end) = ask(&mut session, "quote_search tavily").await;
+        assert!(
+            matches!(end, TurnEnd::Failed { ref message, .. } if message.contains("[redacted]") && !message.contains(SEARCH_KEY)),
+            "{end:?} {events:?}"
+        );
+        let session_ref = session.control.session_ref();
+        session.control.close().await.unwrap();
+        assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
+
+        let mut resumed = launch.clone();
+        resumed.resume = Some(session_ref);
+        let session = rig.open(resumed.clone()).await.unwrap();
+        session.control.close().await.unwrap();
+
+        resumed.search = Some(WebSearch {
+            route: SearchRoute::Tool(SearchToolBackend::Single {
+                target: SearchToolTarget {
+                    provider: SearchToolProvider::Tavily,
+                    endpoint: None,
+                    credential: None,
+                },
+                count: Some(3),
+            }),
+            max_searches: Some(2),
+        });
+        let refused = rig.open(resumed).await.unwrap_err();
+        assert!(
+            matches!(&refused, OpenError::NotResumable(reason) if reason.contains("another search configuration")),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn no_call_runs_after_an_interrupt_and_a_pi_that_hangs_ends() {
         let rig = Rig::new();
         let host = Host::start(&rig, plain(), Some("seen"));
@@ -2182,6 +2244,157 @@ async fn real_pi_todo_tool_passes_gate_and_emits_wire_progress() {
         assert!(!body.to_string().contains("externalToolResult"), "{body}");
     }
     session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn executes_tavily_tool_search_with_separate_startup_credential() {
+    const MODEL_KEY: &str = "sk-model-search-test-0001";
+    const SEARCH_KEY: &str = "tvly-search-test-9999";
+    let rig = Rig::new();
+    let seen_search_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_capture = seen_search_auth.clone();
+    let server = std::thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+            let mut length = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() <= 2 {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap_or(0),
+                        "authorization" => auth = value.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            if length > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            if path == "/tavily/search" {
+                auth_capture.lock().unwrap().push(auth);
+                let payload = json!({
+                    "results": [{
+                        "title": "Rust Lang",
+                        "url": "https://www.rust-lang.org/",
+                        "content": "A systems programming language."
+                    }]
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                continue;
+            }
+            let sse = if index == 0 {
+                let chunk1 = json!({
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "web_search",
+                                    "arguments": "{\"query\":\"rust programming language\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                });
+                format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+            } else {
+                let body_str = String::from_utf8_lossy(&body);
+                assert!(body_str.contains("Rust Lang"), "{body_str}");
+                let chunk1 = json!({
+                    "id": "c2",
+                    "object": "chat.completion.chunk",
+                    "created": 2,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "content": "search ok" },
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "c2",
+                    "object": "chat.completion.chunk",
+                    "created": 2,
+                    "model": "test-model",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                });
+                format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let mut launch = rig.launch();
+    let mut model = provider(format!("http://127.0.0.1:{port}/v1"));
+    model.protocol = Protocol::OpenAiChat;
+    launch.provider = Some(model);
+    launch.provider_key = Some(ProviderKey::new(MODEL_KEY.into()));
+    launch.search = Some(WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: SearchToolTarget {
+                provider: SearchToolProvider::Tavily,
+                endpoint: Some(format!("http://127.0.0.1:{port}/tavily/search")),
+                credential: None,
+            },
+            count: Some(3),
+        }),
+        max_searches: Some(2),
+    });
+    let mut search_keys = SearchKeys::default();
+    search_keys.insert("tavily".into(), vec![ProviderKey::new(SEARCH_KEY.into())]);
+    launch.search_keys = search_keys;
+
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "search rust").await;
+    assert_eq!(end, TurnEnd::Completed, "{events:?}");
+    assert!(text(&events).contains("search ok"), "{events:?}");
+    session.control.close().await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(
+        *seen_search_auth.lock().unwrap(),
+        vec![format!("Bearer {SEARCH_KEY}")]
+    );
+    assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
 }
 
 #[test]

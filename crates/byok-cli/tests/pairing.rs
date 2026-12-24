@@ -398,3 +398,80 @@ async fn a_server_without_a_desktop_uses_only_the_file_that_the_operator_names()
     let status = run(byok().arg("status").arg("--key-file").arg(&file), "").await;
     assert_eq!(status.exit, 0, "{}", status.text);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_is_configured_shown_and_cleared_without_leaking_keys() {
+    const SEARCH_KEY: &str = "tvly-cli-test-1234";
+    let machine = Machine::new();
+    let set = machine
+        .byok(
+            &[
+                "search",
+                "tool",
+                "--provider",
+                "tavily",
+                "--count",
+                "4",
+                "--direct",
+            ],
+            &format!("{SEARCH_KEY}\n"),
+        )
+        .await;
+    assert_eq!(set.exit, 0, "{}", set.text);
+    assert!(set.text.contains("tavily"), "{}", set.text);
+    assert!(!set.text.contains(SEARCH_KEY), "{}", set.text);
+
+    let status = machine.byok(&["search", "status"], "").await;
+    assert_eq!(status.exit, 0, "{}", status.text);
+    assert_eq!(status.text, set.text);
+    let json_status = machine.byok(&["search", "status", "--json"], "").await;
+    assert_eq!(json_status.exit, 0, "{}", json_status.text);
+    assert!(
+        !json_status.text.contains(SEARCH_KEY),
+        "{}",
+        json_status.text
+    );
+
+    let moved = machine
+        .byok(
+            &[
+                "search",
+                "tool",
+                "--provider",
+                "tavily",
+                "--endpoint",
+                "https://other.example/search",
+                "--direct",
+                "--keep-key",
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(moved.exit, 2, "{}", moved.text);
+
+    let kept = machine
+        .byok(
+            &[
+                "search",
+                "tool",
+                "--provider",
+                "tavily",
+                "--count",
+                "6",
+                "--direct",
+                "--keep-key",
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(kept.exit, 0, "{}", kept.text);
+    assert!(kept.text.contains("Count:    6"), "{}", kept.text);
+    assert!(!kept.text.contains(SEARCH_KEY), "{}", kept.text);
+
+    let index = fs::read_to_string(machine.path("root/web-search")).unwrap();
+    assert!(!index.contains(SEARCH_KEY), "{index}");
+
+    let cleared = machine.byok(&["search", "clear"], "").await;
+    assert_eq!(cleared.exit, 0, "{}", cleared.text);
+    assert_eq!(machine.stored(), Vec::<String>::new());
+}

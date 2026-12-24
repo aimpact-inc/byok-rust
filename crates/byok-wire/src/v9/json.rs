@@ -91,7 +91,7 @@ impl FromIterator<(String, Json)> for Object {
 }
 
 /// `"0"` to `"4294967294"` without leading zeros.
-fn array_index(key: &str) -> Option<u32> {
+pub(super) fn array_index(key: &str) -> Option<u32> {
     let canonical = key == "0" || key.starts_with(|first: char| ('1'..='9').contains(&first));
     (canonical && key.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| key.parse().ok())

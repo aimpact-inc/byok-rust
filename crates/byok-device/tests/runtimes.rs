@@ -193,6 +193,8 @@ fn launch() -> Launch {
         without_asking: false,
         images: false,
         skills: Vec::new(),
+        search: None,
+        search_keys: byok_runtime::SearchKeys::default(),
     }
 }
 
@@ -569,4 +571,88 @@ async fn a_scan_names_what_an_offer_can_ask_for() {
     assert_eq!(cause().await, "probe_timeout");
     put("main", "vendor/model");
     assert_eq!(scan(vec![built_in()]).await.usable.len(), 1);
+}
+
+#[tokio::test]
+async fn search_attaches_only_to_capable_candidates_without_host_gate() {
+    use HarnessSelection::{ByokProfile, DeviceDefault};
+    use byok_device::search::{
+        Search, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SlotChange,
+        WebSearch,
+    };
+
+    let device = Device::new();
+    let root_path = device
+        ._directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("search-root");
+    let root = DeviceRoot::open(&root_path).unwrap();
+    let search = Arc::new(Search::open(&root, Box::new(device.memory.clone())).unwrap());
+    let policy = WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: SearchToolTarget {
+                provider: SearchToolProvider::Tavily,
+                endpoint: None,
+                credential: None,
+            },
+            count: Some(4),
+        }),
+        max_searches: None,
+    };
+    let mut changes = BTreeMap::new();
+    changes.insert(
+        "tavily".into(),
+        SlotChange::Set(vec![ProviderKey::new(MARKER.into())]),
+    );
+    search.put(policy.clone(), changes).unwrap();
+
+    let search_agent = Candidate {
+        runtime: Arc::new(Agent {
+            descriptor: Descriptor {
+                id: Executor::new("search-pi").unwrap(),
+                tool_gate: true,
+                provider: true,
+                provider_key: true,
+                search: true,
+                ..ScriptedRuntime::plain().descriptor().clone()
+            },
+            lacks: None,
+        }),
+        executable: Some("/product/search-pi".into()),
+    };
+    let runtimes = device
+        .runtimes(vec![search_agent, cli("cli", None)])
+        .with_search(search);
+    let target = ExecutionTarget::Harness(
+        Checked::new(of(
+            "search-pi",
+            ByokProfile {
+                provider_profile: device.profile.clone(),
+                model_id: None,
+            },
+        ))
+        .unwrap(),
+    );
+    let chosen = runtimes.choose(&target, launch(), false).await.unwrap();
+    assert_eq!(chosen.launch.search, Some(policy));
+    assert_eq!(
+        chosen.launch.search_keys.get("tavily").unwrap()[0].expose(),
+        MARKER
+    );
+    let gated = runtimes.choose(&target, launch(), true).await.unwrap();
+    assert!(gated.launch.search.is_none());
+    assert!(gated.launch.search_keys.is_empty());
+
+    let cli_chosen = runtimes
+        .choose(
+            &ExecutionTarget::Harness(Checked::new(of("cli", DeviceDefault {})).unwrap()),
+            launch(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(cli_chosen.launch.search.is_none());
+    assert!(cli_chosen.launch.search_keys.is_empty());
 }

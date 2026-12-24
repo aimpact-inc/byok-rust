@@ -14,6 +14,7 @@ use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{MemberError, Membership};
+use byok_device::search::Search;
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::WorkerRuntime;
 use byok_device::workspaces::AgentWorkspaces;
@@ -86,6 +87,7 @@ pub(crate) fn run(
     let parts = Parts {
         identity: Arc::new(Identity::open(&root, settings, secrets)?),
         providers: Arc::new(Providers::open(&root, open_keys()?)?),
+        search: Arc::new(Search::open(&root, open_keys()?)?),
         member_keys: open_keys()?,
         root,
         path: path.to_owned(),
@@ -113,6 +115,7 @@ struct Allowed<'a> {
 struct Parts {
     identity: Arc<Identity>,
     providers: Arc<Providers>,
+    search: Arc<Search>,
     member_keys: Box<dyn Secrets>,
     root: DeviceRoot,
     path: PathBuf,
@@ -159,6 +162,7 @@ async fn work(allowed: Allowed<'_>, parts: Parts) -> Result<(), Failure> {
     let Parts {
         identity,
         providers,
+        search,
         member_keys,
         root,
         path,
@@ -188,15 +192,13 @@ async fn work(allowed: Allowed<'_>, parts: Parts) -> Result<(), Failure> {
     }
     pairing::drop_replaced(&path, Some(&pairing), &identity);
     // It starts workers, so it is not dropped when somebody asks to stop.
-    let mut beginning = pin!(begin(
-        allowed,
-        homes,
-        &path,
-        worker,
+    let custody = Custody {
         identity,
         providers,
-        member_keys
-    ));
+        search,
+        member_keys,
+    };
+    let mut beginning = pin!(begin(allowed, homes, &path, worker, custody));
     let mut is_asked = false;
     let mut running = loop {
         tokio::select! {
@@ -251,15 +253,26 @@ async fn work(allowed: Allowed<'_>, parts: Parts) -> Result<(), Failure> {
     })
 }
 
+struct Custody {
+    identity: Arc<Identity>,
+    providers: Arc<Providers>,
+    search: Arc<Search>,
+    member_keys: Box<dyn Secrets>,
+}
+
 async fn begin(
     allowed: Allowed<'_>,
     homes: Homes,
     path: &Path,
     worker: PathBuf,
-    identity: Arc<Identity>,
-    providers: Arc<Providers>,
-    member_keys: Box<dyn Secrets>,
+    custody: Custody,
 ) -> Result<Running, Failure> {
+    let Custody {
+        identity,
+        providers,
+        search,
+        member_keys,
+    } = custody;
     let custody = pairing::members(path, &identity, member_keys)?;
     let restart = homes.restart_needed();
     let env = environment::of_agents(std::env::vars_os());
@@ -267,7 +280,7 @@ async fn begin(
     let known = workers.runtimes(env.clone()).await.map_err(failed)?;
     let candidates = candidates(known, allowed.agents)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
-    let runtimes = Runtimes::new(candidates, providers);
+    let runtimes = Runtimes::new(candidates, providers).with_search(search);
     let scan = runtimes
         .scan(&homes, env.clone(), HOST_APPROVES)
         .await

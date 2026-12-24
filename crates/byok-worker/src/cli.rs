@@ -261,6 +261,7 @@ impl Agent {
             subscription: true,
             images: true,
             skills: true,
+            search: false,
         }
     }
 
