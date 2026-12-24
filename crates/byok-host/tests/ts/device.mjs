@@ -31,7 +31,7 @@ const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 const step = () => pause(400);
 
 /** What an agent finds when it opens the images. */
-const seen = (images = []) => images.map(({ path }) => ` ${readFileSync(path, 'utf8')}${extname(path)}`).join('');
+const seen = (images = []) => images.map(({ path }) => ` ${readFileSync(path, 'utf8')}${extname(path)}.`).join('');
 
 /** Gives the documents to `submit_result`, and tells which of them it took. */
 async function submit({ command, args }, documents) {
@@ -82,7 +82,8 @@ async function* play(instruction, words, servers, images) {
     yield { type: 'progress', text: 'Done.' };
     await step();
   } else {
-    yield { type: 'progress', text: `Hello after ${instruction.split('#').length - 1} marks.` };
+    const [, own = ''] = instruction.split('[count]');
+    yield { type: 'progress', text: `Hello after ${own.split('#').length - 1} marks.` };
     await step();
   }
   yield { type: 'turn_end' };
