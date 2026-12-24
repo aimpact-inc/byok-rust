@@ -5,6 +5,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::mem::MaybeUninit;
+use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -112,7 +113,10 @@ fn clear_errno() {
     }
 }
 
-pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
+pub(super) fn each_name<B>(
+    directory: &File,
+    mut each: impl FnMut(OsString) -> ControlFlow<B>,
+) -> io::Result<ControlFlow<B>> {
     // A handle of its own, because the place in the list belongs to the handle.
     let own = open(directory, OsStr::new("."), Open::Directory)?;
     // SAFETY: the descriptor is that of an open directory.
@@ -123,7 +127,6 @@ pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
     // It belongs to the stream now.
     let _ = own.into_raw_fd();
     let stream = Stream(stream);
-    let mut names = Vec::new();
     loop {
         // The end and an error look the same but for this.
         clear_errno();
@@ -132,15 +135,17 @@ pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
         if entry.is_null() {
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
-                Some(0) => Ok(names),
+                Some(0) => Ok(ControlFlow::Continue(())),
                 _ => Err(error),
             };
         }
         // SAFETY: the entry is valid until the next call, and its name ends in a NUL. The entry can be
         // shorter than its type, so there is no reference to the whole of it.
         let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
-        if ![c".", c".."].contains(&name) {
-            names.push(OsString::from_vec(name.to_bytes().to_vec()));
+        if ![c".", c".."].contains(&name)
+            && let ControlFlow::Break(why) = each(OsString::from_vec(name.to_bytes().to_vec()))
+        {
+            return Ok(ControlFlow::Break(why));
         }
     }
 }

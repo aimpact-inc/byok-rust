@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read as _};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -19,6 +20,8 @@ pub(super) struct Read {
 
 /// As much of a file as decides its type.
 const SNIFF: u64 = 4100;
+/// Every page needs all names, to put them in order.
+const MOST_ENTRIES: usize = 100_000;
 
 impl Call for Read {
     fn run(self: Box<Self>, session: &Session, stop: &Stop) -> Result<Answer, String> {
@@ -34,8 +37,8 @@ impl Call for Read {
         let mut file = match session.files.open(&path).map_err(failed)? {
             Opened::File(file) => file,
             Opened::Folder(folder) => {
-                let names = folder.names().map_err(|error| failed(error.into()))?;
-                return answer(&Lines::of_folder(&folder, names, first, limit, stop)?);
+                let names = names(&folder, MOST_ENTRIES, stop, |error| failed(error.into()))?;
+                return answer(&Lines::of_folder(&folder, &names, first, limit, stop)?);
             }
         };
         // What is added while it is read does not count, or a file that grows would not end. Some
@@ -123,7 +126,7 @@ impl Read {
 struct Lines {
     /// One line more than what can be shown, so that [`head`] sees that there is more.
     text: String,
-    /// How many of the wanted lines `text` has.
+    /// How many of the wanted lines `text` has, for [`Self::add`].
     held: usize,
     first_bytes: usize,
     /// How many lines the file has, with the empty one after the last end of a line.
@@ -162,30 +165,35 @@ impl Lines {
     /// nobody looks where it leads.
     fn of_folder(
         folder: &Directory,
-        mut names: Vec<OsString>,
+        names: &[OsString],
         first: usize,
         limit: Option<usize>,
         stop: &Stop,
     ) -> Result<Self, String> {
-        names.sort_unstable();
-        // To tell a folder takes a look at each, so only at those that can be shown.
-        let shown = first..first.saturating_add(MAX_LINES + 1);
-        let mut entries = Vec::with_capacity(names.len());
-        for (index, name) in names.iter().enumerate() {
+        // An empty folder is told like an empty file, which has one line.
+        let total = names.len().max(1);
+        let wanted = names.iter().skip(first);
+        let wanted = wanted.take(limit.unwrap_or(usize::MAX).min(MAX_LINES + 1));
+        let mut text = String::new();
+        for name in wanted {
             stop.check()?;
-            // A name with the end of a line in it would look like two.
-            let mut entry = name.to_string_lossy().replace(char::is_control, "\u{fffd}");
-            if shown.contains(&index) && matches!(folder.kind(Path::new(name)), Ok(Kind::Directory))
-            {
-                entry.push('/');
+            if text.len() > MAX_BYTES {
+                break;
             }
-            entries.push(entry);
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            // A name with the end of a line in it would look like two.
+            text.push_str(&name.to_string_lossy().replace(char::is_control, "\u{fffd}"));
+            if matches!(folder.kind(Path::new(name)), Ok(Kind::Directory)) {
+                text.push('/');
+            }
         }
-        let end = limit.map_or(usize::MAX, |limit| first.saturating_add(limit));
-        let mut lines = Self::default();
-        lines.add(&entries.join("\n"), first, end);
-        lines.total += 1;
-        Ok(lines)
+        Ok(Self {
+            text,
+            total,
+            ..Self::default()
+        })
     }
 
     /// `total` is the number of the line that `text` goes on with.
@@ -207,5 +215,57 @@ impl Lines {
                 self.total += 1;
             }
         }
+    }
+}
+
+/// All of them in their order, because a system gives them in any. `failed` is for an error of the
+/// system.
+fn names(
+    folder: &Directory,
+    most: usize,
+    stop: &Stop,
+    failed: impl Fn(io::Error) -> String,
+) -> Result<Vec<OsString>, String> {
+    let mut names = Vec::new();
+    let listed = folder.each_name(|name| {
+        if let Err(why) = stop.check() {
+            return ControlFlow::Break(why);
+        }
+        if names.len() == most {
+            let why =
+                format!("The folder has more than {most} entries, which are too many to list.");
+            return ControlFlow::Break(why);
+        }
+        names.push(name);
+        ControlFlow::Continue(())
+    });
+    if let ControlFlow::Break(why) = listed.map_err(failed)? {
+        return Err(why);
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::tools::Why;
+
+    #[test]
+    fn a_listing_ends_at_the_maximum_and_at_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["c", "a", "b"] {
+            std::fs::write(directory.path().join(name), "").unwrap();
+        }
+        let folder = Directory::follow(directory.path()).unwrap();
+        let stop = Stop::default();
+        let names = |most| names(&folder, most, &stop, |error| error.to_string());
+        assert_eq!(names(3).unwrap(), ["a", "b", "c"]);
+        let text = names(2).unwrap_err();
+        assert!(text.contains("more than 2 entries"), "{text}");
+        // It comes first, so nobody has read the folder to its end.
+        stop.now(Why::Cancelled);
+        assert_eq!(names(2).unwrap_err(), "Operation aborted");
     }
 }

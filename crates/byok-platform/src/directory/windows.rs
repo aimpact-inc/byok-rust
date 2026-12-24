@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -18,8 +19,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -209,11 +210,14 @@ fn create(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
+pub(super) fn each_name<B>(
+    directory: &File,
+    mut each: impl FnMut(OsString) -> ControlFlow<B>,
+) -> io::Result<ControlFlow<B>> {
     // Without a name the kernel opens the directory itself again. The other handles may not list it.
     let own = open(directory, OsStr::new(""), Open::List)?;
-    let mut names = Vec::new();
-    // Words, because the entries need their alignment.
+    let mut is_first = true;
+    // Words, because an entry should begin at one.
     let mut buffer = vec![0_u64; 8 * 1024];
     loop {
         // SAFETY: the handle stays open, and the pointer and the length describe the buffer.
@@ -227,24 +231,36 @@ pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
         };
         if ok == 0 {
             let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(code) if code == ERROR_NO_MORE_FILES as i32 => Ok(names),
-                _ => Err(error),
+            let code = error.raw_os_error().unwrap_or_default() as u32;
+            // The first read of a directory without even `.`, such as the root of an empty volume,
+            // finds no file. Later it would be a real error.
+            let is_empty = is_first && code == ERROR_FILE_NOT_FOUND;
+            return if is_empty || code == ERROR_NO_MORE_FILES {
+                Ok(ControlFlow::Continue(()))
+            } else {
+                Err(error)
             };
         }
+        is_first = false;
         let mut at = 0;
         loop {
-            // SAFETY: the call has filled the buffer with entries, each aligned and with its whole
-            // name, and `at` is where one of them begins.
+            // SAFETY: the call has filled the buffer with entries, each with its whole name, and `at`
+            // is where one of them begins. Some file systems do not align them, whatever the
+            // documentation says (rust-lang/rust#104530), so nothing here relies on it.
             let (name, next) = unsafe {
                 let entry = buffer.as_ptr().byte_add(at).cast::<FILE_FULL_DIR_INFO>();
-                let length = (*entry).FileNameLength as usize / size_of::<u16>();
+                let bytes = (&raw const (*entry).FileNameLength).read_unaligned();
                 let name = (&raw const (*entry).FileName).cast::<u16>();
-                let name = std::slice::from_raw_parts(name, length);
-                (OsString::from_wide(name), (*entry).NextEntryOffset)
+                let units = 0..bytes as usize / size_of::<u16>();
+                let name: Vec<u16> = units.map(|unit| name.add(unit).read_unaligned()).collect();
+                let next = (&raw const (*entry).NextEntryOffset).read_unaligned();
+                (OsString::from_wide(&name), next)
             };
-            if name != "." && name != ".." {
-                names.push(name);
+            if name != "."
+                && name != ".."
+                && let ControlFlow::Break(why) = each(name)
+            {
+                return Ok(ControlFlow::Break(why));
             }
             if next == 0 {
                 break;
