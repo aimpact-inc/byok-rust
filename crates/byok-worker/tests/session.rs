@@ -143,11 +143,15 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.provider = descriptor.provider.then(|| Provider {
             protocol: Protocol::AnthropicMessages,
             vendor: None,
+            plan: None,
             base_url: "http://127.0.0.1:1".into(),
             model: "m".into(),
             context_tokens: 2,
             output_tokens: 1,
             cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: std::collections::BTreeMap::new(),
         });
         // Only a probe searches.
         let refused = open(runtime, launch.clone()).await.map(drop);

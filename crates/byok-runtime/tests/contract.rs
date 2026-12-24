@@ -169,11 +169,15 @@ fn with_provider(model: Option<String>) -> Launch {
         provider: Some(Provider {
             protocol: Protocol::AnthropicMessages,
             vendor: None,
+            plan: None,
             base_url: "https://api.anthropic.com".into(),
             model: "m".into(),
             context_tokens: 2,
             output_tokens: 1,
             cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: std::collections::BTreeMap::new(),
         }),
         ..launch()
     }

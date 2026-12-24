@@ -9,6 +9,7 @@ use byok_device::providers::{
     ProviderKey, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
 };
 use clap::ValueEnum;
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -44,16 +45,29 @@ pub(crate) struct Set {
     /// How many tokens an answer may have
     #[arg(long, value_name = "NUMBER")]
     output_tokens: u64,
-    /// Who runs the service, by the name that the agent has for it, such as openrouter
+    /// Who runs the service, by the name that the agent has for it, such as openrouter, zai, or
+    /// ollama
     #[arg(long, value_name = "NAME")]
     vendor: Option<String>,
+    /// Direct API subscription plan for the vendor, such as coding, step, or token-cn
+    #[arg(long, value_name = "PLAN")]
+    plan: Option<String>,
     /// How long the service is asked to keep the start of a request
     #[arg(long)]
     cache: Option<Cache>,
     /// The model takes images
     #[arg(long)]
     images: bool,
-    /// Keeps the key that the profile has. Only for the same address and protocol
+    /// Opt in to plain HTTP or private-network LAN endpoints (RFC 1918, Tailscale, .local)
+    #[arg(long)]
+    allow_lan_http: bool,
+    /// Absolute path to a PEM CA certificate or bundle for self-signed LAN HTTPS
+    #[arg(long, value_name = "PATH")]
+    ca_cert: Option<String>,
+    /// Custom HTTP header as NAME=VALUE (repeatable; auth and reserved headers are forbidden)
+    #[arg(long = "header", value_name = "NAME=VALUE")]
+    headers: Vec<String>,
+    /// Keeps the key that the profile has. Only for the same address, protocol, vendor, and plan
     #[arg(long, conflicts_with = "no_key")]
     keep_key: bool,
     /// The service asks for no key
@@ -130,6 +144,25 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
         .then_some(ProviderModelCapability::ImageInput);
     let capabilities = Capabilities::new(images.into_iter().collect())
         .map_err(|error| Failure::new(Exit::Usage, error))?;
+    let mut headers = BTreeMap::new();
+    for raw in options.headers {
+        let Some((name, value)) = raw.split_once('=') else {
+            return Err(Failure::new(
+                Exit::Usage,
+                "each --header must be in NAME=VALUE form",
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Failure::new(Exit::Usage, "header name must not be empty"));
+        }
+        if headers.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(Failure::new(
+                Exit::Usage,
+                format!("duplicate --header `{name}`"),
+            ));
+        }
+    }
     let provider = Provider {
         protocol: match options.protocol {
             Speaks::OpenaiChat => Protocol::OpenAiChat,
@@ -138,6 +171,7 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
             Speaks::GoogleGenerativeAi => Protocol::GoogleGenerativeAi,
         },
         vendor: options.vendor,
+        plan: options.plan,
         base_url: options.url,
         model: options.model,
         context_tokens: options.context_tokens,
@@ -147,6 +181,9 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
             Cache::Long => CacheRetention::Long,
             Cache::Off => CacheRetention::Off,
         }),
+        allow_lan_http: options.allow_lan_http,
+        ca_cert_path: options.ca_cert,
+        headers,
     };
     // Before the question, so that nobody types a key for nothing.
     let providers = open(root, secrets)?;
@@ -193,7 +230,10 @@ fn profile_ref(name: String) -> Result<ProviderProfileRef, Failure> {
 
 fn describe(profile: &Profile) -> String {
     let Provider {
-        base_url, model, ..
+        base_url,
+        model,
+        plan,
+        ..
     } = &profile.provider;
     let key = match profile.key {
         KeyState::Stored => "stored",
@@ -210,8 +250,11 @@ fn describe(profile: &Profile) -> String {
         .iter()
         .map(|capability| capability.as_str())
         .collect();
+    let plan_line = plan
+        .as_deref()
+        .map_or_else(String::new, |plan| format!("Plan:     {plan}\n"));
     format!(
-        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\nService:  {base_url}\nModel:    {model}\nKey:      {key}\n",
+        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\n{plan_line}Service:  {base_url}\nModel:    {model}\nKey:      {key}\n",
         profile_ref.as_str(),
         profile_revision.as_str(),
         profile_hash.as_str(),

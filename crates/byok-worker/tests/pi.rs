@@ -907,6 +907,41 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn forwards_plans_local_presets_and_custom_headers() {
+    // Direct API subscription plan with custom headers.
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let mut plan_provider = provider(rig.model.url(""));
+    plan_provider.vendor = Some("zai".into());
+    plan_provider.plan = Some("coding".into());
+    plan_provider
+        .headers
+        .insert("X-Title".into(), "byok-plan-test".into());
+    launch.provider = Some(plan_provider);
+    launch.provider_key = Some(ProviderKey::new("sk-plan-test".into()));
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[say hi]]").await;
+    assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
+    session.control.close().await.unwrap();
+    let received = rig.model.received().join("\n").to_ascii_lowercase();
+    assert!(received.contains("x-title: byok-plan-test"), "{received}");
+
+    // Anonymous local preset (Ollama) with no provider key.
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let mut local_provider = provider(rig.model.url("v1"));
+    local_provider.protocol = Protocol::OpenAiChat;
+    local_provider.vendor = Some("ollama".into());
+    launch.provider = Some(local_provider);
+    launch.provider_key = None;
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[say local]]").await;
+    assert_eq!((text(&events).as_str(), end), ("local", TurnEnd::Completed));
+    session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn uses_the_proxy_of_the_user_but_not_for_this_machine() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", proxy.local_addr().unwrap());

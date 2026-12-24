@@ -114,6 +114,8 @@ impl From<ProviderError> for Failure {
                 return Self::new(Exit::Failed, error).hint(hint);
             }
             ProviderError::BaseUrl(_)
+            | ProviderError::Headers(_)
+            | ProviderError::CaCert(_)
             | ProviderError::Tokens
             | ProviderError::Key
             | ProviderError::NothingToKeep
