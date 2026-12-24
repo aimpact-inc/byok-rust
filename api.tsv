@@ -535,6 +535,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::SetStanding::stan
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start	variant	Start	pub byok_bot_collaboration::rules::Command::Start	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::bot	field	bot	pub byok_bot_collaboration::rules::Command::Start::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::limits	field	limits	pub byok_bot_collaboration::rules::Command::Start::limits: &'a byok_bot_collaboration::rules::Limits	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::replaces	field	replaces	pub byok_bot_collaboration::rules::Command::Start::replaces: core::option::Option<byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::room	field	room	pub byok_bot_collaboration::rules::Command::Start::room: byok_bot_collaboration::rules::Room<'a>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::root	field	root	pub byok_bot_collaboration::rules::Command::Start::root: &'a byok_bot_collaboration::rules::Root	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::run	field	run	pub byok_bot_collaboration::rules::Command::Start::run: byok_kernel::ids::RunId	all	-
@@ -869,6 +870,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Reach::limits	field	limits
 byok-bot-collaboration	byok_bot_collaboration::rules::Reach::open_routines	field	open_routines	pub byok_bot_collaboration::rules::Reach::open_routines: core::option::Option<&'a byok_bot_collaboration::rules::OpenRoutines>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reach::providers	field	providers	pub byok_bot_collaboration::rules::Reach::providers: &'a [alloc::string::String]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reach::reacted	field	reacted	pub byok_bot_collaboration::rules::Reach::reacted: &'a [byok_bot_collaboration::rules::Reacted]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Reach::replaces	field	replaces	pub byok_bot_collaboration::rules::Reach::replaces: core::option::Option<&'a byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reach::routines	field	routines	pub byok_bot_collaboration::rules::Reach::routines: &'a [byok_bot_collaboration::rules::Routine]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reach::threads	field	threads	pub byok_bot_collaboration::rules::Reach::threads: &'a [byok_bot_collaboration::rules::Thread]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reacted	struct	Reacted	pub struct byok_bot_collaboration::rules::Reacted	all	-
@@ -913,6 +915,9 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::WrongRow	variant	
 byok-bot-collaboration	byok_bot_collaboration::rules::Refused	struct	Refused	pub struct byok_bot_collaboration::rules::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refused::wanted	field	wanted	pub byok_bot_collaboration::rules::Refused::wanted: byok_bot_collaboration::rules::Wanted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refused::why	field	why	pub byok_bot_collaboration::rules::Refused::why: byok_bot_collaboration::rules::WhyNot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Replaced	struct	Replaced	pub struct byok_bot_collaboration::rules::Replaced	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Replaced::picked	field	picked	pub byok_bot_collaboration::rules::Replaced::picked: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Replaced::reason	field	reason	pub byok_bot_collaboration::rules::Replaced::reason: byok_bot_collaboration::rules::WhyReplaced	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply	enum	Reply	pub enum byok_bot_collaboration::rules::Reply	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Act	variant	Act	pub byok_bot_collaboration::rules::Reply::Act	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Act::card	field	card	pub byok_bot_collaboration::rules::Reply::Act::card: byok_bot_collaboration::CardId	all	-
@@ -1130,6 +1135,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Thread::provider_reason	me
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::question_due_at	method	question_due_at	pub fn byok_bot_collaboration::rules::Thread::question_due_at(&self) -> core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::queue	method	queue	pub fn byok_bot_collaboration::rules::Thread::queue(&self) -> &[byok_bot_collaboration::rules::Queued]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::remembers	method	remembers	pub fn byok_bot_collaboration::rules::Thread::remembers(&self, &byok_bot_collaboration::TurnId, u64) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Thread::replaces	method	replaces	pub fn byok_bot_collaboration::rules::Thread::replaces(&self) -> core::option::Option<&byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::review	method	review	pub fn byok_bot_collaboration::rules::Thread::review(&self, &byok_bot_collaboration::rules::Live) -> core::option::Option<byok_bot_collaboration::rules::Review>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::running	method	running	pub fn byok_bot_collaboration::rules::Thread::running(&self) -> core::option::Option<&byok_bot_collaboration::rules::Running>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Thread::status	method	status	pub fn byok_bot_collaboration::rules::Thread::status(&self, &byok_bot_collaboration::rules::Live) -> byok_bot_collaboration::rules::Status	all	-
@@ -1196,6 +1202,10 @@ byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooMany	variant	To
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooManyRoutines	variant	TooManyRoutines	pub byok_bot_collaboration::rules::WhyNot::TooManyRoutines	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooManyThreads	variant	TooManyThreads	pub byok_bot_collaboration::rules::WhyNot::TooManyThreads	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TurnStopped	variant	TurnStopped	pub byok_bot_collaboration::rules::WhyNot::TurnStopped	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced	enum	WhyReplaced	pub enum byok_bot_collaboration::rules::WhyReplaced	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	variant	ProviderExhausted	pub byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	variant	ReauthRequired	pub byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::Unavailable	variant	Unavailable	pub byok_bot_collaboration::rules::WhyReplaced::Unavailable	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel	module	channel	pub mod byok_bot_collaboration::rules::channel	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became	enum	Became	pub enum byok_bot_collaboration::rules::channel::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became::Nothing	variant	Nothing	pub byok_bot_collaboration::rules::channel::Became::Nothing	all	-
@@ -1491,6 +1501,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Offered	struct	Offered	pub
 byok-bot-collaboration	byok_bot_collaboration::store::Offered::basis	field	basis	pub byok_bot_collaboration::store::Offered::basis: alloc::vec::Vec<byok_store::runs::RowCheck>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Offered::limits	field	limits	pub byok_bot_collaboration::store::Offered::limits: byok_bot_collaboration::rules::Limits	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Offered::providers	field	providers	pub byok_bot_collaboration::store::Offered::providers: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Offered::replaces	field	replaces	pub byok_bot_collaboration::store::Offered::replaces: core::option::Option<byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::PassOn	enum	PassOn	pub enum byok_bot_collaboration::store::PassOn	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::PassOn::Message	variant	Message	pub byok_bot_collaboration::store::PassOn::Message	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::PassOn::Message::id	field	id	pub byok_bot_collaboration::store::PassOn::Message::id: alloc::string::String	all	-
@@ -1526,6 +1537,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Start::device	field	device
 byok-bot-collaboration	byok_bot_collaboration::store::Start::device_limit	field	device_limit	pub byok_bot_collaboration::store::Start::device_limit: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Start::limits	field	limits	pub byok_bot_collaboration::store::Start::limits: byok_bot_collaboration::rules::Limits	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Start::owner	field	owner	pub byok_bot_collaboration::store::Start::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Start::replaces	field	replaces	pub byok_bot_collaboration::store::Start::replaces: core::option::Option<byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Start::run	field	run	pub byok_bot_collaboration::store::Start::run: byok_kernel::ids::RunId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Start::setup	field	setup	pub byok_bot_collaboration::store::Start::setup: byok_bot_collaboration::rules::Setup	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Start::thread	field	thread	pub byok_bot_collaboration::store::Start::thread: byok_bot_collaboration::ThreadId	all	-
@@ -1553,6 +1565,7 @@ byok-bot-collaboration	byok_bot_collaboration::turns::Choice::accounts	field	acc
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::basis	field	basis	pub byok_bot_collaboration::turns::Choice::basis: alloc::vec::Vec<byok_store::runs::RowCheck>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::limits	field	limits	pub byok_bot_collaboration::turns::Choice::limits: core::option::Option<byok_bot_collaboration::rules::Limits>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::models	field	models	pub byok_bot_collaboration::turns::Choice::models: alloc::vec::Vec<byok_bot_collaboration::content::Model>	all	-
+byok-bot-collaboration	byok_bot_collaboration::turns::Choice::replaces	field	replaces	pub byok_bot_collaboration::turns::Choice::replaces: core::option::Option<byok_bot_collaboration::rules::Replaced>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::DeviceLimit	struct	DeviceLimit	pub struct byok_bot_collaboration::turns::DeviceLimit(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::DeviceLimit::new	method	new	pub fn byok_bot_collaboration::turns::DeviceLimit::new(usize) -> core::result::Result<Self, byok_bot_collaboration::turns::TooFew>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Parts	struct	Parts	pub struct byok_bot_collaboration::turns::Parts	all	-
@@ -1697,6 +1710,8 @@ byok-device	byok_device	module	byok_device	pub mod byok_device	all	-
 byok-device	byok_device::admission	module	admission	pub mod byok_device::admission	all	-
 byok-device	byok_device::admission::TaskAdmission	struct	TaskAdmission	pub struct byok_device::admission::TaskAdmission	all	-
 byok-device	byok_device::admission::TaskAdmission::new	method	new	pub fn byok_device::admission::TaskAdmission::new(byok_device::runtimes::Runtimes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool, alloc::sync::Arc<dyn byok_device::blobs::Download>, alloc::sync::Arc<byok_device::tasks::TaskOutbox>) -> Self	all	-
+byok-device	byok_device::admission::TaskAdmission::with_consent	method	with_consent	pub fn byok_device::admission::TaskAdmission::with_consent(self, tokio::sync::watch::Receiver<bool>) -> Self	all	-
+byok-device	byok_device::admission::TaskAdmission::with_skills	method	with_skills	pub fn byok_device::admission::TaskAdmission::with_skills(self, byok_device::skills::Skills) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_toolsets	method	with_toolsets	pub fn byok_device::admission::TaskAdmission::with_toolsets(self, byok_device::toolsets::Toolsets) -> Self	all	-
 byok-device	byok_device::assertions	module	assertions	pub mod byok_device::assertions	all	-
 byok-device	byok_device::assertions::AssertionError	enum	AssertionError	pub enum byok_device::assertions::AssertionError	all	-
@@ -1744,6 +1759,7 @@ byok-device	byok_device::connection::Introduction::configured_toolsets	field	con
 byok-device	byok_device::connection::Introduction::harnesses	field	harnesses	pub byok_device::connection::Introduction::harnesses: byok_wire::v9::conn::Inventory<byok_wire::v9::conn::HarnessInfo>	all	-
 byok-device	byok_device::connection::Introduction::of_tasks	method	of_tasks	pub fn byok_device::connection::Introduction::of_tasks(&str, byok_device::runtimes::Scan) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Introduction::runtime_unavailable	field	runtime_unavailable	pub byok_device::connection::Introduction::runtime_unavailable: core::option::Option<byok_wire::v9::conn::Inventory<byok_wire::v9::conn::UnavailableHarness>>	all	-
+byok-device	byok_device::connection::Introduction::with_skills	method	with_skills	pub fn byok_device::connection::Introduction::with_skills(self) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Introduction::with_toolsets	method	with_toolsets	pub fn byok_device::connection::Introduction::with_toolsets(self, &byok_device::toolsets::Toolsets) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Speaker	struct	Speaker	pub struct byok_device::connection::Speaker	all	-
 byok-device	byok_device::connection::Speaker::client_version	field	client_version	pub byok_device::connection::Speaker::client_version: core::option::Option<byok_wire::v9::common::ClientVersion>	all	-
@@ -1865,9 +1881,14 @@ byok-device	byok_device::gateway::Definition::input_schema	field	input_schema	pu
 byok-device	byok_device::gateway::Definition::is_harmless	field	is_harmless	pub byok_device::gateway::Definition::is_harmless: bool	all	-
 byok-device	byok_device::gateway::Definition::name	field	name	pub byok_device::gateway::Definition::name: alloc::string::String	all	-
 byok-device	byok_device::gateway::Definition::only_reads	field	only_reads	pub byok_device::gateway::Definition::only_reads: bool	all	-
+byok-device	byok_device::gateway::GatePermission	struct	GatePermission	pub struct byok_device::gateway::GatePermission	all	-
+byok-device	byok_device::gateway::GatePermission::new	method	new	pub fn byok_device::gateway::GatePermission::new(alloc::sync::Arc<dyn byok_runtime::ToolGate>) -> (byok_device::gateway::GrantHolder, Self)	all	-
+byok-device	byok_device::gateway::GatePermission::with_grant	method	with_grant	pub fn byok_device::gateway::GatePermission::with_grant(alloc::sync::Arc<dyn byok_runtime::ToolGate>, byok_device::gateway::Grant) -> Self	all	-
 byok-device	byok_device::gateway::Gateway	struct	Gateway	pub struct byok_device::gateway::Gateway	all	-
 byok-device	byok_device::gateway::Gateway::open	method	open	pub async fn byok_device::gateway::Gateway::open(byok_device::gateway::Limits) -> core::io::error::Result<Self>	all	-
+byok-device	byok_device::gateway::Gateway::open_in	method	open_in	pub async fn byok_device::gateway::Gateway::open_in(&byok_device::home::Homes, byok_device::gateway::Limits) -> core::io::error::Result<Self>	all	-
 byok-device	byok_device::gateway::Gateway::serve	method	serve	pub fn byok_device::gateway::Gateway::serve(&self, alloc::sync::Arc<dyn byok_device::gateway::Tools>, alloc::sync::Arc<dyn byok_device::gateway::Permission>, bool) -> core::result::Result<byok_device::gateway::Serving, byok_runtime::OpenError>	all	-
+byok-device	byok_device::gateway::Gateway::serve_stdio	method	serve_stdio	pub async fn byok_device::gateway::Gateway::serve_stdio(&self, byok_device::gateway::StdioSpec, alloc::sync::Arc<dyn byok_device::gateway::Permission>, bool) -> core::result::Result<byok_device::gateway::Serving, byok_runtime::OpenError>	all	-
 byok-device	byok_device::gateway::Grant	struct	Grant	pub struct byok_device::gateway::Grant(_)	all	-
 byok-device	byok_device::gateway::Grant::new	method	new	pub fn byok_device::gateway::Grant::new() -> (byok_device::gateway::GrantHolder, Self)	all	-
 byok-device	byok_device::gateway::GrantHolder	struct	GrantHolder	pub struct byok_device::gateway::GrantHolder(_)	all	-
@@ -1887,6 +1908,15 @@ byok-device	byok_device::gateway::Serving	struct	Serving	pub struct byok_device:
 byok-device	byok_device::gateway::Serving::address	method	address	pub fn byok_device::gateway::Serving::address(&self) -> &byok_runtime::McpServer	all	-
 byok-device	byok_device::gateway::Serving::close	method	close	pub async fn byok_device::gateway::Serving::close(self)	all	-
 byok-device	byok_device::gateway::Serving::digest	method	digest	pub fn byok_device::gateway::Serving::digest(&self) -> &byok_kernel::ids::Digest	all	-
+byok-device	byok_device::gateway::StdioServer	struct	StdioServer	pub struct byok_device::gateway::StdioServer	all	-
+byok-device	byok_device::gateway::StdioServer::close	method	close	pub async fn byok_device::gateway::StdioServer::close(&self)	all	-
+byok-device	byok_device::gateway::StdioServer::start	method	start	pub async fn byok_device::gateway::StdioServer::start(&byok_device::home::Homes, byok_device::gateway::StdioSpec, byok_device::gateway::Limits) -> core::result::Result<alloc::sync::Arc<Self>, byok_runtime::OpenError>	all	-
+byok-device	byok_device::gateway::StdioSpec	struct	StdioSpec	pub struct byok_device::gateway::StdioSpec	all	-
+byok-device	byok_device::gateway::StdioSpec::args	field	args	pub byok_device::gateway::StdioSpec::args: alloc::vec::Vec<std::ffi::os_str::OsString>	all	-
+byok-device	byok_device::gateway::StdioSpec::cwd	field	cwd	pub byok_device::gateway::StdioSpec::cwd: std::path::PathBuf	all	-
+byok-device	byok_device::gateway::StdioSpec::env	field	env	pub byok_device::gateway::StdioSpec::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
+byok-device	byok_device::gateway::StdioSpec::name	field	name	pub byok_device::gateway::StdioSpec::name: alloc::string::String	all	-
+byok-device	byok_device::gateway::StdioSpec::program	field	program	pub byok_device::gateway::StdioSpec::program: std::path::PathBuf	all	-
 byok-device	byok_device::gateway::SubmitResult	struct	SubmitResult	pub struct byok_device::gateway::SubmitResult	all	-
 byok-device	byok_device::gateway::SubmitResult::NAME	assoc_const	NAME	pub const byok_device::gateway::SubmitResult::NAME: &str	all	-
 byok-device	byok_device::gateway::SubmitResult::new	method	new	pub fn byok_device::gateway::SubmitResult::new(byok_wire::v9::result_schema::contract::ResultContract) -> Self	all	-
@@ -1894,6 +1924,7 @@ byok-device	byok_device::gateway::SubmitResult::result	method	result	pub fn byok
 byok-device	byok_device::gateway::Tools	trait	Tools	pub trait byok_device::gateway::Tools: core::marker::Send + core::marker::Sync	all	-
 byok-device	byok_device::gateway::Tools::attempted	method	attempted	pub fn byok_device::gateway::Tools::attempted(&self)	all	-
 byok-device	byok_device::gateway::Tools::call	method	call	pub fn byok_device::gateway::Tools::call<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
+byok-device	byok_device::gateway::Tools::close	method	close	pub fn byok_device::gateway::Tools::close<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-device	byok_device::gateway::Tools::is_for_read_only	method	is_for_read_only	pub fn byok_device::gateway::Tools::is_for_read_only(&self, &str) -> bool	all	-
 byok-device	byok_device::gateway::Tools::listed	method	listed	pub fn byok_device::gateway::Tools::listed(&self) -> byok_device::gateway::Listed	all	-
 byok-device	byok_device::gateway::Tools::needs_arguments	method	needs_arguments	pub fn byok_device::gateway::Tools::needs_arguments(&self) -> bool	all	-
@@ -2082,6 +2113,7 @@ byok-device	byok_device::profiles::Receipts::complete	method	complete	pub fn byo
 byok-device	byok_device::providers	module	providers	pub mod byok_device::providers	all	-
 byok-device	byok_device::providers::CacheRetention	use	CacheRetention	pub use byok_runtime::CacheRetention	all	-
 byok-device	byok_device::providers::Capabilities	type_alias	Capabilities	pub type byok_device::providers::Capabilities = byok_wire::v9::schema::UniqueList<byok_wire::v9::common::ProviderModelCapability, 0, 8>	all	-
+byok-device	byok_device::providers::DiscoveredModel	use	DiscoveredModel	pub use byok_runtime::DiscoveredModel	all	-
 byok-device	byok_device::providers::KeyChange	enum	KeyChange	pub enum byok_device::providers::KeyChange	all	-
 byok-device	byok_device::providers::KeyChange::Keep	variant	Keep	pub byok_device::providers::KeyChange::Keep	all	-
 byok-device	byok_device::providers::KeyChange::Missing	variant	Missing	pub byok_device::providers::KeyChange::Missing	all	-
@@ -2100,9 +2132,12 @@ byok-device	byok_device::providers::Profile::key	field	key	pub byok_device::prov
 byok-device	byok_device::providers::Profile::provider	field	provider	pub byok_device::providers::Profile::provider: byok_runtime::Provider	all	-
 byok-device	byok_device::providers::Protocol	use	Protocol	pub use byok_runtime::Protocol	all	-
 byok-device	byok_device::providers::Provider	use	Provider	pub use byok_runtime::Provider	all	-
+byok-device	byok_device::providers::ProviderAccess	use	ProviderAccess	pub use byok_runtime::ProviderAccess	all	-
 byok-device	byok_device::providers::ProviderError	enum	ProviderError	pub enum byok_device::providers::ProviderError	all	-
 byok-device	byok_device::providers::ProviderError::BaseUrl	variant	BaseUrl	pub byok_device::providers::ProviderError::BaseUrl(&'static str)	all	-
+byok-device	byok_device::providers::ProviderError::CaCert	variant	CaCert	pub byok_device::providers::ProviderError::CaCert(&'static str)	all	-
 byok-device	byok_device::providers::ProviderError::Entry	variant	Entry	pub byok_device::providers::ProviderError::Entry(alloc::string::String)	all	-
+byok-device	byok_device::providers::ProviderError::Headers	variant	Headers	pub byok_device::providers::ProviderError::Headers(&'static str)	all	-
 byok-device	byok_device::providers::ProviderError::Index	variant	Index	pub byok_device::providers::ProviderError::Index(core::io::error::Error)	all	-
 byok-device	byok_device::providers::ProviderError::Key	variant	Key	pub byok_device::providers::ProviderError::Key	all	-
 byok-device	byok_device::providers::ProviderError::KeyStore	variant	KeyStore	pub byok_device::providers::ProviderError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
@@ -2113,8 +2148,10 @@ byok-device	byok_device::providers::ProviderError::Tokens	variant	Tokens	pub byo
 byok-device	byok_device::providers::ProviderError::TooLong	variant	TooLong	pub byok_device::providers::ProviderError::TooLong	all	-
 byok-device	byok_device::providers::ProviderKey	use	ProviderKey	pub use byok_runtime::ProviderKey	all	-
 byok-device	byok_device::providers::ProviderModelCapability	use	ProviderModelCapability	pub use byok_wire::v9::common::ProviderModelCapability	all	-
+byok-device	byok_device::providers::ProviderPreset	use	ProviderPreset	pub use byok_runtime::ProviderPreset	all	-
 byok-device	byok_device::providers::ProviderProfileBinding	use	ProviderProfileBinding	pub use byok_wire::v9::common::ProviderProfileBinding	all	-
 byok-device	byok_device::providers::ProviderProfileRef	use	ProviderProfileRef	pub use byok_wire::v9::common::ProviderProfileRef	all	-
+byok-device	byok_device::providers::ProviderRoute	use	ProviderRoute	pub use byok_runtime::ProviderRoute	all	-
 byok-device	byok_device::providers::Providers	struct	Providers	pub struct byok_device::providers::Providers	all	-
 byok-device	byok_device::providers::Providers::elsewhere	method	elsewhere	pub fn byok_device::providers::Providers::elsewhere(&self, &byok_wire::v9::common::ProviderProfileRef) -> byok_device::providers::Result<alloc::collections::btree::set::BTreeSet<byok_device::providers::Place>>	all	-
 byok-device	byok_device::providers::Providers::list	method	list	pub fn byok_device::providers::Providers::list(&self) -> byok_device::providers::Result<alloc::vec::Vec<byok_device::providers::Result<byok_device::providers::Profile>>>	all	-
@@ -2237,6 +2274,37 @@ byok-device	byok_device::sealed::Why::SenderNotInScope	variant	SenderNotInScope	
 byok-device	byok_device::sealed::Why::SharedScope	variant	SharedScope	pub byok_device::sealed::Why::SharedScope	all	-
 byok-device	byok_device::sealed::Why::Unsupported	variant	Unsupported	pub byok_device::sealed::Why::Unsupported	all	-
 byok-device	byok_device::sealed::Why::is_passing	method	is_passing	pub fn byok_device::sealed::Why::is_passing(&self) -> bool	all	-
+byok-device	byok_device::skills	module	skills	pub mod byok_device::skills	all	-
+byok-device	byok_device::skills::PinnedSkill	struct	PinnedSkill	pub struct byok_device::skills::PinnedSkill	all	-
+byok-device	byok_device::skills::PinnedSkill::bytes	field	bytes	pub byok_device::skills::PinnedSkill::bytes: u64	all	-
+byok-device	byok_device::skills::PinnedSkill::description	field	description	pub byok_device::skills::PinnedSkill::description: alloc::string::String	all	-
+byok-device	byok_device::skills::PinnedSkill::digest	field	digest	pub byok_device::skills::PinnedSkill::digest: alloc::string::String	all	-
+byok-device	byok_device::skills::PinnedSkill::files	field	files	pub byok_device::skills::PinnedSkill::files: usize	all	-
+byok-device	byok_device::skills::PinnedSkill::id	field	id	pub byok_device::skills::PinnedSkill::id: byok_wire::v9::common::SkillId	all	-
+byok-device	byok_device::skills::PinnedSkill::name	field	name	pub byok_device::skills::PinnedSkill::name: alloc::string::String	all	-
+byok-device	byok_device::skills::SKILL_SELECTION_CAPABILITY	constant	SKILL_SELECTION_CAPABILITY	pub const byok_device::skills::SKILL_SELECTION_CAPABILITY: &str	all	-
+byok-device	byok_device::skills::SkillError	enum	SkillError	pub enum byok_device::skills::SkillError	all	-
+byok-device	byok_device::skills::SkillError::Changed	variant	Changed	pub byok_device::skills::SkillError::Changed(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::FileTooLarge	variant	FileTooLarge	pub byok_device::skills::SkillError::FileTooLarge(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::Frontmatter	variant	Frontmatter	pub byok_device::skills::SkillError::Frontmatter(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::Hardlink	variant	Hardlink	pub byok_device::skills::SkillError::Hardlink(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::InvalidId	variant	InvalidId	pub byok_device::skills::SkillError::InvalidId(alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::InvalidPath	variant	InvalidPath	pub byok_device::skills::SkillError::InvalidPath(alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::Io	variant	Io	pub byok_device::skills::SkillError::Io(alloc::string::String, core::io::error::Error)	all	-
+byok-device	byok_device::skills::SkillError::MissingEntry	variant	MissingEntry	pub byok_device::skills::SkillError::MissingEntry(alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::SkillTooLarge	variant	SkillTooLarge	pub byok_device::skills::SkillError::SkillTooLarge(alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::Symlink	variant	Symlink	pub byok_device::skills::SkillError::Symlink(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::TooManyFiles	variant	TooManyFiles	pub byok_device::skills::SkillError::TooManyFiles(alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::TooManySkills	variant	TooManySkills	pub byok_device::skills::SkillError::TooManySkills	all	-
+byok-device	byok_device::skills::SkillError::UnsafePath	variant	UnsafePath	pub byok_device::skills::SkillError::UnsafePath(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::SkillError::UnsupportedFileType	variant	UnsupportedFileType	pub byok_device::skills::SkillError::UnsupportedFileType(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::skills::Skills	struct	Skills	pub struct byok_device::skills::Skills(_)	all	-
+byok-device	byok_device::skills::Skills::contains	method	contains	pub fn byok_device::skills::Skills::contains(&self, &byok_wire::v9::common::SkillId) -> bool	all	-
+byok-device	byok_device::skills::Skills::from_root	method	from_root	pub fn byok_device::skills::Skills::from_root(&std::path::Path) -> core::result::Result<Self, byok_device::skills::SkillError>	all	-
+byok-device	byok_device::skills::Skills::list	method	list	pub fn byok_device::skills::Skills::list(&self) -> alloc::vec::Vec<byok_device::skills::PinnedSkill>	all	-
+byok-device	byok_device::skills::Skills::new	method	new	pub fn byok_device::skills::Skills::new() -> Self	all	-
+byok-device	byok_device::skills::Skills::pin	method	pin	pub fn byok_device::skills::Skills::pin(&self, byok_wire::v9::common::SkillId, &std::path::Path) -> core::result::Result<byok_device::skills::PinnedSkill, byok_device::skills::SkillError>	all	-
+byok-device	byok_device::skills::Skills::remove	method	remove	pub fn byok_device::skills::Skills::remove(&self, &byok_wire::v9::common::SkillId) -> bool	all	-
 byok-device	byok_device::tasks	module	tasks	pub mod byok_device::tasks	all	-
 byok-device	byok_device::tasks::Assignment	struct	Assignment	pub struct byok_device::tasks::Assignment	all	-
 byok-device	byok_device::tasks::Assignment::agent	field	agent	pub byok_device::tasks::Assignment::agent: byok_wire::v9::common::AgentRef	all	-
@@ -2251,6 +2319,7 @@ byok-device	byok_device::tasks::Assignment::plain	method	plain	pub fn byok_devic
 byok-device	byok_device::tasks::Assignment::read	method	read	pub fn byok_device::tasks::Assignment::read(&str) -> core::result::Result<Self, byok_device::executions::Declined>	all	-
 byok-device	byok_device::tasks::Assignment::result	field	result	pub byok_device::tasks::Assignment::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all	-
 byok-device	byok_device::tasks::Assignment::resume	field	resume	pub byok_device::tasks::Assignment::resume: core::option::Option<byok_runtime::SessionRef>	all	-
+byok-device	byok_device::tasks::Assignment::skills	field	skills	pub byok_device::tasks::Assignment::skills: alloc::vec::Vec<byok_wire::v9::common::SkillId>	all	-
 byok-device	byok_device::tasks::Assignment::target	field	target	pub byok_device::tasks::Assignment::target: byok_wire::v9::offer::ExecutionTarget	all	-
 byok-device	byok_device::tasks::Assignment::time_limit	field	time_limit	pub byok_device::tasks::Assignment::time_limit: core::option::Option<core::time::Duration>	all	-
 byok-device	byok_device::tasks::Assignment::toolsets	field	toolsets	pub byok_device::tasks::Assignment::toolsets: alloc::vec::Vec<byok_wire::v9::common::ToolsetId>	all	-
@@ -2268,15 +2337,28 @@ byok-device	byok_device::tasks::Tasks::new	method	new	pub fn byok_device::tasks:
 byok-device	byok_device::tasks::capabilities	function	capabilities	pub fn byok_device::tasks::capabilities(&byok_runtime::Descriptor, bool) -> byok_wire::v9::common::RuntimeCapabilities	all	-
 byok-device	byok_device::toolsets	module	toolsets	pub mod byok_device::toolsets	all	-
 byok-device	byok_device::toolsets::BadToolset	enum	BadToolset	pub enum byok_device::toolsets::BadToolset	all	-
+byok-device	byok_device::toolsets::BadToolset::Absolute	variant	Absolute	pub byok_device::toolsets::BadToolset::Absolute(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Audience	variant	Audience	pub byok_device::toolsets::BadToolset::Audience(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Id	variant	Id	pub byok_device::toolsets::BadToolset::Id(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Path	variant	Path	pub byok_device::toolsets::BadToolset::Path(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Server	variant	Server	pub byok_device::toolsets::BadToolset::Server(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::HostTools	struct	HostTools	pub struct byok_device::toolsets::HostTools	all	-
+byok-device	byok_device::toolsets::StdioTaskTools	struct	StdioTaskTools	pub struct byok_device::toolsets::StdioTaskTools	all	-
+byok-device	byok_device::toolsets::StdioTaskTools::close	method	close	pub async fn byok_device::toolsets::StdioTaskTools::close(&self)	all	-
+byok-device	byok_device::toolsets::StdioToolset	struct	StdioToolset	pub struct byok_device::toolsets::StdioToolset	all	-
+byok-device	byok_device::toolsets::StdioToolset::args	field	args	pub byok_device::toolsets::StdioToolset::args: alloc::vec::Vec<std::ffi::os_str::OsString>	all	-
+byok-device	byok_device::toolsets::StdioToolset::cwd	field	cwd	pub byok_device::toolsets::StdioToolset::cwd: core::option::Option<std::path::PathBuf>	all	-
+byok-device	byok_device::toolsets::StdioToolset::env	field	env	pub byok_device::toolsets::StdioToolset::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
+byok-device	byok_device::toolsets::StdioToolset::gate	field	gate	pub byok_device::toolsets::StdioToolset::gate: core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>	all	-
+byok-device	byok_device::toolsets::StdioToolset::id	field	id	pub byok_device::toolsets::StdioToolset::id: byok_wire::v9::common::ToolsetId	all	-
+byok-device	byok_device::toolsets::StdioToolset::program	field	program	pub byok_device::toolsets::StdioToolset::program: std::path::PathBuf	all	-
+byok-device	byok_device::toolsets::StdioToolset::server	field	server	pub byok_device::toolsets::StdioToolset::server: alloc::string::String	all	-
 byok-device	byok_device::toolsets::TASK_CONTEXT_CAPABILITY	constant	TASK_CONTEXT_CAPABILITY	pub const byok_device::toolsets::TASK_CONTEXT_CAPABILITY: &str	all	-
 byok-device	byok_device::toolsets::TaskRight	struct	TaskRight	pub struct byok_device::toolsets::TaskRight	all	-
 byok-device	byok_device::toolsets::TaskTools	struct	TaskTools	pub struct byok_device::toolsets::TaskTools	all	-
+byok-device	byok_device::toolsets::TaskTools::close	method	close	pub async fn byok_device::toolsets::TaskTools::close(&self)	all	-
 byok-device	byok_device::toolsets::TaskTools::right	field	right	pub byok_device::toolsets::TaskTools::right: byok_device::toolsets::TaskRight	all	-
+byok-device	byok_device::toolsets::TaskTools::stdio	field	stdio	pub byok_device::toolsets::TaskTools::stdio: alloc::vec::Vec<alloc::sync::Arc<byok_device::toolsets::StdioTaskTools>>	all	-
 byok-device	byok_device::toolsets::TaskTools::tools	field	tools	pub byok_device::toolsets::TaskTools::tools: alloc::vec::Vec<alloc::sync::Arc<byok_device::toolsets::HostTools>>	all	-
 byok-device	byok_device::toolsets::Toolset	struct	Toolset	pub struct byok_device::toolsets::Toolset	all	-
 byok-device	byok_device::toolsets::Toolset::audience	field	audience	pub byok_device::toolsets::Toolset::audience: alloc::string::String	all	-
@@ -2286,9 +2368,13 @@ byok-device	byok_device::toolsets::Toolset::path	field	path	pub byok_device::too
 byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> &byok_wire::v9::common::ConfiguredToolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::new	method	new	pub fn byok_device::toolsets::Toolsets::new(byok_device::assertions::Assertions, alloc::vec::Vec<byok_device::toolsets::Toolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::stdio	method	stdio	pub fn byok_device::toolsets::Toolsets::stdio(&byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::with_stdio	method	with_stdio	pub fn byok_device::toolsets::Toolsets::with_stdio(self, &byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::worker	module	worker	pub mod byok_device::worker	all	-
 byok-device	byok_device::worker::WorkerRuntime	struct	WorkerRuntime	pub struct byok_device::worker::WorkerRuntime	all	-
 byok-device	byok_device::worker::Workers	struct	Workers	pub struct byok_device::worker::Workers	all	-
+byok-device	byok_device::worker::Workers::list_models	method	list_models	pub async fn byok_device::worker::Workers::list_models(&self, std::path::PathBuf, std::path::PathBuf, byok_runtime::Provider, core::option::Option<byok_runtime::ProviderKey>, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_runtime::DiscoveredModel>, byok_runtime::OpenError>	all	-
+byok-device	byok_device::worker::Workers::list_providers	method	list_providers	pub async fn byok_device::worker::Workers::list_providers(&self, std::path::PathBuf, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_runtime::ProviderPreset>, byok_runtime::OpenError>	all	-
 byok-device	byok_device::worker::Workers::open	method	open	pub fn byok_device::worker::Workers::open(std::path::PathBuf, &std::path::Path) -> core::io::error::Result<Self>	all	-
 byok-device	byok_device::worker::Workers::runtimes	method	runtimes	pub async fn byok_device::worker::Workers::runtimes(&self, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_device::worker::WorkerRuntime>, byok_runtime::OpenError>	all	-
 byok-device	byok_device::workspaces	module	workspaces	pub mod byok_device::workspaces	all	-
@@ -3118,10 +3204,21 @@ byok-runtime	byok_runtime::Descriptor::provider	field	provider	pub byok_runtime:
 byok-runtime	byok_runtime::Descriptor::provider_key	field	provider_key	pub byok_runtime::Descriptor::provider_key: bool	all	-
 byok-runtime	byok_runtime::Descriptor::read_only	field	read_only	pub byok_runtime::Descriptor::read_only: bool	all	-
 byok-runtime	byok_runtime::Descriptor::resume	field	resume	pub byok_runtime::Descriptor::resume: bool	all	-
+byok-runtime	byok_runtime::Descriptor::skills	field	skills	pub byok_runtime::Descriptor::skills: bool	all	-
 byok-runtime	byok_runtime::Descriptor::steer	field	steer	pub byok_runtime::Descriptor::steer: bool	all	-
 byok-runtime	byok_runtime::Descriptor::subscription	field	subscription	pub byok_runtime::Descriptor::subscription: bool	all	-
 byok-runtime	byok_runtime::Descriptor::tool_gate	field	tool_gate	pub byok_runtime::Descriptor::tool_gate: bool	all	-
 byok-runtime	byok_runtime::Descriptor::usage_per_request	field	usage_per_request	pub byok_runtime::Descriptor::usage_per_request: bool	all	-
+byok-runtime	byok_runtime::DiscoveredModel	struct	DiscoveredModel	pub struct byok_runtime::DiscoveredModel	all	-
+byok-runtime	byok_runtime::DiscoveredModel::context_window	field	context_window	pub byok_runtime::DiscoveredModel::context_window: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::id	field	id	pub byok_runtime::DiscoveredModel::id: alloc::string::String	all	-
+byok-runtime	byok_runtime::DiscoveredModel::input_modalities	field	input_modalities	pub byok_runtime::DiscoveredModel::input_modalities: core::option::Option<alloc::vec::Vec<alloc::string::String>>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::max_tokens	field	max_tokens	pub byok_runtime::DiscoveredModel::max_tokens: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::name	field	name	pub byok_runtime::DiscoveredModel::name: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::native_apis	field	native_apis	pub byok_runtime::DiscoveredModel::native_apis: alloc::vec::Vec<byok_runtime::Protocol>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::recommended	field	recommended	pub byok_runtime::DiscoveredModel::recommended: core::option::Option<byok_runtime::Protocol>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::supports_reasoning	field	supports_reasoning	pub byok_runtime::DiscoveredModel::supports_reasoning: core::option::Option<bool>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::supports_tools	field	supports_tools	pub byok_runtime::DiscoveredModel::supports_tools: core::option::Option<bool>	all	-
 byok-runtime	byok_runtime::Event	enum	Event	pub enum byok_runtime::Event	all	-
 byok-runtime	byok_runtime::Event::Text	variant	Text	pub byok_runtime::Event::Text	all	-
 byok-runtime	byok_runtime::Event::Text::delta	field	delta	pub byok_runtime::Event::Text::delta: alloc::string::String	all	-
@@ -3178,9 +3275,11 @@ byok-runtime	byok_runtime::Launch::provider_key	field	provider_key	pub byok_runt
 byok-runtime	byok_runtime::Launch::read_only	field	read_only	pub byok_runtime::Launch::read_only: bool	all	-
 byok-runtime	byok_runtime::Launch::resume	field	resume	pub byok_runtime::Launch::resume: core::option::Option<byok_runtime::SessionRef>	all	-
 byok-runtime	byok_runtime::Launch::scratch	field	scratch	pub byok_runtime::Launch::scratch: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::Launch::skills	field	skills	pub byok_runtime::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::Launch::state	field	state	pub byok_runtime::Launch::state: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::Launch::subscription	field	subscription	pub byok_runtime::Launch::subscription: bool	all	-
 byok-runtime	byok_runtime::Launch::tool_gate	field	tool_gate	pub byok_runtime::Launch::tool_gate: core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>	all	-
+byok-runtime	byok_runtime::Launch::without_asking	field	without_asking	pub byok_runtime::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::MAX_TOOL_TEXT	constant	MAX_TOOL_TEXT	pub const byok_runtime::MAX_TOOL_TEXT: usize	all	-
 byok-runtime	byok_runtime::McpServer	struct	McpServer	pub struct byok_runtime::McpServer	all	-
 byok-runtime	byok_runtime::McpServer::name	field	name	pub byok_runtime::McpServer::name: alloc::string::String	all	-
@@ -3198,16 +3297,37 @@ byok-runtime	byok_runtime::Protocol::GoogleGenerativeAi	variant	GoogleGenerative
 byok-runtime	byok_runtime::Protocol::OpenAiChat	variant	OpenAiChat	pub byok_runtime::Protocol::OpenAiChat	all	-
 byok-runtime	byok_runtime::Protocol::OpenAiResponses	variant	OpenAiResponses	pub byok_runtime::Protocol::OpenAiResponses	all	-
 byok-runtime	byok_runtime::Provider	struct	Provider	pub struct byok_runtime::Provider	all	-
+byok-runtime	byok_runtime::Provider::allow_lan_http	field	allow_lan_http	pub byok_runtime::Provider::allow_lan_http: bool	all	-
 byok-runtime	byok_runtime::Provider::base_url	field	base_url	pub byok_runtime::Provider::base_url: alloc::string::String	all	-
+byok-runtime	byok_runtime::Provider::ca_cert_path	field	ca_cert_path	pub byok_runtime::Provider::ca_cert_path: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Provider::cache_retention	field	cache_retention	pub byok_runtime::Provider::cache_retention: core::option::Option<byok_runtime::CacheRetention>	all	-
+byok-runtime	byok_runtime::Provider::check_ca_cert	method	check_ca_cert	pub fn byok_runtime::Provider::check_ca_cert(&self) -> core::result::Result<(), &'static str>	all	-
+byok-runtime	byok_runtime::Provider::check_headers	method	check_headers	pub fn byok_runtime::Provider::check_headers(&self, core::option::Option<&byok_runtime::ProviderKey>) -> core::result::Result<(), &'static str>	all	-
 byok-runtime	byok_runtime::Provider::context_tokens	field	context_tokens	pub byok_runtime::Provider::context_tokens: u64	all	-
+byok-runtime	byok_runtime::Provider::headers	field	headers	pub byok_runtime::Provider::headers: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>	all	-
+byok-runtime	byok_runtime::Provider::is_lan_host	method	is_lan_host	pub fn byok_runtime::Provider::is_lan_host(&str) -> bool	all	-
 byok-runtime	byok_runtime::Provider::model	field	model	pub byok_runtime::Provider::model: alloc::string::String	all	-
 byok-runtime	byok_runtime::Provider::output_tokens	field	output_tokens	pub byok_runtime::Provider::output_tokens: u64	all	-
+byok-runtime	byok_runtime::Provider::plan	field	plan	pub byok_runtime::Provider::plan: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Provider::protocol	field	protocol	pub byok_runtime::Provider::protocol: byok_runtime::Protocol	all	-
 byok-runtime	byok_runtime::Provider::vendor	field	vendor	pub byok_runtime::Provider::vendor: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::ProviderAccess	enum	ProviderAccess	pub enum byok_runtime::ProviderAccess	all	-
+byok-runtime	byok_runtime::ProviderAccess::Api	variant	Api	pub byok_runtime::ProviderAccess::Api	all	-
+byok-runtime	byok_runtime::ProviderAccess::Gateway	variant	Gateway	pub byok_runtime::ProviderAccess::Gateway	all	-
+byok-runtime	byok_runtime::ProviderAccess::Local	variant	Local	pub byok_runtime::ProviderAccess::Local	all	-
 byok-runtime	byok_runtime::ProviderKey	struct	ProviderKey	pub struct byok_runtime::ProviderKey(_)	all	-
 byok-runtime	byok_runtime::ProviderKey::expose	method	expose	pub fn byok_runtime::ProviderKey::expose(&self) -> &str	all	-
 byok-runtime	byok_runtime::ProviderKey::new	method	new	pub fn byok_runtime::ProviderKey::new(alloc::string::String) -> Self	all	-
+byok-runtime	byok_runtime::ProviderPreset	struct	ProviderPreset	pub struct byok_runtime::ProviderPreset	all	-
+byok-runtime	byok_runtime::ProviderPreset::access	field	access	pub byok_runtime::ProviderPreset::access: byok_runtime::ProviderAccess	all	-
+byok-runtime	byok_runtime::ProviderPreset::name	field	name	pub byok_runtime::ProviderPreset::name: alloc::string::String	all	-
+byok-runtime	byok_runtime::ProviderPreset::plan	field	plan	pub byok_runtime::ProviderPreset::plan: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::ProviderPreset::provider	field	provider	pub byok_runtime::ProviderPreset::provider: alloc::string::String	all	-
+byok-runtime	byok_runtime::ProviderPreset::routes	field	routes	pub byok_runtime::ProviderPreset::routes: alloc::vec::Vec<byok_runtime::ProviderRoute>	all	-
+byok-runtime	byok_runtime::ProviderRoute	struct	ProviderRoute	pub struct byok_runtime::ProviderRoute	all	-
+byok-runtime	byok_runtime::ProviderRoute::base_url	field	base_url	pub byok_runtime::ProviderRoute::base_url: alloc::string::String	all	-
+byok-runtime	byok_runtime::ProviderRoute::native_search	field	native_search	pub byok_runtime::ProviderRoute::native_search: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::ProviderRoute::protocol	field	protocol	pub byok_runtime::ProviderRoute::protocol: byok_runtime::Protocol	all	-
 byok-runtime	byok_runtime::Runtime	trait	Runtime	pub trait byok_runtime::Runtime: core::marker::Send + core::marker::Sync	all	-
 byok-runtime	byok_runtime::Runtime::descriptor	method	descriptor	pub fn byok_runtime::Runtime::descriptor(&self) -> &byok_runtime::Descriptor	all	-
 byok-runtime	byok_runtime::Runtime::probe	method	probe	pub fn byok_runtime::Runtime::probe<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Found, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
@@ -3217,6 +3337,10 @@ byok-runtime	byok_runtime::Session	struct	Session	pub struct byok_runtime::Sessi
 byok-runtime	byok_runtime::Session::control	field	control	pub byok_runtime::Session::control: alloc::sync::Arc<dyn byok_runtime::Control>	all	-
 byok-runtime	byok_runtime::Session::events	field	events	pub byok_runtime::Session::events: tokio::sync::mpsc::bounded::Receiver<byok_runtime::Event>	all	-
 byok-runtime	byok_runtime::SessionRef	struct	SessionRef	pub struct byok_runtime::SessionRef(pub alloc::string::String)	all	-
+byok-runtime	byok_runtime::Skill	struct	Skill	pub struct byok_runtime::Skill	all	-
+byok-runtime	byok_runtime::Skill::dir	field	dir	pub byok_runtime::Skill::dir: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::Skill::id	field	id	pub byok_runtime::Skill::id: alloc::string::String	all	-
+byok-runtime	byok_runtime::Skill::name	field	name	pub byok_runtime::Skill::name: alloc::string::String	all	-
 byok-runtime	byok_runtime::StillRunning	struct	StillRunning	pub struct byok_runtime::StillRunning(pub alloc::string::String)	all	-
 byok-runtime	byok_runtime::ToolCall	struct	ToolCall	pub struct byok_runtime::ToolCall	all	-
 byok-runtime	byok_runtime::ToolCall::arguments	field	arguments	pub byok_runtime::ToolCall::arguments: alloc::string::String	all	-
@@ -3281,9 +3405,11 @@ byok-runtime	byok_runtime::pipe::Launch::records	field	records	pub byok_runtime:
 byok-runtime	byok_runtime::pipe::Launch::resume	field	resume	pub byok_runtime::pipe::Launch::resume: core::option::Option<byok_runtime::SessionRef>	all	-
 byok-runtime	byok_runtime::pipe::Launch::runtime	field	runtime	pub byok_runtime::pipe::Launch::runtime: byok_kernel::ids::Executor	all	-
 byok-runtime	byok_runtime::pipe::Launch::scratch	field	scratch	pub byok_runtime::pipe::Launch::scratch: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::Launch::skills	field	skills	pub byok_runtime::pipe::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::pipe::Launch::state	field	state	pub byok_runtime::pipe::Launch::state: std::ffi::os_str::OsString	all	-
 byok-runtime	byok_runtime::pipe::Launch::subscription	field	subscription	pub byok_runtime::pipe::Launch::subscription: bool	all	-
 byok-runtime	byok_runtime::pipe::Launch::tool_gate	field	tool_gate	pub byok_runtime::pipe::Launch::tool_gate: bool	all	-
+byok-runtime	byok_runtime::pipe::Launch::without_asking	field	without_asking	pub byok_runtime::pipe::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::pipe::MAX_FRAME	constant	MAX_FRAME	pub const byok_runtime::pipe::MAX_FRAME: usize	all	-
 byok-runtime	byok_runtime::pipe::PipeError	enum	PipeError	pub enum byok_runtime::pipe::PipeError	all	-
 byok-runtime	byok_runtime::pipe::PipeError::Broken	variant	Broken	pub byok_runtime::pipe::PipeError::Broken(core::io::error::Error)	all	-
@@ -3300,7 +3426,9 @@ byok-runtime	byok_runtime::pipe::ToDevice::Ask::id	field	id	pub byok_runtime::pi
 byok-runtime	byok_runtime::pipe::ToDevice::Event	variant	Event	pub byok_runtime::pipe::ToDevice::Event(byok_runtime::Event)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Failed	variant	Failed	pub byok_runtime::pipe::ToDevice::Failed(alloc::string::String)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Found	variant	Found	pub byok_runtime::pipe::ToDevice::Found(byok_runtime::Found)	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::Models	variant	Models	pub byok_runtime::pipe::ToDevice::Models(alloc::vec::Vec<byok_runtime::DiscoveredModel>)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Opened	variant	Opened	pub byok_runtime::pipe::ToDevice::Opened(byok_runtime::SessionRef)	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::Providers	variant	Providers	pub byok_runtime::pipe::ToDevice::Providers(alloc::vec::Vec<byok_runtime::ProviderPreset>)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Refused	variant	Refused	pub byok_runtime::pipe::ToDevice::Refused(byok_runtime::OpenError)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Reply	variant	Reply	pub byok_runtime::pipe::ToDevice::Reply	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Reply::id	field	id	pub byok_runtime::pipe::ToDevice::Reply::id: u64	all	-
@@ -3313,6 +3441,15 @@ byok-runtime	byok_runtime::pipe::ToWorker::Call::id	field	id	pub byok_runtime::p
 byok-runtime	byok_runtime::pipe::ToWorker::Close	variant	Close	pub byok_runtime::pipe::ToWorker::Close	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Key	variant	Key	pub byok_runtime::pipe::ToWorker::Key(byok_runtime::ProviderKey)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Launch	variant	Launch	pub byok_runtime::pipe::ToWorker::Launch(alloc::boxed::Box<byok_runtime::pipe::Launch>)	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels	variant	ListModels	pub byok_runtime::pipe::ToWorker::ListModels	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels::executable	field	executable	pub byok_runtime::pipe::ToWorker::ListModels::executable: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels::provider	field	provider	pub byok_runtime::pipe::ToWorker::ListModels::provider: alloc::boxed::Box<byok_runtime::Provider>	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels::provider_key	field	provider_key	pub byok_runtime::pipe::ToWorker::ListModels::provider_key: bool	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels::records	field	records	pub byok_runtime::pipe::ToWorker::ListModels::records: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListModels::scratch	field	scratch	pub byok_runtime::pipe::ToWorker::ListModels::scratch: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListProviders	variant	ListProviders	pub byok_runtime::pipe::ToWorker::ListProviders	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListProviders::executable	field	executable	pub byok_runtime::pipe::ToWorker::ListProviders::executable: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::ListProviders::records	field	records	pub byok_runtime::pipe::ToWorker::ListProviders::records: std::ffi::os_str::OsString	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Probe	variant	Probe	pub byok_runtime::pipe::ToWorker::Probe(alloc::boxed::Box<byok_runtime::pipe::Launch>)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Room	variant	Room	pub byok_runtime::pipe::ToWorker::Room	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Verdict	variant	Verdict	pub byok_runtime::pipe::ToWorker::Verdict	all	-
@@ -4778,6 +4915,7 @@ byok-wire	byok_wire::v9::event::ContextSource::Estimate	variant	Estimate	pub byo
 byok-wire	byok_wire::v9::event::ContextSource::Provider	variant	Provider	pub byok_wire::v9::event::ContextSource::Provider	all	-
 byok-wire	byok_wire::v9::event::ContextSource::as_str	method	as_str	pub fn byok_wire::v9::event::ContextSource::as_str(self) -> &'static str	all	-
 byok-wire	byok_wire::v9::event::ContextSource::new	method	new	pub fn byok_wire::v9::event::ContextSource::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::event::HARNESS_TODO_TOOLS	constant	HARNESS_TODO_TOOLS	pub const byok_wire::v9::event::HARNESS_TODO_TOOLS: [&str; 3]	all	-
 byok-wire	byok_wire::v9::event::McpTool	struct	McpTool	pub struct byok_wire::v9::event::McpTool	all	-
 byok-wire	byok_wire::v9::event::McpTool::server	field	server	pub byok_wire::v9::event::McpTool::server: byok_wire::v9::common::NonEmpty	all	-
 byok-wire	byok_wire::v9::event::McpTool::tool	field	tool	pub byok_wire::v9::event::McpTool::tool: byok_wire::v9::common::NonEmpty	all	-
@@ -4804,10 +4942,15 @@ byok-wire	byok_wire::v9::event::SpilledField::Input	variant	Input	pub byok_wire:
 byok-wire	byok_wire::v9::event::SpilledField::Output	variant	Output	pub byok_wire::v9::event::SpilledField::Output	all	-
 byok-wire	byok_wire::v9::event::SpilledField::as_str	method	as_str	pub fn byok_wire::v9::event::SpilledField::as_str(self) -> &'static str	all	-
 byok-wire	byok_wire::v9::event::SpilledField::new	method	new	pub fn byok_wire::v9::event::SpilledField::new(&str) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::event::TodoProgress	struct	TodoProgress	pub struct byok_wire::v9::event::TodoProgress	all	-
+byok-wire	byok_wire::v9::event::TodoProgress::done	field	done	pub byok_wire::v9::event::TodoProgress::done: usize	all	-
+byok-wire	byok_wire::v9::event::TodoProgress::total	field	total	pub byok_wire::v9::event::TodoProgress::total: usize	all	-
 byok-wire	byok_wire::v9::event::ToolValue	type_alias	ToolValue	pub type byok_wire::v9::event::ToolValue = byok_wire::v9::FreeJson<3>	all	-
 byok-wire	byok_wire::v9::event::UnstoredReason	struct	UnstoredReason	pub struct byok_wire::v9::event::UnstoredReason(_)	all	-
 byok-wire	byok_wire::v9::event::UnstoredReason::as_str	method	as_str	pub fn byok_wire::v9::event::UnstoredReason::as_str(&self) -> &str	all	-
 byok-wire	byok_wire::v9::event::UnstoredReason::new	method	new	pub fn byok_wire::v9::event::UnstoredReason::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::event::received_todo_progress	function	received_todo_progress	pub fn byok_wire::v9::event::received_todo_progress<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a byok_wire::v9::event::ReceivedEvent>) -> core::option::Option<byok_wire::v9::event::TodoProgress>	all	-
+byok-wire	byok_wire::v9::event::todo_progress	function	todo_progress	pub fn byok_wire::v9::event::todo_progress<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a byok_wire::v9::event::AgentEvent>) -> core::option::Option<byok_wire::v9::event::TodoProgress>	all	-
 byok-wire	byok_wire::v9::http	module	http	pub mod byok_wire::v9::http	all	-
 byok-wire	byok_wire::v9::http::ActivityIngress	struct	ActivityIngress	pub struct byok_wire::v9::http::ActivityIngress	all	-
 byok-wire	byok_wire::v9::http::ActivityIngress::activity_max_bytes	field	activity_max_bytes	pub byok_wire::v9::http::ActivityIngress::activity_max_bytes: byok_wire::v9::Int<2, { _ }>	all	-
@@ -5749,3 +5892,4 @@ byok-worker	byok_worker::tools::Tools::call	method	call	pub async fn byok_worker
 byok-worker	byok_worker::tools::Tools::close	method	close	pub async fn byok_worker::tools::Tools::close(&self, core::time::Duration) -> core::result::Result<(), byok_runtime::StillRunning>	all	-
 byok-worker	byok_worker::tools::Tools::open	method	open	pub fn byok_worker::tools::Tools::open(&byok_runtime::Launch, alloc::sync::Arc<byok_platform::process_tree::ProcessTrees>) -> core::io::error::Result<Self>	all	-
 byok-worker	byok_worker::tools::definitions	function	definitions	pub fn byok_worker::tools::definitions() -> &'static [byok_worker::tools::Definition]	all	-
+byok-worker	byok_worker::unpinned_pi_driver	function	unpinned_pi_driver	pub fn byok_worker::unpinned_pi_driver() -> byok_worker::Driver	all	testing
