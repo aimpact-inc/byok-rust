@@ -24,6 +24,7 @@ mod files;
 mod image;
 mod read;
 mod text;
+mod web_fetch;
 mod write;
 
 use byok_platform::process_tree::ProcessTrees;
@@ -77,6 +78,7 @@ pub fn definitions() -> &'static [Definition] {
         for tool in &mut definitions {
             tool.reads_only = tool.name == "read";
         }
+        definitions.push(web_fetch::definition());
         definitions
     });
     &DEFINITIONS
@@ -142,16 +144,43 @@ fn parse<T: DeserializeOwned + Call + 'static>(arguments: Value) -> Result<Box<d
     Ok(Box::new(call))
 }
 
-fn call(name: &str, arguments: Value) -> Result<Box<dyn Call>, String> {
+enum Prepared {
+    Blocking(Box<dyn Call>),
+    WebFetch(web_fetch::WebFetch),
+}
+
+impl Prepared {
+    fn limit(&self) -> Option<Duration> {
+        match self {
+            Self::Blocking(call) => call.limit(),
+            Self::WebFetch(_) => Some(web_fetch::LIMIT),
+        }
+    }
+
+    fn stopped(&self, why: Why) -> String {
+        match self {
+            Self::Blocking(call) => call.stopped(why),
+            Self::WebFetch(_) => web_fetch::stopped(why),
+        }
+    }
+}
+
+fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
     let not_found = || format!("Tool {name} not found");
     let tool = definitions().iter().find(|tool| tool.name == name);
     let schema = &tool.ok_or_else(not_found)?.input_schema;
     let arguments = arguments::checked(name, schema, arguments)?;
     match name {
-        "read" => parse::<read::Read>(arguments),
-        "bash" => parse::<bash::Bash>(arguments),
-        "edit" => parse::<edit::Edit>(arguments),
-        "write" => parse::<write::Write>(arguments),
+        "read" => parse::<read::Read>(arguments).map(Prepared::Blocking),
+        "bash" => parse::<bash::Bash>(arguments).map(Prepared::Blocking),
+        "edit" => parse::<edit::Edit>(arguments).map(Prepared::Blocking),
+        "write" => parse::<write::Write>(arguments).map(Prepared::Blocking),
+        "web_fetch" => {
+            let fetch: web_fetch::WebFetch =
+                serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+            fetch.check()?;
+            Ok(Prepared::WebFetch(fetch))
+        }
         _ => Err(not_found()),
     }
 }
@@ -251,8 +280,8 @@ impl Tools {
         arguments: Value,
         cancelled: impl Future<Output = ()>,
     ) -> Answer {
-        let call = match call(name, arguments) {
-            Ok(call) => call,
+        let prepared = match prepare(name, arguments) {
+            Ok(prepared) => prepared,
             Err(error) => return Err(error).into(),
         };
         let mut cancelled = pin!(cancelled);
@@ -262,16 +291,10 @@ impl Tools {
             () = std::future::ready(()) => false,
         };
         let Some(running) = self.begin().filter(|_| !is_cancelled) else {
-            return Err(call.stopped(Why::Cancelled)).into();
+            return Err(prepared.stopped(Why::Cancelled)).into();
         };
 
-        let limit = call.limit();
-        let stop = StopOnDrop(Arc::default());
-        let (seen, session) = (stop.0.clone(), self.0.clone());
-        let mut work = spawn_blocking(move || {
-            let _running = running;
-            call.run(&session, &seen)
-        });
+        let limit = prepared.limit();
         let mut calls = self.0.calls.subscribe();
         let closing = async move {
             let _ = calls.wait_for(|calls| calls.closed).await;
@@ -282,19 +305,38 @@ impl Tools {
                 None => pending().await,
             }
         };
-        let why = tokio::select! {
-            result = &mut work => return finished(result),
-            () = &mut cancelled => Why::Cancelled,
-            () = closing => Why::Cancelled,
-            () = out_of_time => Why::OutOfTime,
-        };
-        stop.0.now(why);
-        match timeout(STOP_WITHIN, work).await {
-            Ok(result) => finished(result),
-            Err(_) => Err(format!(
-                "{why}, but the call has not come to an end. What it does can still take effect."
-            ))
-            .into(),
+        match prepared {
+            Prepared::WebFetch(fetch) => {
+                let _running = running;
+                tokio::select! {
+                    result = fetch.run() => result.into(),
+                    () = &mut cancelled => Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = closing => Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = out_of_time => Err(web_fetch::stopped(Why::OutOfTime)).into(),
+                }
+            }
+            Prepared::Blocking(call) => {
+                let stop = StopOnDrop(Arc::default());
+                let (seen, session) = (stop.0.clone(), self.0.clone());
+                let mut work = spawn_blocking(move || {
+                    let _running = running;
+                    call.run(&session, &seen)
+                });
+                let why = tokio::select! {
+                    result = &mut work => return finished(result),
+                    () = &mut cancelled => Why::Cancelled,
+                    () = closing => Why::Cancelled,
+                    () = out_of_time => Why::OutOfTime,
+                };
+                stop.0.now(why);
+                match timeout(STOP_WITHIN, work).await {
+                    Ok(result) => finished(result),
+                    Err(_) => Err(format!(
+                        "{why}, but the call has not come to an end. What it does can still take effect."
+                    ))
+                    .into(),
+                }
+            }
         }
     }
 
