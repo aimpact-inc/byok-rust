@@ -4,10 +4,21 @@
 //! request that cost more than the caller believed would be the only sign.
 
 use byok_runtime::Protocol::{AnthropicMessages, GoogleGenerativeAi, OpenAiChat, OpenAiResponses};
-use byok_runtime::{CacheRetention, OpenError, Protocol, Provider, ProviderKey};
+use byok_runtime::{
+    CacheRetention, MagpieSearch, OpenError, Protocol, Provider, ProviderKey, SearchFallback,
+    SearchKeys, SearchRoute, SearchToolBackend, SearchToolTarget, SearcherModel, WebSearch,
+};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::net::IpAddr;
+
+const MAX_SEARCH_CREDENTIAL_SLOTS: usize = 32;
+const MAX_KEYS_PER_SEARCH_SLOT: usize = 16;
+const MAX_POOL_PROVIDERS: usize = 16;
+const MAX_TOOL_RESULTS: u32 = 20;
+const MIN_SEARCHER_TOKENS: u64 = 64;
+const MAX_SEARCHER_TOKENS: u64 = 8192;
+const DEFAULT_MAGPIE_ORIGIN: &str = "http://127.0.0.1:3425";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
@@ -386,6 +397,425 @@ fn is_loopback(url: &Url) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
         || address.is_ok_and(|address| address.to_canonical().is_loopback())
+}
+
+fn native_search(vendor: &str, plan: Option<&str>, protocol: Protocol) -> Option<&'static str> {
+    match (vendor, plan, protocol) {
+        ("openai", None, OpenAiResponses) => Some("openai"),
+        ("anthropic", None, AnthropicMessages) => Some("anthropic"),
+        ("google", None, GoogleGenerativeAi) => Some("google"),
+        ("azure-openai", None, OpenAiResponses) => Some("azure-openai"),
+        ("xai", None, OpenAiResponses) => Some("xai"),
+        ("deepseek", None, OpenAiChat | AnthropicMessages | OpenAiResponses) => Some("deepseek"),
+        ("zai" | "zhipu", None | Some("coding"), OpenAiChat) => Some("zai"),
+        ("moonshot" | "moonshot-cn", None, OpenAiResponses) => Some("moonshot"),
+        ("minimax" | "minimax-cn", None, AnthropicMessages | OpenAiResponses) => Some("minimax"),
+        ("qwen" | "qwen-cn", None, OpenAiChat | OpenAiResponses) => Some("qwen"),
+        ("volcengine", None, OpenAiResponses) => Some("volcengine"),
+        ("qianfan", None, OpenAiChat) => Some("qianfan"),
+        ("tokenhub", None, OpenAiResponses | OpenAiChat) => Some("tokenhub"),
+        ("openrouter", None, OpenAiChat) => Some("openrouter"),
+        ("perplexity", None, OpenAiResponses) => Some("perplexity"),
+        _ => None,
+    }
+}
+
+fn native_supports_hard_cap(native_vendor: &str, protocol: Protocol, read_pages: bool) -> bool {
+    matches!(
+        (native_vendor, protocol),
+        ("openai", OpenAiResponses) | ("anthropic", AnthropicMessages)
+    ) || (native_vendor == "deepseek" && protocol == AnthropicMessages && !read_pages)
+}
+
+fn validate_search_url(raw: &str, local: bool, allow_lan_http: bool) -> Result<Url, OpenError> {
+    let url = Url::parse(raw)
+        .map_err(|error| OpenError::Failed(format!("invalid search endpoint: {error}")))?;
+    let is_lan = url.host_str().is_some_and(Provider::is_lan_host);
+    let http_allowed =
+        url.scheme() == "http" && (is_loopback(&url) || (local && allow_lan_http && is_lan));
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || http_allowed)
+    {
+        return Err(OpenError::Failed(
+            "search endpoints require HTTPS except loopback HTTP (or LAN HTTP with allow_lan_http); credentials, query, and fragments are forbidden".into(),
+        ));
+    }
+    Ok(url)
+}
+
+fn project_tool_target(
+    target: &SearchToolTarget,
+    local: bool,
+    allow_lan_http: bool,
+) -> Result<Value, OpenError> {
+    if let Some(slot) = target.credential.as_deref()
+        && !WebSearch::valid_slot(slot)
+    {
+        return Err(OpenError::Failed(
+            "invalid search credential slot name".into(),
+        ));
+    }
+    let resolved = target
+        .endpoint
+        .as_deref()
+        .or_else(|| target.provider.default_endpoint())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            OpenError::Failed(format!(
+                "search provider `{}` requires an explicit endpoint",
+                target.provider.as_str()
+            ))
+        })?;
+    validate_search_url(resolved, local, allow_lan_http)?;
+    let mut obj = json!({ "provider": target.provider });
+    if let Some(endpoint) = &target.endpoint {
+        obj["endpoint"] = json!(endpoint);
+    }
+    if let Some(credential) = &target.credential {
+        obj["credential"] = json!(credential);
+    }
+    Ok(obj)
+}
+
+fn project_tool_backend(
+    backend: &SearchToolBackend,
+    local: bool,
+    allow_lan_http: bool,
+) -> Result<Value, OpenError> {
+    let check_count = |count: Option<u32>| {
+        if count.is_some_and(|n| !(1..=MAX_TOOL_RESULTS).contains(&n)) {
+            return Err(OpenError::Failed(
+                "tool search count must be between 1 and 20".into(),
+            ));
+        }
+        Ok(())
+    };
+    match backend {
+        SearchToolBackend::Single { target, count } => {
+            check_count(*count)?;
+            let mut obj = project_tool_target(target, local, allow_lan_http)?;
+            if let Some(count) = count {
+                obj["count"] = json!(count);
+            }
+            Ok(obj)
+        }
+        SearchToolBackend::Pool {
+            strategy,
+            providers,
+            count,
+        } => {
+            check_count(*count)?;
+            if providers.is_empty() || providers.len() > MAX_POOL_PROVIDERS {
+                return Err(OpenError::Failed(
+                    "search providers pool must contain 1 to 16 entries".into(),
+                ));
+            }
+            let entries: Vec<Value> = providers
+                .iter()
+                .map(|target| project_tool_target(target, local, allow_lan_http))
+                .collect::<Result<_, _>>()?;
+            let mut obj = json!({ "providers": entries });
+            if let Some(strategy) = strategy {
+                obj["strategy"] = json!(strategy);
+            }
+            if let Some(count) = count {
+                obj["count"] = json!(count);
+            }
+            Ok(obj)
+        }
+    }
+}
+
+fn project_searcher(
+    searcher: &SearcherModel,
+    allow_lan_http: bool,
+) -> Result<(Value, bool), OpenError> {
+    if searcher.model.trim().is_empty() {
+        return Err(OpenError::Failed(
+            "searcher requires a non-empty model".into(),
+        ));
+    }
+    if let Some(slot) = searcher.credential.as_deref()
+        && !WebSearch::valid_slot(slot)
+    {
+        return Err(OpenError::Failed(
+            "invalid searcher credential slot name".into(),
+        ));
+    }
+    if searcher.max_calls == Some(0) {
+        return Err(OpenError::Failed(
+            "searcher maxCalls must be positive".into(),
+        ));
+    }
+    if searcher
+        .max_tokens
+        .is_some_and(|n| !(MIN_SEARCHER_TOKENS..=MAX_SEARCHER_TOKENS).contains(&n))
+    {
+        return Err(OpenError::Failed(
+            "searcher maxTokens must be between 64 and 8192".into(),
+        ));
+    }
+    let preset = lookup(&searcher.vendor, searcher.plan.as_deref())
+        .filter(|entry| entry.access == Access::Api)
+        .ok_or_else(|| OpenError::Unsupported("search".into()))?;
+    let (protocol, native_vendor) = match searcher.protocol {
+        Some(proto) => {
+            if !preset.protocols.contains(&proto) {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            let nv = native_search(preset.provider, preset.plan, proto)
+                .ok_or_else(|| OpenError::Unsupported("search".into()))?;
+            (proto, nv)
+        }
+        None => preset
+            .protocols
+            .iter()
+            .copied()
+            .find_map(|proto| {
+                native_search(preset.provider, preset.plan, proto).map(|nv| (proto, nv))
+            })
+            .ok_or_else(|| OpenError::Unsupported("search".into()))?,
+    };
+    if native_vendor == "zai" {
+        if searcher
+            .engine
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err(OpenError::Failed(
+                "explicit Z.ai search engine required for searcher".into(),
+            ));
+        }
+    } else if searcher.engine.is_some() {
+        return Err(OpenError::Failed(
+            "this searcher provider does not accept an engine selection".into(),
+        ));
+    }
+    if let Some(raw) = &searcher.base_url {
+        validate_search_url(raw, searcher.local, allow_lan_http)?;
+    } else if searcher.vendor == "azure-openai" {
+        return Err(OpenError::Failed(
+            "searcher provider requires an explicit baseUrl".into(),
+        ));
+    }
+    let hard_cap = native_supports_hard_cap(native_vendor, protocol, false);
+    let mut obj = json!({
+        "provider": searcher.vendor,
+        "model": searcher.model,
+        "local": searcher.local,
+    });
+    if let Some(plan) = &searcher.plan {
+        obj["plan"] = json!(plan);
+    }
+    if let Some(proto) = searcher.protocol {
+        obj["api"] = json!(api(proto));
+    }
+    if let Some(base_url) = &searcher.base_url {
+        obj["baseUrl"] = json!(base_url);
+    }
+    if let Some(engine) = &searcher.engine {
+        obj["engine"] = json!(engine);
+    }
+    if let Some(credential) = &searcher.credential {
+        obj["credential"] = json!(credential);
+    }
+    if let Some(max_tokens) = searcher.max_tokens {
+        obj["maxTokens"] = json!(max_tokens);
+    }
+    if let Some(max_calls) = searcher.max_calls {
+        obj["maxCalls"] = json!(max_calls);
+    }
+    Ok((obj, hard_cap))
+}
+
+fn project_magpie(magpie: &MagpieSearch) -> Result<Value, OpenError> {
+    let raw = magpie.base_url.as_deref().unwrap_or(DEFAULT_MAGPIE_ORIGIN);
+    let url = validate_search_url(raw, true, false)?;
+    if !is_loopback(&url) || url.path() != "/" {
+        return Err(OpenError::Failed(
+            "Magpie search requires a loopback origin".into(),
+        ));
+    }
+    if magpie.max_calls == Some(0) {
+        return Err(OpenError::Failed("Magpie maxCalls must be positive".into()));
+    }
+    let mut obj = json!({ "type": "magpie" });
+    if let Some(base_url) = &magpie.base_url {
+        obj["baseUrl"] = json!(base_url);
+    }
+    if let Some(max_calls) = magpie.max_calls {
+        obj["maxCalls"] = json!(max_calls);
+    }
+    Ok(obj)
+}
+
+/// Validates search credentials against slot, cardinality, and line-safety limits before spawn.
+pub(super) fn check_search_keys(search: &WebSearch, keys: &SearchKeys) -> Result<(), OpenError> {
+    if keys.len() > MAX_SEARCH_CREDENTIAL_SLOTS {
+        return Err(OpenError::Failed(
+            "search credentials must contain at most 32 slots".into(),
+        ));
+    }
+    for (slot, list) in keys.slots() {
+        if !WebSearch::valid_slot(slot) {
+            return Err(OpenError::Failed(
+                "invalid search credential slot name".into(),
+            ));
+        }
+        if list.is_empty() || list.len() > MAX_KEYS_PER_SEARCH_SLOT {
+            return Err(OpenError::Failed(
+                "each search credential slot must contain 1 to 16 keys".into(),
+            ));
+        }
+        if list
+            .iter()
+            .map(ProviderKey::expose)
+            .any(|secret| secret.is_empty() || secret.contains(['\0', '\r', '\n']))
+        {
+            return Err(OpenError::Failed("invalid search credential value".into()));
+        }
+    }
+    for (slot, required) in search.credential_slots() {
+        if required && keys.get(&slot).is_none() {
+            return Err(OpenError::Missing(format!("search_key:{slot}")));
+        }
+    }
+    Ok(())
+}
+
+/// Projects [`WebSearch`] into pi-runtime's non-secret `host-config.search` object.
+pub(super) fn search_config(
+    provider: &Provider,
+    key: Option<&ProviderKey>,
+    search: &WebSearch,
+    search_keys: &SearchKeys,
+) -> Result<Value, OpenError> {
+    provider
+        .check_secrets(
+            key.map(ProviderKey::expose)
+                .into_iter()
+                .chain(search_keys.secrets()),
+        )
+        .map_err(|why| OpenError::Failed(format!("the custom headers: {why}")))?;
+    let primary_url = Url::parse(&provider.base_url)
+        .map_err(|error| OpenError::Failed(format!("the address of the model: {error}")))?;
+    let local = primary_url.scheme() == "http"
+        || provider.allow_lan_http
+        || (key.is_none() && is_loopback(&primary_url));
+    let primary_preset = provider
+        .vendor
+        .as_deref()
+        .and_then(|vendor| lookup(vendor, provider.plan.as_deref()));
+    let native_vendor = primary_preset
+        .filter(|entry| entry.access != Access::Gateway)
+        .and_then(|entry| native_search(entry.provider, entry.plan, provider.protocol));
+    let max_searches = search.max_searches;
+    let capped = max_searches.is_some_and(|n| n > 0);
+
+    let mut cfg = match &search.route {
+        SearchRoute::Auto { fallback, engine } => {
+            let native_can_cap = native_vendor
+                .is_some_and(|nv| native_supports_hard_cap(nv, provider.protocol, false));
+            let force_fallback = native_vendor.is_none()
+                || (native_vendor == Some("zai")
+                    && engine.as_deref().is_none_or(|name| name.trim().is_empty()))
+                || (capped && !native_can_cap);
+            let (mut fb_json, fallback_can_cap) = match fallback {
+                SearchFallback::Tool(backend) => {
+                    let mut obj = project_tool_backend(backend, local, provider.allow_lan_http)?;
+                    obj["type"] = json!("tool");
+                    (obj, true)
+                }
+                SearchFallback::Searcher(model) => {
+                    let (mut obj, can_cap) = project_searcher(model, provider.allow_lan_http)?;
+                    obj["type"] = json!("searcher");
+                    (obj, can_cap)
+                }
+                SearchFallback::Magpie(magpie) => (project_magpie(magpie)?, false),
+            };
+            if capped && !(native_can_cap && !force_fallback) && !fallback_can_cap {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            if capped
+                && primary_preset.is_some_and(|entry| entry.access == Access::Gateway)
+                && !fallback_can_cap
+            {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            if !fb_json.is_object() {
+                return Err(OpenError::Failed("invalid search fallback".into()));
+            }
+            let _ = &mut fb_json;
+            let mut obj = json!({
+                "mode": "auto",
+                "fallback": fb_json,
+            });
+            if !force_fallback
+                && native_vendor == Some("zai")
+                && let Some(engine) = engine
+            {
+                obj["engine"] = json!(engine);
+            }
+            if force_fallback {
+                obj["independentReason"] = json!("notSupported");
+            }
+            obj
+        }
+        SearchRoute::Native { engine, read_pages } => {
+            let nv = native_vendor.ok_or_else(|| OpenError::Unsupported("search".into()))?;
+            if *read_pages && !matches!(nv, "deepseek" | "anthropic" | "google" | "openai") {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            if nv == "zai" {
+                if max_searches != Some(0)
+                    && engine.as_deref().is_none_or(|name| name.trim().is_empty())
+                {
+                    return Err(OpenError::Failed(
+                        "explicit Z.ai search engine required".into(),
+                    ));
+                }
+            } else if engine.is_some() {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            if capped && !native_supports_hard_cap(nv, provider.protocol, *read_pages) {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            let mut obj = json!({
+                "mode": "native",
+                "provider": nv,
+                "readPages": read_pages,
+            });
+            if let Some(engine) = engine {
+                obj["engine"] = json!(engine);
+            }
+            obj
+        }
+        SearchRoute::Tool(backend) => {
+            let tool = project_tool_backend(backend, local, provider.allow_lan_http)?;
+            json!({
+                "mode": "tool",
+                "tool": tool,
+            })
+        }
+        SearchRoute::Searcher(model) => {
+            let (searcher, can_cap) = project_searcher(model, provider.allow_lan_http)?;
+            if capped && !can_cap {
+                return Err(OpenError::Unsupported("search".into()));
+            }
+            json!({
+                "mode": "searcher",
+                "searcher": searcher,
+            })
+        }
+    };
+    if let Some(max_searches) = max_searches {
+        cfg["maxSearches"] = json!(max_searches);
+    }
+    Ok(cfg)
 }
 
 /// What a session cannot change, because pi replays the answers of the model to the same service, and

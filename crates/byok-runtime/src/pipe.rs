@@ -16,7 +16,8 @@
 
 use crate::{
     ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found, McpServer, OpenError,
-    Provider, ProviderKey, ProviderPreset, SessionRef, Skill, ToolCall, UserInput, Verdict,
+    Provider, ProviderKey, ProviderPreset, SearchKeys, SessionRef, Skill, ToolCall, UserInput,
+    Verdict, WebSearch,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -85,6 +86,7 @@ pub enum ToWorker {
         provider_key: bool,
     },
     Key(#[serde(with = "key")] ProviderKey),
+    SearchKeys(#[serde(with = "search_keys")] SearchKeys),
     Call {
         id: u64,
         call: Call,
@@ -150,8 +152,11 @@ pub struct Launch {
     pub without_asking: bool,
     pub images: bool,
     pub skills: Vec<Skill>,
+    pub search: Option<WebSearch>,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
+    /// Follows [`ToWorker::Key`] when present as [`ToWorker::SearchKeys`].
+    pub search_keys: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -288,5 +293,29 @@ mod key {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<ProviderKey, D::Error> {
         String::deserialize(from).map(ProviderKey::new)
+    }
+}
+
+/// [`SearchKeys`] itself cannot be serialized, so that it does not get into a file by accident.
+mod search_keys {
+    use crate::{ProviderKey, SearchKeys};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(keys: &SearchKeys, to: S) -> Result<S::Ok, S::Error> {
+        let map: BTreeMap<&str, Vec<&str>> = keys
+            .slots()
+            .map(|(slot, list)| (slot, list.iter().map(ProviderKey::expose).collect()))
+            .collect();
+        serde::Serialize::serialize(&map, to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<SearchKeys, D::Error> {
+        let map = BTreeMap::<String, Vec<String>>::deserialize(from)?;
+        let entries = map
+            .into_iter()
+            .map(|(slot, list)| (slot, list.into_iter().map(ProviderKey::new).collect()))
+            .collect();
+        Ok(SearchKeys::new(entries))
     }
 }

@@ -1,31 +1,31 @@
 {
   "archives": {
-    "pi-runtime-0.1.0-aarch64-apple-darwin.zip": {
+    "pi-runtime-0.1.1-aarch64-apple-darwin.zip": {
       "dependencyCount": 168,
-      "executableSha256": "d7a7aae28d0f32d30ecc3a61514a23df172d9c25351146de0ad7c947409ea553",
-      "sha256": "bae758a2aeb9d24cd48d92ca2b7fbba24ccbdc30e7908e69ee492ac707e176ae",
+      "executableSha256": "55112bf1e5fa13cd0a93304965f3698f11fbf979f51f0d8103063659d6c99e54",
+      "sha256": "eb4c2cbbc368c3c0404296ff4cbbbc253aa7d18f47c2ea4816d72db1589bbe8d",
       "target": "aarch64-apple-darwin"
     },
-    "pi-runtime-0.1.0-x86_64-apple-darwin.zip": {
+    "pi-runtime-0.1.1-x86_64-apple-darwin.zip": {
       "dependencyCount": 168,
-      "executableSha256": "cbd878cbf79e60dc6ce258b9a11dc58d602496429a528d1a13db9d575994df5b",
-      "sha256": "648a055e281154e2b3ef0a6d8716c264a8cc20eeb8dcc5da0f1e7343463133de",
+      "executableSha256": "409a19640d71fa0ef26fb911ad85082b627cd012435133f32689cf4a458c1a7a",
+      "sha256": "1a9551c6083fdb3963fc66e679545f068099266fbb24876d9fafe4215c61d6a8",
       "target": "x86_64-apple-darwin"
     },
-    "pi-runtime-0.1.0-x86_64-pc-windows-msvc.zip": {
+    "pi-runtime-0.1.1-x86_64-pc-windows-msvc.zip": {
       "dependencyCount": 166,
-      "executableSha256": "273b98bf57826c868e25120de3c11a160f5f04b59a06fe24b0aea017993dd42a",
-      "sha256": "d2293cf0fc71b118b050d71e6be16e5bf680aadb234d39d6164ca3d8a070aa84",
+      "executableSha256": "58f52fd22853010f5bbf1e28a71b9b1ac59e6da00b6209b671c74cfd6998af04",
+      "sha256": "7bf1f2564c478d5a7df57c613d22cf49259400fc5be990e7ca79e89c40f677e6",
       "target": "x86_64-pc-windows-msvc"
     },
-    "pi-runtime-0.1.0-x86_64-unknown-linux-gnu.zip": {
+    "pi-runtime-0.1.1-x86_64-unknown-linux-gnu.zip": {
       "dependencyCount": 165,
-      "executableSha256": "bb0a9954a90505d539c97395efef92bba71e33103b132d6d143157be73452e4f",
-      "sha256": "66581654516103427450bc7721bec699b1523f6626d8e0b43f087f7bdec49482",
+      "executableSha256": "50a5b0a7928a9c5347cbbb5b9b61370925c6310a3943e47027c28169454691e4",
+      "sha256": "61ce49a17fc1cfdbc61d3b8f9ac88ef3c5fcd86f9907568efc62edf9cb6a6ede",
       "target": "x86_64-unknown-linux-gnu"
     }
   },
-  "commit": "54b1cadfea697639cbfaaa1f5dd9b2c332e73136",
+  "commit": "8ecb92448e08f34bfd98a0eb5024b1d8dafafa40",
   "contractVersion": 1,
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

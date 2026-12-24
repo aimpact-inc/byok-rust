@@ -5,7 +5,7 @@
 //! from a file that the agent wrote. No driver can know every such way, so this is the one place
 //! that all of them pass.
 
-use byok_runtime::{Event, FailureClass, McpServer, ProviderKey, ToolText, TurnEnd};
+use byok_runtime::{Event, FailureClass, McpServer, ProviderKey, SearchKeys, ToolText, TurnEnd};
 use zeroize::Zeroizing;
 
 const REDACTED: &str = "[redacted]";
@@ -18,6 +18,14 @@ pub(crate) struct Redactor {
 
 impl Redactor {
     pub(crate) fn new(key: Option<&ProviderKey>, servers: &[McpServer]) -> Self {
+        Self::with_search(key, &SearchKeys::default(), servers)
+    }
+
+    pub(crate) fn with_search(
+        key: Option<&ProviderKey>,
+        search_keys: &SearchKeys,
+        servers: &[McpServer],
+    ) -> Self {
         // Programs also write the path without the host, as in the first line of a request. The host
         // alone is no secret.
         let addresses = servers.iter().map(|server| {
@@ -33,6 +41,7 @@ impl Redactor {
         let secrets = key
             .map(ProviderKey::expose)
             .into_iter()
+            .chain(search_keys.secrets())
             .chain(addresses)
             .chain(last);
         let secrets = secrets.filter(|secret| !secret.is_empty());
@@ -204,5 +213,36 @@ mod tests {
         assert!(head.ends_with("é[r") && !tail.contains('s'));
         assert_eq!((head.len(), tail.len()), (half, half));
         assert_eq!(total, half - 2 + REDACTED.len() + 2 * half);
+    }
+
+    #[test]
+    fn search_keys_are_redacted_across_stream_chunks() {
+        let mut search_keys = SearchKeys::default();
+        search_keys.insert(
+            "tavily".into(),
+            vec![
+                ProviderKey::new("tvly-alpha-123".into()),
+                ProviderKey::new("tvly-beta-456".into()),
+            ],
+        );
+        let mut redactor = Redactor::with_search(None, &search_keys, &[]);
+        let heard: Vec<Event> = [
+            told("first tvly-al"),
+            told("pha-123 then tvly-"),
+            told("beta-456!"),
+        ]
+        .into_iter()
+        .flat_map(|event| redactor.event(event))
+        .collect();
+        assert_eq!(
+            heard,
+            [
+                told("first "),
+                told("[redacted] then "),
+                told("[redacted]!"),
+            ]
+        );
+        assert_eq!(redactor.rest(), None);
+        assert_eq!(redactor.text("err tvly-beta-456".into()), "err [redacted]");
     }
 }

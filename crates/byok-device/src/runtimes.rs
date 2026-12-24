@@ -6,6 +6,7 @@
 
 use crate::home::Homes;
 use crate::providers::{KeyState, ProviderError, Providers};
+use crate::search::{ResolvedSearch, Search, SearchError};
 use crate::tasks::capabilities;
 use crate::workspaces::Place;
 use async_trait::async_trait;
@@ -56,6 +57,7 @@ impl fmt::Debug for Candidate {
 pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
+    search: Option<Arc<Search>>,
 }
 
 impl fmt::Debug for Runtimes {
@@ -127,13 +129,32 @@ impl Runtimes {
             (!is_damaged || !ready.is_empty()).then_some(ready)
         });
         let services = Arc::new(services.await.ok().flatten());
+        let search_policy = match self.search.clone() {
+            Some(search) if !host_approves => {
+                let resolved = spawn_blocking(move || search.resolve()).await;
+                match resolved {
+                    Ok(Ok(Some(resolved))) => Some(Ok(resolved.search)),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(_)) | Err(_) => Some(Err(RuntimeUnavailableCause::ProbeFailed)),
+                }
+            }
+            _ => None,
+        };
         let looks: Vec<_> = self
             .candidates
             .iter()
             .map(|candidate| {
-                let (candidate, launch) = (candidate.clone(), launch.clone());
-                let services = services.clone();
+                let mut launch = launch.clone();
+                let search_policy = search_policy.clone();
+                let (candidate, services) = (candidate.clone(), services.clone());
                 tokio::spawn(async move {
+                    if candidate.runtime.descriptor().search {
+                        match search_policy {
+                            Some(Ok(policy)) => launch.search = Some(policy),
+                            Some(Err(cause)) => return Err(cause),
+                            None => {}
+                        }
+                    }
                     let services = services.as_ref().as_deref();
                     candidate.look(launch, services).await
                 })
@@ -176,7 +197,42 @@ impl Runtimes {
         Self {
             candidates,
             providers,
+            search: None,
         }
+    }
+
+    /// Attaches device-local BYOK web search configuration for search-capable runtimes.
+    pub fn with_search(mut self, search: Arc<Search>) -> Self {
+        self.search = Some(search);
+        self
+    }
+
+    async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {
+        if host_approves {
+            return Ok(None);
+        }
+        let Some(search) = self.search.clone() else {
+            return Ok(None);
+        };
+        let resolved = spawn_blocking(move || search.resolve()).await;
+        let Ok(resolved) = resolved else {
+            return Err(Refusal::unreadable_search());
+        };
+        resolved.map_err(|error| match error {
+            SearchError::KeyStore(_) => Refusal::unreadable_search(),
+            SearchError::Invalid(_)
+            | SearchError::InvalidSlot(_)
+            | SearchError::UnknownSlot(_)
+            | SearchError::MissingChange(_)
+            | SearchError::KeyRequired(_)
+            | SearchError::MissingKey(_)
+            | SearchError::NothingToKeep(_)
+            | SearchError::Key
+            | SearchError::TooLong
+            | SearchError::Entry
+            | SearchError::Index(_)
+            | SearchError::Random => Refusal::unable(error.to_string()),
+        })
     }
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
@@ -198,7 +254,13 @@ impl Runtimes {
         let candidate = candidates
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
-        let (launch, sees_images) = self.fill(launch, target).await?;
+        let (mut launch, sees_images) = self.fill(launch, target).await?;
+        if candidate.runtime.descriptor().search
+            && let Some(resolved) = self.resolve_search(host_approves).await?
+        {
+            launch.search = Some(resolved.search);
+            launch.search_keys = resolved.keys;
+        }
         let chosen = candidate.probe(launch, host_approves).await;
         let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;
         chosen.launch.images &= sees_images;
@@ -208,8 +270,31 @@ impl Runtimes {
     async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
         let mut is_able = false;
         let mut lost = None;
+        let needs_search = self
+            .candidates
+            .iter()
+            .any(|candidate| candidate.runtime.descriptor().search);
+        let search = if needs_search {
+            Some(self.resolve_search(host_approves).await)
+        } else {
+            None
+        };
         for candidate in &self.candidates {
-            match candidate.probe(launch.clone(), host_approves).await {
+            let mut candidate_launch = launch.clone();
+            if candidate.runtime.descriptor().search {
+                match &search {
+                    Some(Ok(Some(resolved))) => {
+                        candidate_launch.search = Some(resolved.search.clone());
+                        candidate_launch.search_keys = resolved.keys.clone();
+                    }
+                    Some(Err(refusal)) => {
+                        lost = Some(refusal.clone());
+                        continue;
+                    }
+                    Some(Ok(None)) | None => {}
+                }
+            }
+            match candidate.probe(candidate_launch, host_approves).await {
                 Ok(chosen) => return Ok(chosen),
                 Err(OpenError::Unsupported(_) | OpenError::Missing(_)) => {}
                 Err(error @ OpenError::NotResumable(_)) => lost = Some(Refusal::of(&error)),
@@ -478,6 +563,15 @@ impl Refusal {
     fn unreadable() -> Self {
         Self {
             reason: "the provider profiles of this device cannot be read".into(),
+            code: None,
+            cause: None,
+            retryable: true,
+        }
+    }
+
+    fn unreadable_search() -> Self {
+        Self {
+            reason: "the web search configuration of this device cannot be read".into(),
             code: None,
             cause: None,
             retryable: true,

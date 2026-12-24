@@ -7,6 +7,10 @@ use byok_device::identity::Secrets;
 use byok_device::providers::{
     Capabilities, KeyChange, KeyState, Profile, ProviderError, Providers, Refusal, Resolved,
 };
+use byok_device::search::{
+    Search, SearchError, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget,
+    SlotChange, WebSearch,
+};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use byok_runtime::{Protocol, Provider, ProviderKey};
 use byok_wire::v9::common::{
@@ -34,6 +38,7 @@ enum Fault {
 struct Memory {
     entries: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     fault: Option<Fault>,
+    file: Option<PathBuf>,
 }
 
 impl Memory {
@@ -66,6 +71,10 @@ impl Secrets for Memory {
         self.change(|entries| {
             entries.remove(name);
         })
+    }
+
+    fn file(&self) -> Option<&std::path::Path> {
+        self.file.as_deref()
     }
 }
 
@@ -101,7 +110,15 @@ impl Device {
     fn open_with(&self, fault: Option<Fault>) -> Providers {
         let root = DeviceRoot::open(&self.root()).unwrap();
         let entries = self.memory.entries.clone();
-        Providers::open(&root, Box::new(Memory { entries, fault })).unwrap()
+        Providers::open(
+            &root,
+            Box::new(Memory {
+                entries,
+                fault,
+                file: None,
+            }),
+        )
+        .unwrap()
     }
 }
 
@@ -446,4 +463,54 @@ fn a_key_is_in_no_file_and_in_no_text() {
         assert!(!text.contains(MARKER), "{text}");
     }
     put(&providers, "main", service(HERE), set(MARKER)).unwrap();
+}
+
+#[test]
+fn search_custody_keeps_keys_isolated_and_bound_to_their_target() {
+    let device = Device::new();
+    let root = DeviceRoot::open(&device.root()).unwrap();
+    let search = Search::open(&root, Box::new(device.memory.clone())).unwrap();
+    let policy = |endpoint: Option<&str>| WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: SearchToolTarget {
+                provider: SearchToolProvider::Tavily,
+                endpoint: endpoint.map(Into::into),
+                credential: None,
+            },
+            count: Some(5),
+        }),
+        max_searches: Some(3),
+    };
+    let mut changes = BTreeMap::new();
+    changes.insert(
+        "tavily".into(),
+        SlotChange::Set(vec![ProviderKey::new(MARKER.into())]),
+    );
+    let configured = search.put(policy(None), changes).unwrap();
+    assert_eq!(configured.slots.len(), 1);
+    assert!(!format!("{configured:?} {search:?}").contains(MARKER));
+    let resolved = search.resolve().unwrap().unwrap();
+    assert_eq!(resolved.keys.get("tavily").unwrap()[0].expose(), MARKER);
+    assert!(!format!("{resolved:?}").contains(MARKER));
+
+    let index_text = fs::read_to_string(device.root().join("web-search")).unwrap();
+    assert!(!index_text.contains(MARKER), "{index_text}");
+
+    let mut keep = BTreeMap::new();
+    keep.insert("tavily".into(), SlotChange::Keep);
+    assert!(matches!(
+        search.put(policy(Some("https://other.example/search")), keep.clone()),
+        Err(SearchError::NothingToKeep(_))
+    ));
+    assert!(search.put(policy(None), keep).is_ok());
+
+    let other_store = Memory {
+        file: Some("/keys/other".into()),
+        ..Memory::default()
+    };
+    let other_search = Search::open(&root, Box::new(other_store)).unwrap();
+    assert!(!other_search.clear().unwrap());
+    assert!(search.clear().unwrap());
+    assert!(search.status().unwrap().is_none());
+    assert!(device.memory.entries.lock().unwrap().is_empty());
 }

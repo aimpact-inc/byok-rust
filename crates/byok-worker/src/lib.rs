@@ -258,15 +258,25 @@ async fn session(
     } else {
         None
     };
+    let search_keys = if launch.search_keys {
+        match frames.recv().await.transpose()? {
+            None => return Ok(()),
+            Some(ToWorker::SearchKeys(keys)) => keys,
+            Some(_) => return Err(PipeError::Unexpected("the search keys follow the launch")),
+        }
+    } else {
+        byok_runtime::SearchKeys::default()
+    };
 
-    let mut redactor = Redactor::new(provider_key.as_ref(), &launch.mcp_servers);
+    let mut redactor =
+        Redactor::with_search(provider_key.as_ref(), &search_keys, &launch.mcp_servers);
     let sees_images = launch.images;
     let opening = async {
         let runtime = find(&drivers, &launch)?;
         let gate = launch.tool_gate.then(|| {
             let (questions, redactor) = (
                 gate.clone(),
-                Redactor::new(provider_key.as_ref(), &launch.mcp_servers),
+                Redactor::with_search(provider_key.as_ref(), &search_keys, &launch.mcp_servers),
             );
             Arc::new(DeviceGate {
                 questions,
@@ -293,6 +303,8 @@ async fn session(
             without_asking: launch.without_asking,
             images: launch.images,
             skills: launch.skills,
+            search: launch.search,
+            search_keys,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -367,7 +379,8 @@ async fn session(
                 | ToWorker::Probe(_)
                 | ToWorker::ListProviders { .. }
                 | ToWorker::ListModels { .. }
-                | ToWorker::Key(_),
+                | ToWorker::Key(_)
+                | ToWorker::SearchKeys(_),
             ) => {
                 return Err(PipeError::Unexpected("the session is already open"));
             }
