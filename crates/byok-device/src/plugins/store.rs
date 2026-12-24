@@ -84,7 +84,8 @@ pub(super) struct StoredPlugin {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct StoredManifest {
-    pub(super) schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) schema: Option<String>,
     pub(super) name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) display_name: Option<String>,
@@ -261,13 +262,12 @@ impl PluginIndex {
                     ),
                 ));
             }
-            if stored.manifest.schema != PLUGIN_SCHEMA_1_1_0 {
+            if let Some(schema) = &stored.manifest.schema
+                && schema != PLUGIN_SCHEMA_1_1_0
+            {
                 return Err(PluginError::Integrity(
                     key.clone(),
-                    format!(
-                        "stored manifest schema `{}` is invalid",
-                        stored.manifest.schema
-                    ),
+                    format!("stored manifest schema `{schema}` is invalid"),
                 ));
             }
             if stored.generation == 0 {

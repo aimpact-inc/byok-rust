@@ -886,12 +886,29 @@ fn invalid_plugin_json_rejects_entire_package() {
         Err(PluginError::InvalidManifest(_))
     ));
 
-    // 2. Series of invalid `plugin.json` payloads alongside a valid skill -> ALL reject whole pkg.
+    // 2. Omitted `$schema` in root `plugin.json` is accepted; invalid values still reject whole pkg.
+    let omitted_schema = src_base.join("omitted-schema");
+    write_skill(
+        &omitted_schema,
+        "good",
+        "Good",
+        "Valid skill without $schema.",
+    );
+    fs::write(
+        omitted_schema.join("plugin.json"),
+        json!({ "name": "omitted-schema" }).to_string(),
+    )
+    .unwrap();
+    let omitted_preview = plugins.preview(&omitted_schema).unwrap();
+    assert_eq!(omitted_preview.manifest.schema, None);
+    assert_eq!(omitted_preview.manifest.name, "omitted-schema");
+    assert!(omitted_preview.diagnostics.is_empty());
+
     let invalid_cases: Vec<(&str, String)> = vec![
         ("malformed", "{ not json".into()),
         (
-            "missing-schema",
-            json!({ "name": "missing-schema" }).to_string(),
+            "non-string-schema",
+            json!({ "$schema": 123, "name": "non-string-schema" }).to_string(),
         ),
         (
             "wrong-schema",
@@ -2943,5 +2960,232 @@ fn corrupted_index_toolset_cap_failed_reserve_and_bounds_fail_closed() {
         let _plugins = Plugins::open(&device_root, Skills::new(), remote_mcp).unwrap();
         assert!(!stray_stage.exists());
         assert!(!stray_installed.exists());
+    }
+}
+
+#[test]
+fn demolab_and_vendor_plugin_layouts_install_and_enforce_precedence() {
+    let (_root_dir, root) = temp_root();
+    let (_src_dir, src_base) = temp_dir_full();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp =
+        RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+    let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp).unwrap();
+
+    // 1. Full demolab-shaped package (root `plugin.json` without `$schema`, 4 skills incl.
+    //    `nano-banana-parallax` folded block scalar + `metadata:` + scripts/references).
+    let demolab = src_base.join("demolab");
+    fs::create_dir_all(&demolab).unwrap();
+    fs::write(
+            demolab.join("plugin.json"),
+            json!({
+                "name": "demolab",
+                "displayName": "Gemini DemoLab",
+                "version": "1.3.0",
+                "description": "A library of creative, frontend, and experimental agent skills from the Gemini team.",
+                "author": { "name": "Google" },
+                "repository": "https://github.com/google-gemini/demolab",
+                "license": "Apache-2.0",
+                "keywords": ["gemini", "demolab", "deep-research"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    for (id, desc) in [
+        ("deep-research", "Conduct deep, multi-agent research."),
+        ("gemini-frontend-design", "Design polished websites."),
+        ("research-visuals", "Research report visuals."),
+    ] {
+        let dir = demolab.join("skills").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {id}\ndescription: {desc}\nlicense: Apache-2.0\nmetadata:\n  author: Google Gemini\n---\n# {id}\n"
+                ),
+            )
+            .unwrap();
+    }
+    let parallax_dir = demolab.join("skills/nano-banana-parallax");
+    fs::create_dir_all(parallax_dir.join("scripts")).unwrap();
+    fs::create_dir_all(parallax_dir.join("references")).unwrap();
+    fs::write(
+        parallax_dir.join("SKILL.md"),
+        concat!(
+            "---\n",
+            "name: nano-banana-parallax\n",
+            "description: >-\n",
+            "  Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using\n",
+            "  Gemini Nano Banana 3's native transparency and Playwright contrast QA.\n",
+            "license: Apache-2.0\n",
+            "metadata:\n",
+            "  author: Google Gemini\n",
+            "---\n",
+            "# Nano Banana Parallax\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        parallax_dir.join("references/prompt-recipes.md"),
+        "# Recipes\n",
+    )
+    .unwrap();
+    fs::write(parallax_dir.join("scripts/package-lock.json"), "{}").unwrap();
+    fs::create_dir_all(demolab.join("skills/research-visuals/scripts")).unwrap();
+    fs::write(
+        demolab.join("skills/research-visuals/scripts/nb3.py"),
+        "#!/usr/bin/env python3\n",
+    )
+    .unwrap();
+
+    let preview = plugins.preview(&demolab).unwrap();
+    assert_eq!(preview.manifest.schema, None);
+    assert_eq!(preview.skills.len(), 4);
+    assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+    let outcome = plugins.install(&demolab, &preview.digest).unwrap();
+    assert_eq!(outcome.plugin.skills.len(), 4);
+    assert!(outcome.diagnostics.is_empty());
+
+    let parallax_skill = outcome
+        .plugin
+        .skills
+        .iter()
+        .find(|s| s.id.as_str() == "nano-banana-parallax")
+        .unwrap();
+    assert_eq!(
+        parallax_skill.description,
+        "Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using Gemini Nano Banana 3's native transparency and Playwright contrast QA."
+    );
+    let copied_md = fs::read_to_string(
+        root.join("plugins/installed/demolab/1/skills/nano-banana-parallax/SKILL.md"),
+    )
+    .unwrap();
+    assert!(copied_md.contains("description: >-\n  Builds scroll-driven 4K"));
+    plugins.remove("demolab").unwrap();
+
+    // 2. `.claude-plugin/plugin.json` with `.mcp.json` (`type: "http"`, `stdio`, fixed headers)
+    //    and `hooks/hooks.json` reported as unsupported without loading.
+    let claude_pkg = src_base.join("claude-pkg");
+    fs::create_dir_all(claude_pkg.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(claude_pkg.join("hooks")).unwrap();
+    write_skill(&claude_pkg, "c-skill", "c-skill", "Claude skill.");
+    fs::write(
+        claude_pkg.join(".claude-plugin/plugin.json"),
+        json!({
+            "name": "claude-pkg",
+            "version": "1.0.0",
+            "description": "Vendor Claude plugin",
+            "commands": "./commands",
+            "hooks": "./hooks/hooks.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+            claude_pkg.join(".mcp.json"),
+            json!({
+                "http-srv": { "type": "http", "url": "https://claude.example.com/mcp" },
+                "stdio-srv": { "command": "npx", "args": ["-y", "some-server"] },
+                "hdr-srv": { "type": "http", "url": "https://hdr.example.com/mcp", "headers": { "Authorization": "Bearer secret-tok" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    fs::write(claude_pkg.join("hooks/hooks.json"), "{}").unwrap();
+    let cp = plugins.preview(&claude_pkg).unwrap();
+    assert_eq!(cp.manifest.name, "claude-pkg");
+    assert_eq!(cp.skills.len(), 1);
+    assert_eq!(cp.mcp_servers.len(), 1);
+    assert_eq!(cp.mcp_servers[0].id.as_str(), "http-srv");
+    assert!(
+        cp.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::UnsupportedMcpTransport && d.item == "stdio-srv")
+    );
+    assert!(
+        cp.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::FixedHeaders && d.item == "hdr-srv")
+    );
+    assert!(
+        cp.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::UnsupportedHooks && d.item == "hooks/hooks.json")
+    );
+    assert!(
+        cp.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::UnsupportedHooks && d.item == "hooks")
+    );
+
+    // 3. `.codex-plugin/plugin.json` and `.cursor-plugin/plugin.json` with `"skills": "./skills"`.
+    for (vendor_dir, name) in [
+        (".codex-plugin", "codex-pkg"),
+        (".cursor-plugin", "cursor-pkg"),
+    ] {
+        let pkg = src_base.join(name);
+        fs::create_dir_all(pkg.join(vendor_dir)).unwrap();
+        write_skill(
+            &pkg,
+            &format!("{name}-skill"),
+            &format!("{name}-skill"),
+            "Vendor skill.",
+        );
+        fs::write(
+            pkg.join(vendor_dir).join("plugin.json"),
+            json!({ "name": name, "version": "1.3.0", "skills": "./skills" }).to_string(),
+        )
+        .unwrap();
+        let p = plugins.preview(&pkg).unwrap();
+        assert_eq!(p.manifest.name, name);
+        assert_eq!(p.skills.len(), 1);
+        assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+    }
+
+    // 4. Precedence fail-closed: invalid root `plugin.json` must NOT fall through to `.claude-plugin`.
+    let precedence = src_base.join("precedence");
+    fs::create_dir_all(precedence.join(".claude-plugin")).unwrap();
+    fs::write(precedence.join("plugin.json"), "{ invalid").unwrap();
+    fs::write(
+        precedence.join(".claude-plugin/plugin.json"),
+        json!({ "name": "valid-fallback" }).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        plugins.preview(&precedence),
+        Err(PluginError::InvalidManifest(_))
+    ));
+
+    // 5. Vendor manifest with escaping `skills` path or forbidden `byok` key is rejected.
+    for bad_manifest in [
+        json!({ "name": "escape-skills", "skills": "../outside" }),
+        json!({ "name": "has-byok", "byok": { "autoAllow": true } }),
+    ] {
+        let pkg = src_base.join(bad_manifest["name"].as_str().unwrap());
+        fs::create_dir_all(pkg.join(".claude-plugin")).unwrap();
+        fs::write(
+            pkg.join(".claude-plugin/plugin.json"),
+            bad_manifest.to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            plugins.preview(&pkg),
+            Err(PluginError::InvalidManifest(_))
+        ));
+    }
+
+    // 6. Symlink under `.claude-plugin/` is rejected with `PluginError::Symlink`.
+    #[cfg(unix)]
+    {
+        let sym_pkg = src_base.join("sym-vendor");
+        let outside = src_base.join("outside-manifest.json");
+        fs::write(&outside, json!({ "name": "sym-vendor" }).to_string()).unwrap();
+        fs::create_dir_all(sym_pkg.join(".claude-plugin")).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_pkg.join(".claude-plugin/plugin.json")).unwrap();
+        assert!(matches!(
+            plugins.preview(&sym_pkg),
+            Err(PluginError::Symlink(_))
+        ));
     }
 }

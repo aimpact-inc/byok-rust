@@ -39,6 +39,7 @@ const MAX_NAME_BYTES: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
 const ALLOWED_FRONTMATTER_FIELDS: &[&str] = &["name", "description", "license"];
+const BLOCK_SCALAR_FIELDS: &[&str] = &["description", "license"];
 const REMOVED_LOCAL_FIELDS: &[&str] = &["compatibility", "metadata", "allowed-tools"];
 
 /// Summary of one pinned local skill.
@@ -973,12 +974,16 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
     let mut removed: BTreeSet<String> = BTreeSet::new();
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut removing = false;
+    let mut idx = 1usize;
 
-    for &line in &lines[1..closing] {
+    while idx < closing {
+        let line = lines[idx];
         if line.trim().is_empty() {
+            idx += 1;
             continue;
         }
         if removing && (line.starts_with(' ') || line.starts_with('\t')) {
+            idx += 1;
             continue;
         }
         let Some((key, value)) = parse_frontmatter_line(line) else {
@@ -992,6 +997,7 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
                 ));
             }
             removing = true;
+            idx += 1;
             continue;
         }
         removing = false;
@@ -1003,19 +1009,35 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
                 ),
             ));
         }
-        let Some(unquoted) = unquote_scalar(value) else {
-            return Err(SkillError::Frontmatter(
-                label.to_owned(),
-                format!("frontmatter key `{key}` has an invalid quoted scalar"),
-            ));
+        let trimmed_value = value.trim();
+        let (parsed_value, consumed_end) = if trimmed_value.starts_with(['>', '|']) {
+            if !BLOCK_SCALAR_FIELDS.contains(&key) {
+                return Err(SkillError::Frontmatter(
+                    label.to_owned(),
+                    format!("frontmatter key `{key}` does not allow block scalars"),
+                ));
+            }
+            let (scalar, end_idx) =
+                parse_block_scalar(label, key, trimmed_value, &lines, idx + 1, closing)?;
+            kept_lines.extend_from_slice(&lines[idx..end_idx]);
+            (scalar, end_idx)
+        } else {
+            let Some(unquoted) = unquote_scalar(value) else {
+                return Err(SkillError::Frontmatter(
+                    label.to_owned(),
+                    format!("frontmatter key `{key}` has an invalid quoted scalar"),
+                ));
+            };
+            kept_lines.push(line);
+            (unquoted, idx + 1)
         };
-        if fields.insert(key.to_owned(), unquoted).is_some() {
+        if fields.insert(key.to_owned(), parsed_value).is_some() {
             return Err(SkillError::Frontmatter(
                 label.to_owned(),
                 format!("frontmatter key `{key}` is declared twice"),
             ));
         }
-        kept_lines.push(line);
+        idx = consumed_end;
     }
 
     let name = fields
@@ -1024,7 +1046,7 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
         .ok_or_else(|| reject("missing or invalid `name` field"))?;
     let description = fields
         .remove("description")
-        .filter(|value| !value.is_empty() && value.len() <= MAX_DESCRIPTION_BYTES)
+        .filter(|value| !value.trim().is_empty() && value.len() <= MAX_DESCRIPTION_BYTES)
         .ok_or_else(|| reject("missing or invalid `description` field"))?;
 
     let entry_text = if removed.is_empty() {
@@ -1049,6 +1071,155 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
         description,
         entry_text,
     })
+}
+
+fn parse_block_scalar(
+    label: &str,
+    key: &str,
+    header: &str,
+    lines: &[&str],
+    start_idx: usize,
+    closing: usize,
+) -> Result<(String, usize), SkillError> {
+    let err = |msg: String| SkillError::Frontmatter(label.to_owned(), msg);
+    let (folded, chomp) = match header {
+        ">" => (true, None),
+        ">-" => (true, Some('-')),
+        ">+" => (true, Some('+')),
+        "|" => (false, None),
+        "|-" => (false, Some('-')),
+        "|+" => (false, Some('+')),
+        _ => {
+            return Err(err(format!(
+                "frontmatter key `{key}` has an unsupported block scalar header `{header}`"
+            )));
+        }
+    };
+
+    enum BlockLine<'a> {
+        Content(&'a str),
+        Blank,
+    }
+
+    let mut block_indent: Option<usize> = None;
+    let mut items: Vec<BlockLine<'_>> = Vec::new();
+    let mut pending_blanks = 0usize;
+    let mut last_content_end = start_idx;
+    let mut idx = start_idx;
+
+    while idx < closing {
+        let raw = lines[idx];
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.contains('\r') || line.contains('\0') {
+            return Err(err(format!(
+                "frontmatter key `{key}` block scalar contains invalid control character"
+            )));
+        }
+        if line.starts_with('\t') {
+            return Err(err(format!(
+                "frontmatter key `{key}` block scalar must not be indented with tabs"
+            )));
+        }
+        if line.trim().is_empty() {
+            pending_blanks += 1;
+            idx += 1;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0 {
+            break;
+        }
+        let bi = match block_indent {
+            Some(expected) => {
+                if indent < expected {
+                    return Err(err(format!(
+                        "frontmatter key `{key}` block scalar has inconsistent indentation"
+                    )));
+                }
+                expected
+            }
+            None => {
+                block_indent = Some(indent);
+                indent
+            }
+        };
+        for _ in 0..pending_blanks {
+            items.push(BlockLine::Blank);
+        }
+        pending_blanks = 0;
+        items.push(BlockLine::Content(&line[bi..]));
+        idx += 1;
+        last_content_end = idx;
+    }
+
+    if items.is_empty() {
+        return Err(err(format!(
+            "frontmatter key `{key}` block scalar must not be empty"
+        )));
+    }
+
+    let mut out = String::new();
+    if folded {
+        let mut blanks = 0usize;
+        let mut prev_more: Option<bool> = None;
+        for item in items {
+            match item {
+                BlockLine::Blank => blanks += 1,
+                BlockLine::Content(text) => {
+                    let next_more = text.starts_with([' ', '\t']);
+                    if let Some(pm) = prev_more {
+                        if blanks == 0 {
+                            out.push(if !pm && !next_more { ' ' } else { '\n' });
+                        } else {
+                            let newlines = if !pm && !next_more {
+                                blanks
+                            } else {
+                                blanks + 1
+                            };
+                            for _ in 0..newlines {
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    out.push_str(text);
+                    prev_more = Some(next_more);
+                    blanks = 0;
+                }
+            }
+        }
+    } else {
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            if let BlockLine::Content(text) = item {
+                out.push_str(text);
+            }
+        }
+    }
+
+    let consumed_end = match chomp {
+        Some('-') => last_content_end,
+        None => {
+            out.push('\n');
+            last_content_end
+        }
+        Some('+') => {
+            out.push('\n');
+            for _ in 0..pending_blanks {
+                out.push('\n');
+            }
+            last_content_end + pending_blanks
+        }
+        Some(_) => last_content_end,
+    };
+
+    if out.trim().is_empty() {
+        return Err(err(format!(
+            "frontmatter key `{key}` block scalar must not be empty"
+        )));
+    }
+    Ok((out, consumed_end))
 }
 
 fn parse_frontmatter_line(line: &str) -> Option<(&str, &str)> {
@@ -1254,6 +1425,77 @@ mod tests {
                 skills.pin(SkillId::new("sym").unwrap(), &sym),
                 Err(SkillError::Symlink(_, _))
             ));
+        }
+    }
+
+    #[test]
+    fn parses_yaml_block_scalars_and_rejects_invalid_forms() {
+        let parallax = concat!(
+            "---\n",
+            "name: nano-banana-parallax\n",
+            "description: >-\n",
+            "  Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using\n",
+            "  Gemini Nano Banana 3's native transparency and Playwright contrast QA. Use\n",
+            "  when creating an immersive scroll-driven 2.5D microsite or layered visual\n",
+            "  story.\n",
+            "license: Apache-2.0\n",
+            "metadata:\n",
+            "  author: Google Gemini\n",
+            "  origin: gemini-original\n",
+            "  version: \"1.0.0\"\n",
+            "---\n",
+            "# Nano Banana Parallax\n",
+        );
+        let parsed = parse_local_skill_entry("nano-banana-parallax", parallax).unwrap();
+        assert_eq!(parsed.name, "nano-banana-parallax");
+        assert_eq!(
+            parsed.description,
+            "Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using Gemini Nano Banana 3's native transparency and Playwright contrast QA. Use when creating an immersive scroll-driven 2.5D microsite or layered visual story."
+        );
+        assert!(!parsed.entry_text.contains("metadata:"));
+        assert!(
+            parsed
+                .entry_text
+                .contains("description: >-\n  Builds scroll-driven")
+        );
+        let reparsed = parse_local_skill_entry("nano-banana-parallax", &parsed.entry_text).unwrap();
+        assert_eq!(reparsed.description, parsed.description);
+
+        let literal_strip = "---\nname: lit\ndescription: |-\n  Line one\n\n  Line two\n---\n";
+        let lit = parse_local_skill_entry("lit", literal_strip).unwrap();
+        assert_eq!(lit.description, "Line one\n\nLine two");
+        assert_eq!(lit.entry_text, literal_strip);
+
+        let folded_clip =
+            "---\nname: fc\ndescription: >\n  Line one\n\n  Line two\n    Indented\n---\n";
+        let fc = parse_local_skill_entry("fc", folded_clip).unwrap();
+        assert_eq!(fc.description, "Line one\nLine two\n  Indented\n");
+
+        let literal_clip = "---\nname: lc\ndescription: |\n  Line one\n  Line two\n---\n";
+        let lc = parse_local_skill_entry("lc", literal_clip).unwrap();
+        assert_eq!(lc.description, "Line one\nLine two\n");
+
+        let folded_keep = "---\nname: fk\ndescription: >+\n  Line one\n\n  Line two\n\n---\n";
+        let fk = parse_local_skill_entry("fk", folded_keep).unwrap();
+        assert_eq!(fk.description, "Line one\nLine two\n\n");
+
+        let invalid = [
+            "---\nname: a\ndescription: >-\n---\n",
+            "---\nname: a\ndescription: >-\n\tTabbed\n---\n",
+            "---\nname: a\ndescription: >-\n    Deep\n  Shallow\n---\n",
+            "---\nname: >-\n  bad\ndescription: ok\n---\n",
+            "---\nname: a\ndescription: >- &anchor\n  text\n---\n",
+            "---\nname: a\ndescription: ok\nlicense: MIT\n  hooks: ./setup.sh\n---\n",
+            "---\nname: a\ndescription: >-\n  ok\n  bad\rchar\n---\n",
+        ];
+        for bad in invalid {
+            assert!(
+                matches!(
+                    parse_local_skill_entry("bad", bad),
+                    Err(SkillError::Frontmatter(_, _))
+                ),
+                "expected rejection for {bad:?}"
+            );
         }
     }
 }

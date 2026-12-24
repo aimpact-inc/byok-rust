@@ -3300,7 +3300,7 @@ byok-device	byok_device::plugins::PluginManifest::license	field	license	pub byok
 byok-device	byok_device::plugins::PluginManifest::name	field	name	pub byok_device::plugins::PluginManifest::name: alloc::string::String	all	-
 byok-device	byok_device::plugins::PluginManifest::privacy_policy_url	field	privacy_policy_url	pub byok_device::plugins::PluginManifest::privacy_policy_url: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::plugins::PluginManifest::repository	field	repository	pub byok_device::plugins::PluginManifest::repository: core::option::Option<alloc::string::String>	all	-
-byok-device	byok_device::plugins::PluginManifest::schema	field	schema	pub byok_device::plugins::PluginManifest::schema: alloc::string::String	all	-
+byok-device	byok_device::plugins::PluginManifest::schema	field	schema	pub byok_device::plugins::PluginManifest::schema: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::plugins::PluginManifest::terms_of_service_url	field	terms_of_service_url	pub byok_device::plugins::PluginManifest::terms_of_service_url: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::plugins::PluginManifest::version	field	version	pub byok_device::plugins::PluginManifest::version: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::plugins::PluginMcpServer	struct	PluginMcpServer	pub struct byok_device::plugins::PluginMcpServer	all	-

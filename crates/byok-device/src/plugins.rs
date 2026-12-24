@@ -2,7 +2,10 @@
 //!
 //! Implements [ADR-0013](../../../docs/adr/0013-plugin-package.md):
 //! - Reads standard [Agent Plugins 1.1.0](https://agent-plugins.org/specification) folders
-//!   (`plugin.json`, optional `skills/<name>/SKILL.md`, optional `mcp.json`) with no custom
+//!   (root `plugin.json`, optional `$schema`, optional `skills/<name>/SKILL.md`, optional
+//!   `mcp.json`) and, when root `plugin.json` is absent, `.claude-plugin/plugin.json`,
+//!   `.codex-plugin/plugin.json`, or `.cursor-plugin/plugin.json` (with relative `skills`
+//!   path(s) and `.mcp.json` / `mcp.json` / inline `mcpServers`), with no custom
 //!   `byok.plugin.json` or byok-specific fields.
 //! - Rejects any symlink anywhere in the package and rejects the whole package if `plugin.json` is
 //!   missing or invalid.
@@ -61,10 +64,10 @@ pub struct PluginAuthor {
     pub url: Option<String>,
 }
 
-/// Validated metadata from a standard Agent Plugins 1.1.0 `plugin.json`.
+/// Validated metadata from a standard Agent Plugins 1.1.0 `plugin.json` or vendor plugin manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
-    pub schema: String,
+    pub schema: Option<String>,
     pub name: String,
     pub display_name: Option<String>,
     pub version: Option<String>,
