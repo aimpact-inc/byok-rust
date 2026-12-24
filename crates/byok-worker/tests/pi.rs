@@ -4569,20 +4569,32 @@ mod real_pi_subagents {
             ]
         );
 
-        // Parent 2 requests + failing subagent's 2 completed requests before 3rd fails = 4 Event::Usage.
+        // Parent 2 requests + failing subagent's 2 billed requests + 1 failed HTTP 400 physical
+        // request (`pi-runtime` emits one `request_usage` with all-`None` fields per failed
+        // attempt, preserving `StepGranularity::Step` and `None` vs `Some(0)` without duplicates).
         let (ev2, end2) = ask(&mut session, "partial").await;
         assert_eq!(end2, TurnEnd::Completed);
-        let u2_inputs: Vec<Option<u64>> = ev2
+        let u2: Vec<Event> = ev2
             .iter()
-            .filter_map(|e| {
-                if let Event::Usage { input_tokens, .. } = e {
-                    Some(*input_tokens)
-                } else {
-                    None
-                }
-            })
+            .filter(|e| matches!(e, Event::Usage { .. }))
+            .cloned()
             .collect();
-        assert_eq!(u2_inputs, vec![Some(40), Some(30), Some(31), Some(22)]);
+        let step = |input: Option<u64>, output: Option<u64>| Event::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        };
+        assert_eq!(
+            u2,
+            vec![
+                step(Some(40), Some(5)),
+                step(Some(30), Some(4)),
+                step(Some(31), Some(4)),
+                step(None, None),
+                step(Some(22), Some(5)),
+            ]
+        );
         session.control.close().await.unwrap();
     }
 
