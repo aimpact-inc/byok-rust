@@ -4,7 +4,7 @@
 
 ## 决定
 
-1. 插件是一个文件夹，格式照公开的 [Agent Plugins 1.1.0](https://agent-plugins.org/specification)，不自己定一份，也不加 byok 专用的字段。TS 版在 2026-12-23 已经这样做，并放弃了自己的 `byok.plugin.json`（byok-sdk#3400）。
+1. 插件是一个文件夹，格式照公开的 [Agent Plugins 1.1.0](https://agent-plugins.org/specification)，不自己定一份，也不加 byok 专用的字段。TS 版在 2026-12-23 已经这样做，并放弃了自己的 `byok.plugin.json`（[byok-sdk#3400](https://github.com/aimpact-inc/byok-sdk/issues/3400)）。
 2. 包里能有三样东西，都可以缺后两样：
 
    | 文件 | 内容 |
@@ -50,7 +50,7 @@ equity-research/
 - 需要什么权限、哪些程序、哪些 key，包里都没有地方写。安装时只能告诉用户有哪些技能和哪些地址，缺什么要到用的时候才知道。
 - 没有签名，也没有内容的摘要。第 7 条的摘要只保证装上的就是用户看过的，不保证是谁写的。
 - 不收 stdio 不等于不跑插件的代码：技能可以带脚本，agent 会用自己的命令工具去跑，受的是命令的权限，不是第 4 条。
-- Codex 的用户设了 `approval_policy = on-request` 时，没有说明只读或无害的工具会被 Codex 拒绝，插件的工具正是这样。TS 版靠 `default_tools_approval_mode` 解决（byok-sdk#3474），`oar` 还带不上它。
+- Codex 的用户设了 `approval_policy = on-request` 时，没有说明只读或无害的工具会被 Codex 拒绝，插件的工具正是这样。TS 版靠 `default_tools_approval_mode` 解决（[byok-sdk#3474](https://github.com/aimpact-inc/byok-sdk/issues/3474)），`oar` 还带不上它。
 - Claude Code 有自己的目录和文件名（`.claude-plugin/plugin.json`、`.mcp.json`），也不在标准的[兼容名单](https://agent-plugins.org/compatible-clients)里。只为它写的插件不能直接装。byok 自己读包，所以装好的插件在 Claude Code 里跑任务时照样能用。
 
 ## 理由
@@ -58,7 +58,7 @@ equity-research/
 - 同一个包在别处也能用。2026-12-24 的兼容名单里有 Codex、Cursor、VS Code、GitHub Copilot 和 Antigravity 等十几个。
 - 标准不管授权，写明由客户端决定。这和我们的分工一致：包说明有什么，用户决定能做什么。
 - 标准允许只支持一部分：不加载 hooks、不支持 stdio 都合规，并建议把没有加载的说出来。
-- 规则照 TS 版（`796e03e90`，`examples/desktop-bot-app/src/host/plugins/` 的 `reader.ts`、`stage.ts` 和 `service.ts`，授权见 byok-sdk#3474），除了三处：
+- 规则照 TS 版（`796e03e90`，`examples/desktop-bot-app/src/host/plugins/` 的 `reader.ts`、`stage.ts` 和 `service.ts`，授权见 [byok-sdk#3474](https://github.com/aimpact-inc/byok-sdk/issues/3474)），除了三处：
   - TS 版把读包放在桌面示例里，这里放进 `byok-device`，因为路径检查和技能库、网关是同一套规则。
   - TS 版删掉插件再装回同一个地址，旧的选择还在，这里会删掉。
   - 只读的主对话拿不到插件的工具，是沿用 `Launch::read_only` 对用户自己的 MCP server 的规则：没有人知道它们做什么。网关现在按工具自己的 `readOnlyHint` 挑（`gateway/listed.rs`），接插件时要改。
