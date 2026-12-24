@@ -221,8 +221,10 @@ pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
                 "the pairing is gone, but its messages are still in the device root: {error}"
             );
             // Others with such a name can belong to the pairing of another key store.
-            Failure::new(Exit::Failed, why)
-                .hint(format!("Delete these files there: {}", names.join(", ")))
+            Failure::new(Exit::Failed, why).hint(format!(
+                "Delete every file there whose name begins with one of these: {}",
+                names.join(", ")
+            ))
         })?;
     }
     let text =
