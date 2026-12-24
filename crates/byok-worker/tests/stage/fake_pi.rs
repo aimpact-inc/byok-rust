@@ -271,7 +271,8 @@ impl Pi {
                 let info = json!({
                     "sessionId": self.config["sessionId"],
                     "maxTurns": self.config["maxTurns"],
-                    "hasSearch": !self.config["search"].is_null(),
+                    "search": self.config["search"],
+                    "hasSearch": !matches!(self.config["search"], Value::Null | Value::Bool(false)),
                     "hasSkills": self.config["skills"].as_array().is_some_and(|s| !s.is_empty()),
                     "systemPrompt": self.config["systemPrompt"],
                     "activeTools": self.active_tools,

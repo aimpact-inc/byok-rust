@@ -1,6 +1,6 @@
 # ADR-0016 内置 Pi 并行子 Agent：worker 侧编排独立 `pi-runtime` 子进程
 
-状态：提案（[M4-9](../plan.md#m4-下游切换) 开工前待 owner 批准）。
+状态：已实现（[M4-9](../plan.md#m4-下游切换)，全部留在 `byok-worker` 内）。
 
 ## 问题
 

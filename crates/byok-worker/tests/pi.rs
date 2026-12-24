@@ -2175,6 +2175,7 @@ mod with_a_fake {
         let info: Value = serde_json::from_str(inspected[0]["text"].as_str().unwrap()).unwrap();
         assert_ne!(info["sessionId"], session.control.session_ref().0);
         assert_eq!(info["maxTurns"], 7);
+        assert_eq!(info["search"], false);
         assert_eq!(info["hasSearch"], false);
         assert_eq!(info["hasSkills"], false);
         assert_eq!(info["hasSearchKeys"], false);

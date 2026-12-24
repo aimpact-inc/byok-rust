@@ -641,6 +641,16 @@ impl SubagentRunner {
         }
     }
 
+    fn forward_if_usage(&self, event: Event) {
+        match event {
+            usage @ Event::Usage { .. } => self.forward_usage(usage),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. }
+            | Event::TurnEnded(_) => {}
+        }
+    }
+
     /// Executes a single `subagent` tool call. Always returns an `Answer` (failures are isolated
     /// as `failed: true` with a redacted reason and `FailureClass` rather than failing the parent).
     pub(super) async fn call(
@@ -737,9 +747,10 @@ impl SubagentRunner {
                     config["sessionId"] = id_str.clone().into();
                     config["systemPrompt"] = subagent_system_prompt(&cwd, read_only).into();
                     config["maxTurns"] = json!(max_turns);
-                    // Subagents disable built-in search (no search config, no search credentials).
+                    // Subagents explicitly disable built-in search (no search credentials) and do
+                    // not inherit parent skills.
+                    config["search"] = Value::Bool(false);
                     if let Some(map) = config.as_object_mut() {
-                        map.remove("search");
                         map.remove("skills");
                     }
                     let config_file = subagent_dir.join("pi.json");
@@ -873,8 +884,7 @@ impl SubagentRunner {
                     tokio::select! {
                         () = &mut ended => break,
                         ev = recv_opt(&mut sub_events) => match ev {
-                            Some(ev @ Event::Usage { .. }) => self.forward_usage(ev),
-                            Some(_) => {}
+                            Some(ev) => self.forward_if_usage(ev),
                             None => sub_events = None,
                         }
                     }
@@ -900,9 +910,7 @@ impl SubagentRunner {
         // Drain any remaining buffered `Event::Usage` frames before resolving the tool call.
         if let Some(events) = &mut sub_events {
             while let Ok(ev) = events.try_recv() {
-                if matches!(ev, Event::Usage { .. }) {
-                    self.forward_usage(ev);
-                }
+                self.forward_if_usage(ev);
             }
         }
 
