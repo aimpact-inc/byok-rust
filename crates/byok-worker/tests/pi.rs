@@ -22,9 +22,10 @@ use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    CacheRetention, ControlError, Event, Evidence, FailureClass, FileRoot, Launch, McpServer,
-    OpenError, Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate,
-    ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput, Verdict, open, probe,
+    CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
+    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, Session,
+    SessionRef, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput,
+    Verdict, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -1568,6 +1569,217 @@ mod on_unix {
         // The search finds what is there.
         assert!(!rig.stage.files_with("test-model").is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn discovers_providers_and_models_through_worker() {
+    const MARKER: &str = "sk-discover-9c4b-0000000000";
+    let rig = Rig::new();
+    let launch = rig.launch();
+    let pi = launch.executable.clone().unwrap();
+    let workers = Workers::open(rig.program(), &rig.stage.path("records")).unwrap();
+
+    // 1. Built-in presets come directly from the pinned pi-runtime binary.
+    let presets = workers
+        .list_providers(pi.clone(), launch.env.clone())
+        .await
+        .unwrap();
+    assert!(presets.len() >= 49, "got {} presets", presets.len());
+    assert!(presets.iter().any(|p| {
+        p.provider == "zai"
+            && p.plan.as_deref() == Some("coding")
+            && p.access == ProviderAccess::Api
+    }));
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.provider == "magpie" && p.access == ProviderAccess::Gateway)
+    );
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.provider == "ollama" && p.access == ProviderAccess::Local)
+    );
+
+    // A tampered binary is rejected before execution.
+    let tampered = rig.stage.path("tampered-pi");
+    fs::write(&tampered, b"not pi-runtime").unwrap();
+    let refused = workers
+        .list_providers(tampered, launch.env.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            OpenError::Unavailable(Unavailable {
+                cause: UnavailableCause::Unrecognized,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+
+    // 2. Local loopback HTTP server serving OpenAI /v1/models, a 401 quoting the key, and Ollama.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_auth_server = seen_auth.clone();
+    let server = std::thread::spawn(move || {
+        // Expect 4 requests: OpenAI 200, OpenAI 401, Ollama /api/tags, Ollama /api/show.
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let trimmed = header.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        seen_auth_server.lock().unwrap().push(v.trim().to_owned());
+                    } else if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0_u8; content_length];
+                let _ = reader.read_exact(&mut body);
+            }
+            let (status, body) = match path {
+                "/v1/models" => (
+                    "200 OK",
+                    json!({
+                        "data": [{
+                            "id": "gpt-5.4",
+                            "display_name": "GPT 5.4",
+                            "context_window": 200_000,
+                            "max_output_tokens": 32_768,
+                            "tool_call": true,
+                            "input_modalities": ["text", "image"],
+                            "reasoning": true
+                        }]
+                    })
+                    .to_string(),
+                ),
+                "/fail/models" => (
+                    "401 Unauthorized",
+                    json!({"error": format!("bad key {MARKER}")}).to_string(),
+                ),
+                "/api/tags" => (
+                    "200 OK",
+                    json!({"models": [{"name": "qwen3:32b", "model": "qwen3:32b"}]}).to_string(),
+                ),
+                "/api/show" => (
+                    "200 OK",
+                    json!({
+                        "model_info": {
+                            "general.architecture": "qwen3",
+                            "qwen3.context_length": 65_536
+                        },
+                        "capabilities": ["completion", "tools", "vision", "thinking"]
+                    })
+                    .to_string(),
+                ),
+                other => ("404 Not Found", json!({"path": other}).to_string()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    // Authenticated OpenAI-compatible discovery.
+    let mut service = provider(format!("http://127.0.0.1:{port}/v1"));
+    service.protocol = Protocol::OpenAiChat;
+    service.vendor = None;
+    let scratch = rig.stage.path("discover-scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let models = workers
+        .list_models(
+            pi.clone(),
+            scratch.clone(),
+            service.clone(),
+            Some(ProviderKey::new(MARKER.into())),
+            launch.env.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        models,
+        vec![DiscoveredModel {
+            id: "gpt-5.4".into(),
+            name: Some("GPT 5.4".into()),
+            context_window: Some(200_000),
+            max_tokens: Some(32_768),
+            supports_tools: Some(true),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            supports_reasoning: Some(true),
+            native_apis: Vec::new(),
+            recommended: Some(Protocol::OpenAiChat),
+        }]
+    );
+    assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
+    assert!(is_empty(scratch.clone()));
+
+    // 401 quoting the key fails cleanly without leaking the credential.
+    let mut failing = service.clone();
+    failing.base_url = format!("http://127.0.0.1:{port}/fail");
+    let err = workers
+        .list_models(
+            pi.clone(),
+            scratch.clone(),
+            failing,
+            Some(ProviderKey::new(MARKER.into())),
+            launch.env.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, OpenError::Failed(reason) if reason.contains("HTTP 401") && !reason.contains(MARKER)),
+        "{err:?}"
+    );
+    assert_eq!(
+        *seen_auth.lock().unwrap(),
+        vec![format!("Bearer {MARKER}"), format!("Bearer {MARKER}")]
+    );
+
+    // Anonymous Ollama discovery enriches /api/tags via /api/show.
+    let mut ollama = service;
+    ollama.vendor = Some("ollama".into());
+    ollama.base_url = format!("http://127.0.0.1:{port}/v1");
+    let local_models = workers
+        .list_models(pi, scratch.clone(), ollama, None, launch.env.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        local_models,
+        vec![DiscoveredModel {
+            id: "qwen3:32b".into(),
+            name: None,
+            context_window: Some(65_536),
+            max_tokens: None,
+            supports_tools: Some(true),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            supports_reasoning: Some(true),
+            native_apis: Vec::new(),
+            recommended: Some(Protocol::OpenAiChat),
+        }]
+    );
+    assert!(is_empty(scratch));
+    server.join().unwrap();
 }
 
 #[test]
