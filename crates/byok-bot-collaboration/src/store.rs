@@ -18,9 +18,9 @@ use crate::rules::{
     self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
     Decision, Deed, Effect, Failure, Forwarded, Full, Gone, Kind, Limits, Live, Message, Mode,
     NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
-    QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Reply, Report, Room, Root, Routine,
-    Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn, TurnEnd,
-    Usage, Verdict, decide, decide_once,
+    QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Replaced, Reply, Report, Room, Root,
+    Routine, Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn,
+    TurnEnd, Usage, Verdict, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -328,6 +328,8 @@ pub struct Start {
     /// Who has to answer what the Bot asks with the result.
     pub owner: PersonId,
     pub setup: Setup,
+    /// See [`Command::Start`].
+    pub replaces: Option<Replaced>,
     pub device: InstallationId,
     pub device_limit: usize,
     /// They hold where the owner set nothing for the root.
@@ -425,6 +427,8 @@ pub trait Listener: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offered {
     pub providers: Vec<String>,
+    /// See [`Reach::replaces`].
+    pub replaces: Option<Replaced>,
     /// They hold where the owner set nothing for the root.
     pub limits: Limits,
     /// See [`Call::basis`].
@@ -970,6 +974,7 @@ impl Bots {
                 turn: start.turn.clone(),
                 run: start.run.clone(),
                 setup: start.setup.clone(),
+                replaces: start.replaces.clone(),
                 room: Room {
                     workers: &workers,
                     device: &device,
@@ -1776,6 +1781,7 @@ impl Follow<'_> {
         let rules = asked(rows, &report, &work.owner, bot.id()).await?;
         let nothing = Offered {
             providers: Vec::new(),
+            replaces: None,
             limits: Limits::DEFAULT,
             basis: Vec::new(),
         };
@@ -1797,6 +1803,7 @@ impl Follow<'_> {
             open_routines: touched.open_routines.as_ref(),
             active: touched.active,
             providers: &offered.providers,
+            replaces: offered.replaces.as_ref(),
             limits: &offered.limits,
         };
         let command = Command::End {

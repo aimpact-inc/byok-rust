@@ -113,11 +113,15 @@ fn service(base_url: &str) -> Provider {
     Provider {
         protocol: Protocol::OpenAiChat,
         vendor: Some("openrouter".into()),
+        plan: None,
         base_url: base_url.into(),
         model: "vendor/model".into(),
         context_tokens: 200_000,
         output_tokens: 8_000,
         cache_retention: None,
+        allow_lan_http: false,
+        ca_cert_path: None,
+        headers: BTreeMap::new(),
     }
 }
 
@@ -273,9 +277,12 @@ fn a_key_stays_only_with_the_address_that_it_was_given_for() {
     let first = put(&providers, "main", service(HERE), set("old")).unwrap();
     let mut other_protocol = service(HERE);
     other_protocol.protocol = Protocol::AnthropicMessages;
+    let mut other_plan = service(HERE);
+    other_plan.plan = Some("coding".into());
     for (profile, moved) in [
         ("main", service(THERE)),
         ("main", other_protocol),
+        ("main", other_plan),
         ("new", service(HERE)),
     ] {
         let refused = put(&providers, profile, moved, KeyChange::Keep);
@@ -348,8 +355,56 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
         let error = put(&providers, "main", provider, set(&key)).unwrap_err();
         assert!(!format!("{error} {error:?}").contains(MARKER));
     }
+
+    let mut lan = service("http://192.168.1.10:11434/v1");
+    lan.allow_lan_http = true;
+    lan.vendor = Some("ollama".into());
+    lan.headers.insert("X-Title".into(), "byok".into());
+
+    let mut public_http = lan.clone();
+    public_http.base_url = "http://model.example/v1".into();
+    assert!(matches!(
+        put(&providers, "bad-pub", public_http, KeyChange::NotNeeded),
+        Err(ProviderError::BaseUrl(_))
+    ));
+
+    let mut unspec = lan.clone();
+    unspec.base_url = "http://0.0.0.0:11434/v1".into();
+    assert!(matches!(
+        put(&providers, "bad-unspec", unspec, KeyChange::NotNeeded),
+        Err(ProviderError::BaseUrl(_))
+    ));
+
+    let mut rel_ca = service(HERE);
+    rel_ca.ca_cert_path = Some("relative/ca.pem".into());
+    assert!(matches!(
+        put(&providers, "bad-ca", rel_ca, set(MARKER)),
+        Err(ProviderError::CaCert(_))
+    ));
+
+    let mut bad_hdr = service(HERE);
+    bad_hdr
+        .headers
+        .insert("Authorization".into(), "Bearer x".into());
+    assert!(matches!(
+        put(&providers, "bad-hdr", bad_hdr, set(MARKER)),
+        Err(ProviderError::Headers(_))
+    ));
+
+    let mut leak_hdr = service(HERE);
+    leak_hdr
+        .headers
+        .insert("X-Leak".into(), format!("v-{MARKER}"));
+    let err = put(&providers, "leak-hdr", leak_hdr, set(MARKER)).unwrap_err();
+    assert!(matches!(err, ProviderError::Headers(_)));
+    assert!(!format!("{err} {err:?}").contains(MARKER));
     assert!(device.memory.entries.lock().unwrap().is_empty());
     assert_eq!(device.files().len(), files_of_the_lock());
+
+    assert!(put(&providers, "lan-ip", lan.clone(), KeyChange::NotNeeded).is_ok());
+    let mut mdns = lan;
+    mdns.base_url = "http://studio.local:11434/v1".into();
+    assert!(put(&providers, "lan-mdns", mdns, KeyChange::NotNeeded).is_ok());
 }
 
 /// Windows locks a file, the other systems lock the directory.

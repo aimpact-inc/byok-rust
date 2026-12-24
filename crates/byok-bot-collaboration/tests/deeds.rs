@@ -235,6 +235,7 @@ impl World {
             open_routines: None,
             active: more + threads.iter().filter(|it| it.is_active()).count(),
             providers: &["fast".into(), "deep".into()],
+            replaces: None,
             limits,
         };
         let command = Command::End {
@@ -328,6 +329,7 @@ impl World {
                         opening: "1".into(),
                         can_resume: true,
                     },
+                    replaces: None,
                     room: Room {
                         workers: &workers,
                         device: &device,

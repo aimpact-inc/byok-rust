@@ -111,6 +111,7 @@ fn built_in() -> Candidate {
         provider: true,
         provider_key: true,
         images: true,
+        skills: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     };
     let lacks = None;
@@ -159,11 +160,15 @@ fn provider() -> Provider {
     Provider {
         protocol: Protocol::OpenAiChat,
         vendor: None,
+        plan: None,
         base_url: "https://model.example/v1".into(),
         model: "vendor/model".into(),
         context_tokens: 200_000,
         output_tokens: 8_000,
         cache_retention: None,
+        allow_lan_http: false,
+        ca_cert_path: None,
+        headers: BTreeMap::new(),
     }
 }
 
@@ -185,7 +190,9 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        without_asking: false,
         images: false,
+        skills: Vec::new(),
     }
 }
 

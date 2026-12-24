@@ -18,6 +18,7 @@ pub mod providers;
 pub mod restart;
 pub mod runtimes;
 pub mod sealed;
+pub mod skills;
 pub mod tasks;
 pub mod toolsets;
 pub mod worker;

@@ -18,6 +18,7 @@ use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex}
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::profiles::Profiles;
 use crate::runtimes::Scan;
+use crate::skills::SKILL_SELECTION_CAPABILITY;
 use crate::tasks::{CAPABILITIES, SEALED_CAPABILITY};
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
@@ -144,13 +145,34 @@ fn file(kind: &str, origin: &str, installation: &Installation) -> String {
 
 impl Introduction {
     /// The Host sends a task that needs a toolset only to a device that names it. The hello has the
-    /// capability only when the Host declares it too, because these tools need a service there.
+    /// capability only when the Host declares it too, because host toolsets need a service there.
     pub fn with_toolsets(self, toolsets: &Toolsets) -> Result<Self, PayloadError> {
         let mut capabilities = self.capabilities.to_vec();
-        capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
+        if toolsets.has_host_toolsets()
+            && !capabilities
+                .iter()
+                .any(|cap| cap == TASK_CONTEXT_CAPABILITY)
+        {
+            capabilities.push(TASK_CONTEXT_CAPABILITY.to_owned());
+        }
         Ok(Self {
             capabilities: List::new(capabilities)?,
             configured_toolsets: Some(toolsets.ids().clone()),
+            ..self
+        })
+    }
+
+    /// Announces that this device can resolve `requiredSkills` offers from its local skill library.
+    pub fn with_skills(self) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        if !capabilities
+            .iter()
+            .any(|cap| cap == SKILL_SELECTION_CAPABILITY)
+        {
+            capabilities.push(SKILL_SELECTION_CAPABILITY.to_owned());
+        }
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
             ..self
         })
     }

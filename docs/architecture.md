@@ -38,12 +38,19 @@ flowchart TB
 
 worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过 `ProcessTrees`，工具脱离出去的进程 `oar` 也看不全。所以这类 driver 的 `close()` 只负责好好收尾，从不声称进程已经结束；证明由设备给出，靠它手里 worker 的那棵进程树。
 
-权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
+权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。用户没有另外规定时，agent 可以写自己的工作目录，也可以查网页：
+
+- Codex 沿用用户的全部设置。用户没有选沙箱时（`sandbox_mode` 和 `default_permissions` 都没有写），worker 加上 `workspace-write`，并且不含 `/tmp`。为了知道用户选了什么，每个会话开始前多问一次 `config/read`；恢复会话时用 `thread/settings/update` 把这些规则再报一次，因为 Codex 会沿用会话开始时的。
+  worker 在参数里把工作目录标成 `untrusted`。不标的话，Codex 只要能写这个目录，就会往用户的 `config.toml` 里写上信任它，然后读里面的 `.codex`。
+  Windows 上 Codex 默认没有沙箱，每条命令都要问，也就全部被拒绝。所以用户没有选过 `windows.sandbox`，也没有打开更早的那三个 `features` 时，worker 选不要管理员权限的 `unelevated`。它挡得住写别处，挡不住命令联网（Codex 0.179.0 实测）。
+- Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
+
+用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
 
-- 内置 Pi 只留 `read`。
-- Claude Code 只留读文件和查网页的工具（`--tools`）。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
+- 内置 Pi 只留 `read` 和 `web_fetch`。
+- Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
 - Codex 关掉 shell，所以也读不了文件。只靠只读沙箱不够：用户的规则允许过的命令，Codex 会放到沙箱外面跑，实测能写文件。只读沙箱仍然开着，管它剩下的工具。用户的 MCP 服务用同名的、起不来的占位，等 `oar` 能说 `enabled = false` 再去掉。
 
 **Agent 的长期指令。** Host 用 `agent.home.projection` 把 Bot 的人设交给设备，`byok_device::profiles` 存进自己的数据库，每次开始和恢复会话都放进 `Launch::instructions`。文件不放在 home 里，所以 agent 改不到自己的指令；任务正在跑也能收下，下一个会话生效。
@@ -51,9 +58,11 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
 - 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
 - offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
-- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
+- 会话记得自己开始时的 runtime、指令，和用户有没有让它不问直接执行。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
 
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
+
+**本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 runtime 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
@@ -149,7 +158,7 @@ sequenceDiagram
 - 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
 - 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
 - claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
-- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；两者与未来内置 Pi 的 `todo` 共用 `byok_wire::v9::event::todo_progress` 折叠成 `{ done, total }`。
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
@@ -243,7 +252,7 @@ sequenceDiagram
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
 | `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱、账本、说明和成员记录，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
-- `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
+- `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`、`run-without-asking`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
 - 后台服务随用户登录启动，异常退出后 10 秒重启。连续早退时等待时间翻倍，最长 15 分钟，跑满 10 分钟后归零。没有配对、参数错误或被 Host 拒绝时不再重启，等人执行 `byok service start`。停止时最多等 60 秒，让 agent 先结束。
 - 后台服务启动时运行一次用户的登录 shell，只取 `PATH` 和配置文件 `environment` 里列出的变量名，因为其余变量里可能有 agent 不需要的密钥。日志是设备目录里的 `service.log`，超过 1 MiB 就换一次，只留上一份。
 - 服务的定义和启停在 `byok_platform::service`，产品可以用自己的名字和程序调用它。同名的服务来自别的文件，或者文件不是 byok 写的，就拒绝并说出是哪个文件。除了 `install`，其他命令的设备目录都从装好的服务里读，不看 `--root`。
@@ -262,9 +271,9 @@ sequenceDiagram
 
 ## 内置 agent 的工具
 
-内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit` 和 `write`。它们移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样。`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。
+内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write` 和 `web_fetch`。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。
 
-只有 `read` 标为只读，可以并行，也可以重跑。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。四个定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑。driver 把它们排在 Host 的 MCP 工具前面，合成一份清单；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** 四个工具有用户的全部权限，和 Codex、Claude Code 一样。相对路径从工作目录算起，绝对路径、`~`、`..` 和符号链接都能用。
 
@@ -328,7 +337,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 - **地址就是凭证。** 路径里有 256 位随机数，会话一结束就作废。没有错误信息或 `Debug` 会写出它。worker 发给设备的文字里，它的路径和单独的随机部分会和 provider key 一样被换掉。用户设了代理时，Codex 和 Claude Code 对本机地址不走代理，代理看不到它。用户自己的文件可能盖过这个设置：Claude Code 有优先级更高的 `--settings`，worker 把用户的名单合并进去；Codex 没有，所以 `CODEX_HOME/.env` 里的 `NO_PROXY` 不含 `127.0.0.1` 时，带 MCP server 的会话不启动，并说明原因。
 - **每次调用都先问 `Permission`。** 得到的 `Grant` 只在它的 `GrantHolder` 还在时有效。收回以后，下一次调用被拒绝，正在跑的调用也结束。
 - **列表只读一次。** `Tools::listed` 给出 server 的名字、`tools/list` 的 JSON 和两者的摘要，网关一字不改地发出去。Host 的工具集直接用 `ListedToolset` 的那三样，设备自己的工具由 `Listed::new` 排序并生成。会话开始时，设备把 `Serving::digest` 按 sessionRef 记进账本。要重开的会话如果现在有别的工具，设备在认领之前就以 `reader_session_unavailable` 拒绝，Host 听到后自己开新会话（I12）。没有记录就是当时没有工具。
-- **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户的 `approval_policy` 是 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
+- **agent 自己不再问一遍。** worker 替 Claude Code 放行 `Launch::mcp_servers` 里的服务，用户写的 `deny` 和 `ask` 仍然有效。Codex 还不行：`oar` 不能带上 `default_tools_approval_mode`。用户没有写 `approval_policy`，或者写了 `on-request` 时，既不是 `only_reads` 也不是 `is_harmless` 的工具会被 Codex 拒绝。`submit_result` 声明了无害，所以不受影响。
 
 调用从外面被结束时，模型读到的是原因，以及工具有没有开始跑。已经开始的，写明结果未知，免得模型当作没有发生：
 
@@ -339,6 +348,8 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 | 答案太大 | 失败，写明工具已经跑完 |
 
 `Serving::close` 等所有调用都停下才返回，之后才能释放 workspace。默认上限是请求 4 MiB、答案 1 MiB、一个会话同时 64 次调用、每次 120 秒，等用户点头的时间也算在内。
+
+本机 stdio MCP server 也由网关启动和托管（`gateway::StdioServer`、`gateway::StdioSpec`、`gateway::GatePermission` 与 `toolsets::StdioToolset`）：通过设备共用的 `ProcessTrees` 以 `env_clear()` 启动，只传入显式声明的环境变量，不继承设备或 agent 的环境；工具列表在 `initialize` 与 `tools/list` 后按名字排序并计入会话摘要（I12）；调用先经过 `ToolGate` / `Permission` 拒绝则不执行；任务结束时由 `Serving::close` 确认整棵进程树退出后再释放 workspace，设备被强杀时在 Windows 上随 Job 退出、在 Unix 上于重启 `DeviceRoot::recover` 清理孤儿树。
 
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 

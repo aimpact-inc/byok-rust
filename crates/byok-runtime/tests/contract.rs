@@ -1,7 +1,7 @@
 use byok_runtime::testing::{Prompts, ScriptedRuntime, check_runtime};
 use byok_runtime::{
     Descriptor, FileRoot, Launch, McpServer, OpenError, Protocol, Provider, ProviderKey, Runtime,
-    SessionRef, ToolCall, ToolGate, Verdict, open, probe,
+    SessionRef, Skill, ToolCall, ToolGate, Verdict, open, probe,
 };
 use std::sync::Arc;
 
@@ -23,7 +23,9 @@ fn launch() -> Launch {
         tool_gate: None,
         file_scope: None,
         read_only: false,
+        without_asking: false,
         images: false,
+        skills: Vec::new(),
     }
 }
 
@@ -54,7 +56,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         name: "tools".into(),
         url: "http://127.0.0.1:1/secret-path".into(),
     };
-    let cases: [(&str, Launch); 11] = [
+    let cases: [(&str, Launch); 12] = [
         (
             "resume",
             Launch {
@@ -120,6 +122,17 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
                 ..launch()
             },
         ),
+        (
+            "skills",
+            Launch {
+                skills: vec![Skill {
+                    id: "review".into(),
+                    name: "Review".into(),
+                    dir: "/scratch/skills/0-review".into(),
+                }],
+                ..launch()
+            },
+        ),
     ];
     for (option, launch) in cases {
         let printed = format!("{launch:?}");
@@ -169,11 +182,15 @@ fn with_provider(model: Option<String>) -> Launch {
         provider: Some(Provider {
             protocol: Protocol::AnthropicMessages,
             vendor: None,
+            plan: None,
             base_url: "https://api.anthropic.com".into(),
             model: "m".into(),
             context_tokens: 2,
             output_tokens: 1,
             cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: std::collections::BTreeMap::new(),
         }),
         ..launch()
     }

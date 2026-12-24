@@ -38,6 +38,9 @@ impl Servers {
         for tools in work.tools.iter().flat_map(|tools| &tools.tools) {
             servers.push(tools.clone());
         }
+        for tools in work.tools.iter().flat_map(|tools| &tools.stdio) {
+            servers.push(tools.clone());
+        }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
             servers.push(message.clone());
@@ -84,6 +87,12 @@ impl Servers {
             gateway.serve(tools.clone(), permission.clone(), self.read_only)
         };
         self.all.iter().map(open).collect()
+    }
+
+    pub async fn close(&self) {
+        for (tools, _) in &self.all {
+            tools.close().await;
+        }
     }
 
     /// The [`of_session`] of what [`Self::open`] would serve.
@@ -157,5 +166,9 @@ impl Tools for Discreet {
             );
         }
         self.tools.call(tool, arguments).await
+    }
+
+    async fn close(&self) {
+        self.tools.close().await;
     }
 }

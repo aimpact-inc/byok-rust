@@ -303,6 +303,9 @@ async fn look_at_the_agents(
     for agent in &usable {
         report.good(format!("{} can take tasks", agent.id.as_str()));
     }
+    if config.run_without_asking {
+        report.good("The agents work without asking you, as the config file says");
+    }
     for agent in unavailable {
         let (id, cause) = (agent.id.as_str(), agent.cause.as_str());
         let what = format!("{id} is not available: {cause}");

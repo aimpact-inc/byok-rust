@@ -10,7 +10,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 
 | 功能 | 放在哪里 | 为什么 |
 | --- | --- | --- |
-| 预先准备输入 | `byok-device`，状态归 `byok-kernel` | Salesko 的对话只走这一条路，没有它，新的对话发不出去 |
+| 预先准备输入 | `byok-device`，状态归 `byok-kernel`，做法见 [ADR-0015](0015-prepared-input.md) | Salesko 的对话只走这一条路，没有它，新的对话发不出去 |
 | 产品自己的 Agent home 投影 | `byok-device` 给一个 trait，产品在编译期实现格式、摘要和写文件 | 现在只认 Bot 的说明。Salesko 用自己的格式，同步不了 |
 
 **切换 AiphaBee 之前做**
@@ -23,6 +23,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 | 启动 stdio 的 MCP server | `byok-device` 的网关 | 产品自带的和用户自己加的本机 server 靠它。AiphaBee 有 7 个以上 |
 | 连接远端的 MCP server | `byok-device` 的网关，登录和 key 存进密钥库 | AiphaBee 的用户能按地址添加 server，有的要登录或填 key。插件的 server 也走这里 |
 | Codex 和 Claude Code 的“3/5”进度 | 从它们自己的清单里读 | 界面在用。清单是自带的，只差把数目报出来 |
+| 每个 runtime 多账号（byok-sdk ADR-0066） | `byok-device` 管理隔离的 CLI 配置目录（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）、登录与按账号读额度，`byok-platform` 负责 macOS 删号清钥匙串，`byok-worker` 按环境变量运行；`byok-wire` 和 `byok-bot-collaboration` 已有对应字段和规则 | AiphaBee 桌面端在用（`desktop/nsh-app/src/features/settings/AgentsPanel.tsx`、`desktop/src/host/agents/domain.ts` 接 `daemon.accounts` 做新增、重登、改名、暂停和删除，并经 `desktop/src/host/usage/domain.ts` 读 `accountUsage`）；当前 `byok-device/src/runtimes.rs` 仍拒绝 `target.account` 并报 `accounts: None` |
 
 **切换 AiphaBee 之后做**
 
@@ -42,6 +43,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 | 网页搜索 | 产品提供一个 MCP 工具集。用哪家搜索、谁付费是产品的事，SDK 不带默认的一家 |
 | 给扩展作者写 MCP server 的库 | 留在 TS。server 是单独的进程，用什么语言写都一样 |
 | 程序的升级和回滚 | 跟着产品的安装包走。两个下游都没有用 SDK 的这一份 |
+| 盯盘（`watch-worker`） | 产品插件提供（AiphaBee 配用户自己 Cloudflare 账号上的 watch Worker；TS 版也随 M5 移出核心放进 `watch-worker` 插件）。命中后经 `byok-bot-collaboration` 已公开的入口 `byok_bot_collaboration::store::Bots::execute` 提交 `Call { request: Some(Request { key, digest }), beside, intent: Intent::Trigger { .. }, .. }` 触发回合（按 `Request` 去重，`beside` 可与产品自己的游标行同事务提交；`Turns::command` 只收人的命令，Host 与插件事件走 `Bots::execute`，与 `Routines` 相同；外部数据用 `Authority::Outside`，命中送到主线程）。创建、暂停、删除盯盘和写 Cloudflare secret 的确认卡片，按普通动作注册到 `byok_host::extensions::Registry`。不需要在 M4 新增 SDK 工作包 |
 
 **不做**，等有产品要用再提
 
@@ -52,6 +54,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 | 按需查找工具：很多工具只换成“查找”和“调用”两个（TS 版的 `exposure: 'search'`） | 没有下游自带的工具集用它。工具多到占掉太多上下文时再做，放在设备的网关里，`ToolGate` 要看到里面真正的工具名 |
 | Host 发起的记忆修改、投影和恢复 | 没有产品在用。协议的类型留着，设备不确认这种消息 |
 | Host 下发加密的 provider key | 没有产品在用。取请求的接口由产品定，厂商对应哪个地址也在产品的目录里，现在写只能靠猜。`byok-wire` 已经能封和拆；要做时，时间窗口、重复请求、代次、登记和安置由设备检查 |
+| 从用户本机 Pi 原生会话摘要做梦（byok-sdk ADR-0050） | 没有产品在用。AiphaBee 桌面端（`desktop/src/host/compose.ts`、`desktop/src/host/settings/types.ts`、`desktop/nsh-app/src/features/settings/DreamingForm.tsx`）和 Salesko 都没有引用或打开 `DaemonConfig.nativeSessions`，做梦设置只有 `enabled` 和 `models`；且普通做梦（M4-4）已移到切换 AiphaBee 之后并默认关闭 |
 
 ## 理由
 

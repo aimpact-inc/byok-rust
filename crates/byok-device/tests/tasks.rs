@@ -763,7 +763,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "deviceId": "device-1", "agentRef": agent_ref(), "executor": { "id": "pi" },
         "capabilities": {
             "steer": true, "resume": true, "approvalInteractive": false,
-            "images": false, "mcpToolsets": true,
+            "images": false, "mcpToolsets": true, "skills": false,
         },
         "admission": { "totalMs": ADMISSION.as_millis() as u64 },
     });
@@ -1252,7 +1252,6 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
             json!({ "homeAccess": "memory-reader" }),
             "reader_session_unavailable",
         ),
-        (json!({ "requiredSkills": ["mail"] }), missing),
         (
             json!({ "homeAccess": "memory-reader", "agentMemory": "read-write" }),
             "agent_memory_selection_invalid",
@@ -1706,6 +1705,83 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
     device.host.send("task.offer", &offer(SLOW));
     device.host.until("task.complete", 1).await;
     assert_eq!(device.host.received("task.progress").len(), 1);
+}
+
+#[tokio::test]
+async fn codex_and_claude_todo_progress_reaches_the_host() {
+    use byok_wire::v9::event::{TodoProgress, received_todo_progress};
+    use byok_wire::v9::lifecycle::Progress;
+    use byok_wire::v9::{MessageType, Payload};
+
+    let codex_plan = json!({
+        "explanation": "Finishing task",
+        "plan": [
+            { "step": "one", "status": "completed" },
+            { "step": "two", "status": "completed" },
+            { "step": "three", "status": "completed" },
+            { "step": "four", "status": "in_progress" },
+            { "step": "five", "status": "pending" }
+        ]
+    })
+    .to_string();
+    let claude_todos = json!({
+        "todos": [
+            { "content": "one", "status": "completed" },
+            { "content": "two", "status": "completed" },
+            { "content": "three", "status": "completed" },
+            { "content": "four", "status": "in_progress" },
+            { "content": "five", "status": "pending" }
+        ]
+    })
+    .to_string();
+
+    for (call, tool, input, output) in [
+        (
+            "codex:update_plan:7",
+            "update_plan",
+            codex_plan,
+            r#"{"status":"completed"}"#.to_owned(),
+        ),
+        (
+            "toolu_todo_1",
+            "TodoWrite",
+            claude_todos,
+            "Todos have been modified successfully".to_owned(),
+        ),
+    ] {
+        let events = vec![
+            Event::ToolStarted {
+                call: call.into(),
+                name: tool.into(),
+                input: Some(ToolText::Whole(input)),
+            },
+            Event::ToolEnded {
+                call: call.into(),
+                failed: false,
+                output: Some(ToolText::Whole(output)),
+            },
+            say("Done."),
+            end(),
+        ];
+        let device = Device::with_offer(events, "go").await;
+        device.host.until("task.complete", 1).await;
+        let mut received = Vec::new();
+        for batch in device.host.received("task.progress") {
+            let payload = Payload::decode(MessageType::TaskProgress, &batch.to_string()).unwrap();
+            let Payload::TaskProgress(progress) = payload else {
+                unreachable!("decoded TaskProgress");
+            };
+            let Progress::Plain(plain) = *progress else {
+                unreachable!("plain progress");
+            };
+            received.extend(plain.events);
+        }
+        assert_eq!(
+            received_todo_progress(&received),
+            Some(TodoProgress { done: 3, total: 5 }),
+            "tool {tool} progress did not reach Host cleanly"
+        );
+    }
 }
 
 /// In real time, for the same reason. The task ends only after the Host has decided about the

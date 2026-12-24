@@ -7,9 +7,8 @@
 //!
 //! The model service charges less for the start of a request that it has seen before. So a session
 //! always has the model, the tools and the instructions that it began with, see [`pinned`].
-//!
-//! `TODO(aimpact-inc/pi-runtime#<n>)` marks what this module cannot do before pi can.
 
+mod release;
 mod service;
 mod session;
 mod tools;
@@ -20,11 +19,15 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Provider, Runtime, Session,
-    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
+    Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError, Provider,
+    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, Session, SessionRef,
+    StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use session::Link;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -43,6 +46,10 @@ const END_WITHIN: Duration = Duration::from_millis(1500);
 /// How long a session may take to end, with pi and every tool. The rest of the time that the device
 /// waits is for the end of this process.
 const CLOSE_WITHIN: Duration = Duration::from_secs(4);
+/// How long a one-shot `--list-providers` or `--list-models` call may take.
+const DISCOVERY_WITHIN: Duration = Duration::from_secs(30);
+/// Upper bound for one JSON catalog line returned by pi-runtime (matches pi's 4 MiB RPC limit).
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const _: () = {
     assert!(EXIT_WITHIN.as_millis() + END_WITHIN.as_millis() < CLOSE_WITHIN.as_millis());
     assert!(CLOSE_WITHIN.as_millis() < pipe::CLOSE_WITHIN.as_millis());
@@ -57,9 +64,31 @@ pub(crate) fn driver() -> Driver {
             Box::new(Pi {
                 descriptor: descriptor(),
                 trees,
+                pin: Pin::Release,
             })
         },
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn unpinned_driver() -> Driver {
+    Driver {
+        descriptor: descriptor(),
+        runtime: |trees| {
+            Box::new(Pi {
+                descriptor: descriptor(),
+                trees,
+                pin: Pin::Unpinned,
+            })
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pin {
+    Release,
+    #[cfg(feature = "testing")]
+    Unpinned,
 }
 
 fn descriptor() -> Descriptor {
@@ -82,6 +111,7 @@ fn descriptor() -> Descriptor {
         provider: true,
         subscription: false,
         images: true,
+        skills: true,
     }
 }
 
@@ -89,6 +119,7 @@ fn descriptor() -> Descriptor {
 struct Pi {
     descriptor: Descriptor,
     trees: Arc<ProcessTrees>,
+    pin: Pin,
 }
 
 /// The directory of the session. pi makes a new session of an id that it does not know, so the
@@ -118,12 +149,14 @@ fn pinned(
     directory: &Path,
     provider: &Provider,
     tools: Value,
+    skills: &[Value],
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
     let now = json!({
         "service": service::identity(provider, launch.images),
         "tools": tools,
         "instructions": launch.instructions,
+        "skills": skills,
     });
     if launch.resume.is_none() {
         fs::write(file, now.to_string()).map_err(failed)?;
@@ -142,6 +175,10 @@ fn pinned(
         let reason = "it began with other instructions";
         return Err(OpenError::NotResumable(reason.into()));
     }
+    let first_skills = first.get("skills").cloned().unwrap_or_else(|| json!([]));
+    if first_skills != now["skills"] {
+        return Err(OpenError::NotResumable("it began with other skills".into()));
+    }
     if first["tools"] != tools {
         let names = |tools: &Value| -> Vec<String> {
             let tools = tools.as_array().into_iter().flatten();
@@ -157,15 +194,282 @@ fn pinned(
 }
 
 /// The device brings pi along, so nobody searches for it.
-fn program(launch: &Launch) -> Result<PathBuf, OpenError> {
-    // TODO(aimpact-inc/pi-runtime#16): compare the program with a pinned release.
-    let program = launch.executable.clone();
-    let program = program.ok_or_else(|| OpenError::Missing("executable".into()))?;
+fn verify_program(
+    executable: Option<&Path>,
+    pin: Pin,
+) -> Result<(PathBuf, Option<&'static release::Pinned>), OpenError> {
+    let program = executable.ok_or_else(|| OpenError::Missing("executable".into()))?;
     if !program.is_absolute() || !program.is_file() {
         let reason = format!("{} is no absolute path of a file", program.display());
         return Err(unavailable(UnavailableCause::NotInstalled, &reason));
     }
-    Ok(program)
+    match pin {
+        Pin::Release => {
+            let pinned = release::current()?;
+            release::check_executable(program, pinned)?;
+            Ok((program.to_path_buf(), Some(pinned)))
+        }
+        #[cfg(feature = "testing")]
+        Pin::Unpinned => Ok((program.to_path_buf(), None)),
+    }
+}
+
+fn program(
+    launch: &Launch,
+    pin: Pin,
+) -> Result<(PathBuf, Option<&'static release::Pinned>), OpenError> {
+    verify_program(launch.executable.as_deref(), pin)
+}
+
+struct RemoveFileGuard(PathBuf);
+
+impl Drop for RemoveFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Queries the SHA-256-pinned pi-runtime executable for its built-in provider catalog.
+pub(crate) async fn list_providers(
+    records: PathBuf,
+    executable: PathBuf,
+) -> Result<Vec<ProviderPreset>, OpenError> {
+    let cwd = executable.parent().unwrap_or(&records).to_path_buf();
+    let args = vec![OsString::from("--list-providers")];
+    let frame = run_catalog(records, executable, cwd, args, None, "providers").await?;
+    parse_providers(frame).map_err(failed)
+}
+
+/// Runs live model discovery through the SHA-256-pinned pi-runtime executable.
+pub(crate) async fn list_models(
+    records: PathBuf,
+    scratch: PathBuf,
+    executable: PathBuf,
+    provider: Provider,
+    key: Option<ProviderKey>,
+) -> Result<Vec<DiscoveredModel>, OpenError> {
+    if !scratch.is_absolute() {
+        return Err(failed("the scratch directory must be absolute"));
+    }
+    let config = service::discovery_config(&provider, key.as_ref())?;
+    let file = scratch.join(format!("pi-models-{}.json", Uuid::new_v4()));
+    let write_path = file.clone();
+    spawn_blocking(move || fs::write(&write_path, config.to_string()))
+        .await
+        .map_err(failed)?
+        .map_err(failed)?;
+    let _cleanup = RemoveFileGuard(file.clone());
+    let mut args = vec![
+        OsString::from("--list-models"),
+        OsString::from("--host-config"),
+        file.into(),
+    ];
+    if key.is_some() {
+        args.push(OsString::from("--rpc-startup-credential"));
+    }
+    let frame = run_catalog(records, executable, scratch, args, key, "models").await?;
+    parse_models(frame).map_err(failed)
+}
+
+async fn run_catalog(
+    records: PathBuf,
+    executable: PathBuf,
+    cwd: PathBuf,
+    args: Vec<OsString>,
+    key: Option<ProviderKey>,
+    expected_kind: &'static str,
+) -> Result<Value, OpenError> {
+    let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let spawned = spawn_blocking(move || {
+        let (program, _) = verify_program(Some(&executable), Pin::Release)?;
+        let trees = ProcessTrees::open(&records).map_err(failed)?;
+        let root = Root {
+            program,
+            args,
+            env,
+            cwd,
+        };
+        let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
+            SpawnError::Start(error) => {
+                unavailable(UnavailableCause::NotExecutable, &error.to_string())
+            }
+            SpawnError::Own(_) => failed(error),
+        })?;
+        Ok::<_, OpenError>((tree, pipes))
+    });
+    let (tree, pipes) = spawned.await.map_err(failed)??;
+    let tree = Tree(Arc::new(Mutex::new(tree)));
+    let Pipes {
+        stdin,
+        stdout,
+        stderr,
+    } = pipes;
+    let last_words = drain_stderr(stderr);
+    let exchange = async {
+        let broken = |error: io::Error| error.to_string();
+        let mut stdin = ChildStdin::from_std(stdin).map_err(broken)?;
+        let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
+        if let Some(key) = &key {
+            send_startup_credential(&mut stdin, &mut stdout, key).await?;
+        }
+        drop(stdin);
+        let frame = until_bounded(&mut stdout, expected_kind, MAX_CATALOG_BYTES).await?;
+        let _ = timeout(EXIT_WITHIN, drain_eof(&mut stdout)).await;
+        Ok::<Value, String>(frame)
+    };
+    let result = match timeout(DISCOVERY_WITHIN, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err("pi catalog request timed out".into()),
+    };
+    tree.end().await?;
+    match result {
+        Ok(frame) => Ok(frame),
+        Err(reason) => {
+            let last_words = last_words.await.unwrap_or_default();
+            if last_words.is_empty() {
+                Err(failed(reason))
+            } else {
+                Err(failed(format!("{reason}: {last_words}")))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProviders {
+    #[serde(rename = "type")]
+    kind: String,
+    version: u64,
+    providers: Vec<RawPreset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPreset {
+    provider: String,
+    name: String,
+    access: ProviderAccess,
+    #[serde(default)]
+    plan: Option<String>,
+    routes: Vec<RawRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRoute {
+    api: String,
+    base_url: String,
+    #[serde(default)]
+    native_search: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawModels {
+    #[serde(rename = "type")]
+    kind: String,
+    version: u64,
+    models: Vec<RawModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawModel {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    supports_tools: Option<bool>,
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    supports_reasoning: Option<bool>,
+    #[serde(default)]
+    native_apis: Vec<String>,
+    #[serde(default)]
+    recommended: Option<String>,
+}
+
+fn parse_providers(frame: Value) -> Result<Vec<ProviderPreset>, String> {
+    let raw: RawProviders = serde_json::from_value(frame).map_err(|error| error.to_string())?;
+    if raw.kind != "providers" || raw.version != 1 {
+        return Err(format!(
+            "unexpected provider catalog header: {} v{}",
+            raw.kind, raw.version
+        ));
+    }
+    raw.providers
+        .into_iter()
+        .map(|preset| {
+            let routes = preset
+                .routes
+                .into_iter()
+                .map(|route| {
+                    let protocol = service::parse_api(&route.api).ok_or_else(|| {
+                        format!("unknown protocol `{}` in provider catalog", route.api)
+                    })?;
+                    Ok(ProviderRoute {
+                        protocol,
+                        base_url: route.base_url,
+                        native_search: route.native_search,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(ProviderPreset {
+                provider: preset.provider,
+                name: preset.name,
+                access: preset.access,
+                plan: preset.plan,
+                routes,
+            })
+        })
+        .collect()
+}
+
+fn parse_models(frame: Value) -> Result<Vec<DiscoveredModel>, String> {
+    let raw: RawModels = serde_json::from_value(frame).map_err(|error| error.to_string())?;
+    if raw.kind != "models" || raw.version != 1 {
+        return Err(format!(
+            "unexpected model catalog header: {} v{}",
+            raw.kind, raw.version
+        ));
+    }
+    raw.models
+        .into_iter()
+        .map(|model| {
+            let native_apis = model
+                .native_apis
+                .into_iter()
+                .map(|name| {
+                    service::parse_api(&name)
+                        .ok_or_else(|| format!("unknown protocol `{name}` in model catalog"))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let recommended = model
+                .recommended
+                .map(|name| {
+                    service::parse_api(&name)
+                        .ok_or_else(|| format!("unknown protocol `{name}` in model catalog"))
+                })
+                .transpose()?;
+            Ok(DiscoveredModel {
+                id: model.id,
+                name: model.name,
+                context_window: model.context_window,
+                max_tokens: model.max_tokens,
+                supports_tools: model.supports_tools,
+                input_modalities: model.input_modalities,
+                supports_reasoning: model.supports_reasoning,
+                native_apis,
+                recommended,
+            })
+        })
+        .collect()
 }
 
 fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
@@ -174,14 +478,23 @@ fn unavailable(cause: UnavailableCause, reason: &str) -> OpenError {
 }
 
 /// `config` is what pi reads when it starts. The key is not in it. Blocks, because it writes that.
-fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Result<Root, OpenError> {
-    let program = program(launch)?;
+fn root(
+    launch: &Launch,
+    program: PathBuf,
+    id: &str,
+    directory: &Path,
+    mut config: Value,
+    skills: &[Value],
+) -> Result<Root, OpenError> {
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
     config["sessionDir"] = path.into();
     config["sessionId"] = id.into();
     if let Some(instructions) = &launch.instructions {
         config["systemPrompt"] = instructions.as_str().into();
+    }
+    if !skills.is_empty() {
+        config["skills"] = Value::Array(skills.to_vec());
     }
     let file = launch.scratch.join("pi.json");
     fs::write(&file, config.to_string()).map_err(failed)?;
@@ -206,7 +519,7 @@ fn root(launch: &Launch, id: &str, directory: &Path, mut config: Value) -> Resul
 fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let mut config = service::config(&provider)?;
+    let mut config = service::config(&provider, launch.provider_key.as_ref())?;
     if launch.images {
         config["inputModalities"] = json!(["text", "image"]);
     }
@@ -221,21 +534,28 @@ impl Runtime for Pi {
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
         configured(&launch)?;
-        let program = spawn_blocking(move || {
+        let pin = self.pin;
+        let found = spawn_blocking(move || {
+            let (executable, release) = program(&launch, pin)?;
+            crate::skills::validate(&launch)?;
             // Before anybody claims the task.
             if launch.resume.is_some() {
                 directory(&launch)?;
             }
-            program(&launch)
+            Ok::<_, OpenError>(Found {
+                executable,
+                version: release.map(|release| release.version.clone()),
+            })
         });
-        Ok(Found {
-            executable: program.await.map_err(failed)??,
-            version: None,
-        })
+        found.await.map_err(failed)?
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (provider, config) = configured(&launch)?;
+        let (pin, check) = (self.pin, launch.clone());
+        let (executable, release) = spawn_blocking(move || program(&check, pin))
+            .await
+            .map_err(failed)??;
         let host = HostTools::connect(&launch.mcp_servers).await;
         let host = host.map_err(OpenError::Failed)?;
         let (trees, start) = (self.trees.clone(), launch.clone());
@@ -248,8 +568,9 @@ impl Runtime for Pi {
                 host,
             };
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
-            let root = root(&start, &session.0, &directory, config)?;
+            let skills = crate::skills::for_pi(&start)?;
+            let definitions = pinned(&start, &directory, &provider, tools.definitions(), &skills)?;
+            let root = root(&start, executable, &session.0, &directory, config, &skills)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
                     unavailable(UnavailableCause::NotExecutable, &error.to_string())
@@ -260,7 +581,8 @@ impl Runtime for Pi {
         });
         let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
         let tree = Tree(Arc::new(Mutex::new(tree)));
-        let (connected, last_words) = connect(pipes, &session, launch, tools, definitions).await;
+        let (connected, last_words) =
+            connect(pipes, &session, release, launch, tools, definitions).await;
         match connected {
             Ok((link, events)) => {
                 let control = Arc::new(PiControl {
@@ -304,20 +626,8 @@ impl Tree {
 
 type Connected = Result<(Arc<Link>, mpsc::Receiver<Event>), String>;
 
-/// Also gives the end of what pi writes to stderr, when pi has closed it.
-async fn connect(
-    pipes: Pipes,
-    session: &SessionRef,
-    launch: Launch,
-    tools: PiTools,
-    definitions: Value,
-) -> (Connected, JoinHandle<String>) {
-    let Pipes {
-        stdin,
-        stdout,
-        stderr,
-    } = pipes;
-    let last_words = tokio::spawn(async move {
+fn drain_stderr(stderr: std::process::ChildStderr) -> JoinHandle<String> {
+    tokio::spawn(async move {
         let Ok(mut stderr) = ChildStderr::from_std(stderr) else {
             return String::new();
         };
@@ -327,26 +637,49 @@ async fn connect(
             end.drain(..end.len().saturating_sub(REASON_BYTES));
         }
         String::from_utf8_lossy(&end).trim().into()
-    });
+    })
+}
+
+async fn send_startup_credential(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    key: &ProviderKey,
+) -> Result<(), String> {
+    let broken = |error: io::Error| error.to_string();
+    until_bounded(stdout, "startup_credential_request", MAX_CATALOG_BYTES).await?;
+    let key = key.expose().as_bytes();
+    let length = u32::try_from(key.len()).map_err(|_| "the key is too long")?;
+    let length = length.to_be_bytes();
+    stdin.write_all(&length).await.map_err(broken)?;
+    stdin.write_all(key).await.map_err(broken)?;
+    stdin.flush().await.map_err(broken)?;
+    Ok(())
+}
+
+/// Also gives the end of what pi writes to stderr, when pi has closed it.
+async fn connect(
+    pipes: Pipes,
+    session: &SessionRef,
+    release: Option<&release::Pinned>,
+    launch: Launch,
+    tools: PiTools,
+    definitions: Value,
+) -> (Connected, JoinHandle<String>) {
+    let Pipes {
+        stdin,
+        stdout,
+        stderr,
+    } = pipes;
+    let last_words = drain_stderr(stderr);
     let connected = async {
         let broken = |error: io::Error| error.to_string();
         let mut stdin = ChildStdin::from_std(stdin).map_err(broken)?;
         let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
         if let Some(key) = &launch.provider_key {
-            until(&mut stdout, "startup_credential_request").await?;
-            let key = key.expose().as_bytes();
-            let length = u32::try_from(key.len()).map_err(|_| "the key is too long")?;
-            let length = length.to_be_bytes();
-            stdin.write_all(&length).await.map_err(broken)?;
-            stdin.write_all(key).await.map_err(broken)?;
+            send_startup_credential(&mut stdin, &mut stdout, key).await?;
         }
-        // TODO(aimpact-inc/pi-runtime#16): also check the version and commit in `build`.
         let ready = until(&mut stdout, "ready").await?;
-        let spoken = ["protocol", "profile", "version", "contractVersion"];
-        let spoken = json!(spoken.map(|part| &ready[part]));
-        if spoken != json!(["rpi", "host", 1, 1]) || ready["sessionId"] != session.0 {
-            return Err(format!("the program speaks another protocol: {spoken}"));
-        }
+        release::verify_ready(&ready, session, release)?;
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
         match link.prepare().await {
             Ok(()) => Ok((link, events)),
@@ -367,11 +700,63 @@ async fn until(stdout: &mut BufReader<ChildStdout>, kind: &str) -> Result<Value,
     }
 }
 
+async fn until_bounded(
+    stdout: &mut BufReader<ChildStdout>,
+    kind: &str,
+    limit: usize,
+) -> Result<Value, String> {
+    loop {
+        match read_bounded_line(stdout, limit).await {
+            Ok(Some(frame)) if frame["type"] == kind => return Ok(frame),
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("pi exited".into()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+async fn drain_eof(stdout: &mut BufReader<ChildStdout>) {
+    let mut scratch = [0_u8; 256];
+    while let Ok(1..) = stdout.read(&mut scratch).await {}
+}
+
 /// `None` at the end of the pipe.
 async fn read(stdout: &mut BufReader<ChildStdout>) -> io::Result<Option<Value>> {
     let mut line = Vec::new();
     if stdout.read_until(b'\n', &mut line).await? == 0 {
         return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&line)?))
+}
+
+async fn read_bounded_line(
+    stdout: &mut BufReader<ChildStdout>,
+    limit: usize,
+) -> io::Result<Option<Value>> {
+    let mut line = Vec::new();
+    loop {
+        let chunk = stdout.fill_buf().await?;
+        if chunk.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if line.len().saturating_add(take) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pi catalog output exceeds {limit} bytes"),
+            ));
+        }
+        line.extend_from_slice(&chunk[..take]);
+        stdout.consume(take);
+        if done {
+            break;
+        }
     }
     Ok(Some(serde_json::from_slice(&line)?))
 }
@@ -425,5 +810,90 @@ impl Control for PiControl {
         };
         let ended = timeout(CLOSE_WITHIN, both).await;
         ended.unwrap_or_else(|_| Err(StillRunning("the session did not end in time".into())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use byok_runtime::Protocol;
+
+    #[test]
+    fn parses_catalog_frames_and_rejects_unknown_protocols() {
+        let providers = parse_providers(json!({
+            "type": "providers",
+            "version": 1,
+            "providers": [
+                {
+                    "provider": "zai",
+                    "name": "Z.ai Coding Plan",
+                    "access": "api",
+                    "plan": "coding",
+                    "routes": [
+                        {
+                            "api": "openai-completions",
+                            "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+                            "nativeSearch": "zai"
+                        },
+                        {
+                            "api": "anthropic-messages",
+                            "baseUrl": "https://api.z.ai/api/anthropic"
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].access, ProviderAccess::Api);
+        assert_eq!(providers[0].plan.as_deref(), Some("coding"));
+        assert_eq!(providers[0].routes[0].protocol, Protocol::OpenAiChat);
+        assert_eq!(providers[0].routes[0].native_search.as_deref(), Some("zai"));
+        assert_eq!(providers[0].routes[1].protocol, Protocol::AnthropicMessages);
+
+        let models = parse_models(json!({
+            "type": "models",
+            "version": 1,
+            "provider": "magpie",
+            "plan": null,
+            "models": [
+                {
+                    "id": "claude-sonnet-4-6",
+                    "name": "Claude Sonnet 4.6",
+                    "contextWindow": 200000,
+                    "maxTokens": 64000,
+                    "supportsTools": true,
+                    "inputModalities": ["text", "image"],
+                    "supportsReasoning": true,
+                    "nativeApis": ["anthropic-messages", "openai-completions"],
+                    "recommended": "anthropic-messages"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-sonnet-4-6");
+        assert_eq!(
+            models[0].native_apis,
+            vec![Protocol::AnthropicMessages, Protocol::OpenAiChat]
+        );
+        assert_eq!(models[0].recommended, Some(Protocol::AnthropicMessages));
+
+        assert!(
+            parse_providers(json!({
+                "type": "providers",
+                "version": 2,
+                "providers": []
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_models(json!({
+                "type": "models",
+                "version": 1,
+                "models": [{"id": "m", "recommended": "not-an-api"}]
+            }))
+            .is_err()
+        );
     }
 }

@@ -32,10 +32,6 @@ const TURN_WITHIN: Duration = Duration::from_secs(10);
 /// How much of the reason for a failed call the model reads. More could make the frame too long, and
 /// then pi would wait for a day.
 const ERROR_CHARS: usize = 16 * 1024;
-/// What the model reads in the place of a result that nobody has. It is also true of a call that did
-/// not begin, and pi cannot always tell the two apart.
-const UNKNOWN: &str = "The call was interrupted and its outcome is unknown. It may have taken \
-                       effect. Check that before you repeat it.";
 
 /// What the control and the tasks of a session share.
 pub(super) struct Link {
@@ -43,12 +39,14 @@ pub(super) struct Link {
     changed: Notify,
     protocol: Option<Protocol>,
     key: Option<ProviderKey>,
+    redactor: Redactor,
     gate: Option<Arc<dyn ToolGate>>,
     tools: PiTools,
     /// What pi and the model know about them.
     definitions: Value,
     /// The longest line that pi reads.
     frame_bytes: u64,
+    supports_discard_turn: bool,
 }
 
 struct State {
@@ -57,7 +55,6 @@ struct State {
     /// Without it stdin closes, and pi stops the run and exits.
     stdin: Option<mpsc::Sender<Vec<u8>>>,
     turn: Option<Turn>,
-    leaving: Option<Leaving>,
     frames: u64,
     asked: BTreeMap<u64, oneshot::Sender<Result<Value, Refused>>>,
     /// The tools that run for pi, by the id of its request, with whether they have to stop. A call
@@ -88,16 +85,6 @@ struct Turn {
     /// The steers that pi has not put into the conversation, by the ids of their frames. It takes
     /// them in this order.
     steers: VecDeque<(u64, oneshot::Sender<Result<(), ControlError>>)>,
-}
-
-/// How far pi has got with a turn that it only resumes in order to give it up. The device hears
-/// nothing of it.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-enum Leaving {
-    Resumed,
-    /// pi has handed over a call, which nobody runs.
-    Handed,
-    Settled,
 }
 
 /// Why pi did not do it.
@@ -139,7 +126,17 @@ impl Link {
             tool["parallel"] = tools.only_reads(name).into();
         }
         let frame_bytes = ready["limits"]["frameBytes"].as_u64().unwrap_or(0);
-        let (link, lines, events) = Self::new(EVENTS, frame_bytes, launch, tools, definitions);
+        let supports_discard_turn = ready["supportedCommands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command == "discard_turn"));
+        let (link, lines, events) = Self::new(
+            EVENTS,
+            frame_bytes,
+            supports_discard_turn,
+            launch,
+            tools,
+            definitions,
+        );
         tokio::spawn(write(stdin, lines));
         tokio::spawn(link.clone().listen(stdout));
         (link, events)
@@ -148,6 +145,7 @@ impl Link {
     fn new(
         places: usize,
         frame_bytes: u64,
+        supports_discard_turn: bool,
         launch: Launch,
         tools: PiTools,
         definitions: Value,
@@ -161,22 +159,24 @@ impl Link {
             out: Some(Out { events, last }),
             stdin: Some(stdin),
             turn: None,
-            leaving: None,
             frames: 0,
             asked: BTreeMap::new(),
             calls: BTreeMap::new(),
             closing: false,
             reason: String::new(),
         };
+        let redactor = Redactor::new(launch.provider_key.as_ref(), &launch.mcp_servers);
         let link = Self {
             state: Mutex::new(state),
             changed: Notify::new(),
             protocol: launch.provider.map(|provider| provider.protocol),
             key: launch.provider_key,
+            redactor,
             gate: launch.tool_gate,
             tools,
             definitions,
             frame_bytes,
+            supports_discard_turn,
         };
         (Arc::new(link), lines, received)
     }
@@ -242,84 +242,27 @@ impl Link {
             .await
     }
 
-    /// pi takes no prompt while it has an interrupted turn. Every call without a result gets
-    /// [`UNKNOWN`], and then the turn is given up. No call runs again.
+    /// pi takes no prompt while it has an interrupted turn. `discard_turn` atomically retires every
+    /// pending operation without dispatching tools or sending another model request.
     async fn recover(&self) -> Result<(), Refused> {
-        let mut before = Value::Null;
-        loop {
-            let state = self.ask(json!({"type": "get_state"})).await?;
-            let state = json!([state["turnId"], state["pendingOperations"]]);
-            if state == json!([null, []]) {
-                return Ok(());
-            }
-            if state == before {
-                let reason = "pi does not give up the interrupted turn".into();
-                return Err(Refused::Because(reason));
-            }
-            let mut operations = state[1].as_array().into_iter().flatten();
-            let handed = operations.clone().find(|call| call["dispatched"] == true);
-            if let Some(operation) = handed {
-                let result =
-                    json!({"isError": true, "content": [{"type": "text", "text": UNKNOWN}]});
-                self.ask(
-                    json!({"type": "resolve_external_tool", "status": "completed",
-                    "operationId": operation["operationId"], "toolName": operation["toolName"],
-                    "argumentsSha256": operation["argumentsSha256"], "result": result}),
-                )
-                .await?;
-            } else if let Some(operation) = operations.next() {
-                // pi takes a result only for a call that it has handed over, and hands it over only
-                // to a tool that it has. Nothing stands behind this one.
-                let tool = json!({"name": operation["toolName"], "description": "",
-                    "inputSchema": {"type": "object"}});
-                self.configure(json!([tool])).await?;
-                self.leave(true).await?;
-            } else {
-                // The request that can go out has the tools of all others, so the model service
-                // knows its start.
-                self.register().await?;
-                self.leave(false).await?;
-            }
-            before = state;
+        let state = self.ask(json!({"type": "get_state"})).await?;
+        let pending_empty = state["pendingOperations"]
+            .as_array()
+            .is_none_or(Vec::is_empty);
+        if state["turnId"].is_null() && pending_empty {
+            return Ok(());
         }
-    }
-
-    /// Resumes the turn and stops it at once, or when pi has handed over the next call.
-    ///
-    /// pi has no command that only gives up a turn. So a request to the model can go out, and the
-    /// stop then cuts it off.
-    async fn leave(&self, handover: bool) -> Result<(), Refused> {
-        let abort = json!({"type": "abort"});
-        let resumed = {
-            let mut state = self.state();
-            state.leaving = Some(Leaving::Resumed);
-            let resumed = self.request(&mut state, json!({"type": "resume_pending"}))?;
-            if !handover {
-                self.send(&mut state, abort.clone())?;
-            }
-            resumed
-        };
-        let resumed = resumed.await.unwrap_or(Err(Refused::Closed))?;
-        if resumed["resumed"] != true {
-            let reason = "pi did not resume the interrupted turn".into();
-            return Err(Refused::Because(reason));
+        if !self.supports_discard_turn {
+            return Err(Refused::Because(
+                "pi does not support discard_turn to recover an interrupted turn".into(),
+            ));
         }
-        if handover {
-            self.reached(Leaving::Handed).await?;
-            self.ask(abort).await?;
+        let mut request = json!({"type": "discard_turn"});
+        if let Some(turn_id) = state["turnId"].as_str().filter(|id| !id.is_empty()) {
+            request["turnId"] = json!(turn_id);
         }
-        self.reached(Leaving::Settled).await?;
-        self.state().leaving = None;
+        self.ask(request).await?;
         Ok(())
-    }
-
-    async fn reached(&self, step: Leaving) -> Result<(), Refused> {
-        self.wait(|state| match state.leaving {
-            _ if state.out.is_none() => Some(Err(Refused::Closed)),
-            Some(leaving) if leaving >= step => Some(Ok(())),
-            _ => None,
-        })
-        .await
     }
 
     /// What the frame of a prompt or a steer says. The images get smaller until all of them fit.
@@ -568,14 +511,6 @@ impl Link {
         if kind == "response" {
             return self.response(state, frame);
         }
-        if let Some(leaving) = &mut state.leaving {
-            match kind {
-                "external_tool_request" => *leaving = Leaving::Handed,
-                "agent_settled" => *leaving = Leaving::Settled,
-                _ => {}
-            }
-            return self.changed.notify_waiters();
-        }
         let Some(turn) = &mut state.turn else { return };
         // These two do not name the turn, but no other can run.
         match kind {
@@ -761,8 +696,8 @@ impl Link {
             },
             Err(error) => error,
         };
-        // pi would not take it with the key.
-        let error = Redactor::new(self.key.as_ref(), &[]).text(error);
+        // pi would not take it with the key, and the model must not see an MCP capability URL.
+        let error = self.redactor.text(error);
         let error: String = error.chars().take(ERROR_CHARS).collect();
         let _ = answer("error", error.into()).await;
     }
@@ -885,11 +820,16 @@ mod tests {
                 subscription: false,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
-                mcp_servers: Vec::new(),
+                mcp_servers: vec![byok_runtime::McpServer {
+                    name: "host".into(),
+                    url: "http://127.0.0.1:9/capability-secret-token-123456".into(),
+                }],
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                without_asking: false,
                 images: true,
+                skills: Vec::new(),
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());
@@ -898,7 +838,7 @@ mod tests {
                 built_in: Tools::open(&launch, trees).unwrap(),
                 host: HostTools::default(),
             };
-            let (link, lines, events) = Link::new(places, 200, launch, tools, json!([]));
+            let (link, lines, events) = Link::new(places, 200, true, launch, tools, json!([]));
             link.prompt(says("a")).unwrap();
             link.frame(&json!({"type": "response", "id": 1, "success": true,
                 "data": {"turnId": "t"}}));
@@ -1139,6 +1079,18 @@ mod tests {
             pi.link.frame(&taken);
             answer.await.unwrap();
         }
+        let link = pi.link.clone();
+        let leak = Err(format!(
+            "failed with {KEY} at /capability-secret-token-123456"
+        ));
+        let answer = tokio::spawn(async move { link.answer("r", leak).await });
+        let error = pi.hears().await;
+        let text = error["error"].as_str().unwrap();
+        assert!(!text.contains(KEY), "{text}");
+        assert!(!text.contains("capability-secret-token-123456"), "{text}");
+        let taken = json!({"type": "response", "id": error["id"], "success": true});
+        pi.link.frame(&taken);
+        answer.await.unwrap();
     }
 
     #[test]

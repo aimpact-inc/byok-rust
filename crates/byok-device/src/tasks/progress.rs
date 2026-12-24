@@ -12,8 +12,8 @@ use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::{BlobRef, ToolCallId};
 use byok_wire::v9::event::{
-    AgentEvent, ReceivedEvent, Spill, SpilledBytes, SpilledContentType, SpilledField, ToolValue,
-    UnstoredReason,
+    AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, Spill, SpilledBytes, SpilledContentType,
+    SpilledField, ToolValue, UnstoredReason,
 };
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{PlainProgress, Progress};
@@ -204,8 +204,9 @@ impl Streams {
             if stream.started {
                 self.send(attempt, stream);
             } else if bytes > MOST_BATCH_BYTES {
-                // The start waits for the disk, and the view of it can wait no longer.
-                stream.events.clear();
+                // The start waits for the disk, and the view of it can wait no longer. Keep the
+                // latest harness todo call so its step counts still reach the Host.
+                stream.clear_keeping_latest_todo();
             }
         } else if stream.started && !stream.armed {
             stream.armed = true;
@@ -312,6 +313,80 @@ impl Streams {
 }
 
 impl Stream {
+    /// Drops buffered pre-start events on overflow while keeping the latest readable harness todo
+    /// call (`todo`, `TodoWrite`, `update_plan`) so Host progress counts are not lost.
+    fn clear_keeping_latest_todo(&mut self) {
+        let mut latest_pair: Option<(Option<usize>, usize)> = None;
+        let mut latest_pending_use: Option<usize> = None;
+        let mut pending_uses: HashMap<String, usize> = HashMap::new();
+        for (index, item) in self.events.iter().enumerate() {
+            match &item.event {
+                AgentEvent::ToolUse {
+                    tool,
+                    tool_call_id,
+                    spill: None,
+                    ..
+                } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                    if let Some(id) = tool_call_id {
+                        pending_uses.insert(id.as_str().to_owned(), index);
+                    }
+                    latest_pending_use = Some(index);
+                }
+                AgentEvent::ToolResult {
+                    tool,
+                    tool_call_id,
+                    is_error,
+                    spill,
+                    ..
+                } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                    let matched = tool_call_id
+                        .as_ref()
+                        .and_then(|id| pending_uses.remove(id.as_str()));
+                    let counts = if tool == "todo" {
+                        *is_error == Some(false) && spill.is_none()
+                    } else {
+                        *is_error != Some(true)
+                            && matched.is_some_and(|i| {
+                                matches!(
+                                    &self.events[i].event,
+                                    AgentEvent::ToolUse { spill: None, .. }
+                                )
+                            })
+                    };
+                    if counts {
+                        latest_pair = Some((matched, index));
+                    }
+                }
+                AgentEvent::Progress { .. }
+                | AgentEvent::ToolUse { .. }
+                | AgentEvent::ToolResult { .. }
+                | AgentEvent::Artifact { .. }
+                | AgentEvent::TurnEnd {}
+                | AgentEvent::ServiceTier { .. }
+                | AgentEvent::Error { .. }
+                | AgentEvent::SubagentStart { .. }
+                | AgentEvent::SubagentEnd { .. }
+                | AgentEvent::Usage { .. } => {}
+            }
+        }
+        let mut keep = [None, None, None];
+        if let Some((use_idx, res_idx)) = latest_pair {
+            keep[0] = use_idx;
+            keep[1] = Some(res_idx);
+        }
+        if let Some(pending_idx) = latest_pending_use
+            && keep.iter().all(|kept| *kept != Some(pending_idx))
+        {
+            keep[2] = Some(pending_idx);
+        }
+        let mut index = 0usize;
+        self.events.retain(|_| {
+            let retain = keep.contains(&Some(index));
+            index += 1;
+            retain
+        });
+    }
+
     /// Every upload that still runs ends, and its event says so.
     fn give_up(&mut self) {
         let late = BlobError::Unavailable("it took too long".to_owned());

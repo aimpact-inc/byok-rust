@@ -38,6 +38,8 @@ pub struct Thread {
     provider: Option<String>,
     /// Why the Bot chose that model. Absent when it did not.
     provider_reason: Option<String>,
+    /// The model that the thread would have, if it could have taken work.
+    pub(super) replaces: Option<Replaced>,
     /// The account of the last run. The Host stays with it while it can take work, because another
     /// one cannot continue the session or use the cache of the vendor.
     account: Option<Account>,
@@ -50,6 +52,24 @@ pub struct Thread {
     cleared: Option<Cleared>,
     /// Each of them has work for its root here, and the limits of a root bound that.
     pub(super) untold: Vec<Untold>,
+}
+
+/// The owner picked a model for new threads of the Bot, and it could take no work when the thread got
+/// its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Replaced {
+    pub picked: String,
+    pub reason: WhyReplaced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyReplaced {
+    /// The owner has to sign in again.
+    ReauthRequired,
+    ProviderExhausted,
+    /// Every other reason, for example that the device does not have it.
+    Unavailable,
 }
 
 /// Where the owner cleared the context the last time. Every message stays, and the Bot starts anew:
@@ -88,7 +108,8 @@ pub enum State {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Open {
-    /// The next turn is the first. Work of the owner stands before background work.
+    /// The next turn is the first. Work of the owner stands before background work. Only a default
+    /// answer in the main thread stands behind all that came before it, until the owner writes.
     queue: Vec<Queued>,
     /// In the order in which the Bot asked.
     asks: Vec<Ask>,
@@ -369,6 +390,7 @@ impl Thread {
             turns: 0,
             provider,
             provider_reason: None,
+            replaces: None,
             account: None,
             state: State::Open(Open {
                 queue: Vec::new(),
@@ -406,6 +428,12 @@ impl Thread {
 
     pub fn provider_reason(&self) -> Option<&str> {
         self.provider_reason.as_deref()
+    }
+
+    /// Which model of the owner this one replaces, and why. `None` once the Bot chose another one for
+    /// the open thread, and when the owner named the model of the thread.
+    pub fn replaces(&self) -> Option<&Replaced> {
+        self.replaces.as_ref()
     }
 
     pub fn account(&self) -> Option<&Account> {
@@ -705,7 +733,9 @@ impl Thread {
 
     /// Queues a new turn in its place.
     pub(super) fn add(&mut self, new: New, now: u64) -> Result<Turn, Refusal> {
-        let ordinal = self.enqueue(Queued {
+        // An answer of the owner is a root of its own.
+        let is_default = matches!(new.source, Source::Answer { .. }) && new.root != new.id;
+        let queued = Queued {
             turn: new.id.clone(),
             root: new.root.clone(),
             since: now,
@@ -713,7 +743,8 @@ impl Thread {
             joins_until: new.joins_until,
             block: None,
             tries: 0,
-        })?;
+        };
+        let ordinal = self.enqueue(queued, is_default && self.is_main())?;
         Ok(Turn {
             id: new.id,
             thread: self.id.clone(),
@@ -729,6 +760,7 @@ impl Thread {
     pub(super) fn retarget(&mut self, provider: String, reason: String) {
         self.provider = Some(provider);
         self.provider_reason = Some(reason);
+        self.replaces = None;
         if let State::Open(open) = &mut self.state {
             // A turn of the owner can wait in front of the blocked one.
             for queued in &mut open.queue {
@@ -737,8 +769,8 @@ impl Thread {
         }
     }
 
-    /// Puts a turn in its place and returns its position in the thread's history.
-    fn enqueue(&mut self, queued: Queued) -> Result<u64, Refusal> {
+    /// Puts a turn in its place, or at the end, and returns its position in the thread's history.
+    fn enqueue(&mut self, queued: Queued, goes_last: bool) -> Result<u64, Refusal> {
         let open = self.open()?;
         if !open.has_room() {
             return Err(Refusal::QueueFull);
@@ -748,8 +780,14 @@ impl Thread {
         for other in queue.iter_mut() {
             other.joins_until = None;
         }
-        let behind = queue.iter().position(|other| other.lane > queued.lane);
-        queue.insert(behind.unwrap_or(queue.len()), queued);
+        let is_of_owner = queued.lane == Lane::Foreground && queued.root == queued.turn;
+        if is_of_owner {
+            // What went last before goes ahead of background work again.
+            queue.sort_by_key(|other| other.lane);
+        }
+        let last = queue.iter().rposition(|other| other.lane <= queued.lane);
+        let place = last.map_or(0, |last| last + 1);
+        queue.insert(if goes_last { queue.len() } else { place }, queued);
         self.turns += 1;
         Ok(self.turns)
     }
@@ -1004,6 +1042,7 @@ impl Thread {
         &mut self,
         run: RunId,
         setup: Setup,
+        replaces: Option<Replaced>,
         device: InstallationId,
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
@@ -1041,8 +1080,9 @@ impl Thread {
         if keeps_session {
             open.session = SessionSlot::Lent;
         }
-        if !is_main {
-            self.provider.get_or_insert_with(|| setup.provider.clone());
+        if !is_main && self.provider.is_none() {
+            self.provider = Some(setup.provider.clone());
+            self.replaces = replaces;
         }
         self.account = Some(setup.account.clone());
         effects.push(Effect::StartRun {

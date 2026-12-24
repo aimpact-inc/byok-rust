@@ -143,11 +143,15 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.provider = descriptor.provider.then(|| Provider {
             protocol: Protocol::AnthropicMessages,
             vendor: None,
+            plan: None,
             base_url: "http://127.0.0.1:1".into(),
             model: "m".into(),
             context_tokens: 2,
             output_tokens: 1,
             cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: std::collections::BTreeMap::new(),
         });
         // Only a probe searches.
         let refused = open(runtime, launch.clone()).await.map(drop);
@@ -160,13 +164,6 @@ async fn an_agent_that_cannot_run_is_not_available() {
             };
             let found = probe(runtime, launch.clone()).await.map(drop);
             let refused = open(runtime, launch).await.map(drop);
-            // TODO(aimpact-inc/pi-runtime#16): without a version, a program that exits at once could
-            // also be a pi that does not like its configuration.
-            if descriptor.provider && is_there {
-                assert_eq!(found, Ok(()));
-                assert!(matches!(refused, Err(OpenError::Failed(_))), "{refused:?}");
-                continue;
-            }
             assert_eq!(found, refused);
             let Err(OpenError::Unavailable(why)) = refused else {
                 panic!("{refused:?}");
@@ -718,7 +715,9 @@ impl RawWorker {
             tool_gate,
             file_scope: None,
             read_only: false,
+            without_asking: false,
             images: false,
+            skills: Vec::new(),
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

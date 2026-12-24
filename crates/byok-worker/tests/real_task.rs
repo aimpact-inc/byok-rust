@@ -155,6 +155,13 @@ fn real_agents() -> Checks {
                 )))
             }),
         ));
+        // Pi has no questions of its own.
+        if !agent.needs_profile {
+            checks.push((
+                format!("{}::the_user_can_let_it_work_without_asking", agent.id),
+                Box::new(|| Box::pin(the_user_can_let_it_work_without_asking(Rig::new(agent)))),
+            ));
+        }
         checks.push((
             format!("{}::a_bot_works_and_stops", agent.id),
             Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::Real(Rig::new(agent))))),
@@ -451,7 +458,9 @@ impl Scene {
             }
             Agent::Pi { stage, .. } => {
                 let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
-                (real::PROGRAM, "pi", stage.env(), Some(program.into()))
+                let mut env = stage.env();
+                env.insert(stage::FAKE_PI.into(), "1".into());
+                (program, "pi", env, Some(program.into()))
             }
             Agent::Real(rig) => {
                 let (launch, id) = (rig.launch(), rig.agent.id);
@@ -770,6 +779,44 @@ async fn the_instructions_of_the_host_stay(rig: Rig) {
         assert!(body.contains("say one"), "{body}");
         assert!(body.contains(projection::PERSONA), "{body}");
     }
+}
+
+/// And can take it back, also for a session that began with it.
+#[cfg(unix)]
+async fn the_user_can_let_it_work_without_asking(rig: Rig) {
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let Agent::Real(rig) = &scene.agent else {
+        unreachable!()
+    };
+    (rig.agent.forbid_one_command)(rig);
+    let file = scene.device.place.join("config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    let task = async |run: &str, session: Value| {
+        let made = rig.stage.path(run);
+        let prompt = format!("[[run touch {}]]", made.display());
+        scene
+            .submit_with(run, &prompt, json!({ "session": session }))
+            .await;
+        let running = scene.start();
+        let outcome = scene.outcome(run).await;
+        scene.device.stop(running).await;
+        (made.exists(), outcome)
+    };
+    let fresh = || json!({ "mode": "fresh" });
+    fs::write(&file, format!("run-without-asking = true\n{config}")).unwrap();
+    let (is_made, outcome) = task("run-1", fresh()).await;
+    assert!(is_made && outcome.starts_with("Completed"), "{outcome}");
+    let session = scene.completes().pop().unwrap().session_ref;
+
+    fs::write(&file, config).unwrap();
+    let resume = json!({ "mode": "resume", "sessionRef": session });
+    let (is_made, outcome) = task("run-2", resume).await;
+    assert!(
+        !is_made && outcome.contains("did not begin on this device"),
+        "{outcome}"
+    );
+    let (is_made, outcome) = task("run-3", fresh()).await;
+    assert!(!is_made && outcome.starts_with("Completed"), "{outcome}");
 }
 
 #[cfg(unix)]

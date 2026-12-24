@@ -17,6 +17,10 @@ pub(crate) struct Config {
     pub host: Option<String>,
     pub product: Option<String>,
     pub agents: Option<Vec<Agent>>,
+    /// The agents do what they would otherwise ask the user about. Whoever writes it for a person has
+    /// asked that person. It holds from the next start of byok.
+    #[serde(default)]
+    pub run_without_asking: bool,
     /// Names of variables that a service takes from the shell of the user for the agents.
     #[serde(default)]
     pub environment: Vec<String>,

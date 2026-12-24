@@ -222,8 +222,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo test --package byok-worker --test real_task --locked -- --ignored
 
-  # The same for pi-runtime, which has no release yet, so this builds one commit of it.
-  # TODO(aimpact-inc/pi-runtime#16): download a release and check its digest.
+  # The real program of pi-runtime from the pinned release in crates/byok-worker/src/pi/manifest.json.
   pi:
     if: contains(fromJSON('["all", "pi"]'), inputs.job)
     strategy:
@@ -231,7 +230,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -239,20 +238,52 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: aimpact-inc/pi-runtime
-          ref: 8aa3b18b2e7a61176f4249619721bde9a8077670
-          path: pi-runtime
-          persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
-      - name: Build pi-runtime
-        working-directory: pi-runtime
+      - name: Download and verify the pinned pi-runtime release
         run: |
-          cargo build --package pi-runtime --bin pi-runtime --locked
-          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
-          echo "BYOK_TEST_PI=$GITHUB_WORKSPACE/pi-runtime/target/debug/pi-runtime${suffix:-}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            target=x86_64-pc-windows-msvc
+            binary=pi-runtime.exe
+            dir="$(cygpath --unix "$RUNNER_TEMP")/pi-runtime"
+          else
+            target=x86_64-unknown-linux-gnu
+            binary=pi-runtime
+            dir="$RUNNER_TEMP/pi-runtime"
+          fi
+          manifest=crates/byok-worker/src/pi/manifest.json
+          version=$(jq -er '.version' "$manifest" | tr -d '\r')
+          archive=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .key' "$manifest" | tr -d '\r')
+          archive_sha=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .value.sha256' "$manifest" | tr -d '\r')
+          exe_sha=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .value.executableSha256' "$manifest" | tr -d '\r')
+
+          mkdir -p "$dir"
+          url="https://github.com/aimpact-inc/pi-runtime/releases/download/v${version}/${archive}"
+          curl --fail --silent --show-error --location --retry 3 --output "$dir/$archive" "$url"
+          actual_archive=$(sha256sum --binary < "$dir/$archive" | awk '{print $1}' | tr -d '\r')
+          if [ "$actual_archive" != "$archive_sha" ]; then
+            echo "archive SHA-256 mismatch: expected $archive_sha, got $actual_archive" >&2
+            exit 1
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            ARCHIVE_WIN=$(cygpath --windows "$dir/$archive") \
+            DIR_WIN=$(cygpath --windows "$dir") \
+              pwsh -NoProfile -Command 'Expand-Archive -Force -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DIR_WIN'
+          else
+            unzip -q -o "$dir/$archive" "$binary" -d "$dir"
+          fi
+          actual_exe=$(sha256sum --binary < "$dir/$binary" | awk '{print $1}' | tr -d '\r')
+          if [ "$actual_exe" != "$exe_sha" ]; then
+            echo "executable SHA-256 mismatch: expected $exe_sha, got $actual_exe" >&2
+            exit 1
+          fi
+          chmod +x "$dir/$binary"
+          exe="$dir/$binary"
+          if [ "$RUNNER_OS" = Windows ]; then
+            exe=$(cygpath --windows "$exe")
+          fi
+          echo "BYOK_TEST_PI=$exe" >> "$GITHUB_ENV"
       - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
       - if: runner.os == 'Linux'
         run: cargo test --package byok-worker --test real_task --locked -- --ignored

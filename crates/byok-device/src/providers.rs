@@ -36,7 +36,10 @@ use std::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-pub use byok_runtime::{CacheRetention, Protocol, Provider, ProviderKey};
+pub use byok_runtime::{
+    CacheRetention, DiscoveredModel, Protocol, Provider, ProviderAccess, ProviderKey,
+    ProviderPreset, ProviderRoute,
+};
 pub use byok_wire::v9::common::{
     ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
 };
@@ -82,6 +85,10 @@ pub enum ProviderError {
     Refused(#[from] Refusal),
     #[error("the address of the service {0}")]
     BaseUrl(&'static str),
+    #[error("the custom headers of the service: {0}")]
+    Headers(&'static str),
+    #[error("the CA certificate path of the service {0}")]
+    CaCert(&'static str),
     #[error("a token limit is over 2^53 - 1")]
     Tokens,
     #[error("the key is empty or contains a line break or NUL")]
@@ -188,7 +195,8 @@ impl Providers {
         capabilities: &Capabilities,
         key: KeyChange,
     ) -> Result<Profile> {
-        check_address(&provider.base_url)?;
+        check_address(&provider.base_url, provider.allow_lan_http)?;
+        provider.check_ca_cert().map_err(ProviderError::CaCert)?;
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
         let previous = match self.read(&index, profile_ref.as_str()) {
@@ -200,7 +208,9 @@ impl Providers {
             KeyChange::Keep => match &previous {
                 Some(Entry { record, key })
                     if record.provider.base_url == provider.base_url
-                        && record.provider.protocol == provider.protocol =>
+                        && record.provider.protocol == provider.protocol
+                        && record.provider.vendor == provider.vendor
+                        && record.provider.plan == provider.plan =>
                 {
                     (record.needs_key, key.clone())
                 }
@@ -209,6 +219,12 @@ impl Providers {
             KeyChange::Missing => (true, None),
             KeyChange::NotNeeded => (false, None),
         };
+        let header_key = key
+            .as_ref()
+            .map(|secret| ProviderKey::new(secret.to_string()));
+        provider
+            .check_headers(header_key.as_ref())
+            .map_err(ProviderError::Headers)?;
         let mut record = Record {
             profile_ref: profile_ref.as_str().to_owned(),
             revision: previous.as_ref().map_or(0, |old| old.record.revision),
@@ -483,7 +499,7 @@ fn checked(key: &ProviderKey) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(key.to_owned()))
 }
 
-fn check_address(base_url: &str) -> Result<()> {
+fn check_address(base_url: &str, allow_lan_http: bool) -> Result<()> {
     let refused = |why| Err(ProviderError::BaseUrl(why));
     let Ok(url) = Url::parse(base_url) else {
         return refused("is not a URL");
@@ -499,15 +515,21 @@ fn check_address(base_url: &str) -> Result<()> {
         Some(Host::Ipv6(address)) => Some(address.to_canonical()),
         Some(Host::Domain(_)) | None => None,
     };
-    // A profile can come from elsewhere, and must not point into the network of the user.
-    if address.is_some_and(is_private) {
+    if address.is_some_and(|ip| ip.is_unspecified()) {
+        return refused("must not be an unspecified IP address");
+    }
+    let is_lan = url.host_str().is_some_and(Provider::is_lan_host);
+    // A profile can come from elsewhere, and must not point into the network of the user unless
+    // explicitly opted in.
+    if !allow_lan_http && address.is_some_and(is_private) {
         return refused("must not be an IP address of a private network");
     }
     let is_local =
         url.host_str() == Some("localhost") || address.is_some_and(|address| address.is_loopback());
-    // The key must not cross a network in the clear.
-    if url.scheme() != "https" && !(url.scheme() == "http" && is_local) {
-        return refused("must use https, or http on this machine");
+    // The key must not cross a public network in the clear.
+    let http_allowed = url.scheme() == "http" && (is_local || (allow_lan_http && is_lan));
+    if url.scheme() != "https" && !http_allowed {
+        return refused("must use https, or http on this machine (or LAN with allow_lan_http)");
     }
     Ok(())
 }

@@ -31,6 +31,7 @@ clap = { version = "4", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 rpassword = "7"
 serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
@@ -51,7 +52,6 @@ http-body = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "process"] }
 
 [lints]

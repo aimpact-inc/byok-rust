@@ -22,9 +22,10 @@ use byok_device::gateway::{Gateway, Limits};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
-    CacheRetention, ControlError, Event, Evidence, FailureClass, FileRoot, Launch, McpServer,
-    OpenError, Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate,
-    ToolText, TurnEnd, UserInput, Verdict, open,
+    CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
+    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, Session,
+    SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
+    UserInput, Verdict, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -47,7 +48,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_byok-worker");
 const FAKE: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 const ASK: &str = "mcp__host__ask";
 const LOOK: &str = "mcp__host__look";
-const UNKNOWN: &str = "its outcome is unknown";
+const UNKNOWN: &str = "outcome is unknown";
+const NOT_EXECUTED: &str = "was not executed";
 
 /// The surroundings of one test.
 struct Rig {
@@ -117,7 +119,15 @@ impl Rig {
     }
 
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
-        let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
+        let program = if launch
+            .env
+            .contains_key(std::ffi::OsStr::new(stage::FAKE_PI))
+        {
+            FAKE.into()
+        } else {
+            self.program()
+        };
+        let workers = Workers::open(program, &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
         let mut runtimes = runtimes.into_iter();
         runtimes
@@ -446,6 +456,39 @@ fn plain() -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
+    let rig = Rig::new();
+    let launch = rig.launch();
+    let runtime = rig.runtime(&launch).await;
+    let found = probe(&runtime, launch.clone()).await.unwrap();
+    assert_eq!(found.version.as_deref(), Some("0.1.0"));
+
+    let tampered = rig.stage.path("pi-tampered");
+    fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
+    let mut bytes = fs::read(&tampered).unwrap();
+    bytes.push(0);
+    fs::write(&tampered, bytes).unwrap();
+    let mut bad = launch;
+    bad.executable = Some(tampered);
+    for result in [
+        probe(&runtime, bad.clone()).await.map(drop),
+        open(&runtime, bad).await.map(drop),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(OpenError::Unavailable(Unavailable {
+                    cause: UnavailableCause::Unrecognized,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn passes_the_checks_of_a_driver() {
     let rig = Rig::new();
     let launch = rig.launch();
@@ -535,7 +578,10 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        assert_eq!(names, ["bash", "edit", ASK, LOOK, "read", "write"]);
+        assert_eq!(
+            names,
+            ["bash", "edit", ASK, LOOK, "read", "web_fetch", "write"]
+        );
     }
     let bodies = rig.bodies();
     go_on(&bodies);
@@ -865,6 +911,41 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn forwards_plans_local_presets_and_custom_headers() {
+    // Direct API subscription plan with custom headers.
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let mut plan_provider = provider(rig.model.url(""));
+    plan_provider.vendor = Some("zai".into());
+    plan_provider.plan = Some("coding".into());
+    plan_provider
+        .headers
+        .insert("X-Title".into(), "byok-plan-test".into());
+    launch.provider = Some(plan_provider);
+    launch.provider_key = Some(ProviderKey::new("sk-plan-test".into()));
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[say hi]]").await;
+    assert_eq!((text(&events).as_str(), end), ("hi", TurnEnd::Completed));
+    session.control.close().await.unwrap();
+    let received = rig.model.received().join("\n").to_ascii_lowercase();
+    assert!(received.contains("x-title: byok-plan-test"), "{received}");
+
+    // Anonymous local preset (Ollama) with no provider key.
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let mut local_provider = provider(rig.model.url("v1"));
+    local_provider.protocol = Protocol::OpenAiChat;
+    local_provider.vendor = Some("ollama".into());
+    launch.provider = Some(local_provider);
+    launch.provider_key = None;
+    let mut session = rig.open(launch).await.unwrap();
+    let (events, end) = ask(&mut session, "[[say local]]").await;
+    assert_eq!((text(&events).as_str(), end), ("local", TurnEnd::Completed));
+    session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn uses_the_proxy_of_the_user_but_not_for_this_machine() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", proxy.local_addr().unwrap());
@@ -915,6 +996,7 @@ mod with_a_fake {
     fn launch(rig: &Rig, host: &Host) -> (Launch, Questions) {
         let (gate, questions) = gate();
         let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.provider_key = Some(ProviderKey::new(KEY.into()));
         launch.mcp_servers = vec![host.server.clone()];
         launch.tool_gate = Some(gate);
@@ -1084,7 +1166,73 @@ mod with_a_fake {
         let tools = tools.next().unwrap();
         let names = tools["tools"].as_array().unwrap().iter();
         let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read", ASK, LOOK]);
+        assert_eq!(names, ["read", "web_fetch", ASK, LOOK]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn web_fetch_passes_the_gate_and_blocks_local_addresses() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hits_server, stop_server) = (hits.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+
+        let local_args = json!({"url": format!("http://127.0.0.1:{port}/secret")});
+        session
+            .control
+            .prompt(format!("use web_fetch {local_args}").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "web_fetch");
+        answer
+            .send(Verdict::Deny {
+                reason: "nobody may fetch".into(),
+            })
+            .unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&events), "nobody may fetch");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let refused_loopback = allow(&mut session, &questions, "web_fetch", local_args).await;
+        assert!(refused_loopback.contains("Refused"), "{refused_loopback}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let refused_private = allow(
+            &mut session,
+            &questions,
+            "web_fetch",
+            json!({"url": "http://192.168.1.1/admin"}),
+        )
+        .await;
+        assert!(refused_private.contains("Refused"), "{refused_private}");
+
+        session.control.close().await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 
     /// Without the device, which would end everything too.
@@ -1095,10 +1243,9 @@ mod with_a_fake {
         let (mut launch, questions) = launch(&rig, &host);
         launch.env.extend(tool_stage::launch(&rig.stage).env);
         launch.env.insert("COPY".into(), KEY.into());
-        let drivers = byok_worker::drivers();
-        let driver = drivers.iter().find(|driver| driver.descriptor.provider);
+        let driver = byok_worker::unpinned_pi_driver();
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.unwrap().runtime)(Arc::new(trees));
+        let runtime = (driver.runtime)(Arc::new(trees));
         let mut session = timeout(LONG, open(&*runtime, launch))
             .await
             .unwrap()
@@ -1150,6 +1297,7 @@ mod with_a_fake {
         let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.mcp_servers = vec![first.address().clone()];
         let mut session = rig.open(launch.clone()).await.unwrap();
         for told in [ANSWER, REFUSAL] {
@@ -1233,24 +1381,28 @@ mod with_a_fake {
         let frames = heard
             .lines()
             .map(|line| -> Value { serde_json::from_str(line).unwrap() });
-        let (mut words, mut resolved) = (Vec::new(), Vec::new());
+        let (mut words, mut discarded) = (Vec::new(), Vec::new());
         for frame in frames {
+            assert_ne!(frame["type"], "resume_pending");
+            assert_ne!(frame["type"], "resolve_external_tool");
             if frame["type"] == "configure_external_tools" {
                 words.push(frame["tools"].to_string());
             }
-            if frame["type"] == "resolve_external_tool" {
-                assert!(frame["result"].to_string().contains(UNKNOWN));
-                resolved.push(frame["operationId"].clone());
+            if frame["type"] == "discard_turn" {
+                discarded.push(frame["turnId"].clone());
             }
         }
-        assert_eq!(resolved, ["first", "second"]);
+        assert_eq!(discarded, ["old"]);
         // The server turned them round in between.
         assert_eq!(words.first(), words.last());
         let tools: Vec<Value> = serde_json::from_str(&words[0]).unwrap();
         let tools = tools.iter().map(|tool| (&tool["name"], &tool["parallel"]));
         let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
-        assert_eq!(names, ["read", "bash", "edit", "write", ASK, LOOK]);
-        assert_eq!(parallel, [true, false, false, false, false, true]);
+        assert_eq!(
+            names,
+            ["read", "bash", "edit", "write", "web_fetch", ASK, LOOK]
+        );
+        assert_eq!(parallel, [true, false, false, false, true, false, true]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1434,7 +1586,8 @@ mod on_unix {
                 bodies.extend(serde_json::from_str(&heard));
             }
             go_on(&bodies);
-            assert_eq!(heard.matches(UNKNOWN).count(), 2, "{heard}");
+            assert_eq!(heard.matches(UNKNOWN).count(), runs, "{heard}");
+            assert_eq!(heard.matches(NOT_EXECUTED).count(), 2 - runs, "{heard}");
             assert_eq!(host.runs(), runs);
             assert!(questions.lock().await.try_recv().is_err());
             session.control.close().await.unwrap();
@@ -1488,6 +1641,285 @@ mod on_unix {
         // The search finds what is there.
         assert!(!rig.stage.files_with("test-model").is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn discovers_providers_and_models_through_worker() {
+    const MARKER: &str = "sk-discover-9c4b-0000000000";
+    let rig = Rig::new();
+    let launch = rig.launch();
+    let pi = launch.executable.clone().unwrap();
+    let workers = Workers::open(rig.program(), &rig.stage.path("records")).unwrap();
+
+    // 1. Built-in presets come directly from the pinned pi-runtime binary.
+    let presets = workers
+        .list_providers(pi.clone(), launch.env.clone())
+        .await
+        .unwrap();
+    assert!(presets.len() >= 49, "got {} presets", presets.len());
+    assert!(presets.iter().any(|p| {
+        p.provider == "zai"
+            && p.plan.as_deref() == Some("coding")
+            && p.access == ProviderAccess::Api
+    }));
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.provider == "magpie" && p.access == ProviderAccess::Gateway)
+    );
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.provider == "ollama" && p.access == ProviderAccess::Local)
+    );
+
+    // A tampered binary is rejected before execution.
+    let tampered = rig.stage.path("tampered-pi");
+    fs::write(&tampered, b"not pi-runtime").unwrap();
+    let refused = workers
+        .list_providers(tampered, launch.env.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            OpenError::Unavailable(Unavailable {
+                cause: UnavailableCause::Unrecognized,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+
+    // 2. Local loopback HTTP server serving OpenAI /v1/models, a 401 quoting the key, and Ollama.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_auth_server = seen_auth.clone();
+    let server = std::thread::spawn(move || {
+        // Expect 4 requests: OpenAI 200, OpenAI 401, Ollama /api/tags, Ollama /api/show.
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let trimmed = header.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        seen_auth_server.lock().unwrap().push(v.trim().to_owned());
+                    } else if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0_u8; content_length];
+                let _ = reader.read_exact(&mut body);
+            }
+            let (status, body) = match path {
+                "/v1/models" => (
+                    "200 OK",
+                    json!({
+                        "data": [{
+                            "id": "gpt-5.4",
+                            "display_name": "GPT 5.4",
+                            "context_window": 200_000,
+                            "max_output_tokens": 32_768,
+                            "tool_call": true,
+                            "input_modalities": ["text", "image"],
+                            "reasoning": true
+                        }]
+                    })
+                    .to_string(),
+                ),
+                "/fail/models" => (
+                    "401 Unauthorized",
+                    json!({"error": format!("bad key {MARKER}")}).to_string(),
+                ),
+                "/api/tags" => (
+                    "200 OK",
+                    json!({"models": [{"name": "qwen3:32b", "model": "qwen3:32b"}]}).to_string(),
+                ),
+                "/api/show" => (
+                    "200 OK",
+                    json!({
+                        "model_info": {
+                            "general.architecture": "qwen3",
+                            "qwen3.context_length": 65_536
+                        },
+                        "capabilities": ["completion", "tools", "vision", "thinking"]
+                    })
+                    .to_string(),
+                ),
+                other => ("404 Not Found", json!({"path": other}).to_string()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    // Authenticated OpenAI-compatible discovery.
+    let mut service = provider(format!("http://127.0.0.1:{port}/v1"));
+    service.protocol = Protocol::OpenAiChat;
+    service.vendor = None;
+    let scratch = rig.stage.path("discover-scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let models = workers
+        .list_models(
+            pi.clone(),
+            scratch.clone(),
+            service.clone(),
+            Some(ProviderKey::new(MARKER.into())),
+            launch.env.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        models,
+        vec![DiscoveredModel {
+            id: "gpt-5.4".into(),
+            name: Some("GPT 5.4".into()),
+            context_window: Some(200_000),
+            max_tokens: Some(32_768),
+            supports_tools: Some(true),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            supports_reasoning: Some(true),
+            native_apis: Vec::new(),
+            recommended: Some(Protocol::OpenAiChat),
+        }]
+    );
+    assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
+    assert!(is_empty(scratch.clone()));
+
+    // 401 quoting the key fails cleanly without leaking the credential.
+    let mut failing = service.clone();
+    failing.base_url = format!("http://127.0.0.1:{port}/fail");
+    let err = workers
+        .list_models(
+            pi.clone(),
+            scratch.clone(),
+            failing,
+            Some(ProviderKey::new(MARKER.into())),
+            launch.env.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, OpenError::Failed(reason) if reason.contains("HTTP 401") && !reason.contains(MARKER)),
+        "{err:?}"
+    );
+    assert_eq!(
+        *seen_auth.lock().unwrap(),
+        vec![format!("Bearer {MARKER}"), format!("Bearer {MARKER}")]
+    );
+
+    // Anonymous Ollama discovery enriches /api/tags via /api/show.
+    let mut ollama = service;
+    ollama.vendor = Some("ollama".into());
+    ollama.base_url = format!("http://127.0.0.1:{port}/v1");
+    let local_models = workers
+        .list_models(pi, scratch.clone(), ollama, None, launch.env.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        local_models,
+        vec![DiscoveredModel {
+            id: "qwen3:32b".into(),
+            name: None,
+            context_window: Some(65_536),
+            max_tokens: None,
+            supports_tools: Some(true),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            supports_reasoning: Some(true),
+            native_apis: Vec::new(),
+            recommended: Some(Protocol::OpenAiChat),
+        }]
+    );
+    assert!(is_empty(scratch));
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn delivers_pinned_skills_to_pi_without_touching_home() {
+    const CANARY: &str = "SKILL-CANARY-M45";
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let skill_dir = launch.scratch.join("skills/0-review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: Code Review\ndescription: Review diffs\n---\n{CANARY}\n"),
+    )
+    .unwrap();
+    launch.skills = vec![Skill {
+        id: "review".into(),
+        name: "Code Review".into(),
+        dir: skill_dir,
+    }];
+
+    let mut session = rig.open(launch.clone()).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say one]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    let (_, end) = ask(&mut session, "[[say two]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+
+    // Resume in a fresh scratch directory with identical skill content: prompt cache stays intact.
+    let fresh_scratch = rig.stage.path("scratch-resume");
+    let fresh_skill_dir = fresh_scratch.join("skills/0-review");
+    fs::create_dir_all(&fresh_skill_dir).unwrap();
+    fs::write(
+        fresh_skill_dir.join("SKILL.md"),
+        format!("---\nname: Code Review\ndescription: Review diffs\n---\n{CANARY}\n"),
+    )
+    .unwrap();
+    let mut resumed = launch.clone();
+    resumed.scratch = fresh_scratch;
+    resumed.resume = Some(session.control.session_ref());
+    resumed.skills = vec![Skill {
+        id: "review".into(),
+        name: "Code Review".into(),
+        dir: fresh_skill_dir.clone(),
+    }];
+    let mut session = rig.open(resumed.clone()).await.unwrap();
+    let (_, end) = ask(&mut session, "[[say three]]").await;
+    assert_eq!(end, TurnEnd::Completed);
+    session.control.close().await.unwrap();
+
+    let bodies = rig.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].to_string().contains("## Code Review"));
+    assert!(bodies[0].to_string().contains(CANARY));
+    go_on(&bodies);
+    assert!(is_empty(rig.stage.path("home")));
+
+    // Resuming with changed skill content is refused.
+    fs::write(
+        fresh_skill_dir.join("SKILL.md"),
+        "---\nname: Code Review\ndescription: Review diffs\n---\nCHANGED\n",
+    )
+    .unwrap();
+    let refused = rig.open(resumed).await.unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::NotResumable(reason) if reason.contains("other skills")),
+        "{refused:?}"
+    );
 }
 
 #[test]

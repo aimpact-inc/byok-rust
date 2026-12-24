@@ -5,7 +5,7 @@ use crate::memory::MemoryAccess;
 use crate::sealed::SealedTask;
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, ToolsetId, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, SkillId, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SealedOffer,
@@ -37,6 +37,8 @@ pub struct Assignment {
     pub result: Option<ResultContract>,
     /// Whoever admits the task must have every one, or decline.
     pub toolsets: Vec<ToolsetId>,
+    /// Whoever admits the task must have every local skill pinned and unchanged, or decline.
+    pub skills: Vec<SkillId>,
     /// For [`Work::message`](crate::executions::Work::message).
     pub message: Option<usize>,
     /// For [`HomeUse::memory`](crate::workspaces::HomeUse::memory).
@@ -57,6 +59,7 @@ impl fmt::Debug for Assignment {
             .field("coordinator", &self.coordinator)
             .field("has_result", &self.result.is_some())
             .field("toolsets", &self.toolsets)
+            .field("skills", &self.skills)
             .field("message", &self.message)
             .field("memory", &self.memory)
             .field("needs_memory", &self.needs_memory)
@@ -146,9 +149,6 @@ impl Assignment {
                 Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
         };
-        if required_skills.is_some() {
-            return Err(missing("skills"));
-        }
         let Some(instruction) = instruction else {
             unreachable!("only a prepared offer has no instruction")
         };
@@ -171,6 +171,7 @@ impl Assignment {
             message: message_egress
                 .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
             toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
+            skills: required_skills.map_or_else(Vec::new, |ids| ids.to_vec()),
             memory,
             needs_memory,
         })

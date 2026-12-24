@@ -40,3 +40,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
+
+# Harness-free so the binary doubles as a clean stdio MCP server actor without libtest stdout noise.
+[[test]]
+name = "stdio_mcp"
+harness = false

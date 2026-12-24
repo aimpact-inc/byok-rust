@@ -10,6 +10,7 @@ use byok_device::home::DeviceRoot;
 use byok_device::profiles::{Profiles, ProjectionError};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::skills::{SKILL_SELECTION_CAPABILITY, Skills};
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId, Executor};
@@ -24,6 +25,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::watch;
 
 const TEXT: &str = "Say hello, at length.";
 
@@ -55,6 +57,7 @@ impl Desk {
                 read_only: can,
                 images: can,
                 instructions: can,
+                skills: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
@@ -72,7 +75,10 @@ impl Desk {
             place: Place {
                 home: "/home".into(),
                 reads: None,
-                scratch: directory.path().into(),
+                scratch: byok_platform::directory::Directory::full_path(
+                    &directory.path().canonicalize().unwrap(),
+                )
+                .unwrap(),
                 state: "/state".into(),
             },
             _directory: directory,
@@ -128,6 +134,9 @@ impl Desk {
         });
         for (name, value) in changes.as_object().unwrap() {
             content["payload"][name] = value.clone();
+            if value.is_null() {
+                content["payload"].as_object_mut().unwrap().remove(name);
+            }
         }
         let content = content.to_string();
         let admitted = self.admission.admit(&offer, &content, &self.place);
@@ -244,6 +253,34 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     });
     let (code, _) = desk.refused(&named, &json!("go")).await;
     assert_eq!(code.as_deref(), Some("runtime_unavailable"));
+}
+
+/// The user turns it on and off while the device runs.
+#[tokio::test]
+async fn only_the_consent_of_the_user_lets_an_agent_work_without_asking() {
+    let mut desk = Desk::new().await;
+    let writer = |session: Value| json!({ "coordinator": null, "session": session });
+    let fresh = || json!({ "mode": "fresh" });
+    let work = desk.admit_with(&writer(fresh())).await.unwrap();
+    assert!(!work.launch.without_asking);
+
+    let (consent, consented) = watch::channel(false);
+    desk.admission = desk.admission.with_consent(consented);
+    for is_on in [true, false] {
+        consent.send_replace(is_on);
+        let coordinator = desk.admit(&auto(), &json!("go")).await.unwrap();
+        assert!(coordinator.launch.read_only && !coordinator.launch.without_asking);
+
+        let work = desk.admit_with(&writer(fresh())).await.unwrap();
+        assert_eq!(work.launch.without_asking, is_on);
+        let session = open(&*work.runtime, work.launch).await.unwrap();
+        session.control.close().await.unwrap();
+        // It goes on only under the choice that it began with.
+        let again = writer(resume("scripted"));
+        assert!(desk.admit_with(&again).await.is_ok());
+        consent.send_replace(!is_on);
+        assert_eq!(refusal(desk.admit_with(&again).await), lost_session());
+    }
 }
 
 #[tokio::test]
@@ -441,4 +478,89 @@ async fn a_content_goes_to_the_host_in_three_steps() {
         assert!(matches!(upload().await, Err(BlobError::Unavailable(_))));
         assert!(desk.host.state().forced.is_empty());
     }
+}
+
+#[tokio::test]
+async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_before_claim() {
+    use byok_device::connection::Introduction;
+    use byok_device::runtimes::Scan;
+    use byok_wire::v9::common::SkillId;
+
+    let mut desk = Desk::new().await;
+    // Without a skill library configured, requiredSkills is declined before claim.
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["review"] }))
+                .await
+        ),
+        (Some("offer_capability_missing".into()), false)
+    );
+
+    let lib_dir = desk
+        ._directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("skills-lib");
+    let review_dir = lib_dir.join("review");
+    fs::create_dir_all(&review_dir).unwrap();
+    fs::write(
+        review_dir.join("SKILL.md"),
+        "---\nname: Code Review\ndescription: Review diffs\nallowed-tools: Bash\n---\nCheck edge cases.\n",
+    )
+    .unwrap();
+    fs::write(review_dir.join("notes.txt"), "extra").unwrap();
+
+    let skills = Skills::from_root(&lib_dir).unwrap();
+    assert!(skills.contains(&SkillId::new("review").unwrap()));
+    desk.admission = desk.admission.with_skills(skills);
+
+    let intro = Introduction::of_tasks("0.0.0", Scan::default())
+        .unwrap()
+        .with_skills()
+        .unwrap();
+    assert!(
+        intro
+            .capabilities
+            .iter()
+            .any(|cap| cap == SKILL_SELECTION_CAPABILITY)
+    );
+
+    // Unknown skill declines with fixed code before claim.
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["absent"] }))
+                .await
+        ),
+        (Some("offer_capability_missing".into()), false)
+    );
+
+    // Known skill on capable runtime projects sanitized SKILL.md into scratch.
+    let work = desk
+        .admit_with(&json!({ "requiredSkills": ["review"] }))
+        .await
+        .unwrap();
+    assert_eq!(work.launch.skills.len(), 1);
+    let projected = &work.launch.skills[0];
+    assert_eq!(projected.id, "review");
+    assert_eq!(projected.name, "Code Review");
+    let scratch = byok_platform::directory::Directory::full_path(&desk.place.scratch).unwrap();
+    assert!(projected.dir.starts_with(scratch));
+    let staged_md = fs::read_to_string(projected.dir.join("SKILL.md")).unwrap();
+    assert!(!staged_md.contains("allowed-tools"), "{staged_md}");
+    assert!(staged_md.contains("Check edge cases."), "{staged_md}");
+    assert_eq!(
+        fs::read_to_string(projected.dir.join("notes.txt")).unwrap(),
+        "extra"
+    );
+
+    // Modifying a pinned file after pinning declines with context_hash_mismatch before claim.
+    fs::write(review_dir.join("notes.txt"), "tampered").unwrap();
+    assert_eq!(
+        refusal(
+            desk.admit_with(&json!({ "requiredSkills": ["review"] }))
+                .await
+        ),
+        (Some("context_hash_mismatch".into()), false)
+    );
 }

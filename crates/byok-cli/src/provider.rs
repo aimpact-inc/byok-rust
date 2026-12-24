@@ -1,16 +1,23 @@
 //! `byok provider`: the model services of an agent that has no configuration of its own.
 
+use crate::config::Config;
 use crate::failure::{Exit, Failure};
-use crate::{has_root, say, secret};
+use crate::run::worker;
+use crate::{has_root, runtime, say, secret};
+use byok_device::environment;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
-    CacheRetention, Capabilities, KeyChange, KeyState, Place, Profile, Protocol, Provider,
-    ProviderKey, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef, Providers,
+    CacheRetention, Capabilities, DiscoveredModel, KeyChange, KeyState, Place, Profile, Protocol,
+    Provider, ProviderAccess, ProviderError, ProviderKey, ProviderModelCapability, ProviderPreset,
+    ProviderProfileBinding, ProviderProfileRef, Providers,
 };
+use byok_device::worker::Workers;
 use clap::ValueEnum;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
@@ -19,6 +26,27 @@ pub(crate) enum Action {
     Set(Box<Set>),
     /// Shows every profile without its key
     List,
+    /// Lists the built-in direct API, subscription plan, gateway, and local model presets of the
+    /// pinned pi-runtime executable
+    Presets {
+        /// Path to the pinned pi-runtime executable (defaults to `[[agents]] id = "pi"` in config)
+        #[arg(long, value_name = "PROGRAM")]
+        program: Option<PathBuf>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probes connectivity and discovers models for a stored profile through the pinned pi-runtime
+    Probe {
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Path to the pinned pi-runtime executable (defaults to `[[agents]] id = "pi"` in config)
+        #[arg(long, value_name = "PROGRAM")]
+        program: Option<PathBuf>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Deletes a profile and its key
     Remove {
         #[arg(value_name = "NAME")]
@@ -44,16 +72,29 @@ pub(crate) struct Set {
     /// How many tokens an answer may have
     #[arg(long, value_name = "NUMBER")]
     output_tokens: u64,
-    /// Who runs the service, by the name that the agent has for it, such as openrouter
+    /// Who runs the service, by the name that the agent has for it, such as openrouter, zai, or
+    /// ollama
     #[arg(long, value_name = "NAME")]
     vendor: Option<String>,
+    /// Direct API subscription plan for the vendor, such as coding, step, or token-cn
+    #[arg(long, value_name = "PLAN")]
+    plan: Option<String>,
     /// How long the service is asked to keep the start of a request
     #[arg(long)]
     cache: Option<Cache>,
     /// The model takes images
     #[arg(long)]
     images: bool,
-    /// Keeps the key that the profile has. Only for the same address and protocol
+    /// Opt in to plain HTTP or private-network LAN endpoints (RFC 1918, Tailscale, .local)
+    #[arg(long)]
+    allow_lan_http: bool,
+    /// Absolute path to a PEM CA certificate or bundle for self-signed LAN HTTPS
+    #[arg(long, value_name = "PATH")]
+    ca_cert: Option<String>,
+    /// Custom HTTP header as NAME=VALUE (repeatable; auth and reserved headers are forbidden)
+    #[arg(long = "header", value_name = "NAME=VALUE")]
+    headers: Vec<String>,
+    /// Keeps the key that the profile has. Only for the same address, protocol, vendor, and plan
     #[arg(long, conflicts_with = "no_key")]
     keep_key: bool,
     /// The service asks for no key
@@ -78,8 +119,9 @@ enum Cache {
 
 pub(crate) fn act(
     action: Action,
+    config: &Config,
     root: &Path,
-    secrets: Box<dyn Secrets>,
+    open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
     match action {
         // Without a root there is nothing, and none is made.
@@ -87,7 +129,7 @@ pub(crate) fn act(
         Action::List => {
             let mut texts = Vec::new();
             let mut wrong = None;
-            for profile in open(root, secrets)?.list()? {
+            for profile in open(root, open_keys()?)?.list()? {
                 match profile {
                     Ok(profile) => texts.push(describe(&profile)),
                     Err(error) => wrong = Some(error),
@@ -101,6 +143,12 @@ pub(crate) fn act(
             }
             Ok(text)
         }
+        Action::Presets { program, json } => presets(program, json, config),
+        Action::Probe {
+            name,
+            program,
+            json,
+        } => probe(name, program, json, config, root, open_keys()?),
         Action::Remove { name } => {
             let name = profile_ref(name)?;
             let absent = format!("this key store has no profile `{}`", name.as_str());
@@ -108,7 +156,7 @@ pub(crate) fn act(
             if !has_root(root)? {
                 return Err(absent);
             }
-            let providers = open(root, secrets)?;
+            let providers = open(root, open_keys()?)?;
             let is_removed = providers.remove(&name)?;
             let elsewhere = elsewhere(&providers, &name)?;
             match (is_removed, elsewhere) {
@@ -119,7 +167,7 @@ pub(crate) fn act(
             }
             Ok(String::new())
         }
-        Action::Set(options) => set(*options, root, secrets),
+        Action::Set(options) => set(*options, root, open_keys()?),
     }
 }
 
@@ -130,6 +178,25 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
         .then_some(ProviderModelCapability::ImageInput);
     let capabilities = Capabilities::new(images.into_iter().collect())
         .map_err(|error| Failure::new(Exit::Usage, error))?;
+    let mut headers = BTreeMap::new();
+    for raw in options.headers {
+        let Some((name, value)) = raw.split_once('=') else {
+            return Err(Failure::new(
+                Exit::Usage,
+                "each --header must be in NAME=VALUE form",
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Failure::new(Exit::Usage, "header name must not be empty"));
+        }
+        if headers.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(Failure::new(
+                Exit::Usage,
+                format!("duplicate --header `{name}`"),
+            ));
+        }
+    }
     let provider = Provider {
         protocol: match options.protocol {
             Speaks::OpenaiChat => Protocol::OpenAiChat,
@@ -138,6 +205,7 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
             Speaks::GoogleGenerativeAi => Protocol::GoogleGenerativeAi,
         },
         vendor: options.vendor,
+        plan: options.plan,
         base_url: options.url,
         model: options.model,
         context_tokens: options.context_tokens,
@@ -147,6 +215,9 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
             Cache::Long => CacheRetention::Long,
             Cache::Off => CacheRetention::Off,
         }),
+        allow_lan_http: options.allow_lan_http,
+        ca_cert_path: options.ca_cert,
+        headers,
     };
     // Before the question, so that nobody types a key for nothing.
     let providers = open(root, secrets)?;
@@ -191,9 +262,175 @@ fn profile_ref(name: String) -> Result<ProviderProfileRef, Failure> {
         .map_err(|error| Failure::new(Exit::Usage, format!("the name of the profile: {error}")))
 }
 
+fn pi_program(explicit: Option<PathBuf>, config: &Config) -> Result<PathBuf, Failure> {
+    if let Some(path) = explicit {
+        return std::path::absolute(path)
+            .map_err(|error| Failure::new(Exit::Usage, format!("--program: {error}")));
+    }
+    if let Some(path) = config
+        .agents
+        .iter()
+        .flatten()
+        .find(|agent| agent.id == "pi")
+        .and_then(|agent| agent.program.clone())
+    {
+        return Ok(path);
+    }
+    Err(
+        Failure::new(Exit::Usage, "no pi-runtime executable was given")
+            .hint("Pass --program <PATH> or configure `[[agents]] id = \"pi\" program = \"...\"`"),
+    )
+}
+
+fn presets(program: Option<PathBuf>, as_json: bool, config: &Config) -> Result<String, Failure> {
+    let pi = pi_program(program, config)?;
+    let records = tempfile::tempdir().map_err(|error| Failure::new(Exit::Failed, error))?;
+    let workers = Workers::open(worker()?, records.path())
+        .map_err(|error| Failure::new(Exit::Failed, error))?;
+    let env = environment::of_agents(std::env::vars_os());
+    let presets = runtime()?
+        .block_on(workers.list_providers(pi, env))
+        .map_err(|error| Failure::new(Exit::Failed, error))?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&presets)
+            .map_err(|error| Failure::new(Exit::Failed, error))?;
+        return Ok(format!("{text}\n"));
+    }
+    Ok(format_presets(&presets))
+}
+
+fn probe(
+    name: String,
+    program: Option<PathBuf>,
+    as_json: bool,
+    config: &Config,
+    root: &Path,
+    secrets: Box<dyn Secrets>,
+) -> Result<String, Failure> {
+    let name = profile_ref(name)?;
+    let pi = pi_program(program, config)?;
+    let absent = Failure::new(
+        Exit::Failed,
+        format!("this key store has no profile `{}`", name.as_str()),
+    );
+    if !has_root(root)? {
+        return Err(absent);
+    }
+    let providers = open(root, secrets)?;
+    let mut found = None;
+    for item in providers.list()? {
+        match item {
+            Ok(profile) if profile.binding.profile_ref == name => {
+                found = Some(profile);
+                break;
+            }
+            Ok(_) => {}
+            Err(ProviderError::Entry(corrupt)) if corrupt == name.as_str() => {
+                return Err(ProviderError::Entry(corrupt).into());
+            }
+            Err(_) => {}
+        }
+    }
+    let found = match found {
+        Some(profile) => profile,
+        None => {
+            if let Some(hint) = elsewhere(&providers, &name)? {
+                return Err(absent.hint(hint));
+            }
+            return Err(absent);
+        }
+    };
+    let resolved = providers.resolve(&found.binding, None)?;
+    let dir = tempfile::tempdir().map_err(|error| Failure::new(Exit::Failed, error))?;
+    let records = dir.path().join("records");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&records).map_err(|error| Failure::new(Exit::Failed, error))?;
+    std::fs::create_dir_all(&scratch).map_err(|error| Failure::new(Exit::Failed, error))?;
+    let workers =
+        Workers::open(worker()?, &records).map_err(|error| Failure::new(Exit::Failed, error))?;
+    let env = environment::of_agents(std::env::vars_os());
+    let models = runtime()?
+        .block_on(workers.list_models(pi, scratch, resolved.provider, resolved.key, env))
+        .map_err(|error| Failure::new(Exit::Failed, error))?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&models)
+            .map_err(|error| Failure::new(Exit::Failed, error))?;
+        return Ok(format!("{text}\n"));
+    }
+    Ok(format_models(&models))
+}
+
+fn format_presets(presets: &[ProviderPreset]) -> String {
+    let mut out = String::new();
+    for preset in presets {
+        let access = match preset.access {
+            ProviderAccess::Api => "api",
+            ProviderAccess::Gateway => "gateway",
+            ProviderAccess::Local => "local",
+        };
+        let plan = preset
+            .plan
+            .as_deref()
+            .map_or_else(String::new, |plan| format!(" plan={plan}"));
+        let apis: Vec<_> = preset
+            .routes
+            .iter()
+            .map(|route| protocol_name(route.protocol))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}{plan} ({access}) — {} [{}]",
+            preset.provider,
+            preset.name,
+            apis.join(", ")
+        );
+    }
+    out
+}
+
+fn format_models(models: &[DiscoveredModel]) -> String {
+    let mut out = String::new();
+    for model in models {
+        let mut details = Vec::new();
+        if let Some(ctx) = model.context_window {
+            details.push(format!("ctx={ctx}"));
+        }
+        if let Some(max) = model.max_tokens {
+            details.push(format!("max={max}"));
+        }
+        if let Some(modalities) = &model.input_modalities {
+            details.push(format!("in={}", modalities.join("+")));
+        }
+        if model.supports_reasoning == Some(true) {
+            details.push("reasoning".into());
+        }
+        if let Some(recommended) = model.recommended {
+            details.push(format!("recommended={}", protocol_name(recommended)));
+        }
+        if details.is_empty() {
+            let _ = writeln!(out, "{}", model.id);
+        } else {
+            let _ = writeln!(out, "{} ({})", model.id, details.join(", "));
+        }
+    }
+    out
+}
+
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::OpenAiChat => "openai-chat",
+        Protocol::OpenAiResponses => "openai-responses",
+        Protocol::AnthropicMessages => "anthropic-messages",
+        Protocol::GoogleGenerativeAi => "google-generative-ai",
+    }
+}
+
 fn describe(profile: &Profile) -> String {
     let Provider {
-        base_url, model, ..
+        base_url,
+        model,
+        plan,
+        ..
     } = &profile.provider;
     let key = match profile.key {
         KeyState::Stored => "stored",
@@ -210,8 +447,11 @@ fn describe(profile: &Profile) -> String {
         .iter()
         .map(|capability| capability.as_str())
         .collect();
+    let plan_line = plan
+        .as_deref()
+        .map_or_else(String::new, |plan| format!("Plan:     {plan}\n"));
     format!(
-        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\nService:  {base_url}\nModel:    {model}\nKey:      {key}\n",
+        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\n{plan_line}Service:  {base_url}\nModel:    {model}\nKey:      {key}\n",
         profile_ref.as_str(),
         profile_revision.as_str(),
         profile_hash.as_str(),

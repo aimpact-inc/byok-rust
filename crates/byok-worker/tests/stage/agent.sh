@@ -5,7 +5,7 @@ here="${0%/*}"
 case "$*" in
 --version) cat "$here/version" ;;
 "app-server --help") echo "Usage: codex app-server" ;;
-"auth status --json") cat "$here/account" ;;
+"--setting-sources=user auth status --json") cat "$here/account" ;;
 *app-server)
     read -r _
     echo '{"id":0,"result":{}}'
