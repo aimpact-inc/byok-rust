@@ -25,6 +25,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 use tracked::Tracked;
@@ -47,6 +48,8 @@ static OWNED: Mutex<Owned> = Mutex::new(Owned {
 static CHANGED: Condvar = Condvar::new();
 /// Held while a record is written or removed, so that no record comes back. Taken before [`OWNED`].
 static RECORDS: Mutex<()> = Mutex::new(());
+/// Monotonic sequence ordering lock-free process-table reads on systems without orphan adoption.
+static TABLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl Owned {
     fn tree(&mut self, root: Identity) -> Option<&mut Tracked> {
@@ -215,12 +218,12 @@ impl Owned {
 fn observe(watch: &system::Watch) {
     let mut watched = HashSet::new();
     loop {
-        let mut look_again = false;
-        let ended = {
+        let (ended, to_watch) = if system::ADOPTS {
             let mut owned = OWNED.lock();
             while owned.trees.is_empty() {
                 CHANGED.wait(&mut owned);
             }
+            let mut to_watch = Vec::new();
             // Nobody can be told about an error here. The next look repeats the work, and `end`
             // reads the table itself.
             if let Ok(table) = owned.table() {
@@ -231,9 +234,7 @@ fn observe(watch: &system::Watch) {
                     .flat_map(|tree| &tree.members.running)
                     .map(|entry| entry.id)
                     .collect();
-                for id in running.difference(&watched) {
-                    look_again |= watch.add(id.pid);
-                }
+                to_watch.extend(running.difference(&watched).copied());
                 watched = running;
             }
             CHANGED.notify_all();
@@ -241,13 +242,130 @@ fn observe(watch: &system::Watch) {
             // A tree that starts many processes wakes this thread all the time. Whoever waits for the
             // lock gets it now, and not at some time between two looks.
             MutexGuard::unlock_fair(owned);
-            ended
+            (ended, to_watch)
+        } else {
+            {
+                let mut owned = OWNED.lock();
+                while owned.trees.is_empty() {
+                    CHANGED.wait(&mut owned);
+                }
+            }
+            // Without orphan adoption (macOS), trees are independent. Read the process table
+            // outside `OWNED` so `spawn` and `end` never wait behind a busy tree's syscalls.
+            let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
+            let table = Table::read();
+            let (dropped, to_watch, skipped_new) = {
+                let mut owned = OWNED.lock();
+                let mut to_watch = Vec::new();
+                let mut skipped_new = false;
+                if let Ok(table) = &table {
+                    for tree in &mut owned.trees {
+                        if !tree.ending || tree.dropped {
+                            if tree.born_seq > seq {
+                                skipped_new = true;
+                            } else if seq > tree.last_table_seq {
+                                let found = tree.members.find(table);
+                                tree.keep(table, found);
+                                tree.last_table_seq = seq;
+                            }
+                        }
+                    }
+                    let running: HashSet<Identity> = owned
+                        .trees
+                        .iter()
+                        .filter(|tree| !tree.ending || tree.dropped)
+                        .flat_map(|tree| &tree.members.running)
+                        .map(|entry| entry.id)
+                        .collect();
+                    to_watch.extend(running.difference(&watched).copied());
+                    watched = running;
+                }
+                let dropped: Vec<_> = owned
+                    .trees
+                    .iter()
+                    .filter(|tree| tree.dropped)
+                    .map(|tree| (tree.root(), tree.records.clone()))
+                    .collect();
+                CHANGED.notify_all();
+                MutexGuard::unlock_fair(owned);
+                (dropped, to_watch, skipped_new)
+            };
+            // Register fork watches immediately before spending an extra table read on dropped
+            // trees, so fast-exiting children (`agent` -> `shell` -> `server`) are not missed.
+            let mut look_again = skipped_new;
+            for id in to_watch {
+                look_again |= watch.add(id.pid);
+            }
+            let ended = end_dropped_unlocked(dropped);
+            ended.iter().for_each(forget);
+            if !look_again {
+                watch.wait();
+            }
+            continue;
         };
         ended.iter().for_each(forget);
+        let mut look_again = false;
+        for id in to_watch {
+            look_again |= watch.add(id.pid);
+        }
         if !look_again {
             watch.wait();
         }
     }
+}
+
+/// Applies an already-read process table (`!ADOPTS`) to every other live non-ending tree so
+/// parallel `end()`/`is_gone()` polls help capture short-lived descendants without holding `OWNED`
+/// during `Table::read()`.
+fn keep_other_live(owned: &mut Owned, skip: Identity, table: &Table, seq: u64) {
+    let mut updated = false;
+    for tree in &mut owned.trees {
+        if tree.root() != skip && !tree.ending && tree.born_seq <= seq && seq > tree.last_table_seq
+        {
+            let found = tree.members.find(table);
+            tree.keep(table, found);
+            tree.last_table_seq = seq;
+            updated = true;
+        }
+    }
+    if updated {
+        CHANGED.notify_all();
+    }
+}
+
+/// Advances dropped trees outside `OWNED` during the process-table read (`!ADOPTS`).
+fn end_dropped_unlocked(dropped: Vec<(Identity, Records)>) -> Vec<Tracked> {
+    if dropped.is_empty() {
+        return Vec::new();
+    }
+    // Before the table, see `Tracked::advance`.
+    let recorded: Vec<_> = dropped
+        .into_iter()
+        .map(|(root, records)| (root, records.all()))
+        .collect();
+    let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
+    let Ok(table) = Table::read() else {
+        return Vec::new();
+    };
+    let mut owned = OWNED.lock();
+    let mut ended = Vec::new();
+    for (root, recorded) in recorded {
+        if let Some(tree) = owned.tree(root)
+            && tree.dropped
+            && tree.born_seq <= seq
+            && seq > tree.last_table_seq
+        {
+            let found = tree.members.find(&table);
+            tree.keep(&table, found);
+            tree.last_table_seq = seq;
+            if tree.advance(&table, &recorded, true) == Ok(true) {
+                collect(root);
+                ended.extend(owned.remove(root));
+            }
+        }
+    }
+    MutexGuard::unlock_fair(owned);
+    ended
 }
 
 /// A file system can hold up a write for seconds, so nothing else waits for one.
@@ -365,18 +483,25 @@ impl Trees {
     fn own(&self, pid: i32) -> io::Result<Tree> {
         let root = read(pid)?;
         let owner = read(this_pid())?.id;
-        let tracked = Tracked::new(self.records.clone(), owner, Members::new(&root));
+        let mut tracked = Tracked::new(self.records.clone(), owner, Members::new(&root));
         self.records.write(owner, root.id, &tracked.written)?;
-        let mut owned = OWNED.lock();
-        match owned.watch() {
-            Ok(watch) => watch.add(pid),
-            Err(error) => {
-                self.records.remove(owner, root.id);
-                return Err(error);
-            }
+        let watch = {
+            let mut owned = OWNED.lock();
+            let watch = match owned.watch() {
+                Ok(watch) => watch,
+                Err(error) => {
+                    self.records.remove(owner, root.id);
+                    return Err(error);
+                }
+            };
+            let born = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
+            tracked.born_seq = born;
+            tracked.last_table_seq = born;
+            owned.trees.push(tracked);
+            CHANGED.notify_all();
+            watch
         };
-        owned.trees.push(tracked);
-        CHANGED.notify_all();
+        watch.add(pid);
         Ok(Tree {
             records: self.records.clone(),
             root: root.id,
@@ -490,11 +615,17 @@ pub(super) struct Tree {
 
 impl Tree {
     pub(super) fn end(&mut self, child: &mut Child, deadline: Instant) -> Result<(), NotProven> {
+        if !system::ADOPTS {
+            let mut owned = OWNED.lock();
+            if let Some(tree) = owned.tree(self.root) {
+                tree.ending = true;
+            }
+        }
         loop {
             let last = Instant::now() >= deadline;
             // Before the table, see `Tracked::advance`.
             let recorded = self.records.all();
-            {
+            if system::ADOPTS {
                 let mut owned = OWNED.lock();
                 let Some(tree) = owned.tree(self.root) else {
                     unreachable!("only `finish` and `forget` remove a tree")
@@ -520,16 +651,50 @@ impl Tree {
                     }
                     Err(_) => {}
                 }
+            } else {
+                let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
+                let table = Table::read();
+                let mut owned = OWNED.lock();
+                if let Ok(table) = &table {
+                    keep_other_live(&mut owned, self.root, table, seq);
+                }
+                let Some(tree) = owned.tree(self.root) else {
+                    unreachable!("only `finish` and `forget` remove a tree")
+                };
+                tree.ending = true;
+                match table {
+                    Ok(table) => {
+                        if seq > tree.last_table_seq {
+                            let found = tree.members.find(&table);
+                            tree.keep(&table, found);
+                            tree.last_table_seq = seq;
+                            let ended = tree.advance(&table, &recorded, last)?;
+                            if ended {
+                                self.finish(owned, child);
+                                return Ok(());
+                            }
+                        }
+                        if last {
+                            return Err(tree.problem());
+                        }
+                    }
+                    Err(error) if last => {
+                        tree.kill();
+                        return Err(unknown(error));
+                    }
+                    Err(_) => {}
+                }
             }
             thread::sleep(POLL);
         }
     }
 
     pub(super) fn is_gone(&self, child: &mut Child) -> bool {
+        let mut stale_retries = 0_u8;
         loop {
             // Before the table, see `Tracked::is_gone`.
             let recorded = self.records.all();
-            {
+            if system::ADOPTS {
                 let mut owned = OWNED.lock();
                 let Ok(table) = owned.table() else {
                     return false;
@@ -538,6 +703,34 @@ impl Tree {
                 let Some(tree) = owned.tree(self.root) else {
                     unreachable!("only `finish` and `forget` remove a tree")
                 };
+                match tree.is_gone(&table, &recorded) {
+                    Ok(true) => {
+                        self.finish(owned, child);
+                        return true;
+                    }
+                    Ok(false) if tree.quiet == 1 => {}
+                    Ok(false) | Err(_) => return false,
+                }
+            } else {
+                let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
+                let Ok(table) = Table::read() else {
+                    return false;
+                };
+                let mut owned = OWNED.lock();
+                keep_other_live(&mut owned, self.root, &table, seq);
+                let Some(tree) = owned.tree(self.root) else {
+                    unreachable!("only `finish` and `forget` remove a tree")
+                };
+                if seq <= tree.last_table_seq {
+                    stale_retries += 1;
+                    if stale_retries >= 3 {
+                        return false;
+                    }
+                    continue;
+                }
+                let found = tree.members.find(&table);
+                tree.keep(&table, found);
+                tree.last_table_seq = seq;
                 match tree.is_gone(&table, &recorded) {
                     Ok(true) => {
                         self.finish(owned, child);
