@@ -47,14 +47,25 @@ pub enum Settlement {
         executor: Option<Executor>,
         report: Report,
     },
-    /// A Host cancellation outranks a report that arrives after it. The report stays as evidence.
+    /// A Host cancellation outranks what happens after it. `reason` stays the outcome.
     Host {
         executor: Option<Executor>,
         reason: String,
-        late_report: Option<Report>,
+        closed_by: Closing,
     },
     /// The installation was revoked before it reported.
     Retired { cause: String },
+}
+
+/// What ended the wait for an installation after a cancellation. It is kept as evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Closing {
+    Report(Report),
+    /// The installation was revoked before it reported.
+    Retirement {
+        cause: String,
+    },
 }
 
 /// The terminal statement of an installation.
@@ -114,6 +125,14 @@ pub enum Command {
 pub enum Message {
     Offer { attempt: AttemptId, agent: AgentId },
     Cancel { attempt: AttemptId, reason: String },
+}
+
+impl Message {
+    pub fn attempt(&self) -> &AttemptId {
+        match self {
+            Self::Offer { attempt, .. } | Self::Cancel { attempt, .. } => attempt,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +247,34 @@ impl Attempt {
         }
     }
 
+    /// Whether the installation may send what the claimed work makes. A cancellation does not end
+    /// this, because the work goes on until the installation confirms that it stopped.
+    pub fn admits_output(&self, by: &InstallationId) -> Result<(), Refusal> {
+        self.addressed_to(by)?;
+        match &self.phase {
+            Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Cancelling {
+                executor: Some(_), ..
+            } => Ok(()),
+            Phase::Offered | Phase::Cancelling { executor: None, .. } => Err(Refusal::NotClaimed),
+            Phase::Settled { .. } => Err(Refusal::AlreadySettled),
+        }
+    }
+
+    /// Whether the claimed work may ask the coordinator for something, such as a tool. A cancellation
+    /// ends this at once.
+    pub fn admits_calls(&self, by: &InstallationId) -> Result<(), Refusal> {
+        self.admits_output(by)?;
+        match &self.phase {
+            Phase::Cancelling { .. } => Err(Refusal::Cancelled),
+            Phase::Offered
+            | Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Settled { .. } => Ok(()),
+        }
+    }
+
     /// Decides one command. This is the only transition function for attempts.
     pub fn decide(&self, command: Command) -> Result<Decision, Refusal> {
         match command {
@@ -311,7 +358,7 @@ impl Attempt {
                 Settlement::Host {
                     executor: holder.clone(),
                     reason: reason.clone(),
-                    late_report: Some(report),
+                    closed_by: Closing::Report(report),
                 }
             }
             Phase::Settled { settlement } => {
@@ -319,9 +366,12 @@ impl Attempt {
                     Settlement::Installation { executor, report } => (executor, Some(report)),
                     Settlement::Host {
                         executor,
-                        late_report,
+                        closed_by,
                         ..
-                    } => (executor, late_report.as_ref()),
+                    } => match closed_by {
+                        Closing::Report(report) => (executor, Some(report)),
+                        Closing::Retirement { .. } => (executor, None),
+                    },
                     Settlement::Retired { .. } => return Err(Refusal::AlreadySettled),
                 };
                 if recorded != Some(&report) {
@@ -361,7 +411,7 @@ impl Attempt {
             Phase::Cancelling { executor, reason } => Settlement::Host {
                 executor: executor.clone(),
                 reason: reason.clone(),
-                late_report: None,
+                closed_by: Closing::Retirement { cause },
             },
             // Revocation closes whatever is open; an attempt that ended needs nothing.
             Phase::Settled { .. } => return Ok(Decision::Replay),

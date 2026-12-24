@@ -82,6 +82,18 @@ pub async fn single_use<S: DeviceStore + 'static>(open: impl AsyncFn() -> S) {
         async move { store.redeem_nonce(&id, "nonce", token, NOW).await.unwrap() }
     });
     assert_eq!(redeemed.await, 1);
+    let redeemed = open().await;
+    let redeemed = redeemed.redeem_nonce(&id, "a\0b", token(200), NOW).await;
+    assert!(!redeemed.unwrap());
+
+    let used = winners(&open, |store, _| {
+        let id = id.clone();
+        async move { store.use_once(&id, "a word", LATER, NOW).await.unwrap() }
+    });
+    assert_eq!(used.await, 1);
+    let nobody = installation("nobody");
+    let unknown = store.use_once(&nobody, "a word", LATER, NOW);
+    assert!(!unknown.await.unwrap());
 }
 
 pub async fn revocation_survives_reopen<S: DeviceStore>(open: impl AsyncFn() -> S) {

@@ -9,15 +9,17 @@
 //! | From the Host | Answer |
 //! | --- | --- |
 //! | An offer that asks for something else than [`Assignment`] has | `task.decline` with a code, never retryable |
+//! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, as from a device without keys |
+//! | An offer that seals its output and asks for a toolset or a message of the agent | The same. Both would leave the device in plain. |
 //! | A sealed offer that does not open, or whose output could not be sealed | The code of its [`Refusal`](crate::sealed::Refusal). Without a [`Keyring`] this is every one. |
 //! | A sealed steer that does not open, or came before | None. It is acknowledged, and has no effect. |
 //! | An offer that breaks a rule of the wire | `invalid_request` |
-//! | A steer with images | `steer_unsupported` |
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
 //! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
-//! | `agent.home.projection`, `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
+//! | `agent.home.projection` | An HTTP request of its own, see [`Profiles`]. One that cannot be used is not acknowledged, because wire v9 has no refusal for it. |
+//! | `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
 //!
 //! What the Host says about a report:
 //!
@@ -38,39 +40,50 @@ mod progress;
 
 pub use offer::Assignment;
 
+use crate::blobs::Upload;
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    Declined, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged, Unsealable,
+    Admitted, Declined, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged,
+    Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
+use crate::profiles::{Profiles, ProjectionError};
 use crate::sealed::{Keyring, SealedTask};
+use crate::workspaces::HomeUse;
 use async_trait::async_trait;
-use byok_kernel::attempt::Report;
 use byok_kernel::device::{
-    self, Execution, Message, NotSteered, Phase, SEALED_KEY_UNAVAILABLE, Verdict,
+    self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
-use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor};
-use byok_runtime::{FailureClass, ToolCall};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
+use byok_runtime::{Descriptor, FailureClass, SessionRef, ToolCall};
+use byok_wire::v9::agent::{
+    Disposition, MessageBody, MessageIdentity, MessagePublish, PlainMessage,
+};
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, HarnessId, NonEmpty, RuntimeId, RuntimeUnavailable, Timestamp,
-    UtcMilliseconds, UtcTimestamp, Uuid,
+    AgentRef, ClaimedExecutor, ContentHash, HarnessId, NonEmpty, RuntimeCapabilities, RuntimeId,
+    RuntimeUnavailable, SessionRef as WireSessionRef, Timestamp, UtcMilliseconds, UtcTimestamp,
+    Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::lifecycle::{
-    ApprovalDecision, ApprovalResolved, ApprovalResolver, AwaitApproval, Claim, Decline,
-    DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline, SealedSteer, Started,
-    Steer as WireSteer, SteerRefusalReason, SteerRefused,
+    AdmissionMillis, AdmissionTimings, ApprovalDecision, ApprovalResolved, ApprovalResolver,
+    AwaitApproval, Claim, Decline, DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline,
+    SealedSteer, Started, Steer as WireSteer, SteerRefusalReason, SteerRefused,
 };
 use byok_wire::v9::offer::Offer;
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, PlainCancelled, PlainComplete,
-    PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, TaskFailure, TokenCount,
+    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, StepGranularity,
+    TaskFailure, TokenCount, UsageScope, UsageStep,
 };
-use byok_wire::v9::{Checked, Envelope, FailureReason, MessageType, Payload};
+use byok_wire::v9::{
+    Checked, Envelope, FailureReason, Int, List, MessageType, Payload, Positive, True,
+};
 use offer::Stored;
 use progress::Streams;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -80,11 +93,15 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 8] = [
     "agent-home-contract",
+    "agent-home-projection",
+    "agent-home-projection-host-revision",
     "agent-egress-policy",
     "agent-egress-reliable-ack",
     "agent-egress-fresh-session",
+    "input-images",
+    "agent-message-egress",
 ];
 
 /// The reason of the report that takes the place of one that the Host refused for ever.
@@ -105,10 +122,31 @@ const AROUND_MESSAGE: usize = 64;
 /// How much of a tool call a person sees who has to approve it.
 const MOST_SUMMARY_BYTES: usize = 4096;
 
+/// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
+/// The Host steers only a task whose claim says that it can. See
+/// [`Work::host_approves`](crate::executions::Work::host_approves).
+pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        steer: Some(runtime.steer),
+        images: Some(runtime.images),
+        // Which ones there are is in the hello.
+        mcp_toolsets: Some(runtime.mcp_servers),
+        resume: Some(runtime.resume),
+        approval_interactive: Some(runtime.tool_gate && host_approves),
+        skills: None,
+        message_draft: None,
+        tool_authorization_auto: None,
+        durable_lane: None,
+        prepared_lane: None,
+        isolation: None,
+    }
+}
+
 /// Turns what the executions say into messages to the Host.
 pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
+    profiles: Arc<Profiles>,
     streams: Streams,
     keys: Option<Arc<Keyring>>,
     trouble: watch::Sender<String>,
@@ -121,11 +159,19 @@ impl fmt::Debug for TaskOutbox {
 }
 
 impl TaskOutbox {
-    pub fn new(post: Post, speaker: Speaker) -> Self {
+    /// Without `uploads`, the Host gets only the start and the end of a long input or output of a
+    /// tool. `profiles` are those of the [`TaskAdmission`](crate::admission::TaskAdmission).
+    pub fn new(
+        post: Post,
+        speaker: Speaker,
+        uploads: Option<Arc<dyn Upload>>,
+        profiles: Arc<Profiles>,
+    ) -> Self {
         Self {
-            streams: Streams::new(post.clone(), speaker.clone(), None),
+            streams: Streams::new(post.clone(), speaker.clone(), uploads),
             post,
             speaker,
+            profiles,
             keys: None,
             trouble: watch::Sender::default(),
         }
@@ -133,12 +179,26 @@ impl TaskOutbox {
 
     /// Lets the device send and receive the content of sealed tasks. It is for a new outbox.
     pub fn with_keys(self, keys: Arc<Keyring>) -> Self {
-        let (post, speaker) = (self.post.clone(), self.speaker.clone());
         Self {
-            streams: Streams::new(post, speaker, Some(keys.clone())),
+            streams: self.streams.with_keys(keys.clone()),
             keys: Some(keys),
             ..self
         }
+    }
+
+    pub(crate) fn profiles(&self) -> &Arc<Profiles> {
+        &self.profiles
+    }
+
+    /// For [`Admission::home_use`](crate::workspaces::Admission::home_use). It declines whatever
+    /// [`Self::assignment`] declines without a key.
+    pub fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        let offer = Stored::read(content).offer;
+        match &offer {
+            Offer::Sealed(offer) if self.keys.is_some() => offer::supported(offer)?,
+            Offer::Sealed(_) | Offer::Plain(_) => drop(Assignment::read(content)?),
+        }
+        Ok(offer::home_use(offer.terms()))
     }
 
     /// What the content that [`Tasks`] stores with an offer asks for. The admission calls it. A sealed
@@ -190,6 +250,7 @@ impl TaskOutbox {
         stored: &Stored,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Payload {
         let executor = match execution.phase() {
             Phase::Ending(ending) => ending.executor().map(claimed),
@@ -201,9 +262,21 @@ impl TaskOutbox {
         };
         let usage = executor.as_ref().zip(turn);
         let usage = usage.and_then(|(executor, turn)| self.usage(executor, turn));
-        let evidence = evidence(Some(stored.offer.terms().agent_ref.clone()));
+        let terms = stored.offer.terms();
+        let mut evidence = AgentEvidence {
+            home_projection: self.profiles.of(&execution.offer().attempt),
+            ..evidence(Some(terms.agent_ref.clone()))
+        };
+        if terms.home_access.is_some() {
+            let change = turn.and_then(|turn| turn.memory_change.clone());
+            evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
+        }
         let failed = |reason: &str, retryable, recovery| {
             let class = turn.and_then(|turn| turn.failure.clone());
+            // Before the first turn only the device can say why.
+            let code = refusal.and_then(|refusal| refusal.code.as_ref());
+            let invalid = code == Some(&DeclineCode::InvalidRequest);
+            let class = class.or(invalid.then_some(FailureClass::InvalidRequest));
             Payload::from(Fail::Plain(PlainFail {
                 recovery,
                 executor: executor.clone(),
@@ -216,7 +289,7 @@ impl TaskOutbox {
             }))
         };
         match report {
-            Report::Completed { .. } => {
+            Report::Completed => {
                 let (Some(turn), Some(executor)) = (turn, executor) else {
                     unreachable!("only a claimed execution with a turn completes")
                 };
@@ -227,7 +300,7 @@ impl TaskOutbox {
                     final_message: has_reply.then(|| turn.reply.clone()),
                     session_ref: turn.session.0.clone(),
                     artifact_refs: None,
-                    document: None,
+                    document: turn.document.clone(),
                     usage,
                     prepared_observation: None,
                     evidence,
@@ -253,14 +326,30 @@ impl TaskOutbox {
                 let refusal = refusal.cloned().unwrap_or_else(closed);
                 decline(refusal, evidence.agent_ref).into()
             }
-            Report::Cancelled => cancelled(executor, usage, evidence.agent_ref).into(),
+            Report::Cancelled => {
+                let reason = cancel_reason.map(str::to_owned);
+                cancelled(executor, reason, usage, evidence).into()
+            }
         }
     }
 
-    /// Only for a runtime that wire v9 names.
+    /// Only for a runtime that wire v9 names. The numbers beside the steps are those of the last
+    /// step, because the wire says that nobody adds them up.
     fn usage(&self, executor: &ClaimedExecutor, turn: &Turn) -> Option<InferenceUsage> {
-        let usage = turn.usage?;
+        let usage = turn.last_usage?;
         let tokens = |tokens: Option<u64>| TokenCount::new(tokens?.try_into().ok()?).ok();
+        let step = |usage: &crate::executions::Usage| UsageStep {
+            scope: UsageScope::Root,
+            model: None,
+            input_tokens: tokens(usage.input_tokens),
+            cached_input_tokens: tokens(usage.cache_read_tokens),
+            cache_write_input_tokens: tokens(usage.cache_write_tokens),
+            output_tokens: tokens(usage.output_tokens),
+            reasoning_tokens: None,
+            // The runtime does not tell it, and the wire forbids a sum of our own.
+            total_tokens: None,
+        };
+        let took = i64::try_from(turn.began.elapsed().as_millis()).ok();
         Some(InferenceUsage {
             runtime: RuntimeId::new(executor.id.as_str()).ok()?,
             provider: None,
@@ -269,22 +358,39 @@ impl TaskOutbox {
             completion_tokens: tokens(usage.output_tokens),
             cached_input_tokens: tokens(usage.cache_read_tokens),
             reasoning_tokens: None,
-            step_granularity: None,
-            steps: None,
-            steps_truncated: None,
-            duration_ms: None,
+            step_granularity: Some(if turn.usage_per_request {
+                StepGranularity::Step
+            } else {
+                StepGranularity::TurnAggregate
+            }),
+            steps: List::new(turn.usages.iter().map(step).collect()).ok(),
+            steps_truncated: turn.more_usages.then_some(True),
+            duration_ms: took.and_then(|took| Int::new(took).ok()),
             client_version: self.speaker.client_version.clone()?,
             reported_at: UtcMilliseconds::new(now()).ok()?,
         })
     }
 
-    fn claim(&self, executor: &Executor, stored: &Stored) -> Claim {
+    fn claim(&self, executor: &Executor, stored: &Stored, admitted: Option<&Admitted>) -> Claim {
+        // The Host takes no longer time, and a shorter one would be wrong.
+        let took = admitted.and_then(|admitted| {
+            let ms = i64::try_from(admitted.took.as_millis()).ok()?;
+            AdmissionMillis::new(ms).ok()
+        });
         Claim {
             device_id: self.speaker.device_id.clone(),
             agent_ref: Some(stored.offer.terms().agent_ref.clone()),
             executor: claimed(executor),
-            capabilities: None,
-            admission: None,
+            capabilities: admitted
+                .map(|admitted| capabilities(&admitted.runtime, admitted.host_approves)),
+            admission: took.map(|total_ms| AdmissionTimings {
+                total_ms,
+                agent_home_wait_ms: None,
+                message_helper_preflight_ms: None,
+                result_helper_preflight_ms: None,
+                toolset_probe_ms: None,
+                runtime_launch_ms: None,
+            }),
         }
     }
 
@@ -309,12 +415,13 @@ impl Outbox for TaskOutbox {
         offer: &str,
         turn: Option<&Turn>,
         refusal: Option<&Refusal>,
+        cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let stored = Stored::read(offer);
         let Some(report) = execution.report() else {
             unreachable!("only a report is encoded")
         };
-        let payload = self.payload(execution, report, &stored, turn, refusal);
+        let payload = self.payload(execution, report, &stored, turn, refusal, cancel_reason);
         let payload = protect(self.keys.as_deref(), stored.sealed_task().as_ref(), payload)?;
         let message = report_frame(execution, &payload);
         if message.len() + AROUND_MESSAGE > MessagesSendRequest::MAX_BODY {
@@ -327,7 +434,8 @@ impl Outbox for TaskOutbox {
         let Some(report) = execution.report() else {
             unreachable!("only a report is encoded")
         };
-        let payload = self.payload(execution, report, &Stored::read(offer), None, None);
+        let stored = Stored::read(offer);
+        let payload = self.payload(execution, report, &stored, None, None, None);
         report_frame(execution, &payload)
     }
 
@@ -353,6 +461,39 @@ impl Outbox for TaskOutbox {
         Ok(())
     }
 
+    fn encode_message(
+        &self,
+        attempt: &AttemptId,
+        offer: &str,
+        session: &SessionRef,
+        message: &MessageId,
+        body: &str,
+    ) -> Option<String> {
+        let stored = Stored::read(offer);
+        let terms = stored.offer.terms();
+        let asked = terms.message_egress.as_ref()?;
+        let said = PlainMessage {
+            identity: MessageIdentity {
+                agent_ref: terms.agent_ref.clone(),
+                session_ref: WireSessionRef::new(&*session.0).ok()?,
+                contract: asked.contract.clone(),
+                message_id: Uuid::new(message.as_str()).ok()?,
+                // A task has one message, and the Host only repeats this.
+                cursor: Positive::new(1).ok()?,
+            },
+            content_type: asked.content_type,
+            body: MessageBody::new(body).ok()?,
+            content_hash: ContentHash::new(digest(body)).ok()?,
+            byte_count: Int::new(body.len().try_into().ok()?).ok()?,
+        };
+        let said = MessagePublish::Plain(Checked::new(said).ok()?).into();
+        let said = protect(self.keys.as_deref(), stored.sealed_task().as_ref(), said).ok()?;
+        // The envelope has the id of the message, so that its answer names the message.
+        let id = message.as_str().to_owned();
+        let task = attempt.as_str().to_owned();
+        Some(frame(id, Some(task), &said))
+    }
+
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
         let task = attempt.as_str();
         match outgoing {
@@ -360,21 +501,28 @@ impl Outbox for TaskOutbox {
             Outgoing::Execution {
                 message,
                 offer,
-                report,
+                bytes,
+                admitted,
             } => match message {
                 Message::Claim { executor } => {
                     let stored = Stored::read(&offer);
-                    let sealed = stored.sealed_task();
-                    self.streams.open(attempt, stored.offer.terms(), sealed);
-                    self.post(task, self.claim(&executor, &stored));
+                    self.streams.open(attempt, &stored);
+                    self.post(task, self.claim(&executor, &stored, admitted.as_ref()));
                 }
                 Message::Start => {
                     self.post(task, Started {});
                     self.streams.start(attempt);
                 }
+                Message::Say(_) => {
+                    self.streams.flush(attempt);
+                    if !matches!(bytes.map(|said| self.post.send(said)), Some(Ok(()))) {
+                        self.say(format!("the stored message of task {task} cannot be sent"));
+                    }
+                }
                 Message::Settle { .. } => {
                     self.streams.close(attempt);
-                    let sent = report.map(|report| self.post.send(report));
+                    self.profiles.forget(attempt);
+                    let sent = bytes.map(|report| self.post.send(report));
                     if !matches!(sent, Some(Ok(()))) {
                         // Written by another version of this device. The execution keeps it.
                         self.say(format!("the stored report of task {task} cannot be sent"));
@@ -402,7 +550,12 @@ impl Outbox for TaskOutbox {
                     NotSteered::Unsupported => SteerRefusalReason::SteerUnsupported,
                     NotSteered::NotActive => SteerRefusalReason::TaskNotActive,
                     NotSteered::TooLong => SteerRefusalReason::InputTooLarge,
+                    NotSteered::Invalid => invalid_steer(),
                 };
+                // Before the Host hears of it, so that the text can come again.
+                if let Some(sealed) = self.streams.sealed_task(attempt) {
+                    sealed.forget_steer(&message);
+                }
                 self.refuse_steer(task, &message, reason);
             }
         }
@@ -481,6 +634,14 @@ fn failure(class: Option<FailureClass>) -> TaskFailure {
     })
 }
 
+/// The wire has it under no name of its own.
+fn invalid_steer() -> SteerRefusalReason {
+    let Ok(reason) = SteerRefusalReason::new("invalid_request") else {
+        unreachable!("the wire takes any word here")
+    };
+    reason
+}
+
 fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
     let Refusal {
         reason,
@@ -510,15 +671,22 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
 
 fn cancelled(
     executor: Option<ClaimedExecutor>,
+    reason: Option<String>,
     usage: Option<InferenceUsage>,
-    agent_ref: Option<AgentRef>,
+    evidence: AgentEvidence,
 ) -> Cancelled {
     Cancelled::Plain(PlainCancelled {
         executor,
-        reason: None,
+        reason,
         usage,
-        evidence: evidence(agent_ref),
+        evidence,
     })
+}
+
+fn digest(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{digest}")
 }
 
 fn summary(call: &ToolCall) -> String {
@@ -588,11 +756,11 @@ fn bare(refused: Payload) -> Option<Payload> {
         Some(decline(refusal, details.agent_ref).into())
     } else if let Payload::TaskCancelled(refused) = refused {
         let (executor, evidence) = match *refused {
-            Cancelled::Plain(it) if it.usage.is_none() => return None,
+            Cancelled::Plain(it) if it.usage.is_none() && it.reason.is_none() => return None,
             Cancelled::Plain(it) => (it.executor, it.evidence),
             Cancelled::Sealed(it) => (it.executor, it.evidence),
         };
-        Some(cancelled(executor, None, evidence.agent_ref).into())
+        Some(cancelled(executor, None, None, evidence).into())
     } else {
         None
     }
@@ -663,7 +831,7 @@ impl Tasks {
                 };
                 self.executions.offer(offer, content).await
             }
-            Payload::TaskCancel(_) => self.executions.cancel(&attempt()).await,
+            Payload::TaskCancel(cancel) => self.executions.cancel(&attempt(), cancel.reason).await,
             Payload::TaskSteer(steer) => {
                 let (attempt, message) = (attempt(), envelope.id().to_owned());
                 let steer = match *steer {
@@ -672,15 +840,11 @@ impl Tasks {
                     }
                     WireSteer::Plain(steer) => steer,
                 };
-                if steer.images.is_some() {
-                    let reason = SteerRefusalReason::SteerUnsupported;
-                    self.outbox.refuse_steer(attempt.as_str(), &message, reason);
-                    return Ok(());
-                }
                 let steer = Steer {
                     message,
                     sealed: false,
                     text: steer.text.as_str().to_owned(),
+                    images: steer.images,
                 };
                 self.executions.steer(&attempt, steer).await
             }
@@ -696,8 +860,19 @@ impl Tasks {
                 self.decided(&attempt(), approval, Verdict::Deny { reason })
                     .await
             }
+            Payload::AgentMessageDisposition(decided) => {
+                let accepted = match decided.outcome {
+                    Disposition::Accepted => true,
+                    Disposition::Refused => false,
+                    // The Host has the message, and settles the task when it has made up its mind.
+                    Disposition::Held => return Ok(()),
+                };
+                let message = decided.identity.message_id;
+                self.message_decided(&attempt(), Some(&message), accepted)
+                    .await
+            }
             // About messages that this device never sent.
-            Payload::AgentEgressAck(_) | Payload::AgentMessageDisposition(_) => Ok(()),
+            Payload::AgentEgressAck(_) => Ok(()),
             // The keyring asks for a package when a content needs it.
             Payload::E2eeKeyPackageAvailable(_) if self.outbox.keys.is_some() => Ok(()),
             // A device without keys has no use for a package of them, and never has the capability
@@ -707,8 +882,20 @@ impl Tasks {
                     .say(format!("this device does not support `{name}`"));
                 Ok(())
             }
-            Payload::AgentHomeProjection(_)
-            | Payload::AgentInputPreparation(_)
+            Payload::AgentHomeProjection(push) => {
+                let taken = self.outbox.profiles.take(*push).await;
+                taken.or_else(|error| {
+                    self.outbox.say(error.to_string());
+                    match error {
+                        ProjectionError::Refused(_) => Ok(()),
+                        ProjectionError::Unavailable(_)
+                        | ProjectionError::Content(_)
+                        | ProjectionError::Store(_)
+                        | ProjectionError::Record => Err(Unacknowledged),
+                    }
+                })
+            }
+            Payload::AgentInputPreparation(_)
             | Payload::ProviderProvisioningAvailable(_)
             | Payload::AgentMemoryIntentAvailable(_) => {
                 let trouble = format!("`{name}` waits for a device that supports it");
@@ -751,10 +938,11 @@ impl Tasks {
                 message,
                 sealed: true,
                 text: String::new(),
+                images: None,
             };
             return self.executions.steer(attempt, steer).await;
         };
-        let opened = match keys.open_steer(&task, steer).await {
+        let opened = match keys.open_steer(&task, &message, steer).await {
             Ok(opened) => opened,
             Err(refusal) => {
                 let task = attempt.as_str();
@@ -763,22 +951,32 @@ impl Tasks {
                 return Ok(());
             }
         };
-        if opened.images.is_some() {
-            let reason = SteerRefusalReason::SteerUnsupported;
-            self.outbox.refuse_steer(attempt.as_str(), &message, reason);
-            return Ok(());
-        }
         let input = Steer {
-            message,
+            message: message.clone(),
             sealed: true,
             text: opened.text,
+            images: opened.images,
         };
         let taken = self.executions.steer(attempt, input).await;
         if taken.is_err() {
             // It comes again.
-            task.forget_steer(&steer.steer_id);
+            task.forget_steer(&message);
         }
         taken
+    }
+
+    async fn message_decided(
+        &self,
+        attempt: &AttemptId,
+        message: Option<&Uuid>,
+        accepted: bool,
+    ) -> Result<(), Unacknowledged> {
+        let message = message.map(|message| MessageId::new(message.as_str()));
+        let Ok(message) = message.transpose() else {
+            unreachable!("a UUID is not empty")
+        };
+        let decided = self.executions.message_decided(attempt, message, accepted);
+        decided.await
     }
 
     async fn decided(
@@ -842,7 +1040,7 @@ impl Tasks {
             self.outbox.post(task, decline);
         } else if message_type == MessageType::TaskCancel {
             // Only its reason can be wrong, and the work has to stop.
-            self.executions.cancel(&attempt).await?;
+            self.executions.cancel(&attempt, None).await?;
         } else if [MessageType::TaskApprove, MessageType::TaskReject].contains(&message_type) {
             // The agent waits for it. Nobody can say that this was a yes.
             let payload = json.as_ref().and_then(|json| member(json, "payload"));
@@ -851,10 +1049,17 @@ impl Tasks {
                 let verdict = Verdict::Deny { reason: trouble };
                 self.decided(&attempt, approval, verdict).await?;
             }
+        } else if message_type == MessageType::AgentMessageDisposition {
+            // The task waits for it, and nobody can say that this was a yes.
+            let payload = json.as_ref().and_then(|json| member(json, "payload"));
+            let message = payload.and_then(|payload| string(payload, "messageId"));
+            let message = message.and_then(|message| Uuid::new(message).ok());
+            self.message_decided(&attempt, message.as_ref(), false)
+                .await?;
         } else if message_type == MessageType::TaskSteer {
             let id = json.as_ref().and_then(|json| string(json, "id"));
-            if let (Some(id), Ok(reason)) = (id, SteerRefusalReason::new("invalid_request")) {
-                self.outbox.refuse_steer(task, id, reason);
+            if let Some(id) = id {
+                self.outbox.refuse_steer(task, id, invalid_steer());
             }
         }
         Ok(())
@@ -894,14 +1099,14 @@ impl Tasks {
     /// cancellation that was faster than the claim left the task without one, and the bytes of the
     /// report were fixed before the claim had its answer.
     fn never_claimed(&self, attempt: &AttemptId, refused: Cancelled) {
-        let (executor, evidence) = match refused {
-            Cancelled::Plain(it) => (it.executor, it.evidence),
-            Cancelled::Sealed(it) => (it.executor, it.evidence),
+        let (executor, reason, evidence) = match refused {
+            Cancelled::Plain(it) => (it.executor, it.reason, it.evidence),
+            Cancelled::Sealed(it) => (it.executor, None, it.evidence),
         };
         let task = attempt.as_str();
         if executor.is_some() {
             self.outbox
-                .post(task, cancelled(None, None, evidence.agent_ref));
+                .post(task, cancelled(None, reason, None, evidence));
         } else {
             self.outbox.say(format!(
                 "the Host does not permit the end of the cancelled task {task}"
@@ -988,6 +1193,22 @@ impl Receiver for Tasks {
                 | MessageType::TaskCancelled,
                 answer,
             ) => self.report_answered(attempt, message, answer),
+            // An accepted one gets its disposition as a message.
+            (MessageType::AgentMessagePublish, Answer::Rejected(refusal)) => {
+                let (task, refusal) = (attempt.as_str(), refusal.as_str());
+                self.outbox.say(format!(
+                    "the Host refused the message of task {task}: {refusal}"
+                ));
+                let executions = self.executions.clone();
+                let Ok(message) = MessageId::new(message.id()) else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = executions
+                        .message_decided(&attempt, Some(message), false)
+                        .await;
+                });
+            }
             (MessageType::TaskProgress, Answer::Rejected(RefusalReason::TypeUnsupported)) => {
                 self.outbox.streams.refused();
             }

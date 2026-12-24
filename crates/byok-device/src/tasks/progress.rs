@@ -2,24 +2,27 @@
 //!
 //! It never fails a task. What has no room is cut or left out.
 
+use super::offer::Stored;
 use super::protect;
+use crate::blobs::{BlobError, Upload};
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
 use crate::sealed::{Keyring, SealedTask};
 use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
-use byok_wire::v9::common::ToolCallId;
+use byok_wire::v9::common::{BlobRef, ToolCallId};
 use byok_wire::v9::event::{
     AgentEvent, ReceivedEvent, Spill, SpilledBytes, SpilledContentType, SpilledField, ToolValue,
     UnstoredReason,
 };
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{PlainProgress, Progress};
-use byok_wire::v9::offer::OfferTerms;
 use byok_wire::v9::{Count, Payload, SafeInteger};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
@@ -32,11 +35,34 @@ const MOST_SEALED_BYTES: usize = MOST_BATCH_BYTES - AROUND;
 const MOST_EVENT_BYTES: usize = 64 * 1024;
 const PAUSE: Duration = Duration::from_millis(250);
 
+/// How much of one stream can wait for its uploads. A content has at most
+/// [`MAX_TOOL_TEXT`](byok_runtime::MAX_TOOL_TEXT), and a few bytes for escapes.
+const MOST_UPLOADS: usize = 8;
+const MOST_WAITING_BYTES: usize = 1024 * 1024;
+const MOST_REASON_BYTES: usize = 512;
+
 /// What a tool event needs beside its value and its names: the fields, and a [`Spill`].
 const AROUND: usize = 1024;
 
 /// How long a Host that does not know the type is spared. It can be renewed in the meantime.
 const DEAF: Duration = Duration::from_secs(10 * 60);
+
+/// Ends with the last interest in it.
+struct Uploading(AbortHandle);
+
+impl Drop for Uploading {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Waiting {
+    id: u64,
+    event: AgentEvent,
+    bytes: usize,
+    /// The event and all after it wait until this has ended, so that their order stays.
+    upload: Option<Uploading>,
+}
 
 struct Stream {
     /// The Host knows that the work has started, so progress can follow.
@@ -46,8 +72,9 @@ struct Stream {
     event_bytes: usize,
     /// The names of the tools that run, by their calls.
     tools: HashMap<String, String>,
-    /// With the bytes of each.
-    events: Vec<(AgentEvent, usize)>,
+    events: Vec<Waiting>,
+    /// Counts the events.
+    last: u64,
     /// A timer will send what is here.
     armed: bool,
     /// `None` in a plain task.
@@ -61,24 +88,42 @@ pub(super) struct Streams(Arc<Shared>);
 struct Shared {
     post: Post,
     speaker: Speaker,
+    uploads: Option<Arc<dyn Upload>>,
     keys: Option<Arc<Keyring>>,
     streams: Mutex<HashMap<AttemptId, Stream>>,
     deaf_until: Mutex<Option<Instant>>,
 }
 
 impl Streams {
-    pub fn new(post: Post, speaker: Speaker, keys: Option<Arc<Keyring>>) -> Self {
+    pub fn new(post: Post, speaker: Speaker, uploads: Option<Arc<dyn Upload>>) -> Self {
         Self(Arc::new(Shared {
             post,
             speaker,
-            keys,
+            uploads,
+            keys: None,
             streams: Mutex::default(),
             deaf_until: Mutex::default(),
         }))
     }
 
-    pub fn open(&self, attempt: &AttemptId, terms: &OfferTerms, sealed: Option<SealedTask>) {
-        let activity = terms.egress_policy.as_ref().map(|policy| &policy.activity);
+    /// For streams that nobody else has yet.
+    pub fn with_keys(self, keys: Arc<Keyring>) -> Self {
+        let Some(shared) = Arc::into_inner(self.0) else {
+            unreachable!("only a new outbox gets keys")
+        };
+        Self(Arc::new(Shared {
+            keys: Some(keys),
+            ..shared
+        }))
+    }
+
+    pub fn open(&self, attempt: &AttemptId, stored: &Stored) {
+        let activity = stored
+            .offer
+            .terms()
+            .egress_policy
+            .as_ref()
+            .map(|policy| &policy.activity);
         let asked = activity.map(|activity| {
             let pause = activity.max_coalesce_ms.get().unsigned_abs();
             let bytes = usize::try_from(activity.max_event_bytes.get());
@@ -92,8 +137,9 @@ impl Streams {
             event_bytes: bytes.min(MOST_EVENT_BYTES),
             tools: HashMap::new(),
             events: Vec::new(),
+            last: 0,
             armed: false,
-            sealed: sealed.map(Arc::new),
+            sealed: stored.sealed_task().map(Arc::new),
         };
         self.lock().insert(attempt.clone(), stream);
     }
@@ -116,9 +162,10 @@ impl Streams {
         }
     }
 
-    /// Everything that comes later is left out.
+    /// Everything that comes later is left out. A report waits for no upload.
     pub fn close(&self, attempt: &AttemptId) {
         if let Some(mut stream) = self.lock().remove(attempt) {
+            stream.give_up();
             self.send(attempt, &mut stream);
         }
     }
@@ -143,13 +190,19 @@ impl Streams {
         {
             return;
         }
-        for event in events {
+        for (event, content) in events {
             stream.keep(event, room);
+            if let Some(content) = content {
+                self.upload(attempt, stream, content);
+            }
         }
         if stream.events.is_empty() {
             return;
         }
-        let bytes: usize = stream.events.iter().map(|(_, bytes)| bytes).sum();
+        let bytes: usize = stream.events.iter().map(|event| event.bytes).sum();
+        if bytes > MOST_WAITING_BYTES {
+            stream.give_up();
+        }
         if stream.events.len() >= MOST_EVENTS || bytes >= batch_bytes {
             if stream.started {
                 self.send(attempt, stream);
@@ -168,6 +221,29 @@ impl Streams {
                 }
             });
         }
+    }
+
+    /// Puts the whole value of the last event to the Host.
+    fn upload(&self, attempt: &AttemptId, stream: &mut Stream, content: String) {
+        let running = stream.events.iter().filter(|event| event.upload.is_some());
+        // A sealed task leaves nothing at the Host that the Host can read.
+        let has_room = stream.sealed.is_none() && running.count() < MOST_UPLOADS;
+        let uploads = self.0.uploads.clone().filter(|_| has_room);
+        let last = stream.events.last_mut();
+        let Some((uploads, last)) = uploads.zip(last.filter(|last| last.id == stream.last)) else {
+            return;
+        };
+        let (streams, attempt, id) = (self.clone(), attempt.clone(), last.id);
+        let upload = tokio::spawn(async move {
+            let content = content.into_bytes();
+            let stored = uploads.upload(content, SpilledContentType::Json.as_str());
+            let stored = stored.await;
+            if let Some(stream) = streams.lock().get_mut(&attempt) {
+                stream.uploaded(id, stored);
+                streams.send(&attempt, stream);
+            }
+        });
+        last.upload = Some(Uploading(upload.abort_handle()));
     }
 
     /// The most events of a batch, and their most bytes.
@@ -193,16 +269,22 @@ impl Streams {
         if stream.sealed.is_some() {
             most_bytes = most_bytes.min(MOST_SEALED_BYTES);
         }
-        let mut waiting = std::mem::take(&mut stream.events).into_iter().peekable();
+        let ready = stream
+            .events
+            .iter()
+            .position(|event| event.upload.is_some());
+        let ready = ready.unwrap_or(stream.events.len());
+        let mut waiting = stream.events.drain(..ready).peekable();
         while waiting.peek().is_some() {
             // The brackets of the list.
             let mut bytes = 2;
             let mut events = Vec::new();
-            while let Some((event, size)) = waiting.next_if(|(_, size)| {
-                events.is_empty() || (events.len() < most_events && bytes + size <= most_bytes)
+            while let Some(event) = waiting.next_if(|event| {
+                events.is_empty()
+                    || (events.len() < most_events && bytes + event.bytes <= most_bytes)
             }) {
-                bytes += size;
-                events.push(ReceivedEvent::Known(Box::new(event)));
+                bytes += event.bytes;
+                events.push(ReceivedEvent::Known(Box::new(event.event)));
             }
             stream.seq += 1;
             let Ok(seq) = SafeInteger::new(stream.seq) else {
@@ -232,8 +314,25 @@ impl Streams {
 }
 
 impl Stream {
-    /// `room` is for the bytes of one event.
-    fn translate(&mut self, event: Event, room: usize) -> Vec<AgentEvent> {
+    /// Every upload that still runs ends, and its event says so.
+    fn give_up(&mut self) {
+        let late = BlobError::Unavailable("it took too long".to_owned());
+        let running = |event: &&mut Waiting| event.upload.is_some();
+        for event in self.events.iter_mut().filter(running) {
+            event.uploaded(Err(late.clone()), usize::MAX);
+        }
+    }
+
+    fn uploaded(&mut self, id: u64, stored: Result<BlobRef, BlobError>) {
+        let room = self.event_bytes;
+        // An event that did not wait for it is gone.
+        if let Some(event) = self.events.iter_mut().find(|event| event.id == id) {
+            event.uploaded(stored, room);
+        }
+    }
+
+    /// `room` is for the bytes of one event. A value that is shown only in part comes with all of it.
+    fn translate(&mut self, event: Event, room: usize) -> Vec<(AgentEvent, Option<String>)> {
         match event {
             Event::Text { delta } => {
                 let room = room.saturating_sub(AROUND).max(room / 2);
@@ -245,22 +344,23 @@ impl Stream {
                         break;
                     }
                     rest = &rest[part.len()..];
-                    events.push(text(part.to_owned()));
+                    events.push((text(part.to_owned()), None));
                 }
                 events
             }
             Event::ToolStarted { call, name, input } => {
                 self.tools.insert(call.clone(), name.clone());
                 let room = room.saturating_sub(AROUND + width(&name) + width(&call));
-                let (input, spill) = shown(SpilledField::Input, input, room);
-                vec![AgentEvent::ToolUse {
+                let (input, spill, content) = shown(SpilledField::Input, input, room);
+                let event = AgentEvent::ToolUse {
                     agent_path: None,
                     tool: name,
                     mcp: None,
                     input,
                     tool_call_id: ToolCallId::new(call).ok(),
                     spill,
-                }]
+                };
+                vec![(event, content)]
             }
             Event::ToolEnded {
                 call,
@@ -269,8 +369,8 @@ impl Stream {
             } => {
                 let name = self.tools.remove(&call).unwrap_or_default();
                 let room = room.saturating_sub(AROUND + width(&name) + width(&call));
-                let (output, spill) = shown(SpilledField::Output, output, room);
-                vec![AgentEvent::ToolResult {
+                let (output, spill, content) = shown(SpilledField::Output, output, room);
+                let event = AgentEvent::ToolResult {
                     agent_path: None,
                     tool: name,
                     mcp: None,
@@ -278,27 +378,31 @@ impl Stream {
                     tool_call_id: ToolCallId::new(call).ok(),
                     is_error: Some(failed),
                     spill,
-                }]
+                };
+                vec![(event, content)]
             }
             Event::Usage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
-            } => vec![AgentEvent::Usage {
-                agent_path: None,
-                input_tokens: tokens(input_tokens),
-                cached_input_tokens: tokens(cache_read_tokens),
-                cache_write_input_tokens: tokens(cache_write_tokens),
-                output_tokens: tokens(output_tokens),
-                reasoning_tokens: None,
-                total_tokens: None,
-                context_tokens: None,
-                context_window: None,
-                context_source: None,
-                model: None,
-            }],
-            Event::TurnEnded(TurnEnd::Completed) => vec![AgentEvent::TurnEnd {}],
+            } => {
+                let event = AgentEvent::Usage {
+                    agent_path: None,
+                    input_tokens: tokens(input_tokens),
+                    cached_input_tokens: tokens(cache_read_tokens),
+                    cache_write_input_tokens: tokens(cache_write_tokens),
+                    output_tokens: tokens(output_tokens),
+                    reasoning_tokens: None,
+                    total_tokens: None,
+                    context_tokens: None,
+                    context_window: None,
+                    context_source: None,
+                    model: None,
+                };
+                vec![(event, None)]
+            }
+            Event::TurnEnded(TurnEnd::Completed) => vec![(AgentEvent::TurnEnd {}, None)],
             // The report says it.
             Event::TurnEnded(TurnEnd::Failed { .. } | TurnEnd::Interrupted) => Vec::new(),
         }
@@ -306,8 +410,10 @@ impl Stream {
 
     /// Text goes to the text before it, so the many small pieces of a model make few events.
     fn keep(&mut self, event: AgentEvent, room: usize) {
+        self.last += 1;
         if let AgentEvent::Progress { text: more, .. } = &event
-            && let Some((AgentEvent::Progress { text, .. }, bytes)) = self.events.last_mut()
+            && let Some(Waiting { event, bytes, .. }) = self.events.last_mut()
+            && let AgentEvent::Progress { text, .. } = event
             && *bytes + width(more) <= room
         {
             *bytes += width(more);
@@ -317,7 +423,40 @@ impl Stream {
         let bytes = size(&event);
         // Only a name of a tool can be so long here.
         if bytes <= room {
-            self.events.push((event, bytes));
+            self.events.push(Waiting {
+                id: self.last,
+                event,
+                bytes,
+                upload: None,
+            });
+        }
+    }
+}
+
+impl Waiting {
+    /// Says where the value is, or why it is nowhere. An answer with no room in the event leaves it
+    /// as it was.
+    fn uploaded(&mut self, stored: Result<BlobRef, BlobError>, room: usize) {
+        self.upload = None;
+        let bytes = match stored {
+            Ok(blob) => Some(SpilledBytes::Stored(blob)),
+            Err(error) => {
+                let mut why = format!("it could not be stored: {error}");
+                why.truncate(why.floor_char_boundary(MOST_REASON_BYTES));
+                UnstoredReason::new(why).ok().map(SpilledBytes::NotStored)
+            }
+        };
+        let mut event = self.event.clone();
+        let (AgentEvent::ToolUse { spill, .. } | AgentEvent::ToolResult { spill, .. }) = &mut event
+        else {
+            unreachable!("only the value of a tool is uploaded")
+        };
+        if let Some((spill, bytes)) = spill.as_mut().zip(bytes) {
+            spill.bytes = bytes;
+        }
+        let bytes = size(&event);
+        if bytes <= room {
+            (self.event, self.bytes) = (event, bytes);
         }
     }
 }
@@ -348,24 +487,43 @@ fn size(event: &AgentEvent) -> usize {
 }
 
 /// The value of a tool as the Host may have it. A longer one, or JSON that nests deeper than a
-/// reader follows, gives way to its start and its end.
+/// reader follows, gives way to its start and its end. Then the last part is all of it as JSON,
+/// unless the runtime has cut it already.
 fn shown(
     field: SpilledField,
     text: Option<ToolText>,
     room: usize,
-) -> (Option<ToolValue>, Option<Spill>) {
+) -> (Option<ToolValue>, Option<Spill>, Option<String>) {
     let Some(text) = text else {
-        return (None, None);
+        return (None, None, None);
     };
-    let (head, tail, total, why) = match &text {
+    let too_long = "it is too long for an event";
+    let (head, tail, content, why) = match &text {
         ToolText::Whole(text) => match value(text) {
-            Ok(value) if value.json().to_text().len() <= room => return (Some(value), None),
-            Ok(_) => (&**text, "", text.len(), "it is too long for an event"),
-            Err(TooDeep) => (&**text, "", text.len(), "it nests too deep for an event"),
+            Ok(value) => {
+                let content = value.json().to_text();
+                if content.len() <= room {
+                    return (Some(value), None, None);
+                }
+                (&**text, "", Some(content), too_long)
+            }
+            Err(TooDeep) => {
+                let is_json = serde_json::from_str::<&RawValue>(text).is_ok();
+                let content = if is_json {
+                    text.clone()
+                } else {
+                    Json::String(text.clone()).to_text()
+                };
+                (&**text, "", Some(content), "it nests too deep for an event")
+            }
         },
-        ToolText::Cut { head, tail, total } => {
-            (&**head, &**tail, *total, "it is too long for an event")
-        }
+        ToolText::Cut { head, tail, .. } => (&**head, &**tail, None, too_long),
+    };
+    // The size of the JSON that the Host gets. The preview is cut from the text that it holds, so for
+    // a text the omitted bytes also count its quotes and escapes.
+    let total = match (&text, &content) {
+        (ToolText::Cut { total, .. }, _) => *total,
+        (ToolText::Whole(text), content) => content.as_ref().unwrap_or(text).len(),
     };
     let start = start_of(head, room / 2);
     let rest = if tail.is_empty() {
@@ -388,7 +546,7 @@ fn shown(
             bytes: SpilledBytes::NotStored(UnstoredReason::new(why).ok()?),
         })
     };
-    (ToolValue::new(preview).ok(), spill())
+    (ToolValue::new(preview).ok(), spill(), content)
 }
 
 struct TooDeep;

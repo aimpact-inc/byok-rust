@@ -4,18 +4,36 @@
 //! the launch with it. So this module only fills the launch, and gives a refusal its name on the
 //! wire.
 
-use crate::providers::{ProviderError, Providers};
+use crate::home::Homes;
+use crate::providers::{KeyState, ProviderError, Providers};
+use crate::tasks::capabilities;
+use crate::workspaces::Place;
 use async_trait::async_trait;
 use byok_runtime::{
-    Launch, OpenError, Runtime, ToolCall, ToolGate, Unavailable, UnavailableCause, Verdict, probe,
+    Descriptor, Found, Launch, OpenError, Provider, Runtime, ToolCall, ToolGate, Unavailable,
+    UnavailableCause, Verdict, probe,
 };
-use byok_wire::v9::common::RuntimeUnavailableCause;
+use byok_wire::v9::common::{HarnessId, RuntimeUnavailableCause};
+use byok_wire::v9::conn::{
+    DefaultModelMode, HarnessCapabilities, HarnessInfo, HarnessVersion, SelectionCapabilities,
+    SelectionMode, UnavailableHarness,
+};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
+use byok_wire::v9::{Checked, PayloadError, UniqueList};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use std::{fs, io};
+use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout_at};
+
+/// How long a start waits for the agents. One that is slower is not in the hello of this start.
+const LOOK_WITHIN: Duration = Duration::from_secs(60);
 
 /// A runtime that the product offers on this device.
 #[derive(Clone)]
@@ -74,7 +92,84 @@ pub struct Refusal {
     pub retryable: bool,
 }
 
+/// The agents of a device, as its hello names them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scan {
+    pub usable: Vec<HarnessInfo>,
+    pub unavailable: Vec<UnavailableHarness>,
+}
+
 impl Runtimes {
+    /// Looks for every agent, with `env` as its environment. One without a model service of its own
+    /// is usable when a profile of this device serves it. An offer is probed again, so this is only
+    /// what a Host learns before it makes one.
+    pub async fn scan(
+        &self,
+        homes: &Homes,
+        env: BTreeMap<OsString, OsString>,
+        host_approves: bool,
+    ) -> io::Result<Scan> {
+        let scratch = homes.scratch()?;
+        let place = Place {
+            home: scratch.clone(),
+            reads: None,
+            scratch: scratch.clone(),
+            state: scratch.clone(),
+        };
+        let launch = place.launch(env);
+        let providers = self.providers.clone();
+        let services = spawn_blocking(move || {
+            let profiles = providers.list().ok()?;
+            let is_damaged = profiles.iter().any(Result::is_err);
+            let profiles = profiles.into_iter().flatten();
+            let ready = profiles.filter(|profile| profile.key != KeyState::Missing);
+            let ready: Vec<_> = ready.map(|profile| profile.provider).collect();
+            (!is_damaged || !ready.is_empty()).then_some(ready)
+        });
+        let services = Arc::new(services.await.ok().flatten());
+        let looks: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let (candidate, launch) = (candidate.clone(), launch.clone());
+                let services = services.clone();
+                tokio::spawn(async move {
+                    let services = services.as_ref().as_deref();
+                    candidate.look(launch, services).await
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + LOOK_WITHIN;
+        let mut scan = Scan::default();
+        for (candidate, look) in self.candidates.iter().zip(looks) {
+            let descriptor = candidate.runtime.descriptor();
+            let Ok(id) = HarnessId::new(descriptor.id.as_str()) else {
+                // No offer can name it either.
+                continue;
+            };
+            // The look goes on without a reader, because its end also ends the worker.
+            let looked = match timeout_at(deadline, look).await {
+                Ok(looked) => looked.unwrap_or(Err(RuntimeUnavailableCause::ProbeFailed)),
+                Err(_) => Err(RuntimeUnavailableCause::ProbeTimeout),
+            };
+            match looked {
+                Ok(found) => {
+                    let info =
+                        info(id, descriptor, found, host_approves).map_err(io::Error::other)?;
+                    scan.usable.push(info);
+                }
+                Err(cause) => scan.unavailable.push(UnavailableHarness {
+                    id,
+                    retryable: Refusal::unavailable(cause.clone()).retryable,
+                    cause,
+                }),
+            }
+        }
+        // What stays goes with the next start.
+        let _ = spawn_blocking(move || fs::remove_dir_all(scratch)).await;
+        Ok(scan)
+    }
+
     /// An offer that leaves the choice to the device gets the first of the `candidates` that can
     /// run it.
     pub fn new(candidates: Vec<Candidate>, providers: Arc<Providers>) -> Self {
@@ -86,6 +181,9 @@ impl Runtimes {
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
     /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
+    ///
+    /// With [`Launch::images`] the offer brings images. In the chosen launch it says whether the model
+    /// sees any, also when this offer has none, because the session has to keep it.
     pub async fn choose(
         &self,
         target: &ExecutionTarget,
@@ -100,22 +198,29 @@ impl Runtimes {
         let candidate = candidates
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
-        let launch = self.fill(launch, target).await?;
+        let (launch, sees_images) = self.fill(launch, target).await?;
         let chosen = candidate.probe(launch, host_approves).await;
-        chosen.map_err(|error| Refusal::of(&error))
+        let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;
+        chosen.launch.images &= sees_images;
+        Ok(chosen)
     }
 
     async fn first(&self, launch: &Launch, host_approves: bool) -> Result<Chosen, Refusal> {
         let mut is_able = false;
+        let mut lost = None;
         for candidate in &self.candidates {
             match candidate.probe(launch.clone(), host_approves).await {
                 Ok(chosen) => return Ok(chosen),
                 Err(OpenError::Unsupported(_) | OpenError::Missing(_)) => {}
+                Err(error @ OpenError::NotResumable(_)) => lost = Some(Refusal::of(&error)),
                 Err(_) => is_able = true,
             }
         }
         if is_able {
             return Err(Refusal::unavailable(RuntimeUnavailableCause::NoneAvailable));
+        }
+        if let Some(lost) = lost {
+            return Err(lost);
         }
         // Another device may have one.
         Err(Refusal {
@@ -124,7 +229,13 @@ impl Runtimes {
         })
     }
 
-    async fn fill(&self, mut launch: Launch, target: &HarnessTarget) -> Result<Launch, Refusal> {
+    /// Also tells whether the model sees images, as far as that does not depend on the runtime.
+    async fn fill(
+        &self,
+        mut launch: Launch,
+        target: &HarnessTarget,
+    ) -> Result<(Launch, bool), Refusal> {
+        let mut sees_images = true;
         let absent = |what: &str| Refusal::of(&OpenError::Unsupported(what.into()));
         // No runtime has these yet.
         if target.service_tier.is_some() {
@@ -151,7 +262,7 @@ impl Runtimes {
                 let Ok(resolved) = resolved else {
                     return Err(Refusal::unreadable());
                 };
-                let (provider, key) = resolved.map_err(|error| {
+                let resolved = resolved.map_err(|error| {
                     let ProviderError::Refused(refusal) = error else {
                         return Refusal::unreadable();
                     };
@@ -162,32 +273,117 @@ impl Runtimes {
                         retryable: false,
                     }
                 })?;
-                launch.provider = Some(provider);
-                launch.provider_key = key;
+                launch.provider = Some(resolved.provider);
+                launch.provider_key = resolved.key;
+                sees_images = resolved.sees_images;
+                if launch.images && !sees_images {
+                    return Err(absent("images"));
+                }
             }
             // Codex and Claude Code have them in no version of byok, and pi has only profiles.
             HarnessSelection::AdapterModel { .. } => return Err(absent("adapter-model")),
             HarnessSelection::Byok { .. } => return Err(absent("byok")),
         }
-        Ok(launch)
+        Ok((launch, sees_images))
     }
 }
 
 impl Candidate {
-    async fn probe(&self, mut launch: Launch, host_approves: bool) -> Result<Chosen, OpenError> {
+    /// `services` is `None` when the profiles cannot be read.
+    async fn look(
+        &self,
+        launch: Launch,
+        services: Option<&[Provider]>,
+    ) -> Result<Found, RuntimeUnavailableCause> {
+        let cause = |error: &OpenError| {
+            let cause = Refusal::of(error).cause;
+            cause.unwrap_or(RuntimeUnavailableCause::RuntimeNotConfigured)
+        };
+        if !self.runtime.descriptor().provider {
+            return self.find(launch).await.map_err(|error| cause(&error));
+        }
+        let services = services.ok_or(RuntimeUnavailableCause::ProbeFailed)?;
+        let (sender, mut answers) = mpsc::unbounded_channel();
+        for service in services {
+            let launch = Launch {
+                provider: Some(service.clone()),
+                ..launch.clone()
+            };
+            let (candidate, sender) = (self.clone(), sender.clone());
+            tokio::spawn(async move {
+                // The first good answer is enough, and nobody waits for the rest.
+                let _ = sender.send(candidate.find(launch).await);
+            });
+        }
+        drop(sender);
+        let mut why = RuntimeUnavailableCause::RuntimeNotConfigured;
+        while let Some(answer) = answers.recv().await {
+            match answer {
+                Ok(found) => return Ok(found),
+                Err(error) => why = cause(&error),
+            }
+        }
+        Err(why)
+    }
+
+    async fn find(&self, mut launch: Launch) -> Result<Found, OpenError> {
         launch.executable.clone_from(&self.executable);
+        probe(&*self.runtime, launch).await
+    }
+
+    async fn probe(&self, mut launch: Launch, host_approves: bool) -> Result<Chosen, OpenError> {
         let gate = || Arc::new(NotYet) as Arc<dyn ToolGate>;
         let probed = Launch {
             tool_gate: host_approves.then(gate),
             ..launch.clone()
         };
-        let found = probe(&*self.runtime, probed).await?;
+        let found = self.find(probed).await?;
         launch.executable = Some(found.executable);
+        launch.images = self.runtime.descriptor().images;
         Ok(Chosen {
             runtime: self.runtime.clone(),
             launch,
         })
     }
+}
+
+fn info(
+    id: HarnessId,
+    can: &Descriptor,
+    found: Found,
+    host_approves: bool,
+) -> Result<HarnessInfo, PayloadError> {
+    let (modes, defaults) = if can.provider {
+        // An offer without a model gets the one of the profile.
+        let defaults = UniqueList::new(vec![DefaultModelMode::ByokProfile])?;
+        (vec![SelectionMode::ByokProfile], Some(defaults))
+    } else {
+        let own = [SelectionMode::DeviceDefault].into_iter();
+        let plan = can.subscription.then_some(SelectionMode::Subscription);
+        (own.chain(plan).collect(), None)
+    };
+    let capabilities = HarnessCapabilities {
+        runtime: capabilities(can, host_approves),
+        selection: SelectionCapabilities {
+            selection_modes: UniqueList::new(modes)?,
+            default_model_modes: defaults,
+            effort: can.effort,
+            service_tier: None,
+            service_tier_fallback: None,
+            accounts: None,
+            byok_provider_id: None,
+        },
+    };
+    Ok(HarnessInfo {
+        id,
+        version: found
+            .version
+            .and_then(|version| HarnessVersion::new(version).ok()),
+        auth_present: None,
+        reader_resource_folders: None,
+        capabilities: Checked::new(capabilities)?,
+        version_policy: None,
+    })
 }
 
 /// Stands for the gate of the claim. A probe calls no tool.
@@ -220,6 +416,15 @@ impl Refusal {
                 code: Some(DeclineCode::FileScopeUnsupported),
                 ..unable
             },
+            OpenError::Unsupported(what) if what == "read_only" => Self {
+                code: Some(DeclineCode::CoordinatorUnsupported),
+                ..unable
+            },
+            OpenError::Unsupported(what) if what == "images" => Self {
+                reason: "the selected agent or its model takes no images".into(),
+                code: Some(DeclineCode::BadRequest),
+                ..unable
+            },
             OpenError::Unsupported(_) | OpenError::Missing(_) => unable,
             OpenError::Unavailable(Unavailable { cause, .. }) => Self::unavailable(match cause {
                 UnavailableCause::NotInstalled => RuntimeUnavailableCause::NotInstalled,
@@ -229,9 +434,20 @@ impl Refusal {
                 UnavailableCause::Unrecognized => RuntimeUnavailableCause::ProbeFailed,
             }),
             // These may quote what the system or the agent said.
-            OpenError::NotResumable(_) | OpenError::Failed(_) | OpenError::StillRunning(_) => {
+            OpenError::NotResumable(_) => Self::lost_session("the session cannot be resumed"),
+            OpenError::Failed(_) | OpenError::StillRunning(_) => {
                 Self::unavailable(RuntimeUnavailableCause::ProbeFailed)
             }
+        }
+    }
+
+    /// The Host can begin a new session at once.
+    pub(crate) fn lost_session(reason: &str) -> Self {
+        Self {
+            reason: reason.into(),
+            code: Some(DeclineCode::ReaderSessionUnavailable),
+            cause: None,
+            retryable: false,
         }
     }
 

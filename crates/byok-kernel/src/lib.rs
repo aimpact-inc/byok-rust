@@ -8,9 +8,10 @@
 pub mod attempt;
 pub mod device;
 mod ids;
+pub mod retention;
 pub mod run;
 
 pub use ids::{
-    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, Lane, RunId,
-    TenantId,
+    AgentId, ApprovalId, AttemptId, Digest, Executor, IdError, InstallationId, Lane, MessageId,
+    RunId, TenantId,
 };

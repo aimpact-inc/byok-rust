@@ -33,7 +33,7 @@ internal = ["byok-kernel"]
 status = "active"
 owns = "Every OS call that needs unsafe or cfg(os): process trees, directory handles, file durability, key stores"
 internal = []
-external = ["libc", "thiserror", "windows-sys", "zeroize"]
+external = ["libc", "parking_lot", "thiserror", "windows-sys", "zeroize"]
 
 [crates.byok-worker]
 status = "active"
@@ -52,7 +52,7 @@ internal = ["byok-device", "byok-host", "byok-kernel", "byok-platform", "byok-st
 
 [crates.byok-host]
 status = "active"
-owns = "Runs and their retries, the HTTP application, and the extension registry"
+owns = "Runs and their retries, the HTTP application, the extension registry, and the schedules"
 internal = ["byok-kernel", "byok-store", "byok-wire"]
 wasm = true
 

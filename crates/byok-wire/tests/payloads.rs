@@ -168,6 +168,31 @@ fn a_revoked_device_has_a_typed_401() {
     }
 }
 
+/// The golden lines have no such body. The schemas are `AgentHomeProjectionCompletionRequestSchema`
+/// and `AgentHomeProjectionReadbackSchema`.
+#[test]
+fn a_device_answers_a_home_projection() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let hash = format!("sha256:{}", "1".repeat(64));
+    let same = format!(
+        r#""requestId":"{id}","agentRef":{{"agentId":"a","profileRevision":"2"}},"projectionHash":"{hash}""#
+    );
+    let sent = format!(r#"{{{same},"outcome":"applied"}}"#);
+    let completion = http::HomeProjectionCompletion::decode(&sent).unwrap();
+    assert_eq!(completion.encode(), sent);
+    let path = format!("/byok/agent-home-projections/{id}/completion");
+    assert_eq!(completion.path(), path);
+    let more = sent.replace(r#","outcome""#, r#","more":1,"outcome""#);
+    assert!(http::HomeProjectionCompletion::decode(&more).is_err());
+
+    let at = r#","completedAt":"2026-01-01T00:00:00.000Z""#;
+    for (status, at) in [("pending", ""), ("conflict", at)] {
+        let stored = format!(r#"{{"tenantId":"t","deviceId":"d",{same},"status":"{status}"{at}}}"#);
+        let readback = http::HomeProjectionReadback::decode(&stored).unwrap();
+        assert_eq!(readback.encode(), stored);
+    }
+}
+
 /// The golden lines have no body of a blob. The counterexamples have every surface.
 const GOLDEN_SURFACES: usize = 13;
 const SURFACES: usize = GOLDEN_SURFACES + 3;
@@ -581,6 +606,39 @@ fn read(message_type: &str, payload: &str) -> Payload {
         r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","payload":{payload}}}"#
     );
     Envelope::decode(&line).unwrap().typed().unwrap()
+}
+
+#[test]
+fn a_task_used_the_tokens_of_all_its_requests() {
+    let used = |runtime: &str, numbers: &str| {
+        let said = format!(
+            r#"{{"executor":{{"id":"x"}},"usage":{{"runtime":"{runtime}",{numbers}"clientVersion":"1","reportedAt":"2026-01-01T00:00:00.000Z"}}}}"#
+        );
+        let Payload::TaskCancelled(said) = read("task.cancelled", &said) else {
+            panic!()
+        };
+        let Cancelled::Plain(said) = *said else {
+            panic!()
+        };
+        said.usage.unwrap().tokens()
+    };
+    let last = r#""promptTokens":10,"cachedInputTokens":100,"completionTokens":1,"#;
+    let step = r#"{"scope":"root","inputTokens":10,"cachedInputTokens":100,"cacheWriteInputTokens":1000,"outputTokens":1}"#;
+    let steps = format!(r#"{last}"steps":[{step},{step}],"#);
+    let whole = r#""steps":[{"scope":"root","inputTokens":10,"totalTokens":7},{"scope":"root"}],"#;
+    let nothing = format!(r#"{last}"steps":[{{"scope":"root"}}],"#);
+    for (runtime, of_last, of_steps) in [
+        ("claude", 111, 2222),
+        ("codex", 11, 22),
+        ("pi", 11, 22),
+        ("agy", 11, 22),
+    ] {
+        assert_eq!(used(runtime, last), Some(of_last), "{runtime}");
+        assert_eq!(used(runtime, &steps), Some(of_steps), "{runtime}");
+        assert_eq!(used(runtime, whole), Some(7), "{runtime}");
+        assert_eq!(used(runtime, &nothing), Some(of_last), "{runtime}");
+        assert_eq!(used(runtime, ""), None, "{runtime}");
+    }
 }
 
 /// The rows are those of `sealed-plain-codes.test.ts` of the TypeScript SDK.

@@ -13,7 +13,7 @@ use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, Verdict,
+    StillRunning, ToolCall, ToolGate, UserInput, Verdict,
 };
 use byok_worker::Driver;
 use stage::{BREAK, LEAK, LONG, STAGE, Stage};
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             .block_on(break_protocol(&way));
         return ExitCode::SUCCESS;
     }
-    byok_worker::run(vec![Driver {
+    let code = byok_worker::run(vec![Driver {
         descriptor: stage::descriptor(),
         runtime: |trees| {
             Box::new(Scripted {
@@ -51,7 +51,11 @@ fn main() -> ExitCode {
                 runtime: ScriptedRuntime::new(stage::descriptor()),
             })
         },
-    }])
+    }]);
+    if let Some(stage) = std::env::var_os(STAGE) {
+        fs::write(Stage(stage.into()).path(stage::DONE), "").unwrap();
+    }
+    code
 }
 
 fn stage() -> Stage {
@@ -99,6 +103,9 @@ impl Runtime for Scripted {
             }
             args.push(leak);
         }
+        // Or the agent of an earlier session counts as this one, and `close` kills this one while it
+        // still writes about itself.
+        let _ = fs::remove_file(stage.path("agent.pid"));
         let (tree, mut pipes) = self
             .trees
             .spawn(Root {
@@ -113,13 +120,30 @@ impl Runtime for Scripted {
         }
         drop(pipes);
         stage.until("the agent is up", || stage.is_up("agent"));
+        stage::note(&stage, "started", "");
+        if std::env::var_os(stage::HOLD).is_some() {
+            std::future::pending::<()>().await;
+        }
 
         let asking = Arc::new(tokio::sync::Mutex::new(()));
         if let Some(gate) = launch.tool_gate.take() {
             let asking = asking.clone();
             launch.tool_gate = Some(Arc::new(Witness { gate, asking }));
         }
-        let Session { control, events } = self.runtime.start(launch).await?;
+        let Session {
+            control,
+            mut events,
+        } = self.runtime.start(launch).await?;
+        if std::env::var_os(stage::KEEP).is_some() {
+            let (sender, kept) = tokio::sync::mpsc::channel(16);
+            let mut from = std::mem::replace(&mut events, kept);
+            tokio::spawn(async move {
+                while let Some(event) = from.recv().await {
+                    let _ = sender.send(event).await;
+                }
+                std::future::pending::<()>().await;
+            });
+        }
         let control = Arc::new(ScriptedControl {
             control,
             tree: Mutex::new(tree),
@@ -164,12 +188,12 @@ impl Control for ScriptedControl {
         self.control.session_ref()
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
-        self.control.prompt(text).await
+    async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
+        self.control.prompt(input).await
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.control.steer(text).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        self.control.steer(input).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {

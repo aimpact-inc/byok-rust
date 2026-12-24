@@ -16,8 +16,8 @@ pub mod tools;
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
 use byok_runtime::{
-    Control, Descriptor, Event, Found, Launch, OpenError, Runtime, Session, Unavailable,
-    UnavailableCause,
+    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
+    Unavailable, UnavailableCause,
 };
 use gate::{DeviceGate, PipeGate};
 use redact::Redactor;
@@ -196,6 +196,7 @@ async fn session(
     };
 
     let mut redactor = Redactor::new(provider_key.as_ref(), &launch.mcp_servers);
+    let sees_images = launch.images;
     let opening = async {
         let runtime = find(&drivers, &launch)?;
         let gate = launch.tool_gate.then(|| {
@@ -224,6 +225,8 @@ async fn session(
             mcp_servers: launch.mcp_servers,
             tool_gate: gate,
             file_scope: launch.file_scope,
+            read_only: launch.read_only,
+            images: launch.images,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -254,7 +257,9 @@ async fn session(
     send(out, ToDevice::Opened(control.session_ref())).await;
 
     let room = Arc::new(Semaphore::new(0));
-    let sending = send_events(events, &mut redactor, room.clone(), out);
+    let (closed, is_closed) = oneshot::channel();
+    let mut closed = Some(closed);
+    let sending = send_events(events, is_closed, &mut redactor, room.clone(), out);
     tokio::pin!(sending);
     loop {
         let frame = tokio::select! {
@@ -270,17 +275,26 @@ async fn session(
                 let (control, out) = (control.clone(), out.clone());
                 tokio::spawn(async move {
                     let result = match call {
-                        Call::Prompt(text) => control.prompt(text).await,
-                        Call::Steer(text) => control.steer(text).await,
+                        Call::Prompt(input) | Call::Steer(input)
+                            if !input.images.is_empty() && !sees_images =>
+                        {
+                            Err(ControlError::Unsupported)
+                        }
+                        Call::Prompt(input) => control.prompt(input).await,
+                        Call::Steer(input) => control.steer(input).await,
                         Call::Interrupt => control.interrupt().await,
                     };
                     send(&out, ToDevice::Reply { id, result }).await;
                 });
             }
             Some(ToWorker::Close) => {
-                let control = control.clone();
+                let (control, closed) = (control.clone(), closed.take());
                 // After it the events end, and with them this loop.
-                tokio::spawn(async move { control.close().await });
+                tokio::spawn(async move {
+                    // The device takes its proof from the process tree.
+                    let _ = control.close().await;
+                    drop(closed);
+                });
             }
             Some(ToWorker::Launch(_) | ToWorker::Probe(_) | ToWorker::Key(_)) => {
                 return Err(PipeError::Unexpected("the session is already open"));
@@ -324,14 +338,22 @@ async fn send(out: &mpsc::Sender<ToDevice>, frame: ToDevice) {
     let _ = out.send(frame).await;
 }
 
+/// The driver sends nothing more after its `close`, although something of it may hold the channel.
 async fn send_events(
     mut events: mpsc::Receiver<Event>,
+    mut closed: oneshot::Receiver<()>,
     redactor: &mut Redactor,
     room: Arc<Semaphore>,
     out: &mpsc::Sender<ToDevice>,
 ) {
     loop {
-        let event = events.recv().await;
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = &mut closed, if !events.is_closed() => {
+                events.close();
+                continue;
+            }
+        };
         let last = event.is_none();
         let heard = match event {
             Some(event) => redactor.event(event),

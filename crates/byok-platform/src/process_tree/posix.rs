@@ -16,6 +16,7 @@ use macos as system;
 
 use super::{LOOK_EVERY, NotProven, POLL, SpawnError};
 use members::{Entry, Found, Identity, Members, State, Table, this_pid};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use records::Records;
 use std::collections::HashSet;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
@@ -23,7 +24,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use tracked::Tracked;
@@ -214,9 +215,9 @@ fn observe(watch: &system::Watch) {
     loop {
         let mut look_again = false;
         let ended = {
-            let mut owned = lock(&OWNED);
+            let mut owned = OWNED.lock();
             while owned.trees.is_empty() {
-                owned = CHANGED.wait(owned).unwrap_or_else(PoisonError::into_inner);
+                CHANGED.wait(&mut owned);
             }
             // Nobody can be told about an error here. The next look repeats the work, and `end`
             // reads the table itself.
@@ -234,7 +235,11 @@ fn observe(watch: &system::Watch) {
                 watched = running;
             }
             CHANGED.notify_all();
-            owned.end_dropped()
+            let ended = owned.end_dropped();
+            // A tree that starts many processes wakes this thread all the time. Whoever waits for the
+            // lock gets it now, and not at some time between two looks.
+            MutexGuard::unlock_fair(owned);
+            ended
         };
         ended.iter().for_each(forget);
         if !look_again {
@@ -247,7 +252,7 @@ fn observe(watch: &system::Watch) {
 fn write_records() {
     loop {
         let changed: Vec<_> = {
-            let mut owned = lock(&OWNED);
+            let mut owned = OWNED.lock();
             loop {
                 let changed: Vec<_> = owned
                     .trees
@@ -261,16 +266,16 @@ fn write_records() {
                 if !changed.is_empty() {
                     break changed;
                 }
-                owned = CHANGED.wait(owned).unwrap_or_else(PoisonError::into_inner);
+                CHANGED.wait(&mut owned);
             }
         };
         for (records, owner, root, seen) in changed {
-            let writing = lock(&RECORDS);
-            if lock(&OWNED).tree(root).is_none() {
+            let writing = RECORDS.lock();
+            if OWNED.lock().tree(root).is_none() {
                 continue;
             }
             let written = records.write(owner, root, &seen).is_ok();
-            if written && let Some(tree) = lock(&OWNED).tree(root) {
+            if written && let Some(tree) = OWNED.lock().tree(root) {
                 tree.written = seen;
             }
             drop(writing);
@@ -283,7 +288,7 @@ fn write_records() {
 
 /// Removes the records of a tree that has left [`OWNED`].
 fn forget(tree: &Tracked) {
-    let _writing = lock(&RECORDS);
+    let _writing = RECORDS.lock();
     tree.forget();
 }
 
@@ -306,7 +311,7 @@ impl Trees {
     pub(super) fn spawn(&self, mut command: Command) -> Result<(Child, Tree), SpawnError> {
         /// Two waiting processes would hold each other's pipe open.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _one_at_a_time = lock(&ONE_AT_A_TIME);
+        let _one_at_a_time = ONE_AT_A_TIME.lock();
 
         let (mut pid, tell_pid) = io::pipe().map_err(SpawnError::Own)?;
         let (wait_for_go, mut go) = io::pipe().map_err(SpawnError::Own)?;
@@ -360,7 +365,7 @@ impl Trees {
         let owner = read(this_pid())?.id;
         let tracked = Tracked::new(self.records.clone(), owner, Members::new(&root));
         self.records.write(owner, root.id, &tracked.written)?;
-        let mut owned = lock(&OWNED);
+        let mut owned = OWNED.lock();
         match owned.watch() {
             Ok(watch) => watch.add(pid),
             Err(error) => {
@@ -455,7 +460,7 @@ impl Tree {
             // Before the table, see `Tracked::advance`.
             let recorded = self.records.all();
             {
-                let mut owned = lock(&OWNED);
+                let mut owned = OWNED.lock();
                 let Some(tree) = owned.tree(self.root) else {
                     unreachable!("only `finish` and `forget` remove a tree")
                 };
@@ -490,7 +495,7 @@ impl Tree {
             // Before the table, see `Tracked::is_gone`.
             let recorded = self.records.all();
             {
-                let mut owned = lock(&OWNED);
+                let mut owned = OWNED.lock();
                 let Ok(table) = owned.table() else {
                     return false;
                 };
@@ -523,14 +528,14 @@ impl Tree {
 
     /// For a root that never ran.
     fn forget(&self) {
-        let tree = lock(&OWNED).remove(self.root);
+        let tree = OWNED.lock().remove(self.root);
         tree.iter().for_each(forget);
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        if let Some(tree) = lock(&OWNED).tree(self.root) {
+        if let Some(tree) = OWNED.lock().tree(self.root) {
             tree.ending = true;
             tree.dropped = true;
         }
@@ -553,10 +558,6 @@ fn collect(id: Identity) {
 
 fn unknown(error: io::Error) -> NotProven {
     NotProven(error.to_string())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

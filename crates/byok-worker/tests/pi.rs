@@ -24,11 +24,11 @@ use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, Event, Evidence, FailureClass, FileRoot, Launch, McpServer,
     OpenError, Protocol, Provider, ProviderKey, Runtime, Session, SessionRef, ToolCall, ToolGate,
-    ToolText, TurnEnd, Verdict, open,
+    ToolText, TurnEnd, UserInput, Verdict, open,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
-use stage::model::{Model, provider};
+use stage::model::{Model, images, provider};
 use stage::{LONG, Stage};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -220,7 +220,7 @@ async fn until_text(events: &mut Receiver<Event>) {
     while !matches!(next(events).await.unwrap(), Event::Text { .. }) {}
 }
 
-async fn ask(session: &mut Session, prompt: &str) -> (Vec<Event>, TurnEnd) {
+async fn ask(session: &mut Session, prompt: impl Into<UserInput>) -> (Vec<Event>, TurnEnd) {
     session.control.prompt(prompt.into()).await.unwrap();
     turn(&mut session.events).await
 }
@@ -644,9 +644,12 @@ async fn remembers_after_a_resume() {
     let rig = Rig::new();
     let mut launch = rig.launch();
     launch.instructions = Some("call me Pi".into());
+    launch.images = true;
     let mut first = rig.open(launch.clone()).await.unwrap();
-    let (_, end) = ask(&mut first, "[[say one]]").await;
-    assert_eq!(end, TurnEnd::Completed);
+    for prompt in [rig.stage.picture("[[say one]]", 3000), "[[say two]]".into()] {
+        let (_, end) = ask(&mut first, prompt).await;
+        assert_eq!(end, TurnEnd::Completed);
+    }
     first.control.close().await.unwrap();
 
     launch.resume = Some(first.control.session_ref());
@@ -654,7 +657,7 @@ async fn remembers_after_a_resume() {
     assert_eq!(second.control.session_ref(), first.control.session_ref());
     let (events, end) = ask(&mut second, "[[recall]]").await;
     assert_eq!(end, TurnEnd::Completed);
-    assert_eq!(text(&events), "say one, recall");
+    assert_eq!(text(&events), "say one, say two, recall");
     second.control.close().await.unwrap();
     let bodies = rig.bodies();
     assert!(
@@ -662,6 +665,7 @@ async fn remembers_after_a_resume() {
             .iter()
             .all(|body| body["system"].to_string().contains("call me Pi"))
     );
+    assert_eq!(images(bodies.last().unwrap()).len(), 1);
     go_on(&bodies);
 }
 
@@ -671,7 +675,7 @@ async fn fails_only_when_the_provider_does() {
     let rig = Rig::new();
     let mut session = rig.open(rig.launch()).await.unwrap();
     for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
-        let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
+        let (_, end) = ask(&mut session, format!("[[status {status}]]")).await;
         let TurnEnd::Failed {
             evidence, class, ..
         } = end
@@ -685,7 +689,7 @@ async fn fails_only_when_the_provider_does() {
         );
     }
     let words = "http error 401: unauthorized";
-    let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
+    let (events, end) = ask(&mut session, format!("[[say {words}]]")).await;
     assert_eq!((text(&events).as_str(), end), (words, TurnEnd::Completed));
     session.control.close().await.unwrap();
 }
@@ -694,7 +698,9 @@ async fn fails_only_when_the_provider_does() {
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn a_steer_belongs_to_the_prompt_that_runs() {
     let rig = Rig::new();
-    let mut session = rig.open(rig.launch()).await.unwrap();
+    let mut launch = rig.launch();
+    launch.images = true;
+    let mut session = rig.open(launch).await.unwrap();
     let control = session.control.clone();
     let steer = || {
         let control = control.clone();
@@ -710,12 +716,17 @@ async fn a_steer_belongs_to_the_prompt_that_runs() {
 
     // At once, so before pi works on the prompt.
     control.prompt("[[hold]]".into()).await.unwrap();
-    let steered = steer();
+    let picture = rig.stage.picture("[[say steered]]", 20);
+    let steered = tokio::spawn({
+        let control = control.clone();
+        async move { control.steer(picture).await }
+    });
     a_moment().await;
     rig.model.release();
     let (events, end) = turn(&mut session.events).await;
     assert_eq!(end, TurnEnd::Completed);
     assert!(text(&events).ends_with("steered"), "{events:?}");
+    assert_eq!(images(rig.bodies().last().unwrap()).len(), 1);
     assert_eq!(answer(steered).await, Ok(()));
 
     // The model does not get to it, and the caller learns that.
@@ -948,7 +959,7 @@ mod with_a_fake {
         // An even number, because they run in pairs.
         let calls = QUESTIONS + 8;
         let prompt = format!("look {calls}");
-        session.control.prompt(prompt).await.unwrap();
+        session.control.prompt(prompt.into()).await.unwrap();
         let mut open = Vec::new();
         for _ in 0..QUESTIONS {
             open.push(question(&questions).await.1);
@@ -982,7 +993,7 @@ mod with_a_fake {
         arguments: Value,
     ) -> String {
         let prompt = format!("use {tool} {arguments}");
-        session.control.prompt(prompt).await.unwrap();
+        session.control.prompt(prompt.into()).await.unwrap();
         let (call, answer) = question(questions).await;
         let asked: Value = serde_json::from_str(&call.arguments).unwrap();
         assert_eq!((call.name.as_str(), asked), (tool, arguments));
@@ -1006,7 +1017,7 @@ mod with_a_fake {
         let write = json!({"path": "note", "content": "changed"});
 
         let prompt = format!("use write {write}");
-        session.control.prompt(prompt).await.unwrap();
+        session.control.prompt(prompt.into()).await.unwrap();
         let (call, answer) = question(&questions).await;
         assert_eq!(call.name, "write");
         // Enough for a call that does not wait.
@@ -1037,6 +1048,43 @@ mod with_a_fake {
         assert_eq!(image["type"], "image", "{last}");
         // How every PNG begins.
         assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn has_no_tool_that_changes_something_when_it_is_read_only() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.read_only = true;
+        let mut session = rig.open(launch).await.unwrap();
+        fs::write(rig.stage.path("workspace/note"), "as it was").unwrap();
+        for (tool, arguments, answer) in [
+            (
+                "bash",
+                json!({"command": "echo no >note"}),
+                "there is no such tool",
+            ),
+            (
+                "write",
+                json!({"path": "note", "content": "no"}),
+                "there is no such tool",
+            ),
+            ("read", json!({"path": "note"}), "as it was"),
+            (ASK, json!({"text": "hello"}), "seen"),
+        ] {
+            let told = allow(&mut session, &questions, tool, arguments).await;
+            assert!(told.contains(answer), "{tool}: {told}");
+        }
+        session.control.close().await.unwrap();
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        let heard = heard
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        let mut tools = heard.filter(|frame: &Value| frame["type"] == "configure_external_tools");
+        let tools = tools.next().unwrap();
+        let names = tools["tools"].as_array().unwrap().iter();
+        let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["read", ASK, LOOK]);
     }
 
     /// Without the device, which would end everything too.
@@ -1072,7 +1120,7 @@ mod with_a_fake {
         let command = json!({"command": tool_stage::run_actor("parent")});
         for closes in [false, true] {
             let prompt = format!("use bash {command}");
-            session.control.prompt(prompt).await.unwrap();
+            session.control.prompt(prompt.into()).await.unwrap();
             question(&questions).await.1.send(Verdict::Allow).unwrap();
             rig.stage
                 .until("the child is up", || rig.stage.is_up("child"));
@@ -1099,7 +1147,7 @@ mod with_a_fake {
         let rig = Rig::new();
         let gateway = Gateway::open(Limits::default()).await.unwrap();
         let grants = Arc::new(OneGrant::new());
-        let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+        let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
         let first = first.unwrap();
         let mut launch = rig.launch_of(FAKE.into());
         launch.mcp_servers = vec![first.address().clone()];
@@ -1113,7 +1161,7 @@ mod with_a_fake {
 
         // The driver compares the definitions too.
         let grants = Arc::new(OneGrant::new());
-        let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+        let second = gateway.serve(Arc::new(Ask), grants, false);
         let second = second.unwrap();
         first.close().await;
         launch.mcp_servers = vec![second.address().clone()];
@@ -1250,6 +1298,11 @@ mod with_a_fake {
         launch.resume = Some(began.control.session_ref());
         let mut launches = [(); 6].map(|()| launch.clone());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
+        // Known before anybody claims the task.
+        let runtime = rig.runtime(&launch).await;
+        assert!(runtime.probe(launch.clone()).await.is_ok());
+        let gone = runtime.probe(launches[0].clone()).await.unwrap_err();
+        assert!(matches!(gone, OpenError::NotResumable(_)), "{gone}");
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
         launches[2].instructions = Some("be brief".into());

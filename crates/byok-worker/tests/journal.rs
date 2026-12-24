@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../byok-kernel/tests/coordinator/mod.rs"]
+mod coordinator;
 mod stage;
 
 use async_trait::async_trait;
@@ -14,13 +16,13 @@ use byok_device::executions::{
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::worker::{WorkerRuntime, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_kernel::attempt::{self, Refusal, Report, Settlement};
-use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Verdict};
-use byok_kernel::{AgentId, ApprovalId, AttemptId, InstallationId, TenantId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, ToolCall};
+use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
+use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
+use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, InstallationId, MessageId, TenantId};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef, ToolCall};
 use byok_store::{
-    AttemptStore, Entry, ExecuteError, Journal, SqliteJournal, SqliteStore, StoreError, execute,
-    offer,
+    AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
+    execute, offer,
 };
 use stage::{LONG, STAGE, Stage, note, notes};
 use std::fs;
@@ -85,6 +87,7 @@ impl Admission for World {
         let launch = place.launch(self.stage.env());
         let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
         Ok(Work {
+            images: None,
             runtime: Arc::new(Counted {
                 runtime: runtimes.remove(0),
                 stage: Stage(self.stage.0.clone()),
@@ -94,6 +97,9 @@ impl Admission for World {
             prompt: prompt.into(),
             host_approves: prompt == "tool",
             time_limit: None,
+            result: None,
+            tools: None,
+            message: None,
         })
     }
 }
@@ -142,6 +148,7 @@ impl Outbox for World {
         _offer: &str,
         turn: Option<&Turn>,
         _refusal: Option<&executions::Refusal>,
+        _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -161,6 +168,17 @@ impl Outbox for World {
     ) -> Result<(), Unsealable> {
         self.questions.send((approval, call)).unwrap();
         Ok(())
+    }
+
+    fn encode_message(
+        &self,
+        _attempt: &AttemptId,
+        _offer: &str,
+        _session: &SessionRef,
+        _message: &MessageId,
+        _body: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
     }
 
     fn send(&self, _attempt: &AttemptId, outgoing: Outgoing) {
@@ -277,7 +295,10 @@ impl Device {
             .deliveries(&tenant(), &installation(), after, 9)
             .await;
         for delivery in mail.unwrap() {
-            match delivery.message {
+            let Mail::Attempt(message) = delivery.mail else {
+                unreachable!()
+            };
+            match message {
                 attempt::Message::Offer { attempt, agent } => {
                     let offer = Offer {
                         attempt,
@@ -290,7 +311,7 @@ impl Device {
                     self.world.stored().await;
                 }
                 attempt::Message::Cancel { attempt, .. } => {
-                    self.executions.cancel(&attempt).await.unwrap();
+                    self.executions.cancel(&attempt, None).await.unwrap();
                     assert!(self.world.stored().await.report.is_some());
                 }
             }
@@ -318,18 +339,17 @@ impl Device {
         let ended = stored.execution.report().is_some();
         match outgoing {
             Outgoing::Event(_) => {}
-            Outgoing::Execution {
-                message, report, ..
-            } => {
+            Outgoing::Execution { message, bytes, .. } => {
                 match &message {
                     Message::Claim { .. } => assert_ne!(phase, &Phase::Received),
                     Message::Start => assert!(ended || matches!(phase, Phase::Running { .. })),
                     Message::Settle { .. } => {
-                        assert_eq!(report, stored.report);
-                        note(&self.world.stage, "reports", &report.unwrap());
+                        assert_eq!(bytes, stored.report);
+                        note(&self.world.stage, "reports", &bytes.unwrap());
                     }
+                    Message::Say(_) => panic!("no agent said anything"),
                 }
-                let command = message.clone().command(installation());
+                let command = coordinator::command(message.clone(), installation()).unwrap();
                 let answer = execute(&self.store, &tenant(), &attempt(), command).await;
                 assert!(matches!(
                     answer,
@@ -347,7 +367,7 @@ impl Device {
                         cancelled.unwrap();
                         self.deliver(prompt).await;
                     }
-                    Message::Start => {}
+                    Message::Start | Message::Say(_) => {}
                     Message::Settle { .. } => self.executions.report_answered(&attempt()),
                 }
             }
@@ -406,6 +426,14 @@ impl Journal for Stopping {
     async fn remove(&self, attempts: &[AttemptId]) -> Result<(), StoreError> {
         self.journal.remove(attempts).await
     }
+
+    async fn session_tools(&self, session: &str) -> Result<Option<Digest>, StoreError> {
+        self.journal.session_tools(session).await
+    }
+
+    async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
+        self.journal.keep_session_tools(session, tools).await
+    }
 }
 
 /// Not a test. This is where the started device enters the executable.
@@ -460,8 +488,10 @@ fn run(stage: &Stage, prompt: &str, point: Option<&str>) -> Option<Option<Execut
     if stopped.exists() {
         let second = DeviceRoot::open(&stage.path("root"));
         assert!(matches!(second, Err(HomeError::Busy)), "{second:?}");
-        if stage.is_up("worker") && !stage.is_dead("worker") {
-            stage.kill_worker();
+        let lives = stage.is_up("worker") && !stage.is_dead("worker");
+        // It may just have ended by itself.
+        if lives && !stage::try_kill(&stage.pid("worker")) {
+            stage.until("the worker has ended", || stage.is_dead("worker"));
         }
     }
     // Nothing happens to one that has exited.
@@ -528,7 +558,7 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
             assert_eq!(killed.execution.report(), Some(report));
         }
     }
-    if let Report::Completed { .. } = report {
+    if let Report::Completed = report {
         let bytes = ended.report.as_ref().unwrap();
         assert!(bytes.ends_with(r#" "not today""#), "{bytes}");
     }
@@ -551,9 +581,12 @@ async fn check(stage: &Stage, prompt: &str, killed: Option<&Entry>, ended: &Entr
     let attempt::Phase::Settled { settlement } = attempt.value.phase() else {
         panic!("{attempt:?}")
     };
+    let expected = coordinator::report(report.clone());
     match settlement {
-        Settlement::Installation { report: got, .. } => assert_eq!(got, report),
-        Settlement::Host { late_report, .. } => assert_eq!(late_report.as_ref(), Some(report)),
+        Settlement::Installation { report: got, .. } => assert_eq!(*got, expected),
+        Settlement::Host { closed_by, .. } => {
+            assert_eq!(closed_by, &Closing::Report(expected))
+        }
         Settlement::Retired { .. } => panic!("{settlement:?}"),
     }
 }

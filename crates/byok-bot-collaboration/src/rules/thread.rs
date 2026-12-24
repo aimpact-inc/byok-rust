@@ -5,13 +5,15 @@
 //! [`Thread::status`] need this one row, however long the conversation is.
 
 use super::card::{CardEnd, Lost, NotRun, Step, stop};
+use super::report::Untold;
 use super::turn::{Authority, Ending, Failure, Quota, Source, Turn, TurnEnd};
 use super::{
-    ASKS_MAX, Ask, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
+    ASKS_MAX, Ask, Bot, Effect, Full, Outcome, QuestionEnd, QuestionEnding, Refusal, Refused, Row,
 };
 use crate::{BotId, CardId, QuestionId, ThreadId, TurnId};
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Turns that can wait in one thread, together with the open asks: the end of an ask becomes a
 /// turn. It bounds the rows of every command.
@@ -45,6 +47,21 @@ pub struct Thread {
     /// Since when the thread can have been idle. A thread in which no turn has ended has no
     /// time.
     quiet_since: Option<u64>,
+    cleared: Option<Cleared>,
+    /// Each of them has work for its root here, and the limits of a root bound that.
+    pub(super) untold: Vec<Untold>,
+}
+
+/// Where the owner cleared the context the last time. Every message stays, and the Bot starts anew:
+/// see [`Thread::remembers`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Cleared {
+    pub at: u64,
+    /// The position of the last turn before the mark.
+    pub after: u64,
+    /// Turns before the mark that the Bot answers in the new context: they had not started, or had
+    /// to start again.
+    pub waiting: Vec<TurnId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,6 +105,8 @@ pub struct Queued {
     /// Until when the owner's next message joins this turn.
     pub joins_until: Option<u64>,
     pub block: Option<Block>,
+    /// How many of its runs a device did not start: 0 or 1.
+    pub tries: u8,
 }
 
 /// Which work goes first. A lane goes ahead of the lanes below it. What runs is never interrupted.
@@ -115,6 +134,9 @@ pub enum Block {
 pub struct Running {
     pub turn: TurnId,
     pub root: TurnId,
+    pub lane: Lane,
+    /// See [`Queued::tries`].
+    pub tries: u8,
     pub run: RunId,
     pub since: u64,
     /// When the device took the run. Until then the run only waits for the device.
@@ -167,6 +189,7 @@ pub enum Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reset {
+    Cleared,
     Retarget,
     /// The session is on another device.
     DeviceChanged,
@@ -201,6 +224,8 @@ pub struct Last {
     pub turn: TurnId,
     pub at: u64,
     pub ending: Ending,
+    /// The turn with which the thread goes on by itself.
+    pub next: Option<TurnId>,
     pub seen: bool,
     pub reset: Option<Reset>,
     /// Files of the Bot's memory that a worker changed although it may only read them.
@@ -354,6 +379,8 @@ impl Thread {
             running: None,
             last: None,
             quiet_since: None,
+            cleared: None,
+            untold: Vec::new(),
         }
     }
 
@@ -389,6 +416,24 @@ impl Thread {
         self.created_at
     }
 
+    /// The turns that ever came here. The newest one has this [`Turn::ordinal`].
+    pub fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    /// When a turn last came, began or ended here, or the thread closed.
+    pub fn moved_at(&self) -> u64 {
+        let closed = match &self.state {
+            State::Closed { at } => Some(*at),
+            State::Open(_) => None,
+        };
+        let running = self.running.as_ref().map(|running| running.since);
+        let ended = self.last.as_ref().map(|last| last.at);
+        let queued = self.queue().iter().map(|queued| queued.since);
+        let times = queued.chain(closed).chain(running).chain(ended);
+        times.fold(self.created_at, u64::max)
+    }
+
     pub fn is_main(&self) -> bool {
         matches!(self.origin, Origin::Main)
     }
@@ -417,6 +462,12 @@ impl Thread {
             State::Open(open) => &open.asks,
             State::Closed { .. } => &[],
         }
+    }
+
+    /// The roots with results that the main thread has not heard of. A command that can end their
+    /// work needs their rows.
+    pub fn untold_roots(&self) -> BTreeSet<&TurnId> {
+        self.untold.iter().map(|it| &it.root).collect()
     }
 
     /// When the first open question takes its default answer. While the Bot is stopped it does
@@ -467,9 +518,7 @@ impl Thread {
         }
         let card = |pending: bool| {
             open.asks.iter().find_map(|ask| match ask {
-                Ask::Card { card, step } if matches!(step, Step::Pending { .. }) == pending => {
-                    Some(card.clone())
-                }
+                Ask::Card { card, .. } if ask.is_pending() == pending => Some(card.clone()),
                 Ask::Card { .. } | Ask::Question { .. } => None,
             })
         };
@@ -663,6 +712,7 @@ impl Thread {
             lane: new.lane,
             joins_until: new.joins_until,
             block: None,
+            tries: 0,
         })?;
         Ok(Turn {
             id: new.id,
@@ -710,6 +760,7 @@ impl Thread {
             Ask::Question {
                 question,
                 expires_at,
+                ..
             } if question == id => Some(*expires_at),
             Ask::Question { .. } | Ask::Card { .. } => None,
         })
@@ -717,7 +768,7 @@ impl Thread {
 
     pub(super) fn card(&self, id: &CardId) -> Option<&Step> {
         self.asks().iter().find_map(|ask| match ask {
-            Ask::Card { card, step } if card == id => Some(step),
+            Ask::Card { card, step, .. } if card == id => Some(step),
             Ask::Card { .. } | Ask::Question { .. } => None,
         })
     }
@@ -739,7 +790,7 @@ impl Thread {
 
     pub(super) fn set_card(&mut self, id: &CardId, to: Step) {
         for ask in self.asks_mut().into_iter().flatten() {
-            if let Ask::Card { card, step } = ask
+            if let Ask::Card { card, step, .. } = ask
                 && card == id
             {
                 step.clone_from(&to);
@@ -756,6 +807,21 @@ impl Thread {
     pub(super) fn settle_question(&mut self, id: &QuestionId) {
         if let Some(asks) = self.asks_mut() {
             asks.retain(|ask| !matches!(ask, Ask::Question { question, .. } if question == id));
+        }
+    }
+
+    /// The question stays open until the owner answers.
+    pub(super) fn drop_default(&mut self, id: &QuestionId) {
+        for ask in self.asks_mut().into_iter().flatten() {
+            if let Ask::Question {
+                question,
+                expires_at,
+                ..
+            } = ask
+                && question == id
+            {
+                *expires_at = None;
+            }
         }
     }
 
@@ -777,13 +843,31 @@ impl Thread {
 
     /// Ends everything that waits. The last result stays: what never started has none.
     pub(super) fn drain(&mut self, now: u64) -> Result<Vec<Row>, Refusal> {
-        let queue = std::mem::take(&mut self.open()?.queue);
-        let mut rows = Vec::new();
-        for queued in queue {
+        self.drain_if(|_| true, now)
+    }
+
+    fn drain_if(&mut self, ends: impl Fn(&Queued) -> bool, now: u64) -> Result<Vec<Row>, Refusal> {
+        let queue = &mut self.open()?.queue;
+        let next = queue.first().map(|queued| queued.turn.clone());
+        let ended = queue.extract_if(.., |queued| ends(queued));
+        let rows: Vec<Row> = ended
+            .map(|queued| end(queued.turn, Ending::Cancelled, now))
+            .collect();
+        if !rows.is_empty() {
+            if queue.first().map(|queued| &queued.turn) != next.as_ref() {
+                self.unblock();
+            }
+            self.stop_joining_when_idle();
             self.rest(now);
-            rows.push(end(queued.turn, Ending::Cancelled, now));
         }
         Ok(rows)
+    }
+
+    /// Notes which turn continues the one that just ended.
+    pub(super) fn goes_on_in(&mut self, next: Option<TurnId>) {
+        if let Some(last) = &mut self.last {
+            last.next = next;
+        }
     }
 
     /// Ends one turn that waits, and leaves the last result as it is. `None` when it does not
@@ -792,20 +876,68 @@ impl Thread {
         let queue = &mut self.open().ok()?.queue;
         let place = queue.iter().position(|queued| queued.turn == *turn)?;
         queue.remove(place);
+        if place == 0 {
+            self.unblock();
+        }
         self.stop_joining_when_idle();
         self.rest(now);
         Some(end(turn.clone(), Ending::Cancelled, now))
     }
 
-    /// Ends everything that no device works on, because the Bot stopped.
-    pub(super) fn withdraw(&mut self, now: u64) -> (Vec<Row>, Vec<Effect>) {
-        let ended = self.drain(now).unwrap_or_default();
-        let offered = self
+    pub fn cleared(&self) -> Option<&Cleared> {
+        self.cleared.as_ref()
+    }
+
+    /// Whether the Bot can be told about this turn of the thread, which has this
+    /// [`Turn::ordinal`].
+    pub fn remembers(&self, turn: &TurnId, ordinal: u64) -> bool {
+        let kept = |mark: &Cleared| ordinal > mark.after || mark.waiting.contains(turn);
+        self.cleared.as_ref().is_none_or(kept)
+    }
+
+    /// Forgets everything up to now. A running turn goes on, and nobody continues its session. `None`
+    /// when there is nothing to forget.
+    pub(super) fn clear(&mut self, now: u64) -> Result<Option<Vec<Effect>>, Refusal> {
+        let mark = Cleared {
+            at: now,
+            after: self.turns,
+            waiting: self
+                .queue()
+                .iter()
+                .map(|queued| queued.turn.clone())
+                .collect(),
+        };
+        let before = self.cleared.as_ref();
+        let same = before.is_some_and(|it| (it.after, &it.waiting) == (mark.after, &mark.waiting));
+        let open = self.open()?;
+        if mark.after == 0 || (same && matches!(open.session, SessionSlot::None { .. })) {
+            return Ok(None);
+        }
+        let reset = Some(Reset::Cleared);
+        let session = std::mem::replace(&mut open.session, SessionSlot::None { reset });
+        self.cleared = Some(mark);
+        let released = match session {
+            SessionSlot::Idle {
+                device, session, ..
+            } => Some(Effect::Release { device, session }),
+            // The end of the running turn finds that nobody takes its session back.
+            SessionSlot::None { .. } | SessionSlot::Lent => None,
+        };
+        Ok(Some(released.into_iter().collect()))
+    }
+
+    /// Ends everything from before the stop of the Bot: what waits, and the running turn in the same
+    /// way as when the owner stops only that.
+    pub(super) fn withdraw(&mut self, bot: &Bot, now: u64) -> (Vec<Row>, Vec<Effect>) {
+        let old = |queued: &Queued| bot.has_stopped_since(queued.since);
+        self.forget_stopped(bot);
+        let ended = self.drain_if(old, now).unwrap_or_default();
+        let running = self
             .running
             .as_ref()
-            .filter(|running| running.claimed_at.is_none())
+            .filter(|running| bot.has_stopped_since(running.since))
             .map(|running| running.turn.clone());
-        let cancelled = offered.and_then(|turn| self.cancel_running(&turn));
+        let cancelled = running.and_then(|turn| self.cancel_running(&turn));
         (ended, cancelled.into_iter().collect())
     }
 
@@ -834,7 +966,8 @@ impl Thread {
         Ok(changed)
     }
 
-    /// Takes the block from the next turn, which now waits for something else.
+    /// Takes the block from the next turn, so that it is tried again. A turn that got the first
+    /// place back needs this too: what blocked it can be over since another one went ahead of it.
     pub(super) fn unblock(&mut self) {
         if let State::Open(open) = &mut self.state
             && let Some(next) = open.queue.first_mut()
@@ -920,6 +1053,8 @@ impl Thread {
         self.running = Some(Running {
             turn: next.turn,
             root: next.root,
+            lane: next.lane,
+            tries: next.tries,
             run,
             since: now,
             claimed_at: None,
@@ -931,43 +1066,83 @@ impl Thread {
         Ok(effects)
     }
 
-    /// Starts the running turn again without the session that its device no longer has. `None`
-    /// when the turn must end instead.
-    pub(super) fn restart(&mut self, retry: RunId, now: u64) -> Option<Vec<Effect>> {
-        let lent = matches!(&self.state, State::Open(open) if open.session == SessionSlot::Lent);
-        let running = self.running.as_mut()?;
-        let Plan::Resume { session } = &running.session else {
+    /// Puts the running turn back in front of its lane, because the device did not start its run.
+    /// `None` when the turn must end instead: this happened once before, the owner stopped it, or
+    /// the thread is closed. The queue can then be longer than its limit by this one turn.
+    pub(super) fn take_back(
+        &mut self,
+        session_lost: bool,
+        now: u64,
+    ) -> Option<(Vec<Row>, Vec<Effect>)> {
+        let State::Open(open) = &mut self.state else {
             return None;
         };
-        if !lent || running.cancelling {
-            return None;
+        let can_return = |running: &mut Running| running.tries == 0 && !running.cancelling;
+        let running = self.running.take_if(can_return)?;
+        let cleared = SessionSlot::None {
+            reset: Some(Reset::Cleared),
+        };
+        if let Some(mark) = self.cleared.as_mut().filter(|_| open.session == cleared) {
+            // The turn starts in the new context.
+            mark.waiting.push(running.turn.clone());
         }
-        let release = Effect::Release {
-            device: running.device.clone(),
-            session: session.clone(),
+        let is_lent = open.session == SessionSlot::Lent;
+        let mut effects = Vec::new();
+        let session = match running.session {
+            Plan::Fresh { reset } => SessionSlot::None { reset },
+            Plan::Resume { session } if is_lent && !session_lost => SessionSlot::Idle {
+                device: running.device,
+                setup: running.setup,
+                session,
+            },
+            Plan::Resume { session } => {
+                let device = running.device;
+                effects.push(Effect::Release { device, session });
+                let reset = Some(Reset::ResumeFailed);
+                SessionSlot::None { reset }
+            }
         };
-        running.session = Plan::Fresh {
-            reset: Some(Reset::ResumeFailed),
+        if is_lent {
+            open.session = session;
+        }
+        let is_occurrence = |lane, root: &TurnId, turn: &TurnId| {
+            self.origin == Origin::Routine && lane == Lane::Background && root == turn
         };
-        running.run = retry.clone();
-        running.since = now;
-        running.claimed_at = None;
-        let start = Effect::StartRun {
-            run: retry,
-            turn: running.turn.clone(),
-            session: running.session.clone(),
-        };
-        Some(vec![release, start])
+        let waits = |other: &Queued| is_occurrence(other.lane, &other.root, &other.turn);
+        let mut rows = Vec::new();
+        if is_occurrence(running.lane, &running.root, &running.turn) && open.queue.iter().any(waits)
+        {
+            // A newer one took its place, as in [`Self::supersede`].
+            rows.push(end(running.turn, Ending::Superseded, now));
+        } else {
+            let mut queue = open.queue.iter();
+            let behind = queue.position(|other| other.lane >= running.lane);
+            let returned = Queued {
+                turn: running.turn,
+                root: running.root,
+                since: running.since,
+                lane: running.lane,
+                joins_until: None,
+                block: None,
+                tries: running.tries + 1,
+            };
+            open.queue
+                .insert(behind.unwrap_or(open.queue.len()), returned);
+        }
+        self.unblock();
+        self.stop_joining_when_idle();
+        Some((rows, effects))
     }
 
     /// Drops the session that the device of the running turn does not have any more, so that no
     /// later turn asks for it.
     pub(super) fn forget_session(&mut self) -> Option<Effect> {
         let running = self.running.as_mut()?;
-        let fresh = Plan::Fresh { reset: None };
-        let Plan::Resume { session } = std::mem::replace(&mut running.session, fresh) else {
+        let Plan::Resume { session } = &running.session else {
             return None;
         };
+        let session = session.clone();
+        running.session = Plan::Fresh { reset: None };
         if let State::Open(open) = &mut self.state
             && open.session == SessionSlot::Lent
         {
@@ -1027,6 +1202,7 @@ impl Thread {
                 effects.extend(held.map(release));
             }
         }
+        self.unblock();
         self.stop_joining_when_idle();
         self.finish(running.turn.clone(), ending.clone(), now);
         if let Some(last) = &mut self.last {
@@ -1058,7 +1234,7 @@ impl Thread {
                     at: now,
                     ending: QuestionEnding::Closed,
                 })),
-                Ask::Card { card, step } => {
+                Ask::Card { card, step, .. } => {
                     let ending = step.cut(NotRun::Cancelled, Lost::Cancelled);
                     effects.extend(stop(&card, &ending));
                     ended.push(Row::CardEnd(CardEnd {
@@ -1127,6 +1303,7 @@ impl Thread {
             turn,
             at: now,
             ending,
+            next: None,
             seen: false,
             reset: None,
             memory_changed: Vec::new(),

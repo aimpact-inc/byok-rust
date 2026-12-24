@@ -4,11 +4,13 @@
 //! message overtakes the ones before it.
 #![allow(clippy::unwrap_used)]
 
-use byok_kernel::attempt::{self, Attempt, Outcome, Report, Settlement};
+mod coordinator;
+
+use byok_kernel::attempt::{self, Attempt, Closing, Outcome, Settlement};
 use byok_kernel::device::{
-    Decision, Effect, Execution, Input, Message, Offer, Phase, Runner, decide,
+    Decision, Effect, Execution, Input, Message, Offer, Phase, Report, Runner, decide,
 };
-use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId};
+use byok_kernel::{AgentId, AttemptId, Executor, InstallationId, MessageId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +37,9 @@ enum Answer {
     Report,
     /// The report was refused, because a message that it needs has not arrived.
     ReportTooEarly,
+    Message {
+        accepted: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +48,10 @@ struct World {
     retired: bool,
     offer: Mail,
     cancel: Mail,
+    /// The journal has what the agent said.
+    said: bool,
+    /// The product has it.
+    took_message: bool,
 
     // On the disk and in the process table: a crash of the daemon keeps these.
     journal: Option<Execution>,
@@ -74,8 +83,8 @@ fn runner() -> Runner {
     }
 }
 
-fn result() -> Digest {
-    Digest::new("sha256:a").unwrap()
+fn said() -> MessageId {
+    MessageId::new("message-1").unwrap()
 }
 
 impl World {
@@ -87,6 +96,8 @@ impl World {
             retired: false,
             offer: Mail::Waiting,
             cancel: Mail::None,
+            said: false,
+            took_message: false,
             journal: None,
             worker: Worker::Never,
             starts: 0,
@@ -142,13 +153,16 @@ impl World {
             Effect::Persist => {
                 let fixed = self.journal.as_ref().and_then(Execution::report).cloned();
                 self.journal = next.cloned();
+                self.said |= matches!(input, Input::Say(_));
                 if fixed.is_some() {
                     assert_eq!(self.journal.as_ref().unwrap().report(), fixed.as_ref());
                 }
             }
             Effect::Acknowledge => {
                 let stored = self.journal.as_ref();
-                if *input == Input::Cancel {
+                if matches!(input, Input::MessageDecided { .. }) {
+                    // The answer came with the request, so nothing waits for this.
+                } else if *input == Input::Cancel {
                     // Before the offer there is nothing to store: the coordinator refuses the claim.
                     assert!(stored.is_none_or(|execution| execution.report().is_some()));
                     self.cancel = Mail::Acknowledged;
@@ -175,7 +189,7 @@ impl World {
                 assert_ne!(self.worker, Worker::Possible, "the worker may still run");
                 self.locked = false;
             }
-            Effect::RevokeTools => {}
+            Effect::RevokeTools | Effect::MessageDecided { .. } => {}
             Effect::AskHost { .. }
             | Effect::TellHost { .. }
             | Effect::Answer { .. }
@@ -188,11 +202,17 @@ impl World {
     fn deliver(&self, position: usize) -> (Self, Option<Answer>) {
         let mut world = self.clone();
         let message = world.outbox[position].clone();
-        let mut command = message.clone().command(installation());
+        let Some(mut command) = coordinator::command(message.clone(), installation()) else {
+            // The Host takes it until the attempt ends, and says the same again to a repetition.
+            let is_open = !matches!(world.attempt.phase(), attempt::Phase::Settled { .. });
+            world.took_message |= is_open;
+            let accepted = world.took_message;
+            return (world, Some(Answer::Message { accepted }));
+        };
         // A decline has no executor on the wire.
         if let attempt::Command::Settle {
             executor,
-            report: Report::Declined { .. },
+            report: attempt::Report::Declined { .. },
             ..
         } = &mut command
         {
@@ -203,6 +223,7 @@ impl World {
             world.attempt = next.clone();
         }
         let answer = match message {
+            Message::Say(_) => unreachable!("it is no command"),
             Message::Claim { .. } => {
                 assert!(matches!(
                     decided,
@@ -302,6 +323,10 @@ impl World {
                 },
                 Answer::Report => Input::ReportAnswered,
                 Answer::ReportTooEarly => Input::ReportTooEarly,
+                Answer::Message { accepted } => Input::MessageDecided {
+                    message: Some(said()),
+                    accepted: *accepted,
+                },
             }));
         }
         let fail = || Input::Fail {
@@ -324,7 +349,8 @@ impl World {
         let phase = self.journal.as_ref().map(Execution::phase);
         if matches!(phase, Some(Phase::Running { .. })) {
             worlds.extend(self.clone().feed(fail()));
-            worlds.extend(self.clone().feed(Input::Completed { result: result() }));
+            worlds.extend(self.clone().feed(Input::Completed));
+            worlds.extend(self.clone().feed(Input::Say(said())));
         }
         if self.stopping {
             let mut world = self.clone();
@@ -399,22 +425,27 @@ impl World {
             panic!("the attempt stays open: {self:#?}");
         };
         let report = execution.report().unwrap();
+        // Only a cancellation, a revocation or a report that overtook it keeps it from the product.
+        if self.said && *report != Report::Cancelled && !self.retired && !self.overtaken {
+            assert!(self.took_message, "{self:#?}");
+        }
+        if self.said && *report == Report::Completed {
+            assert!(self.took_message, "{self:#?}");
+        }
+        let expected = coordinator::report(report.clone());
         match settlement {
             Settlement::Installation {
                 report: settled, ..
-            } => assert_eq!(settled, report),
-            Settlement::Host { late_report, .. } => {
-                assert!(late_report.as_ref() == Some(report) || self.retired);
+            } => assert_eq!(*settled, expected),
+            Settlement::Host { closed_by, .. } => {
+                assert!(
+                    matches!(closed_by, Closing::Report(late) if *late == expected) || self.retired
+                );
             }
             Settlement::Retired { .. } => assert!(self.retired),
         }
-        if let Some(Outcome::Completed { result }) = self.attempt.outcome() {
-            assert_eq!(
-                report,
-                &Report::Completed {
-                    result: result.clone()
-                }
-            );
+        if let Some(Outcome::Completed { .. }) = self.attempt.outcome() {
+            assert_eq!(report, &Report::Completed);
         }
     }
 }

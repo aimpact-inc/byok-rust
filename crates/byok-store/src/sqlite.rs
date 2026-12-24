@@ -2,7 +2,8 @@ mod actions;
 mod devices;
 mod runs;
 
-use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use crate::adapter::{Listeners, backend};
+use crate::{AttemptStore, Change, Delivery, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
@@ -12,7 +13,6 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::broadcast;
 
 /// What a file of this crate holds. Every kind of file has an owner id of its own.
 pub(crate) struct Format {
@@ -27,7 +27,7 @@ pub(crate) struct Format {
 const STORE: Format = Format {
     // "byok" in ASCII.
     owner: 0x6279_6f6b,
-    version: 6,
+    version: 8,
     schema: "
 CREATE TABLE attempts (
     tenant   TEXT    NOT NULL,
@@ -40,9 +40,11 @@ CREATE TABLE mailbox (
     tenant       TEXT    NOT NULL,
     installation TEXT    NOT NULL,
     seq          INTEGER NOT NULL,
+    attempt      TEXT,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, installation, seq)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX messages_of_attempts ON mailbox (tenant, attempt);
 CREATE TABLE runs (
     tenant       TEXT    NOT NULL,
     id           TEXT    NOT NULL,
@@ -51,12 +53,14 @@ CREATE TABLE runs (
     lane         TEXT    NOT NULL,
     queued_at    INTEGER,
     wake         INTEGER,
+    ended        INTEGER,
     body         TEXT    NOT NULL,
     PRIMARY KEY (tenant, id)
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX queued_runs ON runs (tenant, installation, agent, lane, queued_at)
     WHERE queued_at IS NOT NULL;
 CREATE INDEX waking_runs ON runs (wake, tenant, id) WHERE wake IS NOT NULL;
+CREATE INDEX ended_runs ON runs (ended, tenant, id) WHERE ended IS NOT NULL;
 CREATE TABLE requests (
     tenant TEXT NOT NULL,
     run    TEXT NOT NULL,
@@ -154,18 +158,8 @@ pub(crate) struct Database {
     pub connection: Arc<Mutex<Connection>>,
 }
 
-pub(crate) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
-    StoreError::Backend(Box::new(error))
-}
-
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
-        backend(error)
-    }
-}
-
-impl From<serde_json::Error> for StoreError {
-    fn from(error: serde_json::Error) -> Self {
         backend(error)
     }
 }
@@ -277,13 +271,6 @@ impl Database {
     }
 }
 
-type Listeners = broadcast::Sender<(TenantId, InstallationId)>;
-
-/// Nobody may listen, which is no error.
-fn tell(news: &Listeners, tenant: &TenantId, installation: &InstallationId) {
-    _ = news.send((tenant.clone(), installation.clone()));
-}
-
 /// The embedded store of a coordinator. Its clones hear each other, see
 /// [`RunStore::listen`](crate::runs::RunStore::listen).
 #[derive(Clone, Debug)]
@@ -298,8 +285,7 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             database: Database::open(path, &STORE)?,
-            // Whoever falls further behind than this wakes up and reads.
-            news: broadcast::Sender::new(256),
+            news: Listeners::new(),
         })
     }
 }
@@ -365,20 +351,38 @@ fn deliver(
     installation: &InstallationId,
     messages: &[Message],
 ) -> Result<(), StoreError> {
+    messages.iter().try_for_each(|message| {
+        let mail = Mail::Attempt(message.clone());
+        post(transaction, tenant, installation, &mail)
+    })
+}
+
+fn post(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    mail: &Mail,
+) -> Result<(), StoreError> {
     let installation = installation.as_str();
-    for message in messages {
-        let seq: u64 = transaction.query_row(
-            "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
-             ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
-             RETURNING last_seq",
-            params![tenant, installation],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "INSERT INTO mailbox (tenant, installation, seq, body) VALUES (?1, ?2, ?3, ?4)",
-            params![tenant, installation, seq, serde_json::to_string(message)?],
-        )?;
-    }
+    let seq: u64 = transaction.query_row(
+        "INSERT INTO streams (tenant, installation, last_seq) VALUES (?1, ?2, 1)
+         ON CONFLICT (tenant, installation) DO UPDATE SET last_seq = last_seq + 1
+         RETURNING last_seq",
+        params![tenant, installation],
+        |row| row.get(0),
+    )?;
+    let attempt = mail.attempt().map(AttemptId::as_str);
+    transaction.execute(
+        "INSERT INTO mailbox (tenant, installation, seq, attempt, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            tenant,
+            installation,
+            seq,
+            attempt,
+            serde_json::to_string(mail)?
+        ],
+    )?;
     Ok(())
 }
 
@@ -401,7 +405,7 @@ impl AttemptStore for SqliteStore {
             .run(move |connection| {
                 write(connection, tenant.as_str(), &change)?;
                 if !change.messages().is_empty() {
-                    tell(&news, &tenant, change.attempt().installation());
+                    news.tell(&tenant, change.attempt().installation());
                 }
                 Ok(())
             })
@@ -430,10 +434,27 @@ impl AttemptStore for SqliteStore {
                     let (seq, body) = row?;
                     Ok(Delivery {
                         seq,
-                        message: serde_json::from_str(&body)?,
+                        mail: serde_json::from_str(&body)?,
                     })
                 })
                 .collect()
+            })
+            .await
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let (tenant, installation) = (tenant.clone(), installation.clone());
+        self.database
+            .run(move |connection| {
+                let sql = "SELECT last_seq FROM streams WHERE tenant = ?1 AND installation = ?2";
+                let mut statement = connection.prepare_cached(sql)?;
+                let names = [tenant.as_str(), installation.as_str()];
+                let last = statement.query_row(names, |row| row.get(0)).optional()?;
+                Ok(last.unwrap_or(0))
             })
             .await
     }

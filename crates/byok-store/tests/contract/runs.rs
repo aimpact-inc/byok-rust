@@ -4,15 +4,18 @@ use super::register::register;
 use super::{claim, installation, tenant};
 use async_trait::async_trait;
 use byok_kernel::attempt::{self, Message, Refusal, Report};
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Change, Command, Conclusion, Home, Phase, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, Lane, RunId};
 use byok_store::actions::{ActionChange, ActionStore};
+use byok_store::blob_rows::{Namer, arrived, expect, names};
+use byok_store::blobs::BlobId;
 use byok_store::devices::Revocation;
 use byok_store::runs::{
-    Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, WakingRow,
-    apply, execute, report, submit, write_rows,
+    self, Due, Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step,
+    WakingRow, apply, execute, forget, report, submit, write_rows,
 };
-use byok_store::{Applied, ExecuteError, StoreError, Versioned};
+use byok_store::{Applied, ExecuteError, Mail, StoreError, Versioned};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,7 +29,7 @@ fn attempt(id: &str) -> AttemptId {
     AttemptId::new(id).unwrap()
 }
 
-fn submission(id: &str) -> Submission {
+pub fn submission(id: &str) -> Submission {
     Submission {
         id: run_id(id),
         installation: installation(),
@@ -55,9 +58,9 @@ async fn offers(store: &dyn RunStore, tenant_id: &str) -> Vec<String> {
         .deliveries(&tenant(tenant_id), &installation(), 0, 100)
         .await;
     let mail = mail.unwrap().into_iter();
-    mail.filter_map(|delivery| match delivery.message {
-        Message::Offer { attempt, .. } => Some(attempt.to_string()),
-        Message::Cancel { .. } => None,
+    mail.filter_map(|delivery| match delivery.mail {
+        Mail::Attempt(Message::Offer { attempt, .. }) => Some(attempt.to_string()),
+        Mail::Attempt(Message::Cancel { .. }) | Mail::Row { .. } => None,
     })
     .collect()
 }
@@ -355,6 +358,81 @@ pub async fn due_in_order<S: RunStore>(open: impl AsyncFn() -> S) {
             .unwrap();
     }
     assert_eq!(store.next_wake().await.unwrap(), Some(1007));
+}
+
+/// What a clean-up leaves of a run still tells a repetition and a late report from new ones.
+pub async fn forgotten_runs<S: RunStore>(open: impl AsyncFn() -> S) {
+    let stores = [open().await, open().await];
+    let store = &stores[0];
+    let (a, b) = (tenant("a"), tenant("b"));
+    let keep = Keep::DEFAULT;
+    for tenant in [&a, &b] {
+        register(store, tenant, &installation()).await;
+        for id in ["r", "s"] {
+            submit(store, tenant, submission(id), "content".into(), 0)
+                .await
+                .unwrap();
+        }
+        for command in [claim("codex"), complete()] {
+            report(store, tenant, &attempt("r.1"), command, 5)
+                .await
+                .unwrap();
+        }
+    }
+    // The offer of the run names a blob, and so does something that the run made.
+    let (blob, r) = (BlobId::of(b"content"), run_id("r"));
+    for tenant in [&a, &b] {
+        let upload = expect(store, tenant, blob, 0).await.unwrap();
+        let mut rows = vec![arrived(store, tenant, &upload, 7).await.unwrap().unwrap()];
+        rows.extend([Namer::Offer(&r), Namer::Artifact(&r)].map(|namer| names(blob, namer)));
+        write_rows(store, tenant, Vec::new(), rows).await.unwrap();
+    }
+    let namers = async |tenant| {
+        let hex = blob.hex();
+        let names = store.places(tenant, "blob-uses", "blob", &hex, None, 9);
+        names.await.unwrap().len()
+    };
+    let content = async |tenant, id| store.request(tenant, &run_id(id)).await.unwrap();
+    let (early, late) = (keep.after(5) - 1, keep.after(5));
+    assert_eq!(store.ended(4, None, 9).await.unwrap(), []);
+    let ended = store.ended(5, None, 1).await.unwrap();
+    assert_eq!((&ended[0].tenant, &ended[0].run), (&a, &run_id("r")));
+    let next = store.ended(5, ended.last(), 9).await.unwrap();
+    assert_eq!((next.len(), &next[0].tenant), (1, &b));
+    forget(store, &a, &run_id("r"), keep, early).await.unwrap();
+    forget(store, &a, &run_id("s"), keep, late).await.unwrap();
+    assert!(content(&a, "r").await.is_some() && content(&a, "s").await.is_some());
+
+    // Two clean-ups at once.
+    let both = stores
+        .each_ref()
+        .map(|store| forget(store, &a, &r, keep, late));
+    let [first, second] = both;
+    let (first, second) = tokio::join!(first, second);
+    first.and(second).unwrap();
+    assert_eq!(content(&a, "r").await, None);
+    assert_eq!(offers(store, "a").await, ["s.1"]);
+    assert_eq!(store.last_seq(&a, &installation()).await.unwrap(), 2);
+    assert_eq!(store.ended(late, None, 9).await.unwrap(), next);
+    let written = store.load_run(&a, &r).await.unwrap().unwrap();
+    let again = store.forget_run(&a, &written, &[]).await;
+    assert!(matches!(again, Err(StoreError::Conflict)), "{again:?}");
+
+    let again =
+        async |content: &str| submit(store, &a, submission("r"), content.into(), late).await;
+    assert_eq!(again("content").await.unwrap(), Applied::Replayed);
+    let other = again("other").await;
+    assert!(matches!(other, Err(RunError::IdReused)), "{other:?}");
+    let known = report(store, &a, &attempt("r.1"), complete(), late).await;
+    assert_eq!(known.unwrap(), Applied::Replayed);
+    let new = report(store, &a, &attempt("r.1"), claim("codex"), late).await;
+    let refused = run::Refusal::Attempt(Refusal::AlreadySettled);
+    assert!(matches!(new, Err(RunError::Refused(why)) if why == refused));
+
+    // The same names in another tenant.
+    assert!(content(&b, "r").await.is_some());
+    assert_eq!((namers(&a).await, namers(&b).await), (1, 2));
+    assert_eq!(offers(store, "b").await, ["r.1", "s.1"]);
 }
 
 /// Counts the runs that ended in a row of its own. It can also ask for one more run in the same
@@ -699,4 +777,90 @@ pub async fn one_moment<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
     }
     done.store(true, Ordering::Relaxed);
     assert!(reads.await.unwrap() > RUNS);
+}
+
+/// An installation hears of a row in the commit that writes the row, or of nothing.
+pub async fn a_row_with_its_message<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let tenant = tenant("a");
+    let row = |expected| RowChange {
+        area: "area".into(),
+        key: "key".into(),
+        expected,
+        body: "body".into(),
+        ..RowChange::default()
+    };
+    let tell = |expected, version: &str| {
+        let (store, tenant, row) = (&store, &tenant, row(expected));
+        let version = version.to_owned();
+        async move { runs::tell(store, tenant, &installation(), row, version).await }
+    };
+    assert!(matches!(
+        tell(None, "1").await,
+        Err(StoreError::NotRegistered)
+    ));
+    let found = store.load_row(&tenant, "area", "key").await.unwrap();
+    assert_eq!(found, None);
+
+    register(&store, &tenant, &installation()).await;
+    let news = store.listen(&tenant, &installation()).await.unwrap();
+    tell(None, "1").await.unwrap();
+    news.await;
+    assert!(matches!(tell(None, "2").await, Err(StoreError::Conflict)));
+    tell(Some(1), "3").await.unwrap();
+    let mail = store.deliveries(&tenant, &installation(), 0, 10).await;
+    let mail: Vec<_> = mail
+        .unwrap()
+        .into_iter()
+        .map(|it| (it.seq, it.mail))
+        .collect();
+    let told = |version: &str| Mail::Row {
+        area: "area".into(),
+        key: "key".into(),
+        version: version.into(),
+    };
+    assert_eq!(mail, [(1, told("1")), (2, told("3"))]);
+}
+
+/// Many processes work for one installation at once, each on a queue of its own. A reader that goes
+/// on after the last message it saw must not miss one.
+pub async fn one_stream<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    const WRITERS: usize = 8;
+    const RUNS: usize = 10;
+    let reader = open().await;
+    register(&reader, &tenant("a"), &installation()).await;
+    let mut writers = JoinSet::new();
+    for writer in 0..WRITERS {
+        let store = open().await;
+        writers.spawn(async move {
+            for number in 0..RUNS {
+                let mut submission = submission(&format!("r{writer}-{number}"));
+                submission.agent = AgentId::new(format!("agent-{writer}")).unwrap();
+                let first = attempt(&format!("{}.1", submission.id));
+                submit(&store, &tenant("a"), submission, "".into(), 0)
+                    .await
+                    .unwrap();
+                for command in [claim("codex"), complete()] {
+                    report(&store, &tenant("a"), &first, command, 1)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+    }
+    let (mut seen, mut last) = (0, 0);
+    while seen < WRITERS * RUNS {
+        let writing = !writers.is_empty();
+        while writers.try_join_next().is_some_and(|end| end.is_ok()) {}
+        let page = reader
+            .deliveries(&tenant("a"), &installation(), last, 100)
+            .await
+            .unwrap();
+        assert!(writing || !page.is_empty(), "{seen} messages, then none");
+        for delivery in page {
+            assert_eq!(delivery.seq, last + 1);
+            (last, seen) = (delivery.seq, seen + 1);
+        }
+    }
+    writers.join_all().await;
 }

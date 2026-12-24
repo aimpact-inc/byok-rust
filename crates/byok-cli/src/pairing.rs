@@ -1,27 +1,29 @@
 //! `byok pair`, `byok status` and `byok unpair`.
 
+use crate::config::Config;
 use crate::failure::{Exit, Failure};
+use crate::{has_root, runtime, say, secret};
+use byok_device::connection::{files, has_files, remove_files};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{
-    DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, forget, stored,
+    DeviceName, Identity, IdentityError, Installation, Secrets, Settings, Stored, StoredPairing,
+    forget, stored,
 };
 use byok_platform::machine::host_name;
+use byok_store::{Mailbox as _, SqliteMailbox};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{self, BufRead as _, IsTerminal as _, Read as _};
 use std::path::Path;
-use zeroize::Zeroizing;
-
-/// Far more than any code has, so that a wrong pipe does not fill the memory.
-const MOST_CODE_BYTES: u64 = 1024;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Pair {
-    /// The address of the Host, such as https://host.example
+    /// The address of the Host, such as https://host.example. The default is `host` of the config
+    /// file
     #[arg(value_name = "HOST URL")]
-    host: String,
-    /// The id of the product, as its Host knows it
+    host: Option<String>,
+    /// The id of the product, as its Host knows it. The default is `product` of the config file
     #[arg(long, value_name = "ID")]
-    product: String,
+    product: Option<String>,
     /// What the Host calls this device. The default is the name of this machine
     #[arg(long)]
     name: Option<String>,
@@ -32,6 +34,7 @@ pub(crate) struct Pair {
 
 pub(crate) fn pair(
     options: Pair,
+    config: &Config,
     root: &Path,
     secrets: Box<dyn Secrets>,
 ) -> Result<String, Failure> {
@@ -41,18 +44,24 @@ pub(crate) fn pair(
     };
     let device_name = DeviceName::new(name)
         .map_err(|error| Failure::new(Exit::Usage, format!("the name of the device: {error}")))?;
+    let missing = |what| Failure::new(Exit::Usage, format!("{what} is missing"));
+    let host = options.host.or_else(|| config.host.clone());
+    let product = options.product.or_else(|| config.product.clone());
     let settings = Settings {
-        server_url: options.host,
-        product_id: options.product,
+        server_url: host.ok_or_else(|| missing("the address of the Host"))?,
+        product_id: product.ok_or_else(|| missing("--product"))?,
         device_name,
     };
     // Before the question, so that nobody types a code for nothing.
-    let identity = Identity::open(&DeviceRoot::open(root)?, settings, secrets)?;
-    let code = code()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Failure::new(Exit::Failed, error))?;
+    let locked = DeviceRoot::open(root)?;
+    // The new pairing also replaces an entry that cannot be read.
+    let before = match stored(root, &*secrets) {
+        Err(IdentityError::Entry) => None,
+        known => known?.paired,
+    };
+    let identity = Identity::open(&locked, settings, secrets)?;
+    let code = secret::read("pairing code")?;
+    let runtime = runtime()?;
     let paired = runtime.block_on(async {
         if options.abandon_other {
             match identity.abandon_pairing_elsewhere().await {
@@ -74,45 +83,42 @@ pub(crate) fn pair(
             failure
         }
     })?;
+    drop_replaced(root, before.as_ref(), &identity);
     let (device, tenant) = (device_id.as_str(), tenant_id.as_str());
     Ok(format!("Paired as device {device} of tenant {tenant}.\n"))
 }
 
-/// From a terminal without showing it, or else the first line of the standard input.
-fn code() -> Result<Zeroizing<String>, Failure> {
-    let failed = |error: io::Error| {
-        let why = format!("the pairing code cannot be read: {error}");
-        Failure::new(Exit::Failed, why)
-    };
-    let stdin = io::stdin();
-    let line = if stdin.is_terminal() {
-        rpassword::prompt_password("Pairing code: ").map_err(failed)?
-    } else {
-        let mut line = String::new();
-        let mut input = stdin.lock().take(MOST_CODE_BYTES);
-        input.read_line(&mut line).map_err(failed)?;
-        line
-    };
-    let line = Zeroizing::new(line);
-    let code = Zeroizing::new(line.trim().to_owned());
-    if code.is_empty() {
-        let why = "no pairing code came from the standard input";
-        return Err(Failure::new(Exit::Usage, why));
+/// For what a device does after its pairing.
+pub(crate) fn settings_of(pairing: &StoredPairing) -> Result<Settings, Failure> {
+    let device_name = DeviceName::new("byok")
+        .map_err(|error| Failure::new(Exit::Failed, format!("the name of the device: {error}")))?;
+    Ok(Settings {
+        server_url: pairing.origin.clone(),
+        product_id: pairing.product_id.clone(),
+        // Only a new pairing sends it.
+        device_name,
+    })
+}
+
+/// The files of the pairing that `identity` had `before`, when it has another one now.
+pub(crate) fn drop_replaced(root: &Path, before: Option<&StoredPairing>, identity: &Identity) {
+    let now = identity.installation();
+    if let Some(before) = before
+        && now.is_some_and(|now| now != before.installation)
+        && let Err(error) = remove_files(root, before)
+    {
+        say(format!(
+            "the files of the old pairing stay in the device root: {error}"
+        ));
     }
-    Ok(code)
 }
 
 /// `unfinished` is the Host of a pairing that has begun.
-fn not_paired(unfinished: Option<String>) -> Failure {
+pub(crate) fn not_paired(unfinished: Option<String>) -> Failure {
     let failure = Failure::new(Exit::NotPaired, "this device is not paired");
     match unfinished {
         Some(origin) => failure.hint(finish(&origin)),
-        // The two stores do not know of each other.
-        None if cfg!(target_os = "linux") => failure.hint(
-            "If you paired it with --key-file, name the same file here, and if you paired it \
-             without, leave --key-file out",
-        ),
-        None => failure,
+        None => failure.maybe_in_another_store(),
     }
 }
 
@@ -143,15 +149,61 @@ pub(crate) fn status(root: &Path, secrets: &dyn Secrets) -> Result<String, Failu
     Ok(text)
 }
 
+const OTHER_FILES: &str = "The files mailbox-*, journal-* and profiles-* that are still in the device \
+    root belong to another pairing. Delete them only if no other key store has it";
+
 pub(crate) fn unpair(root: &Path, secrets: &dyn Secrets) -> Result<String, Failure> {
     // Without a root there is nothing to forget, and none is made.
-    let has_root = root
-        .try_exists()
-        .map_err(|error| Failure::new(Exit::Failed, format!("the device root: {error}")))?;
-    if !has_root || !forget(&DeviceRoot::open(root)?, secrets)? {
+    if !has_root(root)? {
         return Err(not_paired(None));
+    }
+    let locked = DeviceRoot::open(root)?;
+    let has_files = || has_files(root).map_err(|error| Failure::new(Exit::Failed, error));
+    let Some(forgotten) = forget(&locked, secrets)? else {
+        let failure = not_paired(None);
+        return Err(if has_files()? {
+            // Also those of an `unpair` that was killed after it had deleted the key.
+            failure.hint(OTHER_FILES)
+        } else {
+            failure
+        });
+    };
+    let mut unsent = 0;
+    if let Some(ended) = &forgotten.paired {
+        let [mailbox, ..] = files(ended);
+        unsent = reports_in(&root.join(mailbox))?;
+        remove_files(root, ended).map_err(|error| {
+            let why = format!(
+                "the pairing is gone, but its messages are still in the device root: {error}"
+            );
+            Failure::new(Exit::Failed, why)
+                .hint("Delete the files mailbox-*, journal-* and profiles-* there")
+        })?;
     }
     let text =
         "This device has no pairing now. The Host is not told, so revoke the device there.\n";
-    Ok(text.to_owned())
+    let mut text = text.to_owned();
+    if unsent > 0 {
+        let _ = writeln!(text, "The Host never got {unsent} reports of this device.");
+    }
+    if has_files()? {
+        let _ = writeln!(text, "{OTHER_FILES}.");
+    }
+    Ok(text)
+}
+
+/// The messages in a mailbox that must not be lost.
+fn reports_in(mailbox: &Path) -> Result<usize, Failure> {
+    // To open it would make it.
+    if !mailbox.exists() {
+        return Ok(0);
+    }
+    let waiting = runtime()?.block_on(async {
+        let mailbox = SqliteMailbox::open(mailbox)?;
+        let all = (usize::from(u16::MAX), 1 << 30);
+        mailbox.waiting(&BTreeSet::new(), all.0, all.1).await
+    });
+    // A mailbox that nobody can read keeps nobody from forgetting it.
+    let waiting = waiting.unwrap_or_default();
+    Ok(waiting.iter().filter(|one| !one.letter.droppable).count())
 }
