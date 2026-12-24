@@ -136,6 +136,8 @@ fn entry(process: &KinfoProc) -> io::Result<Entry> {
             STOPPED => State::Stopped,
             _ => State::Running,
         },
+        // It matters only where a root adopts.
+        exiting: false,
         lineage: lineage(process)?,
     })
 }

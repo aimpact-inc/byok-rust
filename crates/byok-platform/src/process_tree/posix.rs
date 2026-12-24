@@ -80,24 +80,23 @@ impl Owned {
 
     fn table(&self) -> io::Result<Table> {
         self.steady(Table::read, |root| {
-            Ok(system::read(root.pid)?
-                .is_some_and(|entry| entry.id == root && entry.state != State::Ended))
+            Ok(system::read(root.pid)?.is_some_and(|entry| entry.id == root && entry.adopts()))
         })
     }
 
-    /// A table is not read in one instant. A root that it shows as running may have died since, and
-    /// the same table can then show an orphan of it. So a root must still run afterwards, or the
-    /// table is read again. Each time at least one more root has died, which bounds the loop.
+    /// A table is not read in one instant. A root that adopts in it may have begun to exit since, and
+    /// the same table can then show an orphan of it. So a root must still adopt afterwards, or the
+    /// table is read again. Each time at least one more root has begun to exit, which bounds the loop.
     fn steady(
         &self,
         mut table: impl FnMut() -> io::Result<Table>,
-        mut still_runs: impl FnMut(Identity) -> io::Result<bool>,
+        mut still_adopts: impl FnMut(Identity) -> io::Result<bool>,
     ) -> io::Result<Table> {
         'read: loop {
             let table = table()?;
             if system::ADOPTS {
                 for root in self.trees.iter().map(Tracked::root) {
-                    if table.runs(root) && !still_runs(root)? {
+                    if table.adopts(root) && !still_adopts(root)? {
                         continue 'read;
                     }
                 }
@@ -125,8 +124,8 @@ impl Owned {
     }
 
     /// Whoever runs in another session as a child of this process was started through this module
-    /// or was adopted. A living root adopts what is below it, so an orphan that no tree knows comes
-    /// from one whose root is dead.
+    /// or was adopted. A root adopts what is below it until it exits, so an orphan that no tree
+    /// knows comes from one whose root is exiting or dead.
     fn assign_orphans(&mut self, table: &Table, this: &Entry, found: &mut [Found]) {
         for tree in &mut self.trees {
             tree.contested = false;
@@ -725,6 +724,7 @@ mod tests {
             parent,
             session: Some(session),
             state: State::Running,
+            exiting: false,
             lineage: None,
         }
     }
@@ -862,6 +862,36 @@ mod tests {
             look(&[this, orphan, other]),
             [(vec![], true), (vec![orphan.id.pid], true)]
         );
+
+        // A root that exits still runs, but may adopt nothing any more. What was there before it
+        // began to exit does not come from it.
+        let exits = |root| Entry {
+            exiting: true,
+            ..root
+        };
+        let mut owned = new();
+        let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
+        look(&[this, alive, dead, other]);
+        assert_eq!(
+            look(&[this, alive, exits(dead), orphan, other]),
+            [
+                (vec![alive.id.pid], false),
+                (vec![dead.id.pid, orphan.id.pid], false)
+            ]
+        );
+        assert_eq!(
+            look(&[this, alive, orphan, other]),
+            [(vec![alive.id.pid], false), (vec![orphan.id.pid], false)]
+        );
+        // The other root is dead, and nobody can tell which of the two it was.
+        let mut owned = new();
+        let mut look = |entries: &[Entry]| look_while(&mut owned, &[entries], &[]);
+        look(&[this, alive, dead]);
+        assert_eq!(
+            look(&[this, exits(alive), orphan]),
+            [(vec![alive.id.pid], true), (vec![], true)]
+        );
+        assert_eq!(look(&[this, orphan]), [(vec![], true), (vec![], true)]);
 
         // One tree has nobody left before the orphan of the other one appears.
         let mut owned = new();

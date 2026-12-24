@@ -22,6 +22,9 @@ pub(super) fn boot() -> io::Result<String> {
         .to_owned())
 }
 
+/// `PF_EXITING` from `<linux/sched.h>`.
+const EXITING: u32 = 0x4;
+
 /// Every process that this user may see. A process that runs all the time is never left out.
 pub(super) fn processes() -> io::Result<Vec<Entry>> {
     let mut table = Vec::new();
@@ -61,6 +64,7 @@ fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
         .split_ascii_whitespace()
         .collect();
     let threads: u32 = fields.get(17)?.parse().ok()?;
+    let flags: u32 = fields.get(6)?.parse().ok()?;
     let state = match *fields.first()? {
         // A main thread that exited before the others also reads as `Z`.
         "X" | "Z" if threads <= 1 => State::Ended,
@@ -77,6 +81,7 @@ fn parse(pid: i32, stat: &[u8]) -> Option<Entry> {
         // The kernel gives -1 for a process that is just being collected.
         session: Some(fields.get(3)?.parse().ok()?).filter(|session| *session >= 0),
         state,
+        exiting: flags & EXITING != 0,
         lineage: None,
     })
 }
@@ -108,7 +113,7 @@ mod tests {
     fn a_hostile_command_name_and_a_dead_main_thread_are_read_correctly() {
         let stat = |state: &str, session: i32, threads: u32| {
             format!(
-                "7 (a) Z 1 (\u{fffd}) {state} 3 4 {session} 0 0 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 99 0"
+                "7 (a) Z 1 (\u{fffd}) {state} 3 4 {session} 0 0 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 99 0"
             )
         };
         let entry = parse(7, stat("S", 5, 1).as_bytes()).unwrap();
@@ -123,6 +128,11 @@ mod tests {
             let entry = parse(7, stat(state, 5, threads).as_bytes()).unwrap();
             assert_eq!(entry.state, expected);
         }
+        assert!(!entry.exiting);
+        // The same process while its main thread exits.
+        let exiting = stat("S", 5, 2).replace(" 4194304 ", " 4194308 ");
+        let exiting = parse(7, exiting.as_bytes()).unwrap();
+        assert_eq!((exiting.state, exiting.exiting), (State::Running, true));
         let collected = parse(7, stat("X", -1, 0).as_bytes()).unwrap();
         assert_eq!(collected.session, None);
     }
