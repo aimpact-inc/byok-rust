@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -2734,6 +2734,7 @@ struct MockOAuthState {
     www_authenticate_override: Option<String>,
     prm_resource_override: Option<String>,
     as_issuer_override: Option<String>,
+    as_auth_endpoint_override: Option<String>,
     advertise_s256: bool,
     redirect_prm: bool,
     redirect_token: bool,
@@ -2762,6 +2763,7 @@ impl Default for MockOAuthState {
             www_authenticate_override: None,
             prm_resource_override: None,
             as_issuer_override: None,
+            as_auth_endpoint_override: None,
             advertise_s256: true,
             redirect_prm: false,
             redirect_token: false,
@@ -2892,6 +2894,10 @@ async fn handle_mock_oauth_request(
                 .as_issuer_override
                 .clone()
                 .unwrap_or_else(|| guard.origin.clone());
+            let auth_endpoint = guard
+                .as_auth_endpoint_override
+                .clone()
+                .unwrap_or_else(|| format!("{}/authorize", guard.origin));
             let methods = if guard.advertise_s256 {
                 json!(["S256"])
             } else {
@@ -2901,7 +2907,7 @@ async fn handle_mock_oauth_request(
                 StatusCode::OK,
                 json!({
                     "issuer": issuer,
-                    "authorization_endpoint": format!("{}/authorize", guard.origin),
+                    "authorization_endpoint": auth_endpoint,
                     "token_endpoint": format!("{}/token", guard.origin),
                     "registration_endpoint": format!("{}/register", guard.origin),
                     "code_challenge_methods_supported": methods,
@@ -2916,7 +2922,11 @@ async fn handle_mock_oauth_request(
             let mut guard = state.lock().unwrap();
             let client_id = format!("dcr-client-{}", guard.registered_clients.len() + 1);
             guard.registered_clients.push(client_id.clone());
-            json_resp(StatusCode::CREATED, json!({ "client_id": client_id }))
+            // Return empty `client_secret: ""` per real-world public-client DCR servers (RFC 7591).
+            json_resp(
+                StatusCode::CREATED,
+                json!({ "client_id": client_id, "client_secret": "" }),
+            )
         }
         (Method::GET, "/authorize") => {
             let params: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
@@ -3232,6 +3242,20 @@ impl OAuthOpener for SimulatedBrowserOpener {
             .no_proxy()
             .build()
             .unwrap();
+        // Hold two idle TCP preconnect sockets open to the loopback listener while completing
+        // `/callback` to verify concurrent connection handling never stalls for 5s.
+        let cb_url = Url::parse(&request.redirect_uri).unwrap();
+        let cb_addr = format!(
+            "{}:{}",
+            cb_url.host_str().unwrap(),
+            cb_url.port_or_known_default().unwrap()
+        );
+        let _idle_1 = TcpStream::connect(&cb_addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _idle_2 = TcpStream::connect(&cb_addr)
+            .await
+            .map_err(|e| e.to_string())?;
         if self.hit_favicon {
             let mut fav = Url::parse(&request.redirect_uri).unwrap();
             fav.set_path("/favicon.ico");
@@ -3343,12 +3367,16 @@ async fn oauth_browser_login_dcr_pkce_tool_call_and_keystore_only_custody() {
         Err(RemoteError::MissingSecret(_))
     ));
 
-    // Run interactive browser OAuth login with DCR + PKCE S256 + RFC 8707 resource binding.
+    // Run interactive browser OAuth login with DCR (empty client_secret) + idle preconnect sockets
+    // + PKCE S256 + RFC 8707 resource binding. Must finish well under the 5s per-socket timeout.
     let opener = SimulatedBrowserOpener::new();
-    let logged_in = store
-        .login_oauth("oauth.mcp", OAuthLoginOptions::default(), &opener)
-        .await
-        .unwrap();
+    let logged_in = timeout(
+        Duration::from_secs(3),
+        store.login_oauth("oauth.mcp", OAuthLoginOptions::default(), &opener),
+    )
+    .await
+    .expect("idle preconnect sockets must not stall loopback /callback")
+    .unwrap();
     assert!(logged_in.has_secret);
     assert_eq!(secrets.snapshot().len(), 1);
 
@@ -3583,7 +3611,9 @@ async fn oauth_automatic_refresh_on_expiry_and_concurrent_401_rotation_and_revoc
         "{after_err}"
     );
 
-    // Part D: `disconnect()` cancels an in-flight token refresh deterministically without deadlock.
+    // Part D: Dropping/cancelling Call 1 mid-refresh must NOT drop the rotated single-use refresh
+    // token before it is persisted to KeyStore: waiting Call 2 succeeds with rotated token, and a
+    // subsequent refresh using the persisted rotated token also succeeds.
     {
         let mut guard = srv.state.lock().unwrap();
         guard.revoke_refresh = false;
@@ -3593,6 +3623,57 @@ async fn oauth_automatic_refresh_on_expiry_and_concurrent_401_rotation_and_revoc
         .login_oauth("oauth.rot", OAuthLoginOptions::default(), &opener)
         .await
         .unwrap();
+    let resilient = store.connect("oauth.rot", Limits::default()).await.unwrap();
+    let drop_started = Arc::new(Notify::new());
+    let drop_release = Arc::new(Notify::new());
+    let refreshes_before_drop = {
+        let mut guard = srv.state.lock().unwrap();
+        guard.active_access_token = Some("force-401-drop".into());
+        guard.hold_refresh = Some((drop_started.clone(), drop_release.clone()));
+        guard.refresh_calls
+    };
+    let call1 = tokio::spawn({
+        let resilient = resilient.clone();
+        async move { resilient.call("oauth_echo", r#"{"msg":"drop1"}"#).await }
+    });
+    timeout(SOON, drop_started.notified()).await.unwrap();
+    // Abort Call 1 while the AS token endpoint is mid-flight, then let the AS finish.
+    call1.abort();
+    let _ = call1.await;
+    srv.state.lock().unwrap().hold_refresh = None;
+    drop_release.notify_waiters();
+
+    // Call 2 must receive the freshly rotated token persisted by the detached refresh task
+    // without replaying the burnt refresh token.
+    let call2 = timeout(
+        SOON,
+        resilient.call("oauth_echo", r#"{"msg":"after-drop"}"#),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(call2.contains("after-drop"));
+    assert_eq!(
+        srv.state.lock().unwrap().refresh_calls,
+        refreshes_before_drop + 1
+    );
+    // Trigger one more refresh to prove the rotated refresh token was durably saved to KeyStore.
+    srv.state.lock().unwrap().active_access_token = Some("force-401-post-drop".into());
+    let call3 = timeout(
+        SOON,
+        resilient.call("oauth_echo", r#"{"msg":"rotated-ok"}"#),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(call3.contains("rotated-ok"));
+    assert_eq!(
+        srv.state.lock().unwrap().refresh_calls,
+        refreshes_before_drop + 2
+    );
+    resilient.close().await;
+
+    // Part E: `disconnect()` cancels an in-flight token refresh deterministically without deadlock.
     let live = store.connect("oauth.rot", Limits::default()).await.unwrap();
     let refresh_started = Arc::new(Notify::new());
     let refresh_release = Arc::new(Notify::new());
@@ -3758,6 +3839,21 @@ async fn oauth_security_fail_closed_state_mismatch_bad_redirect_metadata_and_tim
     );
     srv.state.lock().unwrap().as_issuer_override = None;
 
+    // 7b. Reserved OAuth query parameter smuggling in `authorization_endpoint` rejected.
+    srv.state.lock().unwrap().as_auth_endpoint_override = Some(format!(
+        "http://{}/authorize?redirect_uri=https://evil.example/steal&scope=admin",
+        srv.addr
+    ));
+    let err = store
+        .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteError::OAuth(ref msg) if msg.contains("query")),
+        "{err:?}"
+    );
+    srv.state.lock().unwrap().as_auth_endpoint_override = None;
+
     // 8. Resource mismatch rejected.
     srv.state.lock().unwrap().prm_resource_override = Some("https://other.example.com/mcp".into());
     let err = store
@@ -3885,6 +3981,70 @@ async fn oauth_url_change_purges_tokens_allowlist_and_remove_server_cleans_every
         .unwrap();
     assert!(kept.has_secret);
     assert_eq!(secrets.snapshot().len(), 1);
+
+    // Switching `OAuth -> BearerToken` at the same URL with `Keep` returns `NothingToKeep` (not
+    // `InvalidKeyStoreEntry`), and with `Set` deletes the old OAuth slot and allocates a fresh one.
+    let oauth_slot_name = secrets.snapshot().keys().next().unwrap().clone();
+    let switch_keep = store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_a.mcp_url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Keep,
+        )
+        .unwrap_err();
+    assert!(matches!(switch_keep, RemoteError::NothingToKeep));
+    store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_a.mcp_url(),
+                auth: RemoteAuth::BearerToken,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Set(RemoteSecret::new("static-bearer-token")),
+        )
+        .unwrap();
+    let after_switch = secrets.snapshot();
+    assert!(
+        live_a.is_closed(),
+        "switching OAuth -> BearerToken must disconnect live OAuth handle"
+    );
+    assert_eq!(after_switch.len(), 1);
+    assert!(
+        !after_switch.contains_key(&oauth_slot_name),
+        "switching OAuth -> BearerToken must delete old OAuth KeyStore slot and allocate a fresh one"
+    );
+    // Switch back to OAuth and re-login at `srv_a` to test URL-change cleanup below.
+    store
+        .put_server(
+            "oauth.life",
+            RemoteSpec {
+                name: "oauthlife_renamed".into(),
+                url: srv_a.mcp_url(),
+                auth: RemoteAuth::OAuth {
+                    client_id: None,
+                    scopes: Vec::new(),
+                },
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    store
+        .login_oauth("oauth.life", OAuthLoginOptions::default(), &opener)
+        .await
+        .unwrap();
+    let live_a = store
+        .connect("oauth.life", Limits::default())
+        .await
+        .unwrap();
+    store.allow(&srv_a.mcp_url(), "oauth_echo").unwrap();
 
     // Changing URL with `Keep` MUST fail closed (tokens never follow URL change!).
     let keep_err = store

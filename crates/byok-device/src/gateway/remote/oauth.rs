@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, timeout, timeout_at};
 use url::{Host, Url};
 use zeroize::Zeroizing;
@@ -47,13 +47,24 @@ const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_CONN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OAUTH_RESPONSE_BYTES: usize = 128 * 1024;
-const MAX_CALLBACK_REQUESTS: usize = 16;
+const MAX_CALLBACK_REQUESTS: usize = 32;
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 8;
 const MAX_CODE_BYTES: usize = 2048;
 const MAX_CLIENT_ID_BYTES: usize = 256;
 const MAX_CLIENT_NAME_BYTES: usize = 128;
 /// Proactive refresh skew before an access token's `expires_at` timestamp.
 const EXPIRY_SKEW_SECS: u64 = 30;
 const CALLBACK_PATH: &str = "/callback";
+const RESERVED_AUTH_QUERY_PARAMS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "code_challenge",
+    "code_challenge_method",
+    "state",
+    "resource",
+    "scope",
+];
 
 /// Authorization request handed to the product UI or browser launcher during
 /// [`RemoteMcpStore::login_oauth`].
@@ -194,7 +205,7 @@ impl OAuthRuntime {
     /// Returns a valid `Authorization: Bearer <token>` header along with the token string used,
     /// proactively refreshing if the cached token is expired or within skew.
     pub(super) async fn header_for_request(
-        &self,
+        self: &Arc<Self>,
     ) -> Result<((HeaderName, HeaderValue), Zeroizing<String>), RemoteError> {
         let (expired, access_token) = {
             let guard = lock(&self.cached);
@@ -217,9 +228,27 @@ impl OAuthRuntime {
         bearer_header(&access_token).ok()
     }
 
-    /// Serializes token refresh per server ID so concurrent callers receiving HTTP 401 or seeing
-    /// expiry never double-refresh and corrupt rotating refresh tokens.
+    /// Serializes token refresh per server ID inside a detached bounded task so cancelling or
+    /// timing out one caller mid-refresh never drops a rotated single-use refresh token before it
+    /// is persisted to `KeyStore`. Stale writes after `disconnect()` / `remove_server()` / URL
+    /// change are still blocked by `persist_refreshed_oauth`'s generation check.
     pub(super) async fn refresh_once(
+        self: &Arc<Self>,
+        observed_access_token: &str,
+    ) -> Result<((HeaderName, HeaderValue), Zeroizing<String>), RemoteError> {
+        let runtime = Arc::clone(self);
+        let observed = Zeroizing::new(observed_access_token.to_owned());
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = runtime.run_serialized_refresh(&observed).await;
+            let _ = tx.send(result);
+        });
+        rx.await.map_err(|_| {
+            RemoteError::Transport("OAuth refresh task terminated unexpectedly".into())
+        })?
+    }
+
+    async fn run_serialized_refresh(
         &self,
         observed_access_token: &str,
     ) -> Result<((HeaderName, HeaderValue), Zeroizing<String>), RemoteError> {
@@ -589,7 +618,7 @@ async fn discover_oauth(
     }
 
     let authorization_endpoint =
-        validate_oauth_endpoint(&as_meta.authorization_endpoint, allow_loopback_http, true)?;
+        validate_authorization_endpoint(&as_meta.authorization_endpoint, allow_loopback_http)?;
     let token_endpoint =
         validate_oauth_endpoint(&as_meta.token_endpoint, allow_loopback_http, false)?;
     let registration_endpoint = as_meta
@@ -744,7 +773,8 @@ async fn register_dynamic_client(
     validate_client_id(client_id)?;
     let client_secret = match parsed.get("client_secret") {
         None | Some(Value::Null) => None,
-        Some(Value::String(secret)) if !secret.is_empty() => {
+        Some(Value::String(secret)) if secret.is_empty() => None,
+        Some(Value::String(secret)) => {
             validate_client_secret(secret)?;
             Some(Zeroizing::new(secret.clone()))
         }
@@ -877,41 +907,60 @@ async fn await_authorization_code(
 ) -> Result<Zeroizing<String>, RemoteError> {
     let expected = expected_state.to_owned();
     let callback_future = async move {
-        for _ in 0..MAX_CALLBACK_REQUESTS {
-            let (stream, _) = listener.accept().await.map_err(|error| {
-                RemoteError::Transport(format!("OAuth loopback accept failed: {error}"))
-            })?;
-            let (tx, rx) = oneshot::channel::<Option<Result<Zeroizing<String>, RemoteError>>>();
-            let tx = Arc::new(Mutex::new(Some(tx)));
-            let expected_for_conn = expected.clone();
-            let service = service_fn(move |req: Request<Incoming>| {
-                let tx = tx.clone();
-                let expected = expected_for_conn.clone();
-                async move {
-                    let (status, body, outcome) = handle_callback_request(req, &expected);
-                    if let Some(sender) = lock(&tx).take() {
-                        let _ = sender.send(outcome);
-                    }
-                    let response = Response::builder()
-                        .status(status)
-                        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                        .body(Full::new(Bytes::from_static(body)))
-                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-                    Ok::<_, Infallible>(response)
+        let mut accepted = 0usize;
+        let mut conns: JoinSet<Option<CallbackOutcome>> = JoinSet::new();
+        loop {
+            if accepted >= MAX_CALLBACK_REQUESTS && conns.is_empty() {
+                return Err(RemoteError::OAuth(
+                    "OAuth loopback callback received too many unrelated requests".into(),
+                ));
+            }
+            tokio::select! {
+                accept_res = listener.accept(),
+                    if accepted < MAX_CALLBACK_REQUESTS
+                        && conns.len() < MAX_CONCURRENT_CALLBACK_CONNS =>
+                {
+                    let (stream, _) = accept_res.map_err(|error| {
+                        RemoteError::Transport(format!("OAuth loopback accept failed: {error}"))
+                    })?;
+                    accepted += 1;
+                    let expected_for_conn = expected.clone();
+                    conns.spawn(async move {
+                        let (tx, rx) = oneshot::channel::<Option<CallbackOutcome>>();
+                        let tx = Arc::new(Mutex::new(Some(tx)));
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let tx = tx.clone();
+                            let expected = expected_for_conn.clone();
+                            async move {
+                                let (status, body, outcome) =
+                                    handle_callback_request(req, &expected);
+                                if let Some(sender) = lock(&tx).take() {
+                                    let _ = sender.send(outcome);
+                                }
+                                let response = Response::builder()
+                                    .status(status)
+                                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                                    .body(Full::new(Bytes::from_static(body)))
+                                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                                Ok::<_, Infallible>(response)
+                            }
+                        });
+                        let conn = http1::Builder::new()
+                            .max_buf_size(16 * 1024)
+                            .keep_alive(false)
+                            .serve_connection(TokioIo::new(stream), service);
+                        let _ = timeout(CALLBACK_CONN_TIMEOUT, conn).await;
+                        rx.await.ok().flatten()
+                    });
                 }
-            });
-            let conn = http1::Builder::new()
-                .max_buf_size(16 * 1024)
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = timeout(CALLBACK_CONN_TIMEOUT, conn).await;
-            if let Ok(Some(result)) = rx.await {
-                return result;
+                Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                    if let Ok(Some(outcome)) = joined {
+                        conns.abort_all();
+                        return outcome;
+                    }
+                }
             }
         }
-        Err(RemoteError::OAuth(
-            "OAuth loopback callback received too many unrelated requests".into(),
-        ))
     };
 
     let opener_future = async move {
@@ -1200,6 +1249,24 @@ fn resource_matches_server(resource: &Url, server: &Url) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn validate_authorization_endpoint(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, RemoteError> {
+    let url = validate_oauth_endpoint(raw, allow_loopback_http, true)?;
+    for (key, _) in url.query_pairs() {
+        if RESERVED_AUTH_QUERY_PARAMS
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+        {
+            return Err(RemoteError::OAuth(
+                "authorization_endpoint must not contain reserved OAuth query parameters".into(),
+            ));
+        }
+    }
+    Ok(url)
+}
+
 fn validate_oauth_endpoint(
     raw: &str,
     allow_loopback_http: bool,
@@ -1235,15 +1302,71 @@ fn validate_oauth_endpoint(
             "OAuth endpoint URL must not use an unspecified IP".into(),
         ));
     }
-    let is_local = is_loopback_url(&url);
-    let scheme_ok =
-        url.scheme() == "https" || (url.scheme() == "http" && allow_loopback_http && is_local);
-    if !scheme_ok {
-        return Err(RemoteError::OAuth(
-            "OAuth endpoint URL must use https (or loopback http for loopback MCP servers)".into(),
-        ));
+    let is_local = is_loopback_or_localhost(&url);
+    if !allow_loopback_http {
+        if is_local || address.is_some_and(is_non_global_ip) {
+            return Err(RemoteError::OAuth(
+                "remote HTTPS MCP server cannot use loopback or private OAuth endpoints".into(),
+            ));
+        }
+        if url.scheme() != "https" {
+            return Err(RemoteError::OAuth(
+                "OAuth endpoint URL must use https".into(),
+            ));
+        }
+    } else {
+        let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && is_local);
+        if !scheme_ok {
+            return Err(RemoteError::OAuth(
+                "OAuth endpoint URL must use https (or loopback http for loopback MCP servers)"
+                    .into(),
+            ));
+        }
     }
     Ok(url)
+}
+
+fn is_loopback_or_localhost(url: &Url) -> bool {
+    if is_loopback_url(url) {
+        return true;
+    }
+    matches!(
+        url.host(),
+        Some(Host::Domain(name))
+            if name
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+                .ends_with(".localhost")
+    )
+}
+
+fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (b & 0b1100_0000) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1520,17 +1643,39 @@ mod tests {
     }
 
     #[test]
-    fn https_server_refuses_loopback_http_oauth_endpoint_downgrade() {
+    fn https_server_refuses_loopback_private_ssrf_and_reserved_auth_query_smuggling() {
         assert!(validate_oauth_endpoint("http://127.0.0.1:8080/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://127.0.0.1:8443/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://[::1]:8443/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://localhost/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://sub.localhost/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://169.254.169.254/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://10.0.0.1/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://[fc00::1]/token", false, false).is_err());
+        assert!(
+            validate_oauth_endpoint("https://[::ffff:169.254.169.254]/token", false, false)
+                .is_err()
+        );
         assert!(validate_oauth_endpoint("http://127.0.0.1:8080/token", true, false).is_ok());
         assert!(
-            validate_oauth_endpoint(
+            validate_authorization_endpoint(
                 "https://auth.example.com/authorize?prompt=consent",
-                false,
-                true
+                false
             )
             .is_ok()
         );
+        for smuggled in [
+            "https://auth.example.com/authorize?redirect_uri=https://evil.example/cb",
+            "https://auth.example.com/authorize?code_challenge_method=plain",
+            "https://auth.example.com/authorize?scope=admin",
+            "https://auth.example.com/authorize?state=fixed",
+            "https://auth.example.com/authorize?CLIENT_ID=evil",
+        ] {
+            assert!(
+                validate_authorization_endpoint(smuggled, false).is_err(),
+                "must reject smuggled authorization_endpoint `{smuggled}`"
+            );
+        }
         assert!(
             validate_oauth_endpoint("https://auth.example.com/token?foo=bar", false, false)
                 .is_err()

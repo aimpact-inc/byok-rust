@@ -324,6 +324,10 @@ impl RemoteMcpStore {
         let mut delete_old_slot: Option<SecretSlot> = None;
         let mut has_secret = false;
 
+        let previous_was_oauth = previous
+            .as_ref()
+            .is_some_and(|entry| matches!(entry.auth, RemoteAuth::OAuth { .. }));
+
         match (&validated.auth, secret) {
             (RemoteAuth::None, RemoteSecretChange::Set(_)) => {
                 return Err(RemoteError::UnexpectedSecret);
@@ -337,7 +341,9 @@ impl RemoteMcpStore {
             ) => {
                 validate_secret(&validated.auth, &secret)?;
                 let encoded = SecretEntry::encode(&validated.url, &secret)?;
-                let mut slot = if same_url {
+                // Never reuse an OAuth SecretSlot for a static secret so a crash between index and
+                // KeyStore writes cannot leave an OAuthSecretEntry under BearerToken/ApiKey.
+                let mut slot = if same_url && !previous_was_oauth {
                     match old_slot.take() {
                         Some(slot) => slot,
                         None => SecretSlot::new()?,
@@ -353,7 +359,7 @@ impl RemoteMcpStore {
                 has_secret = true;
             }
             (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, RemoteSecretChange::Keep) => {
-                if !same_url {
+                if !same_url || previous_was_oauth {
                     return Err(RemoteError::NothingToKeep);
                 }
                 let Some(slot) = old_slot.take() else {
