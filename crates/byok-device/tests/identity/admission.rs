@@ -541,7 +541,8 @@ async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_befor
     let projected = &work.launch.skills[0];
     assert_eq!(projected.id, "review");
     assert_eq!(projected.name, "Code Review");
-    assert!(projected.dir.starts_with(&desk.place.scratch));
+    let scratch = byok_platform::directory::Directory::full_path(&desk.place.scratch).unwrap();
+    assert!(projected.dir.starts_with(scratch));
     let staged_md = fs::read_to_string(projected.dir.join("SKILL.md")).unwrap();
     assert!(!staged_md.contains("allowed-tools"), "{staged_md}");
     assert!(staged_md.contains("Check edge cases."), "{staged_md}");

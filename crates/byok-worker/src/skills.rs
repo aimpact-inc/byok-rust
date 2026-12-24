@@ -472,7 +472,7 @@ mod tests {
 
         // 2. Claude Code --plugin-dir bundle inside scratch.
         let plugin_dir = stage_claude(&launch).unwrap().unwrap();
-        assert!(plugin_dir.starts_with(&launch.scratch));
+        assert!(plugin_dir.starts_with(Directory::full_path(&launch.scratch).unwrap()));
         assert!(plugin_dir.join(".claude-plugin/plugin.json").is_file());
         assert!(plugin_dir.join("skills/0-review/SKILL.md").is_file());
         assert_eq!(
