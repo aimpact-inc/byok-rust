@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const STAGE: &str = "SCRIPTED_STAGE";
+/// Makes `byok-worker-scripted` serve the unpinned pi driver for fake-pi tests.
+pub const FAKE_PI: &str = "SCRIPTED_PI";
 /// Makes the worker break the protocol, see `scripted`.
 pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.

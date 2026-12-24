@@ -1,0 +1,31 @@
+{
+  "archives": {
+    "pi-runtime-0.1.0-aarch64-apple-darwin.zip": {
+      "dependencyCount": 168,
+      "executableSha256": "d7a7aae28d0f32d30ecc3a61514a23df172d9c25351146de0ad7c947409ea553",
+      "sha256": "bae758a2aeb9d24cd48d92ca2b7fbba24ccbdc30e7908e69ee492ac707e176ae",
+      "target": "aarch64-apple-darwin"
+    },
+    "pi-runtime-0.1.0-x86_64-apple-darwin.zip": {
+      "dependencyCount": 168,
+      "executableSha256": "cbd878cbf79e60dc6ce258b9a11dc58d602496429a528d1a13db9d575994df5b",
+      "sha256": "648a055e281154e2b3ef0a6d8716c264a8cc20eeb8dcc5da0f1e7343463133de",
+      "target": "x86_64-apple-darwin"
+    },
+    "pi-runtime-0.1.0-x86_64-pc-windows-msvc.zip": {
+      "dependencyCount": 166,
+      "executableSha256": "273b98bf57826c868e25120de3c11a160f5f04b59a06fe24b0aea017993dd42a",
+      "sha256": "d2293cf0fc71b118b050d71e6be16e5bf680aadb234d39d6164ca3d8a070aa84",
+      "target": "x86_64-pc-windows-msvc"
+    },
+    "pi-runtime-0.1.0-x86_64-unknown-linux-gnu.zip": {
+      "dependencyCount": 165,
+      "executableSha256": "bb0a9954a90505d539c97395efef92bba71e33103b132d6d143157be73452e4f",
+      "sha256": "66581654516103427450bc7721bec699b1523f6626d8e0b43f087f7bdec49482",
+      "target": "x86_64-unknown-linux-gnu"
+    }
+  },
+  "commit": "54b1cadfea697639cbfaaa1f5dd9b2c332e73136",
+  "contractVersion": 1,
+  "version": "0.1.0"
+}
