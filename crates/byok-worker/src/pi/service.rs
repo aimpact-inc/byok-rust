@@ -110,7 +110,7 @@ fn asks(provider: &Provider, retention: CacheRetention) -> bool {
 }
 
 /// What pi has to be told about the service.
-pub(super) fn config(provider: &Provider) -> Result<Value, OpenError> {
+pub(super) fn config(provider: &Provider, has_key: bool) -> Result<Value, OpenError> {
     let refused = |option: &str| Err(OpenError::Unsupported(option.into()));
     if let Some(vendor) = &provider.vendor {
         let known = VENDORS.iter().find(|(name, _)| name == vendor);
@@ -125,6 +125,7 @@ pub(super) fn config(provider: &Provider) -> Result<Value, OpenError> {
     let url = Url::parse(&provider.base_url);
     let url =
         url.map_err(|error| OpenError::Failed(format!("the address of the model: {error}")))?;
+    let loopback = is_loopback(&url);
     Ok(json!({
         // pi knows no vendor of this name.
         "provider": provider.vendor.as_deref().unwrap_or("custom"),
@@ -138,11 +139,11 @@ pub(super) fn config(provider: &Provider) -> Result<Value, OpenError> {
             CacheRetention::Long => "long",
             CacheRetention::Off => "none",
         },
-        // pi takes no HTTP without it, and with it only on this machine.
-        "local": url.scheme() == "http",
+        // pi takes plain HTTP or an anonymous loopback HTTPS endpoint only when marked local.
+        "local": url.scheme() == "http" || (!has_key && loopback),
         // The proxy that the environment of the agent names for this address, if any. A proxy cannot
         // reach this machine.
-        "useSystemProxy": url.scheme() == "https" && !is_loopback(&url),
+        "useSystemProxy": url.scheme() == "https" && !loopback,
     }))
 }
 
@@ -205,42 +206,45 @@ mod tests {
             (GoogleGenerativeAi, Some("google"), "m", &[]),
         ] {
             let mut provider = provider(protocol, vendor, model);
-            assert!(config(&provider).is_ok());
+            assert!(config(&provider, true).is_ok());
             for retention in [Short, Long] {
                 provider.cache_retention = Some(retention);
-                let refused = config(&provider).err();
+                let refused = config(&provider, true).err();
                 let expected = (!honored.contains(&retention))
                     .then(|| OpenError::Unsupported("cache_retention".into()));
                 assert_eq!(refused, expected, "{provider:?}");
             }
             provider.cache_retention = Some(Off);
-            assert_eq!(config(&provider).unwrap()["cacheRetention"], "none");
+            assert_eq!(config(&provider, true).unwrap()["cacheRetention"], "none");
         }
         for (protocol, vendor) in [
             (OpenAiChat, "custom"),
             (OpenAiChat, "magpie"),
             (AnthropicMessages, "openrouter"),
         ] {
-            let refused = config(&provider(protocol, Some(vendor), "m")).unwrap_err();
+            let refused = config(&provider(protocol, Some(vendor), "m"), true).unwrap_err();
             assert_eq!(refused, OpenError::Unsupported("vendor".into()), "{vendor}");
         }
     }
 
     #[test]
     fn a_proxy_gets_nothing_that_is_for_this_machine() {
-        for (address, proxied) in [
-            ("https://model.example/v1", true),
-            ("https://10.0.0.1/v1", true),
-            ("https://localhost:8443/v1", false),
-            ("https://127.0.0.2/v1", false),
-            ("https://[::1]/v1", false),
-            ("https://[::ffff:127.0.0.1]/v1", false),
-            ("http://127.0.0.1:1/v1", false),
+        for (address, has_key, proxied, local) in [
+            ("https://model.example/v1", true, true, false),
+            ("https://model.example/v1", false, true, false),
+            ("https://10.0.0.1/v1", true, true, false),
+            ("https://localhost:8443/v1", true, false, false),
+            ("https://localhost:8443/v1", false, false, true),
+            ("https://127.0.0.2/v1", false, false, true),
+            ("https://[::1]/v1", false, false, true),
+            ("https://[::ffff:127.0.0.1]/v1", true, false, false),
+            ("http://127.0.0.1:1/v1", true, false, true),
         ] {
             let mut provider = provider(OpenAiChat, None, "m");
             provider.base_url = address.into();
-            let config = config(&provider).unwrap();
-            assert_eq!(config["useSystemProxy"], proxied, "{address}");
+            let config = config(&provider, has_key).unwrap();
+            assert_eq!(config["useSystemProxy"], proxied, "{address} key={has_key}");
+            assert_eq!(config["local"], local, "{address} key={has_key}");
             assert_eq!(config["baseUrl"], address);
         }
     }
