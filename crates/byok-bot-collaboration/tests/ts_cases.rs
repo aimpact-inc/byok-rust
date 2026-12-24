@@ -1318,7 +1318,11 @@ fn policy(case: &Value) -> (String, String) {
         None => "window_ms is out of range".into(),
     };
     let ts = match case["error"].as_str() {
-        None => format!("{:?}", coalesce(&case["result"]).unwrap()),
+        // Written out, because `Coalesce` cannot hold a value beyond the limits.
+        None => format!(
+            "Coalesce {{ window_ms: {}, max_messages: {}, max_bytes: {} }}",
+            case["result"]["windowMs"], case["result"]["maxItems"], case["result"]["maxBytes"]
+        ),
         Some(error) => {
             let names = [
                 ("windowMs", "window_ms"),
