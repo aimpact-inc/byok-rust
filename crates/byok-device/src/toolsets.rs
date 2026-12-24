@@ -6,19 +6,27 @@
 
 use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
 use crate::executions::SendMessage;
-use crate::gateway::{Grant, GrantHolder, Listed, Permission, SubmitResult, Tools};
+use crate::gateway::{
+    Grant, GrantHolder, Limits, Listed, Permission, StdioServer, StdioSpec, SubmitResult, Tools,
+    stdio_validate_name,
+};
+use crate::home::Homes;
 use crate::http::{Ask, HttpError, Request};
 use crate::memory::AgentMemory;
+use crate::restart::Restart;
 use crate::runtimes::Refusal;
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
-use byok_runtime::ToolCall;
+use byok_platform::process_tree::ProcessTrees;
+use byok_runtime::{ToolCall, ToolGate, Verdict};
 use byok_wire::proof;
 use byok_wire::v9::common::{AgentRef, ConfiguredToolsets, ToolsetId};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -49,6 +57,37 @@ pub struct Toolset {
     pub path: String,
 }
 
+/// A local stdio MCP server configured on this device for tasks that request its toolset id.
+#[derive(Clone)]
+pub struct StdioToolset {
+    /// What an offer asks for in `requiredToolsets`.
+    pub id: ToolsetId,
+    /// MCP server name exposed to the agent (`mcp__<server>__<tool>`).
+    pub server: String,
+    /// Absolute path to the executable.
+    pub program: PathBuf,
+    /// Arguments passed to the executable.
+    pub args: Vec<OsString>,
+    /// Complete explicit environment passed to the child process. Undeclared environment variables
+    /// from the device or agent are never passed.
+    pub env: BTreeMap<OsString, OsString>,
+    /// Working directory for the child process. When `None`, the execution's workspace is used.
+    pub cwd: Option<PathBuf>,
+    /// Optional [`ToolGate`] enforced by the gateway before executing any tool on this server.
+    pub gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl fmt::Debug for StdioToolset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdioToolset")
+            .field("id", &self.id)
+            .field("server", &self.server)
+            .field("program", &self.program)
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BadToolset {
     #[error("there are two toolsets with the id {0}, or too many")]
@@ -60,25 +99,47 @@ pub enum BadToolset {
     Audience(String),
     #[error("{0} is not a path from the root, without a query")]
     Path(String),
+    #[error("{0} is not an absolute path")]
+    Absolute(String),
+}
+
+#[derive(Clone, Debug)]
+enum Entry {
+    Host(Arc<Toolset>),
+    Stdio(Arc<StdioToolset>),
 }
 
 /// The toolsets of this device.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Toolsets {
-    assertions: Assertions,
-    all: BTreeMap<String, Arc<Toolset>>,
+    assertions: Option<Assertions>,
+    processes: Option<(Arc<ProcessTrees>, Restart)>,
+    all: BTreeMap<String, Entry>,
+    servers: HashSet<String>,
     ids: ConfiguredToolsets,
+}
+
+impl fmt::Debug for Toolsets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Toolsets")
+            .field("ids", &self.ids)
+            .finish_non_exhaustive()
+    }
 }
 
 fn server_name(name: &str) -> String {
     name.replace('-', "_").to_ascii_lowercase()
 }
 
+fn reserved_servers() -> HashSet<String> {
+    let own = [SubmitResult::NAME, SendMessage::NAME, AgentMemory::RECALL];
+    let own = own.map(|name| name.split("__").nth(1));
+    own.into_iter().flatten().map(server_name).collect()
+}
+
 impl Toolsets {
     pub fn new(assertions: Assertions, toolsets: Vec<Toolset>) -> Result<Self, BadToolset> {
-        let own = [SubmitResult::NAME, SendMessage::NAME, AgentMemory::RECALL];
-        let own = own.map(|name| name.split("__").nth(1));
-        let mut servers: HashSet<_> = own.into_iter().flatten().map(server_name).collect();
+        let mut servers = reserved_servers();
         let ids: Vec<_> = toolsets.iter().map(|toolset| toolset.id.clone()).collect();
         let mut all = BTreeMap::new();
         for toolset in toolsets {
@@ -92,16 +153,77 @@ impl Toolsets {
             if !toolset.path.starts_with('/') || toolset.path.contains(['?', '#']) {
                 return Err(BadToolset::Path(toolset.path));
             }
-            if all.insert(id.clone(), Arc::new(toolset)).is_some() {
+            if all
+                .insert(id.clone(), Entry::Host(Arc::new(toolset)))
+                .is_some()
+            {
                 return Err(BadToolset::Id(id));
             }
         }
         let last = all.keys().next_back().cloned().unwrap_or_default();
         Ok(Self {
-            assertions,
+            assertions: Some(assertions),
+            processes: None,
             all,
+            servers,
             ids: ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?,
         })
+    }
+
+    /// Creates a toolset registry containing only local stdio MCP servers supervised under
+    /// `homes`'s process-tree registry.
+    pub fn stdio(homes: &Homes, toolsets: Vec<StdioToolset>) -> Result<Self, BadToolset> {
+        let empty = Self {
+            assertions: None,
+            processes: None,
+            all: BTreeMap::new(),
+            servers: reserved_servers(),
+            ids: ConfiguredToolsets::new(Vec::new()).map_err(|_| BadToolset::Id(String::new()))?,
+        };
+        empty.with_stdio(homes, toolsets)
+    }
+
+    /// Adds local stdio MCP servers supervised under `homes`'s process-tree registry to this
+    /// toolset registry, enforcing unique toolset IDs and non-colliding server names across all
+    /// configured toolsets.
+    pub fn with_stdio(
+        mut self,
+        homes: &Homes,
+        toolsets: Vec<StdioToolset>,
+    ) -> Result<Self, BadToolset> {
+        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
+        for toolset in toolsets {
+            let id = toolset.id.as_str().to_owned();
+            if stdio_validate_name(&toolset.server).is_err()
+                || !self.servers.insert(server_name(&toolset.server))
+            {
+                return Err(BadToolset::Server(toolset.server));
+            }
+            if !toolset.program.is_absolute() {
+                return Err(BadToolset::Absolute(toolset.program.display().to_string()));
+            }
+            if let Some(cwd) = &toolset.cwd
+                && !cwd.is_absolute()
+            {
+                return Err(BadToolset::Absolute(cwd.display().to_string()));
+            }
+            ids.push(toolset.id.clone());
+            if self
+                .all
+                .insert(id.clone(), Entry::Stdio(Arc::new(toolset)))
+                .is_some()
+            {
+                return Err(BadToolset::Id(id));
+            }
+        }
+        let last = self.all.keys().next_back().cloned().unwrap_or_default();
+        self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
+        self.processes = Some((homes.trees(), homes.restart().clone()));
+        Ok(self)
+    }
+
+    pub(crate) fn has_host_toolsets(&self) -> bool {
+        self.assertions.is_some()
     }
 
     /// For [`Introduction::configured_toolsets`](crate::connection::Introduction).
@@ -109,42 +231,113 @@ impl Toolsets {
         &self.ids
     }
 
+    /// Checks that every requested toolset id is configured on this device before probing runtimes
+    /// or spawning local stdio MCP servers.
+    pub(crate) fn check(&self, ids: &[ToolsetId]) -> Result<(), Refusal> {
+        for id in ids {
+            if !self.all.contains_key(id.as_str()) {
+                return Err(not_here(id.as_str()));
+            }
+        }
+        Ok(())
+    }
+
     /// The tools that an offer asks for. Without one of them the task would do something else than
     /// the Host meant, and another device may have it.
-    pub(crate) fn of_task(
+    pub(crate) async fn of_task(
         &self,
         ids: &[ToolsetId],
         task: &AttemptId,
         agent: &AgentRef,
+        cwd: &Path,
     ) -> Result<TaskTools, Refusal> {
-        let agent = proof::AgentRef {
-            agent_id: agent.agent_id.as_str().to_owned(),
-            profile_revision: agent.profile_revision.as_str().to_owned(),
-        };
-        let assertions = self.assertions.for_task(task, agent);
-        let assertions = assertions.map_err(|error| Refusal {
-            reason: error.to_string(),
-            code: None,
-            cause: None,
-            retryable: true,
-        })?;
-        let (holder, grant) = Grant::new();
         // The order of the offer says nothing, and a session must begin and go on with the same one.
         let ids: BTreeSet<_> = ids.iter().map(ToolsetId::as_str).collect();
-        let tools = ids.into_iter().map(|id| {
-            let toolset = self.all.get(id).ok_or_else(|| not_here(id))?;
-            Ok(Arc::new(HostTools {
-                toolset: toolset.clone(),
-                assertions: assertions.toolset(toolset.id.clone()),
-                device: self.assertions.clone(),
-                grant: grant.clone(),
-            }))
-        });
+        let mut requested_host = Vec::new();
+        let mut requested_stdio = Vec::new();
+        for id in ids {
+            match self.all.get(id).ok_or_else(|| not_here(id))? {
+                Entry::Host(toolset) => requested_host.push(toolset.clone()),
+                Entry::Stdio(toolset) => requested_stdio.push(toolset.clone()),
+            }
+        }
+        let assertions = if requested_host.is_empty() {
+            None
+        } else {
+            let Some(device) = &self.assertions else {
+                unreachable!("host toolsets always have assertions")
+            };
+            let agent = proof::AgentRef {
+                agent_id: agent.agent_id.as_str().to_owned(),
+                profile_revision: agent.profile_revision.as_str().to_owned(),
+            };
+            let task_assertions = device.for_task(task, agent).map_err(|error| Refusal {
+                reason: error.to_string(),
+                code: None,
+                cause: None,
+                retryable: true,
+            })?;
+            Some((device.clone(), task_assertions))
+        };
+        let (holder, grant) = Grant::new();
+        let host_tools: Vec<_> = match &assertions {
+            Some((device, task_assertions)) => requested_host
+                .into_iter()
+                .map(|toolset| {
+                    Arc::new(HostTools {
+                        assertions: task_assertions.toolset(toolset.id.clone()),
+                        toolset,
+                        device: device.clone(),
+                        grant: grant.clone(),
+                    })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mut stdio_tools: Vec<Arc<StdioTaskTools>> = Vec::with_capacity(requested_stdio.len());
+        if !requested_stdio.is_empty() {
+            let Some((trees, restart)) = &self.processes else {
+                unreachable!("stdio toolsets always carry the device process-tree registry")
+            };
+            for toolset in requested_stdio {
+                let spec = StdioSpec {
+                    name: toolset.server.clone(),
+                    program: toolset.program.clone(),
+                    args: toolset.args.clone(),
+                    env: toolset.env.clone(),
+                    cwd: toolset.cwd.clone().unwrap_or_else(|| cwd.to_path_buf()),
+                };
+                match StdioServer::start_in(trees.clone(), restart.clone(), spec, Limits::default())
+                    .await
+                {
+                    Ok(server) => stdio_tools.push(Arc::new(StdioTaskTools {
+                        id: toolset.id.clone(),
+                        server,
+                        grant: grant.clone(),
+                        gate: toolset.gate.clone(),
+                    })),
+                    Err(error) => {
+                        for started in stdio_tools {
+                            started.close().await;
+                        }
+                        return Err(Refusal {
+                            reason: error.message,
+                            code: None,
+                            cause: None,
+                            retryable: error.retryable,
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(TaskTools {
-            tools: tools.collect::<Result<_, Refusal>>()?,
+            tools: host_tools,
+            stdio: stdio_tools,
             right: TaskRight {
                 _grant: holder,
-                _assertions: assertions,
+                _assertions: assertions.map(|(_, task_assertions)| task_assertions),
             },
         })
     }
@@ -164,14 +357,78 @@ pub(crate) fn not_here(id: &str) -> Refusal {
 #[derive(Debug)]
 pub struct TaskTools {
     pub tools: Vec<Arc<HostTools>>,
+    pub stdio: Vec<Arc<StdioTaskTools>>,
     pub right: TaskRight,
+}
+
+impl TaskTools {
+    /// Terminates any local stdio MCP servers opened for this task and waits until every process in
+    /// their trees is proven ended.
+    pub async fn close(&self) {
+        for server in &self.stdio {
+            server.close().await;
+        }
+    }
 }
 
 /// Dropping it ends the calls that run, and lets no other one start.
 #[derive(Debug)]
 pub struct TaskRight {
     _grant: GrantHolder,
-    _assertions: TaskAssertions,
+    _assertions: Option<TaskAssertions>,
+}
+
+/// One local stdio MCP server bound to one task.
+pub struct StdioTaskTools {
+    id: ToolsetId,
+    server: Arc<StdioServer>,
+    grant: Grant,
+    gate: Option<Arc<dyn ToolGate>>,
+}
+
+impl fmt::Debug for StdioTaskTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdioTaskTools")
+            .field("id", &self.id)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StdioTaskTools {
+    /// Terminates this stdio MCP server process tree and waits until it is proven ended.
+    pub async fn close(&self) {
+        self.server.close().await;
+    }
+}
+
+#[async_trait]
+impl Tools for StdioTaskTools {
+    fn listed(&self) -> Listed {
+        self.server.listed()
+    }
+
+    async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
+        self.server.call(tool, arguments).await
+    }
+
+    async fn close(&self) {
+        self.server.close().await;
+    }
+}
+
+#[async_trait]
+impl Permission for StdioTaskTools {
+    async fn ask(&self, call: &ToolCall) -> Result<Grant, String> {
+        if let Some(gate) = &self.gate {
+            match gate.authorize(call).await {
+                Verdict::Allow => Ok(self.grant.clone()),
+                Verdict::Deny { reason } => Err(reason),
+            }
+        } else {
+            Ok(self.grant.clone())
+        }
+    }
 }
 
 /// One toolset, for one task.

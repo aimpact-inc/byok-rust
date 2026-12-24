@@ -335,6 +335,8 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 `Serving::close` 等所有调用都停下才返回，之后才能释放 workspace。默认上限是请求 4 MiB、答案 1 MiB、一个会话同时 64 次调用、每次 120 秒，等用户点头的时间也算在内。
 
+本机 stdio MCP server 也由网关启动和托管（`gateway::StdioServer`、`gateway::StdioSpec`、`gateway::GatePermission` 与 `toolsets::StdioToolset`）：通过设备共用的 `ProcessTrees` 以 `env_clear()` 启动，只传入显式声明的环境变量，不继承设备或 agent 的环境；工具列表在 `initialize` 与 `tools/list` 后按名字排序并计入会话摘要（I12）；调用先经过 `ToolGate` / `Permission` 拒绝则不执行；任务结束时由 `Serving::close` 确认整棵进程树退出后再释放 workspace，设备被强杀时在 Windows 上随 Job 退出、在 Unix 上于重启 `DeviceRoot::recover` 清理孤儿树。
+
 runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 
 ### 任务的结果文档
