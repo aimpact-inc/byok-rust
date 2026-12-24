@@ -50,26 +50,31 @@ function issuePaths(issues: any[], base: PropertyKey[], skip = 1): string[] {
 // ---------------------------------------------------------------------------
 
 /** One output row for each golden line, `unchanged` when the codec writes the golden bytes. */
-function record(name: string, lines: [text: string, output: string][]): void {
-  const rows = lines.map(([text, output], index) => {
-    if (!isDeepStrictEqual(JSON.parse(output), JSON.parse(text))) throw new Error(`${name} ${index + 1} changed its values`);
-    return `{"line":${index + 1},"output":${output === text ? '"unchanged"' : output}}`;
+function record(name: string, lines: [line: number, text: string, output: string][]): void {
+  const rows = lines.map(([line, text, output]) => {
+    if (!isDeepStrictEqual(JSON.parse(output), JSON.parse(text))) throw new Error(`${name} ${line} changed its values`);
+    return `{"line":${line},"output":${output === text ? '"unchanged"' : output}}`;
   });
   writeFileSync(here(name), `${rows.join('\n')}\n`);
-  const unchanged = lines.filter(([text, output]) => text === output).length;
+  const unchanged = lines.filter(([, text, output]) => text === output).length;
   console.log(`${name}: ${lines.length} golden lines, ${unchanged} unchanged, ${lines.length - unchanged} in another key order`);
 }
 
-record('v9.outputs.ndjson', goldenLines('v9.envelopes.ndjson').map((line, index) => {
-  const text = JSON.stringify(JSON.parse(line).payload);
+const envelopeRows: [number, string, string][] = [];
+for (const [index, line] of goldenLines('v9.envelopes.ndjson').entries()) {
+  const parsed = JSON.parse(line);
+  // Lines with a version 1 sealed content stay in v9.envelopes.ndjson as release evidence and are refused on sealed.v.
+  if (parsed.payload?.sealed?.v === 1) continue;
+  const text = JSON.stringify(parsed.payload);
   if (!line.endsWith(`"payload":${text}}`)) throw new Error(`golden line ${index + 1} is not JSON.stringify text`);
-  return [text, JSON.stringify(decodeEnvelope(line).payload)];
-}));
-record('v9.http-outputs.ndjson', goldenLines('v9.http.ndjson').map((line) => {
+  envelopeRows.push([index + 1, text, JSON.stringify(decodeEnvelope(line).payload)]);
+}
+record('v9.outputs.ndjson', envelopeRows);
+record('v9.http-outputs.ndjson', goldenLines('v9.http.ndjson').map((line, index) => {
   const { surface, body } = JSON.parse(line);
   const outcome = decode(surface, body);
   if (!('output' in outcome)) throw new Error(`golden ${surface} is refused at ${outcome.paths}`);
-  return [body, outcome.output];
+  return [index + 1, body, outcome.output];
 }));
 
 // ---------------------------------------------------------------------------
@@ -82,7 +87,7 @@ const blob = { blobId: 'b', contentHash: hash, size: 1, contentType: 'text/plain
 const agentRef = { agentId: 'agent-1', profileRevision: 'r7' };
 const executor = { id: 'codex' };
 const sealed = (category: string) => ({
-  v: 1,
+  v: 2,
   suite: 'byok-sealed-v1.hkdf-sha256.aes-256-gcm',
   category,
   scope: { id: 'scope-1', epoch: 3, keyId: 'k'.repeat(22) },
@@ -92,6 +97,7 @@ const sealed = (category: string) => ({
   nonce: 'A'.repeat(16),
   paddedLength: 256,
   contentMac: `hmac-sha256:${'b'.repeat(64)}`,
+  sig: 'A'.repeat(86),
   ciphertext: 'A'.repeat(363),
 });
 const { ciphertext: _, ...sealedBlob } = {
@@ -146,6 +152,90 @@ const harness = {
 const unavailable = { id: 'codex', cause: 'not_installed', retryable: true };
 const digest = 'A'.repeat(43);
 const ingress = { activityMaxEvents: 50, activityMaxBytes: 65536 };
+const hex64 = 'a'.repeat(64);
+const commit40 = 'b'.repeat(40);
+const packageRuntime = {
+  packageName: '@acme/pi', packageVersion: '0.87.1', tarballIntegrity: 'sha512-abc+/123==',
+  provenanceDigest: hex64, closureDigest: hex64, upstreamCommit: commit40,
+  envelopeFormat: 'v3', requestFormat: 'openai-completions', compilerVersion: 3,
+};
+const programRuntime = { name: 'pi-runtime', version: '0.1.0', commit: commit40 };
+const preparationReceiptPackage = {
+  reference: 'prep-1',
+  state: 'prepared',
+  binding: {
+    terminalProjection: { mode: 'result-document', contract: 'report.v1', schema },
+    agentMemory: 'none',
+    scopeId: 'scope-1',
+    deviceId: 'device-1',
+    agentRef: 'agent-1',
+    profileId: 'profile-1',
+    profileRevision: 'r7',
+    source: { revision: 'r1', digest: 'd1' },
+    target: { endpoint: 'https://provider.example/v1', modelId: 'm' },
+    policyRevision: 'limits-1',
+    runtime: packageRuntime,
+    requestDigest: 'req-digest-1',
+    accountingPolicyRef: {
+      revision: 'acct-1',
+      ruledRuntime: '@acme/pi@0.87.1',
+      ruledTarget: { endpoint: 'https://provider.example/v1', modelId: 'm' },
+      ruledResidualKeys: ['stream'],
+    },
+  },
+  artifact: {
+    requestDigest: 'art-req-1',
+    envelopeDigest: 'env-1',
+    toolManifestDigest: 'tm-1',
+    requestBytes: 1200,
+    projectionBytes: 1180,
+    projection: { version: 3, kind: 'content_complete', digest: hex64 },
+    residual: [{ key: 'stream', valueClass: 'boolean' }],
+    observationDigest: 'obs-1',
+    toolBindingDigest: 'tb-1',
+    toolNames: ['search'],
+  },
+  counter: {
+    method: 'provider.tokenizer',
+    methodVersion: '1',
+    authority: 'test_fixture',
+    value: 42,
+    coverage: { covered: true, reason: 'ok' },
+    providerEvidence: {
+      projectionDigest: hex64,
+      endpoint: 'https://provider.example/v1',
+      modelId: 'm',
+      asserted: { httpStatus: 200, usageFields: { input_tokens: 42 }, responseDigest: 'resp-1' },
+    },
+    target: { endpoint: 'https://provider.example/v1', modelId: 'm' },
+    calledAt: '2026-01-01T00:00:01.000Z',
+    completedAt: '2026-01-01T00:00:02.000+08:00',
+  },
+  ready: false,
+  readinessReasons: ['counter_authority_not_production'],
+  detail: 'fixture',
+  artifactExpiresAt: '2026-01-01T00:10:00.000Z',
+};
+const preparationReceiptProgram = {
+  reference: 'prep-2',
+  state: 'prepared',
+  binding: {
+    agentMemory: 'read',
+    scopeId: 'scope-1',
+    deviceId: 'device-1',
+    agentRef: 'agent-1',
+    profileId: 'profile-1',
+    profileRevision: 'r7',
+    source: { revision: 'r1', digest: 'd1' },
+    target: { endpoint: 'https://provider.example/v1', modelId: 'm' },
+    policyRevision: 'limits-1',
+    runtime: programRuntime,
+    requestDigest: 'req-digest-2',
+  },
+  ready: true,
+  readinessReasons: [],
+  artifactExpiresAt: '2026-01-01T00:10:00Z',
+};
 
 const bases: Record<string, [type: string, payload: any]> = {
   offer: ['task.offer', {
@@ -306,6 +396,26 @@ const bases: Record<string, [type: string, payload: any]> = {
   'blob-request': ['CreateBlobRequest', { size: 5, contentType: 'text/plain', contentHash: hash }],
   'blob-response': ['CreateBlobResponse', { blobId: 'b', uploadUrl: '/byok/blobs/b/content?sig=s' }],
   'blob-url': ['BlobDownloadUrlResponse', { downloadUrl: '/byok/blobs/b/content?sig=s' }],
+  'preparation-completion': ['InputPreparationCompletionRequest', {
+    outcome: 'prepared', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1', receipt: preparationReceiptPackage,
+  }],
+  'preparation-completion.program': ['InputPreparationCompletionRequest', {
+    outcome: 'prepared', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1', receipt: preparationReceiptProgram,
+  }],
+  'preparation-completion.rejected': ['InputPreparationCompletionRequest', {
+    outcome: 'rejected', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1', reason: 'scope_denied',
+  }],
+  'preparation-readback.pending': ['InputPreparationReadback', {
+    tenantId: 'tenant-1', deviceId: 'device-1', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1', status: 'pending',
+  }],
+  'preparation-readback.prepared': ['InputPreparationReadback', {
+    tenantId: 'tenant-1', deviceId: 'device-1', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1',
+    status: 'prepared', receipt: preparationReceiptProgram, completedAt: '2026-01-01T00:00:03.000Z',
+  }],
+  'preparation-readback.rejected': ['InputPreparationReadback', {
+    tenantId: 'tenant-1', deviceId: 'device-1', requestId: uuid, agentRef, profileId: 'profile-1', policyRevision: 'limits-1',
+    status: 'rejected', reason: 'observation_drift', completedAt: '2026-01-01T00:00:03.000Z',
+  }],
 };
 
 // ---------------------------------------------------------------------------
@@ -360,7 +470,7 @@ for (const [base, [type, payload]] of Object.entries(bases)) {
 function sweep(type: string, payload: any, text: string): [op: string, path: string, result: string][] {
   const found: [string, string, string][] = [];
   // Free-form JSON, which is not walked into.
-  const free = /^(events\.\d+\.(input|output)|document|terminalProjection\.schema|payload|projection)$/;
+  const free = /^(events\.\d+\.(input|output)|document|(receipt\.binding\.)?terminalProjection\.schema|payload|projection)$/;
   const run = (op: string, path: string, edits: Edit[]) => {
     const edited = JSON.stringify(apply(payload, edits));
     const outcome = decode(type, edited);
@@ -619,7 +729,7 @@ refuse('schema.too-large', 'offer', 'Bytes', at, [at, { type: 'object', descript
 // sealed-payload.ts
 // ---------------------------------------------------------------------------
 
-refuse('sealed.version', 'steer.sealed', 'Integer', 'sealed.v', ['sealed.v', 2]);
+refuse('sealed.version', 'steer.sealed', 'Integer', 'sealed.v', ['sealed.v', 1]);
 refuse('sealed.suite', 'steer.sealed', 'Vocabulary', 'sealed.suite', ['sealed.suite', 'byok-sealed-v2']);
 refuse('sealed.input-category', 'steer.sealed', 'Vocabulary', 'sealed.category', ['sealed.category', 'task-output']);
 refuse('sealed.output-category', 'progress.sealed', 'Vocabulary', 'sealed.category', ['sealed.category', 'task-input']);
@@ -632,6 +742,7 @@ refuse('sealed.sender', 'steer.sealed', 'Format', 'sealed.sender', ['sealed.send
 refuseEach('sealed.salt', 'steer.sealed', 'Format', 'sealed.salt', { short: 'A'.repeat(42), 'tail-bits': `${'A'.repeat(42)}B`, padding: `${'A'.repeat(43)}=` });
 refuse('sealed.nonce', 'steer.sealed', 'Format', 'sealed.nonce', ['sealed.nonce', 'A'.repeat(15)]);
 refuse('sealed.mac', 'steer.sealed', 'Format', 'sealed.contentMac', ['sealed.contentMac', hash]);
+refuseEach('sealed.sig', 'steer.sealed', 'Format', 'sealed.sig', { short: 'A'.repeat(85), long: 'A'.repeat(87), 'tail-bits': `${'A'.repeat(85)}B`, padding: `${'A'.repeat(86)}=` });
 refuseEach('sealed.padded', 'steer.sealed', 'Format', 'sealed.paddedLength', { small: 128, unaligned: 300, padme: 16640, large: 2228224 });
 refuse('sealed.padded.zero', 'steer.sealed', 'Integer', 'sealed.paddedLength', ['sealed.paddedLength', 0]);
 const padded = (length: number): Edit[] => [['sealed.paddedLength', length], ['sealed.ciphertextRef.size', length + 16]];
@@ -1187,6 +1298,70 @@ accept('create-blob.type-is-free', 'blob-request', ['contentType', '']);
 refuseEach('create-blob.hash', 'blob-request', 'Format', 'contentHash', {
   bare: 'a'.repeat(64), short: `sha256:${'a'.repeat(63)}`, long: `sha256:${'a'.repeat(65)}`, upper: `sha256:${'A'.repeat(64)}`, algorithm: `sha512:${'a'.repeat(64)}`,
 });
+
+// InputPreparationCompletionRequest & InputPreparationReadback
+refuse('prep-completion.outcome', 'preparation-completion.rejected', 'Vocabulary', 'outcome', ['outcome', 'pending']);
+refuse('prep-completion.prepared-reason', 'preparation-completion.program', 'UnknownField', 'reason', ['reason', 'scope_denied']);
+refuse('prep-completion.rejected-receipt', 'preparation-completion.rejected', 'UnknownField', 'receipt', ['receipt', preparationReceiptProgram]);
+refuse('prep-completion.reason-unknown', 'preparation-completion.rejected', 'Vocabulary', 'reason', ['reason', 'unknown_reason']);
+refuse('prep-completion.state', 'preparation-completion', 'Vocabulary', 'receipt.state', ['receipt.state', 'pending']);
+refuse('prep-completion.ready-true-with-reasons', 'preparation-completion', 'Relation', 'receipt.ready', ['receipt.ready', true]);
+refuse('prep-completion.ready-false-without-reasons', 'preparation-completion.program', 'Relation', 'receipt.ready', ['receipt.ready', false]);
+items('prep-completion.reasons', 'preparation-completion', 'receipt.readinessReasons', 16, () => 'failed');
+refuse('prep-completion.reason-value', 'preparation-completion', 'Vocabulary', 'receipt.readinessReasons.0', ['receipt.readinessReasons', ['unknown']]);
+refuse('prep-completion.expires', 'preparation-completion', 'Format', 'receipt.artifactExpiresAt', ['receipt.artifactExpiresAt', '2026-01-01T00:00']);
+refuseEach('prep-completion.tarball', 'preparation-completion', 'Format', 'receipt.binding.runtime.tarballIntegrity', {
+  prefix: 'sha256-abc', empty: 'sha512-', padOnly: 'sha512-==', threePads: 'sha512-a===', urlChar: 'sha512-a_b',
+});
+accept('prep-completion.tarball-one-pad', 'preparation-completion', ['receipt.binding.runtime.tarballIntegrity', 'sha512-abc=']);
+accept('prep-completion.tarball-no-pad', 'preparation-completion', ['receipt.binding.runtime.tarballIntegrity', 'sha512-abc']);
+for (const field of ['provenanceDigest', 'closureDigest']) {
+  refuseEach(`prep-completion.${field}`, 'preparation-completion', 'Format', `receipt.binding.runtime.${field}`, {
+    short: 'a'.repeat(63), long: 'a'.repeat(65), upper: 'A'.repeat(64), prefixed: hash,
+  });
+}
+range('prep-completion.compiler-version', 'preparation-completion', 'receipt.binding.runtime.compilerVersion', 0, MAX_SAFE);
+refuse('prep-completion.runtime-mix-package', 'preparation-completion', 'UnknownField', 'receipt.binding.runtime.name', ['receipt.binding.runtime.name', 'pi-runtime']);
+refuse('prep-completion.runtime-mix-program', 'preparation-completion.program', 'UnknownField', 'receipt.binding.runtime.packageName', ['receipt.binding.runtime.packageName', '@acme/pi']);
+refuseEach('prep-completion.program-commit', 'preparation-completion.program', 'Format', 'receipt.binding.runtime.commit', {
+  short: 'a'.repeat(39), long: 'a'.repeat(41), upper: 'A'.repeat(40), nonHex: `${'a'.repeat(39)}g`, newline: `${'a'.repeat(40)}\n`,
+});
+filled('prep-completion.program-name', 'preparation-completion.program', 'receipt.binding.runtime.name', 512);
+filled('prep-completion.program-version', 'preparation-completion.program', 'receipt.binding.runtime.version', 512);
+range('prep-completion.request-bytes', 'preparation-completion', 'receipt.artifact.requestBytes', 0, MAX_SAFE);
+range('prep-completion.projection-bytes', 'preparation-completion', 'receipt.artifact.projectionBytes', 0, MAX_SAFE);
+refuse('prep-completion.projection-version', 'preparation-completion', 'Integer', 'receipt.artifact.projection.version', ['receipt.artifact.projection.version', 2]);
+refuse('prep-completion.projection-kind', 'preparation-completion', 'Vocabulary', 'receipt.artifact.projection.kind', ['receipt.artifact.projection.kind', 'partial']);
+refuse('prep-completion.projection-digest', 'preparation-completion', 'Format', 'receipt.artifact.projection.digest', ['receipt.artifact.projection.digest', hash]);
+items('prep-completion.residual', 'preparation-completion', 'receipt.artifact.residual', 64, (index) => ({ key: `k${index}`, valueClass: 'constant' }));
+refuse('prep-completion.residual-class', 'preparation-completion', 'Vocabulary', 'receipt.artifact.residual.0.valueClass', ['receipt.artifact.residual.0.valueClass', 'string']);
+accept('prep-completion.tool-names-empty', 'preparation-completion', ['receipt.artifact.toolNames', []]);
+refuse('prep-completion.tool-name-empty', 'preparation-completion', 'Length', 'receipt.artifact.toolNames.0', ['receipt.artifact.toolNames', ['']]);
+refuse('prep-completion.counter-authority', 'preparation-completion', 'Vocabulary', 'receipt.counter.authority', ['receipt.counter.authority', 'host']);
+range('prep-completion.counter-value', 'preparation-completion', 'receipt.counter.value', 0, MAX_SAFE);
+accept('prep-completion.coverage-reason-empty', 'preparation-completion', ['receipt.counter.coverage.reason', '']);
+longest('prep-completion.coverage-reason', 'preparation-completion', 'receipt.counter.coverage.reason', 512);
+refuse('prep-completion.provider-digest', 'preparation-completion', 'Format', 'receipt.counter.providerEvidence.projectionDigest', ['receipt.counter.providerEvidence.projectionDigest', 'a'.repeat(63)]);
+range('prep-completion.http-status', 'preparation-completion', 'receipt.counter.providerEvidence.asserted.httpStatus', -MAX_SAFE, MAX_SAFE);
+accept('prep-completion.usage-fields-empty', 'preparation-completion', ['receipt.counter.providerEvidence.asserted.usageFields', {}]);
+accept('prep-completion.usage-fields-order', 'preparation-completion', ['receipt.counter.providerEvidence.asserted.usageFields', { b: 1, 2: 2, a: 3, 1: 4 }]);
+refuse('prep-completion.usage-fields-empty-key', 'preparation-completion', 'Length', 'receipt.counter.providerEvidence.asserted.usageFields', ['receipt.counter.providerEvidence.asserted.usageFields', { '': 1 }]);
+refuse('prep-completion.usage-fields-control-key', 'preparation-completion', 'Format', 'receipt.counter.providerEvidence.asserted.usageFields.a\nb', ['receipt.counter.providerEvidence.asserted.usageFields', { 'a\nb': 1 }]);
+refuse('prep-completion.called-at', 'preparation-completion', 'Format', 'receipt.counter.calledAt', ['receipt.counter.calledAt', '2026-01-01']);
+refuse('prep-completion.completed-at', 'preparation-completion', 'Format', 'receipt.counter.completedAt', ['receipt.counter.completedAt', '2026-01-01']);
+
+refuse('prep-readback.tenant-empty', 'preparation-readback.pending', 'Format', 'tenantId', ['tenantId', '']);
+refuse('prep-readback.device-empty', 'preparation-readback.pending', 'Format', 'deviceId', ['deviceId', '']);
+refuse('prep-readback.status', 'preparation-readback.pending', 'Vocabulary', 'status', ['status', 'failed']);
+refuse('prep-readback.pending-receipt', 'preparation-readback.pending', 'Relation', 'receipt', ['receipt', preparationReceiptProgram]);
+refuse('prep-readback.pending-reason', 'preparation-readback.pending', 'Relation', 'reason', ['reason', 'scope_denied']);
+refuse('prep-readback.pending-completed', 'preparation-readback.pending', 'Relation', 'completedAt', ['completedAt', '2026-01-01T00:00:03.000Z']);
+refuse('prep-readback.prepared-no-receipt', 'preparation-readback.prepared', 'Relation', 'receipt', ['receipt']);
+refuse('prep-readback.prepared-reason', 'preparation-readback.prepared', 'Relation', 'reason', ['reason', 'scope_denied']);
+refuse('prep-readback.prepared-no-completed', 'preparation-readback.prepared', 'Relation', 'completedAt', ['completedAt']);
+refuse('prep-readback.rejected-receipt', 'preparation-readback.rejected', 'Relation', 'receipt', ['receipt', preparationReceiptProgram]);
+refuse('prep-readback.rejected-no-reason', 'preparation-readback.rejected', 'Relation', 'reason', ['reason']);
+refuse('prep-readback.rejected-no-completed', 'preparation-readback.rejected', 'Relation', 'completedAt', ['completedAt']);
 
 // ---------------------------------------------------------------------------
 // tool_use.input and tool_result.output sit three levels deep
