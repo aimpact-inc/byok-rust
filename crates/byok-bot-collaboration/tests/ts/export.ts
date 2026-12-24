@@ -10,14 +10,16 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const COMMIT = 'ed772a78ef022ee0a330516a0c6e88235be3a189';
+const COMMIT = 'fdd4c9408b564af30d7a8f8a6a8c76541d118c67';
 const files = (...names: string[]) => names.map(name => `src/${name}.test.ts`);
 const TESTS = files('rules/autonomy', 'rules/coalesce', 'rules/commands', 'rules/outcome', 'rules/priority', 'rules/sync', 'rules/threads',
   'rules/terminal-facts', 'thread-lifecycle-contract', 'coalesce');
 // These test the store too. Only their cards and questions are cases of a rule.
 const ASKS = files('rules/questions', 'commit-contract', 'card-call-contract');
-// The random walk states no single results.
-const NOT_FUZZ = '^(?!.*under random interleaving)';
+// The random walk states no single results. The other tests start a Host, which record.ts refuses.
+const SKIPPED = ['under random interleaving', 'validates the policy at construction', 'freezes the same intent key and instruction',
+  'blocks one input over the ContextPack budget'];
+const NAMES = `^(?!.*(${SKIPPED.join('|')}))`;
 
 const checkout = resolve(process.argv[2] ?? '');
 const here = import.meta.dir;
@@ -51,7 +53,7 @@ try {
   const out = join(root, 'calls.ndjson');
   writeFileSync(out, '');
   for (const [tests, env] of [[TESTS, {}], [ASKS, { ONLY_ASKS: '1' }]] as const) {
-    const log = spawnSync('bun', ['test', '--preload', join(here, 'record.ts'), '--test-name-pattern', NOT_FUZZ, ...tests],
+    const log = spawnSync('bun', ['test', '--preload', join(here, 'record.ts'), '--test-name-pattern', NAMES, ...tests],
       { cwd: join(root, 'packages/bot-collaboration'), env: { ...process.env, ...env, CALLS: out }, maxBuffer: 1 << 30 });
     process.stderr.write(log.stderr);
     if (log.status !== 0) throw new Error('A test of the TypeScript SDK failed');
