@@ -1,6 +1,6 @@
 # ADR-0015 预先准备输入：设备先算出请求，执行时只发一样的
 
-状态：提案，还没有开始实现。[有一件事要 owner 定](#要-owner-定的事)。
+owner 在 2026-12-24 定下，包括在 v9 里给 `binding.runtime` 加第二种写法。
 
 ## 问题
 
@@ -75,7 +75,7 @@ pi-runtime 0.1.0 只接受一条 `prompt`，也不能只算不发。需要三项
 
 设备的答复里，`binding.runtime` 只有 npm 包的写法：`tarballIntegrity`（`sha512-…`）、`closureDigest`、`provenanceDigest` 等都是必填（`protocol/src/input-preparation.ts:379`）。pi-runtime 是一个可执行文件，每个平台一份，填不出这些值，也不能编。
 
-提议在 v9 里给 `runtime` 加第二种写法：名字、版本、commit。它在每个平台上都一样，worker 启动 pi-runtime 时本来就核对这三样和文件的 SHA-256。TS 版设备的答复不变。旧的 Host 不认识新写法，会拒绝，所以 Host 要先升级。[ADR-0005](0005-wire-v9-first.md) 说 v9 表达不了的需求要开 v10，这里是一个例外：只增加一种写法，已有的内容都不变。
+在 v9 里给 `runtime` 加第二种写法：名字、版本、commit。它在每个平台上都一样，worker 启动 pi-runtime 时本来就核对这三样和文件的 SHA-256。TS 版设备的答复不变。旧的 Host 不认识新写法，会拒绝，所以 Host 要先升级。[ADR-0005](0005-wire-v9-first.md) 说 v9 表达不了的需求要开 v10，这里是 owner 同意的一个例外：只增加一种写法，已有的内容都不变。
 
 golden 以 TS 仓为准，由 TS 仓先改。现在的 HTTP golden 里没有准备输入的用例，`byok-wire` 也还没有这几个类型，这次一起补。
 
@@ -132,9 +132,5 @@ golden 以 TS 仓为准，由 TS 仓先改。现在的 HTTP golden 里没有准�
 - 每一轮多启动一次 pi-runtime。
 - 每一轮都是新会话。Z.ai 自动缓存相同的开头，不受影响；靠会话 id 缓存的厂商，跨轮用不上缓存。
 - 认领之后、开始之前被杀，这份准备就用掉了，要重新准备一次。这样换来的是不会执行两次。
-
-## 要 owner 定的事
-
-**v9 的 `binding.runtime` 能不能加第二种写法。** 这会改到 TS 仓的协议包和 golden，也是 ADR-0005 第 4 条的一个例外。不定下来，第 3 份以后不能开始；第 1 份和第 2 份不受影响。
 
 依据：byok-sdk `2cf827efe`（0.57.1）、pi-runtime `54b1cad`（v0.1.0）、salesko-new `4b1944c9`。都是读代码得到的，没有运行 Salesko。

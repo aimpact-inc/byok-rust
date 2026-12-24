@@ -136,7 +136,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
-| M4-1 | `byok-kernel`、`byok-device`、`byok-worker` 等 | 预先准备输入。做法和分工见 [ADR-0015](adr/0015-prepared-input.md)（提案） | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
+| M4-1 | `byok-kernel`、`byok-device`、`byok-worker` 等 | 预先准备输入。做法和分工见 [ADR-0015](adr/0015-prepared-input.md) | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
 | M4-2 | `byok-device` | 产品自己的 Agent home 投影：产品在编译期实现格式、摘要和写文件 | 用 Salesko 的格式验证，SDK 里没有它的字段；写到一半强杀设备，重启后写完再答复 Host |
 | M4-3 | `byok-device`、`byok-bot-collaboration` | Agent 记忆：开工前读进去，用工具改 | 一个会话记下的内容，下一个会话开工时能读到；只读的任务改不了；同一个会话里，系统提示和已有的历史不变 |
 | M4-5 | `byok-runtime`、`byok-device`、`byok-worker` | 技能包：用户放在本机技能库里的 | 任务点名的技能，Codex、Claude Code 和内置 Pi 都用得到；设备没有的，在认领前用固定代码拒绝；锁定以后文件被改过，也在认领前拒绝；用户自己的 agent 配置没有变 |
