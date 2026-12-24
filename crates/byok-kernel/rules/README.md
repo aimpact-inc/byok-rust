@@ -38,6 +38,8 @@ node crates/byok-kernel/rules/check.mjs               # 不用 Rust 核对三份
 - 设备：phase；`received` 时两个密封开关；`ending` 时还在等什么；因为消息没定而不能完成时，消息是没回答还是被拒绝。
 - Run：phase 或结论；现在和自己的期限、`until`、下一个 run 的期限相比是早、相等还是晚；没有 `next` 时已经用了几次 attempt，`working` 时还看 `failures`。
 
+因此，状态不一定都能只沿着文件里的 `commit` 走到，有些要经过没写进来的状态。读者可以直接写入状态，也可以自己找一条命令的路径。除了 `run.json` 里丢了 attempt 的那个，每个状态都能用命令走到。
+
 只是原样传递的值不算新：`reason` 和它旁边的 `retryable`、次数和时间的具体数字、批准请求变化时的 `runner`。已结算的 attempt 收到哪种报告也不算，那由 `attempt.json` 穷举。
 
 ## `attempt.json`
@@ -67,6 +69,8 @@ node crates/byok-kernel/rules/check.mjs               # 不用 Rust 核对三份
 | `on[].now` | 这个回答适用的时刻 |
 
 命令 `wake`、`cancel`、`retire` 给 run，`report` 把 `command` 交给 attempt，它的写法和值与 `attempt.json` 相同。
+
+设备被吊销时，调用者要先对排队的 run 发 `retire`，最后才对占着队列的那个发。顺序反了，下一个 run 会在同一次提交里开始，给已吊销的设备发出 offer。这个顺序由 `byok_store::runs` 的 `open_run` 保证，规则本身不检查。
 
 `commit` 是这次要写的全部内容，没有的写 `null` 或空：
 
@@ -134,7 +138,9 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 
 ## `attempt.json` 和 TS 版的差异
 
-byok-sdk 在 CI 里用这份文件跑 SQLite 和 Postgres 两套 store（`packages/conformance/src/rules/`），7280 个用例，两边的数目相同。下面的差异都在那里逐条列出，少一条或多一条都会失败。
+byok-sdk 在 CI 里用这份文件跑 SQLite 和 Postgres 两套 store（`packages/conformance/src/rules/`）。表里共 7280 个用例，两套 store 的数目相同：3006 个一致，1854 个属于已列出的差异，2420 个没有问。差异少一条或多一条，那里的测试都会失败。
+
+没有问的是 TS 的入口不收或走不到的：带 executor 的 `decline`，不带 executor 的 `complete`，以及认领前就取消、再由 `complete`、`fail` 或 `retire` 结束的状态。
 
 这些差异都已经定下来（[ADR-0003](../../../docs/adr/0003-one-kernel-one-commit.md)），TS 在 M5-2 按内核改：
 
