@@ -33,11 +33,15 @@ pub fn provider(base_url: String) -> Provider {
     Provider {
         protocol: byok_runtime::Protocol::AnthropicMessages,
         vendor: None,
+        plan: None,
         base_url,
         model: "test-model".into(),
         context_tokens: 100_000,
         output_tokens: 1_000,
         cache_retention: None,
+        allow_lan_http: false,
+        ca_cert_path: None,
+        headers: std::collections::BTreeMap::new(),
     }
 }
 

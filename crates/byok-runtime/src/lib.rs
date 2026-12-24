@@ -10,10 +10,11 @@ pub mod testing;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
@@ -107,16 +108,50 @@ pub struct FileRoot {
     pub writable: bool,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+const MAX_CUSTOM_HEADERS: usize = 32;
+const MAX_HEADER_NAME_BYTES: usize = 128;
+const MAX_HEADER_VALUE_BYTES: usize = 4096;
+
+const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cf-aig-authorization",
+    "cookie",
+    "set-cookie",
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "anthropic-version",
+    "anthropic-beta",
+    "x-magpie-session",
+];
+
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
 /// this may be written to a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
     pub protocol: Protocol,
-    /// Who runs the service, by the name that the runtime has for it, such as `openrouter`. Vendors
-    /// of one protocol differ, above all in how they are asked to keep the start of a request. The
-    /// runtime follows the rules of this one, and refuses a name that it does not know. Without a
-    /// name it assumes nothing beyond the protocol. `base_url` says where the service is in any case.
+    /// Who runs the service, by the name that the runtime has for it, such as `openrouter`,
+    /// `zai`, `magpie`, or `ollama`. Vendors of one protocol differ, above all in how they are
+    /// asked to keep the start of a request. The runtime follows the rules of this one, and refuses
+    /// a name that it does not know. Without a name it assumes nothing beyond the protocol.
+    /// `base_url` says where the service is in any case.
     pub vendor: Option<String>,
+    /// Optional direct API subscription plan of [`Self::vendor`], such as `coding`, `step`, or
+    /// `token-cn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     /// What stands before the path of the protocol, such as `https://api.openai.com/v1` or
     /// `https://api.anthropic.com`.
     pub base_url: String,
@@ -128,6 +163,115 @@ pub struct Provider {
     /// Without it the runtime asks for [`CacheRetention::Short`] where it knows how, and elsewhere for
     /// nothing. A runtime that cannot ask this service for a given value refuses the launch.
     pub cache_retention: Option<CacheRetention>,
+    /// Explicit opt-in to plain HTTP or private-network LAN endpoints (RFC 1918, link-local, ULA,
+    /// Tailscale `100.64.0.0/10` / `*.ts.net`, and mDNS `*.local`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_lan_http: bool,
+    /// Optional absolute path to a PEM CA certificate or bundle for self-signed LAN HTTPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    /// Optional custom HTTP headers (such as OpenRouter `HTTP-Referer`/`X-Title`). Forbidden auth,
+    /// hop-by-hop, and reserved protocol headers are rejected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Provider {
+    /// Checks custom headers against size, HTTP token/value, duplicate, forbidden-name, and
+    /// credential-leak rules.
+    pub fn check_headers(&self, key: Option<&ProviderKey>) -> Result<(), &'static str> {
+        if self.headers.len() > MAX_CUSTOM_HEADERS {
+            return Err("too many custom headers");
+        }
+        let secret = key
+            .map(ProviderKey::expose)
+            .filter(|value| !value.is_empty());
+        let mut seen = BTreeSet::new();
+        for (name, value) in &self.headers {
+            if name.is_empty()
+                || name.len() > MAX_HEADER_NAME_BYTES
+                || value.len() > MAX_HEADER_VALUE_BYTES
+            {
+                return Err("invalid custom header size");
+            }
+            if !name.bytes().all(is_header_name_byte) {
+                return Err("invalid custom header name");
+            }
+            if !value.bytes().all(is_header_value_byte) {
+                return Err("invalid custom header value");
+            }
+            let lower = name.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                return Err("duplicate custom header name");
+            }
+            if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str()) {
+                return Err("custom header name is not permitted");
+            }
+            if let Some(secret) = secret
+                && (name.contains(secret) || value.contains(secret))
+            {
+                return Err("custom headers must not contain the provider key");
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that an optional PEM CA certificate path is an absolute path without control chars.
+    pub fn check_ca_cert(&self) -> Result<(), &'static str> {
+        let Some(path) = &self.ca_cert_path else {
+            return Ok(());
+        };
+        if path.is_empty() || path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
+            return Err("must be an absolute path without control characters");
+        }
+        Ok(())
+    }
+
+    /// Whether `host` (from a parsed URL's host string, with or without IPv6 brackets) belongs to a
+    /// private LAN, Tailscale CGNAT/`.ts.net`, or mDNS `.local` address.
+    pub fn is_lan_host(host: &str) -> bool {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            return match ip {
+                IpAddr::V4(v4) => is_lan_ipv4(v4),
+                IpAddr::V6(v6) => is_lan_ipv6(v6),
+            };
+        }
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        let has_valid_prefix = |suffix: &str| {
+            lower.strip_suffix(suffix).is_some_and(|prefix| {
+                !prefix.is_empty()
+                    && !prefix.starts_with('.')
+                    && !prefix.ends_with('.')
+                    && !prefix.contains("..")
+            })
+        };
+        has_valid_prefix(".local") || has_valid_prefix(".ts.net")
+    }
+}
+
+fn is_header_name_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'..=b'`' | b'|' | b'~'
+            | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn is_header_value_byte(byte: u8) -> bool {
+    byte == b'\t' || (0x20..=0x7e).contains(&byte) || byte >= 0x80
+}
+
+fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private() || ip.is_link_local() || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+}
+
+fn is_lan_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_lan_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
 }
 
 /// How long the service is asked to keep the start of a request, so that the next one costs less.
