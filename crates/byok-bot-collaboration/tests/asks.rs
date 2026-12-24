@@ -17,6 +17,7 @@ const NOTHING: Reach<'static> = Reach {
     open_routines: None,
     active: 0,
     providers: &[],
+    replaces: None,
     limits: &Limits::DEFAULT,
 };
 /// The time of every card, approval, action and question of the walk is over.
@@ -404,6 +405,7 @@ impl World {
                         opening: "1".into(),
                         can_resume: true,
                     },
+                    replaces: None,
                     room: Room {
                         workers: &workers,
                         device: &device,

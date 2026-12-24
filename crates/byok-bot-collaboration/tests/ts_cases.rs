@@ -21,6 +21,7 @@ const NOTHING: Reach<'static> = Reach {
     open_routines: None,
     active: 0,
     providers: &[],
+    replaces: None,
     limits: &Limits::DEFAULT,
 };
 
@@ -120,34 +121,6 @@ const DIFFERENCES: &[Difference] = &[
         why: "TS writes a line for the audit. Here the end of the turn says what was not asked.",
     },
     Difference {
-        rule: "threadStatus",
-        results: &[
-            (
-                2,
-                "in place of claude:haiku: reauth_required",
-                "only the model",
-            ),
-            (
-                1,
-                "in place of picked-old: reauth_required",
-                "only the model",
-            ),
-        ],
-        why: "`Thread::providerFallback` says why a new thread does not run on the model that the \
-              owner picked for the Bot. Here no row has such a pick: `Product::place` and \
-              `Product::choice` choose the model. To show such a reason is new for the user, so it \
-              waits for a decision.",
-    },
-    Difference {
-        rule: "applyOpenThread",
-        results: &[(
-            1,
-            "in place of claude:haiku: reauth_required",
-            "only the model",
-        )],
-        why: "The same, when the main thread opens the thread.",
-    },
-    Difference {
         rule: "applyBotForward",
         results: &[(2, "no second turn", "a second turn")],
         why: "TS never forwards the same message to the same thread again. Here only one result \
@@ -223,7 +196,7 @@ fn the_rules_agree_with_the_typescript_sdk_except_where_listed() {
         })
     });
     assert_eq!(differences, listed.collect());
-    assert_eq!(matches, 741);
+    assert_eq!(matches, 745);
 }
 
 /// The two results in the same words, or why there is nothing to compare.
@@ -387,7 +360,8 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     let row = json!({
         "id": id, "bot": "bot", "origin": origin, "title": row["title"],
         "created_at": row["createdAt"], "turns": turns_so_far,
-        "provider": row["provider"], "provider_reason": row["reason"], "state": state, "running": running,
+        "provider": row["provider"], "provider_reason": row["reason"],
+        "replaces": row["providerFallback"], "state": state, "running": running,
         "last": last.map(|last| ended(last, viewed)), "quiet_since": quiet_since, "untold": [],
     });
     serde_json::from_value(row).unwrap()
@@ -592,6 +566,11 @@ fn with_asks(thread: &Thread, asks: &[Value]) -> Thread {
     serde_json::from_value(row).unwrap()
 }
 
+/// The model that the owner picked, and why the thread has another one.
+fn replaced(fallback: &Value) -> Option<Replaced> {
+    serde_json::from_value(fallback.clone()).unwrap()
+}
+
 fn status(case: &Value) -> Result<(String, String), &'static str> {
     let (row, facts, result) = (
         &case["args"]["thread"],
@@ -724,20 +703,9 @@ fn status(case: &Value) -> Result<(String, String), &'static str> {
         let reset = reset.as_ref().and_then(string);
         here += &format!(" {} {paths:?} {reset:?}", thread.unread());
     }
-    Ok(or_replaced(ts, here, &result["providerFallback"]))
-}
-
-/// Two equal results, unless TS also says that the thread runs in place of the model that the owner
-/// picked.
-fn or_replaced(ts: String, here: String, fallback: &Value) -> (String, String) {
-    if ts != here || fallback.is_null() {
-        return (ts, here);
-    }
-    let (picked, reason) = (text(&fallback["picked"]), text(&fallback["reason"]));
-    (
-        format!("in place of {picked}: {reason}"),
-        "only the model".into(),
-    )
+    ts += &format!(" {:?}", replaced(&result["providerFallback"]).as_ref());
+    here += &format!(" {:?}", thread.replaces());
+    Ok((ts, here))
 }
 
 fn close(case: &Value) -> (String, String) {
@@ -1197,6 +1165,7 @@ fn start<'a>(
             opening: "1".into(),
             can_resume: true,
         },
+        replaces: None,
         room: Room {
             workers: &slots[0],
             device: &slots[1],
@@ -2495,6 +2464,10 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     };
     let providers = args["providers"].as_array().unwrap().iter();
     let providers: Vec<String> = providers.map(|key| text(key).to_owned()).collect();
+    // The case has the answer of the Host about the picked model only in the thread that got it.
+    let opened = after["threads"].as_object().unwrap().iter();
+    let mut opened = opened.filter(|(id, _)| before["threads"][id.as_str()].is_null());
+    let replaces = opened.find_map(|(_, row)| replaced(&row["providerFallback"]));
     let reach = Reach {
         threads: &threads,
         reacted: &reacted,
@@ -2502,6 +2475,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         open_routines: None,
         active: number(&args["active"]) as usize,
         providers: &providers,
+        replaces: replaces.as_ref(),
         limits: &limits,
     };
     let items = args["items"].as_array().unwrap();
@@ -2609,13 +2583,9 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
             format!("{place} {} {root} {authority} {request}", turn["ordinal"])
         })
         .collect();
-    let mut fallback = &Value::Null;
     for (id, row) in after["threads"].as_object().unwrap() {
         let place = known(id);
         if place == "new" || before["threads"][id] != *row || written.contains(id.as_str()) {
-            if place == "new" && !row["providerFallback"].is_null() {
-                fallback = &row["providerFallback"];
-            }
             ts_rows.push(shown(place, &thread(after, id, &Value::Null)));
         }
     }
@@ -2638,11 +2608,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
     ts_rows.sort();
     here.extend(turns);
     ts.extend(ts_rows);
-    Ok(or_replaced(
-        format!("{ts:?}"),
-        format!("{here:?}"),
-        fallback,
-    ))
+    Ok((format!("{ts:?}"), format!("{here:?}")))
 }
 
 // Reports to the main thread.
@@ -2838,7 +2804,8 @@ fn shown(place: String, thread: &Thread) -> String {
     let (title, provider) = (thread.title().as_str(), thread.provider());
     let by_bot = matches!(thread.origin(), Origin::Bot { .. });
     let reason = thread.provider_reason();
-    format!("{place} {title} {provider:?} {reason:?} {by_bot}")
+    let replaces = thread.replaces();
+    format!("{place} {title} {provider:?} {reason:?} {replaces:?} {by_bot}")
 }
 
 /// The messages of a turn, or what it quotes.

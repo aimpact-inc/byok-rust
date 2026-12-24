@@ -608,6 +608,7 @@ impl Ear {
             memory_changed: changed,
             offered: Offered {
                 providers: choice.models.into_iter().map(|model| model.id).collect(),
+                replaces: choice.replaces,
                 limits: choice.limits.unwrap_or(Limits::DEFAULT),
                 basis: choice.basis,
             },

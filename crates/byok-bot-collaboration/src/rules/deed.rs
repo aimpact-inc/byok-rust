@@ -7,8 +7,8 @@
 use super::ask::Asking;
 use super::thread::New;
 use super::{
-    Authority, Edit, Lane, Limits, Mode, OpenRoutines, Origin, Prompt, Refused, Root, Routine, Row,
-    Source, Thread, Title, Turn, Wanted, WhyNot,
+    Authority, Edit, Lane, Limits, Mode, OpenRoutines, Origin, Prompt, Refused, Replaced, Root,
+    Routine, Row, Source, Thread, Title, Turn, Wanted, WhyNot,
 };
 use crate::{ThreadId, TurnId};
 use byok_host::schedule::Schedule;
@@ -109,6 +109,8 @@ pub struct Reach<'a> {
     pub active: usize,
     /// The models that the Bot can use now.
     pub providers: &'a [String],
+    /// The model that the owner picked, when it is not among them.
+    pub replaces: Option<&'a Replaced>,
     /// Where the owner set nothing for the root.
     pub limits: &'a Limits,
 }
@@ -244,6 +246,7 @@ impl Doing<'_> {
                 let (id, bot) = (thread.clone(), bot.id().clone());
                 let mut thread = Thread::new(id, bot, origin, title.clone(), None, self.now);
                 thread.retarget(provider.clone(), reason.clone());
+                thread.replaces = reach.replaces.cloned();
                 let new = self.new_turn(new, request, turn.authority, Lane::Background);
                 self.give(&mut thread, new)?;
                 self.root.opened += 1;

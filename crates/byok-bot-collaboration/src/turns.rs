@@ -18,7 +18,7 @@ use crate::content::{self, Account, Model, name};
 use crate::routine;
 use crate::rules::{
     Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Reply, Scope, Setup, Step, Thread, Title, Turn,
+    Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title, Turn,
 };
 use crate::store::rows::{Record as _, change, load};
 use crate::store::{
@@ -66,7 +66,7 @@ pub trait Product: Send + Sync {
     /// keeps, and [`Thread::account`] the sign-in that can go on with its session.
     async fn place(&self, tenant: &TenantId, thread: &Thread) -> Result<Placed, StoreError>;
 
-    /// What a Bot can choose from when it gives work to a thread.
+    /// What a new thread of a Bot can work with. The Bot chooses from it when it opens the thread.
     async fn choice(&self, tenant: &TenantId, bot: &BotId) -> Result<Choice, StoreError>;
 }
 
@@ -128,6 +128,9 @@ impl DeviceLimit {
 #[derive(Clone, Debug, Default)]
 pub struct Choice {
     pub models: Vec<Model>,
+    /// The model that the owner picked for new threads, when it can take no work and so is not among
+    /// `models`. A thread that gets its model now shows the owner this for as long as it keeps it.
+    pub replaces: Option<Replaced>,
     /// Where the actions of the Bot can happen.
     pub accounts: Vec<Account>,
     /// They hold where the owner set nothing for the root.
@@ -957,8 +960,15 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
-        // Another message can join the turn until it starts, and the agent has to read it.
         let mut basis = place.basis;
+        let replaces = if thread.is_main() || thread.provider().is_some() {
+            None
+        } else {
+            let choice = self.product.choice(tenant, thread.bot()).await?;
+            basis.extend(choice.basis);
+            choice.replaces
+        };
+        // Another message can join the turn until it starts, and the agent has to read it.
         basis.push(RowCheck {
             area: Turn::AREA.into(),
             key: turn.id.to_string(),
@@ -1010,6 +1020,7 @@ impl Turns {
                 opening: digest,
                 can_resume: place.can_resume && !ear::may_have_broken(&thread),
             },
+            replaces,
             device: place.device,
             device_limit: place.device_limit.0,
             limits: place.limits,

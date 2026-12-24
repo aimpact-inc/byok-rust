@@ -38,6 +38,8 @@ pub struct Thread {
     provider: Option<String>,
     /// Why the Bot chose that model. Absent when it did not.
     provider_reason: Option<String>,
+    /// The model that the thread would have, if it could have taken work.
+    pub(super) replaces: Option<Replaced>,
     /// The account of the last run. The Host stays with it while it can take work, because another
     /// one cannot continue the session or use the cache of the vendor.
     account: Option<Account>,
@@ -50,6 +52,24 @@ pub struct Thread {
     cleared: Option<Cleared>,
     /// Each of them has work for its root here, and the limits of a root bound that.
     pub(super) untold: Vec<Untold>,
+}
+
+/// The owner picked a model for new threads of the Bot, and it could take no work when the thread got
+/// its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Replaced {
+    pub picked: String,
+    pub reason: WhyReplaced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyReplaced {
+    /// The owner has to sign in again.
+    ReauthRequired,
+    ProviderExhausted,
+    /// Every other reason, for example that the device does not have it.
+    Unavailable,
 }
 
 /// Where the owner cleared the context the last time. Every message stays, and the Bot starts anew:
@@ -369,6 +389,7 @@ impl Thread {
             turns: 0,
             provider,
             provider_reason: None,
+            replaces: None,
             account: None,
             state: State::Open(Open {
                 queue: Vec::new(),
@@ -406,6 +427,12 @@ impl Thread {
 
     pub fn provider_reason(&self) -> Option<&str> {
         self.provider_reason.as_deref()
+    }
+
+    /// Which model of the owner this one replaces, and why. `None` once the Bot chose another one for
+    /// the open thread, and when the owner named the model of the thread.
+    pub fn replaces(&self) -> Option<&Replaced> {
+        self.replaces.as_ref()
     }
 
     pub fn account(&self) -> Option<&Account> {
@@ -729,6 +756,7 @@ impl Thread {
     pub(super) fn retarget(&mut self, provider: String, reason: String) {
         self.provider = Some(provider);
         self.provider_reason = Some(reason);
+        self.replaces = None;
         if let State::Open(open) = &mut self.state {
             // A turn of the owner can wait in front of the blocked one.
             for queued in &mut open.queue {
@@ -1004,6 +1032,7 @@ impl Thread {
         &mut self,
         run: RunId,
         setup: Setup,
+        replaces: Option<Replaced>,
         device: InstallationId,
         now: u64,
     ) -> Result<Vec<Effect>, Refusal> {
@@ -1041,8 +1070,9 @@ impl Thread {
         if keeps_session {
             open.session = SessionSlot::Lent;
         }
-        if !is_main {
-            self.provider.get_or_insert_with(|| setup.provider.clone());
+        if !is_main && self.provider.is_none() {
+            self.provider = Some(setup.provider.clone());
+            self.replaces = replaces;
         }
         self.account = Some(setup.account.clone());
         effects.push(Effect::StartRun {

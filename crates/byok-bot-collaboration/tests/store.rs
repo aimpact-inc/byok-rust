@@ -230,6 +230,7 @@ fn start(of: &str, next: &str, run: &str) -> Start {
             opening: "opening".into(),
             can_resume: true,
         },
+        replaces: None,
         device: device(),
         device_limit: 16,
         limits: Limits::DEFAULT,
@@ -348,6 +349,7 @@ fn acted(id: &str, new: &str) -> Intent {
 fn offered() -> Offered {
     Offered {
         providers: vec!["provider".into()],
+        replaces: None,
         limits: Limits::DEFAULT,
         basis: Vec::new(),
     }
