@@ -300,6 +300,15 @@ impl Device {
         paths.filter(is_it).collect()
     }
 
+    /// The key of the model service is only where the key store is.
+    #[cfg(unix)]
+    fn assert_wrote_no_key(&self) {
+        let holds = |place: &Path| Stage(place.to_owned()).files_with(OWN_KEY);
+        assert_eq!(holds(&self.root), Vec::<String>::new());
+        assert!(!self.log().contains(OWN_KEY), "{}", self.log());
+        assert_eq!(holds(&self.place.join("keys")).len(), 1);
+    }
+
     fn database(&self, start: &str) -> PathBuf {
         let mut files = self.files(start).into_iter();
         let is_database = |path: &PathBuf| path.extension() == Some("sqlite".as_ref());
