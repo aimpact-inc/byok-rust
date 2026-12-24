@@ -1,6 +1,7 @@
 //! What a plain offer asks this device to do.
 
 use crate::executions::{Declined, Refusal};
+use crate::memory::MemoryAccess;
 use crate::sealed::SealedTask;
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
@@ -38,6 +39,8 @@ pub struct Assignment {
     pub toolsets: Vec<ToolsetId>,
     /// For [`Work::message`](crate::executions::Work::message).
     pub message: Option<usize>,
+    /// For [`HomeUse::memory`](crate::workspaces::HomeUse::memory).
+    pub memory: Option<MemoryAccess>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -53,6 +56,7 @@ impl fmt::Debug for Assignment {
             .field("has_result", &self.result.is_some())
             .field("toolsets", &self.toolsets)
             .field("message", &self.message)
+            .field("memory", &self.memory)
             .finish_non_exhaustive()
     }
 }
@@ -107,21 +111,25 @@ impl Assignment {
             let code = DeclineCode::InputPreparationUnconfigured;
             return Err(never(code, "this device prepares no input"));
         }
-        match agent_memory {
-            // Without the tools for its memory a task runs as with `none`, and `IfAdmitted` asks for
-            // just that.
-            None
-            | Some(
-                AgentMemory::None | AgentMemory::ReadIfAdmitted | AgentMemory::ReadWriteIfAdmitted,
-            ) => {}
-            Some(AgentMemory::Read | AgentMemory::ReadWrite) => {
-                let code = DeclineCode::AgentMemoryUnavailable;
-                return Err(never(code, "this device has no memory for an agent"));
+        let is_reader = home_access.is_some();
+        let memory = match agent_memory {
+            Some(AgentMemory::None) => None,
+            Some(AgentMemory::Read | AgentMemory::ReadIfAdmitted) => Some(MemoryAccess::Read),
+            // A home has one writer at a time, and a reader runs beside it.
+            Some(AgentMemory::ReadWrite | AgentMemory::ReadWriteIfAdmitted) if is_reader => {
+                let code = DeclineCode::AgentMemorySelectionInvalid;
+                return Err(never(code, "a reader of the home cannot change the memory"));
             }
-        }
+            // The wire leaves it to the device then.
+            None if is_reader => Some(MemoryAccess::Read),
+            None | Some(AgentMemory::ReadWrite | AgentMemory::ReadWriteIfAdmitted) => {
+                Some(MemoryAccess::ReadWrite)
+            }
+        };
         if agent_memory_commit.is_some() {
             let code = DeclineCode::AgentMemoryCommitUnavailable;
-            return Err(never(code, "this device has no memory for an agent"));
+            let reason = "this device keeps what a task saves, also when the task fails";
+            return Err(never(code, reason));
         }
         let result = match terminal_projection {
             None | Some(TerminalProjection::None {}) => None,
@@ -148,7 +156,7 @@ impl Assignment {
                 SessionSelection::Fresh {} => None,
             },
             target,
-            is_reader: home_access.is_some(),
+            is_reader,
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
             coordinator: coordinator.is_some(),
             images,
@@ -156,6 +164,7 @@ impl Assignment {
             message: message_egress
                 .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
             toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
+            memory,
         })
     }
 }

@@ -10,7 +10,7 @@
 //!    journal and recovers every execution. Before that nobody can take an offer, so the Host keeps
 //!    it.
 
-use crate::memory::{self, Memory};
+use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess};
 use crate::restart::{Restart, RestartNeeded};
 use crate::worker::Workers;
 use byok_platform::directory::{Directory, DirectoryId, DirectoryLock, FileVersion};
@@ -385,7 +385,7 @@ impl Homes {
             .remove_old_runs(&held.agent, &held.directory, &home);
         held.reader = Some(Reader {
             run: run.to_owned(),
-            before: Memory::of(&held.directory, &home).map(Arc::new),
+            before: Fingerprint::of(&held.directory, &home).map(Arc::new),
             written,
         });
         Ok(lease)
@@ -415,7 +415,7 @@ struct Held {
 #[derive(Debug)]
 struct Reader {
     run: String,
-    before: Option<Arc<Memory>>,
+    before: Option<Arc<Fingerprint>>,
     /// How many writers the home had before this reader.
     written: u64,
 }
@@ -427,14 +427,14 @@ pub(crate) struct Changes {
     agent: AgentId,
     directory: Arc<Directory>,
     path: PathBuf,
-    before: Option<Arc<Memory>>,
+    before: Option<Arc<Fingerprint>>,
     written: u64,
 }
 
 impl Changes {
     /// Reads the files, so this takes a while.
     pub fn now(&self) -> MemoryChange {
-        let after = Memory::of(&self.directory, &self.path);
+        let after = Fingerprint::of(&self.directory, &self.path);
         let homes = self.root.homes.lock().expect("home registry poisoned");
         let had_writer = homes.written(&self.agent) > self.written;
         memory::change(self.before.as_deref(), after.as_ref(), had_writer)
@@ -491,6 +491,19 @@ impl HomeLease {
             let replaced = sessions.replace_file(&run, session.as_bytes(), old);
             replaced.map_err(io::Error::other)
         })
+    }
+
+    /// The memory of the agent, for a task that holds this home.
+    pub(crate) fn memory(&self, access: MemoryAccess) -> Option<AgentMemory> {
+        let home = self.0.as_ref()?.directory.clone();
+        Some(AgentMemory::new(home, self.path()?, access))
+    }
+
+    /// The size of a `MEMORY.md` that this writer leaves too large for the next session.
+    pub(crate) fn over_limit(&self) -> Option<impl FnOnce() -> Option<u64> + use<>> {
+        let held = self.0.as_ref().filter(|held| held.reader.is_none())?;
+        let home = held.directory.clone();
+        Some(move || memory::over_limit(&home))
     }
 
     /// Tells how the memory of the agent has changed since this reader came. `None` for a writer.

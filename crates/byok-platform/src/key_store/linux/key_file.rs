@@ -109,7 +109,7 @@ impl KeyFile {
                 })?;
         }
         // Without this the old names could come back after a power loss.
-        directory.as_file().sync_all().map_err(system)
+        directory.sync().map_err(system)
     }
 
     /// The file that has the name now, held against other processes that change it. A lock belongs

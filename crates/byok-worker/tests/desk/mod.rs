@@ -7,7 +7,7 @@
 use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, Outbox, Outgoing, Refusal, Turn, Unsealable, Work,
+    Declined, Executions, NoTurn, Outbox, Outgoing, Refusal, Turn, Unsealable, Work,
 };
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::restart::RestartNeeded;
@@ -108,6 +108,7 @@ impl Admission for Admit {
             result: None,
             tools: None,
             message: None,
+            memory: None,
         })
     }
 }
@@ -120,7 +121,7 @@ impl Outbox for Post {
         _execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
-        _refusal: Option<&Refusal>,
+        _no_turn: Option<&NoTurn>,
         _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())

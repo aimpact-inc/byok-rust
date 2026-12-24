@@ -300,6 +300,7 @@ impl Admission for Anybody {
         Ok(HomeUse {
             is_reader: content == "reads",
             resume: None,
+            memory: None,
         })
     }
 
@@ -316,6 +317,7 @@ impl Admission for Anybody {
             result: None,
             tools: None,
             message: None,
+            memory: None,
             time_limit: None,
         })
     }
@@ -340,9 +342,16 @@ async fn a_change_beside_a_writer_has_no_single_source() {
     assert!(format!("{refused:?}").contains("unreadable"), "{refused:?}");
     let work = workspaces.admit(&first, "reads").await.unwrap();
     assert_eq!(work.launch.cwd, home.join(".byok/runs/r1"));
-    assert_eq!(workspaces.memory_change(&writer.attempt).await, None);
+    assert_eq!(
+        workspaces.memory_evidence(&writer.attempt).await.change,
+        None
+    );
     let change = async |of: &Offer| {
-        let change = workspaces.memory_change(&of.attempt).await.unwrap();
+        let change = workspaces
+            .memory_evidence(&of.attempt)
+            .await
+            .change
+            .unwrap();
         format!("{change:?}")
     };
     assert_eq!(change(&first).await, "Unchanged");

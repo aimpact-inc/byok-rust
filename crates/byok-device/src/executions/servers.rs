@@ -2,6 +2,7 @@
 
 use super::{At, SendMessage, Work, of_session};
 use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, listed};
+use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
 use byok_kernel::Digest;
 use byok_runtime::OpenError;
@@ -14,6 +15,7 @@ use zeroize::Zeroizing;
 pub(super) struct Servers {
     pub message: Option<Arc<SendMessage>>,
     pub submit: Option<Arc<SubmitResult>>,
+    memory: Option<MemoryAccess>,
     all: Vec<Server>,
     /// The agent only reads, see [`byok_runtime::Launch::read_only`].
     read_only: bool,
@@ -28,6 +30,7 @@ impl Servers {
         let mut servers = Self {
             message: None,
             submit: None,
+            memory: work.memory.as_ref().map(|memory| memory.access()),
             all: Vec::new(),
             read_only: work.launch.read_only,
             secrets: Arc::default(),
@@ -45,6 +48,9 @@ impl Servers {
             servers.push(submit.clone());
             servers.submit = Some(submit);
         }
+        if let Some(memory) = &work.memory {
+            servers.push(memory.clone());
+        }
         servers
     }
 
@@ -60,11 +66,17 @@ impl Servers {
         self.all.is_empty()
     }
 
-    /// What an agent calls the tools of the device itself. They take only what the offer asks for.
+    /// What an agent calls the tools of the device itself. They do only what the offer asks for.
     pub fn own_tools(&self) -> Vec<&'static str> {
         let message = self.message.as_ref().map(|_| SendMessage::NAME);
         let submit = self.submit.as_ref().map(|_| SubmitResult::NAME);
-        message.into_iter().chain(submit).collect()
+        let memory: &[_] = match self.memory {
+            Some(MemoryAccess::ReadWrite) => &[AgentMemory::RECALL, AgentMemory::SAVE],
+            Some(MemoryAccess::Read) => &[AgentMemory::RECALL],
+            None => &[],
+        };
+        let own = message.into_iter().chain(submit);
+        own.chain(memory.iter().copied()).collect()
     }
 
     pub fn open(&self, gateway: &Gateway) -> Result<Vec<Serving>, OpenError> {
@@ -89,7 +101,7 @@ impl Servers {
     }
 }
 
-/// Tools whose arguments leave the device. The worker, which keeps secrets out of everything else,
+/// Tools whose arguments leave the device or the session. The worker, which keeps secrets out of everything else,
 /// never sees them.
 struct Discreet {
     tools: Arc<dyn Tools>,

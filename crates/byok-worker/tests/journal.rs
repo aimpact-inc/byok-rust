@@ -100,6 +100,7 @@ impl Admission for World {
             result: None,
             tools: None,
             message: None,
+            memory: None,
         })
     }
 }
@@ -147,7 +148,7 @@ impl Outbox for World {
         execution: &Execution,
         _offer: &str,
         turn: Option<&Turn>,
-        _refusal: Option<&executions::Refusal>,
+        _no_turn: Option<&executions::NoTurn>,
         _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let text = turn.map_or("", |turn| &turn.text);

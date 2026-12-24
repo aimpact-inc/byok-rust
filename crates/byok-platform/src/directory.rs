@@ -75,6 +75,12 @@ impl FileVersion {
     }
 }
 
+/// How many names an open file has. Another one can stand outside of the directory in which the file
+/// was found.
+pub fn links(file: &File) -> io::Result<u64> {
+    sys::links(file)
+}
+
 /// The file has kept its old contents.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplaceError {
@@ -317,7 +323,14 @@ impl Directory {
         sys::id(&self.0)
     }
 
-    /// The open directory, to ask for its owner and mode, or to make a new name in it durable.
+    /// Waits until the names in it are on the disk, such as the one of a replaced file. Windows has no
+    /// such call for a directory. NTFS writes names in order, so after a crash the old ones can come
+    /// back there, but never a part of a change.
+    pub fn sync(&self) -> io::Result<()> {
+        sys::sync(&self.0)
+    }
+
+    /// The open directory, to ask for its owner and mode.
     pub fn as_file(&self) -> &File {
         &self.0
     }

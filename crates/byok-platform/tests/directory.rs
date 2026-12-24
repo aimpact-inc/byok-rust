@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError};
+use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError, links};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -116,8 +116,12 @@ fn replacing_a_file_leaves_its_other_names_and_every_link_alone() {
     assert!(dir.create_new_file(link).is_err());
 
     fs::hard_link(&outside, base.join("root/hard")).unwrap();
+    let count = || links(&dir.open_file(hard).unwrap()).unwrap();
     let seen = FileVersion::of(&dir.open_file(hard).unwrap()).unwrap();
+    assert_eq!(count(), 2);
     dir.replace_file(hard, b"new", Some(seen)).unwrap();
+    dir.sync().unwrap();
+    assert_eq!(count(), 1);
     assert_eq!(fs::read(base.join("root/hard")).unwrap(), b"new");
     assert_eq!(fs::read(&outside).unwrap(), b"outside");
 

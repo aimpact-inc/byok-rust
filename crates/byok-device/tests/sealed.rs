@@ -424,6 +424,7 @@ fn binding(
 fn offer(categories: &[SealedCategory], epoch: i64, sealed: Option<SealedInput>) -> SealedOffer {
     let plain = r#"{"agentRef":{"agentId":"agent-1","profileRevision":"rev-1"},
         "target":{"lane":"auto"},"session":{"mode":"fresh"},"instruction":"in plain",
+        "agentMemory":"none",
         "egressPolicy":{"policyRevision":"r",
             "activity":{"delivery":"latest-value","maxCoalesceMs":1,"maxEventBytes":16384},
             "reliable":{"maxPendingEventsPerAgent":1,"maxPendingBytesPerAgent":1,
