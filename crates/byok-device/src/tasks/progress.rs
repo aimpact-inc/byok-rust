@@ -13,7 +13,7 @@ use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::{BlobRef, ToolCallId};
 use byok_wire::v9::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, Spill, SpilledBytes, SpilledContentType,
-    SpilledField, ToolValue, UnstoredReason,
+    SpilledField, ToolValue, UnstoredReason, is_readable_todo_result,
 };
 use byok_wire::v9::json::{Json, Object};
 use byok_wire::v9::lifecycle::{PlainProgress, Progress};
@@ -318,45 +318,28 @@ impl Stream {
     /// progress counts are not lost without retaining completed or failed calls as pending.
     fn clear_keeping_latest_todo(&mut self) {
         let mut latest_pair: Option<(Option<usize>, usize)> = None;
-        let mut latest_unnamed_use: Option<usize> = None;
-        let mut pending_uses: HashMap<String, usize> = HashMap::new();
+        let mut latest_unnamed_use: HashMap<&str, usize> = HashMap::new();
+        let mut pending_uses: HashMap<&str, usize> = HashMap::new();
         for (index, item) in self.events.iter().enumerate() {
             match &item.event {
                 AgentEvent::ToolUse {
-                    tool,
-                    tool_call_id,
-                    spill: None,
-                    ..
+                    tool, tool_call_id, ..
                 } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
                     if let Some(id) = tool_call_id {
-                        pending_uses.insert(id.as_str().to_owned(), index);
+                        pending_uses.insert(id.as_str(), index);
                     } else {
-                        latest_unnamed_use = Some(index);
+                        latest_unnamed_use.insert(tool.as_str(), index);
                     }
                 }
                 AgentEvent::ToolResult {
-                    tool,
-                    tool_call_id,
-                    is_error,
-                    spill,
-                    ..
+                    tool, tool_call_id, ..
                 } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
-                    let matched = match tool_call_id {
-                        Some(id) => pending_uses.remove(id.as_str()),
-                        None => latest_unnamed_use.take(),
-                    };
-                    let counts = if tool == "todo" {
-                        *is_error == Some(false) && spill.is_none()
-                    } else {
-                        *is_error != Some(true)
-                            && matched.is_some_and(|i| {
-                                matches!(
-                                    &self.events[i].event,
-                                    AgentEvent::ToolUse { spill: None, .. }
-                                )
-                            })
-                    };
-                    if counts {
+                    let matched = tool_call_id
+                        .as_ref()
+                        .and_then(|id| pending_uses.remove(id.as_str()))
+                        .or_else(|| latest_unnamed_use.remove(tool.as_str()));
+                    let matched_event = matched.map(|i| &self.events[i].event);
+                    if is_readable_todo_result(&item.event, matched_event) {
                         latest_pair = Some((matched, index));
                     }
                 }
@@ -375,7 +358,13 @@ impl Stream {
         let latest_pending_use = pending_uses
             .values()
             .copied()
-            .chain(latest_unnamed_use)
+            .chain(latest_unnamed_use.values().copied())
+            .filter(|&i| {
+                matches!(
+                    &self.events[i].event,
+                    AgentEvent::ToolUse { spill: None, .. }
+                )
+            })
             .max();
         let mut keep = [None, None, None];
         if let Some((use_idx, res_idx)) = latest_pair {
@@ -862,6 +851,117 @@ mod tests {
         assert_eq!(
             todo_progress(kept),
             Some(TodoProgress { done: 3, total: 5 })
+        );
+    }
+
+    #[test]
+    fn overflow_does_not_evict_valid_todo_for_malformed_or_spilled_unnamed_call() {
+        use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+        let valid_output = serde_json::json!({
+            "result": {
+                "details": {
+                    "tasks": [
+                        {"id": 1, "subject": "a", "status": "completed"},
+                        {"id": 2, "subject": "b", "status": "pending"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(
+                1,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    input: None,
+                    tool_call_id: Some(ToolCallId::new("ok").unwrap()),
+                    spill: None,
+                },
+            ),
+            waiting(
+                2,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::parse(&valid_output).unwrap()).unwrap()),
+                    tool_call_id: Some(ToolCallId::new("ok").unwrap()),
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+            // Malformed non-error todo result must NOT evict the valid 1/2 snapshot.
+            waiting(
+                3,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "todo".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::String("not-details".into())).unwrap()),
+                    tool_call_id: Some(ToolCallId::new("bad").unwrap()),
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+            // Spilled unnamed TodoWrite supersedes an earlier unnamed TodoWrite and must not
+            // match or stay pending.
+            waiting(
+                4,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    input: Some(
+                        ToolValue::new(Json::parse(r#"{"todos":[{"status":"pending"}]}"#).unwrap())
+                            .unwrap(),
+                    ),
+                    tool_call_id: None,
+                    spill: None,
+                },
+            ),
+            waiting(
+                5,
+                AgentEvent::ToolUse {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    input: None,
+                    tool_call_id: None,
+                    spill: Some(Spill {
+                        field: SpilledField::Input,
+                        total_bytes: Count::new(100).unwrap(),
+                        omitted_bytes: Count::new(50).unwrap(),
+                        content_type: SpilledContentType::Json,
+                        bytes: SpilledBytes::NotStored(UnstoredReason::new("too long").unwrap()),
+                    }),
+                },
+            ),
+            waiting(
+                6,
+                AgentEvent::ToolResult {
+                    agent_path: None,
+                    tool: "TodoWrite".into(),
+                    mcp: None,
+                    output: Some(ToolValue::new(Json::String("ok".into())).unwrap()),
+                    tool_call_id: None,
+                    is_error: Some(false),
+                    spill: None,
+                },
+            ),
+        ];
+
+        stream.clear_keeping_latest_todo();
+        let kept_ids: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept_ids, [1, 2]);
+        let kept: Vec<&AgentEvent> = stream.events.iter().map(|item| &item.event).collect();
+        assert_eq!(
+            todo_progress(kept),
+            Some(TodoProgress { done: 1, total: 2 })
         );
     }
 }
