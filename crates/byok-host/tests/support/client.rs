@@ -221,7 +221,9 @@ pub fn has_stored(host: &Host, text: &str) -> bool {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 files(&path, found);
-            } else {
+            } else if !path.to_str().unwrap().ends_with("-shm") {
+                // The index of SQLite over its log has no content, and Windows lets nobody read it
+                // while a connection has locked it.
                 found.push(std::fs::read(path).unwrap());
             }
         }

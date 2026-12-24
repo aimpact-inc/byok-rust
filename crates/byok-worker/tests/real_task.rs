@@ -311,15 +311,6 @@ impl Device {
         paths.filter(is_it).collect()
     }
 
-    /// The key of the model service is only where the key store is.
-    #[cfg(unix)]
-    fn assert_wrote_no_key(&self) {
-        let holds = |place: &Path| Stage(place.to_owned()).files_with(OWN_KEY);
-        assert_eq!(holds(&self.root), Vec::<String>::new());
-        assert!(!self.log().contains(OWN_KEY), "{}", self.log());
-        assert_eq!(holds(&self.place.join("keys")).len(), 1);
-    }
-
     fn database(&self, start: &str) -> PathBuf {
         let mut files = self.files(start).into_iter();
         let is_database = |path: &PathBuf| path.extension() == Some("sqlite".as_ref());
@@ -606,6 +597,19 @@ impl Scene {
             complete
         };
         self.results().into_iter().map(answer).collect()
+    }
+
+    /// The key of the model service is only where the key store is, and not even there when the agent
+    /// has a login of its own.
+    #[cfg(unix)]
+    fn assert_device_wrote_no_key(&self) {
+        let device = &self.device;
+        let holds = |place: &Path| Stage(place.to_owned()).files_with(OWN_KEY);
+        assert_eq!(holds(&device.root), Vec::<String>::new());
+        assert!(!device.log().contains(OWN_KEY), "{}", device.log());
+        let is_given = self.target["selection"]["mode"] == "byok-profile";
+        let stored = holds(&device.place.join("keys"));
+        assert_eq!(stored.len(), usize::from(is_given), "{stored:?}");
     }
 
     /// How many messages of this type came in.
