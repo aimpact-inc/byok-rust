@@ -29,4 +29,4 @@ cargo test --workspace --locked
 cargo xtask arch
 ```
 
-`cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，确认纯 crate 能编译到 WASM，并核对公开接口的清单 [api.tsv](api.tsv)。改了公开接口就跑 `cargo xtask api` 重新生成它，别手改。
+`cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，确认纯 crate 能编译到 WASM，并核对公开接口的清单 [api.tsv](api.tsv)。改了公开接口就跑 `cargo xtask api` 重新生成它，别手改。每一列的意思见[架构](docs/architecture.md#公开接口的清单)。
