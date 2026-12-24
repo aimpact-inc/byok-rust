@@ -121,11 +121,12 @@ impl Control for Play {
     }
 }
 
-/// What an agent finds when it opens the images.
+/// What an agent finds when it opens the images. It ends with a dot, because the worker holds back a
+/// letter that can begin the secret in the address of an MCP server, and the secret is random.
 fn seen(images: &[PathBuf]) -> String {
     let of_one = |path: &PathBuf| {
         let content = fs::read_to_string(path).unwrap();
-        format!(" {content}.{}", path.extension().unwrap().display())
+        format!(" {content}.{}.", path.extension().unwrap().display())
     };
     images.iter().map(of_one).collect()
 }
@@ -167,9 +168,11 @@ async fn play(
         text if let Some((_, own)) = text.split_once("[long]") => {
             format!("{}{own}", "0123456789".repeat(20_000))
         }
-        // How much of a long instruction arrived.
+        // How much of a long instruction arrived. What the device puts before it is not the same for
+        // the two devices.
         text => {
-            let marks = text.matches('#').count();
+            let own = text.split_once("[count]");
+            let marks = own.map_or(0, |(_, own)| own.matches('#').count());
             say(speak(&format!("Hello after {marks} marks."))).await;
             return TurnEnd::Completed;
         }
