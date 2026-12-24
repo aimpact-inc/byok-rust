@@ -245,6 +245,17 @@ fn api(protocol: Protocol) -> &'static str {
     }
 }
 
+/// How byok names the protocol that pi calls `name`.
+pub(super) fn parse_api(name: &str) -> Option<Protocol> {
+    match name {
+        "openai-completions" => Some(OpenAiChat),
+        "openai-responses" => Some(OpenAiResponses),
+        "anthropic-messages" => Some(AnthropicMessages),
+        "google-generative-ai" => Some(GoogleGenerativeAi),
+        _ => None,
+    }
+}
+
 /// Whether pi asks the service for it, by a mark, a key or a header.
 fn asks(provider: &Provider, matched: Option<&Preset>, retention: CacheRetention) -> bool {
     let vendor = provider.vendor.as_deref();
@@ -280,8 +291,11 @@ fn asks(provider: &Provider, matched: Option<&Preset>, retention: CacheRetention
     }
 }
 
-/// What pi has to be told about the service.
-pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<Value, OpenError> {
+/// Validates the connection fields shared by session launches and `--list-models` discovery.
+fn connection(
+    provider: &Provider,
+    key: Option<&ProviderKey>,
+) -> Result<(Option<&'static Preset>, Value), OpenError> {
     let refused = |option: &str| Err(OpenError::Unsupported(option.into()));
     provider
         .check_ca_cert()
@@ -303,10 +317,6 @@ pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<V
             Some(found)
         }
     };
-    let retention = provider.cache_retention;
-    if retention.is_some_and(|retention| !asks(provider, matched, retention)) {
-        return refused("cache_retention");
-    }
     let url = Url::parse(&provider.base_url);
     let url =
         url.map_err(|error| OpenError::Failed(format!("the address of the model: {error}")))?;
@@ -325,14 +335,6 @@ pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<V
         "provider": provider.vendor.as_deref().unwrap_or("custom"),
         "api": api(provider.protocol),
         "baseUrl": provider.base_url,
-        "model": provider.model,
-        "contextWindow": provider.context_tokens,
-        "maxTokens": provider.output_tokens,
-        "cacheRetention": match retention.unwrap_or(CacheRetention::Short) {
-            CacheRetention::Short => "short",
-            CacheRetention::Long => "long",
-            CacheRetention::Off => "none",
-        },
         "local": local,
         "useSystemProxy": use_system_proxy,
     });
@@ -348,6 +350,32 @@ pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<V
     if !provider.headers.is_empty() {
         cfg["headers"] = json!(provider.headers);
     }
+    Ok((matched, cfg))
+}
+
+/// What pi has to be told to discover models on this service.
+pub(super) fn discovery_config(
+    provider: &Provider,
+    key: Option<&ProviderKey>,
+) -> Result<Value, OpenError> {
+    connection(provider, key).map(|(_, cfg)| cfg)
+}
+
+/// What pi has to be told about the service.
+pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<Value, OpenError> {
+    let (matched, mut cfg) = connection(provider, key)?;
+    let retention = provider.cache_retention;
+    if retention.is_some_and(|retention| !asks(provider, matched, retention)) {
+        return Err(OpenError::Unsupported("cache_retention".into()));
+    }
+    cfg["model"] = json!(provider.model);
+    cfg["contextWindow"] = json!(provider.context_tokens);
+    cfg["maxTokens"] = json!(provider.output_tokens);
+    cfg["cacheRetention"] = json!(match retention.unwrap_or(CacheRetention::Short) {
+        CacheRetention::Short => "short",
+        CacheRetention::Long => "long",
+        CacheRetention::Off => "none",
+    });
     Ok(cfg)
 }
 
@@ -495,6 +523,23 @@ mod tests {
         assert_eq!(cfg["useSystemProxy"], false);
         assert_eq!(cfg["caCertPath"], service.ca_cert_path.as_deref().unwrap());
         assert_eq!(cfg["headers"]["X-Title"], "byok");
+
+        let discovery = discovery_config(&service, Some(&key)).unwrap();
+        assert_eq!(discovery["provider"], "zai");
+        assert_eq!(discovery["plan"], "coding");
+        assert_eq!(discovery["api"], "anthropic-messages");
+        assert_eq!(discovery["allowLanHttp"], true);
+        assert_eq!(
+            discovery["caCertPath"],
+            service.ca_cert_path.as_deref().unwrap()
+        );
+        assert_eq!(discovery["headers"]["X-Title"], "byok");
+        assert!(discovery.get("model").is_none());
+        assert!(discovery.get("cacheRetention").is_none());
+        for protocol in ALL_APIS {
+            assert_eq!(parse_api(api(*protocol)), Some(*protocol));
+        }
+        assert_eq!(parse_api("unknown-api"), None);
 
         service
             .headers

@@ -190,6 +190,62 @@ async fn session(
         None => return Ok(()),
         Some(ToWorker::Launch(launch)) => (*launch, false),
         Some(ToWorker::Probe(launch)) => (*launch, true),
+        Some(ToWorker::ListProviders {
+            records,
+            executable,
+        }) => {
+            let redactor = Redactor::new(None, &[]);
+            let listing = pi::list_providers(records.into(), executable.into());
+            let answer = tokio::select! {
+                answer = listing => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(presets) => send(out, ToDevice::Providers(presets)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
+        Some(ToWorker::ListModels {
+            records,
+            scratch,
+            executable,
+            provider,
+            provider_key,
+        }) => {
+            let key = if provider_key {
+                match frames.recv().await.transpose()? {
+                    None => return Ok(()),
+                    Some(ToWorker::Key(key)) => Some(key),
+                    Some(_) => return Err(PipeError::Unexpected("the key follows the request")),
+                }
+            } else {
+                None
+            };
+            let redactor = Redactor::new(key.as_ref(), &[]);
+            let listing = pi::list_models(
+                records.into(),
+                scratch.into(),
+                executable.into(),
+                *provider,
+                key,
+            );
+            let answer = tokio::select! {
+                answer = listing => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(models) => send(out, ToDevice::Models(models)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -303,7 +359,13 @@ async fn session(
                     drop(closed);
                 });
             }
-            Some(ToWorker::Launch(_) | ToWorker::Probe(_) | ToWorker::Key(_)) => {
+            Some(
+                ToWorker::Launch(_)
+                | ToWorker::Probe(_)
+                | ToWorker::ListProviders { .. }
+                | ToWorker::ListModels { .. }
+                | ToWorker::Key(_),
+            ) => {
                 return Err(PipeError::Unexpected("the session is already open"));
             }
         }
