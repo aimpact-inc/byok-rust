@@ -139,14 +139,20 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 | M4-1 | `byok-kernel`、`byok-device` | 预先准备输入 | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
 | M4-2 | `byok-device` | 产品自己的 Agent home 投影：产品在编译期实现格式、摘要和写文件 | 用 Salesko 的格式验证，SDK 里没有它的字段；写到一半强杀设备，重启后写完再答复 Host |
 | M4-3 | `byok-device`、`byok-bot-collaboration` | Agent 记忆：开工前读进去，用工具改 | 一个会话记下的内容，下一个会话开工时能读到；只读的任务改不了；同一个会话里，系统提示和已有的历史不变 |
-| M4-4 | `byok-bot-collaboration` | 做梦：定时整理记忆的回合 | 到点只触发一次，Host 重启后不重复；设置关掉后不触发 |
-| M4-5 | `byok-device` | 本机技能 | 任务点名的技能 agent 用得到；设备没有的，在认领前用固定代码拒绝 |
+| M4-5 | `byok-device` | 技能包：用户放在本机技能库里的 | 任务点名的技能 agent 用得到；设备没有的，在认领前用固定代码拒绝 |
 | M4-6 | `byok-device` | 网关启动 stdio 的 MCP server | 任务能调用它的工具，`ToolGate` 拒绝的调用没有执行；任务结束或设备被强杀后，server 的进程全部结束；没有声明的环境变量不传给它 |
-| M4-7 | `byok-worker`、`byok-device` | 内置 Pi 的待办工具，和每个 agent 的“3/5”进度 | 模型能调用待办工具，`ToolGate` 拒绝时没有执行；Pi、Codex 和 Claude Code 的进度都到 Host |
+| M4-8 | `byok-worker` | 内置 Pi 打开网页：给一个网址，读到正文 | `ToolGate` 拒绝的调用没有发出请求；本机和内网的地址被拒绝，重定向过去也一样；太长的正文截断，并告诉模型 |
+| M4-10 | `byok-worker`、`byok-device` | Codex 和 Claude Code 的“3/5”进度 | 两个 agent 清单里的数目都到 Host |
 
-M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。M4-4 依赖 M4-3，其他互不依赖。
+M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。它们互不依赖。
 
-内置 agent 的另外两项也定了：网页读取和搜索归产品，由产品提供 MCP 工具集；子 Agent 不做。
+下面三项在 AiphaBee 切换之后做，不算进 M4 的完成标准，也不挡 M5。先做 M4-7，再做另外两项。
+
+| 工作包 | crate | 内容 | 完成标准 |
+| --- | --- | --- | --- |
+| M4-7 | `byok-worker`、`byok-device` | 内置 Pi 的待办工具 | 模型能调用它，`ToolGate` 拒绝时没有执行；Pi 的“3/5”进度也到 Host |
+| M4-9 | `byok-worker` | 内置 Pi 同时派几个子 Agent。做法在开工前写 ADR | 几个子 Agent 同时做，结果都回到父任务；同时的数目有上限；子 Agent 的每次工具调用都过 `ToolGate`；取消或强杀父任务后，它们的进程全部结束；用量计入父任务；key 仍守住 [I9](spec.md) |
+| M4-4 | `byok-bot-collaboration` | 做梦：每晚整理一次记忆。依赖 M4-3 | 默认关闭，打开之前不触发，也不调用模型；打开后每晚只触发一次，Host 重启后不重复；关掉后不再触发 |
 
 AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果切换前有了真实用户，这一条要重新决定。
 
