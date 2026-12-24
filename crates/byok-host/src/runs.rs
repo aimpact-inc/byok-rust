@@ -10,11 +10,13 @@
 //! Every change goes through here, whoever causes it. So the [`Follower`] sees each of them, and
 //! each new run passes the check of its blobs.
 
+pub(crate) mod approvals;
 mod artifacts;
 pub(crate) mod homes;
 mod readers;
 mod work;
 
+pub use approvals::{ApprovalError, ApprovalVerdict, PendingApproval};
 pub use artifacts::Made;
 pub(crate) use artifacts::NotKept;
 pub use homes::{Home, HomeError, NotTaken, fits};
@@ -202,6 +204,7 @@ impl<J: Join> runs::Join for Together<'_, J> {
             now: self.now,
         };
         let followed = self.runs.follower.follow(followed).await?;
+        let closed_approval = approvals::closing(self.runs, self.tenant, change).await?;
         let mut joined = Joined::default();
         for (added, asked) in [(added, true), (followed, false)] {
             joined.checks.extend(added.checks);
@@ -214,6 +217,7 @@ impl<J: Join> runs::Join for Together<'_, J> {
                 joined.submissions.push((ready.submission, ready.request));
             }
         }
+        joined.rows.extend(closed_approval);
         readers.finish(&mut joined);
         Ok(joined)
     }

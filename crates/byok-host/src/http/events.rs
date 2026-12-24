@@ -2,13 +2,14 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
-use crate::runs::homes;
+use crate::runs::{ApprovalVerdict, approvals, homes};
 use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
 use byok_store::devices::Device;
 use byok_store::{Delivery, Mail};
+use byok_wire::v9::common::NonEmpty;
 use byok_wire::v9::http::{ActivityIngress, Body, Entry, EventsPollResponse};
-use byok_wire::v9::lifecycle::Cancel;
+use byok_wire::v9::lifecycle::{Approve, Cancel, Reject};
 use byok_wire::v9::{Envelope, Header, Int, Payload, Positive, SafeInteger, date_time};
 use http::request::Parts;
 use http::{Response, StatusCode};
@@ -124,6 +125,11 @@ impl App {
             Mail::Row { area, key, version } if area == homes::AREA => {
                 return self.render_home(device, delivery.seq, key, version).await;
             }
+            Mail::Row { area, key, version } if area == approvals::AREA => {
+                return self
+                    .render_approval(device, delivery.seq, key, version)
+                    .await;
+            }
             Mail::Row { area, .. } => {
                 let why = format!("no device gets a row of {area}");
                 return Err(internal(why));
@@ -200,6 +206,46 @@ impl App {
             seq: Some(safe(seq)?.get()),
         };
         entry(header, &Payload::from(message)).map(Some)
+    }
+
+    async fn render_approval(
+        &self,
+        device: &Device,
+        seq: u64,
+        key: &str,
+        version: &str,
+    ) -> Result<Option<Entry>, Stop> {
+        let tenant = &device.tenant;
+        let Some(verdict) = approvals::load_verdict(self.runs.store(), tenant, key, version)
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let approval_id = NonEmpty::new(version).map_err(internal)?;
+        let payload = match verdict.verdict {
+            ApprovalVerdict::Approve => Payload::from(Approve { approval_id }),
+            ApprovalVerdict::Reject { reason } => Payload::from(Reject {
+                reason,
+                approval_id,
+            }),
+        };
+        let id = secret::uuid_of(&[
+            "byok-message-v1",
+            "approval",
+            tenant.as_str(),
+            device.installation.as_str(),
+            key,
+            version,
+        ]);
+        let header = Header {
+            id,
+            ts: date_time(verdict.decided_at),
+            task_id: Some(key.to_owned()),
+            session_ref: None,
+            seq: Some(safe(seq)?.get()),
+        };
+        entry(header, &payload).map(Some)
     }
 }
 
