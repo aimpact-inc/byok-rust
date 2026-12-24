@@ -7,7 +7,7 @@ use super::protect;
 use crate::blobs::{BlobError, Upload};
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
-use crate::sealed::{Keyring, SealedTask};
+use crate::sealed::{Membership, SealedTask};
 use byok_kernel::AttemptId;
 use byok_runtime::{Event, ToolText, TurnEnd};
 use byok_wire::v9::common::{BlobRef, ToolCallId};
@@ -89,7 +89,7 @@ struct Shared {
     post: Post,
     speaker: Speaker,
     uploads: Option<Arc<dyn Upload>>,
-    keys: Option<Arc<Keyring>>,
+    members: Membership,
     streams: Mutex<HashMap<AttemptId, Stream>>,
     deaf_until: Mutex<Option<Instant>>,
 }
@@ -100,21 +100,18 @@ impl Streams {
             post,
             speaker,
             uploads,
-            keys: None,
+            members: Membership::default(),
             streams: Mutex::default(),
             deaf_until: Mutex::default(),
         }))
     }
 
     /// For streams that nobody else has yet.
-    pub fn with_keys(self, keys: Arc<Keyring>) -> Self {
+    pub fn with_keys(self, members: Membership) -> Self {
         let Some(shared) = Arc::into_inner(self.0) else {
             unreachable!("only a new outbox gets keys")
         };
-        Self(Arc::new(Shared {
-            keys: Some(keys),
-            ..shared
-        }))
+        Self(Arc::new(Shared { members, ..shared }))
     }
 
     pub fn open(&self, attempt: &AttemptId, stored: &Stored) {
@@ -291,8 +288,9 @@ impl Streams {
                 unreachable!("nobody counts so far")
             };
             let progress = Progress::Plain(PlainProgress { seq, events });
-            let keys = self.0.keys.as_deref();
-            let Ok(progress) = protect(keys, stream.sealed.as_deref(), progress.into()) else {
+            let keys = self.0.members.keyring();
+            let Ok(progress) = protect(keys.as_deref(), stream.sealed.as_deref(), progress.into())
+            else {
                 continue;
             };
             let id = Uuid::new_v4().to_string();

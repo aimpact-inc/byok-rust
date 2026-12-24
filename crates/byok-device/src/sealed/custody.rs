@@ -1,12 +1,16 @@
 //! What makes this device a member, and the way back to it after a restart.
 
+use super::http::HttpMembers;
+use super::keyring::{MemberHost as _, NoData};
 use super::random;
-use crate::identity::{Installation, Secrets};
+use crate::identity::{Identity, IdentityError, Installation, Secrets, pairing_entry};
+use crate::mailbox::pause;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_platform::key_store::KeyStoreError;
 use byok_store::{MemberStore, StoreError};
 use byok_wire::hpke::P256PublicKey;
+use byok_wire::member::http::{ClientRelay, PAIRING_MS, Registration};
 use byok_wire::member::{
     AnchorError, ChainError, MemberBundle, MemberChain, MemberKeys, PairingVerification,
 };
@@ -17,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::panic::resume_unwind;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 /// Why this device is no member, or not any more. No variant holds a key or a text of the Host.
@@ -27,8 +34,7 @@ pub enum MemberError {
     KeyStore(#[from] KeyStoreError),
     #[error(transparent)]
     Store(#[from] StoreError),
-    /// Only [`Custody::forget`] and a new pairing help. A new key in its place would silently be
-    /// another member.
+    /// Only a new pairing helps. A new key in its place would silently be another member.
     #[error("the member keys in the key store are not ones that this version wrote")]
     Keys,
     #[error("the stored membership is not one that this version wrote")]
@@ -48,18 +54,31 @@ pub enum MemberError {
     Removed,
     #[error("the member chain names a KEM key that this device does not have")]
     KemKey,
+    #[error(transparent)]
+    Host(#[from] NoData),
+    #[error("no client approved this device in time")]
+    Expired,
+    /// After it was one.
+    #[error("this device lost its membership: {0}")]
+    Lost(String),
+}
+
+impl MemberError {
+    /// Nothing is known against this device. Another try can go better.
+    pub fn is_passing(&self) -> bool {
+        matches!(self, Self::Store(_) | Self::Host(NoData::Unreachable(_)))
+    }
+}
+
+/// The longest pause while a user waits for the approval.
+const APPROVAL_PAUSE: Duration = Duration::from_secs(15);
+
+fn unix_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_millis() as u64
 }
 
 type Result<T, E = MemberError> = std::result::Result<T, E>;
-
-/// What the client sends back through the Host after it added the device.
-#[derive(Clone, Copy, Debug)]
-pub struct Relay<'a> {
-    pub client: &'a MemberBundle,
-    /// The chain head at the `add` of this device.
-    pub head: &'a SealedChainHead,
-    pub mac: &'a str,
-}
 
 /// Keeps the member of one installation: see the [module](super) for what is where.
 #[derive(Clone)]
@@ -165,8 +184,24 @@ fn contains(chain: &MemberChain, head: &SealedChainHead) -> bool {
 }
 
 impl Custody {
+    /// The member of the installation that `identity` has now. `secrets` is the key store of the
+    /// identity, which deletes the member with the pairing.
+    pub fn of(
+        identity: &Identity,
+        secrets: Arc<dyn Secrets>,
+        store: Arc<dyn MemberStore>,
+    ) -> Result<Self, IdentityError> {
+        let installation = identity.installation().ok_or(IdentityError::Unpaired)?;
+        Ok(Self::new(
+            &installation,
+            secrets,
+            identity.member_entry(),
+            store,
+        ))
+    }
+
     /// `entry` names the keys in `secrets`. It belongs to one device root, like the entry of
-    /// [`Identity`](crate::identity::Identity), and is another one than that.
+    /// [`Identity`], and is another one than that.
     pub fn new(
         installation: &Installation,
         secrets: Arc<dyn Secrets>,
@@ -198,22 +233,157 @@ impl Custody {
         Ok(keys)
     }
 
+    /// Keeps the secret that the user carried from the client, after the pairing that came with it.
+    /// [`Membership::run`](super::Membership::run) does the rest, also after a restart.
+    pub async fn begin(&self, pairing: &PairingVerification) -> Result<()> {
+        self.enroll().await?;
+        let input = pairing.to_input(&self.device);
+        let since = unix_ms().to_string();
+        let mut text = Zeroizing::new(String::with_capacity(since.len() + 1 + input.len()));
+        text.push_str(&since);
+        text.push(' ');
+        text.push_str(&input);
+        self.blocking(move |secrets, entry| secrets.write(&pairing_entry(entry), text.as_bytes()))
+            .await
+    }
+
+    /// The secret of the pairing of this installation, while the client can still answer.
+    async fn pending(&self) -> Result<PairingVerification> {
+        let stored = self
+            .blocking(|secrets, entry| {
+                let stored = secrets.read(&pairing_entry(entry))?;
+                Ok(stored.map(Zeroizing::new))
+            })
+            .await?;
+        let text = stored
+            .as_ref()
+            .and_then(|stored| std::str::from_utf8(stored).ok());
+        let (since, input) = text
+            .and_then(|text| text.split_once(' '))
+            .ok_or(MemberError::NotApproved)?;
+        let (device, pairing) =
+            PairingVerification::from_input(input).map_err(|_| MemberError::NotApproved)?;
+        if device != self.device {
+            return Err(MemberError::NotApproved);
+        }
+        // A clock that is behind the start says nothing about the age.
+        let age = since
+            .parse()
+            .ok()
+            .and_then(|since| unix_ms().checked_sub(since));
+        let valid = age.is_some_and(|age| age < PAIRING_MS);
+        valid.then_some(pairing).ok_or(MemberError::Expired)
+    }
+
+    async fn drop_pending(&self) -> Result<()> {
+        self.blocking(|secrets, entry| secrets.delete(&pairing_entry(entry)))
+            .await
+    }
+
+    /// The member of this installation: the one that a client approved before, or the one of a pairing
+    /// that waits for its client. It tries again as long as nothing is known against this device, and
+    /// says in `trouble` why it has to.
+    pub(super) async fn join(
+        &self,
+        host: &HttpMembers,
+        trouble: &watch::Sender<String>,
+    ) -> Result<Member> {
+        let (mut tries, mut registered) = (0, false);
+        loop {
+            let tried = match self.approval().await {
+                Ok(_) => self.rejoin(host).await.map(Some),
+                Err(MemberError::NotApproved) => self.pair(host, &mut registered).await,
+                Err(error) => Err(error),
+            };
+            match tried {
+                Ok(Some(member)) => return Ok(member),
+                Ok(None) => {}
+                Err(error) if error.is_passing() => {
+                    let error = error.to_string();
+                    trouble.send_if_modified(|last| {
+                        let is_new = *last != error;
+                        *last = error;
+                        is_new
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            // A user waits for the first approval.
+            let longest = if registered {
+                APPROVAL_PAUSE
+            } else {
+                Duration::MAX
+            };
+            sleep(pause(tries).min(longest)).await;
+            tries += 1;
+        }
+    }
+
+    async fn rejoin(&self, host: &HttpMembers) -> Result<Member> {
+        self.drop_pending().await?;
+        self.resume(&host.chain(0).await?).await
+    }
+
+    /// `None` until the client has answered. The secret goes when it is of no use any more.
+    async fn pair(&self, host: &HttpMembers, registered: &mut bool) -> Result<Option<Member>> {
+        let paired = self.try_to_pair(host, registered).await;
+        let ends = match &paired {
+            Ok(member) => member.is_some(),
+            Err(MemberError::NotApproved) => false,
+            Err(error) => !error.is_passing(),
+        };
+        if ends {
+            // The next start does this again when it fails now.
+            let _ = self.drop_pending().await;
+        }
+        paired
+    }
+
+    async fn try_to_pair(
+        &self,
+        host: &HttpMembers,
+        registered: &mut bool,
+    ) -> Result<Option<Member>> {
+        let pairing = self.pending().await?;
+        let keys = self.enroll().await?;
+        if !*registered {
+            let member = keys.bundle();
+            let mac = pairing.device_mac(&self.tenant, &member);
+            let mac = mac.map_err(|_| MemberError::Keys)?;
+            host.register(&Registration { member, mac }).await?;
+            *registered = true;
+        }
+        let relay = host.relay().await?.filter(|relay| {
+            // The Host may have changed it. The one of the client can still come.
+            pairing.verify_client_mac(&relay.client, &relay.head, &relay.mac)
+        });
+        let Some(relay) = relay else {
+            return Ok(None);
+        };
+        let entries = host.chain(0).await?;
+        // The Host may have taken its time.
+        self.pending().await?;
+        self.approve(keys, &pairing, &relay, &entries)
+            .await
+            .map(Some)
+    }
+
     /// Trusts a chain because the client that the user paired with added this device to it, and keeps
     /// what [`Self::resume`] needs. `entries` is the whole chain.
     pub async fn approve(
         &self,
         keys: MemberKeys,
         pairing: &PairingVerification,
-        relay: Relay<'_>,
+        relay: &ClientRelay,
         entries: &[String],
     ) -> Result<Member> {
-        if !pairing.verify_client_mac(relay.client, relay.head, relay.mac) {
+        if !pairing.verify_client_mac(&relay.client, &relay.head, &relay.mac) {
             return Err(MemberError::Relay);
         }
         let own = keys.bundle();
         let approver = relay.client.signing_key().clone();
         let tenant = self.tenant.clone();
-        let head = Some(relay.head);
+        let head = Some(&relay.head);
         let anchored = MemberChain::from_anchor(tenant, &texts(entries), &own, &approver, head)?;
         let approval = Approval {
             own,
@@ -232,13 +402,7 @@ impl Custody {
     /// Walks the whole chain again. It has to contain what this device verified before, so a Host
     /// cannot take a removal back.
     pub async fn resume(&self, entries: &[String]) -> Result<Member> {
-        let keys = self.keys().await?.ok_or(MemberError::NotApproved)?;
-        let record = self.store.load().await?.ok_or(MemberError::NotApproved)?;
-        let approval = Approval::decode(&record).ok_or(MemberError::Record)?;
-        // The record of an earlier installation stays until a client approves this one.
-        if approval.own.id() != keys.id() {
-            return Err(MemberError::NotApproved);
-        }
+        let (keys, approval) = self.approval().await?;
         let anchored = MemberChain::from_anchor(
             self.tenant.clone(),
             &texts(entries),
@@ -256,6 +420,18 @@ impl Custody {
             chain,
             approval,
         })
+    }
+
+    /// What an earlier approval left.
+    async fn approval(&self) -> Result<(MemberKeys, Approval)> {
+        let keys = self.keys().await?.ok_or(MemberError::NotApproved)?;
+        let record = self.store.load().await?.ok_or(MemberError::NotApproved)?;
+        let approval = Approval::decode(&record).ok_or(MemberError::Record)?;
+        // The record of an earlier installation stays until a client approves this one.
+        if approval.own.id() != keys.id() {
+            return Err(MemberError::NotApproved);
+        }
+        Ok((keys, approval))
     }
 
     /// Drops the keys. Without them the stored record names nobody, so this is one write.

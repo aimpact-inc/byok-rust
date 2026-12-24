@@ -55,7 +55,7 @@ byok-store = { workspace = true, features = ["files", "sqlite"] }
 byok-wire = { path = "../byok-wire" }
 byok-worker = { path = ".", features = ["testing"] }
 ed25519-dalek.workspace = true
-getrandom.workspace = true
+getrandom = { workspace = true, features = ["sys_rng"] }
 http = "1"
 http-body = "1"
 hyper = { version = "1", features = ["http1", "server"] }

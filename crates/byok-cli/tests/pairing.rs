@@ -208,6 +208,14 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
     }
     let empty = machine.byok(&host, "\n").await;
     assert_eq!(empty.exit, 2, "{}", empty.text);
+    // Before the Host is asked, so the code is still good.
+    let e2ee = [&host[..], &["--e2ee"]].concat();
+    for wrong in ["CODE", "CODE.SECRET"] {
+        let said = machine.byok(&e2ee, wrong).await;
+        assert_eq!(said.exit, 2, "{}", said.text);
+        assert!(!said.text.contains(wrong), "{}", said.text);
+        assert_eq!(machine.stored(), Vec::<String>::new());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
