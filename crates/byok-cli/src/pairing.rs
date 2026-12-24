@@ -47,12 +47,18 @@ pub(crate) fn pair(
     open_keys: impl Fn() -> Result<Box<dyn Secrets>, Failure>,
 ) -> Result<String, Failure> {
     let secrets = open_keys()?;
-    let Some(name) = options.name.or_else(host_name) else {
-        let why = "this machine has no name, so give the device one with --name";
-        return Err(Failure::new(Exit::Usage, why));
+    let device_name = match options.name {
+        Some(explicit) => DeviceName::new(explicit).map_err(|error| {
+            Failure::new(Exit::Usage, format!("the name of the device: {error}"))
+        })?,
+        None => host_name()
+            .as_deref()
+            .and_then(default_device_name)
+            .ok_or_else(|| {
+                let why = "this machine has no name, so give the device one with --name";
+                Failure::new(Exit::Usage, why)
+            })?,
     };
-    let device_name = DeviceName::new(name)
-        .map_err(|error| Failure::new(Exit::Usage, format!("the name of the device: {error}")))?;
     let missing = |what| Failure::new(Exit::Usage, format!("{what} is missing"));
     let host = options.host.or_else(|| config.host.clone());
     let product = options.product.or_else(|| config.product.clone());
@@ -254,4 +260,65 @@ fn reports_in(mailbox: &Path) -> Result<usize, Failure> {
     // A mailbox that nobody can read keeps nobody from forgetting it.
     let waiting = waiting.unwrap_or_default();
     Ok(waiting.iter().filter(|one| !one.letter.droppable).count())
+}
+
+/// Derives a valid default [`DeviceName`] from the OS hostname.
+///
+/// POSIX `gethostname` may return up to 255 bytes while wire v9 `DeviceName` caps at 64 UTF-16
+/// code units with no control characters. Explicit `--name` values are validated fail-closed via
+/// `DeviceName::new` instead of calling this helper.
+fn default_device_name(raw: &str) -> Option<DeviceName> {
+    const MAX_UTF16_UNITS: usize = 64;
+    let mut name = String::new();
+    let mut units = 0usize;
+    for ch in raw.chars().filter(|ch| !ch.is_control()) {
+        let len = ch.len_utf16();
+        if units + len > MAX_UTF16_UNITS {
+            break;
+        }
+        name.push(ch);
+        units += len;
+    }
+    DeviceName::new(name).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_device_name;
+
+    #[test]
+    fn default_device_name_preserves_short_hostname() {
+        let name = default_device_name("macbook-pro.local").expect("valid device name");
+        assert_eq!(name.as_str(), "macbook-pro.local");
+    }
+
+    #[test]
+    fn default_device_name_truncates_long_ascii_hostname_to_64_utf16_units() {
+        let long = "Mac-1766598000000-github-actions-macos-26-runner-long-hostname.local";
+        assert!(long.encode_utf16().count() > 64);
+        let name = default_device_name(long).expect("truncated hostname is valid");
+        assert_eq!(name.as_str().encode_utf16().count(), 64);
+        assert_eq!(name.as_str(), &long[..64]);
+    }
+
+    #[test]
+    fn default_device_name_respects_surrogate_pair_boundary_at_63_64_utf16_units() {
+        let boundary_63 = format!("{}🦀z", "a".repeat(63));
+        let capped_63 = default_device_name(&boundary_63).expect("valid at 63");
+        assert_eq!(capped_63.as_str(), "a".repeat(63));
+        assert_eq!(capped_63.as_str().encode_utf16().count(), 63);
+
+        let boundary_64 = format!("{}🦀z", "a".repeat(62));
+        let capped_64 = default_device_name(&boundary_64).expect("valid at 64");
+        assert_eq!(capped_64.as_str(), format!("{}🦀", "a".repeat(62)));
+        assert_eq!(capped_64.as_str().encode_utf16().count(), 64);
+    }
+
+    #[test]
+    fn default_device_name_strips_control_chars_and_rejects_empty() {
+        assert!(default_device_name("").is_none());
+        assert!(default_device_name("\0\n\r\t\x1b").is_none());
+        let cleaned = default_device_name("host\n\tname\x07").expect("cleaned hostname");
+        assert_eq!(cleaned.as_str(), "hostname");
+    }
 }
