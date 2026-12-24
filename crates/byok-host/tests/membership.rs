@@ -183,7 +183,7 @@ async fn a_device_is_a_member_from_its_approval_to_its_removal() {
     device.is("joining").await;
     client.relay(host, &stage.id, &stage.pairing).await;
     device.is("present").await;
-    stage.says(&device, "one,sealed-payload-v1").await;
+    stage.says(&device, "one,sealed-content-v2").await;
     assert_eq!(stage.secrets.pending(), None);
 
     device.ends.abort();

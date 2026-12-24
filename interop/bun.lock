@@ -6,16 +6,11 @@
       "name": "byok-rust-interop",
       "dependencies": {
         "@byok-sdk/core": "0.57.0",
-        "@byok-sdk/protocol": "0.57.0",
       },
     },
   },
   "packages": {
     "@byok-sdk/core": ["@byok-sdk/core@0.57.0", "", { "dependencies": { "zod": "^4.6.6" } }, "sha512-mvdXvNUXDTfD2KE/hyO79UbousTCS4QaEUACpcBBYG71fC/jnickUqJnRmiuZB0+N5NVEXW84NTJreadh+uSMA=="],
-
-    "@byok-sdk/protocol": ["@byok-sdk/protocol@0.57.0", "", { "dependencies": { "@cfworker/json-schema": "4.1.1", "zod": "^4.6.6" } }, "sha512-p1lUYCP4648BAnQ7olov4KLVfEGKLbQsg302G954JBjmjiMff3gvT894kd04cGHvDLjBMPDrQeVe2k2700ZIug=="],
-
-    "@cfworker/json-schema": ["@cfworker/json-schema@4.1.1", "", {}, "sha512-gAmrUZSGtKc3AiBL71iNWxDsyUC5uMaKKGdvzYsBoTW/xi42JQHl7eKV2OYzCUqvc+D2RCcf7EXY2iCyFIk6og=="],
 
     "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
   }
