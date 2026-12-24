@@ -94,6 +94,7 @@ pub(super) fn answer(bytes: &[u8], kind: ImageFormat, stop: &Stop) -> Result<Ans
             mime_type: sent.to_mime_type(),
             bytes,
         }),
+        details: None,
         failed: false,
     })
 }

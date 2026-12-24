@@ -33,7 +33,7 @@ impl PiTools {
     fn definitions_of_built_in(&self) -> impl Iterator<Item = &'static Definition> {
         let read_only = self.read_only;
         let all = definitions().iter();
-        all.filter(move |tool| tool.reads_only || !read_only)
+        all.filter(move |tool| crate::tools::is_for_read_only(tool) || !read_only)
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
@@ -89,7 +89,11 @@ impl Image {
 fn result(answer: Answer) -> Value {
     let mut content = vec![json!({"type": "text", "text": answer.text})];
     content.extend(answer.image.as_ref().map(Image::content));
-    json!({"content": content, "isError": answer.failed})
+    let mut value = json!({"content": content, "isError": answer.failed});
+    if let Some(details) = answer.details {
+        value["details"] = details;
+    }
+    value
 }
 
 /// The tools by the name that the model sees, which is the same one that other agents make.

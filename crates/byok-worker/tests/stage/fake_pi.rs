@@ -3,6 +3,7 @@
 
 use crate::stage::{HEARD, INSTRUCTIONS};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         prompt: String::new(),
         turns: 0,
         open: 0,
+        pending_tools: BTreeMap::new(),
         results: Vec::new(),
     };
     let stage = crate::stage();
@@ -99,6 +101,8 @@ struct Pi {
     turns: usize,
     /// How many calls run.
     open: usize,
+    /// Pending external tool calls by `requestId` -> `(toolCallId, toolName)`.
+    pending_tools: BTreeMap<String, (String, String)>,
     results: Vec<String>,
 }
 
@@ -138,9 +142,42 @@ impl Pi {
         match kind {
             "prompt" => self.begin(),
             "external_tool_response" => {
-                let result = frame["result"]["content"][0]["text"].as_str();
-                let result = result.or(frame["error"].as_str()).unwrap();
-                self.results.push(result.into());
+                let request_id = frame["requestId"].as_str().unwrap().to_owned();
+                let (is_error, wire_result, text) = if let Some(error) = frame["error"].as_str() {
+                    (
+                        true,
+                        json!({"content": [{"type": "text", "text": error}], "details": null}),
+                        error.to_owned(),
+                    )
+                } else {
+                    let raw = frame["result"].clone();
+                    let is_error = raw["isError"] == true;
+                    let text = raw["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let details = if is_error {
+                        Value::Null
+                    } else {
+                        json!({"externalToolResult": raw})
+                    };
+                    (
+                        is_error,
+                        json!({"content": raw["content"], "details": details}),
+                        text,
+                    )
+                };
+                if let Some((call_id, tool_name)) = self.pending_tools.remove(&request_id) {
+                    say(&json!({
+                        "type": "tool_execution_end",
+                        "turnId": self.turn,
+                        "toolCallId": call_id,
+                        "toolName": tool_name,
+                        "isError": is_error,
+                        "result": wire_result,
+                    }));
+                }
+                self.results.push(text);
                 self.open -= 1;
                 if self.open == 0 {
                     let text = std::mem::take(&mut self.results).join(",");
@@ -173,17 +210,17 @@ impl Pi {
             }
             "ask" => {
                 self.open = 1;
-                request("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
+                self.dispatch("0", ASK, &json!({"text": rest.replace("(key)", &self.key)}));
             }
             "use" => {
                 let (tool, arguments) = rest.split_once(' ').unwrap();
                 self.open = 1;
-                request("0", tool, &serde_json::from_str(arguments).unwrap());
+                self.dispatch("0", tool, &serde_json::from_str(arguments).unwrap());
             }
             "look" => {
                 self.open = rest.parse().unwrap();
                 for call in 0..self.open {
-                    request(&call.to_string(), LOOK, &json!({}));
+                    self.dispatch(&call.to_string(), LOOK, &json!({}));
                 }
             }
             "quote" => {
@@ -212,6 +249,20 @@ impl Pi {
             "hang" | "late" | "endless" => self.write("on"),
             _ => panic!("{prompt}"),
         }
+    }
+
+    fn dispatch(&mut self, id: &str, tool: &str, arguments: &Value) {
+        let call_id = format!("call-{}-{id}", self.turns);
+        say(&json!({
+            "type": "tool_execution_start",
+            "turnId": self.turn,
+            "toolCallId": call_id,
+            "toolName": tool,
+            "args": arguments,
+        }));
+        self.pending_tools
+            .insert(id.to_owned(), (call_id, tool.to_owned()));
+        request(id, tool, arguments);
     }
 
     fn write(&self, text: &str) {

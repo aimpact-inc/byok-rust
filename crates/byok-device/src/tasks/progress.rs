@@ -778,4 +778,90 @@ mod tests {
         let kept: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
         assert_eq!(kept, [1, 2]);
     }
+
+    #[test]
+    fn overflow_keeps_latest_pi_todo_result_and_drops_failed_todo() {
+        use byok_wire::v9::event::{TodoProgress, todo_progress};
+
+        let pi_output = serde_json::json!({
+            "result": {
+                "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+                "details": {
+                    "action": "update",
+                    "nextId": 6,
+                    "tasks": [
+                        {"id": 1, "subject": "one", "status": "completed"},
+                        {"id": 2, "subject": "two", "status": "completed"},
+                        {"id": 3, "subject": "three", "status": "completed"},
+                        {"id": 4, "subject": "four", "status": "in_progress"},
+                        {"id": 5, "subject": "five", "status": "pending"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let mut stream = empty_stream();
+        let room = stream.event_bytes;
+        let feed = |stream: &mut Stream, event: Event| {
+            for (translated, _) in stream.translate(event, room) {
+                stream.keep(translated, room);
+            }
+        };
+        feed(
+            &mut stream,
+            Event::ToolStarted {
+                call: "pi-todo-1".into(),
+                name: "todo".into(),
+                input: Some(ToolText::Whole(
+                    r#"{"action":"update","id":3,"status":"completed"}"#.into(),
+                )),
+            },
+        );
+        feed(
+            &mut stream,
+            Event::ToolEnded {
+                call: "pi-todo-1".into(),
+                failed: false,
+                output: Some(ToolText::Whole(pi_output)),
+            },
+        );
+        // Subsequent failed todo call and >256 KiB of text before start.
+        feed(
+            &mut stream,
+            Event::ToolStarted {
+                call: "pi-todo-2".into(),
+                name: "todo".into(),
+                input: Some(ToolText::Whole(
+                    r#"{"action":"update","id":1,"status":"pending"}"#.into(),
+                )),
+            },
+        );
+        feed(
+            &mut stream,
+            Event::ToolEnded {
+                call: "pi-todo-2".into(),
+                failed: true,
+                output: Some(ToolText::Whole("illegal transition".into())),
+            },
+        );
+        for _ in 0..8 {
+            feed(
+                &mut stream,
+                Event::Text {
+                    delta: "x".repeat(40_000),
+                },
+            );
+        }
+        let buffered_bytes: usize = stream.events.iter().map(|item| item.bytes).sum();
+        assert!(buffered_bytes > MOST_BATCH_BYTES);
+
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<&AgentEvent> = stream.events.iter().map(|item| &item.event).collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            todo_progress(kept),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+    }
 }

@@ -6215,6 +6215,7 @@ byok-worker	byok_worker::drivers	function	drivers	pub fn byok_worker::drivers() 
 byok-worker	byok_worker::run	function	run	pub fn byok_worker::run(alloc::vec::Vec<byok_worker::Driver>) -> std::process::ExitCode	all	-
 byok-worker	byok_worker::tools	module	tools	pub mod byok_worker::tools	all	-
 byok-worker	byok_worker::tools::Answer	struct	Answer	pub struct byok_worker::tools::Answer	all	-
+byok-worker	byok_worker::tools::Answer::details	field	details	pub byok_worker::tools::Answer::details: core::option::Option<serde_json::value::Value>	all	-
 byok-worker	byok_worker::tools::Answer::failed	field	failed	pub byok_worker::tools::Answer::failed: bool	all	-
 byok-worker	byok_worker::tools::Answer::image	field	image	pub byok_worker::tools::Answer::image: core::option::Option<byok_worker::tools::Image>	all	-
 byok-worker	byok_worker::tools::Answer::text	field	text	pub byok_worker::tools::Answer::text: alloc::string::String	all	-

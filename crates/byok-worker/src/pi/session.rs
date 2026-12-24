@@ -568,11 +568,15 @@ impl Link {
                 self.event(state, Event::ToolStarted { call, name, input });
             }
             "tool_execution_end" => {
-                let (call, failed) = (text("toolCallId"), frame["isError"] == true);
+                let (call, name, failed) = (
+                    text("toolCallId"),
+                    text("toolName"),
+                    frame["isError"] == true,
+                );
                 let ended = Event::ToolEnded {
                     call,
                     failed,
-                    output: output(&frame["result"]),
+                    output: output(&name, &frame["result"], failed),
                 };
                 self.event(state, ended);
             }
@@ -717,7 +721,28 @@ impl Link {
     }
 }
 
-fn output(result: &Value) -> Option<ToolText> {
+fn output(tool_name: &str, result: &Value, failed: bool) -> Option<ToolText> {
+    // pi-runtime wraps an external tool's raw response in `result.details.externalToolResult`.
+    // Project successful `todo` calls onto wire v9's `output.result.details.tasks` contract so
+    // Host `todo_progress` folds Pi's step counts without exposing `details` to the model.
+    if tool_name == "todo"
+        && !failed
+        && let Some(details) = result
+            .get("details")
+            .and_then(|details| details.get("externalToolResult"))
+            .and_then(|raw| raw.get("details"))
+            .filter(|details| details.is_object())
+    {
+        return Some(ToolText::Whole(
+            json!({
+                "result": {
+                    "content": result["content"],
+                    "details": details,
+                }
+            })
+            .to_string(),
+        ));
+    }
     let parts = result["content"].as_array()?.iter().map(|part| {
         let kind = part["mimeType"].as_str().or(part["type"].as_str());
         let text = part["text"].as_str().map(ToOwned::to_owned);
@@ -1145,5 +1170,79 @@ mod tests {
             assert!(pi.events.is_closed());
             assert_eq!(pi.link.prompt(says("b")), Err(ControlError::Closed));
         }
+    }
+
+    #[test]
+    fn todo_tool_execution_end_projects_details_for_wire_progress_and_skips_errors_and_other_tools()
+    {
+        use byok_wire::v9::common::ToolCallId;
+        use byok_wire::v9::event::{AgentEvent, TodoProgress, ToolValue, todo_progress};
+        use byok_wire::v9::json::Json;
+
+        let pi = Pi::new(16);
+        let todo_result = json!({
+            "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+            "details": {
+                "externalToolResult": {
+                    "content": [{"type": "text", "text": "Updated #3 (in_progress → completed)"}],
+                    "isError": false,
+                    "details": {
+                        "action": "update",
+                        "nextId": 6,
+                        "tasks": [
+                            {"id": 1, "subject": "a", "status": "completed"},
+                            {"id": 2, "subject": "b", "status": "completed"},
+                            {"id": 3, "subject": "c", "status": "completed"},
+                            {"id": 4, "subject": "d", "status": "in_progress"},
+                            {"id": 5, "subject": "e", "status": "pending"}
+                        ]
+                    }
+                }
+            }
+        });
+        let Some(ToolText::Whole(projected)) = output("todo", &todo_result, false) else {
+            panic!("expected projected json output");
+        };
+        let events = [
+            AgentEvent::ToolUse {
+                agent_path: None,
+                tool: "todo".into(),
+                mcp: None,
+                input: Some(
+                    ToolValue::new(Json::parse(r#"{"action":"update"}"#).unwrap()).unwrap(),
+                ),
+                tool_call_id: Some(ToolCallId::new("call-1").unwrap()),
+                spill: None,
+            },
+            AgentEvent::ToolResult {
+                agent_path: None,
+                tool: "todo".into(),
+                mcp: None,
+                output: Some(ToolValue::new(Json::parse(&projected).unwrap()).unwrap()),
+                tool_call_id: Some(ToolCallId::new("call-1").unwrap()),
+                is_error: Some(false),
+                spill: None,
+            },
+        ];
+        assert_eq!(
+            todo_progress(&events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // Failed todo call stays plain text (never projects details).
+        assert_eq!(
+            output("todo", &todo_result, true),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        // Non-todo tools (e.g. MCP servers) never have custom `details` projected onto output.
+        assert_eq!(
+            output("mcp__host__ask", &todo_result, false),
+            Some(ToolText::Whole(
+                "Updated #3 (in_progress → completed)".into()
+            ))
+        );
+        drop(pi);
     }
 }
