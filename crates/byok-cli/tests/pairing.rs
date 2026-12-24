@@ -218,6 +218,26 @@ async fn a_code_is_never_an_argument_and_never_repeated() {
     }
 }
 
+/// The real program, because the one of the tests has it open. It refuses before it opens the key
+/// store of whoever runs this.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_does_not_pair_for_sealed_tasks_yet() {
+    let machine = Machine::new();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_byok"));
+    command.arg("--root").arg(machine.path("root"));
+    command.args([
+        "pair",
+        "https://host.example",
+        "--product",
+        PRODUCT,
+        "--e2ee",
+    ]);
+    let said = run(&mut command, "CODE.SECRET").await;
+    assert_eq!(said.exit, 2, "{}", said.text);
+    assert!(said.text.contains("not open yet"), "{}", said.text);
+    assert!(!machine.path("root").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_config_file_answers_what_the_command_leaves_out() {
     let (coordinator, machine) = (Coordinator::start().await, Machine::new());

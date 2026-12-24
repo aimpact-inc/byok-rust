@@ -155,9 +155,9 @@ impl MemberStore for Disk {
 #[derive(Default)]
 struct Host {
     entries: Mutex<Vec<String>>,
-    /// Entries that the first reading leaves out.
-    held_back: Mutex<usize>,
     packages: Mutex<BTreeMap<i64, String>>,
+    /// How often a device asked for a package.
+    asked: AtomicUsize,
     away: AtomicBool,
 }
 
@@ -170,12 +170,12 @@ impl MemberHost for Remote {
             return Err(NoData::Unreachable("away".into()));
         }
         let entries = self.0.entries.lock().unwrap();
-        let held_back = std::mem::take(&mut *self.0.held_back.lock().unwrap());
         let from = usize::try_from(seq).unwrap();
-        Ok(entries[from..entries.len() - held_back].to_vec())
+        Ok(entries[from..].to_vec())
     }
 
     async fn key_package(&self, _: &NonEmpty, epoch: Positive) -> Result<Option<String>, NoData> {
+        self.0.asked.fetch_add(1, Ordering::Relaxed);
         Ok(self.0.packages.lock().unwrap().get(&epoch.get()).cloned())
     }
 }
@@ -289,7 +289,7 @@ impl Stage {
     /// What `sender` seals with the scope key of `epoch`.
     fn seal(
         &self,
-        sender: &MemberId,
+        sender: &MemberKeys,
         head: &SealedChainHead,
         epoch: (i64, &ScopeKey),
         binding: &Binding,
@@ -312,7 +312,7 @@ impl Stage {
         SealedInput::new(sealed).unwrap()
     }
 
-    fn offer_of(&self, sender: &MemberId, content: &Value) -> SealedOffer {
+    fn offer_of(&self, sender: &MemberKeys, content: &Value) -> SealedOffer {
         let sealed = self.seal(
             sender,
             &self.head(),
@@ -323,9 +323,20 @@ impl Stage {
         offer(&BOTH, 1, Some(sealed))
     }
 
+    /// The content as it is, with a signature of `other`.
+    fn signed_by(&self, other: &MemberKeys, sealed: &SealedFields) -> SealedInput {
+        let offer = self.offer_of(other, &json!({ "instruction": "run" }));
+        let signature = offer.sealed.unwrap().signature.clone();
+        SealedInput::new(SealedFields {
+            signature,
+            ..sealed.clone()
+        })
+        .unwrap()
+    }
+
     /// An offer without a fault.
     fn offer(&self) -> SealedOffer {
-        self.offer_of(self.client.id(), &json!({ "instruction": "run" }))
+        self.offer_of(&self.client, &json!({ "instruction": "run" }))
     }
 
     fn steer(&self, id: &str, text: &str) -> SealedSteer {
@@ -338,7 +349,7 @@ impl Stage {
         let key = (1, &self.key);
         SealedSteer {
             steer_id: Uuid::new(id).unwrap(),
-            sealed: self.seal(self.client.id(), &self.head(), key, &bound, content),
+            sealed: self.seal(&self.client, &self.head(), key, &bound, content),
         }
     }
 
@@ -373,14 +384,15 @@ impl Stage {
             },
             other => panic!("{other:?}"),
         };
-        assert_eq!(fields.sender.as_str(), self.device.as_str());
         let opener = Opener {
-            scope_key: epoch.1,
             scope_id: &name(SCOPE),
             min_epoch: number(1),
             binding,
         };
-        let opened = opener.open(fields, None, 1 << 21)?;
+        let device = self.chain.member(&self.device).unwrap();
+        let opened = opener
+            .verify(fields, device, None)?
+            .open(epoch.1, 1 << 21)?;
         Ok(serde_json::from_str(opened.as_json()).unwrap())
     }
 }
@@ -507,7 +519,7 @@ async fn a_sealed_task_goes_in_and_out() {
 async fn an_offer_that_breaks_one_rule_is_not_used() {
     type Break = fn(&mut Stage) -> SealedOffer;
     type Expected = fn(&Why) -> bool;
-    let cases: [(&str, OpenFault, Expected, Break); 17] = [
+    let cases: [(&str, OpenFault, Expected, Break); 19] = [
         (
             "the Host does not answer",
             OpenFault::KeyUnavailable,
@@ -572,25 +584,19 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
                 let binding = binding("task.offer", None, &input);
                 let content = json!({ "instruction": "run" });
                 let key = (1, &stage.key);
-                let sealed = stage.seal(stage.client.id(), &stage.head(), key, &binding, &content);
+                let sealed = stage.seal(&stage.client, &stage.head(), key, &binding, &content);
                 offer(&input, 1, Some(sealed))
             },
         ),
         (
-            "the policy asks for more since the head of the content",
-            OpenFault::PolicyMismatch,
-            |why| matches!(why, Why::BelowPolicy),
+            "the Host holds back the entry that the content names",
+            OpenFault::OpenFailed,
+            |why| matches!(why, Why::ForeignHead),
             |stage| {
-                let input = [SealedCategory::TaskInput];
                 let device = stage.device.clone();
-                stage.policy(&input, &[&device]);
                 stage.policy(&BOTH, &[&device]);
-                *stage.host.held_back.lock().unwrap() = 1;
-                let binding = binding("task.offer", None, &input);
-                let content = json!({ "instruction": "run" });
-                let key = (1, &stage.key);
-                let sealed = stage.seal(stage.client.id(), &stage.head(), key, &binding, &content);
-                offer(&input, 1, Some(sealed))
+                stage.host.entries.lock().unwrap().pop();
+                stage.offer()
             },
         ),
         (
@@ -605,8 +611,19 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
                 let binding = binding("task.offer", None, &BOTH);
                 let content = json!({ "instruction": "run" });
                 let key = (1, &stage.key);
-                let sealed = stage.seal(stage.client.id(), &head, key, &binding, &content);
+                let sealed = stage.seal(&stage.client, &head, key, &binding, &content);
                 offer(&BOTH, 1, Some(sealed))
+            },
+        ),
+        (
+            "another current member signed it",
+            OpenFault::OpenFailed,
+            |why| matches!(why, Why::Open(OpenError::OpenFailed)),
+            |stage| {
+                let other = stage.join(true);
+                let mut offer = stage.offer();
+                offer.sealed = Some(stage.signed_by(&other, offer.sealed.as_ref().unwrap()));
+                offer
             },
         ),
         (
@@ -615,8 +632,20 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
             |why| matches!(why, Why::SenderGone),
             |stage| {
                 let other = stage.join(true);
-                let offer = stage.offer_of(other.id(), &json!({ "instruction": "run" }));
+                let offer = stage.offer_of(&other, &json!({ "instruction": "run" }));
                 stage.change(Change::Remove(other.id()));
+                offer
+            },
+        ),
+        (
+            "the sender is not in the scope any more",
+            OpenFault::OpenFailed,
+            |why| matches!(why, Why::SenderNotInScope),
+            |stage| {
+                let other = stage.join(true);
+                let offer = stage.offer_of(&other, &json!({ "instruction": "run" }));
+                let device = stage.device.clone();
+                stage.policy(&BOTH, &[&device]);
                 offer
             },
         ),
@@ -626,7 +655,7 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
             |why| matches!(why, Why::SenderNotInScope),
             |stage| {
                 let other = stage.join(false);
-                let offer = stage.offer_of(other.id(), &json!({ "instruction": "run" }));
+                let offer = stage.offer_of(&other, &json!({ "instruction": "run" }));
                 let device = stage.device.clone();
                 stage.policy(&BOTH, &[&device, other.id()]);
                 offer
@@ -690,7 +719,7 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
                 let hash = format!("sha256:{}", "1".repeat(64));
                 let blob = json!({ "blobId": "b", "contentHash": hash, "size": 1, "contentType": "text/plain" });
                 let content = json!({ "instruction": { "blobRef": blob } });
-                stage.offer_of(stage.client.id(), &content)
+                stage.offer_of(&stage.client, &content)
             },
         ),
         (
@@ -699,7 +728,7 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
             |why| matches!(why, Why::Open(OpenError::OpenFailed)),
             |stage| {
                 let content = json!({ "instruction": "run", "homeAccess": "memory-reader" });
-                stage.offer_of(stage.client.id(), &content)
+                stage.offer_of(&stage.client, &content)
             },
         ),
     ];
@@ -767,7 +796,7 @@ async fn a_routine_template_opens_until_it_expires() {
         };
         let content = json!({ "instruction": "daily" });
         let key = (1, &stage.key);
-        let sealed = stage.seal(stage.client.id(), &stage.head(), key, &template, &content);
+        let sealed = stage.seal(&stage.client, &stage.head(), key, &template, &content);
         let mut offer = offer(&BOTH, 1, Some(sealed));
         offer.routine_ref = Some(RoutineRef {
             routine_id: name("routine-1"),
@@ -812,6 +841,21 @@ async fn output_is_sealed_only_with_a_key_that_nobody_took_along() {
     assert!(matches!(late.why, Why::NoFreshKey));
     let refused = stage.keyring.protect(&task, report());
     assert_eq!(refused, Err(Unsealable::Key));
+    // A content without the signature of its sender changes nothing, and the Host is asked for no key.
+    let asked = stage.host.asked.load(Ordering::Relaxed);
+    for epoch in [1, 2] {
+        let content = json!({ "instruction": "run" });
+        let bound = binding("task.offer", None, &BOTH);
+        let key = (epoch, &stage.key);
+        let sealed = stage.seal(&stage.client, &stage.head(), key, &bound, &content);
+        let forged = stage.signed_by(&other, &sealed);
+        let refusal = stage.open(&offer(&BOTH, epoch, Some(forged))).await;
+        let why = refusal.unwrap_err().why;
+        assert!(matches!(why, Why::Open(OpenError::OpenFailed)), "{why:?}");
+        let refused = stage.keyring.protect(&task, report());
+        assert_eq!(refused, Err(Unsealable::Key));
+    }
+    assert_eq!(stage.host.asked.load(Ordering::Relaxed), asked);
     // The kernel then ends the task with this code, which needs no key.
     let code = r#"{"reason":"sealed_key_unavailable","retryable":false}"#;
     let code = Payload::decode(MessageType::TaskFail, code).unwrap();
@@ -821,7 +865,7 @@ async fn output_is_sealed_only_with_a_key_that_nobody_took_along() {
     let content = json!({ "instruction": "run" });
     let bound = binding("task.offer", None, &BOTH);
     let key = (2, &next);
-    let sealed = stage.seal(stage.client.id(), &stage.head(), key, &bound, &content);
+    let sealed = stage.seal(&stage.client, &stage.head(), key, &bound, &content);
     stage.open(&offer(&BOTH, 2, Some(sealed))).await.unwrap();
     let sealed = stage.keyring.protect(&task, report()).unwrap();
     let content = stage.read(&sealed, key, &binding("task.fail", None, &output));
@@ -831,7 +875,8 @@ async fn output_is_sealed_only_with_a_key_that_nobody_took_along() {
 #[tokio::test]
 async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
     let output = [SealedCategory::TaskOutput];
-    let stage = stage(&output).await;
+    let mut stage = stage(&output).await;
+    let other = stage.join(false);
     let (task, _) = stage.open(&stage.offer()).await.unwrap();
     let (output_only, _) = stage.open(&offer(&output, 1, None)).await.unwrap();
     let id = "00000000-0000-4000-8000-000000000001";
@@ -845,6 +890,11 @@ async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
     assert!(matches!(refusal.why, Why::NotSealed));
     let renamed = steer("00000000-0000-4000-8000-000000000002");
     let refusal = open(&task, &renamed).await.unwrap_err();
+    assert!(matches!(refusal.why, Why::Open(OpenError::OpenFailed)));
+    // A refused one does not use up the id.
+    let mut forged = steer(id);
+    forged.sealed = stage.signed_by(&other, &forged.sealed);
+    let refusal = open(&task, &forged).await.unwrap_err();
     assert!(matches!(refusal.why, Why::Open(OpenError::OpenFailed)));
     assert_eq!(open(&task, &steer(id)).await.unwrap().text, "go left");
     let refusal = open(&task, &steer(id)).await.unwrap_err();
@@ -1174,7 +1224,7 @@ impl Transport for Wire {
 /// A device with the keys of `stage` that has a sealed offer with this instruction.
 async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
     let content = json!({ "instruction": instruction });
-    device_with(stage, stage.offer_of(stage.client.id(), &content)).await
+    device_with(stage, stage.offer_of(&stage.client, &content)).await
 }
 
 async fn device_with(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir) {
@@ -1320,7 +1370,7 @@ async fn a_sealed_output_has_no_plain_way_beside_it() {
 
     // The names of the files that a reader changed are words of the agent too.
     let content = json!({ "instruction": "note" });
-    let offer = stage.offer_of(stage.client.id(), &content);
+    let offer = stage.offer_of(&stage.client, &content);
     let reader = |terms: &mut Value| terms["homeAccess"] = json!("memory-reader");
     let (line, _directory) = device_with(&stage, changed(offer, &reader)).await;
     let complete = line.until(MessageType::TaskComplete).await;
@@ -1338,7 +1388,7 @@ async fn only_a_steer_that_the_runtime_refused_can_come_again() {
         "contentType": "image/png",
     } });
     let content = json!({ "instruction": "wait", "images": [image] });
-    let offer = stage.offer_of(stage.client.id(), &content);
+    let offer = stage.offer_of(&stage.client, &content);
     let (line, _directory) = device_with(&stage, offer).await;
     line.until(MessageType::TaskStarted).await;
     let sealed = |id, content: &Value| Payload::from(Steer::Sealed(stage.steer_with(id, content)));

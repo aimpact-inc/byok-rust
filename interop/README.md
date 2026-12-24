@@ -1,8 +1,8 @@
 # Interop: Rust and TypeScript read each other
 
-This check runs the Rust crate `byok-wire` against `@byok-sdk/core` and `@byok-sdk/protocol` 0.57.0
-from npm. Every kind runs in both directions with new keys, and each direction changes one byte that
-the other side must refuse. CI runs it in the `interop` job.
+This check runs the Rust crate `byok-wire` against `@byok-sdk/core` 0.57.0 from npm. Every kind runs
+in both directions with new keys, and each direction changes one byte that the other side must refuse.
+CI runs it in the `interop` job.
 
 ## Run it
 
@@ -20,6 +20,6 @@ The Rust side is `crates/byok-wire/examples/interop.rs`, one JSON request and an
 
 ## Not covered
 
-Sealed blob fields (`Sealer::seal_blob` and `Opened::open_blob`). The package has `sealBlob` and
-`openSealedBlob` in its type declarations, but no entry point exports them. A sealed task content that
-is too long for a message is covered: it travels by `ciphertextRef`.
+Sealed contents and sealed blobs, because the pinned TypeScript package has another version of them.
+The vectors in `crates/byok-wire/tests/golden/sealed-content-v2.json` check them. The chain and the key
+packages are covered.
