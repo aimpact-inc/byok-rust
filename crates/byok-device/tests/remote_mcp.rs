@@ -132,6 +132,10 @@ fn assert_no_secret_on_disk(root: &Path, secret: &str) {
             if path.is_dir() {
                 walk(&path, secret);
             } else if path.is_file() {
+                // Windows lets nobody read it while the lock is held, and nothing ever writes to it.
+                if path.ends_with(".byok-device.lock") {
+                    continue;
+                }
                 let bytes = fs::read(&path).unwrap();
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(
