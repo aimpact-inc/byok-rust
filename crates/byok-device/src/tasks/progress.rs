@@ -314,10 +314,11 @@ impl Streams {
 
 impl Stream {
     /// Drops buffered pre-start events on overflow while keeping the latest readable harness todo
-    /// call (`todo`, `TodoWrite`, `update_plan`) so Host progress counts are not lost.
+    /// call (`todo`, `TodoWrite`, `update_plan`) and any latest still-pending todo call so Host
+    /// progress counts are not lost without retaining completed or failed calls as pending.
     fn clear_keeping_latest_todo(&mut self) {
         let mut latest_pair: Option<(Option<usize>, usize)> = None;
-        let mut latest_pending_use: Option<usize> = None;
+        let mut latest_unnamed_use: Option<usize> = None;
         let mut pending_uses: HashMap<String, usize> = HashMap::new();
         for (index, item) in self.events.iter().enumerate() {
             match &item.event {
@@ -329,8 +330,9 @@ impl Stream {
                 } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
                     if let Some(id) = tool_call_id {
                         pending_uses.insert(id.as_str().to_owned(), index);
+                    } else {
+                        latest_unnamed_use = Some(index);
                     }
-                    latest_pending_use = Some(index);
                 }
                 AgentEvent::ToolResult {
                     tool,
@@ -339,9 +341,10 @@ impl Stream {
                     spill,
                     ..
                 } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
-                    let matched = tool_call_id
-                        .as_ref()
-                        .and_then(|id| pending_uses.remove(id.as_str()));
+                    let matched = match tool_call_id {
+                        Some(id) => pending_uses.remove(id.as_str()),
+                        None => latest_unnamed_use.take(),
+                    };
                     let counts = if tool == "todo" {
                         *is_error == Some(false) && spill.is_none()
                     } else {
@@ -369,6 +372,11 @@ impl Stream {
                 | AgentEvent::Usage { .. } => {}
             }
         }
+        let latest_pending_use = pending_uses
+            .values()
+            .copied()
+            .chain(latest_unnamed_use)
+            .max();
         let mut keep = [None, None, None];
         if let Some((use_idx, res_idx)) = latest_pair {
             keep[0] = use_idx;
@@ -688,4 +696,86 @@ fn end_of(text: &str, mut room: usize) -> &str {
         !fits
     });
     &text[before.map_or(0, |(index, character)| index + character.len_utf8())..]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn waiting(id: u64, event: AgentEvent) -> Waiting {
+        Waiting {
+            id,
+            event,
+            bytes: 32,
+            upload: None,
+        }
+    }
+
+    fn todo_use(call_id: &str) -> AgentEvent {
+        AgentEvent::ToolUse {
+            agent_path: None,
+            tool: "TodoWrite".into(),
+            mcp: None,
+            input: Some(
+                ToolValue::new(Json::parse(r#"{"todos":[{"status":"completed"}]}"#).unwrap())
+                    .unwrap(),
+            ),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            spill: None,
+        }
+    }
+
+    fn todo_result(call_id: &str, is_error: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            agent_path: None,
+            tool: "TodoWrite".into(),
+            mcp: None,
+            output: Some(ToolValue::new(Json::String("ok".into())).unwrap()),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            is_error: Some(is_error),
+            spill: None,
+        }
+    }
+
+    fn empty_stream() -> Stream {
+        Stream {
+            started: false,
+            seq: 0,
+            pause: PAUSE,
+            event_bytes: MOST_EVENT_BYTES,
+            tools: HashMap::new(),
+            events: Vec::new(),
+            last: 0,
+            armed: false,
+            sealed: None,
+        }
+    }
+
+    #[test]
+    fn overflow_drops_failed_todo_use_and_keeps_active_pending_use() {
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(1, todo_use("ok-1")),
+            waiting(2, todo_result("ok-1", false)),
+            waiting(3, todo_use("pending-2")),
+            waiting(4, todo_use("failed-3")),
+            waiting(5, todo_result("failed-3", true)),
+        ];
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept, [1, 2, 3]);
+
+        // When no call is pending, a subsequent failed call is not kept either.
+        let mut stream = empty_stream();
+        stream.events = vec![
+            waiting(1, todo_use("ok-1")),
+            waiting(2, todo_result("ok-1", false)),
+            waiting(3, todo_use("failed-2")),
+            waiting(4, todo_result("failed-2", true)),
+        ];
+        stream.clear_keeping_latest_todo();
+        let kept: Vec<u64> = stream.events.iter().map(|item| item.id).collect();
+        assert_eq!(kept, [1, 2]);
+    }
 }
