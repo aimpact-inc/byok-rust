@@ -25,6 +25,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::watch;
 
 const TEXT: &str = "Say hello, at length.";
 
@@ -130,6 +131,9 @@ impl Desk {
         });
         for (name, value) in changes.as_object().unwrap() {
             content["payload"][name] = value.clone();
+            if value.is_null() {
+                content["payload"].as_object_mut().unwrap().remove(name);
+            }
         }
         let content = content.to_string();
         let admitted = self.admission.admit(&offer, &content, &self.place);
@@ -246,6 +250,34 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     });
     let (code, _) = desk.refused(&named, &json!("go")).await;
     assert_eq!(code.as_deref(), Some("runtime_unavailable"));
+}
+
+/// The user turns it on and off while the device runs.
+#[tokio::test]
+async fn only_the_consent_of_the_user_lets_an_agent_work_without_asking() {
+    let mut desk = Desk::new().await;
+    let writer = |session: Value| json!({ "coordinator": null, "session": session });
+    let fresh = || json!({ "mode": "fresh" });
+    let work = desk.admit_with(&writer(fresh())).await.unwrap();
+    assert!(!work.launch.without_asking);
+
+    let (consent, consented) = watch::channel(false);
+    desk.admission = desk.admission.with_consent(consented);
+    for is_on in [true, false] {
+        consent.send_replace(is_on);
+        let coordinator = desk.admit(&auto(), &json!("go")).await.unwrap();
+        assert!(coordinator.launch.read_only && !coordinator.launch.without_asking);
+
+        let work = desk.admit_with(&writer(fresh())).await.unwrap();
+        assert_eq!(work.launch.without_asking, is_on);
+        let session = open(&*work.runtime, work.launch).await.unwrap();
+        session.control.close().await.unwrap();
+        // It goes on only under the choice that it began with.
+        let again = writer(resume("scripted"));
+        assert!(desk.admit_with(&again).await.is_ok());
+        consent.send_replace(!is_on);
+        assert_eq!(refusal(desk.admit_with(&again).await), lost_session());
+    }
 }
 
 #[tokio::test]

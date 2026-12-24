@@ -435,6 +435,7 @@ impl WorkerRuntime {
             tool_gate,
             file_scope,
             read_only,
+            without_asking,
             images,
             skills,
         } = launch;
@@ -459,6 +460,7 @@ impl WorkerRuntime {
             tool_gate: tool_gate.is_some(),
             file_scope,
             read_only,
+            without_asking,
             images,
             skills,
             provider_key: provider_key.is_some(),

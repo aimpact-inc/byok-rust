@@ -207,6 +207,7 @@ impl Workspaces for Seams {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                without_asking: false,
                 images: false,
                 skills: Vec::new(),
             },

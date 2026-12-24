@@ -77,6 +77,10 @@ pub(crate) fn run(
         [] => config.agents.as_deref().unwrap_or_default(),
         named => named,
     };
+    let allowed = Allowed {
+        agents,
+        without_asking: config.run_without_asking,
+    };
     let settings = pairing::settings_of(&pairing)?;
     let root = DeviceRoot::open(path)?;
     let parts = Parts {
@@ -92,10 +96,17 @@ pub(crate) fn run(
     if options.as_service {
         runtime.spawn(service::keep(path.to_owned()));
     }
-    let result = runtime.block_on(work(agents, parts));
+    let result = runtime.block_on(work(allowed, parts));
     // A call that blocks may be left when the device could not stop in time.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result.map(|()| "Stopped.\n".to_owned())
+}
+
+/// What the user lets the agents do.
+#[derive(Clone, Copy)]
+struct Allowed<'a> {
+    agents: &'a [Agent],
+    without_asking: bool,
 }
 
 /// What exists before the first thread.
@@ -144,7 +155,7 @@ pub(crate) fn worker() -> Result<PathBuf, Failure> {
     Ok(program)
 }
 
-async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
+async fn work(allowed: Allowed<'_>, parts: Parts) -> Result<(), Failure> {
     let Parts {
         identity,
         providers,
@@ -178,7 +189,7 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
     pairing::drop_replaced(&path, Some(&pairing), &identity);
     // It starts workers, so it is not dropped when somebody asks to stop.
     let mut beginning = pin!(begin(
-        agents,
+        allowed,
         homes,
         &path,
         worker,
@@ -241,7 +252,7 @@ async fn work(agents: &[Agent], parts: Parts) -> Result<(), Failure> {
 }
 
 async fn begin(
-    agents: &[Agent],
+    allowed: Allowed<'_>,
     homes: Homes,
     path: &Path,
     worker: PathBuf,
@@ -254,7 +265,7 @@ async fn begin(
     let env = environment::of_agents(std::env::vars_os());
     let workers = homes.workers(worker);
     let known = workers.runtimes(env.clone()).await.map_err(failed)?;
-    let candidates = candidates(known, agents)?;
+    let candidates = candidates(known, allowed.agents)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
     let runtimes = Runtimes::new(candidates, providers);
     let scan = runtimes
@@ -297,7 +308,11 @@ async fn begin(
     tell(outbox.trouble(), |trouble| Some(trouble.clone()));
 
     say(format!("running with {}", names.join(", ")));
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone());
+    if allowed.without_asking {
+        say("the agents work without asking you, as the config file says");
+    }
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone())
+        .with_consent(watch::channel(allowed.without_asking).1);
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;

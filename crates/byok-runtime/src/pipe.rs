@@ -147,6 +147,7 @@ pub struct Launch {
     pub tool_gate: bool,
     pub file_scope: Option<Vec<FileRoot>>,
     pub read_only: bool,
+    pub without_asking: bool,
     pub images: bool,
     pub skills: Vec<Skill>,
     /// The next frame is [`ToWorker::Key`].

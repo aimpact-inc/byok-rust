@@ -715,6 +715,7 @@ impl RawWorker {
             tool_gate,
             file_scope: None,
             read_only: false,
+            without_asking: false,
             images: false,
             skills: Vec::new(),
             provider_key,

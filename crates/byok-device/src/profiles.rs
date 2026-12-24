@@ -12,7 +12,7 @@ use crate::identity::hex;
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_kernel::{AgentId, AttemptId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session as Opened, SessionRef};
+use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session as Opened};
 use byok_store::{ProfileStore, StoreError};
 use byok_wire::proof::canonical_json;
 use byok_wire::v9::agent::HomeProjectionPush;
@@ -204,7 +204,7 @@ impl Brief<'_> {
         self,
         attempt: &AttemptId,
         runtime: Arc<dyn Runtime>,
-        resume: Option<&SessionRef>,
+        launch: &Launch,
     ) -> Result<Arc<dyn Runtime>, Declined> {
         let Self {
             profiles,
@@ -216,14 +216,22 @@ impl Brief<'_> {
         let hash = stored
             .as_ref()
             .map(|stored| stored.projection_hash.as_str());
-        let record = serde_json::json!([runtime.descriptor().id.as_str(), revision, hash]);
-        let record = record.to_string();
-        if let Some(session) = resume {
+        let mut record = vec![
+            Some(runtime.descriptor().id.as_str()),
+            Some(&*revision),
+            hash,
+        ];
+        // Codex keeps the permissions that its session began with, also after the user took them back.
+        if launch.without_asking {
+            record.push(Some("without_asking"));
+        }
+        let record = serde_json::json!(record).to_string();
+        if let Some(session) = &launch.resume {
             let began = profiles.store.session(&agent, &session.0).await;
             let began = began.map_err(|_| unreadable())?;
             if began.is_none_or(|began| began != record) {
-                let why = "the session did not begin on this device with this runtime and this \
-                           profile of the agent";
+                let why = "the session did not begin on this device with this runtime, this profile of \
+                           the agent and this choice of the user about questions";
                 return Err(Declined::Unable(Refusal::lost_session(why)));
             }
         }

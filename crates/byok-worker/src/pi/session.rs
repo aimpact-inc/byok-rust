@@ -827,6 +827,7 @@ mod tests {
                 tool_gate: None,
                 file_scope: None,
                 read_only: false,
+                without_asking: false,
                 images: true,
                 skills: Vec::new(),
             };
