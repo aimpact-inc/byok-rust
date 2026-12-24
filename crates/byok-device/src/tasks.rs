@@ -12,7 +12,7 @@
 //! | An offer that asks for a toolset that this device does not have | `task.decline` without a code, retryable |
 //! | An offer that seals `agent-message` or `memory-projection`, alone or beside others | `offer_capability_missing`; when it seals its output, `sealed_key_unavailable`, as from a device without keys |
 //! | An offer that seals its output and asks for a toolset or a message of the agent | The same. Both would leave the device in plain. |
-//! | An offer that seals its output and lets the agent only read its home | The task runs, and the Host does not hear which files changed meanwhile |
+//! | An offer that seals its output | The task runs, and the Host does not hear in plain what became of the memory, such as which files changed or why no session can start with it |
 //! | A sealed offer that does not open, or whose output could not be sealed | The code of its [`Refusal`](crate::sealed::Refusal). Without a [`Keyring`] this is every one. |
 //! | A sealed steer that does not open, or came before | None. It is acknowledged, and has no effect. |
 //! | A sealed offer or steer while the Host does not give the member data for it | None yet. The device tries again, after a pause that grows, and claims nothing until then. |
@@ -45,7 +45,7 @@ pub use offer::Assignment;
 use crate::blobs::Upload;
 use crate::connection::{Speaker, frame, now};
 use crate::executions::{
-    Admitted, Declined, Executions, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged,
+    Admitted, Declined, Executions, NoTurn, Outbox, Outgoing, Refusal, Steer, Turn, Unacknowledged,
     Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
@@ -76,11 +76,11 @@ use byok_wire::v9::offer::Offer;
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
-    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, RuntimeFailure, StepGranularity,
-    TaskFailure, TokenCount, UsageScope, UsageStep,
+    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, ResidentMemoryOverLimit,
+    RuntimeFailure, StepGranularity, TaskFailure, TokenCount, UsageScope, UsageStep,
 };
 use byok_wire::v9::{
-    Checked, Envelope, FailureReason, Int, List, MessageType, Payload, Positive, True,
+    Checked, Count, Envelope, FailureReason, Int, List, MessageType, Payload, Positive, True,
 };
 use offer::Stored;
 use progress::Streams;
@@ -94,7 +94,7 @@ use tokio::time::sleep;
 /// What a device with [`Tasks`] can say of itself in a hello. The Host needs all of it for the offer
 /// of a fresh session. This device sends no reliable egress, so every acknowledgement of it is one
 /// too many, and is ignored.
-pub const CAPABILITIES: [&str; 8] = [
+pub const CAPABILITIES: [&str; 11] = [
     "agent-home-contract",
     "agent-home-projection",
     "agent-home-projection-host-revision",
@@ -103,6 +103,9 @@ pub const CAPABILITIES: [&str; 8] = [
     "agent-egress-fresh-session",
     "input-images",
     "agent-message-egress",
+    "agent-memory-selection",
+    "agent-memory-read-if-admitted",
+    "agent-memory-read-write-if-admitted",
 ];
 
 /// The reason of the report that takes the place of one that the Host refused for ever.
@@ -249,7 +252,7 @@ impl TaskOutbox {
         report: &Report,
         stored: &Stored,
         turn: Option<&Turn>,
-        refusal: Option<&Refusal>,
+        no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
     ) -> Payload {
         let executor = match execution.phase() {
@@ -267,26 +270,30 @@ impl TaskOutbox {
             home_projection: self.profiles.of(&execution.offer().attempt),
             ..evidence(Some(terms.agent_ref.clone()))
         };
+        // What a report says about the memory has no sealed form. It names files as the agent called
+        // them, and the Host asks for it in a term that the client did not seal.
+        let is_sealed = stored.sealed_task().is_some_and(|task| task.seals_output());
+        let memory = turn.filter(|_| !is_sealed).map(|turn| &turn.memory);
         if terms.home_access.is_some() {
-            // It names files as the agent called them, and has no sealed form. The Host asks for it in a
-            // term that the client did not seal.
-            let is_sealed = stored.sealed_task().is_some_and(|task| task.seals_output());
-            let change = turn.and_then(|turn| turn.memory_change.clone());
-            let change = change.filter(|_| !is_sealed);
+            let change = memory.and_then(|memory| memory.change.clone());
             evidence.memory_change = Some(change.unwrap_or(MemoryChange::Unmeasured {}));
         }
+        let over_limit = memory.and_then(|memory| memory.over_limit);
+        let over_limit = over_limit.and_then(|bytes| Count::new(bytes.try_into().ok()?).ok());
+        evidence.resident_memory_over_limit =
+            over_limit.map(|byte_count| ResidentMemoryOverLimit { byte_count });
         let failed = |reason: &str, retryable, recovery| {
-            let class = turn.and_then(|turn| turn.failure.clone());
-            // Before the first turn only the device can say why.
-            let code = refusal.and_then(|refusal| refusal.code.as_ref());
-            let invalid = code == Some(&DeclineCode::InvalidRequest);
-            let class = class.or(invalid.then_some(FailureClass::InvalidRequest));
+            let class = match no_turn {
+                Some(NoTurn::NotStarted(TaskFailure::MemoryStart(_))) if is_sealed => failure(None),
+                Some(NoTurn::NotStarted(class)) => class.clone(),
+                _ => failure(turn.and_then(|turn| turn.failure.clone())),
+            };
             Payload::from(Fail::Plain(PlainFail {
                 recovery,
                 executor: executor.clone(),
                 reason: FailureReason::new(reason),
                 retryable: Some(retryable),
-                failure: Some(failure(class)),
+                failure: Some(class),
                 usage: usage.clone(),
                 prepared_observation: None,
                 evidence: evidence.clone(),
@@ -327,7 +334,10 @@ impl TaskOutbox {
                     cause: None,
                     retryable: *retryable,
                 };
-                let refusal = refusal.cloned().unwrap_or_else(closed);
+                let refusal = match no_turn {
+                    Some(NoTurn::Declined(refusal)) => refusal.clone(),
+                    Some(NoTurn::NotStarted(_)) | None => closed(),
+                };
                 decline(refusal, evidence.agent_ref).into()
             }
             Report::Cancelled => {
@@ -418,14 +428,14 @@ impl Outbox for TaskOutbox {
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
-        refusal: Option<&Refusal>,
+        no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         let stored = Stored::read(offer);
         let Some(report) = execution.report() else {
             unreachable!("only a report is encoded")
         };
-        let payload = self.payload(execution, report, &stored, turn, refusal, cancel_reason);
+        let payload = self.payload(execution, report, &stored, turn, no_turn, cancel_reason);
         let payload = protect(
             self.members.keyring().as_deref(),
             stored.sealed_task().as_ref(),

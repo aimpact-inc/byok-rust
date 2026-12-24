@@ -8,8 +8,8 @@ use crate::content::{
     ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
 use crate::rules::{
-    Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
-    Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
+    Action, Authority, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines,
+    Outcome, Plan, Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
 };
 use crate::store::news::{self, Item, News};
 use crate::store::rows::{Record, change, load};
@@ -247,6 +247,7 @@ impl Context {
 
     pub fn opening(
         &self,
+        authority: Authority,
         target: &ExecutionTarget,
         toolsets: &Option<UniqueList<ToolsetId, 1, 17>>,
         tools_version: String,
@@ -255,6 +256,7 @@ impl Context {
         Opening {
             bot: self.profile.bot.clone(),
             role: self.role,
+            memory: self.role.memory(authority),
             target: target.clone(),
             toolsets: toolsets.clone(),
             tools_version,

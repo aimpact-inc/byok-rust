@@ -309,12 +309,19 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             return reply.close("tool_use");
         }
         "ask" => {
-            let mut call = host_tool(body);
+            let mut call = host_tool(body, &SERVERS, "");
             match rest {
                 "" => {}
                 "nothing" => call.arguments.clear(),
                 arguments => call.arguments = arguments.into(),
             }
+            reply.call(&call)?;
+            return reply.close("tool_use");
+        }
+        // Into the memory of the agent.
+        "save" => {
+            let mut call = host_tool(body, &["mcp__byokagentmemory"], "memory_save");
+            call.arguments = rest.into();
             reply.call(&call)?;
             return reply.close("tool_use");
         }
@@ -372,15 +379,18 @@ fn shell(body: &Value, command: &str) -> ToolCall {
 /// The servers of the tests, and that of the device.
 const SERVERS: [&str; 2] = ["mcp__host", "mcp__byokagentresult"];
 
-fn host_tool(body: &Value) -> ToolCall {
+/// The first tool of these servers whose name ends in this way.
+fn host_tool(body: &Value, servers: &[&str], tool: &str) -> ToolCall {
     let tools = tools(body);
     let of_host = |(namespace, name): &&(Option<String>, String)| {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
-        SERVERS.iter().any(|server| full.starts_with(server))
+        full.ends_with(tool) && servers.iter().any(|server| full.starts_with(server))
     };
     // An agent can name a tool in the conversation first and describe it later.
     let messages = body["messages"].to_string();
-    let named = SERVERS.iter().find_map(|server| messages.find(server));
+    let named = servers
+        .iter()
+        .find_map(|server| messages.find(&format!("{server}__{tool}")));
     let named = named.map(|at| {
         let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
         let name = messages[at..]

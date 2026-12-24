@@ -23,6 +23,7 @@ use support::server::Machine;
 use support::{BLOBS, Host};
 
 const SUBMIT: &str = "mcp__byokagentresult__submit_result";
+const SAVE: &str = "mcp__byokagentmemory__memory_save";
 
 /// The device and its agent take every turn.
 #[derive(Default)]
@@ -270,6 +271,18 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     assert!(sessions.len() >= 5);
     assert_eq!(sessions[0], sessions[1]);
     assert_eq!(count(), 3);
+
+    // The main thread changes no file, but it saves to the memory.
+    let save = json!({ "path": "MEMORY.md", "content": "The owner sails." });
+    let save = match bots.scene.agent {
+        Agent::Real(_) => format!("[[save {save}]]"),
+        Agent::Pi { .. } | Agent::Scripted { .. } => format!("[[use {SAVE} {save}]]"),
+    };
+    let turn = bots.say(&main, &save).await;
+    bots.end(&turn).await;
+    let home = bots.scene.device.root.join("agents").join(bot.as_str());
+    let saved = std::fs::read_to_string(home.join("MEMORY.md"));
+    assert_eq!(saved.unwrap(), "The owner sails.");
 
     let endless = "[[endless]]";
     let turns_at_work = [

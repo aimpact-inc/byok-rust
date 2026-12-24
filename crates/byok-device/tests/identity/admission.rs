@@ -107,6 +107,7 @@ impl Desk {
                 "target": auto(),
                 "limits": { "maxDurationMs": 5000 },
                 "coordinator": true,
+                "agentMemory": "none",
                 "images": [{ "blob": blob(TEXT.len())["blobRef"], "mediaType": "image/webp" }],
                 // A new session needs it.
                 "egressPolicy": {

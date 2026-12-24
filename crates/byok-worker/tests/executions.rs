@@ -7,8 +7,9 @@ mod stage;
 
 use async_trait::async_trait;
 use byok_device::executions::{
-    Declined, Executions, MOST_OUTPUT_BYTES, Outbox, Outgoing, REPORT_TOO_LONG, REPORT_UNSEALABLE,
-    Refusal, Steer, Turn, Unacknowledged, Unsealable, Usage, Work, Workspaces,
+    Declined, Executions, MOST_OUTPUT_BYTES, MemoryEvidence, NoTurn, Outbox, Outgoing,
+    REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer, Turn, Unacknowledged, Unsealable, Usage,
+    Work, Workspaces,
 };
 use byok_device::home::DeviceRoot;
 use byok_device::restart::{RestartNeeded, Stuck};
@@ -214,6 +215,7 @@ impl Workspaces for Seams {
             result: None,
             tools: None,
             message: None,
+            memory: None,
         })
     }
 
@@ -292,14 +294,16 @@ impl Outbox for Seams {
         execution: &Execution,
         offer: &str,
         turn: Option<&Turn>,
-        refusal: Option<&Refusal>,
+        no_turn: Option<&NoTurn>,
         _cancel_reason: Option<&str>,
     ) -> Result<String, Unsealable> {
         self.0.enter("encode");
         if !execution.offer().seals_output {
-            return Ok(match refusal.and_then(|refusal| refusal.code.as_ref()) {
-                Some(code) => code.as_str().into(),
-                None => {
+            return Ok(match no_turn {
+                Some(NoTurn::Declined(Refusal {
+                    code: Some(code), ..
+                })) => code.as_str().into(),
+                _ => {
                     let turn = turn.cloned().map(|turn| Turn {
                         began: *BEGAN,
                         ..turn
@@ -623,7 +627,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             usage_per_request: false,
             began: *BEGAN,
             failure,
-            memory_change: None,
+            memory: MemoryEvidence::default(),
             document: None,
         };
         Some(format!("{:?}", Some(turn)))

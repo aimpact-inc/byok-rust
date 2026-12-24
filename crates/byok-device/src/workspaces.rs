@@ -1,7 +1,8 @@
 //! What an execution holds on this device: the home of its agent and a temporary directory.
 
-use crate::executions::{Declined, Refusal, Work, Workspaces};
+use crate::executions::{Declined, MemoryEvidence, Refusal, Work, Workspaces};
 use crate::home::{Access, HomeError, HomeLease, Homes};
+use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
@@ -35,6 +36,8 @@ pub struct HomeUse {
     /// The work only reads the home, beside its writer.
     pub is_reader: bool,
     pub resume: Option<SessionRef>,
+    /// What the work may do with the memory in the home. It becomes [`Work::memory`].
+    pub memory: Option<MemoryAccess>,
 }
 
 /// Where an execution runs.
@@ -103,6 +106,7 @@ struct Held {
     /// for it any more.
     ending: Option<bool>,
     home: HomeLease,
+    memory: Option<Arc<AgentMemory>>,
     place: Place,
 }
 
@@ -129,9 +133,11 @@ impl Held {
                     scratch,
                     state,
                 };
+                let memory = needs.memory.and_then(|access| home.memory(access));
                 Ok(Self {
                     agent,
                     ending: None,
+                    memory: memory.map(Arc::new),
                     home,
                     place,
                 })
@@ -222,8 +228,11 @@ impl Workspaces for AgentWorkspaces {
         // Not in the map before the end: a release that comes meanwhile must not free the home.
         match self.admission.admit(offer, content, &held.place).await {
             Ok(work) => {
+                // An offer that cannot do without it was refused by the admission.
+                let memory = held.memory.clone();
+                let memory = memory.filter(|_| work.runtime.descriptor().mcp_servers);
                 self.held().insert(offer.attempt.clone(), held);
-                Ok(work)
+                Ok(Work { memory, ..work })
             }
             Err(declined) => {
                 held.home.release_unused();
@@ -250,13 +259,31 @@ impl Workspaces for AgentWorkspaces {
             .is_some_and(|held| held.place.reads.is_some())
     }
 
-    async fn memory_change(&self, attempt: &AttemptId) -> Option<MemoryChange> {
-        let changes = self.held().get(attempt)?.home.changes()?;
-        let change = spawn_blocking(move || changes.now()).await;
-        Some(change.unwrap_or(MemoryChange::Unmeasured {}))
+    async fn memory_evidence(&self, attempt: &AttemptId) -> MemoryEvidence {
+        let (changes, over_limit) = match self.held().get(attempt) {
+            Some(held) => (held.home.changes(), held.home.over_limit()),
+            None => return MemoryEvidence::default(),
+        };
+        let is_reader = changes.is_some();
+        let evidence = spawn_blocking(move || MemoryEvidence {
+            change: changes.map(|changes| changes.now()),
+            over_limit: over_limit.and_then(|over_limit| over_limit()),
+        });
+        evidence.await.unwrap_or_else(|_| MemoryEvidence {
+            change: is_reader.then_some(MemoryChange::Unmeasured {}),
+            over_limit: None,
+        })
     }
 
     async fn release(&self, offer: &Offer) {
+        // An offer that comes meanwhile finds this execution here, and waits for its home.
+        let memory = self
+            .held()
+            .get(&offer.attempt)
+            .map(|held| held.memory.clone());
+        if let Some(memory) = memory.flatten() {
+            memory.give_back().await;
+        }
         let held = self.held().remove(&offer.attempt);
         if let Some(held) = held {
             held.release(&self.changed).await;
