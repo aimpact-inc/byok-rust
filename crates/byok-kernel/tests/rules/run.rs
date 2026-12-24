@@ -48,23 +48,23 @@ struct View {
 
 #[derive(Serialize)]
 struct StateRow<'a> {
-    queue: QueueRow<'a>,
+    queue: QueueRow,
     run: &'a Run,
     attempt: Option<&'a Attempt>,
     next: Option<&'a Run>,
     wake: Option<u64>,
 }
 
-#[derive(Clone, PartialEq, Serialize)]
-struct QueueRow<'a> {
-    holder: Option<&'a RunId>,
+#[derive(PartialEq, Serialize)]
+struct QueueRow {
+    holder: Option<RunId>,
     last: u64,
 }
 
-impl<'a> From<&'a Queue> for QueueRow<'a> {
-    fn from(Queue { holder, last }: &'a Queue) -> Self {
+impl From<&Queue> for QueueRow {
+    fn from(Queue { holder, last }: &Queue) -> Self {
         Self {
-            holder: holder.as_ref(),
+            holder: holder.clone(),
             last: *last,
         }
     }
@@ -107,26 +107,22 @@ struct RunRow {
     ended: Option<&'static str>,
 }
 
+/// [`Change`] as data.
 #[derive(PartialEq, Serialize)]
-struct Written {
-    holder: Option<RunId>,
-    last: u64,
+struct ChangeRow {
+    queue: Option<QueueRow>,
+    runs: Vec<RunRow>,
+    attempt: Option<attempt::Phase>,
+    started: Option<Attempt>,
+    messages: Vec<Message>,
 }
 
 #[derive(PartialEq, Serialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum Decided {
-    Commit {
-        queue: Option<Written>,
-        runs: Vec<RunRow>,
-        attempt: Option<attempt::Phase>,
-        started: Option<Attempt>,
-        messages: Vec<Message>,
-    },
+    Commit(Box<ChangeRow>),
     Replay,
-    Refuse {
-        refusal: String,
-    },
+    Refuse { refusal: String },
 }
 
 /// The times at which a state answers in this way.
@@ -138,8 +134,8 @@ struct At {
 }
 
 #[derive(Serialize)]
-struct SubmissionRow<'a> {
-    before: QueueRow<'a>,
+struct SubmissionRow {
+    before: QueueRow,
     now: u64,
     wait: String,
     #[serde(flatten)]
@@ -348,15 +344,13 @@ fn commit(change: &Change, row: impl Fn(&Run) -> RunRow) -> Decided {
         started,
         messages,
     } = change;
-    Decided::Commit {
-        queue: queue
-            .clone()
-            .map(|Queue { holder, last }| Written { holder, last }),
+    Decided::Commit(Box::new(ChangeRow {
+        queue: queue.as_ref().map(Into::into),
         runs: runs.iter().map(row).collect(),
         attempt: attempt.as_ref().map(|attempt| attempt.phase().clone()),
         started: started.clone(),
         messages: messages.clone(),
-    }
+    }))
 }
 
 fn refuse(refusal: Refusal) -> Decided {
@@ -480,15 +474,13 @@ fn walk(steps: &[Step]) -> Vec<Table> {
                     Ok(Decision::Replay) | Err(_) => Vec::new(),
                 };
                 let decided = decided(view, taken, now);
-                *is_new |= match (&view.attempt, view.run.attempt()) {
-                    // attempt.json shows which report a settled attempt takes again.
-                    (Some(_), None) => {
-                        let is_report = matches!(step, Step::Report(_));
-                        let command = if is_report { steps.len() } else { index };
-                        kinds.insert((place(view, now), command, kind(&decided)))
-                    }
-                    _ => kinds.insert((place(view, now), index, kind(&decided))),
+                let is_over = view.attempt.is_some() && view.run.attempt().is_none();
+                let command = if is_over && matches!(step, Step::Report(_)) {
+                    steps.len() // attempt.json shows which report a settled attempt takes again.
+                } else {
+                    index
                 };
+                *is_new |= kinds.insert((place(view, now), command, kind(&decided)));
                 match on[index].iter_mut().find(|at| at.decided == decided) {
                     Some(at) => at.now.push(now),
                     None => on[index].push(At {
