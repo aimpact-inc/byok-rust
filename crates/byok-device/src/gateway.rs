@@ -7,6 +7,7 @@
 //! What a model reads about the tools is taken once, when the session opens (I12). A session that is
 //! opened again must have the same words, see [`Gateway::serve`].
 
+mod listed;
 mod server;
 mod submit_result;
 
@@ -48,17 +49,38 @@ pub struct Definition {
     pub is_harmless: bool,
 }
 
+/// Everything that a model reads about the tools of one MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The name of the server.
+    pub server: String,
+    /// The JSON array `tools` in the answer to `tools/list`. The agent gets it byte for byte.
+    pub tools: String,
+    /// Of the name and the tools.
+    pub digest: Digest,
+}
+
 /// The tools of one MCP server. A device or a product implements it.
 #[async_trait]
 pub trait Tools: Send + Sync {
     /// Read once for each session.
-    fn definitions(&self) -> Vec<Definition>;
+    fn listed(&self) -> Listed;
 
     /// Whether a call without arguments is refused. Any other tool gets `{}`, because Codex leaves
     /// them out when the model writes an empty text.
     fn needs_arguments(&self) -> bool {
         false
     }
+
+    /// Whether an agent that only reads gets this tool, although its definition does not say that it
+    /// only reads. For what changes nothing outside of the task.
+    fn is_for_read_only(&self, _tool: &str) -> bool {
+        false
+    }
+
+    /// A call has arrived, or a request that nobody can read and that may be one. It can still be
+    /// refused before it runs.
+    fn attempted(&self) {}
 
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
     /// compared it with the schema. The model reads both texts, `Err` as a failure.
@@ -167,25 +189,24 @@ impl Gateway {
         })
     }
 
-    /// Opens a server for one session. The agent knows its tools by `name`.
-    ///
-    /// `began_with` is the [`Serving::digest`] of the first launch of the session, and `None` only
-    /// for a new one. With other tools, or other words about them, the session cannot go on: its whole
-    /// history would cost the full price again.
+    /// Opens a server for one session. `read_only` is that of the launch, see
+    /// [`byok_runtime::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
+    /// first launch before it resumes a session: with other tools, or other words about them, its
+    /// whole history would cost the full price again.
     pub fn serve(
         &self,
-        name: &str,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
-        began_with: Option<&Digest>,
+        read_only: bool,
     ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        let server = Server::new(name, tools, permission, self.limits, open)?;
-        let digest = server.digest()?;
-        if began_with.is_some_and(|first| *first != digest) {
-            let reason = format!("the tools of {name} or their definitions have changed");
-            return Err(OpenError::NotResumable(reason));
-        }
+        let listed = listed(&*tools, read_only)?;
+        let server = Server::new(&listed, tools, permission, self.limits, open)?;
+        let Listed {
+            server: name,
+            digest,
+            ..
+        } = listed;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| OpenError::Failed(error.to_string()))?;
         let secret = URL_SAFE_NO_PAD.encode(secret);
@@ -193,7 +214,7 @@ impl Gateway {
         self.servers.all().insert(secret.clone(), server.clone());
         Ok(Serving {
             address: McpServer {
-                name: name.into(),
+                name,
                 url: format!("http://{}{PATH}{secret}", self.address),
             },
             digest,
@@ -203,6 +224,16 @@ impl Gateway {
             _session: session,
         })
     }
+}
+
+/// What the agent sees. One that only reads neither sees nor calls a tool that changes something.
+/// This is the one place that decides it, because the agents do not agree about the hints of a tool.
+pub(crate) fn listed(tools: &dyn Tools, read_only: bool) -> Result<Listed, OpenError> {
+    let listed = tools.listed();
+    if !read_only {
+        return Ok(listed);
+    }
+    listed.for_read_only(|tool| tools.is_for_read_only(tool))
 }
 
 /// The tools of one session. Dropping it makes the address worthless and ends the calls that run.
@@ -230,13 +261,17 @@ impl Drop for Serving {
 }
 
 impl Serving {
+    /// What the address has that nobody else may know.
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
+    }
+
     /// For [`byok_runtime::Launch::mcp_servers`].
     pub fn address(&self) -> &McpServer {
         &self.address
     }
 
-    /// Of everything that the model reads about the tools. Keep it with the session, for
-    /// [`Gateway::serve`].
+    /// Of everything that the model reads about the tools. Keep it with the session, for a later launch.
     pub fn digest(&self) -> &Digest {
         &self.digest
     }

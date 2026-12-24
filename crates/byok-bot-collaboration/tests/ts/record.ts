@@ -50,6 +50,33 @@ const askedIn = (state: any, command: any) => {
 const onCard: Read = (card, ...args) => ({ card, args });
 /** A step for all rows states nothing when no row is asked about. */
 const onAsks = (table: string): Read => (state, ...args) => Object.keys(state[table] ?? {}).length > 0 && ({ state, args });
+/** The messages of a turn, and what it quotes itself. */
+const messages = (state: any, turn: any) => ({ id: turn.id, botId: turn.botId, threadId: turn.threadId, source: turn.source, authority: turn.authority, forwardedFrom: turn.forwardedFrom,
+  messages: (turn.inputIds ?? [turn.id]).map((id: string) => ({ id, text: state.inputs?.[id]?.request ?? turn.request })) });
+/** The turn that does something, and those that wrote the messages which it names. */
+const said = (state: any, turn: any, items: any[]) => Object.values<any>(state.turns)
+  .filter(row => row.id === turn.id || items.some(item => (row.inputIds ?? [row.id]).includes(item.messageRef))).map(row => messages(state, row));
+/** The reactions to each message, without the hash that TS uses as a key. */
+const reactions = (state: any) => Object.fromEntries(Object.values<any>(state.turns).map(turn => [turn.id,
+  Object.fromEntries((turn.inputIds ?? [turn.id]).map((id: string) => [id, state.reactions?.[reactionMessageKey({ turnId: turn.id, inputId: id })]]).filter(([, given]: any) => given))])
+  .filter(([, given]) => Object.keys(given as object).length));
+/** The owner passes something on. The first turn is the quoted one, and the others are those that it quotes. */
+const onForward: Read = (state, ref, target) => {
+  const quoted: any[] = [];
+  for (let turn = state.turns[ref.turnId]; turn; turn = turn.forwardedFrom && state.turns[turn.forwardedFrom.turnId]) {
+    quoted.push({ ...messages(state, turn), conclusion: turn.conclusion, replies: Object.values<any>(state.replies).filter(reply => reply.turnId === turn.id).map(reply => reply.contentHash) });
+  }
+  const known = new Set(Object.keys(state.turns));
+  const look = () => ({ threads: { [target.threadId]: state.threads[target.threadId] }, turns: Object.fromEntries(Object.entries(state.turns).filter(([id]) => !known.has(id))) });
+  return { look, args: { ref, target, quoted } };
+};
+/** What `main` has heard about other threads, without the text. Without a report, only a new one states something. */
+const onReports = (args: (rest: any[]) => unknown): Read => (state, ...rest) => {
+  const look = () => ({ reports: Object.values<any>(state.mailbox?.reports ?? {}).map(({ summary: _summary, reason: _reason, id: _id, ...report }) => report),
+    turns: Object.fromEntries(Object.values<any>(state.turns).filter(turn => turn.source === 'thread_report')
+      .map(({ id, root, authority, conclusion }) => [id, { root, authority, conclusion }])) });
+  return look().reports.length > 0 || rest.length > 3 ? { look, args: args(rest) } : false;
+};
 /** What a turn does to other threads, or how it goes on. One item, because each stands for itself except for its place. */
 const onDeeds = (kind: string, given: (args: any[]) => { now?: number; gate?: any; available?: any; runtimeOf?: any; budget?: any; accept: number; outcome: number }): Read => (...args) => {
   const [state, turn] = args, { now, gate, available, runtimeOf, budget, accept, outcome } = given(args);
@@ -63,15 +90,15 @@ const onDeeds = (kind: string, given: (args: any[]) => { now?: number; gate?: an
     try { work(); notes.push('ok'); } catch (error: any) { notes.push(error.code ?? error.message); throw error; }
   });
   if (gate) call[args.indexOf(gate)] = { ...gate, record: (...rest: any[]) => { notes.push('observed'); gate.record(...rest); } };
-  const look = () => ({ notes: [...notes], budget: state.budgets[turn.root],
+  const look = () => ({ notes: [...notes], budget: state.budgets[turn.root], ...(kind === 'react' ? { reactions: reactions(state) } : {}),
     threads: Object.fromEntries(Object.entries<any>(state.threads).filter(([id]) => named.has(id) || !all.has(id))),
     turns: Object.fromEntries(Object.entries<any>(state.turns).filter(([id]) => !known.has(id))) });
-  return { look, call, args: { items, now, budget, autonomy: gate?.autonomy,
+  return { look, call, args: { items, now, ...(['forward_to_thread', 'react'].includes(kind) ? { said: said(state, turn, items) } : {}), budget, autonomy: gate?.autonomy,
     turn: { id: turn.id, root: turn.root, source: turn.source, authority: turn.authority, threadId: turn.threadId, botId: turn.botId },
     providers: items.map((item: any) => item.provider).filter(provider => provider && available?.(turn.botId, provider)),
     active: activeThreads(state, turn.botId, runtimeOf).length } };
 };
-const { activeThreads } = await import(join(rules, 'threads.ts'));
+const { activeThreads, reactionMessageKey } = await import(join(rules, 'threads.ts'));
 const { inactive } = await import(join(rules, 'team.ts'));
 const activeBots = (state: any) => Object.keys(state.team.bots).filter(id => !inactive(state.team.bots[id]));
 const WATCHED: Record<string, Record<string, Read>> = {
@@ -90,12 +117,21 @@ const WATCHED: Record<string, Record<string, Read>> = {
     applyContinueThread: onDeeds('continue_thread', a => ({ outcome: 3, now: a[4], accept: 5, budget: a[6] })),
     applyRetitleThread: onDeeds('retitle_thread', () => ({ outcome: 2, accept: 3 })),
     applyRetargetThread: onDeeds('retarget_thread', a => ({ outcome: 2, accept: 3, available: a[4] })),
+    applyBotForward: onDeeds('forward_to_thread', a => ({ outcome: 2, accept: 3, now: a[4], budget: a[5] })),
+    applyBotReact: onDeeds('react', () => ({ outcome: 2, accept: 3 })),
+    ownerForward: onForward,
     reopenThread: onThread, renameThread: onThread, markThreadViewed: onThread, applyThreadReview: onThread,
     autoCloseDue: state => ({ state, args: {} }),
     closeThread: (state, thread, now, source, _publish, routineOpen) =>
       ({ state, thread, args: { thread, now, routineOpen, facts: facts(state, source) } }),
     autoCloseIdleThreads: (state, source, now) => ({ state, args: { now, facts: facts(state, source) } }),
     recordThreadSession: (state, turn, session) => ({ state, thread: turn.threadId, args: { turn: turn.id, session } }),
+  },
+  mailbox: {
+    recordThreadTurnReport: onReports(([turn, status, , now]) => ({ now, turn: { id: turn.id, root: turn.root, authority: turn.authority, threadId: turn.threadId, conclusion: turn.conclusion },
+      status: status.status, memory: status.memoryWarning?.paths })),
+    flushThreadReports: onReports(([, now]) => ({ now })),
+    consumeRootReports: onReports(([turn, , now]) => ({ now, turn: { id: turn.id, root: turn.root } })),
   },
   turn: { addTurn: (state, turn) => ({ state, thread: turn.threadId, open: true, args: turn }) },
   priority: {
@@ -159,7 +195,7 @@ for (const [name, functions] of Object.entries(WATCHED)) {
     module[key] = (...args: unknown[]) => {
       if (depth > 0) return original(...args);
       // The rules that an outcome or one of its actions calls are cases of their own.
-      const nested = key.startsWith('apply') && key !== 'applyThreadReview' ? 0 : 1;
+      const nested = key === 'ownerForward' || (key.startsWith('apply') && key !== 'applyThreadReview') ? 0 : 1;
       depth += nested;
       try {
         const call = read(...args);

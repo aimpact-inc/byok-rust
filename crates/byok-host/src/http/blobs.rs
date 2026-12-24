@@ -8,10 +8,13 @@
 //! A device reads the blobs that its own offers name, and no others.
 
 use super::answer::{Answer, Stop, blob, empty, internal, json, read, refuse, unauthorized};
+use super::limits::Open;
 use super::{App, SMALL_BODY};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, TenantId};
+use byok_store::blob_rows;
 use byok_store::blobs::{BlobError, BlobId, Reader, Upload};
 use byok_store::devices::Device;
 use byok_wire::v9::http::{
@@ -26,14 +29,19 @@ use sha2::Sha256;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 const PATH: &str = "/byok/blobs/";
 /// The TypeScript server uses the same time, and its client asks for an address right before it
 /// needs one.
 const ADDRESS_MS: u64 = 15 * 60_000;
+/// How long an upload may take, from its first byte on.
+const UPLOAD_MS: u64 = 15 * 60_000;
 /// How long an upload may send nothing.
 const IDLE_MS: u64 = 30_000;
+/// How long an upload stays that nothing names yet. A device can sleep over a weekend before it
+/// sends the message that names it.
+const UPLOADED: Keep = Keep::DEFAULT;
 const DOMAIN: &str = "byok-blob-address-v1";
 const SIGNATURE: &str = "&sig=";
 
@@ -195,11 +203,12 @@ impl App {
         Ok(json(StatusCode::OK, body.encode()))
     }
 
-    /// The upload was already durable when it was answered, so this only confirms it.
+    /// The upload was already durable when it was answered, so this only confirms it. It answers for
+    /// every blob of the tenant: a device that knows a digest can ask whether the content exists.
     async fn finalize_blob(&self, parts: &Parts, name: &str) -> Result<Response<Answer>, Stop> {
         let device = self.authenticate(parts).await?;
-        let size = self.runs.blobs.size(&device.tenant, blob_id(name)?).await?;
-        size.ok_or_else(missing)?;
+        let found = blob_rows::find(&*self.runs.store, &device.tenant, blob_id(name)?).await;
+        found.map_err(internal)?.ok_or_else(missing)?;
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
@@ -232,8 +241,11 @@ impl App {
         if body.size_hint().lower() > size {
             return Err(BlobError::Mismatch.into());
         }
+        // One device cannot take all places of its tenant.
+        let _place = self.place(Open::Uploads, device.installation.as_str())?;
+        let end = self.environment.now() + UPLOAD_MS;
         let mut upload = Upload::begin(&*self.runs.blobs, &device.tenant, id, size).await?;
-        while let Some(frame) = self.next_frame(body.as_mut()).await? {
+        while let Some(frame) = self.next_frame(body.as_mut(), end).await? {
             let interrupted = |_| refuse(StatusCode::BAD_REQUEST, "upload_aborted");
             let bytes = match frame.map_err(interrupted)?.into_data() {
                 Ok(mut data) => data.copy_to_bytes(data.remaining()),
@@ -241,32 +253,47 @@ impl App {
             };
             upload.write(&bytes).await?;
         }
+        // The device may have been revoked in the meantime.
+        let still = self.runs.store.device(&device.installation).await;
+        if still.map_err(internal)?.map(|still| still.tenant) != Some(device.tenant.clone()) {
+            return Err(unauthorized().into());
+        }
+        let (tenant, device) = (&device.tenant, &device.installation);
+        let until = UPLOADED.after(self.environment.now());
+        let expected = blob_rows::expect(&*self.runs.store, tenant, id, until).await;
+        let expected = expected.map_err(internal)?;
         upload.finish().await?;
+        let uploaded = self.runs.uploaded(tenant, device, id, size, &expected);
+        if !uploaded.await.map_err(internal)? {
+            // The device still has the bytes.
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "upload again").into());
+        }
         Ok(empty(StatusCode::NO_CONTENT))
     }
 
-    /// The next frame. A client that sends nothing for [`IDLE_MS`] loses its place to another one.
+    /// The next frame before `end`. A client that sends nothing for [`IDLE_MS`] loses its place to
+    /// another one.
     async fn next_frame<B: http_body::Body>(
         &self,
         mut body: Pin<&mut B>,
+        end: u64,
     ) -> Result<Option<Result<Frame<B::Data>, B::Error>>, Stop> {
-        let mut idle = None;
+        let until = end.min(self.environment.now() + IDLE_MS);
+        let mut sleep = None;
         poll_fn(|context| {
-            if let Poll::Ready(frame) = body.as_mut().poll_frame(context) {
-                return Poll::Ready(Ok(frame));
-            }
-            let now = self.environment.now();
-            let (until, sleep) =
-                idle.get_or_insert_with(|| (now + IDLE_MS, self.environment.sleep(IDLE_MS)));
-            while sleep.as_mut().poll(context).is_ready() {
-                let now = self.environment.now();
-                if now >= *until {
+            loop {
+                let left = until.saturating_sub(self.environment.now());
+                if left == 0 {
                     let answer = refuse(StatusCode::REQUEST_TIMEOUT, "upload timed out");
                     return Poll::Ready(Err(answer.into()));
                 }
-                *sleep = self.environment.sleep(*until - now);
+                if let Poll::Ready(frame) = body.as_mut().poll_frame(context) {
+                    return Poll::Ready(Ok(frame));
+                }
+                let sleep = sleep.get_or_insert_with(|| self.environment.sleep(left));
+                ready!(sleep.as_mut().poll(context));
+                *sleep = self.environment.sleep(left);
             }
-            Poll::Pending
         })
         .await
     }

@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PRODUCT: &str = "product";
 pub const TENANT: &str = "tenant";
+/// Of the product. It has only the answers of [`State::forced`], and is silent without one.
+pub const SERVICE: &str = "/product/tools";
 
 #[derive(Default)]
 pub struct State {
@@ -25,6 +27,8 @@ pub struct State {
     pub requests: usize,
     /// Answers that go out in place of the next ones. `ID` stands for the id of the first message.
     pub forced: Vec<(u16, String)>,
+    /// The bodies that came to [`SERVICE`].
+    pub calls: Vec<Value>,
     /// Every answer has these headers, each with its line end.
     pub headers: String,
     pub token_seconds: u64,
@@ -147,6 +151,12 @@ impl Host {
     fn answer(&self, path: &str, body: &Value) -> Option<(u16, String)> {
         let mut state = self.state();
         state.requests += 1;
+        if path == SERVICE {
+            state.calls.push(body.clone());
+            if state.forced.is_empty() {
+                return None;
+            }
+        }
         if !state.forced.is_empty() {
             let (status, text) = state.forced.remove(0);
             let id = body["messages"][0]["id"].as_str().unwrap_or("ID");

@@ -1,11 +1,12 @@
 //! Cards: an action outside that a Bot wants, and the owner's word about it.
 //!
 //! A [`Card`] never changes, so an approval cannot come to mean something else. The thread row
-//! says at which [`Step`] it is, and [`CardEnd`] is written once.
+//! says at which [`Step`] it is. [`CardEnd`] is written once, and once more when somebody learns
+//! [`Later`] what became of an action.
 
 use super::ask::{About, follow};
 use super::{
-    Bot, Decision, Effect, Kind, Refusal, Reply, Row, Rule, Scope, Source, Thread, commit,
+    Bot, Decision, Effect, Kind, Refusal, Reply, Row, Rule, Scope, Source, Target, Thread, commit,
 };
 use crate::{CardId, ClaimId, PersonId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ pub const ERROR_MAX_CHARS: usize = 1024;
 pub struct Card {
     pub id: CardId,
     pub about: About,
-    /// Digest of the proposal. The owner's decision names it.
+    /// Digest of the whole proposal, with the account. The owner's decision names it.
     pub digest: String,
     pub proposal: Proposal,
 }
@@ -31,9 +32,10 @@ pub struct Card {
 #[serde(tag = "proposal", rename_all = "snake_case")]
 pub enum Proposal {
     Action(Action),
-    /// Allow this kind of action of this Bot for good.
+    /// Allow this kind of action of this Bot on this account for good.
     Rule {
         kind: Kind,
+        target: Target,
         /// Words of the Bot.
         reason: String,
     },
@@ -42,6 +44,7 @@ pub enum Proposal {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Action {
     pub kind: Kind,
+    pub target: Target,
     /// Words of the Bot. They can say something else than the draft, so the owner has to see the
     /// draft too.
     pub summary: String,
@@ -79,7 +82,7 @@ pub enum Approver {
     Rule(Scope),
 }
 
-/// How a card ended. It is written once.
+/// How a card ended.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CardEnd {
     pub card: CardId,
@@ -102,14 +105,27 @@ pub enum CardEnding {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ActionOutcome {
-    /// `result` is JSON.
+    /// In the words of the action.
     Done { result: Option<String> },
-    /// The action says that it failed.
+    /// The action started, did not happen and cannot happen later.
     Failed { error: String },
-    /// Nothing happened outside.
+    /// The action never started, and does not any more.
     NotRun { why: NotRun },
-    /// It started and nobody knows how it ended. It may have happened, so it is never repeated.
-    Unknown { why: Lost },
+    /// It started, and nobody knew how it ended when the card ended. It may have happened, so it
+    /// is never repeated.
+    Unknown { why: Lost, later: Later },
+}
+
+/// What somebody learned about an action after its card ended.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "later", rename_all = "snake_case")]
+pub enum Later {
+    Open,
+    /// The first report. It stays.
+    Learned {
+        at: u64,
+        report: ActionReport,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +138,7 @@ pub enum NotRun {
     ContractChanged,
     /// It could not start within [`APPROVAL_MS`].
     TooLate,
+    /// The Bot stopped after the approval. It does not matter whether it works again.
     BotStopped,
     /// The rule that approved it does not cover it any more, and the owner saw no card.
     RuleRevoked,
@@ -165,16 +182,29 @@ impl Offer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Approve,
-    /// Also allows this kind of action of this Bot for good.
+    /// Also allows this kind of action of this Bot on this account for good.
     ApproveAlways,
     Reject,
 }
 
-/// How the Host saw an action end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What became of an action, from whoever carried it out or looked for it. See
+/// [`ActionOutcome`] for the first two.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "report", rename_all = "snake_case")]
 pub enum ActionReport {
-    Done { result: Option<String> },
-    Failed { error: String },
+    Done {
+        result: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+    /// Nobody could find out, and nobody looks any more. It may have happened.
+    NotFoundOut,
+}
+
+/// Why the holder of a claim cannot say any more how the action ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gone {
     HostRestarted,
     StartTimeout,
 }
@@ -182,7 +212,6 @@ pub enum ActionReport {
 #[derive(Clone, Debug)]
 pub enum OnCard<'a> {
     Decide {
-        bot: &'a Bot,
         by: PersonId,
         /// The digest of what the person saw.
         shown: String,
@@ -194,18 +223,25 @@ pub enum OnCard<'a> {
     },
     /// Claims the action. Only [`Reply::Act`] allows the caller to carry it out.
     Start {
-        bot: &'a Bot,
         claim: ClaimId,
         /// The action as the Host offers it now.
         offer: Option<&'a Offer>,
         /// The row of the rule that approved the card, when a rule did.
         rule: Option<&'a Rule>,
     },
+    /// Whoever carries out actions learned how this one ended. It is never too late: a card that
+    /// ended as unknown takes the first report, and a known end does not change.
     End {
+        report: ActionReport,
+        /// The end of the card, when the thread does not list it any more.
+        end: Option<&'a CardEnd>,
+    },
+    /// Nobody waits for the action any more. A later [`OnCard::End`] can still tell how it ended.
+    Lose {
         /// Of the [`Step::Acting`] that ends. A process that starts again ends only the claims of
         /// the process that it replaces.
         claim: ClaimId,
-        report: ActionReport,
+        why: Gone,
     },
     Cancel {
         by: PersonId,
@@ -248,33 +284,53 @@ impl Step {
             },
             Self::Acting { approval, .. } => CardEnding::Approved {
                 approval,
-                outcome: ActionOutcome::Unknown { why: lost },
+                outcome: lost.unknown(),
             },
         }
     }
 }
 
+impl Lost {
+    fn unknown(self) -> ActionOutcome {
+        ActionOutcome::Unknown {
+            why: self,
+            later: Later::Open,
+        }
+    }
+}
+
+impl ActionReport {
+    fn cut(self) -> Self {
+        match self {
+            Self::Failed { error } => Self::Failed {
+                error: error.chars().take(ERROR_MAX_CHARS).collect(),
+            },
+            Self::Done { .. } | Self::NotFoundOut => self,
+        }
+    }
+}
+
 pub(super) fn decide(
+    bot: &Bot,
     thread: &Thread,
     card: &Card,
     new: TurnId,
     step: OnCard<'_>,
     now: u64,
 ) -> Result<Decision, Refusal> {
+    thread.belongs_to(bot.id())?;
     card.about.is_in(thread)?;
     let at = thread.card(&card.id).cloned();
-    let end_with = |ending, rows| end(thread, card, new.clone(), ending, now, rows);
+    let end_with = |ending, rows| end(bot, thread, card, new.clone(), ending, now, rows);
     let late = at.as_ref().is_some_and(|at| at.ends_at() <= now);
     match step {
         OnCard::Decide {
-            bot,
             by,
             shown,
             verdict,
             rule,
             end,
         } => {
-            thread.belongs_to(bot.id())?;
             card.about.asks(&by)?;
             if shown != card.digest {
                 return Err(Refusal::CardDiffers);
@@ -301,17 +357,20 @@ pub(super) fn decide(
                 by: Approver::Owner,
                 at: now,
             };
-            let allow = |kind| Rule::allow(rule, &by, Scope::Bot(bot.id().clone()), kind, now);
+            let scope = || Scope::Bot(bot.id().clone());
+            let allow = |kind, target| Rule::allow(rule, &by, scope(), kind, target, now);
             let written = match (verdict, &card.proposal) {
                 (Verdict::Reject, _) => return end_with(CardEnding::Rejected, Vec::new()),
                 (Verdict::ApproveAlways, Proposal::Rule { .. }) => return Err(Refusal::AlwaysAsk),
-                (Verdict::Approve, Proposal::Rule { kind, .. }) => {
+                (Verdict::Approve, Proposal::Rule { kind, target, .. }) => {
                     let outcome = ActionOutcome::Done { result: None };
                     let ending = CardEnding::Approved { approval, outcome };
-                    return end_with(ending, allow(kind)?.into_iter().collect());
+                    return end_with(ending, allow(kind, target)?.into_iter().collect());
                 }
                 (Verdict::Approve, Proposal::Action(_)) => None,
-                (Verdict::ApproveAlways, Proposal::Action(action)) => allow(&action.kind)?,
+                (Verdict::ApproveAlways, Proposal::Action(action)) => {
+                    allow(&action.kind, &action.target)?
+                }
             };
             let mut next = thread.clone();
             next.set_card(&card.id, Step::Approved { approval });
@@ -319,13 +378,7 @@ pub(super) fn decide(
             rows.extend(written);
             Ok(commit(rows, Reply::Done))
         }
-        OnCard::Start {
-            bot,
-            claim,
-            offer,
-            rule,
-        } => {
-            thread.belongs_to(bot.id())?;
+        OnCard::Start { claim, offer, rule } => {
             let (Some(Step::Approved { approval }), Proposal::Action(action)) =
                 (at, &card.proposal)
             else {
@@ -336,13 +389,16 @@ pub(super) fn decide(
                 Approver::Rule(scope) => {
                     let owner = &card.about.owner;
                     let rule = rule.filter(|rule| rule.scope() == scope && rule.owner() == owner);
-                    !rule
-                        .ok_or(Refusal::WrongRow)?
-                        .covers(owner, bot.id(), &action.kind)
+                    !rule.ok_or(Refusal::WrongRow)?.covers(
+                        owner,
+                        bot.id(),
+                        &action.kind,
+                        &action.target,
+                    )
                 }
             };
             let ready = match offer {
-                _ if bot.takes_work().is_err() => Err(NotRun::BotStopped),
+                _ if bot.has_stopped_since(approval.at) => Err(NotRun::BotStopped),
                 _ if late => Err(NotRun::TooLate),
                 _ if revoked => Err(NotRun::RuleRevoked),
                 None => Err(NotRun::NotOffered),
@@ -380,7 +436,28 @@ pub(super) fn decide(
                 }
             }
         }
-        OnCard::End { claim, report } => {
+        OnCard::End { report, end } => {
+            let approval = match at {
+                Some(Step::Acting { approval, .. }) => approval,
+                Some(Step::Pending { .. } | Step::Approved { .. }) => {
+                    return Err(Refusal::CardNotReady);
+                }
+                None => {
+                    let end = end.filter(|end| end.card == card.id);
+                    return Ok(learn(end.ok_or(Refusal::WrongRow)?, report.cut(), now));
+                }
+            };
+            let outcome = match report.cut() {
+                ActionReport::Done { result } => ActionOutcome::Done { result },
+                ActionReport::Failed { error } => ActionOutcome::Failed { error },
+                report @ ActionReport::NotFoundOut => ActionOutcome::Unknown {
+                    why: Lost::Deadline,
+                    later: Later::Learned { at: now, report },
+                },
+            };
+            end_with(CardEnding::Approved { approval, outcome }, Vec::new())
+        }
+        OnCard::Lose { claim, why } => {
             let Some(Step::Acting {
                 approval,
                 claim: held,
@@ -392,16 +469,12 @@ pub(super) fn decide(
             if held != claim {
                 return Err(Refusal::ClaimedByAnother);
             }
-            let lost = |why| ActionOutcome::Unknown { why };
-            let outcome = match report {
-                _ if late => lost(Lost::Deadline),
-                ActionReport::HostRestarted => lost(Lost::HostRestarted),
-                ActionReport::StartTimeout => lost(Lost::StartTimeout),
-                ActionReport::Done { result } => ActionOutcome::Done { result },
-                ActionReport::Failed { error } => ActionOutcome::Failed {
-                    error: error.chars().take(ERROR_MAX_CHARS).collect(),
-                },
+            let why = match why {
+                _ if late => Lost::Deadline,
+                Gone::HostRestarted => Lost::HostRestarted,
+                Gone::StartTimeout => Lost::StartTimeout,
             };
+            let outcome = why.unknown();
             let ending = CardEnding::Approved { approval, outcome };
             end_with(ending, Vec::new())
         }
@@ -431,7 +504,28 @@ fn repeated(verdict: Verdict, approved: bool) -> Result<Decision, Refusal> {
     }
 }
 
+/// The Bot worked on with an unknown end. A turn that still waits reads what is learned now, and
+/// no turn starts for it: what changed is for the owner to see.
+fn learn(end: &CardEnd, report: ActionReport, now: u64) -> Decision {
+    let mut next = end.clone();
+    match &mut next.ending {
+        CardEnding::Approved {
+            outcome:
+                ActionOutcome::Unknown {
+                    later: later @ Later::Open,
+                    ..
+                },
+            ..
+        } => *later = Later::Learned { at: now, report },
+        CardEnding::Approved { .. } | CardEnding::Rejected | CardEnding::Expired => {
+            return Decision::Unchanged(Reply::Done);
+        }
+    }
+    commit(vec![Row::CardEnd(next)], Reply::Done)
+}
+
 fn end(
+    bot: &Bot,
     thread: &Thread,
     card: &Card,
     new: TurnId,
@@ -442,8 +536,13 @@ fn end(
     let mut next = thread.clone();
     next.settle_card(&card.id);
     let effects = stop(&card.id, &ending).into_iter().collect();
-    // Nobody decided, so there is nothing that the Bot has to work on.
-    let silent = ending == CardEnding::Expired;
+    let silent = match &ending {
+        // Nobody decided, so there is nothing that the Bot has to work on.
+        CardEnding::Expired => true,
+        CardEnding::Rejected => false,
+        // The work that wanted the action stopped with the Bot. The card shows the end.
+        CardEnding::Approved { approval, .. } => bot.has_stopped_since(approval.at),
+    };
     let id = card.id.clone();
     rows.push(Row::CardEnd(CardEnd {
         card: id.clone(),
@@ -451,6 +550,7 @@ fn end(
         ending,
     }));
     if silent {
+        next.forget_stopped(bot);
         rows.push(Row::Thread(next));
     } else {
         let source = Source::Action { card: id };
@@ -463,11 +563,16 @@ fn end(
     })
 }
 
-/// Whoever still carries out an action whose end is unknown should stop.
+/// Nobody wants the action any more, but somebody may still carry it out. Its deadline belongs to
+/// whoever does that, so the card asks for no stop when the time is over.
 pub(super) fn stop(card: &CardId, ending: &CardEnding) -> Option<Effect> {
     match ending {
         CardEnding::Approved {
-            outcome: ActionOutcome::Unknown { .. },
+            outcome:
+                ActionOutcome::Unknown {
+                    why: Lost::Cancelled | Lost::StartTimeout,
+                    ..
+                },
             ..
         } => Some(Effect::StopAction { card: card.clone() }),
         CardEnding::Approved { .. } | CardEnding::Rejected | CardEnding::Expired => None,

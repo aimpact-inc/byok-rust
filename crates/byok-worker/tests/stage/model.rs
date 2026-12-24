@@ -119,7 +119,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
             }
-            return mcp(stream, &body, path.contains("/reworded/"));
+            return mcp(stream, &body, &path);
         }
         // Codex asks its service where the account is before it says that there is one.
         _ if path.ends_with(ACCOUNTS) => {
@@ -140,6 +140,8 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         protocol,
         number,
         blocks: 0,
+        used: 7,
+        has_cache: false,
     };
     match next(&body) {
         Next::Result(text) => {
@@ -171,7 +173,7 @@ fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
     )
 }
 
-fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
+fn mcp(mut stream: TcpStream, body: &Value, path: &str) -> io::Result<()> {
     let result = match body["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": body["params"]["protocolVersion"],
@@ -180,8 +182,9 @@ fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
         }),
         "tools/list" => json!({"tools": [{
             "name": "ask",
-            "description": if reworded { "Asks the Host" } else { "Asks the host" },
+            "description": if path.contains("/reworded/") { "Asks the Host" } else { "Asks the host" },
             "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": path.contains("/harmless/")},
         }]}),
         "tools/call" => json!({"content": [{"type": "text", "text": TOOL_ANSWER}]}),
         _ if body["id"].is_null() => return answer(&mut stream, 202, &Value::Null),
@@ -189,6 +192,22 @@ fn mcp(mut stream: TcpStream, body: &Value, reworded: bool) -> io::Result<()> {
     };
     let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
     answer(&mut stream, 200, &reply)
+}
+
+/// The images that a request shows to the model, in base64.
+pub fn images(body: &Value) -> Vec<String> {
+    let messages = body["input"].as_array().or(body["messages"].as_array());
+    let messages = messages.into_iter().flatten();
+    let all = messages.flat_map(|message| parts(&message["content"]));
+    let images = all.filter_map(|part| match part["type"].as_str()? {
+        "image" => Some(part["source"]["data"].as_str()?.to_owned()),
+        "input_image" => {
+            let (_, data) = part["image_url"].as_str()?.split_once("base64,")?;
+            Some(data.to_owned())
+        }
+        _ => None,
+    });
+    images.collect()
 }
 
 enum Next {
@@ -246,8 +265,13 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         let error = json!({"type": "error", "error": {"type": "refused", "message": "refused"}});
         return answer(&mut reply.stream, status, &error);
     }
+    reply.has_cache = verb == "cached";
+    if verb == "count" {
+        reply.used = rest.parse().unwrap();
+    }
     reply.open()?;
     match verb {
+        "count" | "cached" => reply.text(&["counted"])?,
         "say" => reply.text(&[rest])?,
         // Every order of the conversation, so also those from before a resume.
         "recall" => {
@@ -274,10 +298,22 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             reply.call(&shell(body, rest))?;
             return reply.close("tool_use");
         }
+        // Also a tool that the agent does not offer.
+        "use" => {
+            let (name, arguments) = rest.split_once(' ').unwrap();
+            reply.call(&ToolCall {
+                name: name.into(),
+                namespace: None,
+                arguments: arguments.into(),
+            })?;
+            return reply.close("tool_use");
+        }
         "ask" => {
             let mut call = host_tool(body);
-            if rest == "nothing" {
-                call.arguments.clear();
+            match rest {
+                "" => {}
+                "nothing" => call.arguments.clear(),
+                arguments => call.arguments = arguments.into(),
             }
             reply.call(&call)?;
             return reply.close("tool_use");
@@ -333,15 +369,19 @@ fn shell(body: &Value, command: &str) -> ToolCall {
     }
 }
 
+/// The servers of the tests, and that of the device.
+const SERVERS: [&str; 2] = ["mcp__host", "mcp__byokagentresult"];
+
 fn host_tool(body: &Value) -> ToolCall {
     let tools = tools(body);
     let of_host = |(namespace, name): &&(Option<String>, String)| {
         let full = format!("{}{name}", namespace.as_deref().unwrap_or_default());
-        full.starts_with("mcp__host")
+        SERVERS.iter().any(|server| full.starts_with(server))
     };
     // An agent can name a tool in the conversation first and describe it later.
     let messages = body["messages"].to_string();
-    let named = messages.find("mcp__host__").map(|at| {
+    let named = SERVERS.iter().find_map(|server| messages.find(server));
+    let named = named.map(|at| {
         let is_part = |character: char| character.is_ascii_alphanumeric() || character == '_';
         let name = messages[at..]
             .chars()
@@ -373,6 +413,10 @@ struct Reply {
     number: usize,
     /// How many blocks of text have started.
     blocks: u64,
+    /// The tokens of the request, as the model counts them.
+    used: u64,
+    /// Then a cache has given five more tokens and taken two, which the protocols count differently.
+    has_cache: bool,
 }
 
 impl Reply {
@@ -385,6 +429,11 @@ impl Reply {
     }
 
     fn open(&mut self) -> io::Result<()> {
+        let mut usage = json!({"input_tokens": self.used, "output_tokens": 1});
+        if self.has_cache {
+            usage["cache_read_input_tokens"] = json!(5);
+            usage["cache_creation_input_tokens"] = json!(2);
+        }
         write!(
             self.stream,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
@@ -394,7 +443,7 @@ impl Reply {
             Protocol::Anthropic => json!({"type": "message_start", "message": {
                 "id": format!("m{}", self.number), "type": "message", "role": "assistant", "content": [],
                 "model": "test-model", "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": 7, "output_tokens": 1},
+                "usage": usage,
             }}),
             Protocol::Chat => self.chunk(&json!({"role": "assistant"}), None),
         })
@@ -470,9 +519,17 @@ impl Reply {
 
     fn close(&mut self, reason: &str) -> io::Result<()> {
         if let Protocol::OpenAi = self.protocol {
-            return self.event(json!({"type": "response.completed", "response": {
-                "id": "r", "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
-                    "input_tokens_details": null, "output_tokens_details": null}}}));
+            let mut usage = json!({"input_tokens": self.used, "output_tokens": 3,
+                "total_tokens": self.used + 3, "input_tokens_details": null,
+                "output_tokens_details": null});
+            if self.has_cache {
+                usage["input_tokens"] = json!(self.used + 7);
+                usage["total_tokens"] = json!(self.used + 10);
+                usage["input_tokens_details"] =
+                    json!({"cached_tokens": 5, "cache_write_tokens": 2});
+            }
+            return self.event(json!({"type": "response.completed",
+                "response": {"id": "r", "usage": usage}}));
         }
         if let Protocol::Chat = self.protocol {
             let reason = if reason == "tool_use" {
@@ -481,8 +538,8 @@ impl Reply {
                 "stop"
             };
             self.event(self.chunk(&json!({}), Some(reason)))?;
-            self.event(json!({"choices": [], "usage": {"prompt_tokens": 7,
-                "completion_tokens": 3, "total_tokens": 10}}))?;
+            self.event(json!({"choices": [], "usage": {"prompt_tokens": self.used,
+                "completion_tokens": 3, "total_tokens": self.used + 3}}))?;
             return write!(self.stream, "data: [DONE]\n\n");
         }
         self.event(json!({"type": "message_delta",

@@ -16,7 +16,7 @@
 
 use crate::{
     ControlError, Descriptor, Event, FileRoot, Found, McpServer, OpenError, Provider, ProviderKey,
-    SessionRef, ToolCall, Verdict,
+    SessionRef, ToolCall, UserInput, Verdict,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -128,14 +128,16 @@ pub struct Launch {
     pub mcp_servers: Vec<McpServer>,
     pub tool_gate: bool,
     pub file_scope: Option<Vec<FileRoot>>,
+    pub read_only: bool,
+    pub images: bool,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Call {
-    Prompt(String),
-    Steer(String),
+    Prompt(UserInput),
+    Steer(UserInput),
     Interrupt,
 }
 
@@ -237,6 +239,21 @@ pub(crate) mod path {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
         OsString::deserialize(from).map(PathBuf::from)
+    }
+}
+
+pub(crate) mod paths {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(paths.iter().map(|path| path.as_os_str()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PathBuf>, D::Error> {
+        let paths = Vec::<OsString>::deserialize(from)?;
+        Ok(paths.into_iter().map(PathBuf::from).collect())
     }
 }
 

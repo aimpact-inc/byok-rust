@@ -2,18 +2,23 @@
 
 use super::Error;
 use crate::rules::{
-    ACTIVE_THREADS_MAX, Ask, Block, Bot, Card, CardEnd, Effect, Lane, Live, Plan, Question,
-    QuestionEnd, Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Step, Thread, Turn, TurnEnd,
+    ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
+    Full, Lane, Later, Live, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row, Rule,
+    Scope, Slots, SlotsOf, Status, Step, Thread, Turn, TurnEnd, WhyNot,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
-use byok_kernel::{RunId, TenantId};
+use byok_host::runs::{Added, UnknownBlob};
+use byok_kernel::run::Submission;
+use byok_kernel::{AgentId, InstallationId, RunId, TenantId};
 use byok_store::StoreError;
-use byok_store::runs::{Joined, Place, RowChange, RowCheck, RunStore};
+use byok_store::blob_rows::{self, Namer, names};
+use byok_store::blobs::BlobId;
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) trait Record: Serialize + DeserializeOwned {
+pub(crate) trait Record: Serialize + DeserializeOwned {
     const AREA: &'static str;
 
     fn key(&self) -> String;
@@ -29,12 +34,32 @@ pub(super) trait Record: Serialize + DeserializeOwned {
 
 /// The turn that a run works for. It is written with the run and never changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Work {
+pub(crate) struct Work {
     pub run: RunId,
     pub thread: ThreadId,
     pub turn: TurnId,
     /// Who has to answer what the Bot asks with the result.
     pub owner: PersonId,
+}
+
+impl Work {
+    pub(super) fn name(run: &RunId) -> Name {
+        Name {
+            area: Self::AREA,
+            key: run.to_string(),
+        }
+    }
+}
+
+pub(super) struct Name {
+    area: &'static str,
+    pub key: String,
+}
+
+impl Name {
+    pub fn is(&self, row: &RowChange) -> bool {
+        row.area == self.area && row.key == self.key
+    }
 }
 
 /// An effect until somebody carried it out, and after.
@@ -62,6 +87,17 @@ pub enum Find<'a> {
     WithWork(&'a BotId),
     /// Threads of a Bot that count for [`ACTIVE_THREADS_MAX`].
     Active(&'a BotId),
+    /// Open threads of a Bot beside the main one. The one that changed last is first, and its
+    /// number says when: [`NEWEST_FIRST`] minus the time.
+    Open(&'a BotId),
+    /// Threads of a Bot beside the main one, also closed ones. The one that moved last is first,
+    /// and its number says when: [`NEWEST_FIRST`] minus [`Thread::moved_at`].
+    All(&'a BotId),
+    /// Threads of a Bot that show [`Status::NeedsYou`], in the same order.
+    NeedsYou(&'a BotId),
+    /// Threads of a Bot with a result that the owner has not seen, in the same order. The main
+    /// thread is never here.
+    Unseen(&'a BotId),
     /// Results that the owner is asked about, by the time from which he is asked.
     Review,
     /// Threads with an approved action that has not started, by the time of the approval.
@@ -71,8 +107,11 @@ pub enum Find<'a> {
     Acting,
 }
 
+/// A store keeps times as signed numbers.
+pub const NEWEST_FIRST: u64 = i64::MAX as u64;
+
 impl Find<'_> {
-    pub(super) fn index(&self) -> (&'static str, &str) {
+    pub(crate) fn index(&self) -> (&'static str, &str) {
         match self {
             Self::ReadyMain(bot) => ("ready.main", bot.as_str()),
             Self::Ready(bot, Lane::Foreground) => ("ready.foreground", bot.as_str()),
@@ -81,6 +120,10 @@ impl Find<'_> {
             Self::BlockedBy(root) => ("blocked_by", root.as_str()),
             Self::WithWork(bot) => ("with_work", bot.as_str()),
             Self::Active(bot) => ("active", bot.as_str()),
+            Self::Open(bot) => ("open", bot.as_str()),
+            Self::All(bot) => ("all", bot.as_str()),
+            Self::NeedsYou(bot) => ("needs_you", bot.as_str()),
+            Self::Unseen(bot) => ("unseen", bot.as_str()),
             Self::Review => ("review", ""),
             Self::Approved => ("approved", ""),
             Self::Acting => ("acting", ""),
@@ -128,8 +171,25 @@ impl Record for Thread {
                 }
             }
         }
+        if self.is_open() && !self.is_main() {
+            let changed = self.last().map_or(self.created_at(), |last| last.at);
+            places.push(Find::Open(bot).at(NEWEST_FIRST.saturating_sub(changed)));
+        }
         if self.is_active() {
             places.push(Find::Active(bot).at(self.created_at()));
+        }
+        let moved = NEWEST_FIRST.saturating_sub(self.moved_at());
+        if !self.is_main() {
+            places.push(Find::All(bot).at(moved));
+        }
+        match self.status(&Live::default()) {
+            Status::NeedsYou(_) => places.push(Find::NeedsYou(bot).at(moved)),
+            Status::ReadyForReview { .. } => places.push(Find::Unseen(bot).at(moved)),
+            Status::Resolved { .. }
+            | Status::Working { .. }
+            | Status::Acting { .. }
+            | Status::Waiting { .. }
+            | Status::Idle(_) => {}
         }
         let review = self.review(&Live::default());
         if let Some(due) = review.and_then(|review| review.due) {
@@ -161,12 +221,91 @@ impl Record for Thread {
 
 /// When something may have to happen to a thread although nobody asks for it.
 pub(super) fn times(thread: &Thread) -> impl Iterator<Item = u64> {
+    deadlines(thread).chain(ready(thread))
+}
+
+/// Since when the next turn can start.
+pub(super) fn ready(thread: &Thread) -> Option<u64> {
+    let next = thread.next().filter(|next| next.block.is_none());
+    next.map(|next| next.since)
+}
+
+/// The same without the start of the next turn.
+pub(super) fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
+    let approved = thread.asks().iter().filter_map(|ask| match ask {
+        Ask::Card {
+            step: Step::Approved { approval },
+            ..
+        } => Some(approval.at),
+        Ask::Card { .. } | Ask::Question { .. } => None,
+    });
     let times = [
         thread.may_close_at(),
         thread.card_due_at(),
         thread.question_due_at(),
     ];
-    times.into_iter().flatten()
+    times.into_iter().flatten().chain(approved)
+}
+
+/// Threads that wait for a slot, by what they wait for. It stands beside [`Record::places`] until
+/// the thread changes.
+pub(super) const WAITS: &str = "waits";
+const PAUSE_MS: u64 = 60 * 1000;
+
+/// Something came free that threads can wait for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Freeing {
+    /// See [`WAITS`].
+    pub key: String,
+    pub freed_at: Option<u64>,
+    /// The blocked turns of this Bot can start now too.
+    pub unblocks: Option<BotId>,
+}
+
+impl Record for Freeing {
+    const AREA: &'static str = "bot.freed";
+
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.freed_at
+    }
+}
+
+pub(super) fn room_of(slots: &SlotsOf) -> String {
+    slots_key(slots)
+}
+
+/// Whether whoever finds this full waits in this room.
+pub(super) fn is_room_of(room: &str, full: &Full) -> bool {
+    room.starts_with(match full {
+        Full::Device => "device/",
+        Full::Bot => "bot/",
+        Full::Home => "home/",
+    })
+}
+
+/// The home that this run writes in.
+pub(super) fn room_of_home(run: &Submission) -> String {
+    format!("home/{}/{}", run.installation, run.agent)
+}
+
+/// Until the device has the introduction of the Bot.
+pub(super) fn room_of_introduction(device: &InstallationId, agent: &AgentId) -> String {
+    format!("introduction/{device}/{agent}")
+}
+
+/// The index of the cards and the questions of a turn.
+pub(crate) const TURN: &str = "turn";
+
+fn of_turn(about: &About) -> Vec<Place> {
+    vec![Place {
+        index: TURN.into(),
+        group: about.turn.to_string(),
+        at: 0,
+    }]
 }
 
 impl Record for Card {
@@ -174,6 +313,28 @@ impl Record for Card {
 
     fn key(&self) -> String {
         self.id.to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        of_turn(&self.about)
+    }
+}
+
+impl CardEnd {
+    /// The index of the actions of a Bot of which nobody knows how they ended, the newest first.
+    pub(crate) const UNCLEAR: &'static str = "unclear";
+
+    fn is_unclear(&self) -> bool {
+        let unknown = |outcome: &ActionOutcome| {
+            matches!(
+                outcome,
+                ActionOutcome::Unknown {
+                    later: Later::Open,
+                    ..
+                }
+            )
+        };
+        matches!(&self.ending, CardEnding::Approved { outcome, .. } if unknown(outcome))
     }
 }
 
@@ -191,6 +352,10 @@ impl Record for Question {
     fn key(&self) -> String {
         self.id.to_string()
     }
+
+    fn places(&self) -> Vec<Place> {
+        of_turn(&self.about)
+    }
 }
 
 impl Record for QuestionEnd {
@@ -201,20 +366,59 @@ impl Record for QuestionEnd {
     }
 }
 
+impl Record for Reactions {
+    const AREA: &'static str = "bot.reactions";
+
+    fn key(&self) -> String {
+        self.turn.to_string()
+    }
+}
+
+impl Rule {
+    /// The index of what a person allows now, the newest first.
+    pub(crate) const OWNER: &'static str = "owner";
+}
+
 impl Record for Rule {
     const AREA: &'static str = "bot.rule";
 
+    fn places(&self) -> Vec<Place> {
+        let place = Place {
+            index: Self::OWNER.into(),
+            group: self.owner().to_string(),
+            at: NEWEST_FIRST.saturating_sub(self.changed_at()),
+        };
+        self.is_allowed().then_some(place).into_iter().collect()
+    }
+
     fn key(&self) -> String {
-        rule_key(self.owner(), self.scope(), self.action())
+        rule_key(
+            self.owner(),
+            self.scope(),
+            self.action(),
+            self.target().connection(),
+        )
     }
 }
 
 /// The parts can hold any character, so each is quoted.
-pub(super) fn rule_key(owner: &PersonId, scope: &Scope, action: &str) -> String {
-    match scope {
-        Scope::Bot(bot) => format!("{:?}/{:?}/{action:?}", owner.as_str(), bot.as_str()),
-        Scope::All => format!("{:?}/*/{action:?}", owner.as_str()),
-    }
+pub(super) fn rule_key(
+    owner: &PersonId,
+    scope: &Scope,
+    action: &str,
+    connection: Option<&str>,
+) -> String {
+    let scope = match scope {
+        Scope::Bot(bot) => format!("{:?}", bot.as_str()),
+        Scope::All => "*".into(),
+    };
+    let connection = connection.map_or("-".into(), |id| format!("{id:?}"));
+    format!("{:?}/{scope}/{action:?}/{connection}", owner.as_str())
+}
+
+impl Turn {
+    /// The index of the turns of a thread, by [`Turn::ordinal`].
+    pub(crate) const THREAD: &'static str = "thread";
 }
 
 impl Record for Turn {
@@ -222,6 +426,25 @@ impl Record for Turn {
 
     fn key(&self) -> String {
         self.id.to_string()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        vec![Place {
+            index: Self::THREAD.into(),
+            group: self.thread.to_string(),
+            at: self.ordinal,
+        }]
+    }
+}
+
+impl TurnEnd {
+    /// The index of the turns of a Bot that only observes and wanted to do something, the newest
+    /// first.
+    pub(crate) const OBSERVED: &'static str = "observed";
+
+    fn has_observed(&self) -> bool {
+        let mut refused = self.refused.iter();
+        refused.any(|refused| refused.why == WhyNot::OnlyObserves)
     }
 }
 
@@ -239,6 +462,10 @@ impl Record for Root {
     fn key(&self) -> String {
         self.id().to_string()
     }
+
+    fn wake(&self) -> Option<u64> {
+        self.reports().map(|reports| reports.due_at)
+    }
 }
 
 impl Record for Slots {
@@ -254,6 +481,10 @@ impl Record for Receipt {
 
     fn key(&self) -> String {
         self.key.clone()
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.answer.as_ref().map(|answer| answer.look_at)
     }
 }
 
@@ -284,11 +515,23 @@ fn slots_key(of: &SlotsOf) -> String {
     }
 }
 
-pub(super) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
+pub(crate) fn decode<T: Record>(body: &str) -> Result<T, StoreError> {
     serde_json::from_str(body).map_err(|error| StoreError::Backend(error.into()))
 }
 
-pub(super) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
+/// A row and its revision.
+pub(crate) async fn load<T: Record>(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    key: &str,
+) -> Result<(Option<T>, Option<u64>), StoreError> {
+    match store.load_row(tenant, T::AREA, key).await? {
+        Some(row) => Ok((Some(decode(&row.value)?), Some(row.revision))),
+        None => Ok((None, None)),
+    }
+}
+
+pub(crate) fn change<T: Record>(value: &T, expected: Option<u64>) -> Result<RowChange, StoreError> {
     Ok(RowChange {
         area: T::AREA.into(),
         key: value.key(),
@@ -318,6 +561,11 @@ pub(super) struct Rows<'a> {
     /// Names of new rows that exist already.
     taken: BTreeSet<(&'static str, String)>,
     written: Vec<RowChange>,
+    /// Rows of a caller that must be unchanged too.
+    basis: Vec<RowCheck>,
+    beside: Vec<RowChange>,
+    /// What the messages of the written turns name.
+    images: BTreeSet<(TurnId, String)>,
 }
 
 impl<'a> Rows<'a> {
@@ -328,7 +576,19 @@ impl<'a> Rows<'a> {
             seen: BTreeMap::new(),
             taken: BTreeSet::new(),
             written: Vec::new(),
+            basis: Vec::new(),
+            beside: Vec::new(),
+            images: BTreeSet::new(),
         }
+    }
+
+    pub fn depend_on(&mut self, basis: &[RowCheck]) {
+        self.basis.extend_from_slice(basis);
+    }
+
+    /// Rows that no rule decides. They stand behind the decided ones, see [`Self::decided`].
+    pub fn add(&mut self, rows: Vec<RowChange>) {
+        self.beside.extend(rows);
     }
 
     pub async fn read<T: Record>(&mut self, key: &str) -> Result<Option<T>, StoreError> {
@@ -345,8 +605,14 @@ impl<'a> Rows<'a> {
         self.read(key).await?.ok_or(Error::NotFound)
     }
 
+    /// The row as this command left it.
     pub async fn slots(&mut self, of: SlotsOf) -> Result<Slots, StoreError> {
-        let found = self.read(&slots_key(&of)).await?;
+        let key = slots_key(&of);
+        let is = |row: &&RowChange| row.area == Slots::AREA && row.key == key;
+        if let Some(written) = self.written.iter().find(is) {
+            return decode(&written.body);
+        }
+        let found = self.read(&key).await?;
         Ok(found.unwrap_or_else(|| Slots::new(of)))
     }
 
@@ -393,6 +659,73 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
+    /// Like [`Self::put`], for a row that this command may have written before.
+    pub fn replace<T: Record>(&mut self, value: &T) -> Result<(), StoreError> {
+        let key = value.key();
+        let expected = self.seen.get(&(T::AREA, key.clone())).copied().flatten();
+        self.written
+            .retain(|row| row.area != T::AREA || row.key != key);
+        self.written.push(change(value, expected)?);
+        Ok(())
+    }
+
+    /// Lets a thread wait for a slot, without a time at which to try again.
+    /// It is due again at `until` when nothing comes free. What is due now cannot happen now, or it
+    /// would have happened before a start, so it is tried again after a pause.
+    pub fn wait(
+        &mut self,
+        thread: &Thread,
+        room: String,
+        since: u64,
+        until: Option<u64>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.replace(thread)?;
+        if let Some(row) = self.written.last_mut() {
+            let later = |at| if at <= now { now + PAUSE_MS } else { at };
+            row.wake = deadlines(thread).map(later).chain(until).min();
+            row.places.push(Place {
+                index: WAITS.into(),
+                group: room,
+                at: since,
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes for the threads that wait that there may be a slot now: in one of the rows of
+    /// [`Slots`] that this command wrote, or in one of these homes. The cost does not depend on
+    /// how many threads wait.
+    pub async fn tell_waiting(&mut self, homes: Vec<String>, now: u64) -> Result<(), StoreError> {
+        let slots = self.written.iter().filter(|row| row.area == Slots::AREA);
+        let rooms: Vec<String> = slots.map(|row| row.key.clone()).chain(homes).collect();
+        for key in rooms {
+            let area = Thread::AREA;
+            let first = self.store.places(self.tenant, area, WAITS, &key, None, 1);
+            if !first.await?.is_empty() {
+                self.read::<Freeing>(&key).await?;
+                let freed_at = Some(now);
+                self.replace(&Freeing {
+                    key,
+                    freed_at,
+                    unblocks: None,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the last row in an index of a Bot, the newest first.
+    fn list(&mut self, index: &str, bot: Option<&BotId>, at: u64) {
+        if let (Some(row), Some(bot)) = (self.written.last_mut(), bot) {
+            row.places.push(Place {
+                index: index.into(),
+                group: bot.to_string(),
+                at: NEWEST_FIRST.saturating_sub(at),
+            });
+        }
+    }
+
     /// Takes a decision. The runs that it starts are for the caller, all other effects are rows.
     pub fn decided(
         &mut self,
@@ -400,20 +733,44 @@ impl<'a> Rows<'a> {
         effects: Vec<Effect>,
         now: u64,
     ) -> Result<Option<Begin>, Error> {
+        // The end of a turn or of a card does not name its Bot. A decision is about one Bot, and it
+        // writes the thread in which something ends.
+        let bot = rows.iter().find_map(|row| {
+            let Row::Thread(thread) = row else {
+                return None;
+            };
+            Some(thread.bot())
+        });
         for row in &rows {
             match row {
                 Row::Bot(it) => self.put(it)?,
                 Row::Thread(it) => self.put(it)?,
-                Row::Turn(it) => self.put(it)?,
-                Row::TurnEnd(it) => self.put(it)?,
+                Row::Turn(it) => {
+                    self.put(it)?;
+                    self.images.extend(it.images());
+                }
+                Row::TurnEnd(it) => {
+                    self.put(it)?;
+                    if it.has_observed() {
+                        self.list(TurnEnd::OBSERVED, bot, it.at);
+                    }
+                }
                 Row::Root(it) => self.put(it)?,
                 Row::Slots(it) => self.put(it)?,
                 Row::Receipt(it) => self.put(it)?,
                 Row::Question(it) => self.put(it)?,
                 Row::QuestionEnd(it) => self.put(it)?,
                 Row::Card(it) => self.put(it)?,
-                Row::CardEnd(it) => self.put(it)?,
+                Row::CardEnd(it) => {
+                    self.put(it)?;
+                    if it.is_unclear() {
+                        self.list(CardEnd::UNCLEAR, bot, it.at);
+                    }
+                }
                 Row::Rule(it) => self.put(it)?,
+                Row::Reactions(it) => self.put(it)?,
+                Row::Routine(it) => self.put(it)?,
+                Row::OpenRoutines(it) => self.put(it)?,
             }
         }
         // No other decision writes this revision of the row, so the name is unique.
@@ -440,8 +797,23 @@ impl<'a> Rows<'a> {
     }
 
     /// What the commit writes, and what must be unchanged. `basis` holds rows of the caller.
-    pub fn finish(self, basis: &[RowCheck]) -> Joined {
-        let written = self.written;
+    pub async fn finish(self, basis: &[RowCheck]) -> Result<Added, Error> {
+        let mut written = self.written;
+        written.extend(self.beside);
+        let mut checks = self.basis;
+        for (turn, image) in self.images {
+            let Some(id) = BlobId::parse(&image) else {
+                return Err(UnknownBlob(image).into());
+            };
+            let name = names(id, Namer::Turn(turn.as_str()));
+            let named = self.store.load_row(self.tenant, &name.area, &name.key);
+            // An earlier commit of this turn named it.
+            if named.await?.is_none() {
+                let found = blob_rows::find(self.store, self.tenant, id).await?;
+                checks.push(found.ok_or(UnknownBlob(image))?.check);
+                written.push(name);
+            }
+        }
         let read = self.seen.into_iter().filter_map(|((area, key), revision)| {
             Some(RowCheck {
                 area: area.into(),
@@ -449,14 +821,14 @@ impl<'a> Rows<'a> {
                 revision: revision?,
             })
         });
-        let mut checks: Vec<RowCheck> = basis.to_vec();
+        checks.extend_from_slice(basis);
         checks.extend(read);
         let is = |check: &RowCheck, row: &RowChange| check.area == row.area && check.key == row.key;
         checks.retain(|check| !written.iter().any(|row| is(check, row)));
-        Joined {
+        Ok(Added {
             checks,
             rows: written,
-            submissions: Vec::new(),
-        }
+            work: Vec::new(),
+        })
     }
 }

@@ -1,7 +1,7 @@
 //! Speaks the host profile of pi-runtime without a model, so that the driver has tests on every
 //! platform. The first word of a prompt says what happens.
 
-use crate::stage::HEARD;
+use crate::stage::{HEARD, INSTRUCTIONS};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
@@ -48,10 +48,12 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         open: 0,
         results: Vec::new(),
     };
+    let stage = crate::stage();
+    crate::stage::note(&stage, INSTRUCTIONS, &config["systemPrompt"].to_string());
     let mut heard = File::options()
         .create(true)
         .append(true)
-        .open(crate::stage().path(HEARD))
+        .open(stage.path(HEARD))
         .unwrap();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -94,7 +96,11 @@ impl Pi {
             "prompt" => {
                 self.turns += 1;
                 self.turn = Some(format!("turn-{}", self.turns));
-                self.prompt = frame["message"].as_str().unwrap().into();
+                let prompt = frame["message"].as_str().unwrap();
+                // An order in a longer text looks as it does for the model of the tests.
+                let order = prompt.rsplit_once("[[").map(|(_, rest)| rest);
+                let order = order.and_then(|rest| Some(rest.split_once("]]")?.0));
+                self.prompt = order.unwrap_or(prompt).into();
                 json!({"turnId": self.turn})
             }
             "resolve_external_tool" => {
@@ -180,7 +186,7 @@ impl Pi {
                 fs::write(&self.left, calls.to_string()).unwrap();
                 std::process::exit(1);
             }
-            "hang" | "late" => self.write("on"),
+            "hang" | "late" | "endless" => self.write("on"),
             _ => panic!("{prompt}"),
         }
     }

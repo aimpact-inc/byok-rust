@@ -1,0 +1,44 @@
+//! Tasks whose content the Host relays and cannot read. Nothing else in the crate opens or seals.
+//!
+//! A sealed content proves only that its writer holds the scope key. Before anybody uses it, the
+//! [`Keyring`] checks what it claims against the member chain that this device verified: every check
+//! has a [`Why`], and the Host learns only its [`OpenFault`](byok_kernel::device::OpenFault).
+//!
+//! In the other direction [`Keyring::protect`] is the one way out for a message of a sealed task. It
+//! seals the content or gives an error, and there is no way through it for a text.
+//!
+//! # What is where
+//!
+//! | What | Where |
+//! | --- | --- |
+//! | The signing key and the KEM keys of the member | One entry of the key store |
+//! | The first bundle, the key of the approver, the `add` of this device and the newest verified head | One record of the [`MemberStore`](byok_store::MemberStore) |
+//! | The chain and the scope keys | Memory. The Host has the chain and the wrapped keys |
+//! | How new the content is that each scope key opened | Memory. Opening the stored offer again tells it |
+//!
+//! # A crash between two writes
+//!
+//! - The keys are written before the Host gets the bundle. A device that dies then has keys and no
+//!   record: it is no member, and [`Custody::enroll`] gives the same bundle again.
+//! - The record is written when the approval is verified. Until then a record names the member of an
+//!   earlier installation, whose keys are gone, so nobody uses it.
+//! - A new head is written before anything is opened with it. A device that dies before the write has
+//!   the older head and verifies the later entries again. Dead after it, it takes no shorter chain.
+//! - A key store that lost the entry leaves a record without keys. Only a new pairing helps.
+
+mod custody;
+mod keyring;
+mod task;
+
+pub use custody::{Custody, Member, MemberError, Relay};
+pub use keyring::{Keyring, MemberHost, Refusal, Unreachable, Why};
+pub use task::SealedTask;
+
+use getrandom::SysRng;
+use getrandom::rand_core::{CryptoRng, UnwrapErr};
+
+/// The random numbers of the system. It panics when the system has none: a key or a nonce that is
+/// not random must not exist.
+fn random() -> impl CryptoRng {
+    UnwrapErr(SysRng)
+}

@@ -3,14 +3,14 @@
 use crate::executions::{Declined, Refusal};
 use byok_kernel::device::OpenFault;
 use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, Uuid};
+use byok_wire::v9::common::{AgentRef, InputImages, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SessionSelection,
     TaskLimits, TerminalProjection,
 };
 use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::{Envelope, Payload};
+use byok_wire::v9::{Envelope, Payload, ResultContract};
 use std::fmt;
 use std::time::Duration;
 
@@ -19,12 +19,24 @@ use std::time::Duration;
 #[derive(Clone, PartialEq)]
 pub struct Assignment {
     pub agent: AgentRef,
-    pub instruction: String,
+    pub instruction: Instruction,
     /// Without it the task begins a session.
     pub resume: Option<SessionRef>,
     pub target: ExecutionTarget,
+    /// The task works beside a writer of the same agent, and only reads its home.
+    pub is_reader: bool,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
+    /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
+    pub coordinator: bool,
+    /// For [`Images::of_prompt`](crate::images::Images::of_prompt).
+    pub images: Option<InputImages>,
+    /// For [`Work::result`](crate::executions::Work::result).
+    pub result: Option<ResultContract>,
+    /// Whoever admits the task must have every one, or decline.
+    pub toolsets: Vec<ToolsetId>,
+    /// For [`Work::message`](crate::executions::Work::message).
+    pub message: Option<usize>,
 }
 
 /// Without the instruction, which belongs to the user.
@@ -34,7 +46,12 @@ impl fmt::Debug for Assignment {
             .field("agent", &self.agent)
             .field("resume", &self.resume)
             .field("target", &self.target)
+            .field("is_reader", &self.is_reader)
             .field("time_limit", &self.time_limit)
+            .field("coordinator", &self.coordinator)
+            .field("has_result", &self.result.is_some())
+            .field("toolsets", &self.toolsets)
+            .field("message", &self.message)
             .finish_non_exhaustive()
     }
 }
@@ -100,10 +117,6 @@ impl Assignment {
             let code = DeclineCode::InputPreparationUnconfigured;
             return Err(never(code, "this device prepares no input"));
         }
-        if coordinator.is_some() {
-            let code = DeclineCode::CoordinatorUnsupported;
-            return Err(never(code, "this device runs no coordinator"));
-        }
         match agent_memory {
             // Without the tools for its memory a task runs as with `none`, and `IfAdmitted` asks for
             // just that.
@@ -120,31 +133,19 @@ impl Assignment {
             let code = DeclineCode::AgentMemoryCommitUnavailable;
             return Err(never(code, "this device has no memory for an agent"));
         }
-        match terminal_projection {
-            None | Some(TerminalProjection::None {}) => {}
-            Some(TerminalProjection::ResultDocument { .. }) => {
+        let result = match terminal_projection {
+            None | Some(TerminalProjection::None {}) => None,
+            Some(TerminalProjection::ResultDocument { contract, schema }) => {
+                let result = ResultContract::new(&contract, schema);
                 let code = DeclineCode::ResultContractUnknown;
-                return Err(never(code, "this device returns no result document"));
+                Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
+        };
+        if required_skills.is_some() {
+            return Err(missing("skills"));
         }
-        for (is_asked, what) in [
-            (images.is_some(), "input images"),
-            (home_access.is_some(), "readers of an agent home"),
-            (required_toolsets.is_some(), "toolsets"),
-            (required_skills.is_some(), "skills"),
-            (message_egress.is_some(), "messages of an agent"),
-        ] {
-            if is_asked {
-                return Err(missing(what));
-            }
-        }
-        let instruction = match instruction {
-            Some(Instruction::Text(text)) => text,
-            Some(Instruction::Blob(_)) => {
-                let code = DeclineCode::UnsupportedInput;
-                return Err(never(code, "this device reads no instruction from a blob"));
-            }
-            None => unreachable!("only a prepared offer has no instruction"),
+        let Some(instruction) = instruction else {
+            unreachable!("only a prepared offer has no instruction")
         };
         let limit = limits.and_then(|TaskLimits { max_duration_ms }| max_duration_ms);
         Ok(Self {
@@ -157,7 +158,14 @@ impl Assignment {
                 SessionSelection::Fresh {} => None,
             },
             target,
+            is_reader: home_access.is_some(),
             time_limit: limit.map(|limit| Duration::from_millis(limit.get().unsigned_abs())),
+            coordinator: coordinator.is_some(),
+            images,
+            result,
+            message: message_egress
+                .map(|message| usize::try_from(message.max_bytes.get()).unwrap_or_default()),
+            toolsets: required_toolsets.map_or_else(Vec::new, |ids| ids.to_vec()),
         })
     }
 }

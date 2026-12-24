@@ -1,6 +1,6 @@
 [package]
 name = "byok-host"
-description = "Runs and their retries, the HTTP application, and the extension registry"
+description = "Runs and their retries, the HTTP application, the extension registry, and the schedules"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,6 +18,8 @@ ed25519-dalek.workspace = true
 hmac.workspace = true
 http = "1"
 http-body = "1"
+# Only the zone data that it brings along, so that every machine computes the same times.
+jiff = { version = "1", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -29,13 +31,14 @@ zeroize.workspace = true
 byok-device.workspace = true
 byok-platform.workspace = true
 byok-runtime = { workspace = true, features = ["testing"] }
-byok-store = { path = "../byok-store", features = ["files", "sqlite"] }
+byok-store = { path = "../byok-store", features = ["files", "postgres", "testing"] }
 getrandom = { workspace = true, features = ["sys_rng"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
 
 [lints]
 workspace = true

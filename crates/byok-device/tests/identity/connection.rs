@@ -2,8 +2,8 @@
 
 use crate::device::Device;
 use crate::host::{Host, PRODUCT};
-use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::identity::Identity;
+use byok_device::connection::{HttpTransport, Introduction, remove_files};
+use byok_device::identity::{Identity, stored};
 use byok_device::mailbox::{Halt, Lost, Transport};
 use byok_wire::v9::conn::Inventory;
 use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
@@ -59,7 +59,7 @@ fn error(code: &str) -> String {
     json!({ "error": code }).to_string()
 }
 
-async fn paired(host: &Host, device: &Device) -> Arc<Identity> {
+pub async fn paired(host: &Host, device: &Device) -> Arc<Identity> {
     let identity = Arc::new(device.open(&host.url));
     identity.pair(&host.code()).await.unwrap();
     identity
@@ -268,6 +268,8 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     let identity = paired(&host, &device).await;
     let first = transport(&identity);
     let file = first.mailbox_file();
+    let root = device.root();
+    let before = stored(&root, &device.secrets()).unwrap().paired.unwrap();
 
     identity.pair(&host.code()).await.unwrap();
     let requests = host.state().requests;
@@ -278,30 +280,29 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
     assert_ne!(second.mailbox_file(), file);
     let directory = tempfile::tempdir().unwrap();
     let put = |name: &str| fs::write(directory.path().join(name), "").unwrap();
-    let old = [first.mailbox_file(), first.journal_file()];
+    let old = [
+        first.mailbox_file(),
+        first.journal_file(),
+        first.profiles_file(),
+    ];
     old.iter().for_each(|name| put(name));
     old.iter().for_each(|name| put(&format!("{name}-wal")));
     let mut kept = [
         second.mailbox_file(),
         second.journal_file(),
+        second.profiles_file(),
         second.mailbox_file() + "-shm",
         "mailbox-notes.sqlite".to_owned(),
     ];
     kept.iter().for_each(|name| put(name));
-    let left = || {
-        let files = fs::read_dir(directory.path()).unwrap();
-        let mut names: Vec<_> = files
-            .map(|file| file.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    // The old installation speaks for nobody any more.
-    first.remove_old_files(directory.path()).unwrap();
-    assert_eq!(left().len(), 8);
-    second.remove_old_files(directory.path()).unwrap();
+    remove_files(directory.path(), &before).unwrap();
+    let files = fs::read_dir(directory.path()).unwrap();
+    let mut left: Vec<_> = files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
     kept.sort();
-    assert_eq!(left(), kept);
+    assert_eq!(left, kept);
     let file = second.mailbox_file();
     drop((first, second, identity));
 
@@ -315,4 +316,37 @@ async fn an_installation_is_not_used_at_another_host_or_after_another_pairing() 
 
     let identity = Arc::new(device.open(&host.url));
     assert_eq!(transport(&identity).mailbox_file(), file);
+}
+
+#[tokio::test]
+async fn the_tools_of_the_product_are_announced_only_to_a_host_that_declares_them() {
+    let (host, device) = (Host::start(), Device::new());
+    let names = |names: &[&str]| List::new(names.iter().map(|&name| name.into()).collect());
+    let introduction = Introduction {
+        capabilities: names(&["agent-home-contract", "host-mcp-task-context"]).unwrap(),
+        ..introduction()
+    };
+    let identity = paired(&host, &device).await;
+    let transport = HttpTransport::new(identity, introduction).unwrap();
+    let declares = |schema: &str, name: &str| {
+        let declaration = json!({
+            "schema": schema, "version": 1, "capabilities": ["events.longpoll", name],
+        });
+        (200, declaration.to_string())
+    };
+    let known = "byok-capabilities-v1";
+    for (declaration, is_announced) in [
+        (declares(known, "host-mcp-task-context"), true),
+        (declares(known, "blobs.presigned"), false),
+        (declares("another", "host-mcp-task-context"), false),
+        ((404, String::new()), false),
+    ] {
+        // The second answer is for the hello, which goes out in each case.
+        host.state().forced = vec![declaration.clone(), (200, String::new())];
+        transport.connect(count(0)).await.unwrap_err();
+        let hello = host.state().body["messages"][0].clone();
+        assert_eq!(hello["type"], "conn.hello");
+        let said = hello["payload"]["capabilities"].as_array().unwrap().len();
+        assert_eq!(said, 1 + usize::from(is_announced), "{declaration:?}");
+    }
 }

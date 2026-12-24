@@ -2,15 +2,24 @@
 //! must hold in each of them. A second group of tests covers limits that the walk leaves out.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
+use byok_bot_collaboration::rules::channel::{
+    self, Content, Delivery, Failed, NoRoute, Received, Refused, Route, Sender, Shown, Strangers,
+    Unheard, hear,
+};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_host::schedule::Schedule;
 use byok_kernel::{InstallationId, RunId};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
+    reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
@@ -40,6 +49,9 @@ struct World {
     working: Option<(RunId, Option<String>)>,
     /// Sessions that each device keeps.
     sessions: BTreeSet<(InstallationId, String)>,
+    /// What started before the owner cleared the context, and the sessions that know of it.
+    old: BTreeSet<TurnId>,
+    old_sessions: BTreeSet<String>,
 }
 
 fn turn(id: &str) -> TurnId {
@@ -72,6 +84,7 @@ fn message(id: &str) -> Message {
     Message {
         id: id.into(),
         text: "text".into(),
+        quoted: Vec::new(),
         images: Vec::new(),
         received_at: NOW,
     }
@@ -159,6 +172,16 @@ fn new_thread(bot: &Bot, routine: bool) -> Thread {
 }
 
 impl World {
+    /// Something stopped the Bot at this time.
+    fn stopped_at(&self) -> Option<u64> {
+        serde_json::to_value(&self.bot).unwrap()["stopped_at"].as_u64()
+    }
+
+    /// The owner takes a moment to let a stopped Bot work again.
+    fn now(&self) -> u64 {
+        self.stopped_at().map_or(NOW, |_| NOW + 1)
+    }
+
     fn new(bot: Bot, thread: Thread) -> Self {
         Self {
             bot,
@@ -171,57 +194,68 @@ impl World {
             messages: 0,
             working: None,
             sessions: BTreeSet::new(),
+            old: BTreeSet::new(),
+            old_sessions: BTreeSet::new(),
         }
     }
 
     /// Everything that can happen now, with the time at which it happens.
     fn steps(&self, bounds: Bounds) -> Vec<(u64, Step)> {
+        let now = self.now();
         let mut steps = vec![
-            (NOW, Step::Close),
-            (NOW + AUTO_CLOSE_MS, Step::CloseIdle),
-            (NOW, Step::Reopen),
-            (NOW, Step::Block),
-            (NOW, Step::Withdraw),
+            (now, Step::Clear),
+            (now, Step::Close),
+            (now + AUTO_CLOSE_MS, Step::CloseIdle),
+            (now, Step::Reopen),
+            (now, Step::Block),
+            (now, Step::Withdraw),
         ];
         let standings = [Standing::Active, Standing::Suspended, Standing::Archived];
-        steps.extend(standings.map(|standing| (NOW, Step::Standing(standing))));
+        // One pause shows what stays behind, and the walk with the most runs is long enough.
+        let paused = |standing: &Standing| match standing {
+            Standing::Active => bounds.runs > 2,
+            Standing::Suspended | Standing::Archived => now > NOW,
+        };
+        let standings = standings.into_iter().filter(|standing| !paused(standing));
+        steps.extend(standings.map(|standing| (now, Step::Standing(standing))));
         if self.turns.len() < bounds.turns {
-            steps.push((NOW, Step::Trigger));
+            steps.push((now, Step::Trigger));
         }
         if self.turns.len() < bounds.turns && self.messages < MAX_MESSAGES {
-            steps.push((NOW, Step::Send(false)));
-            steps.push((NOW, Step::Send(true)));
+            steps.push((now, Step::Send(false)));
+            steps.push((now, Step::Send(true)));
         }
         if self.runs < bounds.runs {
-            steps.push((NOW, Step::Start("1", 1)));
-            steps.push((NOW, Step::Start("1", 2)));
+            steps.push((now, Step::Start("1", 1)));
+            steps.push((now, Step::Start("1", 2)));
             if self.thread.is_main() {
-                steps.push((NOW, Step::Start("no session", 1)));
+                steps.push((now, Step::Start("no session", 1)));
             }
         }
         steps.extend(
             self.turns
                 .keys()
-                .map(|turn| (NOW, Step::Cancel(turn.clone()))),
+                .map(|turn| (now, Step::Cancel(turn.clone()))),
         );
         steps.extend(
             self.turns
                 .keys()
-                .map(|turn| (NOW, Step::View(turn.clone()))),
+                .map(|turn| (now, Step::View(turn.clone()))),
         );
         if let Some(last) = self.thread.last() {
             for choice in [Choice::Close, Choice::Park, Choice::Later, Choice::Resume] {
                 let review = Step::Review(last.turn.clone(), choice);
-                steps.push((NOW + REVIEW_AFTER_MS, review));
+                steps.push((now + REVIEW_AFTER_MS, review));
             }
         }
         if self.working.is_some() {
-            steps.push((NOW, Step::Claimed));
-            steps.push((NOW, Step::Lost));
-            steps.push((NOW, Step::Succeed(true)));
-            steps.push((NOW, Step::Succeed(false)));
-            steps.push((NOW, Step::Fail));
-            steps.push((NOW, Step::Stopped));
+            steps.push((now, Step::Claimed));
+            steps.push((now, Step::Declined(true)));
+            steps.push((now, Step::Declined(false)));
+            steps.push((now, Step::Succeed(true)));
+            steps.push((now, Step::Succeed(false)));
+            steps.push((now, Step::Fail));
+            steps.push((now, Step::Stopped));
         }
         steps
     }
@@ -229,7 +263,6 @@ impl World {
     fn decide(&self, step: &Step, now: u64) -> Result<Decision, Refusal> {
         let (bot, thread) = (&self.bot, &self.thread);
         let new = turn(&format!("t{}", self.turns.len()));
-        let retry = RunId::new(format!("r{}", self.runs)).unwrap();
         let live = Live::default();
         let owner = owner();
         let coalesce = coalesce();
@@ -287,7 +320,7 @@ impl World {
                     thread,
                     root: &self.roots[&next.root],
                     turn: next.turn.clone(),
-                    run: retry,
+                    run: RunId::new(format!("r{}", self.runs)).unwrap(),
                     setup: setup(opening),
                     room: room(&self.slots[0], &self.slots[*device], DEVICE_LIMIT),
                     limits: &Limits::DEFAULT,
@@ -299,20 +332,26 @@ impl World {
                 run: self.working.as_ref().unwrap().0.clone(),
             },
             Step::Block => Command::Block {
+                roots: &[],
                 thread,
                 turn: thread.next().ok_or(Refusal::NothingToStart)?.turn.clone(),
                 reason: "no model".into(),
             },
-            Step::Lost => report(Report::SessionLost { retry }),
+            Step::Declined(lost) => report(Report::NotStarted {
+                session_lost: *lost,
+            }),
             Step::Withdraw => Command::Withdraw { bot, thread },
             Step::Succeed(keeps) => ended(succeeded(), *keeps),
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
             Step::Stopped => ended(Outcome::Cancelled, false),
             Step::Cancel(turn) => Command::CancelTurn {
+                roots: &[],
                 thread,
                 turn: turn.clone(),
             },
+            Step::Clear => Command::ClearContext { thread },
             Step::Close => Command::CloseThread {
+                roots: &[],
                 thread,
                 routine_active: false,
             },
@@ -348,12 +387,19 @@ impl World {
             let device = self.thread.running().unwrap().device.clone();
             next.sessions.insert((device, format!("s{}", self.runs)));
         }
+        if matches!(step, Step::Clear) && !rows.is_empty() {
+            let waits = |id: &TurnId| self.thread.queue().iter().any(|it| it.turn == *id);
+            next.old = self.turns.keys().filter(|id| !waits(id)).cloned().collect();
+            let kept = self.sessions.iter().map(|(_, session)| session.clone());
+            let running = self.working.iter().map(|_| format!("s{}", self.runs));
+            next.old_sessions = kept.chain(running).collect();
+        }
         if matches!(step, Step::Send(_)) && !rows.is_empty() {
             next.messages += 1;
         }
         let ends = matches!(
             step,
-            Step::Succeed(_) | Step::Fail | Step::Stopped | Step::Lost
+            Step::Succeed(_) | Step::Fail | Step::Stopped | Step::Declined(_)
         );
         if ends {
             next.working = None;
@@ -367,7 +413,21 @@ impl World {
         if let (true, Some(thread)) = (ends, thread_in(&rows)) {
             // The thread shows the turn that ended, as something that the owner has not seen.
             let running = self.thread.running().unwrap();
-            if let Some(Row::TurnEnd(end)) = rows.iter().find(|row| ended_here(row)) {
+            let end = rows.iter().find_map(|row| match row {
+                Row::TurnEnd(end) => Some(end),
+                _ => None,
+            });
+            let stopped = self.stopped_at().is_some_and(|at| running.since <= at);
+            let is_declined = matches!(step, Step::Declined(_));
+            let is_open = self.thread.is_open();
+            let returns = is_declined && is_open && running.tries == 0;
+            let returns = returns && !running.cancelling && !stopped;
+            if let Some(end) = end.filter(|end| returns && end.ending == Ending::Superseded) {
+                let newer = |queued: &Queued| queued.root == queued.turn;
+                assert!(*thread.origin() == Origin::Routine && thread.queue().iter().any(newer));
+                assert_eq!(end.turn, running.turn);
+            } else if let Some(end) = end {
+                assert!(!returns, "{step:?}");
                 let last = thread.last().unwrap();
                 assert_eq!((&last.turn, &end.turn), (&running.turn, &running.turn));
                 assert_eq!(
@@ -380,7 +440,12 @@ impl World {
                 };
                 assert_eq!(last.reset, reset, "{step:?}");
             } else {
-                assert!(matches!(step, Step::Lost) && !stopped && !running.cancelling);
+                assert!(returns, "{step:?}");
+                // It is the first of its lane again, and starts in the context of now.
+                let mut lane = thread.queue().iter().filter(|it| it.lane == running.lane);
+                let back = lane.next().unwrap();
+                assert_eq!((&back.turn, back.tries), (&running.turn, 1));
+                next.old.remove(&running.turn);
             }
         }
         let result = |world: &Self| {
@@ -393,6 +458,11 @@ impl World {
                 Row::Bot(bot) => next.bot = bot,
                 Row::Thread(thread) => next.thread = thread,
                 Row::Turn(turn) => {
+                    // A message joins no turn that the stop ends.
+                    let queue = self.thread.queue();
+                    let joined = queue.iter().find(|queued| queued.turn == turn.id);
+                    let ends = |since| self.stopped_at().is_some_and(|at| since <= at);
+                    assert!(!joined.is_some_and(|it| ends(it.since)), "{step:?}");
                     assert!(!self.ends.contains_key(&turn.id), "{step:?}");
                     next.turns.insert(turn.id.clone(), turn);
                 }
@@ -416,8 +486,16 @@ impl World {
                         Plan::Fresh { .. } => None,
                         Plan::Resume { session } => Some(session),
                     };
+                    let old = session.as_ref().map(|it| self.old_sessions.contains(it));
+                    assert_ne!(old, Some(true), "{step:?}");
                     next.runs += 1;
                     assert!(!stopped, "{step:?}");
+                    // Nothing from before a stop starts.
+                    let since = match self.thread.running() {
+                        Some(running) => running.since,
+                        None => self.thread.next().unwrap().since,
+                    };
+                    assert!(self.stopped_at().is_none_or(|at| since > at), "{step:?}");
                     assert_eq!(next.working.replace((run, session)), None, "{step:?}");
                 }
                 Effect::CancelRun { run } => {
@@ -462,6 +540,14 @@ impl World {
             self.working.as_ref().map(|(run, _)| run),
             "{self:?}"
         );
+        for turn in self.turns.values() {
+            let old = self.old.contains(&turn.id);
+            assert_eq!(
+                self.thread.remembers(&turn.id, turn.ordinal),
+                !old,
+                "{self:?}"
+            );
+        }
         // A thread holds its slots exactly as long as it runs.
         let holder = Holder::Thread(self.thread.id().clone());
         let holds = |slots: &Slots| slots.holders().contains(&holder);
@@ -473,9 +559,10 @@ impl World {
         assert_eq!(holds(workers), running.is_some() && !self.thread.is_main());
         // A run counts for its root from the time when a device took it.
         for (id, root) in &self.roots {
-            let works =
-                running.is_some_and(|running| running.root == *id && running.claimed_at.is_some());
-            assert_eq!(root.spent(NOW + 1).ms, u64::from(works), "{self:?}");
+            let claimed = running.filter(|running| running.root == *id);
+            let claimed = claimed.and_then(|running| running.claimed_at);
+            let works = claimed.map_or(0, |at| NOW + 2 - at);
+            assert_eq!(root.spent(NOW + 2).ms, works, "{self:?}");
         }
         // Each session that a device keeps has one holder, so it is released once.
         let row = serde_json::to_value(&self.thread).unwrap();
@@ -530,7 +617,7 @@ impl World {
         let blocked = |queued: &Queued| queued.block.is_some() && queued.joins_until.is_some();
         assert!(!queue.iter().any(blocked), "{self:?}");
         // Messages join only while something else keeps the thread busy.
-        if let Some(joinable) = self.thread.joinable(NOW) {
+        if let Some(joinable) = self.thread.joinable(self.now()) {
             let waits = |queued: &Queued| queued.block.is_none() && queued.turn != *joinable;
             assert!(running.is_some() || queue.iter().any(waits), "{self:?}");
         }
@@ -548,11 +635,13 @@ enum Step {
     Start(&'static str, usize),
     Claimed,
     Block,
-    Lost,
+    /// The device did not start the run, and lost its session or not.
+    Declined(bool),
     Succeed(bool),
     Fail,
     Stopped,
     Cancel(TurnId),
+    Clear,
     Close,
     CloseIdle,
     Reopen,
@@ -568,13 +657,14 @@ fn settles(step: &Step) -> bool {
         | Step::Block
         | Step::Claimed
         | Step::Cancel(_)
+        | Step::Clear
         | Step::Close
         | Step::Reopen
         | Step::View(_) => true,
         Step::Send(_)
         | Step::Trigger
         | Step::Start(..)
-        | Step::Lost
+        | Step::Declined(_)
         | Step::Succeed(_)
         | Step::Fail
         | Step::Stopped
@@ -597,10 +687,11 @@ fn cancels(step: &Step) -> bool {
         | Step::Send(_)
         | Step::Block
         | Step::Claimed
-        | Step::Lost
+        | Step::Declined(_)
         | Step::Succeed(_)
         | Step::Fail
         | Step::Stopped
+        | Step::Clear
         | Step::Reopen
         | Step::View(_)
         | Step::Review(..) => false,
@@ -681,6 +772,374 @@ fn every_state_of_the_main_thread_keeps_the_rules() {
     let statuses = walk(World::new(bot, main), bounds);
     let of_main = ["idle", "needs you", "waiting", "working"];
     assert_eq!(statuses, BTreeSet::from(of_main));
+}
+
+#[test]
+fn the_main_thread_starts_anew_after_a_clear() {
+    let (bot, main) = new_bot();
+    let mut world = World::new(bot.clone(), main);
+    let nothing = world.decide(&Step::Clear, NOW);
+    assert_eq!(nothing, Ok(Decision::Unchanged(Reply::Done)));
+    let first = [
+        Step::Send(false),
+        Step::Start("1", 1),
+        Step::Succeed(true),
+        Step::Send(false),
+        Step::Clear,
+        Step::Start("1", 1),
+    ];
+    for step in first {
+        let decision = world.decide(&step, NOW).unwrap();
+        if matches!(step, Step::Clear) {
+            let (_, effects, _) = rows(decision.clone());
+            assert!(matches!(effects[..], [Effect::Release { .. }]));
+        }
+        world = world.after(&step, decision);
+    }
+    let reset = Some(Reset::Cleared);
+    let running = world.thread.running().unwrap();
+    assert_eq!(running.session, Plan::Fresh { reset });
+    // The message that waited belongs to the new context.
+    assert!(!world.thread.remembers(&turn("t0"), 1));
+    assert!(world.thread.remembers(&turn("t1"), 2));
+
+    let world = World::new(bot.clone(), new_thread(&bot, false));
+    assert_eq!(world.decide(&Step::Clear, NOW), Err(Refusal::OnlyMain));
+}
+
+#[test]
+fn only_the_verified_owner_is_heard_and_not_in_a_group() {
+    let person = |id: &str| Sender::Person(PersonId::new(id).unwrap());
+    let ours = Sender::Ourselves {
+        delivery: "d".into(),
+    };
+    for (sender, alone, in_group) in [
+        (person("owner"), Ok(()), Err(Unheard::InGroup)),
+        (
+            person("other"),
+            Err(Unheard::NotTheOwner),
+            Err(Unheard::InGroup),
+        ),
+        (
+            Sender::OtherBot,
+            Err(Unheard::FromBot),
+            Err(Unheard::InGroup),
+        ),
+        (ours, Err(Unheard::FromBot), Err(Unheard::InGroup)),
+        (
+            Sender::NotVerified,
+            Err(Unheard::NotVerified),
+            Err(Unheard::NotVerified),
+        ),
+    ] {
+        assert_eq!(hear(&sender, false, &owner()), alone, "{sender:?}");
+        assert_eq!(hear(&sender, true, &owner()), in_group, "{sender:?}");
+    }
+}
+
+#[test]
+fn a_conversation_keeps_the_latest_strangers_for_thirty_days() {
+    let message = |number: usize| Received {
+        key: number.to_string(),
+        thread: ThreadId::new("main").unwrap(),
+        channel: "chat".into(),
+        message: number.to_string(),
+        at: number as u64,
+        became: channel::Became::Unheard(Unheard::NotVerified),
+    };
+    let mut row = Strangers::none(ThreadId::new("main").unwrap());
+    assert_eq!(row.forget_at(), None);
+    for number in 0..Strangers::MAX + 2 {
+        row = row.with(message(number), number as u64);
+        assert_eq!(row.with(message(number), number as u64), row, "twice");
+        assert_eq!(row.messages().last(), Some(&message(number)));
+        assert_eq!(row.messages().len(), (number + 1).min(Strangers::MAX));
+    }
+    let at = row.forget_at().unwrap();
+    assert_eq!(at, 2 + Strangers::KEPT_MS);
+    assert_eq!(row.recent(at - 1), row);
+    assert_eq!(row.recent(at).messages().len(), Strangers::MAX - 1);
+}
+
+/// Everything that can happen to a message on its way out, from every state that it can reach.
+#[test]
+fn every_state_of_a_delivery_keeps_the_rules() {
+    const LIMIT: u64 = 15_000;
+    let platform = |again| Failed::Platform {
+        code: "code".into(),
+        words: "words".into(),
+        again,
+    };
+    let ends = [
+        Ok(Some("m".to_owned())),
+        Ok(None),
+        Err(platform(None)),
+        Err(platform(Some(0))),
+        Err(platform(Some(60_000))),
+        Err(platform(Some(60_001))),
+        Err(Failed::NotThere),
+        Err(Failed::NoRoute(NoRoute::TooLate)),
+        Err(Failed::NoRoute(NoRoute::SwitchedOff)),
+    ];
+    let (_, turn) = send(&world(), "a", "text", NOW);
+    let content = Content::Answer {
+        text: "text".into(),
+    };
+    let reply = (Route::Reply("in".into()), "chat".to_owned());
+    let push = (Route::Push("allowed".into()), "chat".to_owned());
+    let bot = BotId::new("bot").unwrap();
+    let first = Delivery::new("d".into(), &turn, bot, content, reply, NOW);
+    let mut seen = HashSet::new();
+    let mut met = BTreeSet::new();
+    // With the number of its attempts, and whether the owner sent it again.
+    let mut open = VecDeque::from([(first, NOW, 0, false, 0)]);
+    while let Some((row, now, tries, is_replaced, depth)) = open.pop_front() {
+        if depth == 12 || !seen.insert((row.clone(), now)) {
+            continue;
+        }
+        assert!(tries <= 3);
+        let is_sending = !row.is_settled() && row.waits_until().is_none();
+        let mut after = Vec::new();
+        let mut then = |row, now, tries, is_replaced| {
+            after.push((row, now, tries, is_replaced, depth + 1));
+        };
+        if is_sending && row.shown(now) == Shown::OnItsWay {
+            then(row.clone(), now + LIMIT, tries, is_replaced);
+        }
+        if let Some(at) = row.waits_until().filter(|at| *at > now) {
+            assert!(!row.is_due(now));
+            then(row.clone(), at, tries, is_replaced);
+        }
+        if row.is_due(now) {
+            assert!(!is_replaced, "the new one is on its way");
+            let sending = row.sending(now + LIMIT);
+            assert!(!sending.is_due(u64::MAX), "nobody else sends it");
+            then(sending, now, tries + 1, is_replaced);
+            for why in [NoRoute::TooLate, NoRoute::SwitchedOff] {
+                let refused = row.refused(why);
+                assert!(refused.is_settled());
+                then(refused, now, tries, is_replaced);
+            }
+        }
+        for attempt in 0..=4 {
+            let counts = is_sending && attempt == tries;
+            let is_new = counts && row.shown(now) == Shown::OnItsWay;
+            let unclear = row.unclear(attempt, now);
+            assert_eq!(unclear.is_some(), is_new);
+            if let Some(unclear) = unclear {
+                assert_eq!(unclear.shown(now), Shown::Unknown);
+                then(unclear, now, tries, is_replaced);
+            }
+            for end in &ends {
+                let next = row.ended(attempt, end.clone(), now);
+                let Some(next) = next else {
+                    assert!(!counts || (is_replaced && end.is_err()), "{row:?} {end:?}");
+                    continue;
+                };
+                assert!(counts, "{row:?} {end:?}");
+                assert_eq!(next.shown(now) == Shown::Arrived, end.is_ok());
+                if let Some(at) = next.waits_until() {
+                    // Only what certainly did not arrive goes out again, and later each time.
+                    assert!(end.is_err() && tries < 3);
+                    let pause = at - now;
+                    assert!((1_000 << (tries - 1)..=60_000).contains(&pause));
+                    met.insert("tried again");
+                }
+                then(next, now, tries, is_replaced);
+            }
+        }
+        if let Some(echoed) = row.echoed("echo") {
+            assert!(tries > 0, "it never went out");
+            assert_eq!(echoed.message(), Some("echo"));
+            assert!(row.message().is_none() && echoed.echoed("other").is_none());
+            then(echoed, now, tries, is_replaced);
+        }
+        let is_lost = matches!(row.shown(now), Shown::Refused(_) | Shown::Unknown);
+        let again = row.again("new".into(), push.clone(), now);
+        assert_eq!(again.is_some(), is_lost && !is_replaced);
+        if let Some((old, new)) = again {
+            assert!(new.is_due(now) && new.again.as_ref() == Some(&row.id));
+            assert_eq!(old.shown(now), row.shown(now));
+            assert!(!old.is_open(), "it needs its way no more");
+            then(old, now, tries, true);
+            met.insert("sent again");
+        }
+        let instead = row.instead("push".into(), push.clone(), now);
+        let is_too_late = row.shown(now) == Shown::Refused(&Refused::TooLate);
+        assert_eq!(instead.is_some(), is_too_late);
+        if row.is_settled() {
+            assert!(!row.is_open());
+            met.insert("settled");
+        }
+        open.extend(after);
+    }
+    assert_eq!(
+        met,
+        BTreeSet::from(["sent again", "settled", "tried again"])
+    );
+}
+
+/// Everything that can happen to a routine, from every state that it can reach.
+#[test]
+fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
+    const MINUTE: u64 = 60_000;
+    const DAY: u64 = 24 * 60 * MINUTE;
+    // 1 January 2026, 0:00 in UTC.
+    let begin = 1_767_225_600_000;
+    let daily = |hour: u8| -> Schedule {
+        let schedule = json!({"minute": 0, "hour": hour, "tz": "UTC"});
+        serde_json::from_value(schedule).unwrap()
+    };
+    let prompt = |text: &str| Prompt::new(text).unwrap();
+    let change = |schedule, prompt| Edit::Change { schedule, prompt };
+    let edits = [
+        change(Some(daily(18)), None),
+        change(None, Some(prompt("Other"))),
+        change(None, None),
+        Edit::Pause,
+        Edit::Resume,
+        Edit::End,
+    ];
+    let authorities = [Authority::Outside, Authority::Bot, Authority::Owner];
+    let (id, bot) = (
+        ThreadId::new("routine").unwrap(),
+        BotId::new("bot").unwrap(),
+    );
+    let first = |authority| {
+        let (id, bot) = (id.clone(), bot.clone());
+        Routine::new(id, bot, daily(9), prompt("Report"), authority, begin)
+    };
+    let mut seen = HashSet::new();
+    let mut met = BTreeSet::new();
+    // The shortest way to a state comes first.
+    let mut open: VecDeque<_> = authorities.map(|by| (first(by), begin, 0)).into();
+    while let Some((routine, now, depth)) = open.pop_front() {
+        if !seen.insert((routine.clone(), now)) || depth == 4 {
+            continue;
+        }
+        let is_active = routine.lifecycle == Lifecycle::Active;
+        // Only an active one has a time, and it always has one.
+        assert_eq!(routine.next.is_some(), is_active, "{routine:?}");
+        // No time comes twice.
+        if let (Some(next), Some(last)) = (routine.next, &routine.last) {
+            assert!(next > last.planned, "{routine:?}");
+        }
+        let mut after = Vec::new();
+        for ms in [MINUTE, DAY / 2, DAY, 8 * DAY] {
+            after.push((routine.clone(), now + ms));
+        }
+        // The next one to look is another Host, whose clock is slow.
+        after.push((routine.clone(), now - MINUTE));
+        if let Some(next) = routine.next {
+            after.push((routine.clone(), next.max(now)));
+            after.push((routine.clone(), (next + MINUTE).max(now)));
+        }
+        for (edit, by) in edits
+            .iter()
+            .flat_map(|edit| authorities.map(|by| (edit, by)))
+        {
+            let next = match routine.edited(edit, by, now) {
+                Ok(next) => next,
+                Err(why) => {
+                    assert_eq!(why, Refusal::RoutineEnded);
+                    assert!(routine.lifecycle == Lifecycle::Ended && *edit != Edit::End);
+                    met.insert("refused edit");
+                    continue;
+                }
+            };
+            assert_eq!(next.edited(edit, by, now).as_ref(), Ok(&next), "twice");
+            let is_lost = next.next != routine.next && routine.come(now).is_some();
+            if is_lost {
+                let last = next.last.as_ref().unwrap();
+                assert!(last.planned <= now && matches!(last.became, Became::Nothing { .. }));
+                met.insert("changed too late");
+            } else {
+                assert_eq!(next.last, routine.last);
+            }
+            // Nobody gives the words of somebody else more weight, or his own words that of others.
+            let has_new_words =
+                (&next.schedule, &next.prompt) != (&routine.schedule, &routine.prompt);
+            let most = if has_new_words { by } else { Authority::Owner };
+            assert_eq!(next.authority, routine.authority.min(most));
+            let lifecycle = match edit {
+                Edit::Change { .. } => routine.lifecycle,
+                Edit::Pause => Lifecycle::Paused,
+                Edit::Resume => Lifecycle::Active,
+                Edit::End => Lifecycle::Ended,
+            };
+            assert_eq!(next.lifecycle, lifecycle);
+            if *edit == Edit::Resume && routine.lifecycle == Lifecycle::Paused {
+                // What it missed is over.
+                assert!(next.next.unwrap() > now);
+                met.insert("resumed");
+            }
+            after.push((next, now));
+        }
+        let Some(come) = routine.come(now) else {
+            assert!(routine.next.is_none_or(|at| at > now));
+            open.extend(after.into_iter().map(|(next, now)| (next, now, depth + 1)));
+            continue;
+        };
+        assert!(is_active && routine.next.unwrap() <= now);
+        let passed = match come {
+            Come::TooOld => unreachable!("a daily one always has a time in the last 7 days"),
+            Come::Start(start) => {
+                assert!((now - 7 * DAY..=now).contains(&start.planned));
+                assert!(
+                    routine.schedule.next(start.planned).unwrap() > now,
+                    "the latest"
+                );
+                assert_eq!(start.is_late, now - start.planned > MINUTE);
+                met.insert(if start.is_late { "late" } else { "in time" });
+                // No time starts twice.
+                let last = routine.last.as_ref();
+                assert!(last.is_none_or(|last| last.planned < start.planned));
+                let turn = Became::Turn {
+                    turn: turn("turn"),
+                    is_late: start.is_late,
+                };
+                let started = routine.passed(Some((start, turn)), now);
+                let paused = routine.refused(start, Refusal::BotSuspended, now);
+                assert_eq!(paused.lifecycle, Lifecycle::Active);
+                let archived = routine.refused(start, Refusal::BotArchived, now);
+                assert_eq!(archived.lifecycle, Lifecycle::Ended);
+                for next in [&started, &paused, &archived] {
+                    assert_eq!(next.last.as_ref().unwrap().planned, start.planned);
+                    assert!(next.come(now).is_none());
+                }
+                [started, paused, archived]
+            }
+        };
+        after.extend(passed.map(|next| (next, now)));
+        open.extend(after.into_iter().map(|(next, now)| (next, now, depth + 1)));
+    }
+    let all = [
+        "changed too late",
+        "in time",
+        "late",
+        "refused edit",
+        "resumed",
+    ];
+    assert_eq!(met, BTreeSet::from(all));
+}
+
+/// A date of the year is too old after a week, and then nothing starts.
+#[test]
+fn a_time_that_was_missed_long_ago_starts_nothing() {
+    let day = 24 * 60 * 60 * 1000;
+    let schedule = json!({"minute": 0, "hour": 0, "dayOfMonth": 2, "month": 1, "tz": "UTC"});
+    let schedule: Schedule = serde_json::from_value(schedule).unwrap();
+    let (id, bot) = (ThreadId::new("r").unwrap(), BotId::new("bot").unwrap());
+    let prompt = Prompt::new("Report").unwrap();
+    let begin = 1_767_225_600_000;
+    let routine = Routine::new(id, bot, schedule, prompt, Authority::Owner, begin);
+    let at = routine.next.unwrap();
+    assert_eq!(at, begin + day);
+    assert!(matches!(routine.come(at + 7 * day), Some(Come::Start(_))));
+    let now = at + 7 * day + 1;
+    assert_eq!(routine.come(now), Some(Come::TooOld));
+    let next = routine.passed(None, now);
+    assert_eq!((next.next, next.last), (Some(at + 365 * day), None));
 }
 
 fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
@@ -920,6 +1379,51 @@ fn a_blocked_turn_waits_for_a_slot_once_its_budget_is_raised() {
     assert_eq!(again, Err(Refusal::NoSlot(Full::Device)));
 }
 
+/// Its budget can be raised while the other turn has the first place, and nobody tells it again.
+#[test]
+fn a_blocked_turn_is_tried_when_it_is_next_again() {
+    let overtaken = [Step::Trigger, Step::Block, Step::Send(false)];
+    let block = |steps: &[Step]| {
+        let world = played(&[&overtaken, steps].concat());
+        let next = world.thread.next().unwrap().clone();
+        assert_eq!(next.turn, turn("t0"));
+        next.block
+    };
+    assert_eq!(block(&[Step::Start("1", 1), Step::Succeed(false)]), None);
+    assert_eq!(block(&[Step::Cancel(turn("t1"))]), None);
+    let world = played(&[&overtaken[..], &[Step::Cancel(turn("t0"))]].concat());
+    assert_eq!(world.thread.next().unwrap().turn, turn("t1"));
+}
+
+#[test]
+fn a_turn_whose_run_did_not_start_runs_once_more() {
+    let first = [Step::Send(false), Step::Start("1", 1), Step::Succeed(true)];
+    let again = [Step::Send(false), Step::Start("1", 1)];
+    let plan = |lost: bool| {
+        let then = [Step::Declined(lost), Step::Start("1", 1)];
+        let world = played(&[&first[..], &again, &then].concat());
+        let running = world.thread.running().unwrap().clone();
+        assert_eq!((running.turn, running.tries), (turn("t1"), 1));
+        let ended = world.after(
+            &Step::Declined(lost),
+            world.decide(&Step::Declined(lost), NOW).unwrap(),
+        );
+        let failed = Ending::Failed {
+            failure: Failure::Declined,
+        };
+        assert_eq!(ended.ends[&turn("t1")], failed);
+        running.session
+    };
+    let reset = Some(Reset::ResumeFailed);
+    assert_eq!(plan(true), Plan::Fresh { reset });
+    assert!(matches!(plan(false), Plan::Resume { .. }));
+    // What the owner says goes before work that nobody waits for, also when that ran first.
+    let steps = [Step::Trigger, Step::Start("1", 1), Step::Send(false)];
+    let world = played(&[&steps[..], &[Step::Declined(false)]].concat());
+    let order: Vec<_> = world.thread.queue().iter().map(|it| &it.turn).collect();
+    assert_eq!(order, [&turn("t1"), &turn("t0")]);
+}
+
 #[test]
 fn a_session_that_its_device_lost_is_not_asked_for_again() {
     let mut world = world();
@@ -930,7 +1434,7 @@ fn a_session_that_its_device_lost_is_not_asked_for_again() {
         Step::Send(false),
         Step::Start("1", 1),
         Step::Cancel(turn("t1")),
-        Step::Lost,
+        Step::Declined(true),
         Step::Send(false),
         Step::Start("1", 1),
     ] {
@@ -1027,7 +1531,7 @@ fn rows_that_do_not_belong_together_are_refused() {
     let steps = [Step::Send(false), Step::Start("1", 1)];
     let (waits, works) = (played(&steps[..1]), played(&steps));
     let bot: Bot = serde_json::from_value(
-        serde_json::json!({ "id": "other", "standing": "active", "mode": "auto" }),
+        serde_json::json!({ "id": "other", "main": "main", "standing": "active", "mode": "auto" }),
     )
     .unwrap();
     let other_root = {
@@ -1145,16 +1649,21 @@ fn a_thread_keeps_its_session_unless_a_turn_makes_a_better_one() {
 }
 
 #[test]
-fn a_bot_that_stops_loses_only_what_no_device_works_on() {
+fn a_bot_that_stops_ends_all_its_work() {
     let offered = [Step::Send(false), Step::Start("1", 1), Step::Send(false)];
-    for (claimed, cancelling) in [(false, true), (true, false)] {
-        let mut steps = offered.to_vec();
-        steps.extend(claimed.then_some(Step::Claimed));
-        steps.extend([Step::Standing(Standing::Suspended), Step::Withdraw]);
-        let world = played(&steps);
+    let stop = Step::Standing(Standing::Suspended);
+    // A device can take the run before the stop or after it.
+    for more in [
+        vec![stop.clone()],
+        vec![Step::Claimed, stop.clone()],
+        vec![stop, Step::Claimed],
+    ] {
+        let world = played(&[&offered[..], &more, &[Step::Withdraw]].concat());
         assert!(world.thread.queue().is_empty());
         assert_eq!(world.ends.len(), 1);
-        assert_eq!(world.thread.running().unwrap().cancelling, cancelling);
+        assert!(world.thread.running().unwrap().cancelling);
+        let ended = world.after(&Step::Stopped, world.decide(&Step::Stopped, NOW).unwrap());
+        assert_eq!(ended.thread.last().unwrap().ending, Ending::Cancelled);
         let open = Command::OpenThread {
             bot: &world.bot,
             id: ThreadId::new("new").unwrap(),
@@ -1170,6 +1679,20 @@ fn a_bot_that_stops_loses_only_what_no_device_works_on() {
     let archived = played(&[Step::Standing(Standing::Archived)]);
     let back = archived.decide(&Step::Standing(Standing::Active), NOW);
     assert_eq!(back, Err(Refusal::BotArchived));
+}
+
+/// Another Host stopped the Bot, and its clock is ahead.
+#[test]
+fn a_host_whose_clock_is_behind_loses_no_work_after_a_stop() {
+    let standing = [Standing::Suspended, Standing::Active].map(Step::Standing);
+    let mut world = played(&standing);
+    for step in [Step::Send(false), Step::Start("1", 1), Step::Trigger] {
+        world = world.after(&step, world.decide(&step, NOW - 5).unwrap());
+    }
+    for now in [NOW - 5, NOW + 5] {
+        let left = world.decide(&Step::Withdraw, now);
+        assert_eq!(left, Ok(Decision::Unchanged(Reply::Done)));
+    }
 }
 
 #[test]
@@ -1337,12 +1860,21 @@ fn messages_that_do_not_fit_get_a_turn_of_their_own() {
         text: "x".repeat(1025),
         ..message("m")
     };
+    let quoting = |text: &str, bytes| Message {
+        text: text.into(),
+        quoted: vec!["x".repeat(bytes)],
+        ..message("m")
+    };
     let most = Coalesce::MAX_IMAGES;
     for (sender, message, joins) in [
         ("owner", with(most), true),
         ("owner", with(most + 1), false),
         ("somebody", with(0), false),
         ("owner", long, false),
+        ("owner", quoting("What is this?", 9), true),
+        ("owner", quoting("What is this?", 1025), false),
+        // It asks for nothing, so it does not come into a turn that may do everything.
+        ("owner", quoting("", 9), false),
     ] {
         let command = Command::Send {
             bot: &world.bot,

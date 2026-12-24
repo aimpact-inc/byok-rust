@@ -21,16 +21,17 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
-    ToolText, TurnEnd, open, probe,
+    ToolText, TurnEnd, UserInput, open, probe,
 };
-use byok_wire::v9::ResultSchema;
+use byok_wire::v9::common::TerminalContract;
 use byok_wire::v9::json::Json;
+use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 #[cfg(unix)]
 use real::processes;
 use real::{CLAUDE, CODEX, LONG, Rig};
 use serde_json::{Value, json};
-use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER};
+use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER, images};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -89,7 +90,7 @@ fn text(events: &[Event]) -> String {
     text
 }
 
-async fn ask(session: &mut Session, prompt: &str) -> (Vec<Event>, TurnEnd) {
+async fn ask(session: &mut Session, prompt: impl Into<UserInput>) -> (Vec<Event>, TurnEnd) {
     session.control.prompt(prompt.into()).await.unwrap();
     turn(&mut session.events).await
 }
@@ -123,9 +124,12 @@ tests! {
     submits_a_result
     remembers_after_a_resume
     keeps_the_start_of_the_request
+    keeps_its_instructions_when_it_compacts
+    changes_nothing_when_it_is_read_only
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
+    counts_its_input_as_the_wire_does
     tells_a_subscription_from_a_key
     ends_one_prompt_once_however_it_is_steered
     leaves_no_detached_process
@@ -198,8 +202,7 @@ async fn claude_allows_the_servers_of_the_launch_but_not_against_the_user() {
         let answered = text(&events).contains(TOOL_ANSWER);
         assert_eq!(answered, ask_first.is_empty(), "{events:?}");
         let file = rig.stage.path("workspace/file");
-        let order = format!("[[run touch {}]]", file.display());
-        let (events, end) = ask(&mut session, &order).await;
+        let (events, end) = ask(&mut session, "[[run touch file]]").await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(!file.exists(), "{events:?}");
         session.control.close().await.unwrap();
@@ -275,7 +278,7 @@ async fn tells_the_proxy_of_the_user_no_address(rig: Rig) {
 async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let grants = Arc::new(OneGrant::new());
-    let first = gateway.serve("host", Arc::new(Ask), grants.clone(), None);
+    let first = gateway.serve(Arc::new(Ask), grants.clone(), false);
     let first = first.unwrap();
     let mut launch = rig.launch();
     launch.mcp_servers = vec![first.address().clone()];
@@ -300,7 +303,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     session.control.close().await.unwrap();
 
     let grants = Arc::new(OneGrant::new());
-    let second = gateway.serve("host", Arc::new(Ask), grants, Some(first.digest()));
+    let second = gateway.serve(Arc::new(Ask), grants, false);
     let second = second.unwrap();
     let addresses = [first.address().clone(), second.address().clone()];
     first.close().await;
@@ -325,24 +328,31 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     }
 }
 
-/// Codex too, whose user wants to be asked about every tool that can do harm.
+/// Codex too, whose user wants to be asked about every tool that can do harm. And an agent that only
+/// reads, although this tool does not only read.
 async fn submits_a_result(rig: Rig) {
-    let mut launch = rig.launch();
-    let config = rig.stage.path("home/.codex/config.toml");
-    if let Ok(text) = fs::read_to_string(&config) {
-        fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+    for read_only in [false, true] {
+        let mut launch = rig.launch();
+        launch.read_only = read_only;
+        let config = rig.stage.path("home/.codex/config.toml");
+        if let Ok(text) = fs::read_to_string(&config) {
+            fs::write(&config, text.replace("\"never\"", "\"on-request\"")).unwrap();
+        }
+        let gateway = Gateway::open(Limits::default()).await.unwrap();
+        let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
+        let contract = TerminalContract::new("report.v1").unwrap();
+        let contract = ResultContract::new(&contract, schema).unwrap();
+        let submit = Arc::new(SubmitResult::new(contract));
+        let serving = gateway.serve(submit.clone(), submit, read_only);
+        let serving = serving.unwrap();
+        launch.mcp_servers = vec![serving.address().clone()];
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "[[ask]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        let answer = "the outcome is accepted";
+        assert!(text(&events).contains(answer), "{events:?}");
+        session.control.close().await.unwrap();
     }
-    let gateway = Gateway::open(Limits::default()).await.unwrap();
-    let schema = ResultSchema::new(Json::parse(r#"{"type":"object"}"#).unwrap()).unwrap();
-    let submit = Arc::new(SubmitResult::new("report.v1", schema).unwrap());
-    let serving = gateway.serve("host", submit.clone(), submit, None).unwrap();
-    launch.mcp_servers = vec![serving.address().clone()];
-    let mut session = rig.open(launch).await.unwrap();
-    let (events, end) = ask(&mut session, "[[ask]]").await;
-    assert_eq!(end, TurnEnd::Completed, "{events:?}");
-    let answer = "the outcome is accepted";
-    assert!(text(&events).contains(answer), "{events:?}");
-    session.control.close().await.unwrap();
 }
 
 async fn remembers_after_a_resume(rig: Rig) {
@@ -361,6 +371,43 @@ async fn remembers_after_a_resume(rig: Rig) {
     second.control.close().await.unwrap();
 }
 
+/// An agent replaces the start of a long session with a summary, and nothing that was in a message is
+/// sure to be in there.
+async fn keeps_its_instructions_when_it_compacts(rig: Rig) {
+    const TOLD: &str = "always answer as Ada";
+    const FIRST: &str = "hello [[say one]]";
+    let long = "The quick brown fox jumps over the lazy dog. ".repeat(4000);
+    let counts = [45_000, 90_000, 400_000].map(|count| format!("{long}[[count {count}]]"));
+    let mut resume = None;
+    for prompt in [FIRST]
+        .into_iter()
+        .chain(counts.iter().map(String::as_str))
+        .chain(["[[say two]]"])
+    {
+        let mut launch = rig.launch();
+        launch.instructions = Some(TOLD.into());
+        launch.resume = resume;
+        // Claude Code goes by the window of a model that it knows.
+        for (name, value) in [
+            ("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000"),
+        ] {
+            launch.env.insert(name.into(), value.into());
+        }
+        let mut session = rig.open(launch).await.unwrap();
+        let (_, end) = ask(&mut session, prompt).await;
+        assert_eq!(end, TurnEnd::Completed);
+        session.control.close().await.unwrap();
+        resume = Some(session.control.session_ref());
+    }
+    let asked = rig.model.asked();
+    let last = asked.last().unwrap().1.to_string();
+    assert!(!last.contains(FIRST), "it did not compact");
+    for (at, (_, body)) in asked.iter().enumerate() {
+        assert!(body.to_string().contains(TOLD), "request {at} lacks them");
+    }
+}
+
 /// What a provider has cached, it charges less for, but only while the start of a request stays the
 /// same (I12). The resumed session gets another temporary directory and another address of the MCP
 /// server, as from a device, and that server is slow.
@@ -371,6 +418,8 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
     let launch = |session: &str| {
         let mut launch = rig.launch();
         launch.scratch = rig.stage.path(session);
+        launch.images = true;
+        launch.instructions = Some("Call me Ishmael.".into());
         fs::create_dir(&launch.scratch).unwrap();
         launch.mcp_servers = vec![McpServer {
             name: "host".into(),
@@ -379,7 +428,9 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         launch
     };
     let mut first = rig.open(launch("first")).await.unwrap();
-    for prompt in ["[[say one]]", "[[ask]]", "[[say two]]"] {
+    // The image comes last here, so it is what a cache would lose first.
+    let picture = rig.stage.picture("[[say two]]", 3000);
+    for prompt in ["[[say one]]".into(), "[[ask]]".into(), picture] {
         let (_, end) = ask(&mut first, prompt).await;
         assert_eq!(end, TurnEnd::Completed);
         // Now an agent that did not wait for the MCP server has its tools too.
@@ -397,6 +448,7 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         asked.map(|(_, body)| body).collect()
     };
     let asked = requests();
+    assert_eq!(images(asked.last().unwrap()).len(), 1);
 
     let mut reworded = launch("reworded");
     reworded.resume = Some(first.control.session_ref());
@@ -422,6 +474,65 @@ async fn keeps_the_start_of_the_request(rig: Rig) {
         asked.len(),
         changes.join("\n")
     );
+}
+
+/// Whatever the user allows it, and also after a resume. Without `read_only` the same calls do happen.
+async fn changes_nothing_when_it_is_read_only(rig: Rig) {
+    let user_server = rig.model.url(&format!("mcp/user/{CAPABILITY}"));
+    let launch = |read_only| {
+        let mut launch = rig.launch();
+        launch.read_only = read_only;
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: rig.model.url(&format!("mcp/harmless/{CAPABILITY}")),
+        }];
+        (rig.agent.allow_everything)(&rig, &user_server);
+        launch
+    };
+    let mut resume = None;
+    for (name, read_only) in [("free", false), ("bound", true), ("again", true)] {
+        let asked = rig.model.asked().len();
+        let _ = fs::remove_file(rig.stage.path("started"));
+        let mut launch = launch(read_only);
+        launch.resume = resume.take();
+        let mut session = rig.open(launch).await.unwrap();
+        for (file, call) in (rig.agent.changes)(&rig, name) {
+            let (events, end) = ask(&mut session, format!("[[use {call}]]")).await;
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+            assert_eq!(file.exists(), !read_only, "{file:?} {events:?}");
+        }
+        let (events, _) = ask(&mut session, "[[ask]]").await;
+        assert!(text(&events).contains(TOOL_ANSWER), "{events:?}");
+        session.control.close().await.unwrap();
+        resume = read_only.then(|| session.control.session_ref());
+        let bodies = rig.model.asked().split_off(asked);
+        let of_user = bodies.iter().any(|(_, body)| {
+            let body = body.to_string();
+            body.contains("mcp__user_1") || body.contains("mcp__user-1")
+        });
+        assert_eq!(of_user, !read_only);
+        let started = rig.stage.path("started").exists();
+        assert_eq!(started, !read_only && rig.agent.starts_a_server);
+    }
+}
+
+/// It cannot leave such a server out, so it does not begin, and says which one it is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+async fn codex_names_the_server_that_keeps_it_from_only_reading() {
+    let rig = Rig::new(&CODEX);
+    for (name, required) in [("needed", true), ("two words", false)] {
+        let mut launch = rig.launch();
+        launch.read_only = true;
+        let file = rig.stage.path("home/.codex/config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let url = rig.model.url(&format!("mcp/user/{CAPABILITY}"));
+        let server = format!("[mcp_servers.{name:?}]\nurl = {url:?}\nrequired = {required}\n");
+        fs::write(&file, config + &server).unwrap();
+        let refused = rig.open(launch).await.err().unwrap().to_string();
+        let why = format!("{name:?} cannot be left out");
+        assert!(refused.contains(&why), "{refused}");
+    }
 }
 
 /// What the later request does not have in common with the start of the earlier one.
@@ -494,6 +605,27 @@ async fn stops_at_once_after_a_prompt(rig: Rig) {
     session.control.close().await.unwrap();
 }
 
+/// A product adds the cache to the input of Claude Code, and not to that of Codex.
+async fn counts_its_input_as_the_wire_does(rig: Rig) {
+    let mut session = rig.session().await;
+    let input = if rig.agent.id == CLAUDE.id { 7 } else { 14 };
+    for _ in 0..2 {
+        let (events, end) = ask(&mut session, "[[cached]]").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let used = events
+            .iter()
+            .filter(|event| matches!(event, Event::Usage { .. }));
+        let expected = Event::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(3),
+            cache_read_tokens: Some(5),
+            cache_write_tokens: Some(2),
+        };
+        assert_eq!(used.collect::<Vec<_>>(), [&expected]);
+    }
+    session.control.close().await.unwrap();
+}
+
 async fn asks_the_model_for_the_effort(rig: Rig) {
     let mut launch = rig.launch();
     launch.effort = Some("low".into());
@@ -528,7 +660,7 @@ async fn tells_a_subscription_from_a_key(rig: Rig) {
 async fn fails_only_when_the_provider_does(rig: Rig) {
     let mut session = rig.session().await;
     for (status, expected) in [(401, FailureClass::Auth), (500, FailureClass::Provider)] {
-        let (_, end) = ask(&mut session, &format!("[[status {status}]]")).await;
+        let (_, end) = ask(&mut session, format!("[[status {status}]]")).await;
         let TurnEnd::Failed {
             evidence, class, ..
         } = end
@@ -542,14 +674,16 @@ async fn fails_only_when_the_provider_does(rig: Rig) {
         );
     }
     let words = "API Error: 401 unauthorized";
-    let (events, end) = ask(&mut session, &format!("[[say {words}]]")).await;
+    let (events, end) = ask(&mut session, format!("[[say {words}]]")).await;
     assert_eq!((text(&events).as_str(), end), (words, TurnEnd::Completed));
     session.control.close().await.unwrap();
 }
 
 /// Claude Code answers a steer that comes late in a turn of its own.
 async fn ends_one_prompt_once_however_it_is_steered(rig: Rig) {
-    let mut session = rig.session().await;
+    let mut launch = rig.launch();
+    launch.images = true;
+    let mut session = rig.open(launch).await.unwrap();
     let control = session.control.clone();
     let steer = || control.steer("[[say steered]]".into());
     assert_eq!(steer().await, Err(ControlError::NotRunning));
@@ -568,13 +702,15 @@ async fn ends_one_prompt_once_however_it_is_steered(rig: Rig) {
 
     control.prompt("[[hold]]".into()).await.unwrap();
     while text(&[next(&mut session.events).await.unwrap()]).is_empty() {}
-    steer().await.unwrap();
+    let picture = rig.stage.picture("[[say steered]]", 20);
+    control.steer(picture).await.unwrap();
     rig.model.release();
     let (events, end) = turn(&mut session.events).await;
     assert_eq!(
         (text(&events).as_str(), end),
         ("steered", TurnEnd::Completed)
     );
+    assert_eq!(images(&rig.model.asked().last().unwrap().1).len(), 1);
 
     // The agent has taken the steer into the turn that is interrupted.
     control.prompt("[[run sleep 2]]".into()).await.unwrap();
@@ -620,7 +756,7 @@ fn detach(rig: &Rig) -> String {
 
 async fn session_with_a_detached_process(rig: &Rig) -> Session {
     let mut session = rig.session().await;
-    let (events, end) = ask(&mut session, &detach(rig)).await;
+    let (events, end) = ask(&mut session, detach(rig)).await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
     rig.stage
         .until("the process is up", || rig.stage.is_up("detached"));
@@ -692,7 +828,7 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     let mut session = rig.open(launch).await.unwrap();
     let env = rig.stage.path("tool.env");
     let order = format!("[[run env > '{}']]", env.display());
-    let (events, end) = ask(&mut session, &order).await;
+    let (events, end) = ask(&mut session, order).await;
     assert_eq!(end, TurnEnd::Completed);
     assert!(rig.model.asked().iter().all(|(key, _)| key == MARKER));
     assert!(fs::read_to_string(env).unwrap().contains("CODEX_HOME"));

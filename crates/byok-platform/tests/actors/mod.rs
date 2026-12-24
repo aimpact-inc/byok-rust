@@ -94,6 +94,16 @@ fn actor() {
             }
             forever();
         }
+        // A build does the same: many commands at once, and each of them is short.
+        #[cfg(unix)]
+        "busy" => {
+            for _ in 0..8 {
+                let mut shell = Command::new("/bin/sh");
+                shell.args(["-c", "while :; do /bin/sleep 0.01; done"]);
+                shell.stdin(Stdio::null()).spawn().unwrap();
+            }
+            forever();
+        }
         "starter" => system::start_daemon(&mut stage.command(&format!("daemon-{number}"))),
         // Owns two trees. The root of one of them dies and leaves a daemon.
         "couple" => {

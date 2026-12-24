@@ -5,7 +5,7 @@
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
-    Capabilities, KeyChange, KeyState, Profile, ProviderError, Providers, Refusal,
+    Capabilities, KeyChange, KeyState, Profile, ProviderError, Providers, Refusal, Resolved,
 };
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use byok_runtime::{Protocol, Provider, ProviderKey};
@@ -140,7 +140,7 @@ fn put(
 
 /// The key that a launch with this profile would get.
 fn key_of(providers: &Providers, profile: &Profile) -> Option<String> {
-    let (provider, key) = providers.resolve(&profile.binding, None).unwrap();
+    let Resolved { provider, key, .. } = providers.resolve(&profile.binding, None).unwrap();
     assert_eq!(provider, profile.provider);
     key.map(|key| key.expose().to_owned())
 }
@@ -154,7 +154,8 @@ fn an_offer_gets_exactly_the_profile_that_its_binding_names() {
     let providers = device.open();
     let profile = put(&providers, "main", service(HERE), set("key")).unwrap();
     let model = ModelId::new("vendor/model").unwrap();
-    let (provider, key) = providers.resolve(&profile.binding, Some(&model)).unwrap();
+    let resolved = providers.resolve(&profile.binding, Some(&model));
+    let Resolved { provider, key, .. } = resolved.unwrap();
     assert_eq!(provider, service(HERE));
     assert_eq!(key.unwrap().expose(), "key");
     let local = service("http://[::ffff:127.0.0.1]:8080/v1");
@@ -200,7 +201,7 @@ fn an_offer_gets_exactly_the_profile_that_its_binding_names() {
 fn a_killed_change_leaves_the_old_state_or_the_new_one() {
     type Change = fn(&Providers) -> Result<(), ProviderError>;
     let state = |providers: &Providers| -> Vec<_> {
-        let profiles = providers.list().unwrap();
+        let profiles = listed(providers);
         let summary = |profile: &Profile| {
             let place = profile.provider.base_url.clone();
             (place, key_of(providers, profile))
@@ -213,7 +214,10 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
         |providers| put(providers, "second", service(THERE), set("new")).map(|_| ());
     let replace: Change =
         |providers| put(providers, "first", service(THERE), set("new")).map(|_| ());
-    let remove: Change = |providers| providers.remove(&name("first"));
+    let remove: Change = |providers| {
+        assert!(providers.remove(&name("first"))?);
+        Ok(())
+    };
     let changes = [
         (
             "create",
@@ -249,12 +253,15 @@ fn a_killed_change_leaves_the_old_state_or_the_new_one() {
             };
             assert_eq!(state(&providers), expected, "{what}");
             if !is_done {
-                assert_eq!(providers.list().unwrap(), [first], "{what}");
+                assert_eq!(listed(&providers), [first], "{what}");
             }
             change(&providers).unwrap();
             assert_eq!(state(&providers), after, "{what}");
             let entries = device.memory.entries.lock().unwrap().len();
             assert_eq!(entries, after.len(), "{what}: no key is left over");
+            let index = fs::read_to_string(&file).unwrap();
+            let is_named = index.contains("first");
+            assert_eq!(is_named, !after.is_empty(), "{what}: {index}");
         }
     }
 }
@@ -274,7 +281,7 @@ fn a_key_stays_only_with_the_address_that_it_was_given_for() {
         let refused = put(&providers, profile, moved, KeyChange::Keep);
         assert!(matches!(refused, Err(ProviderError::NothingToKeep)));
     }
-    assert_eq!(providers.list().unwrap(), [first]);
+    assert_eq!(listed(&providers), [first]);
 
     let mut larger = service(HERE);
     larger.output_tokens = 16_000;
@@ -346,6 +353,11 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
 }
 
 /// Windows locks a file, the other systems lock the directory.
+fn listed(providers: &Providers) -> Vec<Profile> {
+    let profiles = providers.list().unwrap().into_iter();
+    profiles.map(Result::unwrap).collect()
+}
+
 fn files_of_the_lock() -> usize {
     usize::from(cfg!(windows))
 }
@@ -363,7 +375,7 @@ fn a_key_is_in_no_file_and_in_no_text() {
     for entry in device.memory.entries.lock().unwrap().values_mut() {
         *entry = format!("{{\"record\":\"{MARKER}\"}}").into_bytes();
     }
-    let error = providers.list().unwrap_err();
+    let error = providers.list().unwrap().remove(0).unwrap_err();
     assert!(matches!(error, ProviderError::Entry(_)));
     texts.push(format!("{error} {error:?}"));
     for file in device.files() {

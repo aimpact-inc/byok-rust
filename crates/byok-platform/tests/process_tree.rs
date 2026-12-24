@@ -122,6 +122,24 @@ fn a_program_that_cannot_start_leaves_nothing() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_tree_that_starts_many_processes_does_not_hold_up_the_others() {
+    let (_directory, stage) = stage();
+    let (mut busy, _pipes) = stage.trees().spawn(stage.root("busy", false)).unwrap();
+    stage.until_up(&["busy"]);
+    let begin = std::time::Instant::now();
+    for number in 0..20 {
+        let root = stage.root(&format!("idle-{number}"), false);
+        let (mut idle, _pipes) = stage.trees().spawn(root).unwrap();
+        idle.end(LONG).unwrap();
+    }
+    let took = begin.elapsed();
+    busy.end(LONG).unwrap();
+    // On a busy machine it took 28 seconds when they had to be lucky, and 3 when they take turns.
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
 /// Nobody waits until the daemons were seen. On macOS the creators stay zombies until the end,
 /// because an owner can lose the daemon of one that is collected at once, see `process_tree`.
 #[test]

@@ -1,23 +1,31 @@
 //! The device owns a storage root even while the first Agent is still being admitted.
 #![allow(clippy::unwrap_used)]
 
+use async_trait::async_trait;
+use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
 use byok_device::restart::RestartNeeded;
+use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
+use byok_kernel::device::Offer;
+use byok_kernel::{AgentId, AttemptId};
+use byok_runtime::testing::ScriptedRuntime;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
 fn storage() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    // The system temporary directory may itself be reached through an alias on macOS.
-    #[cfg(unix)]
+    // The system may name its temporary directory through a link, and on Windows by a short name.
     let base = temp.path().canonicalize().unwrap();
-    #[cfg(windows)]
-    let base = temp.path().to_owned();
-    (temp, base.join("product"))
+    let base = base.to_str().unwrap();
+    let base = Path::new(base.strip_prefix(r"\\?\").unwrap_or(base));
+    let product = base.join("product");
+    (temp, product)
 }
 
 /// Nothing of an earlier start is left in these tests.
@@ -36,6 +44,33 @@ fn wait_for_ready(child: &mut Child, dir: &Path) {
         assert!(Instant::now() < deadline, "child did not become ready");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Claude Code writes to no path with `\\?\` or `RUNNER~1` in it.
+#[cfg(windows)]
+#[test]
+fn every_spelling_of_a_root_gives_the_agents_the_full_path() {
+    let (_temp, full) = storage();
+    fs::create_dir_all(&full).unwrap();
+    let verbatim = full.canonicalize().unwrap();
+    let short = Command::new("cmd")
+        .args(["/D", "/C", "for %I in (%FULL%) do @echo %~sI"])
+        .env("FULL", &full)
+        .output()
+        .unwrap();
+    let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
+    assert!(short.contains('~'), "{short}");
+    let shouted = full.to_str().unwrap().to_uppercase();
+    for given in [&*verbatim, Path::new(&short), Path::new(&shouted)] {
+        let homes = homes(given);
+        let mut home = homes.acquire("a", Access::Writer).unwrap();
+        assert_eq!(home.path().unwrap(), full.join("agents").join("a"));
+        home.release();
+    }
+
+    let long = verbatim.join("x".repeat(100)).join("y".repeat(100));
+    let refused = DeviceRoot::open(&long).unwrap_err().to_string();
+    assert!(refused.contains("more than 160 characters"), "{refused}");
 }
 
 #[test]
@@ -152,6 +187,192 @@ fn losing_the_writer_is_not_proof_that_its_worker_stopped() {
 }
 
 #[test]
+fn readers_work_beside_the_writer_in_directories_of_their_own() {
+    let (_temp, root) = storage();
+    let device = homes(&root);
+    let runs = root.join("agents/a/.byok/runs");
+    fs::create_dir_all(&runs).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    for index in 0..40_u32 {
+        let run = runs.join(format!("old-{index:02}"));
+        fs::create_dir(&run).unwrap();
+        // Two are too old, and the others too many.
+        let age = if index < 2 {
+            8 * day
+        } else {
+            day - Duration::from_secs(index.into())
+        };
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opens a directory.
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        let run = options.open(&run).unwrap();
+        run.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    let mut writer = device.acquire("a", Access::Writer).unwrap();
+    let mut readers: Vec<_> = (1..=8)
+        .map(|index| device.read("a", &format!("task.{index}"), None).unwrap())
+        .collect();
+    assert_eq!(readers[0].run_path(), Some(runs.join("task.1")));
+    assert_eq!(readers[0].path(), writer.path());
+    let busy = |run| matches!(device.read("a", run, None), Err(HomeError::Busy));
+    assert!(busy("task.9"));
+    device.read("b", "task.1", None).unwrap().release();
+
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 32);
+    assert!(!runs.join("old-15").exists() && runs.join("old-16").exists());
+
+    readers[0].release();
+    readers[0].release();
+    // The directory stays for the next session.
+    assert!(runs.join("task.1").exists());
+    readers.push(device.read("a", "task.9", None).unwrap());
+    assert!(busy("task.10") && busy("task.9"));
+    writer.release();
+    for reader in &mut readers {
+        reader.release();
+    }
+    for run in ["", ".", "..", "a/b", r"a\b", ".hidden", "C:x", "a.", "é"] {
+        let refused = device.read("a", run, None);
+        assert!(matches!(refused, Err(HomeError::InvalidRun)), "{run}");
+    }
+}
+
+#[test]
+fn a_reader_goes_on_where_its_session_was() {
+    let (_temp, root) = storage();
+    let device = homes(&root);
+    let runs = root.join("agents/a/.byok/runs");
+    let mut first = device.read("a", "first", None).unwrap();
+    first.remember("session").unwrap()().unwrap();
+    assert!(matches!(
+        device.read("a", "second", Some("session")),
+        Err(HomeError::Busy)
+    ));
+    first.release();
+
+    // Also after a restart.
+    drop(device);
+    let device = homes(&root);
+    let mut second = device.read("a", "second", Some("session")).unwrap();
+    assert_eq!(second.run_path(), Some(runs.join("first")));
+    assert!(!runs.join("second").exists());
+    // A runtime may give the session another name.
+    second.remember("renamed").unwrap()().unwrap();
+    second.release();
+    let gone = |agent, session| {
+        let refused = device.read(agent, "new", Some(session));
+        matches!(refused, Err(HomeError::NoSession))
+    };
+    assert!(gone("a", "session") && gone("b", "renamed") && gone("a", ""));
+    assert!(device.is_of_reader("a", "renamed") && !device.is_of_reader("a", "session"));
+
+    fs::remove_dir_all(runs.join("first")).unwrap();
+    assert!(gone("a", "renamed") && !device.is_of_reader("a", "renamed"));
+    device.read("a", "third", None).unwrap().release();
+    assert!(!root.join("readers/a/first").exists());
+}
+
+/// Whoever "reads" is a reader. Declines what cannot be read, and what is "refused".
+struct Anybody;
+
+fn refusal(reason: &str) -> Declined {
+    Declined::Unable(Refusal {
+        reason: reason.to_owned(),
+        code: None,
+        cause: None,
+        retryable: false,
+    })
+}
+
+#[async_trait]
+impl Admission for Anybody {
+    fn home_use(&self, content: &str) -> Result<HomeUse, Declined> {
+        if content == "unreadable" {
+            return Err(refusal(content));
+        }
+        Ok(HomeUse {
+            is_reader: content == "reads",
+            resume: None,
+        })
+    }
+
+    async fn admit(&self, _: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
+        if content == "refused" {
+            return Err(refusal(content));
+        }
+        Ok(Work {
+            images: None,
+            runtime: Arc::new(ScriptedRuntime::plain()),
+            launch: place.launch(BTreeMap::new()),
+            prompt: String::new(),
+            host_approves: false,
+            result: None,
+            tools: None,
+            message: None,
+            time_limit: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_change_beside_a_writer_has_no_single_source() {
+    let (_temp, root) = storage();
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let workspaces = AgentWorkspaces::new(&homes, Arc::new(Anybody));
+    let offer = |id: &str| Offer {
+        attempt: AttemptId::new(id).unwrap(),
+        agent: AgentId::new("a").unwrap(),
+        seals_input: false,
+        seals_output: false,
+    };
+    let (writer, first, second) = (offer("w"), offer("r1"), offer("r2"));
+    let home = root.join("agents/a");
+    workspaces.admit(&writer, "").await.unwrap();
+    // Its own refusal, and not that the home has a writer.
+    let refused = workspaces.admit(&first, "unreadable").await;
+    assert!(format!("{refused:?}").contains("unreadable"), "{refused:?}");
+    let work = workspaces.admit(&first, "reads").await.unwrap();
+    assert_eq!(work.launch.cwd, home.join(".byok/runs/r1"));
+    assert_eq!(workspaces.memory_change(&writer.attempt).await, None);
+    let change = async |of: &Offer| {
+        let change = workspaces.memory_change(&of.attempt).await.unwrap();
+        format!("{change:?}")
+    };
+    assert_eq!(change(&first).await, "Unchanged");
+    fs::create_dir_all(home.join("notes/old")).unwrap();
+    fs::write(home.join("notes/old/a.md"), "new").unwrap();
+    fs::write(home.join("other"), "no memory").unwrap();
+    // Also when the writer has ended meanwhile.
+    workspaces.release(&writer).await;
+    let changed = change(&first).await;
+    assert!(
+        changed.contains("notes/old/a.md") && !changed.contains("other"),
+        "{changed}"
+    );
+
+    workspaces.admit(&second, "reads").await.unwrap();
+    // A writer that never worked is no source.
+    workspaces.admit(&writer, "refused").await.unwrap_err();
+    assert_eq!(change(&second).await, "Unchanged");
+    fs::remove_file(home.join("notes/old/a.md")).unwrap();
+    let changed = change(&second).await;
+    assert!(changed.starts_with("ReaderAttributed"), "{changed}");
+    for index in 0..256 {
+        fs::write(home.join(format!("notes/{index}")), "").unwrap();
+    }
+    assert_eq!(change(&second).await, "Unmeasured");
+    workspaces.release(&first).await;
+    workspaces.release(&second).await;
+}
+
+#[test]
 fn a_home_stays_bound_to_its_agent_after_release() {
     let (_temp, root) = storage();
     let device = homes(&root);
@@ -194,7 +415,6 @@ fn only_a_writer_with_a_portable_agent_id_can_create_a_home() {
         );
     }
     for access in [
-        Access::MemoryReader,
         Access::MemoryCommit,
         Access::Projection,
         Access::RetentionCleanup,
