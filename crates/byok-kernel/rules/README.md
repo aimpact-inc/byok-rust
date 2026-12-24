@@ -134,7 +134,7 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 
 ## `attempt.json` 和 TS 版的差异
 
-下面的 TS 行为读自 `byok-sdk@ed772a78e` 的 `cloud/src/inbound.ts` 和三套 store，只读过代码，没有运行。
+byok-sdk 在 CI 里用这份文件跑 SQLite 和 Postgres 两套 store（`packages/conformance/src/rules/`），7280 个用例，两边的数目相同。下面的差异都在那里逐条列出，少一条或多一条都会失败。
 
 这些差异都已经定下来（[ADR-0003](../../../docs/adr/0003-one-kernel-one-commit.md)），TS 在 M5-2 按内核改：
 
@@ -149,7 +149,17 @@ M5-2 把规则收成一个纯函数 `decide(phase, command)` 后，测试对每�
 | 认领前就取消，之后这台设备报 `complete` 或普通 `fail` | `task_not_claimed` | 收下作 `closed_by.report`，结果仍是取消 |
 | 认领前就取消 | 直接是终态 `cancelled` | `cancelling`，结果已定，等设备报告或 `retire` |
 
-取消中被吊销，两边一样：结果和原因仍是 Host 的取消，吊销原因另记一份（TS 的 `terminalCause`，内核的 `closed_by.retirement.cause`）。
+下面三种是运行之后才发现的：
+
+| 情况 | TS | 内核 | 用例 |
+| --- | --- | --- | ---: |
+| 认领前就取消，之后 `retire` | 已经结束，什么都不变，不留吊销原因 | 结束等待，吊销原因记进 `closed_by.retirement` | 4 |
+| 取消或结束之后来的命令，同时没有认领过，或 executor 不对 | 先查认领和 executor：`task_not_claimed`（212），`claim_executor_mismatch` 或 `terminal_executor_mismatch`（762），回 `not_permitted` | 先看取消和结束：`Cancelled` 或 `AlreadySettled`，回 `state_conflict` | 974 |
+| 认领、取消、`abandonTask` 之后，仍登记着的设备又报告 | 存成一份新的终态回执。这是 TS 的缺陷，在 byok-sdk 单独处理 | `AlreadySettled` | 80 |
+
+第二种两边都拒绝，只是原因不同。设备的产品代码不区分 `not_permitted` 和 `state_conflict`。
+
+认领之后取消、再被吊销，两边一样：结果和原因仍是 Host 的取消，吊销原因另记一份（TS 的 `terminalCause`，内核的 `closed_by.retirement.cause`）。
 
 内核没有、TS 有的部分：`cancellations.request` 的 `ifUnclaimed`、审批状态、claim 时的 capabilities 快照、各种时间戳、归档和脱敏。
 
