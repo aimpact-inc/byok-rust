@@ -1,16 +1,22 @@
-//! Exports the attempt rules as `rules/attempt.json` and fails when the committed file is stale.
+//! Exports the state rules as `rules/*.json` and fails when a committed file is stale.
 //!
-//! Every row comes from a call to `Attempt::decide`; this file chooses only the inputs. To
-//! regenerate: `BYOK_BLESS=1 cargo test -p byok-kernel --test rules`.
+//! Every row comes from a call to the kernel; these files choose only the inputs. To regenerate:
+//! `BYOK_BLESS=1 cargo test -p byok-kernel --test rules`. The attempt is here, the other two have
+//! a module each.
 #![allow(clippy::unwrap_used)]
 
 use byok_kernel::attempt::{Attempt, Command, Decision, Message, Outcome, Phase, Report};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId};
 use serde::Serialize;
 
+// Without a path these names mean `tests/device.rs` and `tests/run.rs`.
+#[path = "rules/device.rs"]
+mod device;
+#[path = "rules/run.rs"]
+mod run;
+
 /// Changes when a reader of the file has to change, not when a rule changes.
 const FORMAT: u32 = 1;
-const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules/attempt.json");
 
 const ATTEMPT: &str = "attempt-1";
 const AGENT: &str = "agent-1";
@@ -30,12 +36,20 @@ const LEFT_OUT: [&str; 6] = [
     "The device rules (`byok_kernel::device`) and everything a Run decides, such as retries.",
 ];
 
+/// What every file begins with. `limits` are the numbers that the kernel fixes.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Head {
+struct Head<L> {
     format: u32,
     source: &'static str,
-    left_out: [&'static str; 6],
+    left_out: &'static [&'static str],
+    #[serde(flatten)]
+    limits: L,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Limits {
     max_commits: usize,
 }
 
@@ -118,17 +132,27 @@ enum Decided {
 
 /// The commands, by index, that one state answers in the same way.
 #[derive(Serialize)]
-struct Group {
+struct Group<D> {
     #[serde(flatten)]
-    decided: Decided,
+    decided: D,
     commands: Vec<usize>,
+}
+
+fn add<D: PartialEq>(groups: &mut Vec<Group<D>>, decided: D, command: usize) {
+    match groups.iter_mut().find(|group| group.decided == decided) {
+        Some(group) => group.commands.push(command),
+        None => groups.push(Group {
+            decided,
+            commands: vec![command],
+        }),
+    }
 }
 
 #[derive(Serialize)]
 struct StateRow<'a> {
     phase: &'a Phase,
     outcome: Option<OutcomeRow<'a>>,
-    on: &'a [Group],
+    on: &'a [Group<Decided>],
 }
 
 fn commands() -> Vec<Command> {
@@ -188,6 +212,21 @@ fn lines(rows: impl Iterator<Item = String>) -> String {
     format!("[\n{}\n]", rows.collect::<Vec<_>>().join(",\n"))
 }
 
+/// A state on its own line, and below it one line for each group.
+fn state_lines<D: Serialize>(state: &impl Serialize, on: &[Group<D>]) -> String {
+    let state = json(state);
+    let on = lines(on.iter().map(json));
+    format!("{},\"on\":{on}}}", state.strip_suffix('}').unwrap())
+}
+
+fn document<L: Serialize>(head: &Head<L>, parts: &[(&str, String)]) -> String {
+    let mut text = String::from(json(head).strip_suffix('}').unwrap());
+    for (name, part) in parts {
+        text.push_str(&format!(",\n\"{name}\":{part}"));
+    }
+    text + "}\n"
+}
+
 fn export() -> String {
     let id = AttemptId::new(ATTEMPT).unwrap();
     let installation = InstallationId::new(INSTALLATIONS[0]).unwrap();
@@ -197,7 +236,7 @@ fn export() -> String {
 
     // Breadth first from the offer: a state's number is its position in this list.
     let mut states = vec![first];
-    let mut table: Vec<Vec<Group>> = Vec::new();
+    let mut table: Vec<Vec<Group<Decided>>> = Vec::new();
     while table.len() < states.len() {
         let state = states[table.len()].clone();
         // The file names these once, so no transition may change them.
@@ -205,7 +244,7 @@ fn export() -> String {
             (state.id(), state.installation(), state.agent()),
             (&id, &installation, &agent)
         );
-        let mut groups: Vec<Group> = Vec::new();
+        let mut groups = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             let decided = match state.decide(command.clone()) {
                 Ok(Decision::Commit { next, messages }) => {
@@ -220,23 +259,19 @@ fn export() -> String {
                     refusal: format!("{refusal:?}"),
                 },
             };
-            match groups.iter_mut().find(|group| group.decided == decided) {
-                Some(group) => group.commands.push(index),
-                None => groups.push(Group {
-                    decided,
-                    commands: vec![index],
-                }),
-            }
+            add(&mut groups, decided, index);
         }
         table.push(groups);
     }
 
-    let head = json(&Head {
+    let head = Head {
         format: FORMAT,
         source: "byok-kernel Attempt::decide, exported by crates/byok-kernel/tests/rules.rs",
-        left_out: LEFT_OUT,
-        max_commits: Attempt::MAX_COMMITS,
-    });
+        left_out: &LEFT_OUT,
+        limits: Limits {
+            max_commits: Attempt::MAX_COMMITS,
+        },
+    };
     let attempt = json(&Identity {
         id: &id,
         installation: &installation,
@@ -254,28 +289,47 @@ fn export() -> String {
             on,
         })
     }));
-    format!(
-        "{},\n\"attempt\":{attempt},\n\"offer\":{offer},\n\"commands\":{commands},\n\"states\":{states}}}\n",
-        head.strip_suffix('}').unwrap()
+    document(
+        &head,
+        &[
+            ("attempt", attempt),
+            ("offer", offer),
+            ("commands", commands),
+            ("states", states),
+        ],
     )
 }
 
-#[test]
-fn the_committed_rules_file_is_current() {
-    let current = export();
+fn is_current(name: &str, current: &str) {
+    let path = format!("{}/rules/{name}", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("BYOK_BLESS").is_some() {
-        std::fs::write(PATH, current).unwrap();
+        std::fs::write(path, current).unwrap();
         return;
     }
-    let committed = std::fs::read_to_string(PATH).unwrap();
+    let committed = std::fs::read_to_string(path).unwrap();
     let differs = committed
         .split('\n')
         .zip(current.split('\n'))
         .position(|(old, new)| old != new);
     assert!(
         committed == current,
-        "rules/attempt.json is out of date (first different line: {:?}). Regenerate it with \
+        "rules/{name} is out of date (first different line: {:?}). Regenerate it with \
          `BYOK_BLESS=1 cargo test -p byok-kernel --test rules`",
         differs.map(|line| line + 1)
     );
+}
+
+#[test]
+fn the_committed_attempt_rules_are_current() {
+    is_current("attempt.json", &export());
+}
+
+#[test]
+fn the_committed_run_rules_are_current() {
+    is_current("run.json", &run::export());
+}
+
+#[test]
+fn the_committed_device_rules_are_current() {
+    is_current("device.json", &device::export());
 }
