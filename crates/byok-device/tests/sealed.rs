@@ -518,7 +518,7 @@ async fn a_sealed_task_goes_in_and_out() {
 async fn an_offer_that_breaks_one_rule_is_not_used() {
     type Break = fn(&mut Stage) -> SealedOffer;
     type Expected = fn(&Why) -> bool;
-    let cases: [(&str, OpenFault, Expected, Break); 18] = [
+    let cases: [(&str, OpenFault, Expected, Break); 19] = [
         (
             "the Host does not answer",
             OpenFault::KeyUnavailable,
@@ -633,6 +633,18 @@ async fn an_offer_that_breaks_one_rule_is_not_used() {
                 let other = stage.join(true);
                 let offer = stage.offer_of(&other, &json!({ "instruction": "run" }));
                 stage.change(Change::Remove(other.id()));
+                offer
+            },
+        ),
+        (
+            "the sender is not in the scope any more",
+            OpenFault::OpenFailed,
+            |why| matches!(why, Why::SenderNotInScope),
+            |stage| {
+                let other = stage.join(true);
+                let offer = stage.offer_of(&other, &json!({ "instruction": "run" }));
+                let device = stage.device.clone();
+                stage.policy(&BOTH, &[&device]);
                 offer
             },
         ),

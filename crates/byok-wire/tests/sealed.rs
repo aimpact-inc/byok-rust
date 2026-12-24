@@ -347,7 +347,7 @@ fn a_change_of_any_field_opens_nothing() {
         let result = open(&key, &changed).map(|_| ());
         let expected = match text(&case["verdict"]) {
             "opened" => Ok(()),
-            // In version 1 the receiver looked for this key. Now the signature is checked before.
+            // The signature is checked before the key is looked up.
             "sealed_key_unavailable" => Err(OpenError::OpenFailed),
             _ => Err(verdict(&case["verdict"])),
         };

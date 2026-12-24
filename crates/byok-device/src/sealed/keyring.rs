@@ -3,7 +3,7 @@
 use super::custody::{Custody, Member, MemberError};
 use async_trait::async_trait;
 use byok_kernel::device::OpenFault;
-use byok_wire::member::{MemberBundle, MemberChain, MemberId};
+use byok_wire::member::{MemberBundle, MemberChain, MemberId, ScopePolicy};
 use byok_wire::sealed::{
     Binding, OpenError, Opened, Opener, PackageError, ScopeEpoch, ScopeKey, ScopeKeyPackage,
     SealedContent, Sealer,
@@ -400,8 +400,8 @@ impl State {
         }
     }
 
-    /// The current member that the header names, when it was in the scope at the chain head that the
-    /// header names. Only the signature says whether it wrote the content.
+    /// The current member that the header names, when it is in the scope now and was in it at the chain
+    /// head that the header names. Only the signature says whether it wrote the content.
     fn sender(&self, scope_id: &NonEmpty, fields: &SealedFields) -> Result<&MemberBundle, Why> {
         let chain = &self.member()?.chain;
         let head = &fields.chain_head;
@@ -410,8 +410,13 @@ impl State {
         }
         let id = MemberId::new(fields.sender.as_str()).map_err(|_| Why::SenderGone)?;
         let sender = chain.member(&id).ok_or(Why::SenderGone)?;
-        let policy = chain.scope_at(scope_id.as_str(), head.seq);
-        if policy.is_some_and(|policy| policy.members.contains(&id)) {
+        let policies = [
+            chain.scope(scope_id.as_str()),
+            chain.scope_at(scope_id.as_str(), head.seq),
+        ];
+        let names =
+            |policy: Option<&ScopePolicy>| policy.is_some_and(|it| it.members.contains(&id));
+        if policies.into_iter().all(names) {
             Ok(sender)
         } else {
             Err(Why::SenderNotInScope)

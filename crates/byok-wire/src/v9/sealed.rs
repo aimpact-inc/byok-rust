@@ -155,7 +155,8 @@ record! {
         nonce: SealedNonce = "nonce",
         padded_length: PaddedLength = "paddedLength",
         content_mac: ContentMac = "contentMac",
-        /// Of the sender, over everything else here and the place of the content.
+        /// Of the sender, over the place of the content and everything else here, except the id and
+        /// the type of a blob: its hash says which bytes it has.
         signature: SealedSignature = "sig",
         ciphertext: Ciphertext = ..,
     }

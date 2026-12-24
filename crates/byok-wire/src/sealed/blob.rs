@@ -121,7 +121,8 @@ impl Sealer<'_> {
 
 impl Opened<'_> {
     /// Opens a blob that this content names. `field_path` is where the receiver found the reference,
-    /// and `named` the hash in it.
+    /// and `named` the hash in it. Take them and `seal` from [`Opened::as_json`], because only what the
+    /// sender signed says which blob belongs here.
     pub fn open_blob(
         &self,
         field_path: &str,

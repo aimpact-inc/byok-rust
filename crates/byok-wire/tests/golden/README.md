@@ -97,7 +97,7 @@ bun crates/byok-wire/tests/golden/generate-sealed-cases.ts <export>
 # Sealed contents, version 2
 
 A sealed content carries the signature of the member that wrote it, and a receiver checks it with the
-key from the verified chain. TypeScript follows this version later, so this crate owns its vectors.
+key from the verified chain. This crate owns the vectors of this version.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
