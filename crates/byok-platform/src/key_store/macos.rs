@@ -113,6 +113,7 @@ fn framework() -> Result<&'static Framework, KeyStoreError> {
 
 const UTF8: u32 = 0x0800_0100;
 
+const errSecAuthFailed: i32 = -25293;
 const errSecNoSuchKeychain: i32 = -25294;
 const errSecItemNotFound: i32 = -25300;
 const errSecNoDefaultKeychain: i32 = -25307;
@@ -126,7 +127,11 @@ fn check(status: i32) -> Result<(), KeyStoreError> {
         errSecNoDefaultKeychain => Err(KeyStoreError::Unavailable(
             "the user has no default keychain",
         )),
-        errSecInteractionNotAllowed | errSecInteractionRequired => Err(KeyStoreError::NeedsUser),
+        // With `SecKeychainSetUserInteractionAllowed(0)`, macOS 26 returns `errSecAuthFailed`
+        // (-25293) instead of `errSecInteractionNotAllowed` (-25308) on a locked keychain.
+        errSecAuthFailed | errSecInteractionNotAllowed | errSecInteractionRequired => {
+            Err(KeyStoreError::NeedsUser)
+        }
         _ => Err(KeyStoreError::System(status)),
     }
 }
