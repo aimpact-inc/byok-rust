@@ -243,6 +243,7 @@ impl Toolsets {
         toolsets: Vec<StdioToolset>,
     ) -> Result<Self, BadToolset> {
         let mut ids: Vec<ToolsetId> = self.ids.to_vec();
+        let mut to_reserve: Vec<(String, String)> = Vec::with_capacity(toolsets.len());
         for toolset in toolsets {
             let id = toolset.id.as_str().to_owned();
             if validate_mcp_server_name(&toolset.server).is_err()
@@ -259,9 +260,7 @@ impl Toolsets {
                 return Err(BadToolset::Absolute(cwd.display().to_string()));
             }
             ids.push(toolset.id.clone());
-            if let Some(plugins) = &self.plugins {
-                plugins.plugins.reserve_toolset(&id, &toolset.server);
-            }
+            to_reserve.push((id.clone(), toolset.server.clone()));
             if self
                 .all
                 .insert(id.clone(), Entry::Stdio(Arc::new(toolset)))
@@ -273,6 +272,11 @@ impl Toolsets {
         let last = self.all.keys().next_back().cloned().unwrap_or_default();
         self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
         self.processes = Some((homes.trees(), homes.restart().clone()));
+        if let Some(plugins) = &self.plugins {
+            for (id, server) in to_reserve {
+                plugins.plugins.reserve_toolset(&id, &server);
+            }
+        }
         Ok(self)
     }
 
@@ -299,6 +303,7 @@ impl Toolsets {
         toolsets: Vec<RemoteToolset>,
     ) -> Result<Self, BadToolset> {
         let mut ids: Vec<ToolsetId> = self.ids.to_vec();
+        let mut to_reserve: Vec<(String, String)> = Vec::with_capacity(toolsets.len());
         for toolset in toolsets {
             let id = toolset.id.as_str().to_owned();
             let record = store
@@ -315,9 +320,7 @@ impl Toolsets {
                 return Err(BadToolset::Server(record.name));
             }
             ids.push(toolset.id.clone());
-            if let Some(plugins) = &self.plugins {
-                plugins.plugins.reserve_toolset(&id, &record.name);
-            }
+            to_reserve.push((id.clone(), record.name.clone()));
             if self
                 .all
                 .insert(
@@ -335,6 +338,11 @@ impl Toolsets {
         }
         let last = self.all.keys().next_back().cloned().unwrap_or_default();
         self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
+        if let Some(plugins) = &self.plugins {
+            for (id, server) in to_reserve {
+                plugins.plugins.reserve_toolset(&id, &server);
+            }
+        }
         Ok(self)
     }
 

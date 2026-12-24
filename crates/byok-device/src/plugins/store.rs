@@ -8,13 +8,17 @@
 //! - `staging/<random>/`: temporary copy target verified against the preview digest before atomic
 //!   move into `installed/<plugin>/<generation>/`; any leftovers are swept on `Plugins::open`.
 
+use super::reader::{is_windows_reserved_device, validate_plugin_name};
 use super::{
-    InstalledPlugin, PluginAuthor, PluginError, PluginManifest, PluginMcpServer, PluginSkill,
+    InstalledPlugin, MAX_CONFIGURED_TOOLSETS, MAX_PLUGINS, PLUGIN_SCHEMA_1_1_0, PluginAuthor,
+    PluginError, PluginManifest, PluginMcpServer, PluginSkill,
 };
+use crate::gateway::{RemoteAuth, RemoteSpec, validate_mcp_server_name, validate_remote_spec};
+use crate::toolsets::server_name;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_wire::v9::common::{SkillId, ToolsetId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -30,6 +34,12 @@ const INDEX_VERSION: u32 = 1;
 pub(super) struct PluginIndex {
     pub(super) version: u32,
     pub(super) plugins: BTreeMap<String, StoredPlugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_install: Option<PendingInstall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_remove_plugin: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) pending_remove_servers: BTreeSet<String>,
 }
 
 impl Default for PluginIndex {
@@ -37,8 +47,28 @@ impl Default for PluginIndex {
         Self {
             version: INDEX_VERSION,
             plugins: BTreeMap::new(),
+            pending_install: None,
+            pending_remove_plugin: None,
+            pending_remove_servers: BTreeSet::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PendingInstall {
+    pub(super) plugin: String,
+    pub(super) generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) servers: Vec<PendingServerWrite>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PendingServerWrite {
+    pub(super) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,14 +227,132 @@ impl PluginIndex {
             }
             Ok((parsed, Some(seen)))
         };
-        read().map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))
+        let (parsed, seen) =
+            read().map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))?;
+        parsed.validate()?;
+        Ok((parsed, seen))
+    }
+
+    pub(super) fn validate(&self) -> Result<(), PluginError> {
+        if self.plugins.len() > MAX_PLUGINS {
+            return Err(PluginError::Integrity(
+                INDEX_FILE.into(),
+                format!("index exceeds maximum of {MAX_PLUGINS} plugins"),
+            ));
+        }
+
+        let mut seen_skills = HashSet::new();
+        let mut seen_server_ids = HashSet::new();
+        let mut seen_server_norms = HashSet::new();
+
+        for (key, stored) in &self.plugins {
+            if validate_plugin_name(key).is_err() {
+                return Err(PluginError::Integrity(
+                    key.clone(),
+                    format!("index contains invalid plugin name key `{key}`"),
+                ));
+            }
+            if stored.manifest.name != *key {
+                return Err(PluginError::Integrity(
+                    key.clone(),
+                    format!(
+                        "index key `{key}` does not match manifest name `{}`",
+                        stored.manifest.name
+                    ),
+                ));
+            }
+            if stored.manifest.schema != PLUGIN_SCHEMA_1_1_0 {
+                return Err(PluginError::Integrity(
+                    key.clone(),
+                    format!(
+                        "stored manifest schema `{}` is invalid",
+                        stored.manifest.schema
+                    ),
+                ));
+            }
+            if stored.generation == 0 {
+                return Err(PluginError::Integrity(
+                    key.clone(),
+                    "stored plugin generation must be >= 1".into(),
+                ));
+            }
+            for skill in &stored.skills {
+                if SkillId::new(&skill.id).is_err() || is_windows_reserved_device(&skill.id) {
+                    return Err(PluginError::Integrity(
+                        key.clone(),
+                        format!("stored skill id `{}` is invalid", skill.id),
+                    ));
+                }
+                if !seen_skills.insert(skill.id.as_str()) {
+                    return Err(PluginError::Integrity(
+                        key.clone(),
+                        format!("duplicate skill ownership for `{}` in index", skill.id),
+                    ));
+                }
+            }
+            for server in &stored.mcp_servers {
+                validate_stored_server_id(key, &server.id)?;
+                validate_stored_server_url(key, &server.id, &server.url)?;
+                if !seen_server_ids.insert(server.id.as_str())
+                    || !seen_server_norms.insert(server_name(&server.id))
+                {
+                    return Err(PluginError::Integrity(
+                        key.clone(),
+                        format!(
+                            "duplicate MCP server ownership for `{}` in index",
+                            server.id
+                        ),
+                    ));
+                }
+            }
+        }
+        if seen_server_ids.len() > MAX_CONFIGURED_TOOLSETS {
+            return Err(PluginError::Integrity(
+                INDEX_FILE.into(),
+                format!("index exceeds maximum of {MAX_CONFIGURED_TOOLSETS} configured toolsets"),
+            ));
+        }
+
+        if let Some(pending) = &self.pending_install {
+            if validate_plugin_name(&pending.plugin).is_err() {
+                return Err(PluginError::Integrity(
+                    pending.plugin.clone(),
+                    "pending install contains invalid plugin name".into(),
+                ));
+            }
+            if pending.generation == 0 {
+                return Err(PluginError::Integrity(
+                    pending.plugin.clone(),
+                    "pending install generation must be >= 1".into(),
+                ));
+            }
+            for server in &pending.servers {
+                validate_stored_server_id(&pending.plugin, &server.id)?;
+                if let Some(url) = &server.previous_url {
+                    validate_stored_server_url(&pending.plugin, &server.id, url)?;
+                }
+            }
+        }
+        if let Some(name) = &self.pending_remove_plugin
+            && validate_plugin_name(name).is_err()
+        {
+            return Err(PluginError::Integrity(
+                name.clone(),
+                "pending plugin removal contains invalid plugin name".into(),
+            ));
+        }
+        for id in &self.pending_remove_servers {
+            validate_stored_server_id(INDEX_FILE, id)?;
+        }
+
+        Ok(())
     }
 
     pub(super) fn write(
         &self,
         directory: &Directory,
         seen: Option<FileVersion>,
-    ) -> Result<(), PluginError> {
+    ) -> Result<FileVersion, PluginError> {
         let bytes = serde_json::to_vec(self)
             .map_err(|error| PluginError::Storage(INDEX_FILE.into(), io::Error::other(error)))?;
         directory
@@ -217,15 +365,46 @@ impl PluginIndex {
             })?;
         directory
             .sync()
-            .map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))
+            .map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))?;
+        let file = directory
+            .open_file(Path::new(INDEX_FILE))
+            .map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))?;
+        FileVersion::of(&file).map_err(|error| PluginError::Storage(INDEX_FILE.into(), error))
     }
 }
 
+fn validate_stored_server_id(owner: &str, id: &str) -> Result<(), PluginError> {
+    if ToolsetId::new(id).is_err() || validate_mcp_server_name(id).is_err() {
+        return Err(PluginError::Integrity(
+            owner.to_owned(),
+            format!("stored MCP server id `{id}` is invalid"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stored_server_url(owner: &str, id: &str, url: &str) -> Result<(), PluginError> {
+    let spec = RemoteSpec {
+        name: id.to_owned(),
+        url: url.to_owned(),
+        auth: RemoteAuth::None,
+        headers: BTreeMap::new(),
+    };
+    validate_remote_spec(&spec).map_err(|_| {
+        PluginError::Integrity(
+            owner.to_owned(),
+            format!("stored MCP server `{id}` URL is invalid"),
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn plugin_dir(plugins_root: &Path, plugin_name: &str) -> PathBuf {
+    plugins_root.join(INSTALLED_DIR).join(plugin_name)
+}
+
 pub(super) fn generation_path(plugins_root: &Path, plugin_name: &str, generation: u64) -> PathBuf {
-    plugins_root
-        .join(INSTALLED_DIR)
-        .join(plugin_name)
-        .join(generation.to_string())
+    plugin_dir(plugins_root, plugin_name).join(generation.to_string())
 }
 
 pub(super) fn skill_path(
@@ -239,13 +418,13 @@ pub(super) fn skill_path(
         .join(skill_id)
 }
 
-/// Removes leftover staging directories and unreferenced plugin generation directories after a
-/// crash or interrupted upgrade/removal.
+/// Removes leftover staging entries and unreferenced plugin generation entries after a crash or
+/// interrupted upgrade/removal, handling stray files and symlinks as well as directories.
 pub(super) fn sweep_orphans(plugins_root: &Path, index: &PluginIndex) {
     let staging_path = plugins_root.join(STAGING_DIR);
     if let Ok(entries) = fs::read_dir(&staging_path) {
         for entry in entries.flatten() {
-            let _ = fs::remove_dir_all(entry.path());
+            remove_stray(&entry.path());
         }
     }
 
@@ -256,21 +435,41 @@ pub(super) fn sweep_orphans(plugins_root: &Path, index: &PluginIndex) {
     for entry in plugin_dirs.flatten() {
         let plugin_path = entry.path();
         let Ok(name) = entry.file_name().into_string() else {
-            let _ = fs::remove_dir_all(&plugin_path);
+            remove_stray(&plugin_path);
             continue;
         };
         let Some(stored) = index.plugins.get(&name) else {
-            let _ = fs::remove_dir_all(&plugin_path);
+            remove_stray(&plugin_path);
             continue;
         };
+        let Ok(meta) = fs::symlink_metadata(&plugin_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            remove_stray(&plugin_path);
+            continue;
+        }
         let active_gen = stored.generation.to_string();
         if let Ok(gens) = fs::read_dir(&plugin_path) {
             for gen_entry in gens.flatten() {
                 if gen_entry.file_name().to_str() != Some(active_gen.as_str()) {
-                    let _ = fs::remove_dir_all(gen_entry.path());
+                    remove_stray(&gen_entry.path());
                 }
             }
         }
+    }
+}
+
+fn remove_stray(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        if fs::remove_file(path).is_err() {
+            let _ = fs::remove_dir_all(path);
+        }
+    } else {
+        let _ = fs::remove_dir_all(path);
     }
 }
 
