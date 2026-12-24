@@ -387,7 +387,7 @@ impl SteerRefused {
         // A UUID of version 8, see RFC 9562.
         bits[6] = bits[6] & 0x0f | 0x80;
         bits[8] = bits[8] & 0x3f | 0x80;
-        let hex: String = bits.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = base16ct::lower::encode_string(&bits);
         let parts = [
             &hex[..8],
             &hex[8..12],

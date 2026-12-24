@@ -286,3 +286,13 @@ async fn search_is_refused_when_a_tool_gate_is_active_or_policy_is_missing() {
         serde_json::from_str(&serde_json::to_string(&search).unwrap()).unwrap();
     assert_eq!(roundtrip, search);
 }
+
+#[test]
+fn frame_limit_counts_escaped_bytes_even_after_the_buffer_is_full() {
+    use byok_runtime::pipe::{MAX_FRAME, PipeError, encode};
+    let exact = "x".repeat(MAX_FRAME - 2);
+    let frame = encode(&exact).expect("the length prefix does not count");
+    assert_eq!(frame.len(), MAX_FRAME + 4);
+    let too_long = exact + "\n\t";
+    assert!(matches!(encode(&too_long), Err(PipeError::TooLong(n)) if n == MAX_FRAME + 4));
+}

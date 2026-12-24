@@ -57,6 +57,14 @@ const DECLARED_ENV: &str = "BYOK_DECLARED_TOKEN";
 const SOON: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--startup-encoding")) {
+        println!(
+            "{}",
+            serde_json::to_string(&std::env::var("__CF_USER_TEXT_ENCODING").ok()).unwrap()
+        );
+        return ExitCode::SUCCESS;
+    }
     if let Some(role) = std::env::var_os(ROLE_ENV) {
         return run_actor(&role.to_string_lossy());
     }
@@ -669,13 +677,37 @@ fn test_gateway_stdio_direct() {
         let (env_text, failed) = agent.call(2, "z_env", json!({})).await;
         assert!(!failed, "{env_text}");
         let child_env: BTreeMap<String, String> = serde_json::from_str(&env_text).unwrap();
-        let expected_keys: Vec<&str> = vec![DECLARED_ENV, ROLE_ENV, STAGE_ENV];
+        let expected = BTreeMap::from([
+            (DECLARED_ENV, "visible-only".to_owned()),
+            (ROLE_ENV, "server".to_owned()),
+            (STAGE_ENV, stage.to_str().unwrap().to_owned()),
+        ]);
+        // Workspace feature unification can link CoreFoundation through Postgres.
+        // Measure what the same executable creates before main with no inherited environment.
+        #[cfg(target_os = "macos")]
+        let expected = {
+            let mut expected = expected;
+            let probe = Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .arg("--startup-encoding")
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            if let Some(encoding) = serde_json::from_slice::<Option<String>>(&probe.stdout).unwrap()
+            {
+                expected.insert("__CF_USER_TEXT_ENCODING", encoding);
+            }
+            expected
+        };
+        let expected_keys: Vec<&str> = expected.keys().copied().collect();
         let actual_keys: Vec<&str> = child_env.keys().map(String::as_str).collect();
         assert_eq!(
             actual_keys, expected_keys,
             "unexpected env leaked: {child_env:?}"
         );
-        assert_eq!(child_env[DECLARED_ENV], "visible-only");
+        for (key, value) in expected {
+            assert_eq!(child_env[key], value, "{key}");
+        }
 
         // 3. ToolGate refusal blocks execution before reaching the stdio MCP server.
         let (denied_text, failed) = agent.call(3, "a_echo", json!({ "msg": "nope" })).await;

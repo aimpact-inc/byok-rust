@@ -10,8 +10,9 @@ use super::{
     PluginError, PluginManifest, PluginMcpServer,
 };
 use crate::gateway::{RemoteAuth, RemoteSpec, validate_mcp_server_name, validate_remote_spec};
-use crate::skills::{InspectedSkill, SkillError, copy_skill_dir, hex, inspect_skill_dir};
+use crate::skills::{InspectedSkill, SkillError, copy_skill_dir, inspect_skill_dir};
 use crate::toolsets::{reserved_servers, server_name};
+use base16ct::lower::encode_string as hex;
 use byok_platform::directory::{Directory, FileVersion, Kind, links};
 use byok_wire::v9::common::{SkillId, ToolsetId};
 use serde::Deserialize;

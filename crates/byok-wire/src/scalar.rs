@@ -153,9 +153,9 @@ pub(crate) fn is_trimmed(text: &str) -> bool {
 
 /// `prefix` and the digest in lowercase hexadecimal.
 pub(crate) fn digest_text(prefix: &str, digest: &[u8; 32]) -> String {
-    digest
-        .iter()
-        .fold(prefix.to_owned(), |text, byte| format!("{text}{byte:02x}"))
+    let mut digits = [0; 64];
+    let text = base16ct::lower::encode_str(digest, &mut digits).expect("64 digits hold 32 bytes");
+    [prefix, text].concat()
 }
 
 pub(crate) fn content_hash(content: &[u8]) -> String {

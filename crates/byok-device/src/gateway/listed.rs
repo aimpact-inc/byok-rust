@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
 
 const FULL_NAME_LIMIT: usize = 64;
 
@@ -115,11 +114,8 @@ impl Listed {
     }
 
     fn of(server: String, tools: String) -> Self {
-        let mut digest = String::new();
         // No name has a space.
-        for byte in Sha256::digest(format!("{server} {tools}")) {
-            let _ = write!(digest, "{byte:02x}");
-        }
+        let digest = base16ct::lower::encode_string(&Sha256::digest(format!("{server} {tools}")));
         let Ok(digest) = Digest::new(digest) else {
             unreachable!("it is not empty")
         };

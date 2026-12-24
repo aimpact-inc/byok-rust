@@ -30,7 +30,7 @@ const DEFAULT_ROOT: &str = ".byok-device";
 
 /// Runs agents on this machine for a Host.
 #[derive(Debug, Parser)]
-#[command(name = "byok", version, after_help = EXIT_CODES)]
+#[command(name = "byok", version, after_help = EXIT_CODES, defer(terminal_help))]
 struct Command {
     #[command(flatten)]
     place: Place,
@@ -80,6 +80,59 @@ enum Action {
     Unpair,
 }
 
+/// Keep the complete reference for redirected output and individual commands.
+fn terminal_help(command: clap::Command) -> clap::Command {
+    use clap::builder::styling::{AnsiColor, Style, Styles};
+    use std::io::IsTerminal as _;
+
+    if !std::io::stdout().is_terminal() {
+        return command;
+    }
+    let mut args = std::env::args_os().skip(1);
+    if args.len() != 1 || !args.any(|arg| arg == "--help" || arg == "-h" || arg == "help") {
+        return command;
+    }
+
+    let styles = Styles::styled()
+        .usage(AnsiColor::Cyan.on_default().bold())
+        .header(AnsiColor::Cyan.on_default().bold())
+        .literal(AnsiColor::Green.on_default())
+        .placeholder(Style::new().dimmed());
+    let mut command = command
+        .styles(styles)
+        .about("BYOK    /    Local agent device")
+        .before_help("Pair once with a Host, then run tasks on this machine.")
+        .help_template("{about}\n{before-help}{usage-heading} {usage}\n\n{all-args}{after-help}")
+        .mut_arg("config", |a| {
+            a.help("Load TOML settings. Keep keys and pairing codes out.")
+        })
+        .mut_arg("root", |a| {
+            a.help("Use a separate directory per pairing. No symlinks.")
+        })
+        .mut_arg("key_file", |a| {
+            a.help("Use a private key file. Disk backups may expose it.")
+        });
+    for (name, summary) in [
+        ("pair", "Connect to a Host with a pairing code"),
+        ("status", "Check the local pairing offline"),
+        (
+            "run",
+            "Run tasks in the foreground with this shell’s environment",
+        ),
+        (
+            "provider",
+            "Configure model providers while the device is stopped",
+        ),
+        ("search", "Manage web search settings and keys"),
+        ("service", "Manage the background service"),
+        ("doctor", "Diagnose problems without changing the device"),
+        ("unpair", "Remove the local pairing and its key"),
+    ] {
+        command = command.mut_subcommand(name, |c| c.about(summary));
+    }
+    command
+}
+
 /// How to get at the secrets, with the file that the operator named.
 pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>;
 
@@ -93,7 +146,7 @@ pub enum SealedTasks {
 /// The whole program. Call it before the process has a second thread, see
 /// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
 pub fn run(open_keys: OpenKeys, sealed_tasks: SealedTasks) -> ExitCode {
-    let service = service::root_in(std::env::args_os());
+    let service = service::service_root();
     let mut result = match Command::try_parse() {
         Ok(command) => act(command, open_keys, sealed_tasks),
         Err(_) if service.is_some() => {
@@ -123,35 +176,19 @@ fn act(
     open_keys: OpenKeys,
     sealed_tasks: SealedTasks,
 ) -> Result<String, Failure> {
-    let Place {
-        config,
-        root,
-        key_file,
-    } = command.place;
-    let config_file = config;
-    let config = match &config_file {
+    let given = &command.place;
+    let config = match &given.config {
         Some(path) => Config::read(path)?,
         None => Config::default(),
     };
-    let service_root = root.clone();
-    let given = [
-        ("--config", &config_file),
-        ("--root", &root),
-        ("--key-file", &key_file),
-    ];
-    let given = given.into_iter().filter_map(|(option, path)| {
-        let path = path.as_ref()?.display().to_string();
-        Some(format!(" {option} '{}'", path.replace('\'', "'\\''")))
-    });
-    let given = given.collect();
-    let key_file = key_file.or_else(|| config.key_file.clone());
-    let root = match root.or_else(|| config.root.clone()) {
+    let key_file = given.key_file.as_deref().or(config.key_file.as_deref());
+    let root = match given.root.as_ref().or(config.root.as_ref()) {
         Some(root) => std::path::absolute(root)
             .map_err(|error| Failure::new(Exit::Usage, format!("--root: {error}")))?,
         None => default_root()?,
     };
     let open_keys = || {
-        open_keys(key_file.as_deref()).map_err(|error| {
+        open_keys(key_file).map_err(|error| {
             let needs_file = cfg!(target_os = "linux")
                 && key_file.is_none()
                 && matches!(error, KeyStoreError::Unavailable(_));
@@ -167,9 +204,8 @@ fn act(
     };
     let place = service::Place {
         given,
-        config: config_file.as_deref(),
         root: &root,
-        key_file: key_file.as_deref(),
+        key_file,
     };
     match command.action {
         Action::Pair(options) if options.e2ee && sealed_tasks == SealedTasks::Closed => {
@@ -178,7 +214,7 @@ fn act(
         }
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys),
         Action::Status => pairing::status(&root, &*open_keys()?),
-        Action::Run(options) if options.as_service && service_root.is_none() => {
+        Action::Run(options) if options.as_service && given.root.is_none() => {
             Err(Failure::new(Exit::Usage, "--as-service needs --root"))
         }
         Action::Run(options) => run::run(&options, &config, &root, open_keys),

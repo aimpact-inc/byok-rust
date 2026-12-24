@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use rusqlite::{TransactionBehavior, params};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const MAILBOX: Format = Format {
     // "byom" in ASCII.
@@ -34,6 +35,13 @@ CREATE TABLE outbox (
 #[derive(Clone, Debug)]
 pub struct SqliteMailbox {
     database: Database,
+    checked: Arc<Mutex<Option<Budget>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    version: i64,
+    bytes: u64,
 }
 
 impl SqliteMailbox {
@@ -42,6 +50,7 @@ impl SqliteMailbox {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             database: Database::open(path, &MAILBOX)?,
+            checked: Arc::default(),
         })
     }
 }
@@ -62,40 +71,54 @@ impl Mailbox for SqliteMailbox {
         most_droppable: u64,
     ) -> Result<usize, StoreError> {
         let letters = letters.to_vec();
+        let checked = self.checked.clone();
         let write = self.database.run(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for letter in &letters {
-                let Letter {
-                    id,
-                    lane,
-                    droppable,
-                    body,
-                } = letter;
-                transaction.execute(
+            if !letters.is_empty() {
+                let mut insert = transaction.prepare_cached(
                     "INSERT INTO outbox (id, lane, droppable, body) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (id) DO NOTHING",
-                    params![id, lane, droppable, body],
                 )?;
+                for letter in &letters {
+                    insert.execute(params![
+                        letter.id,
+                        letter.lane,
+                        letter.droppable,
+                        letter.body
+                    ])?;
+                }
             }
-            let dropped = if letters.iter().any(|letter| letter.droppable) {
-                transaction.execute(
-                    "DELETE FROM outbox WHERE droppable AND position <= (
+            // data_version changes on commits from other connections. Read it under
+            // the writer lock and publish the bound only after a successful commit.
+            let version = transaction.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            let mut checked = checked.lock().unwrap_or_else(PoisonError::into_inner);
+            let fits = checked
+                .is_some_and(|last| last.version == version && last.bytes <= most_droppable)
+                && !letters.iter().any(|letter| letter.droppable);
+            let dropped = if fits {
+                0
+            } else {
+                transaction
+                    .prepare_cached(
+                        "DELETE FROM outbox WHERE droppable AND position <= (
                          SELECT max(position) FROM (
                              SELECT position, sum(octet_length(body))
                                  OVER (ORDER BY position DESC) AS bytes
                              FROM outbox WHERE droppable
                          ) WHERE bytes > ?1
                      )",
-                    params![most_droppable],
-                )?
-            } else {
-                0
+                    )?
+                    .execute(params![most_droppable.min(i64::MAX as u64)])?
             };
             if let Some(cursor) = cursor {
                 transaction.execute("UPDATE cursor SET seq = max(seq, ?1)", params![cursor])?;
             }
             transaction.commit()?;
+            *checked = Some(Budget {
+                version,
+                bytes: most_droppable,
+            });
             Ok(dropped)
         });
         write.await
@@ -150,8 +173,12 @@ impl Mailbox for SqliteMailbox {
         let write = self.database.run(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for position in positions {
-                transaction.execute("DELETE FROM outbox WHERE position = ?1", params![position])?;
+            {
+                let mut remove =
+                    transaction.prepare_cached("DELETE FROM outbox WHERE position = ?1")?;
+                for position in positions {
+                    remove.execute(params![position])?;
+                }
             }
             transaction.commit()?;
             Ok(())

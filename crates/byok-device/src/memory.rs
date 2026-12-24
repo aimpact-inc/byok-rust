@@ -206,9 +206,7 @@ fn read(home: &Directory, name: &str, most: usize) -> Result<Option<Found>, Unus
 
 /// Of the text of a file. A missing file has that of an empty one.
 fn revision(text: &str) -> String {
-    let digest = Sha256::digest(text);
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("sha256:{digest}")
+    crate::blobs::digest(text.as_bytes())
 }
 
 /// Stands for the revision of a file that is too long to read. Whoever names it replaces what nobody

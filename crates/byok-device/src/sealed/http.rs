@@ -3,7 +3,7 @@
 use super::keyring::{MemberHost, NoData};
 use crate::connection::{Session, now};
 use crate::http::{Answer, Ask, HttpError, Request};
-use crate::identity::{IdentityError, StoredPairing, hex};
+use crate::identity::{IdentityError, StoredPairing};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_wire::member::http::{
@@ -15,7 +15,6 @@ use byok_wire::proof::{DEVICE_PROOF_HEADER, DEVICE_PROOF_KEY, DeviceProofClaims,
 use byok_wire::v9::Positive;
 use byok_wire::v9::common::NonEmpty;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use std::time::Duration;
 use url::form_urlencoded;
 use uuid::Uuid;
@@ -105,7 +104,7 @@ impl HttpMembers {
                 method: Some("POST".to_owned()),
                 path: Some(MEMBER_KEY_PATH.to_owned()),
                 operation_id: None,
-                body_sha256: format!("sha256:{}", hex(&Sha256::digest(&body))),
+                body_sha256: crate::blobs::digest(body.as_bytes()),
                 body_size: body.len() as u64,
                 issued_at: now(),
                 expires_at: None,

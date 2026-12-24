@@ -8,7 +8,6 @@
 use crate::connection::Session;
 use crate::executions::{Declined, Refusal};
 use crate::http::{Ask, Request};
-use crate::identity::hex;
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_kernel::{AgentId, AttemptId};
@@ -23,7 +22,6 @@ use byok_wire::v9::http::{
 use byok_wire::v9::terminal::HomeProjection;
 use byok_wire::v9::{MessageType, Payload};
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
@@ -344,8 +342,7 @@ fn persona(push: &HomeProjectionPush) -> Result<String, ProjectionError> {
     let Ok(canonical) = canonical_json(&content) else {
         return refused("its content has a number that has no canonical form");
     };
-    let digest = hex(&Sha256::digest(canonical));
-    if push.projection_hash.as_str() != format!("sha256:{digest}") {
+    if push.projection_hash.as_str() != crate::blobs::digest(canonical.as_bytes()) {
         return refused("its hash is that of another content");
     }
     match serde_json::from_value(content) {

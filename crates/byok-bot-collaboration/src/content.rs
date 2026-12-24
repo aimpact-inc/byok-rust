@@ -25,7 +25,6 @@ use byok_wire::v9::offer::{
 use byok_wire::v9::{Checked, Payload, PayloadError, ResultSchema, True, UniqueList};
 use serde::Serialize;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 /// The contract that the result of every Bot turn follows.
 pub const CONTRACT: &str = "bot-turn-outcome.v4";
@@ -357,9 +356,10 @@ pub fn message(
     refused: &[String],
     news: &[String],
 ) -> String {
-    let mut parts = Vec::new();
+    let mut text = String::new();
     if let Some(state) = state {
-        let mut text = format!("# State of the Host now (data)\n{}", data(state));
+        text.push_str("# State of the Host now (data)\n");
+        text.push_str(&data(state));
         if let State::Main {
             mode: Mode::Observe,
             ..
@@ -369,22 +369,26 @@ pub fn message(
                 "\nYou only observe: threads that the owner did not ask for are not opened.",
             );
         }
-        parts.push(text);
+        text.push_str("\n\n");
     }
-    if !refused.is_empty() {
-        parts.push(format!(
-            "# What the Host did not do after your last turn (data)\n{}",
-            refused.join("\n")
-        ));
+    for (title, lines) in [
+        (
+            "# What the Host did not do after your last turn (data)",
+            refused,
+        ),
+        ("# What became of your earlier requests (data)", news),
+    ] {
+        if !lines.is_empty() {
+            text.push_str(title);
+            for line in lines {
+                text.push('\n');
+                text.push_str(line);
+            }
+            text.push_str("\n\n");
+        }
     }
-    if !news.is_empty() {
-        parts.push(format!(
-            "# What became of your earlier requests (data)\n{}",
-            news.join("\n")
-        ));
-    }
-    parts.push(request.to_owned());
-    parts.join("\n\n")
+    text.push_str(request);
+    text
 }
 
 /// What a turn is asked for, in its own words, with a mark that says whose words these are.
@@ -572,8 +576,7 @@ fn quoted(text: &str) -> String {
 
 /// Of a list of texts, each with a clear end.
 fn digest(parts: &[String]) -> String {
-    let digest = Sha256::digest(data(&parts));
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    byok_store::blobs::BlobId::of(data(&parts).as_bytes()).hex()
 }
 
 /// The name of something new that comes from `of`. The same place gets the same name again.

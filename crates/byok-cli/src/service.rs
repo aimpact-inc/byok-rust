@@ -76,15 +76,26 @@ impl From<ServiceError> for Failure {
 /// Where the options of the command and its config file lead to.
 pub(crate) struct Place<'p> {
     /// The options as the person gave them, to repeat them in a command.
-    pub given: String,
-    pub config: Option<&'p Path>,
+    pub given: &'p crate::Place,
     pub root: &'p Path,
     pub key_file: Option<&'p Path>,
 }
 
 impl Place<'_> {
     pub fn command(&self, command: &str) -> String {
-        format!("byok{} {command}", self.given)
+        let mut text = String::from("byok");
+        for (option, path) in [
+            ("--config", &self.given.config),
+            ("--root", &self.given.root),
+            ("--key-file", &self.given.key_file),
+        ] {
+            if let Some(path) = path {
+                let quoted = path.display().to_string().replace('\'', "'\\''");
+                let _ = write!(text, " {option} '{quoted}'");
+            }
+        }
+        let _ = write!(text, " {command}");
+        text
     }
 }
 
@@ -185,7 +196,10 @@ fn definition(place: &Place<'_>) -> Result<Definition, Failure> {
     };
     let absolute = |path: &Path| std::path::absolute(path).map_err(failed);
     let mut arguments = vec!["--root".into(), text(place.root)?];
-    for (option, path) in [("--config", place.config), ("--key-file", place.key_file)] {
+    for (option, path) in [
+        ("--config", place.given.config.as_deref()),
+        ("--key-file", place.key_file),
+    ] {
         if let Some(path) = path {
             arguments.extend([option.into(), text(&absolute(path)?)?]);
         }
@@ -344,15 +358,14 @@ fn open_log(path: &Path) -> Result<File, Failure> {
     options.append(true).create(true).open(path).map_err(failed)
 }
 
-/// The device root, when `arguments` are those that [`definition`] writes. Also a version that does
-/// not know them any more has to find its log.
-pub(crate) fn root_in(arguments: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
-    let arguments: Vec<_> = arguments.into_iter().collect();
-    if !arguments.iter().any(|argument| argument == AS_SERVICE) {
+/// Even a version that cannot parse the installed service arguments must find its log.
+pub(crate) fn service_root() -> Option<PathBuf> {
+    if !std::env::args_os().any(|argument| argument == AS_SERVICE) {
         return None;
     }
-    let at = arguments.iter().position(|argument| argument == "--root")?;
-    arguments.get(at + 1).map(PathBuf::from)
+    let mut arguments = std::env::args_os();
+    arguments.find(|argument| argument == "--root")?;
+    arguments.next().map(PathBuf::from)
 }
 
 /// Exit codes that another start would only repeat end as a success, so that the service manager
