@@ -1332,11 +1332,11 @@ fn is_loopback_or_localhost(url: &Url) -> bool {
     }
     matches!(
         url.host(),
-        Some(Host::Domain(name))
-            if name
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-                .ends_with(".localhost")
+        Some(Host::Domain(name)) if {
+            let trimmed = name.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.to_ascii_lowercase().ends_with(".localhost")
+        }
     )
 }
 
@@ -1648,6 +1648,7 @@ mod tests {
         assert!(validate_oauth_endpoint("https://127.0.0.1:8443/token", false, false).is_err());
         assert!(validate_oauth_endpoint("https://[::1]:8443/token", false, false).is_err());
         assert!(validate_oauth_endpoint("https://localhost/token", false, false).is_err());
+        assert!(validate_oauth_endpoint("https://localhost./token", false, false).is_err());
         assert!(validate_oauth_endpoint("https://sub.localhost/token", false, false).is_err());
         assert!(validate_oauth_endpoint("https://169.254.169.254/token", false, false).is_err());
         assert!(validate_oauth_endpoint("https://10.0.0.1/token", false, false).is_err());
