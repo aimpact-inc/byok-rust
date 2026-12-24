@@ -93,6 +93,11 @@ pub struct Launch {
     /// of `mcp_servers`, so whoever names a server here keeps the other tools out of it: a runtime does
     /// not look. A launch that resumes a session names the same value.
     pub read_only: bool,
+    /// The user of the device lets the agent do what it would otherwise ask them about. Without it the
+    /// configuration of the user decides, and what nobody answers is refused. It does not weaken a
+    /// `tool_gate`, and `read_only` wins over it. A launch that resumes a session names the same value,
+    /// because an agent can keep the permissions that its session began with.
+    pub without_asking: bool,
     /// The model sees images, so a [`UserInput`] may have some. A launch that resumes a session names
     /// the same value, whether or not it brings an image, because it can change how earlier images are
     /// sent.

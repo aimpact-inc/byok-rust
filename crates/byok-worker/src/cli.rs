@@ -74,9 +74,10 @@ struct Agent {
     oldest: &'static str,
     /// The arguments that make the agent take the key over its stdin and keep it in memory.
     provider_key: Option<&'static [&'static str]>,
-    /// `oar` turns the approvals of an agent off when it is not told otherwise.
-    native_permissions: Option<&'static str>,
-    args: &'static [&'static str],
+    /// The configuration of the user decides, and nobody answers a question.
+    own_rules: Permissions,
+    /// See [`Launch::without_asking`].
+    without_asking: Permissions,
     /// The arguments after which the agent runs every tool of these MCP servers without asking. The
     /// device asks for those itself. What the user forbids stays forbidden.
     allow_servers: fn(&[&str]) -> Vec<String>,
@@ -89,6 +90,14 @@ struct Agent {
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
     read_only: ReadOnly,
+}
+
+/// How `oar` starts an agent. It turns the questions of an agent off when it is not told otherwise.
+#[derive(Debug)]
+struct Permissions {
+    native: Option<&'static str>,
+    args: &'static [&'static str],
+    env: &'static [(&'static str, &'static str)],
 }
 
 /// How an agent is kept from every change. What the user allows it otherwise does not count.
@@ -133,8 +142,18 @@ const CODEX: Agent = Agent {
     id: "codex",
     oldest: "0.179.0",
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
-    native_permissions: Some("inherit"),
-    args: &[],
+    own_rules: Permissions {
+        native: Some("inherit"),
+        args: &[],
+        env: &[],
+    },
+    // With the sandbox that Codex has by default it could not even write into the home of the agent,
+    // and it would refuse the tools of the device.
+    without_asking: Permissions {
+        native: None,
+        args: &[],
+        env: &[("OAR_CODEX_SANDBOX", "danger-full-access")],
+    },
     // Codex has a setting for this, but `oar` replaces every other setting of a server that it adds.
     // So Codex asks for a tool that does not say of itself that it is harmless, and is refused.
     allow_servers: |_| Vec::new(),
@@ -155,8 +174,16 @@ const CLAUDE: Agent = Agent {
     provider_key: None,
     // `oar` cannot leave the mode to the user here, so `defaultMode` of the user does not apply. The
     // rules of the user do, and everything else is denied.
-    native_permissions: None,
-    args: &["--permission-mode", "default"],
+    own_rules: Permissions {
+        native: None,
+        args: &["--permission-mode", "default"],
+        env: &[],
+    },
+    without_asking: Permissions {
+        native: None,
+        args: &[],
+        env: &[],
+    },
     allow_servers: |names| {
         let servers = names.iter().map(|name| format!("mcp__{name}"));
         let servers = servers.collect::<Vec<_>>().join(",");
@@ -278,15 +305,21 @@ impl Agent {
             [] => None,
             _ => Some(self.without_proxy.of(&launch)?),
         };
+        let permissions = if launch.without_asking && !launch.read_only {
+            &self.without_asking
+        } else {
+            &self.own_rules
+        };
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
         options.effort = launch.effort;
         options.append_system_prompt = launch.instructions;
         options.resume = launch.resume.map(|session| session.0);
         options.retained_bytes = Some(RETAINED_BYTES);
-        options.native_permissions = self.native_permissions.map(Into::into);
+        options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
-        let args = self.args.iter().chain(key_args.into_iter().flatten());
+        let args = permissions.args.iter();
+        let args = args.chain(key_args.into_iter().flatten());
         options.launch_args = args.map(ToString::to_string).collect();
         if let Some((env, args)) = exempt {
             let names = launch.mcp_servers.iter().map(|server| &*server.name);
@@ -294,6 +327,9 @@ impl Agent {
             options.launch_args.extend(allowed);
             options.launch_args.extend(args);
             options.env = env;
+        }
+        for (name, value) in permissions.env {
+            options.env.insert((*name).into(), Some((*value).into()));
         }
         if launch.read_only {
             self.read_only.apply(&mut options);

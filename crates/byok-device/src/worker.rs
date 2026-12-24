@@ -369,6 +369,7 @@ impl WorkerRuntime {
             tool_gate,
             file_scope,
             read_only,
+            without_asking,
             images,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
@@ -392,6 +393,7 @@ impl WorkerRuntime {
             tool_gate: tool_gate.is_some(),
             file_scope,
             read_only,
+            without_asking,
             images,
             provider_key: provider_key.is_some(),
         };

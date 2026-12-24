@@ -40,6 +40,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 权限由 agent 和用户自己的配置决定，agent 要求审批时没有人回答，一律算拒绝。Codex 沿用用户的全部设置。Claude Code 只沿用 `allow` 和 `deny` 规则，用户的 `defaultMode` 不生效，要等 `oar` 支持沿用才能补上。
 
+用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
+
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行：
 
 - 内置 Pi 只留 `read`。
@@ -51,7 +53,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
 - 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
 - offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
-- 会话记得自己开始时的 runtime 和指令。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
+- 会话记得自己开始时的 runtime、指令，和用户有没有让它不问直接执行。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
 
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
@@ -219,7 +221,7 @@ sequenceDiagram
 | `byok provider set <名字>`、`list`、`remove` | 管理自带模型服务的档案，给没有自己配置的 agent 用，例如内置 Pi。key 和配对码一样从终端或标准输入来。输出里的 Revision 和 Hash 填进 Host 的 offer。桌面密钥库和 `--key-file` 的文件各存各的：命令只改打开的那个，另一个里可能还有同名档案时，`set` 和 `remove` 会说出是哪一个 |
 | `byok unpair` | 删掉配对和密钥，再删掉这个配对的信箱、账本、说明和成员记录，因为里面可能有用户的话；别的密钥库里的配对的文件不动，只说出来；不通知 Host。打开的密钥库里没有配对时退出码是 3，因为它可能在 `--key-file` 的文件里，或者反过来 |
 
-- `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
+- `--config <文件>` 是一个 TOML 文件，字段有 `root`、`key-file`、`host`、`product`、`run-without-asking`，和按先后顺序写的 `[[agents]]`（`id`，要指定程序时加 `program`）。命令行参数优先。路径必须是绝对的，不认识的字段是错误，里面不放密钥。文件写了 `host` 或 `product`，而设备配对的是另一个，`byok run` 就拒绝启动。只有名单里的 agent 接任务。
 - 后台服务随用户登录启动，异常退出后 10 秒重启。连续早退时等待时间翻倍，最长 15 分钟，跑满 10 分钟后归零。没有配对、参数错误或被 Host 拒绝时不再重启，等人执行 `byok service start`。停止时最多等 60 秒，让 agent 先结束。
 - 后台服务启动时运行一次用户的登录 shell，只取 `PATH` 和配置文件 `environment` 里列出的变量名，因为其余变量里可能有 agent 不需要的密钥。日志是设备目录里的 `service.log`，超过 1 MiB 就换一次，只留上一份。
 - 服务的定义和启停在 `byok_platform::service`，产品可以用自己的名字和程序调用它。同名的服务来自别的文件，或者文件不是 byok 写的，就拒绝并说出是哪个文件。除了 `install`，其他命令的设备目录都从装好的服务里读，不看 `--root`。

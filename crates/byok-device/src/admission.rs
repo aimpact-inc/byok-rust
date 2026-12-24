@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// A worker takes no longer prompt.
 const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
@@ -30,6 +31,7 @@ pub struct TaskAdmission {
     blobs: Arc<dyn Download>,
     outbox: Arc<TaskOutbox>,
     toolsets: Option<Toolsets>,
+    consent: watch::Receiver<bool>,
 }
 
 impl TaskAdmission {
@@ -50,7 +52,17 @@ impl TaskAdmission {
             blobs,
             outbox,
             toolsets: None,
+            consent: watch::channel(false).1,
         }
+    }
+
+    /// While it is `true`, the user of this device lets the agents work without asking, see
+    /// [`Launch::without_asking`](byok_runtime::Launch::without_asking). Only the user may change it, so
+    /// nothing that comes from the Host may reach it. Every offer reads it again, and a task that runs
+    /// keeps what it began with. Without this the agents follow the configuration of their user.
+    pub fn with_consent(mut self, consent: watch::Receiver<bool>) -> Self {
+        self.consent = consent;
+        self
     }
 
     /// Say it to the Host too, with
@@ -153,8 +165,9 @@ impl Admission for TaskAdmission {
         let mut launch = place.launch(self.env.clone());
         let mut brief = self.outbox.profiles().brief(&agent).await?;
         launch.instructions = brief.instructions.take();
-        launch.resume.clone_from(&resume);
+        launch.resume = resume;
         launch.read_only = coordinator;
+        launch.without_asking = !coordinator && *self.consent.borrow();
         launch.images = images.is_some();
         if tools.is_some() || result.is_some() || message.is_some() || needs_memory {
             // Stands for the servers that the execution opens after the claim, so that an agent that
@@ -187,7 +200,7 @@ impl Admission for TaskAdmission {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
         };
-        let runtime = brief.bind(&offer.attempt, chosen.runtime, resume.as_ref());
+        let runtime = brief.bind(&offer.attempt, chosen.runtime, &chosen.launch);
         Ok(Work {
             runtime: runtime.await?,
             prompt,

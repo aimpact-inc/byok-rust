@@ -233,6 +233,7 @@ async fn session(
             tool_gate: gate,
             file_scope: launch.file_scope,
             read_only: launch.read_only,
+            without_asking: launch.without_asking,
             images: launch.images,
         };
         if is_probe {

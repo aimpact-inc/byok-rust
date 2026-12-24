@@ -126,6 +126,7 @@ tests! {
     keeps_the_start_of_the_request
     keeps_its_instructions_when_it_compacts
     changes_nothing_when_it_is_read_only
+    does_without_asking_what_it_is_refused_otherwise
     stops_at_once_after_a_prompt
     fails_only_when_the_provider_does
     asks_the_model_for_the_effort
@@ -482,6 +483,8 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
     let launch = |read_only| {
         let mut launch = rig.launch();
         launch.read_only = read_only;
+        // It does not loosen the other.
+        launch.without_asking = read_only;
         launch.mcp_servers = vec![McpServer {
             name: "host".into(),
             url: rig.model.url(&format!("mcp/harmless/{CAPABILITY}")),
@@ -513,6 +516,35 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
         assert_eq!(of_user, !read_only);
         let started = rig.stage.path("started").exists();
         assert_eq!(started, !read_only && rig.agent.starts_a_server);
+    }
+}
+
+/// The user has decided nothing but one command that no agent may run. Without the switch nobody
+/// answers, and the agent goes on at once.
+async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
+    for (name, without_asking) in [("asks", false), ("free", true)] {
+        let mut launch = rig.launch();
+        (rig.agent.forbid_one_command)(&rig);
+        launch.without_asking = without_asking;
+        let mut session = rig.open(launch).await.unwrap();
+        for (file, call) in (rig.agent.changes)(&rig, name) {
+            // Codex refuses to be asked for more than it has.
+            let is_plea = call.contains("require_escalated");
+            let (events, end) = ask(&mut session, format!("[[use {call}]]")).await;
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+            assert_eq!(
+                file.exists(),
+                without_asking && !is_plea,
+                "{file:?} {events:?}"
+            );
+        }
+        let (events, end) = ask(&mut session, "[[run touch forbidden]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(
+            !rig.stage.path("workspace/forbidden").exists(),
+            "{events:?}"
+        );
+        session.control.close().await.unwrap();
     }
 }
 

@@ -38,6 +38,8 @@ pub struct Agent {
     pub subscribe: fn(&Rig, &mut Launch),
     /// The user allows the agent every change, and gives it an MCP server at this address.
     pub allow_everything: fn(&Rig, &str),
+    /// The user has no other rule than that the agent must not run `touch forbidden`.
+    pub forbid_one_command: fn(&Rig),
     /// Files in the workspace, whose names end with this one, and the call that makes each of them.
     pub changes: fn(&Rig, &str) -> Vec<(PathBuf, String)>,
     /// `allow_everything` also adds a server that writes the file `started`.
@@ -106,6 +108,16 @@ stream_max_retries = 0
         let rule = "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n";
         fs::write(home.join("rules/default.rules"), rule).unwrap();
     },
+    forbid_one_command: |rig| {
+        let home = rig.stage.path("home/.codex");
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        let is_own = |line: &&str| !line.starts_with("approval") && !line.starts_with("sandbox");
+        let config: Vec<_> = config.lines().filter(is_own).collect();
+        fs::write(home.join("config.toml"), config.join("\n")).unwrap();
+        fs::create_dir_all(home.join("rules")).unwrap();
+        let rule = "prefix_rule(pattern=[\"touch\", \"forbidden\"], decision=\"forbidden\")\n";
+        fs::write(home.join("rules/default.rules"), rule).unwrap();
+    },
     changes: |rig, name| {
         let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
         // Without a directory, because a shell on Windows can take `\` for an escape.
@@ -166,6 +178,12 @@ pub const CLAUDE: Agent = Agent {
         let servers = json!({"mcpServers": {"user-1": {"type": "http", "url": server}}});
         fs::write(home.join(".claude.json"), servers.to_string()).unwrap();
     },
+    forbid_one_command: |rig| {
+        let deny = ["Bash(touch forbidden)", "PowerShell(touch forbidden)"];
+        let settings = json!({"permissions": {"deny": deny}});
+        let file = rig.stage.path("home/.claude/settings.json");
+        fs::write(file, settings.to_string()).unwrap();
+    },
     changes: |rig, name| {
         let file = |kind: &str| rig.stage.path("workspace").join(format!("{kind}-{name}"));
         let run = json!({"command": format!("touch run-{name}")});
@@ -186,6 +204,7 @@ pub const PI: Agent = Agent {
     configure: |_, _| {},
     subscribe: |_, _| unreachable!("it has only profiles"),
     allow_everything: |_, _| {},
+    forbid_one_command: |_| {},
     changes: |_, _| Vec::new(),
     starts_a_server: false,
 };

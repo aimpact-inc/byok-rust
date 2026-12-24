@@ -129,6 +129,7 @@ pub struct Launch {
     pub tool_gate: bool,
     pub file_scope: Option<Vec<FileRoot>>,
     pub read_only: bool,
+    pub without_asking: bool,
     pub images: bool,
     /// The next frame is [`ToWorker::Key`].
     pub provider_key: bool,
