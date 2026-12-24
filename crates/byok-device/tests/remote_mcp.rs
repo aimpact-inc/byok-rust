@@ -382,7 +382,7 @@ async fn handle_mock_http(
     if method == "initialize" {
         let hold = state.lock().unwrap().hold_initialize.clone();
         if let Some((entered, release)) = hold {
-            entered.notify_waiters();
+            entered.notify_one();
             release.notified().await;
         }
     }
@@ -460,7 +460,7 @@ async fn handle_mock_http(
             let tool = msg["params"]["name"].as_str().unwrap().to_owned();
             let args = msg["params"]["arguments"].clone();
             if hang_tool.as_deref() == Some(tool.as_str()) {
-                hang_started.notify_waiters();
+                hang_started.notify_one();
                 if matches!(mode, ResponseMode::Sse) {
                     // Stream a comment then hang forever to test SSE disconnect / timeout.
                     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
@@ -2096,7 +2096,7 @@ struct BlockingApprover {
 impl RemoteApprover for BlockingApprover {
     async fn decide(&self, _request: &RemoteToolRequest) -> ApprovalDecision {
         let _flag = DropFlag(self.dropped.clone());
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         std::future::pending().await
     }
 }
@@ -2111,7 +2111,7 @@ struct BlockingGate {
 impl ToolGate for BlockingGate {
     async fn authorize(&self, _call: &ToolCall) -> Verdict {
         let _flag = DropFlag(self.dropped.clone());
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         std::future::pending().await
     }
 }
@@ -2440,7 +2440,7 @@ async fn connect_invalidated_when_removed_or_disconnected_during_handshake() {
         } else {
             store.disconnect("race.mcp").await;
         }
-        release.notify_waiters();
+        release.notify_one();
 
         let err = timeout(SOON, connect_task)
             .await
