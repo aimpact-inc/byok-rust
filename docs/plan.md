@@ -136,7 +136,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
-| M4-1 | `byok-kernel`、`byok-device` | 预先准备输入 | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
+| M4-1 | `byok-kernel`、`byok-device`、`byok-worker` 等 | 预先准备输入。做法和分工见 [ADR-0015](adr/0015-prepared-input.md)（提案） | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
 | M4-2 | `byok-device` | 产品自己的 Agent home 投影：产品在编译期实现格式、摘要和写文件 | 用 Salesko 的格式验证，SDK 里没有它的字段；写到一半强杀设备，重启后写完再答复 Host |
 | M4-3 | `byok-device`、`byok-bot-collaboration` | Agent 记忆：开工前读进去，用工具改 | 一个会话记下的内容，下一个会话开工时能读到；只读的任务改不了；同一个会话里，系统提示和已有的历史不变 |
 | M4-5 | `byok-runtime`、`byok-device`、`byok-worker` | 技能包：用户放在本机技能库里的 | 任务点名的技能，Codex、Claude Code 和内置 Pi 都用得到；设备没有的，在认领前用固定代码拒绝；锁定以后文件被改过，也在认领前拒绝；用户自己的 agent 配置没有变 |
@@ -145,7 +145,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 | M4-10 | `byok-worker`、`byok-device` | Codex 和 Claude Code 的“3/5”进度 | 两个 agent 清单里的数目都到 Host |
 | M4-11 | `byok-device` | 网关连接远端的 MCP server（`streamable-http`）：不用登录、填 key、浏览器登录三种 | 三种各连一个，任务能调用它的工具；允许名单上的工具直接跑，不在上面的先问用户，见 [ADR-0013](adr/0013-plugin-package.md)；server 的地址变了，名单上原来的项不再算数；key 和登录只在密钥库里；断开以后，正在跑的调用结束，之后的被拒绝；server 中途改了工具，开着的会话看到的列表不变 |
 
-M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。它们互不依赖。
+M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。它们互不依赖。M4-1 还要等 pi-runtime 和 TS 仓的协议包先改。
 
 下面四项在 AiphaBee 切换之后做，不算进 M4 的完成标准，也不挡 M5。先做 M4-7，再做另外三项。
 

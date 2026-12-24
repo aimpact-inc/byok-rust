@@ -10,7 +10,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 
 | 功能 | 放在哪里 | 为什么 |
 | --- | --- | --- |
-| 预先准备输入 | `byok-device`，状态归 `byok-kernel` | Salesko 的对话只走这一条路，没有它，新的对话发不出去 |
+| 预先准备输入 | `byok-device`，状态归 `byok-kernel`，做法见 [ADR-0015](0015-prepared-input.md) | Salesko 的对话只走这一条路，没有它，新的对话发不出去 |
 | 产品自己的 Agent home 投影 | `byok-device` 给一个 trait，产品在编译期实现格式、摘要和写文件 | 现在只认 Bot 的说明。Salesko 用自己的格式，同步不了 |
 
 **切换 AiphaBee 之前做**
