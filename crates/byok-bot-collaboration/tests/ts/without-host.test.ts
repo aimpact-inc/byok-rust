@@ -9,7 +9,7 @@ import { syncTurnInLedger } from './commit';
 import { intentRows } from './intents';
 import { template } from './k4-fixtures.test-support';
 import { intentFor, stateOf } from './model';
-import { coalescePolicy, type CoalescePolicy } from './rules/coalesce';
+import { COALESCE_DEFAULTS, coalescePolicy, type CoalescePolicy } from './rules/coalesce';
 import { commitCommand } from './rules/commands';
 import { collaborationDue } from './rules/due';
 import { admitDeviceSlot, DEVICE_CONCURRENCY } from './rules/priority';
@@ -63,6 +63,6 @@ function passes(key: string, request: string, contextMaxBytes: number, policy?: 
 }
 it('takes the first message of an idle Bot, with and without joining', () => {
   passes('first', 'Plan my day', 32_768);
-  passes('first', 'Plan my day', 32_768, coalescePolicy({}, 32_768));
+  passes('first', 'Plan my day', 32_768, COALESCE_DEFAULTS);
 });
-it('blocks a message that is larger than the context', () => passes('too-large', 'z'.repeat(5000), 4096, coalescePolicy({ maxBytes: 1024 }, 4096)));
+it('blocks a message that is larger than the context', () => passes('too-large', 'z'.repeat(5000), 4096, { ...COALESCE_DEFAULTS, maxBytes: 1024 }));
