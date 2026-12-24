@@ -254,18 +254,20 @@ fn observe(watch: &system::Watch) {
             // outside `OWNED` so `spawn` and `end` never wait behind a busy tree's syscalls.
             let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
             let table = Table::read();
-            let (dropped, to_watch) = {
+            let (dropped, to_watch, skipped_new) = {
                 let mut owned = OWNED.lock();
                 let mut to_watch = Vec::new();
+                let mut skipped_new = false;
                 if let Ok(table) = &table {
                     for tree in &mut owned.trees {
-                        if (!tree.ending || tree.dropped)
-                            && tree.born_seq <= seq
-                            && seq > tree.last_table_seq
-                        {
-                            let found = tree.members.find(table);
-                            tree.keep(table, found);
-                            tree.last_table_seq = seq;
+                        if !tree.ending || tree.dropped {
+                            if tree.born_seq > seq {
+                                skipped_new = true;
+                            } else if seq > tree.last_table_seq {
+                                let found = tree.members.find(table);
+                                tree.keep(table, found);
+                                tree.last_table_seq = seq;
+                            }
                         }
                     }
                     let running: HashSet<Identity> = owned
@@ -286,9 +288,20 @@ fn observe(watch: &system::Watch) {
                     .collect();
                 CHANGED.notify_all();
                 MutexGuard::unlock_fair(owned);
-                (dropped, to_watch)
+                (dropped, to_watch, skipped_new)
             };
-            (end_dropped_unlocked(dropped), to_watch)
+            // Register fork watches immediately before spending an extra table read on dropped
+            // trees, so fast-exiting children (`agent` -> `shell` -> `server`) are not missed.
+            let mut look_again = skipped_new;
+            for id in to_watch {
+                look_again |= watch.add(id.pid);
+            }
+            let ended = end_dropped_unlocked(dropped);
+            ended.iter().for_each(forget);
+            if !look_again {
+                watch.wait();
+            }
+            continue;
         };
         ended.iter().for_each(forget);
         let mut look_again = false;
@@ -298,6 +311,25 @@ fn observe(watch: &system::Watch) {
         if !look_again {
             watch.wait();
         }
+    }
+}
+
+/// Applies an already-read process table (`!ADOPTS`) to every other live non-ending tree so
+/// parallel `end()`/`is_gone()` polls help capture short-lived descendants without holding `OWNED`
+/// during `Table::read()`.
+fn keep_other_live(owned: &mut Owned, skip: Identity, table: &Table, seq: u64) {
+    let mut updated = false;
+    for tree in &mut owned.trees {
+        if tree.root() != skip && !tree.ending && tree.born_seq <= seq && seq > tree.last_table_seq
+        {
+            let found = tree.members.find(table);
+            tree.keep(table, found);
+            tree.last_table_seq = seq;
+            updated = true;
+        }
+    }
+    if updated {
+        CHANGED.notify_all();
     }
 }
 
@@ -623,6 +655,9 @@ impl Tree {
                 let seq = TABLE_SEQ.fetch_add(1, Ordering::SeqCst);
                 let table = Table::read();
                 let mut owned = OWNED.lock();
+                if let Ok(table) = &table {
+                    keep_other_live(&mut owned, self.root, table, seq);
+                }
                 let Some(tree) = owned.tree(self.root) else {
                     unreachable!("only `finish` and `forget` remove a tree")
                 };
@@ -682,6 +717,7 @@ impl Tree {
                     return false;
                 };
                 let mut owned = OWNED.lock();
+                keep_other_live(&mut owned, self.root, &table, seq);
                 let Some(tree) = owned.tree(self.root) else {
                     unreachable!("only `finish` and `forget` remove a tree")
                 };
