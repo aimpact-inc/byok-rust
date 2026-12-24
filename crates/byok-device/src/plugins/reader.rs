@@ -21,7 +21,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::ops::ControlFlow;
+use std::path::{Component, Path};
 
 const MANIFEST_FILE: &str = "plugin.json";
 const MCP_FILE: &str = "mcp.json";
@@ -100,6 +101,12 @@ enum ReadFileError {
     Io(io::Error),
 }
 
+pub(super) fn is_windows_reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let lower = stem.to_ascii_lowercase();
+    WINDOWS_RESERVED_DEVICES.contains(&lower.as_str())
+}
+
 /// Validates a plugin package name per Agent Plugins 1.1.0 plus Windows path safety.
 pub(super) fn validate_plugin_name(name: &str) -> Result<(), PluginError> {
     let bytes = name.as_bytes();
@@ -125,8 +132,7 @@ pub(super) fn validate_plugin_name(name: &str) -> Result<(), PluginError> {
     if name.contains("--") || name.contains("..") {
         return Err(PluginError::InvalidName(name.to_owned()));
     }
-    let stem = name.split('.').next().unwrap_or(name);
-    if WINDOWS_RESERVED_DEVICES.contains(&stem) {
+    if is_windows_reserved_device(name) {
         return Err(PluginError::InvalidName(name.to_owned()));
     }
     Ok(())
@@ -139,11 +145,11 @@ pub(super) fn scan_package(
     source: &Path,
     stage: Option<(&Directory, &Path)>,
 ) -> Result<ScannedPackage, PluginError> {
-    let (root_dir, full_root) = open_source_root(source)?;
+    let root_dir = open_source_root(source)?;
 
     // Audit the entire package tree for symlinks before trusting any content (ADR-0013 #10).
     let mut entries_seen = 0usize;
-    audit_package_tree(&root_dir, &full_root, "", 0, &mut entries_seen)?;
+    audit_package_tree(&root_dir, "", 0, &mut entries_seen)?;
 
     // 1. Required `plugin.json` (any error rejects the entire package per ADR-0013 #10).
     let manifest_bytes =
@@ -186,7 +192,12 @@ pub(super) fn scan_package(
             .map_err(|e| PluginError::Storage(MANIFEST_FILE.into(), e))?;
         out.write_all(&manifest_bytes)
             .map_err(|e| PluginError::Storage(MANIFEST_FILE.into(), e))?;
+        out.sync_all()
+            .map_err(|e| PluginError::Storage(MANIFEST_FILE.into(), e))?;
         drop(out);
+        stage_dir
+            .sync()
+            .map_err(|e| PluginError::Storage(MANIFEST_FILE.into(), e))?;
         match read_bounded_regular_file(stage_dir, MANIFEST_FILE, MAX_MANIFEST_BYTES) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
@@ -298,18 +309,39 @@ pub(super) fn scan_package(
             let src_skills_dir = root_dir
                 .open_dir(Path::new(SKILLS_DIR))
                 .map_err(|e| PluginError::Storage(SKILLS_DIR.into(), e))?;
-            let src_skills_path = full_root.join(SKILLS_DIR);
             let mut entries = Vec::new();
-            for item in fs::read_dir(&src_skills_path)
+            if src_skills_dir
+                .each_name(|name| {
+                    if entries.len() >= MAX_AUDIT_ENTRIES {
+                        return ControlFlow::Break(());
+                    }
+                    entries.push(name);
+                    ControlFlow::Continue(())
+                })
                 .map_err(|e| PluginError::Storage(SKILLS_DIR.into(), e))?
+                .is_break()
             {
-                let item = item.map_err(|e| PluginError::Storage(SKILLS_DIR.into(), e))?;
-                entries.push(item.file_name());
+                return Err(PluginError::InvalidManifest(format!(
+                    "plugin package exceeds maximum entry count of {MAX_AUDIT_ENTRIES}"
+                )));
             }
             entries.sort();
 
             for os_name in entries {
                 let rel_label = format!("{SKILLS_DIR}/{}", os_name.to_string_lossy());
+                if let Some(name_str) = os_name.to_str()
+                    && is_windows_reserved_device(name_str)
+                {
+                    // Check Windows reserved device names before `Directory::kind` so a skill
+                    // named `nul`/`con` skips with `InvalidSkill` consistently across platforms.
+                    diagnostics.push(PluginDiagnostic {
+                        kind: DiagnosticKind::InvalidSkill,
+                        item: name_str.to_owned(),
+                        message: format!("invalid skill name `{name_str}`"),
+                    });
+                    invalid_skill_entries.push(name_str.to_owned());
+                    continue;
+                }
                 match src_skills_dir
                     .kind(Path::new(&os_name))
                     .map_err(|e| PluginError::Storage(rel_label.clone(), e))?
@@ -357,7 +389,6 @@ pub(super) fn scan_package(
                         let src_child = src_skills_dir
                             .open_dir(Path::new(&name))
                             .map_err(|e| PluginError::Storage(rel_label.clone(), e))?;
-                        let src_child_path = src_skills_path.join(&name);
 
                         let inspected = if let Some((stage_dir, stage_path)) = stage {
                             let staged_skills_dir = stage_dir
@@ -366,18 +397,19 @@ pub(super) fn scan_package(
                             let dst_child = staged_skills_dir
                                 .create_dir_all(Path::new(&name))
                                 .map_err(|e| PluginError::Storage(rel_label.clone(), e))?;
-                            let copy_result =
-                                copy_skill_dir(&name, &src_child, &src_child_path, &dst_child);
+                            let copy_result = copy_skill_dir(&name, &src_child, &dst_child);
                             drop(dst_child);
                             let dst_child_path = stage_path.join(SKILLS_DIR).join(&name);
                             match copy_result {
                                 Ok(()) => {
+                                    staged_skills_dir
+                                        .sync()
+                                        .map_err(|e| PluginError::Storage(SKILLS_DIR.into(), e))?;
                                     let copied_dir =
                                         staged_skills_dir.open_dir(Path::new(&name)).map_err(
                                             |e| PluginError::Storage(rel_label.clone(), e),
                                         )?;
-                                    let check =
-                                        inspect_skill_dir(skill_id, &copied_dir, &dst_child_path);
+                                    let check = inspect_skill_dir(skill_id, &copied_dir);
                                     drop(copied_dir);
                                     if check.is_err() {
                                         let _ = fs::remove_dir_all(&dst_child_path);
@@ -390,7 +422,7 @@ pub(super) fn scan_package(
                                 }
                             }
                         } else {
-                            inspect_skill_dir(skill_id, &src_child, &src_child_path)
+                            inspect_skill_dir(skill_id, &src_child)
                         };
 
                         match inspected {
@@ -417,6 +449,11 @@ pub(super) fn scan_package(
                         }
                     }
                 }
+            }
+            if let Some((stage_dir, _)) = stage {
+                stage_dir
+                    .sync()
+                    .map_err(|e| PluginError::Storage(SKILLS_DIR.into(), e))?;
             }
             1u8
         }
@@ -445,28 +482,70 @@ pub(super) fn scan_package(
     })
 }
 
-fn open_source_root(source: &Path) -> Result<(Directory, PathBuf), PluginError> {
+fn open_source_root(source: &Path) -> Result<Directory, PluginError> {
     let label = source.display().to_string();
     if !source.is_absolute() {
         return Err(PluginError::InvalidSourcePath(label));
     }
-    let meta = fs::symlink_metadata(source).map_err(|e| PluginError::Storage(label.clone(), e))?;
-    if meta.file_type().is_symlink() {
-        return Err(PluginError::Symlink(label));
-    }
-    if !meta.is_dir() {
+    if source
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
         return Err(PluginError::InvalidSourcePath(label));
     }
-    let canonical = fs::canonicalize(source).map_err(|e| PluginError::Storage(label.clone(), e))?;
-    let full_root =
-        Directory::full_path(&canonical).map_err(|e| PluginError::Storage(label.clone(), e))?;
-    let root_dir = Directory::open(&full_root).map_err(|e| PluginError::Storage(label, e))?;
-    Ok((root_dir, full_root))
+    let Some(leaf) = source.file_name() else {
+        return Err(PluginError::InvalidSourcePath(label));
+    };
+    let Some(parent) = source.parent() else {
+        return Err(PluginError::InvalidSourcePath(label));
+    };
+    let canonical_parent =
+        fs::canonicalize(parent).map_err(|e| PluginError::Storage(label.clone(), e))?;
+    let full_parent = Directory::full_path(&canonical_parent)
+        .map_err(|e| PluginError::Storage(label.clone(), e))?;
+    let parent_dir =
+        Directory::open(&full_parent).map_err(|e| PluginError::Storage(label.clone(), e))?;
+    match parent_dir
+        .kind(Path::new(leaf))
+        .map_err(|e| PluginError::Storage(label.clone(), e))?
+    {
+        Kind::Link => return Err(PluginError::Symlink(label)),
+        Kind::Directory => {}
+        Kind::File | Kind::Other => return Err(PluginError::InvalidSourcePath(label)),
+    }
+    match parent_dir.open_dir(Path::new(leaf)) {
+        Ok(dir) => Ok(dir),
+        Err(error) => {
+            if matches!(parent_dir.kind(Path::new(leaf)), Ok(Kind::Link))
+                || is_symlink_open_error(&error)
+            {
+                return Err(PluginError::Symlink(label));
+            }
+            if error.kind() == io::ErrorKind::NotADirectory {
+                return Err(PluginError::InvalidSourcePath(label));
+            }
+            Err(PluginError::Storage(label, error))
+        }
+    }
+}
+
+fn is_symlink_open_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(62) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(40) {
+        return true;
+    }
+    false
 }
 
 fn audit_package_tree(
     dir: &Directory,
-    dir_path: &Path,
     rel_prefix: &str,
     depth: usize,
     entries_seen: &mut usize,
@@ -476,28 +555,41 @@ fn audit_package_tree(
             "plugin package exceeds maximum directory depth of {MAX_AUDIT_DEPTH}"
         )));
     }
+    let dir_label = if rel_prefix.is_empty() {
+        "."
+    } else {
+        rel_prefix
+    };
     let mut names: Vec<OsString> = Vec::new();
-    for item in fs::read_dir(dir_path)
-        .map_err(|e| PluginError::Storage(dir_path.display().to_string(), e))?
+    if dir
+        .each_name(|name| {
+            *entries_seen = entries_seen.saturating_add(1);
+            if *entries_seen > MAX_AUDIT_ENTRIES {
+                return ControlFlow::Break(());
+            }
+            names.push(name);
+            ControlFlow::Continue(())
+        })
+        .map_err(|e| PluginError::Storage(dir_label.to_owned(), e))?
+        .is_break()
     {
-        let item = item.map_err(|e| PluginError::Storage(dir_path.display().to_string(), e))?;
-        names.push(item.file_name());
+        return Err(PluginError::InvalidManifest(format!(
+            "plugin package exceeds maximum entry count of {MAX_AUDIT_ENTRIES}"
+        )));
     }
     names.sort();
 
     for name in names {
-        *entries_seen = entries_seen.saturating_add(1);
-        if *entries_seen > MAX_AUDIT_ENTRIES {
-            return Err(PluginError::InvalidManifest(format!(
-                "plugin package exceeds maximum entry count of {MAX_AUDIT_ENTRIES}"
-            )));
-        }
         let name_display = name.to_string_lossy();
         let rel = if rel_prefix.is_empty() {
             name_display.into_owned()
         } else {
             format!("{rel_prefix}/{name_display}")
         };
+        if rel_prefix == SKILLS_DIR && name.to_str().is_some_and(is_windows_reserved_device) {
+            // Deferred to the skills parser so reserved Windows device names skip as `InvalidSkill`.
+            continue;
+        }
         match dir
             .kind(Path::new(&name))
             .map_err(|e| PluginError::Storage(rel.clone(), e))?
@@ -507,7 +599,7 @@ fn audit_package_tree(
                 let child = dir
                     .open_dir(Path::new(&name))
                     .map_err(|e| PluginError::Storage(rel.clone(), e))?;
-                audit_package_tree(&child, &dir_path.join(&name), &rel, depth + 1, entries_seen)?;
+                audit_package_tree(&child, &rel, depth + 1, entries_seen)?;
             }
             Kind::File | Kind::Other => {}
         }
@@ -702,19 +794,6 @@ fn parse_mcp_config(bytes: &[u8]) -> (Vec<PluginMcpServer>, Vec<PluginDiagnostic
                 });
             }
             "streamable-http" => {
-                if let Some(extra) = object
-                    .keys()
-                    .find(|key| !matches!(key.as_str(), "type" | "url" | "headers"))
-                {
-                    diagnostics.push(PluginDiagnostic {
-                        kind: DiagnosticKind::InvalidMcpServer,
-                        item: name,
-                        message: format!(
-                            "streamable-http MCP server has unsupported field `{extra}`"
-                        ),
-                    });
-                    continue;
-                }
                 if let Some(headers) = object.get("headers") {
                     match headers.as_object() {
                         Some(map) if !map.is_empty() => {
@@ -736,6 +815,19 @@ fn parse_mcp_config(bytes: &[u8]) -> (Vec<PluginMcpServer>, Vec<PluginDiagnostic
                             continue;
                         }
                     }
+                }
+                if let Some(extra) = object
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "type" | "url" | "headers"))
+                {
+                    diagnostics.push(PluginDiagnostic {
+                        kind: DiagnosticKind::InvalidMcpServer,
+                        item: name,
+                        message: format!(
+                            "streamable-http MCP server has unsupported field `{extra}`"
+                        ),
+                    });
+                    continue;
                 }
                 let Ok(id) = ToolsetId::new(&name) else {
                     diagnostics.push(PluginDiagnostic {
@@ -889,5 +981,39 @@ fn compute_plugin_digest(
         hasher.update(b"\n");
     }
 
+    format!("sha256:{}", hex(&hasher.finalize()))
+}
+
+/// Binds the canonical package digest together with the collision-resolved skills and remote MCP
+/// servers that will actually be installed, so any change in collision state between `preview` and
+/// `install` fails closed with `DigestMismatch` (ADR-0013 #8).
+pub(super) fn compute_effective_digest(
+    package_digest: &str,
+    skills: &[InspectedSkill],
+    mcp_servers: &[PluginMcpServer],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"byok-agent-plugin-effective-v1\n");
+    hasher.update(b"package\n");
+    hasher.update(package_digest.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"effective-skills\n");
+    hasher.update(skills.len().to_string().as_bytes());
+    hasher.update(b"\n");
+    for skill in skills {
+        hasher.update(skill.id.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(skill.digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"effective-mcp\n");
+    hasher.update(mcp_servers.len().to_string().as_bytes());
+    hasher.update(b"\n");
+    for server in mcp_servers {
+        hasher.update(server.id.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(server.url.as_bytes());
+        hasher.update(b"\n");
+    }
     format!("sha256:{}", hex(&hasher.finalize()))
 }

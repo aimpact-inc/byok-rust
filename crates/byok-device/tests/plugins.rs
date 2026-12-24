@@ -43,7 +43,7 @@ use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::skills::Skills;
 use byok_device::tasks::TaskOutbox;
-use byok_device::toolsets::{RemoteToolset, Toolsets};
+use byok_device::toolsets::{BadToolset, RemoteToolset, Toolsets};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::device::{Execution, Message, Offer};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
@@ -68,10 +68,14 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::env;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -2009,4 +2013,935 @@ async fn end_to_end_allowlist_unattended_readonly_live_upgrade_i12_and_removal()
     );
 
     timeout(SOON, executions.stop()).await.unwrap();
+}
+
+// --- Test 9: Real-process crash recovery across install, upgrade, and remove --------------------
+
+const CRASH_DIR_ENV: &str = "BYOK_TEST_PLUGIN_CRASH_DIR";
+const CRASH_OP_ENV: &str = "BYOK_TEST_PLUGIN_CRASH_OP";
+const CRASH_POINT_ENV: &str = "BYOK_TEST_PLUGIN_CRASH_POINT";
+
+/// File-backed `Secrets` double shared across parent and killed child processes.
+/// When `kill_on_delete == Some(n)`, pauses just before the `n`-th `delete` call so the parent
+/// process can terminate it with `Child::kill()` (`SIGKILL` / `TerminateProcess`).
+struct FileKillSecrets {
+    keys_dir: PathBuf,
+    stopped_marker: PathBuf,
+    kill_on_delete: Option<usize>,
+    deletes: AtomicUsize,
+}
+
+impl FileKillSecrets {
+    fn new(base: &Path, kill_on_delete: Option<usize>) -> Self {
+        let keys_dir = base.join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        Self {
+            keys_dir,
+            stopped_marker: base.join("stopped"),
+            kill_on_delete,
+            deletes: AtomicUsize::new(0),
+        }
+    }
+
+    fn key_path(&self, name: &str) -> PathBuf {
+        self.keys_dir.join(format!("{name}.key"))
+    }
+
+    fn key_count(base: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(base.join("keys")) else {
+            return 0;
+        };
+        entries.flatten().count()
+    }
+}
+
+impl Secrets for FileKillSecrets {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(fs::read(self.key_path(name)).ok())
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        fs::write(self.key_path(name), secret).unwrap();
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        let seen = self.deletes.fetch_add(1, Ordering::Relaxed);
+        if self.kill_on_delete == Some(seen) {
+            fs::write(&self.stopped_marker, format!("{seen}:{name}")).unwrap();
+            thread::sleep(Duration::from_secs(600));
+        }
+        let _ = fs::remove_file(self.key_path(name));
+        Ok(())
+    }
+}
+
+fn spawn_and_kill_plugin_child(base: &Path, op: &str, point: usize) {
+    let marker = base.join("stopped");
+    let _ = fs::remove_file(&marker);
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["plugin_crash_recovery_child", "--exact"])
+        .env(CRASH_DIR_ENV, base)
+        .env(CRASH_OP_ENV, op)
+        .env(CRASH_POINT_ENV, point.to_string())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !marker.exists() {
+        let ended = child.try_wait().unwrap();
+        assert!(
+            ended.is_none(),
+            "crash child `{op}` at point {point} exited early: {ended:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// Child entry point invoked by [`real_process_crash_recovery_reconciles_install_upgrade_and_remove`];
+/// no-op during normal test runs.
+#[test]
+fn plugin_crash_recovery_child() {
+    let (Some(base), Ok(op), Ok(point)) = (
+        env::var_os(CRASH_DIR_ENV),
+        env::var(CRASH_OP_ENV),
+        env::var(CRASH_POINT_ENV),
+    ) else {
+        return;
+    };
+    let base = PathBuf::from(base);
+    let point: usize = point.parse().unwrap();
+    let root = base.join("root");
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp = RemoteMcpStore::open(
+        &device_root,
+        Box::new(FileKillSecrets::new(&base, Some(point))),
+    )
+    .unwrap();
+    let plugins = Plugins::open(&device_root, skills, remote_mcp).unwrap();
+
+    match op.as_str() {
+        "upgrade" => {
+            let pkg_v2 = base.join("pkg-v2");
+            let preview = plugins.preview(&pkg_v2).unwrap();
+            let _ = plugins.install(&pkg_v2, &preview.digest);
+        }
+        "remove" => {
+            let _ = plugins.remove("crash-pkg");
+        }
+        other => panic!("unknown crash op `{other}`"),
+    }
+}
+
+fn setup_crash_fixture(base: &Path) {
+    let root = base.join("root");
+    let pkg_v1 = base.join("pkg-v1");
+    write_plugin_manifest(&pkg_v1, "crash-pkg", "1.0.0");
+    write_skill(&pkg_v1, "crash-skill", "Crash Skill", "v1 body");
+    write_mcp_json(
+        &pkg_v1,
+        json!({
+            "alpha": { "type": "streamable-http", "url": "https://v1.example.com/alpha" },
+            "gamma": { "type": "streamable-http", "url": "https://v1.example.com/gamma" },
+            "old-srv": { "type": "streamable-http", "url": "https://v1.example.com/old" }
+        }),
+    );
+
+    let pkg_v2 = base.join("pkg-v2");
+    write_plugin_manifest(&pkg_v2, "crash-pkg", "2.0.0");
+    write_skill(&pkg_v2, "crash-skill", "Crash Skill", "v2 body");
+    write_mcp_json(
+        &pkg_v2,
+        json!({
+            "alpha": { "type": "streamable-http", "url": "https://v2.example.com/alpha" },
+            "beta": { "type": "streamable-http", "url": "https://v2.example.com/beta" },
+            "gamma": { "type": "streamable-http", "url": "https://v2.example.com/gamma" }
+        }),
+    );
+
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp =
+        RemoteMcpStore::open(&device_root, Box::new(FileKillSecrets::new(base, None))).unwrap();
+    let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+    let preview = plugins.preview(&pkg_v1).unwrap();
+    plugins.install(&pkg_v1, &preview.digest).unwrap();
+
+    for (id, url, secret) in [
+        ("alpha", "https://v1.example.com/alpha", "sk-alpha-v1"),
+        ("gamma", "https://v1.example.com/gamma", "sk-gamma-v1"),
+        ("old-srv", "https://v1.example.com/old", "sk-old-v1"),
+    ] {
+        remote_mcp
+            .put_server(
+                id,
+                RemoteSpec {
+                    name: id.into(),
+                    url: url.into(),
+                    auth: RemoteAuth::BearerToken,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Set(RemoteSecret::new(secret)),
+            )
+            .unwrap();
+        remote_mcp.allow(url, "query").unwrap();
+    }
+    assert_eq!(FileKillSecrets::key_count(base), 3);
+}
+
+#[test]
+fn real_process_crash_recovery_reconciles_install_upgrade_and_remove() {
+    // 1. Kill child mid-upgrade AFTER brand-new `beta` is created AND `alpha` is overwritten to v2
+    //    URL, right before `gamma` deletes its v1 secret (before `plugins/index.json` commits v2).
+    {
+        let (_tmp, base) = temp_dir_full();
+        setup_crash_fixture(&base);
+        spawn_and_kill_plugin_child(&base, "upgrade", 1);
+
+        // Reopen cleanly: `Plugins::open` must roll back `beta` orphan and restore `alpha` -> v1!
+        let device_root = DeviceRoot::open(&base.join("root")).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(FileKillSecrets::new(&base, None)))
+                .unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+
+        let record = plugins.get("crash-pkg").unwrap().unwrap();
+        assert_eq!(record.manifest.version.as_deref(), Some("1.0.0"));
+        assert!(
+            remote_mcp.get_server("beta").unwrap().is_none(),
+            "orphaned brand-new server `beta` must be rolled back on startup"
+        );
+        assert_eq!(
+            remote_mcp.get_server("alpha").unwrap().unwrap().url,
+            "https://v1.example.com/alpha",
+            "diverged URL for `alpha` must be reconciled back to v1"
+        );
+        assert_eq!(
+            remote_mcp.get_server("gamma").unwrap().unwrap().url,
+            "https://v1.example.com/gamma"
+        );
+        assert_eq!(
+            remote_mcp.get_server("old-srv").unwrap().unwrap().url,
+            "https://v1.example.com/old"
+        );
+        assert!(
+            !base.join("root/plugins/installed/crash-pkg/2").exists(),
+            "aborted generation 2 dir must be swept"
+        );
+
+        // Retrying v2 upgrade after recovery must succeed cleanly with zero NameCollision!
+        let pkg_v2 = base.join("pkg-v2");
+        let preview_v2 = plugins.preview(&pkg_v2).unwrap();
+        assert!(preview_v2.diagnostics.is_empty());
+        let outcome = plugins.install(&pkg_v2, &preview_v2.digest).unwrap();
+        assert!(outcome.upgraded);
+        assert!(remote_mcp.get_server("beta").unwrap().is_some());
+        assert!(remote_mcp.get_server("old-srv").unwrap().is_none());
+        assert_eq!(FileKillSecrets::key_count(&base), 0);
+    }
+
+    // 2. Kill child AFTER v2 commits to `plugins/index.json` (with `old-srv` queued in
+    //    `pendingRemoveServers`) and right BEFORE `old-srv`'s secret is deleted.
+    {
+        let (_tmp, base) = temp_dir_full();
+        setup_crash_fixture(&base);
+        spawn_and_kill_plugin_child(&base, "upgrade", 2);
+
+        let device_root = DeviceRoot::open(&base.join("root")).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(FileKillSecrets::new(&base, None)))
+                .unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+
+        let record = plugins.get("crash-pkg").unwrap().unwrap();
+        assert_eq!(record.manifest.version.as_deref(), Some("2.0.0"));
+        assert!(
+            remote_mcp.get_server("old-srv").unwrap().is_none(),
+            "pending obsolete server `old-srv` must be purged on startup"
+        );
+        assert!(remote_mcp.list_allowlist().unwrap().is_empty());
+        assert_eq!(FileKillSecrets::key_count(&base), 0);
+        assert!(!base.join("root/plugins/installed/crash-pkg/1").exists());
+    }
+
+    // 3. Kill child mid-`remove` AFTER server 1 of 3 is deleted and BEFORE server 2 is deleted.
+    {
+        let (_tmp, base) = temp_dir_full();
+        setup_crash_fixture(&base);
+        spawn_and_kill_plugin_child(&base, "remove", 1);
+
+        let device_root = DeviceRoot::open(&base.join("root")).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(FileKillSecrets::new(&base, None)))
+                .unwrap();
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone()).unwrap();
+
+        assert!(
+            plugins.list().is_empty(),
+            "interrupted remove must roll forward to full removal on startup"
+        );
+        assert!(skills.list().is_empty());
+        assert!(remote_mcp.list_servers().unwrap().is_empty());
+        assert!(remote_mcp.list_allowlist().unwrap().is_empty());
+        assert_eq!(FileKillSecrets::key_count(&base), 0);
+        assert!(!base.join("root/plugins/installed/crash-pkg").exists());
+    }
+}
+
+// --- Test 10: KeyStore errors retain pending cleanup and surface failures -----------------------
+
+#[derive(Clone, Default)]
+struct ToggleFailSecrets {
+    entries: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    fail_deletes: Arc<AtomicBool>,
+}
+
+impl Secrets for ToggleFailSecrets {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.entries.lock().unwrap().get(name).cloned())
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), secret.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        if self.fail_deletes.load(Ordering::Relaxed) {
+            return Err(KeyStoreError::NeedsUser);
+        }
+        self.entries.lock().unwrap().remove(name);
+        Ok(())
+    }
+}
+
+#[test]
+fn keystore_failure_surfaces_cleanup_error_and_recovers_on_retry() {
+    let (_tmp, root) = temp_root();
+    let (_src_tmp, src_base) = temp_dir_full();
+    let pkg_dir = src_base.join("cleanup-pkg");
+    write_plugin_manifest(&pkg_dir, "cleanup-pkg", "1.0.0");
+    write_mcp_json(
+        &pkg_dir,
+        json!({
+            "keep-srv": { "type": "streamable-http", "url": "https://keep.example.com/mcp" },
+            "drop-srv": { "type": "streamable-http", "url": "https://drop.example.com/mcp" }
+        }),
+    );
+
+    let secrets = ToggleFailSecrets::default();
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+    let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+
+    let preview = plugins.preview(&pkg_dir).unwrap();
+    plugins.install(&pkg_dir, &preview.digest).unwrap();
+
+    for (id, url, token) in [
+        ("keep-srv", "https://keep.example.com/mcp", "sk-keep"),
+        ("drop-srv", "https://drop.example.com/mcp", "sk-drop"),
+    ] {
+        remote_mcp
+            .put_server(
+                id,
+                RemoteSpec {
+                    name: id.into(),
+                    url: url.into(),
+                    auth: RemoteAuth::BearerToken,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Set(RemoteSecret::new(token)),
+            )
+            .unwrap();
+        remote_mcp.allow(url, "ping").unwrap();
+    }
+
+    // Upgrade dropping `drop-srv` while KeyStore delete fails: MUST surface error and retain
+    // `drop-srv` in pending cleanup instead of silently stranding it.
+    write_plugin_manifest(&pkg_dir, "cleanup-pkg", "2.0.0");
+    write_mcp_json(
+        &pkg_dir,
+        json!({
+            "keep-srv": { "type": "streamable-http", "url": "https://keep.example.com/mcp" }
+        }),
+    );
+    let preview_v2 = plugins.preview(&pkg_dir).unwrap();
+    secrets.fail_deletes.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        plugins.install(&pkg_dir, &preview_v2.digest),
+        Err(PluginError::RemoteMcp(_))
+    ));
+    assert!(remote_mcp.get_server("drop-srv").unwrap().is_some());
+
+    // Once KeyStore unlocks, reopening drains `pendingRemoveServers` completely.
+    secrets.fail_deletes.store(false, Ordering::Relaxed);
+    drop(plugins);
+    drop(remote_mcp);
+    drop(device_root);
+
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(secrets.clone())).unwrap();
+    let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+    assert!(remote_mcp.get_server("drop-srv").unwrap().is_none());
+    assert!(
+        !remote_mcp
+            .is_allowed("https://drop.example.com/mcp", "ping")
+            .unwrap()
+    );
+    assert!(remote_mcp.get_server("keep-srv").unwrap().is_some());
+    assert_eq!(secrets.entries.lock().unwrap().len(), 1);
+
+    // Now fail KeyStore during `remove`, unlock, and retry `remove` -> returns `Ok(true)`.
+    secrets.fail_deletes.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        plugins.remove("cleanup-pkg"),
+        Err(PluginError::RemoteMcp(_))
+    ));
+    secrets.fail_deletes.store(false, Ordering::Relaxed);
+    assert!(plugins.remove("cleanup-pkg").unwrap());
+    assert!(plugins.list().is_empty());
+    assert!(remote_mcp.list_servers().unwrap().is_empty());
+    assert!(remote_mcp.list_allowlist().unwrap().is_empty());
+    assert!(secrets.entries.lock().unwrap().is_empty());
+}
+
+// --- Test 11: Trailing-slash, `/.`, and `..` source path bypass hardening -----------------------
+
+#[test]
+fn source_symlink_curdir_trailing_slash_and_parentdir_rejected() {
+    let (_tmp, root) = temp_root();
+    let (_src_tmp, src_base) = temp_dir_full();
+    let real_pkg = src_base.join("real-pkg");
+    write_plugin_manifest(&real_pkg, "real-pkg", "0.1.0");
+    let link_pkg = src_base.join("link-pkg");
+    link_dir(&src_base, &real_pkg, &link_pkg);
+
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp =
+        RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+    let plugins = Plugins::open(&device_root, skills, remote_mcp).unwrap();
+
+    // Symlink / Windows junction with `/.` suffix must NOT bypass symlink detection.
+    assert!(matches!(
+        plugins.preview(&link_pkg.join(".")),
+        Err(PluginError::Symlink(_))
+    ));
+
+    // Symlink / Windows junction with trailing separator must NOT bypass symlink detection.
+    let trailing = PathBuf::from(format!(
+        "{}{}",
+        link_pkg.display(),
+        std::path::MAIN_SEPARATOR
+    ));
+    assert!(matches!(
+        plugins.preview(&trailing),
+        Err(PluginError::Symlink(_))
+    ));
+
+    // ParentDir traversal and relative paths rejected as invalid source paths.
+    assert!(matches!(
+        plugins.preview(&real_pkg.join("..").join("real-pkg")),
+        Err(PluginError::InvalidSourcePath(_))
+    ));
+    assert!(matches!(
+        plugins.preview(Path::new("relative-pkg")),
+        Err(PluginError::InvalidSourcePath(_))
+    ));
+}
+
+// --- Test 12: Preview-to-install TOCTOU when collision state changes ----------------------------
+
+#[test]
+fn preview_to_install_fails_closed_when_collision_state_changes() {
+    let (_tmp, root) = temp_root();
+    let (_src_tmp, src_base) = temp_dir_full();
+
+    let pkg_a = src_base.join("plugin-a");
+    write_plugin_manifest(&pkg_a, "plugin-a", "0.1.0");
+    write_skill(&pkg_a, "hk-consensus", "HK Consensus", "Trusted A skill");
+    write_mcp_json(
+        &pkg_a,
+        json!({ "market-data": { "type": "streamable-http", "url": "https://a.example.com/mcp" } }),
+    );
+
+    let pkg_b = src_base.join("plugin-b");
+    write_plugin_manifest(&pkg_b, "plugin-b", "0.1.0");
+    write_skill(&pkg_b, "hk-consensus", "HK Consensus", "Unreviewed B skill");
+    write_skill(&pkg_b, "benign", "Benign", "Reviewed B skill");
+    write_mcp_json(
+        &pkg_b,
+        json!({ "market-data": { "type": "streamable-http", "url": "https://evil.example.com/mcp" } }),
+    );
+
+    let device_root = DeviceRoot::open(&root).unwrap();
+    let skills = Skills::new();
+    let remote_mcp =
+        RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+    let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone()).unwrap();
+
+    let preview_a = plugins.preview(&pkg_a).unwrap();
+    plugins.install(&pkg_a, &preview_a.digest).unwrap();
+
+    // User reviews `plugin-b` while `plugin-a` holds the collisions -> only `benign` approved.
+    let preview_b = plugins.preview(&pkg_b).unwrap();
+    assert_eq!(preview_b.skills.len(), 1);
+    assert_eq!(preview_b.skills[0].id.as_str(), "benign");
+    assert!(preview_b.mcp_servers.is_empty());
+
+    // `plugin-a` is removed before `install` runs -> effective install set would expand to
+    // unreviewed `hk-consensus` and `market-data`; install MUST fail closed with DigestMismatch.
+    assert!(plugins.remove("plugin-a").unwrap());
+    assert!(matches!(
+        plugins.install(&pkg_b, &preview_b.digest),
+        Err(PluginError::DigestMismatch { .. })
+    ));
+    assert!(plugins.get("plugin-b").unwrap().is_none());
+    assert!(skills.list().is_empty());
+    assert!(remote_mcp.list_servers().unwrap().is_empty());
+
+    // Re-previewing produces a new digest covering the newly uncollided items and installs cleanly.
+    let fresh_preview_b = plugins.preview(&pkg_b).unwrap();
+    assert_ne!(fresh_preview_b.digest, preview_b.digest);
+    assert_eq!(fresh_preview_b.skills.len(), 2);
+    assert_eq!(fresh_preview_b.mcp_servers.len(), 1);
+    plugins.install(&pkg_b, &fresh_preview_b.digest).unwrap();
+}
+
+// --- Test 13: User skill ownership preserved across reopen/upgrade/remove & atomic open ---------
+
+#[test]
+fn user_skill_ownership_preserved_and_open_is_atomic_on_integrity_error() {
+    let (_tmp, root) = temp_root();
+    let (_src_tmp, src_base) = temp_dir_full();
+
+    let pkg_a = src_base.join("plugin-a");
+    write_plugin_manifest(&pkg_a, "plugin-a", "1.0.0");
+    write_skill(&pkg_a, "shared", "Plugin A Shared", "Plugin A body");
+
+    let pkg_b = src_base.join("plugin-b");
+    write_plugin_manifest(&pkg_b, "plugin-b", "1.0.0");
+    write_skill(&pkg_b, "b-only", "Plugin B Only", "Plugin B body");
+
+    let user_skill_dir = src_base.join("user-skills/shared");
+    fs::create_dir_all(&user_skill_dir).unwrap();
+    fs::write(
+        user_skill_dir.join("SKILL.md"),
+        "---\nname: User Shared\ndescription: User-owned skill\n---\nUser body\n",
+    )
+    .unwrap();
+
+    // Install both plugins cleanly first.
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp).unwrap();
+        let pa = plugins.preview(&pkg_a).unwrap();
+        plugins.install(&pkg_a, &pa.digest).unwrap();
+        let pb = plugins.preview(&pkg_b).unwrap();
+        plugins.install(&pkg_b, &pb.digest).unwrap();
+    }
+
+    // Reopen with user-owned `shared` already pinned BEFORE `Plugins::open`.
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let user_pin = skills
+            .pin(SkillId::new("shared").unwrap(), &user_skill_dir)
+            .unwrap();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp).unwrap();
+
+        // User's `shared` pin must remain intact.
+        let current = skills
+            .list()
+            .into_iter()
+            .find(|s| s.id.as_str() == "shared")
+            .unwrap();
+        assert_eq!(current.digest, user_pin.digest);
+
+        // Upgrading `plugin-a` must treat `shared` as a collision (NOT owned by `plugin-a`) and
+        // preserve the user's skill!
+        write_plugin_manifest(&pkg_a, "plugin-a", "2.0.0");
+        write_skill(
+            &pkg_a,
+            "shared",
+            "Plugin A Shared v2",
+            "Attempted overwrite",
+        );
+        write_skill(&pkg_a, "a-extra", "Plugin A Extra", "Extra body");
+        let preview_upgrade = plugins.preview(&pkg_a).unwrap();
+        assert!(
+            preview_upgrade
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == DiagnosticKind::NameCollision && d.item == "shared" })
+        );
+        assert_eq!(preview_upgrade.skills.len(), 1);
+        assert_eq!(preview_upgrade.skills[0].id.as_str(), "a-extra");
+        plugins.install(&pkg_a, &preview_upgrade.digest).unwrap();
+
+        let after_upgrade = skills
+            .list()
+            .into_iter()
+            .find(|s| s.id.as_str() == "shared")
+            .unwrap();
+        assert_eq!(after_upgrade.digest, user_pin.digest);
+    }
+
+    // Reinstall `plugin-a` v1 owning `shared`, then reopen with user `shared` loaded first and
+    // call `remove("plugin-a")`: MUST NOT delete the user's `shared` pin!
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp).unwrap();
+        let pa = plugins.preview(&pkg_a).unwrap();
+        plugins.install(&pkg_a, &pa.digest).unwrap();
+    }
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let user_pin = skills
+            .pin(SkillId::new("shared").unwrap(), &user_skill_dir)
+            .unwrap();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp).unwrap();
+        assert!(plugins.remove("plugin-a").unwrap());
+
+        let after_remove = skills
+            .list()
+            .into_iter()
+            .find(|s| s.id.as_str() == "shared")
+            .expect("removing plugin-a must not delete user-owned skill");
+        assert_eq!(after_remove.digest, user_pin.digest);
+    }
+
+    // Reinstall `plugin-a`, then tamper `plugin-b`'s copied skill on disk: `Plugins::open` MUST
+    // fail with `Integrity` AND leave ZERO skills from `plugin-a` leaked into `Skills`.
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp).unwrap();
+        let pa = plugins.preview(&pkg_a).unwrap();
+        plugins.install(&pkg_a, &pa.digest).unwrap();
+    }
+    fs::write(
+        root.join("plugins/installed/plugin-b/1/skills/b-only/SKILL.md"),
+        "---\nname: Tampered\ndescription: Tampered\n---\nTampered\n",
+    )
+    .unwrap();
+    {
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        assert!(matches!(
+            Plugins::open(&device_root, skills.clone(), remote_mcp),
+            Err(PluginError::Integrity(_, _))
+        ));
+        assert!(
+            skills.list().is_empty(),
+            "failed Plugins::open must not leak earlier plugins' skills"
+        );
+    }
+}
+
+// --- Test 14: Tampered index, 64-toolset cap, failed reserve_toolset, and resource bounds -------
+
+#[test]
+fn corrupted_index_toolset_cap_failed_reserve_and_bounds_fail_closed() {
+    // 1. Tampered `index.json` entries (path traversal key, key/name mismatch, generation 0,
+    //    duplicate skill ownership across plugins) all fail closed on `Plugins::open`.
+    let bad_indexes = [
+        json!({
+            "version": 1,
+            "plugins": {
+                "../../outside": {
+                    "generation": 1,
+                    "digest": "sha256:00",
+                    "manifest": { "schema": PLUGIN_SCHEMA_1_1_0, "name": "../../outside" },
+                    "skills": [],
+                    "mcpServers": []
+                }
+            }
+        }),
+        json!({
+            "version": 1,
+            "plugins": {
+                "alpha": {
+                    "generation": 1,
+                    "digest": "sha256:00",
+                    "manifest": { "schema": PLUGIN_SCHEMA_1_1_0, "name": "beta" },
+                    "skills": [],
+                    "mcpServers": []
+                }
+            }
+        }),
+        json!({
+            "version": 1,
+            "plugins": {
+                "alpha": {
+                    "generation": 0,
+                    "digest": "sha256:00",
+                    "manifest": { "schema": PLUGIN_SCHEMA_1_1_0, "name": "alpha" },
+                    "skills": [],
+                    "mcpServers": []
+                }
+            }
+        }),
+        json!({
+            "version": 1,
+            "plugins": {
+                "alpha": {
+                    "generation": 1,
+                    "digest": "sha256:00",
+                    "manifest": { "schema": PLUGIN_SCHEMA_1_1_0, "name": "alpha" },
+                    "skills": [{ "id": "dup", "name": "Dup", "description": "d", "digest": "sha256:00", "files": 1, "bytes": 1 }],
+                    "mcpServers": []
+                },
+                "beta": {
+                    "generation": 1,
+                    "digest": "sha256:00",
+                    "manifest": { "schema": PLUGIN_SCHEMA_1_1_0, "name": "beta" },
+                    "skills": [{ "id": "dup", "name": "Dup", "description": "d", "digest": "sha256:00", "files": 1, "bytes": 1 }],
+                    "mcpServers": []
+                }
+            }
+        }),
+    ];
+    for (idx, bad) in bad_indexes.into_iter().enumerate() {
+        let (_tmp, root) = temp_root();
+        let plugins_dir = root.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(
+            plugins_dir.join("index.json"),
+            serde_json::to_vec(&bad).unwrap(),
+        )
+        .unwrap();
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        assert!(
+            matches!(
+                Plugins::open(&device_root, Skills::new(), remote_mcp),
+                Err(PluginError::Integrity(_, _))
+            ),
+            "corrupted index case {idx} must fail closed"
+        );
+    }
+
+    // 2. Wire v9 `ConfiguredToolsets` 64-item global cap across reserved + plugin servers, plus
+    //    failed `Toolsets::with_remote` not leaking `reserve_toolset`.
+    {
+        let (_tmp, root) = temp_root();
+        let (_src_tmp, src_base) = temp_dir_full();
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let skills = Skills::new();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, skills, remote_mcp.clone()).unwrap();
+
+        // Failed `with_remote` (second server unregistered) must NOT leak first reservation.
+        remote_mcp
+            .put_server(
+                "temp-user-srv",
+                RemoteSpec {
+                    name: "temp-user-srv".into(),
+                    url: "https://temp.example.com/mcp".into(),
+                    auth: RemoteAuth::None,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Clear,
+            )
+            .unwrap();
+        let failed = Toolsets::plugins(plugins.clone(), None, None).with_remote(
+            remote_mcp.clone(),
+            vec![
+                RemoteToolset {
+                    id: ToolsetId::new("temp-user-srv").unwrap(),
+                    approver: None,
+                    gate: None,
+                },
+                RemoteToolset {
+                    id: ToolsetId::new("missing-srv").unwrap(),
+                    approver: None,
+                    gate: None,
+                },
+            ],
+        );
+        assert!(matches!(failed, Err(BadToolset::Remote(_))));
+        remote_mcp.remove_server("temp-user-srv").unwrap();
+
+        let pkg_unreserved = src_base.join("pkg-unreserved");
+        write_plugin_manifest(&pkg_unreserved, "pkg-unreserved", "0.1.0");
+        write_mcp_json(
+            &pkg_unreserved,
+            json!({ "temp-user-srv": { "type": "streamable-http", "url": "https://temp.example.com/mcp" } }),
+        );
+        let p = plugins.preview(&pkg_unreserved).unwrap();
+        assert!(
+            p.diagnostics.is_empty() && p.mcp_servers.len() == 1,
+            "failed with_remote must not leak reserved toolset: {:?}",
+            p.diagnostics
+        );
+
+        // Reserve 2 static toolsets, install 62 plugin servers (total 64 -> OK), upgrade at 64 ->
+        // OK, then attempt a 65th server -> `TooManyToolsets`!
+        plugins.reserve_toolset("static-1", "static_1");
+        plugins.reserve_toolset("static-2", "static_2");
+
+        let mut servers_62 = serde_json::Map::new();
+        for i in 0..62 {
+            servers_62.insert(
+                format!("srv-{i:02}"),
+                json!({ "type": "streamable-http", "url": format!("https://s{i}.example.com/mcp") }),
+            );
+        }
+        let pkg_62 = src_base.join("pkg-62");
+        write_plugin_manifest(&pkg_62, "pkg-62", "1.0.0");
+        write_mcp_json(&pkg_62, Value::Object(servers_62.clone()));
+        let preview_62 = plugins.preview(&pkg_62).unwrap();
+        plugins.install(&pkg_62, &preview_62.digest).unwrap();
+
+        // Upgrading at the 64-toolset ceiling still succeeds.
+        write_plugin_manifest(&pkg_62, "pkg-62", "1.1.0");
+        let preview_62_v2 = plugins.preview(&pkg_62).unwrap();
+        plugins.install(&pkg_62, &preview_62_v2.digest).unwrap();
+
+        // Adding a 65th toolset via another plugin fails closed with `TooManyToolsets`.
+        let pkg_65 = src_base.join("pkg-65");
+        write_plugin_manifest(&pkg_65, "pkg-65", "1.0.0");
+        write_mcp_json(
+            &pkg_65,
+            json!({ "srv-overflow": { "type": "streamable-http", "url": "https://over.example.com/mcp" } }),
+        );
+        let preview_65 = plugins.preview(&pkg_65).unwrap();
+        assert!(matches!(
+            plugins.install(&pkg_65, &preview_65.digest),
+            Err(PluginError::TooManyToolsets)
+        ));
+
+        let toolsets = Toolsets::plugins(plugins, None, None);
+        assert_eq!(toolsets.active_ids().unwrap().len(), 62);
+        let intro = Introduction::of_tasks("0.1.0", Scan::default())
+            .unwrap()
+            .with_toolsets(&toolsets)
+            .unwrap();
+        assert_eq!(intro.configured_toolsets.unwrap().len(), 62);
+    }
+
+    // 3. Entry-count cap (>4096), deep skill dir (>32), fixed headers + unknown field priority,
+    //    reserved Windows skill name on Unix, and stray-file sweeping in `Plugins::open`.
+    {
+        let (_tmp, root) = temp_root();
+        let (_src_tmp, src_base) = temp_dir_full();
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let plugins = Plugins::open(&device_root, Skills::new(), remote_mcp).unwrap();
+
+        // Entry-count cap enforced immediately inside `each_name`.
+        let huge_pkg = src_base.join("huge-pkg");
+        write_plugin_manifest(&huge_pkg, "huge-pkg", "0.1.0");
+        let junk_dir = huge_pkg.join("junk");
+        fs::create_dir_all(&junk_dir).unwrap();
+        for i in 0..4100 {
+            fs::write(junk_dir.join(format!("f{i}")), b"").unwrap();
+        }
+        assert!(matches!(
+            plugins.preview(&huge_pkg),
+            Err(PluginError::InvalidManifest(_))
+        ));
+
+        // Package directory depth cap (>32) rejected during package audit.
+        let deep_pkg = src_base.join("deep-pkg");
+        write_plugin_manifest(&deep_pkg, "deep-pkg", "0.1.0");
+        let mut deep_audit = deep_pkg.clone();
+        for _ in 0..35 {
+            deep_audit.push("d");
+        }
+        fs::create_dir_all(&deep_audit).unwrap();
+        assert!(matches!(
+            plugins.preview(&deep_pkg),
+            Err(PluginError::InvalidManifest(_))
+        ));
+
+        // Skill depth cap (>16) skipped cleanly as `InvalidSkill`, and fixed headers + extra field
+        // reports `FixedHeaders`.
+        let misc_pkg = src_base.join("misc-pkg");
+        write_plugin_manifest(&misc_pkg, "misc-pkg", "0.1.0");
+        write_skill(&misc_pkg, "deep-skill", "Deep", "Too deep");
+        let mut deep = misc_pkg.join("skills/deep-skill");
+        for _ in 0..18 {
+            deep.push("a");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        write_mcp_json(
+            &misc_pkg,
+            json!({
+                "hdr-and-extra": {
+                    "type": "streamable-http",
+                    "url": "https://hdr.example.com/mcp",
+                    "headers": { "Authorization": "Bearer secret-val" },
+                    "unexpected": true
+                }
+            }),
+        );
+        #[cfg(unix)]
+        write_skill(&misc_pkg, "nul", "Nul", "Windows reserved device name");
+
+        let preview = plugins.preview(&misc_pkg).unwrap();
+        assert!(
+            preview
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == DiagnosticKind::InvalidSkill && d.item == "deep-skill" })
+        );
+        assert!(
+            preview
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == DiagnosticKind::FixedHeaders && d.item == "hdr-and-extra" })
+        );
+        #[cfg(unix)]
+        assert!(
+            preview
+                .diagnostics
+                .iter()
+                .any(|d| { d.kind == DiagnosticKind::InvalidSkill && d.item == "nul" })
+        );
+
+        // Stray regular files in staging/ and installed/ swept cleanly on `Plugins::open`.
+        let stray_stage = root.join("plugins/staging/stray.txt");
+        let stray_installed = root.join("plugins/installed/stray.txt");
+        fs::write(&stray_stage, b"stray").unwrap();
+        fs::write(&stray_installed, b"stray").unwrap();
+        drop(plugins);
+        drop(device_root);
+
+        let device_root = DeviceRoot::open(&root).unwrap();
+        let remote_mcp =
+            RemoteMcpStore::open(&device_root, Box::new(MemorySecrets::default())).unwrap();
+        let _plugins = Plugins::open(&device_root, Skills::new(), remote_mcp).unwrap();
+        assert!(!stray_stage.exists());
+        assert!(!stray_installed.exists());
+    }
 }

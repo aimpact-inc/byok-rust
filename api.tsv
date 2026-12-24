@@ -2334,6 +2334,7 @@ byok-device	byok_device::plugins::PluginError::Skill	variant	Skill	pub byok_devi
 byok-device	byok_device::plugins::PluginError::Storage	variant	Storage	pub byok_device::plugins::PluginError::Storage(alloc::string::String, core::io::error::Error)	all	-
 byok-device	byok_device::plugins::PluginError::Symlink	variant	Symlink	pub byok_device::plugins::PluginError::Symlink(alloc::string::String)	all	-
 byok-device	byok_device::plugins::PluginError::TooManyPlugins	variant	TooManyPlugins	pub byok_device::plugins::PluginError::TooManyPlugins	all	-
+byok-device	byok_device::plugins::PluginError::TooManyToolsets	variant	TooManyToolsets	pub byok_device::plugins::PluginError::TooManyToolsets	all	-
 byok-device	byok_device::plugins::PluginManifest	struct	PluginManifest	pub struct byok_device::plugins::PluginManifest	all	-
 byok-device	byok_device::plugins::PluginManifest::author	field	author	pub byok_device::plugins::PluginManifest::author: core::option::Option<byok_device::plugins::PluginAuthor>	all	-
 byok-device	byok_device::plugins::PluginManifest::description	field	description	pub byok_device::plugins::PluginManifest::description: core::option::Option<alloc::string::String>	all	-

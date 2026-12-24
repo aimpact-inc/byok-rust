@@ -23,19 +23,20 @@ mod store;
 
 use crate::gateway::{RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecretChange, RemoteSpec};
 use crate::home::DeviceRoot;
-use crate::skills::{SkillError, Skills};
+use crate::skills::{SkillError, SkillSwapError, Skills};
 use crate::toolsets::server_name;
-use byok_platform::directory::Directory;
+use byok_platform::directory::{Directory, FileVersion};
 use byok_wire::v9::common::{SkillId, ToolsetId};
-use reader::{ScannedPackage, scan_package, validate_plugin_name};
+use reader::{ScannedPackage, compute_effective_digest, scan_package, validate_plugin_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, fs, io};
 use store::{
-    INSTALLED_DIR, PLUGINS_ROOT, PluginIndex, STAGING_DIR, StoredManifest, StoredMcpServer,
-    StoredPlugin, StoredSkill, generation_path, random_stage_name, skill_path, sweep_orphans,
+    INSTALLED_DIR, PLUGINS_ROOT, PendingInstall, PendingServerWrite, PluginIndex, STAGING_DIR,
+    StoredManifest, StoredMcpServer, StoredPlugin, StoredSkill, generation_path, plugin_dir,
+    random_stage_name, skill_path, sweep_orphans,
 };
 
 /// Canonical JSON Schema URL for Agent Plugins 1.1.0 `plugin.json`.
@@ -44,7 +45,9 @@ pub const PLUGIN_SCHEMA_1_1_0: &str = "https://agent-plugins.org/schemas/1.1.0/p
 /// Canonical JSON Schema URL for Agent Plugins 1.1.0 `mcp.json`.
 pub const MCP_SCHEMA_1_1_0: &str = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json";
 
-const MAX_PLUGINS: usize = 64;
+pub(super) const MAX_PLUGINS: usize = 64;
+/// Matches wire v9 `ConfiguredToolsets = UniqueList<ToolsetId, 0, 64>`.
+pub(super) const MAX_CONFIGURED_TOOLSETS: usize = 64;
 
 /// Optional `author` metadata object in an Agent Plugins 1.1.0 `plugin.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +179,8 @@ pub enum PluginError {
     DigestMismatch { expected: String, actual: String },
     #[error("plugin registry exceeds the limit of {MAX_PLUGINS} installed plugins")]
     TooManyPlugins,
+    #[error("device exceeds the wire limit of {MAX_CONFIGURED_TOOLSETS} configured toolsets")]
+    TooManyToolsets,
     #[error("skill library error: {0}")]
     Skill(#[from] SkillError),
     #[error("remote MCP store error: {0}")]
@@ -239,12 +244,22 @@ impl Plugins {
         let plugins_root = Directory::full_path(&root.path().join(PLUGINS_ROOT))
             .map_err(|e| PluginError::Storage(PLUGINS_ROOT.into(), e))?;
 
-        let (index, _) = PluginIndex::read(&plugins_dir)?;
+        let (mut index, mut seen) = PluginIndex::read(&plugins_dir)?;
+        reconcile_pending_on_disk(
+            &plugins_dir,
+            &plugins_root,
+            &remote_mcp,
+            None,
+            &mut index,
+            &mut seen,
+            None,
+        )?;
         sweep_orphans(&plugins_root, &index);
 
+        // Pre-validate every installed plugin's device-owned skill copies before pinning any so an
+        // integrity error on a later plugin never leaks earlier plugins' pins into `skills`.
+        let mut to_pin = Vec::new();
         for (plugin_name, stored) in &index.plugins {
-            // Validate persisted IDs and re-pin device-owned skill copies, verifying stored
-            // digests so tampered device storage fails closed on startup.
             let _ = stored.to_public()?;
             for skill in &stored.skills {
                 let id = SkillId::new(&skill.id).map_err(|_| {
@@ -253,26 +268,29 @@ impl Plugins {
                         format!("stored skill id `{}` is invalid", skill.id),
                     )
                 })?;
-                if skills.contains(&id) {
-                    // Never clobber a user or product skill loaded into `Skills` before `open`.
-                    continue;
-                }
                 let path = skill_path(&plugins_root, plugin_name, stored.generation, &skill.id);
-                let pinned = skills.pin(id, &path).map_err(|error| {
-                    PluginError::Integrity(
-                        plugin_name.clone(),
-                        format!("copied skill `{}` failed verification: {error}", skill.id),
-                    )
-                })?;
-                if pinned.digest != skill.digest {
-                    let _ = skills.remove(&pinned.id);
+                let mut prepared =
+                    Skills::prepare_pins(&[(id.clone(), path)]).map_err(|error| {
+                        PluginError::Integrity(
+                            plugin_name.clone(),
+                            format!("copied skill `{}` failed verification: {error}", skill.id),
+                        )
+                    })?;
+                let Some(prepared) = prepared.pop() else {
+                    unreachable!("prepare_pins returns one record per input");
+                };
+                if prepared.digest() != skill.digest {
                     return Err(PluginError::Integrity(
                         plugin_name.clone(),
                         format!("copied skill `{}` digest no longer matches index", skill.id),
                     ));
                 }
+                if !skills.contains(&id) {
+                    to_pin.push(prepared);
+                }
             }
         }
+        skills.pin_if_absent_many(to_pin)?;
 
         Ok(Self(Arc::new(PluginsInner {
             plugins_root,
@@ -317,10 +335,12 @@ impl Plugins {
             .get(&scanned.manifest.name)
             .map(|existing| existing.digest.clone());
         let resolved = self.resolve_collisions(&scanned, &installed)?;
+        let digest =
+            compute_effective_digest(&scanned.digest, &resolved.skills, &resolved.mcp_servers);
 
         Ok(PluginPreview {
             manifest: scanned.manifest,
-            digest: scanned.digest,
+            digest,
             skills: resolved
                 .skills
                 .into_iter()
@@ -340,16 +360,27 @@ impl Plugins {
     }
 
     /// Copies the plugin package from `source` into device-owned storage, verifies that the
-    /// copied content's canonical digest matches `expected_digest` (failing closed if `source`
-    /// mutated after [`Self::preview`]), and atomically installs or upgrades the plugin
-    /// (ADR-0013 #4, #6, #8, #9, #10).
+    /// copied content's canonical digest matches `expected_digest` (failing closed if `source` or
+    /// effective collision state mutated after [`Self::preview`]), and atomically installs or
+    /// upgrades the plugin (ADR-0013 #4, #6, #8, #9, #10).
     pub fn install(
         &self,
         source: &Path,
         expected_digest: &str,
     ) -> Result<InstallOutcome, PluginError> {
         let directory = lock(&self.0.directory);
-        let (mut index, seen) = PluginIndex::read(&directory)?;
+        let (mut index, mut seen) = PluginIndex::read(&directory)?;
+        let reconciled = reconcile_pending_on_disk(
+            &directory,
+            &self.0.plugins_root,
+            &self.0.remote_mcp,
+            Some(&self.0.skills),
+            &mut index,
+            &mut seen,
+            None,
+        );
+        *lock(&self.0.installed) = index.plugins.clone();
+        reconciled?;
 
         let stage_name = random_stage_name()?;
         let staging_root = directory
@@ -361,38 +392,45 @@ impl Plugins {
         let stage_path = self.0.plugins_root.join(STAGING_DIR).join(&stage_name);
 
         let scanned = scan_package(source, Some((&stage_dir, &stage_path)));
-        drop(stage_dir);
 
         let scanned = match scanned {
             Ok(scanned) => scanned,
             Err(error) => {
+                drop(stage_dir);
                 let _ = fs::remove_dir_all(&stage_path);
                 return Err(error);
             }
         };
 
-        if scanned.digest != expected_digest {
+        let resolved = match self.resolve_collisions(&scanned, &index.plugins) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(stage_dir);
+                let _ = fs::remove_dir_all(&stage_path);
+                return Err(error);
+            }
+        };
+
+        let effective_digest =
+            compute_effective_digest(&scanned.digest, &resolved.skills, &resolved.mcp_servers);
+        if effective_digest != expected_digest {
+            drop(stage_dir);
             let _ = fs::remove_dir_all(&stage_path);
             return Err(PluginError::DigestMismatch {
                 expected: expected_digest.to_owned(),
-                actual: scanned.digest,
+                actual: effective_digest,
             });
         }
 
         let plugin_name = scanned.manifest.name.clone();
         let previous = index.plugins.get(&plugin_name).cloned();
         if previous.is_none() && index.plugins.len() >= MAX_PLUGINS {
+            drop(stage_dir);
             let _ = fs::remove_dir_all(&stage_path);
             return Err(PluginError::TooManyPlugins);
         }
 
-        let resolved = match self.resolve_collisions(&scanned, &index.plugins) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&stage_path);
-                return Err(error);
-            }
-        };
+        let owned_prefix = plugin_dir(&self.0.plugins_root, &plugin_name);
 
         // Check Skills capacity before mutating anything.
         let previous_skill_ids: BTreeSet<String> = previous
@@ -401,26 +439,55 @@ impl Plugins {
             .unwrap_or_default();
         let accepted_skill_ids: Vec<SkillId> =
             resolved.skills.iter().map(|s| s.id.clone()).collect();
-        if !self
-            .0
-            .skills
-            .has_capacity(&accepted_skill_ids, &previous_skill_ids)
-        {
+        if !self.0.skills.has_capacity_under(
+            &accepted_skill_ids,
+            &previous_skill_ids,
+            &owned_prefix,
+        ) {
+            drop(stage_dir);
             let _ = fs::remove_dir_all(&stage_path);
             return Err(PluginError::Skill(SkillError::TooManySkills));
+        }
+
+        // Enforce the wire v9 `ConfiguredToolsets` 64-item ceiling across static + plugin servers.
+        if !self.has_toolset_capacity(&index.plugins, &plugin_name, &resolved.mcp_servers) {
+            drop(stage_dir);
+            let _ = fs::remove_dir_all(&stage_path);
+            return Err(PluginError::TooManyToolsets);
         }
 
         // Prune any valid-but-colliding skills from the staged directory before committing so the
         // device-owned plugin folder only stores skills this plugin actually owns.
         let accepted_skill_set: HashSet<&str> =
             resolved.skills.iter().map(|s| s.id.as_str()).collect();
+        let mut pruned_any = false;
         for skill in &scanned.skills {
             if !accepted_skill_set.contains(skill.id.as_str()) {
                 let _ = fs::remove_dir_all(stage_path.join("skills").join(skill.id.as_str()));
+                pruned_any = true;
             }
         }
+        if pruned_any {
+            if let Ok(staged_skills_dir) = stage_dir.open_dir(Path::new("skills")) {
+                let _ = staged_skills_dir.sync();
+            }
+            let _ = stage_dir.sync();
+        }
+        drop(stage_dir);
 
-        let next_generation = previous.as_ref().map_or(1, |prev| prev.generation + 1);
+        let next_generation = match &previous {
+            Some(prev) => match prev.generation.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    let _ = fs::remove_dir_all(&stage_path);
+                    return Err(PluginError::Integrity(
+                        plugin_name,
+                        "plugin generation counter overflow".into(),
+                    ));
+                }
+            },
+            None => 1,
+        };
         let gen_str = next_generation.to_string();
         let installed_root = directory
             .create_dir_all(Path::new(INSTALLED_DIR))
@@ -439,8 +506,46 @@ impl Plugins {
         }
         let committed_gen_path =
             generation_path(&self.0.plugins_root, &plugin_name, next_generation);
+        if let Err(error) = plugin_installed_dir
+            .sync()
+            .and_then(|()| installed_root.sync())
+            .and_then(|()| staging_root.sync())
+        {
+            let _ = fs::remove_dir_all(&committed_gen_path);
+            return Err(PluginError::Storage(plugin_name, error));
+        }
 
-        // Register or update remote MCP servers. Roll back newly created servers on failure.
+        // Pre-validate and hash all new skill copies before mutating `index.json` or
+        // `RemoteMcpStore` so skill I/O or validation errors leave external stores untouched.
+        let remove_skills: Vec<SkillId> = previous_skill_ids
+            .iter()
+            .filter_map(|id| SkillId::new(id).ok())
+            .collect();
+        let next_skills: Vec<(SkillId, PathBuf)> = resolved
+            .skills
+            .iter()
+            .map(|skill| {
+                (
+                    skill.id.clone(),
+                    skill_path(
+                        &self.0.plugins_root,
+                        &plugin_name,
+                        next_generation,
+                        skill.id.as_str(),
+                    ),
+                )
+            })
+            .collect();
+        let prepared_skills = match Skills::prepare_pins(&next_skills) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&committed_gen_path);
+                return Err(PluginError::Skill(error));
+            }
+        };
+
+        // Plan remote MCP server writes. Preserve servers owned by this plugin whose URL did not
+        // change so user credentials and allowlist entries stay intact across upgrades.
         let previous_servers: BTreeMap<String, String> = previous
             .as_ref()
             .map(|prev| {
@@ -453,48 +558,83 @@ impl Plugins {
         let new_server_ids: HashSet<&str> =
             resolved.mcp_servers.iter().map(|s| s.id.as_str()).collect();
 
-        let mut newly_added_servers: Vec<String> = Vec::new();
+        let mut server_writes: Vec<(&PluginMcpServer, PendingServerWrite)> = Vec::new();
         for server in &resolved.mcp_servers {
             let id = server.id.as_str();
-            let preserve_existing = if previous_servers.contains_key(id) {
+            let owned_before = previous_servers.contains_key(id);
+            let existing_identity = if owned_before {
                 match self.0.remote_mcp.get_server_identity(id) {
-                    Ok(Some((existing_name, existing_url))) => {
-                        existing_name == id && existing_url == server.url
-                    }
-                    Ok(None) => false,
+                    Ok(identity) => identity,
                     Err(error) => {
-                        for added in &newly_added_servers {
-                            let _ = self.0.remote_mcp.remove_server(added);
-                        }
                         let _ = fs::remove_dir_all(&committed_gen_path);
                         return Err(PluginError::RemoteMcp(error));
                     }
                 }
             } else {
-                false
+                None
             };
-
+            let preserve_existing = matches!(
+                existing_identity.as_ref(),
+                Some((existing_name, existing_url))
+                    if existing_name == id && existing_url == &server.url
+            );
             if !preserve_existing {
-                let put_result = self.0.remote_mcp.put_server(
-                    id,
-                    RemoteSpec {
-                        name: id.to_owned(),
-                        url: server.url.clone(),
-                        auth: RemoteAuth::None,
-                        headers: BTreeMap::new(),
+                server_writes.push((
+                    server,
+                    PendingServerWrite {
+                        id: id.to_owned(),
+                        previous_url: existing_identity.map(|(_, url)| url),
                     },
-                    RemoteSecretChange::Clear,
-                );
-                if let Err(error) = put_result {
-                    for added in &newly_added_servers {
-                        let _ = self.0.remote_mcp.remove_server(added);
-                    }
+                ));
+            }
+        }
+        // Apply brand-new servers before URL-changing updates so a KeyStore error while clearing
+        // an existing server's secret leaves existing secrets untouched and new servers cleanly
+        // removable without KeyStore access.
+        server_writes.sort_by_key(|(_, write)| write.previous_url.is_some());
+
+        // Persist durable install intent before mutating `RemoteMcpStore` so a crash or failure
+        // before commit can never leave orphaned servers or URL divergence.
+        if !server_writes.is_empty() {
+            index.pending_install = Some(PendingInstall {
+                plugin: plugin_name.clone(),
+                generation: next_generation,
+                servers: server_writes
+                    .iter()
+                    .map(|(_, write)| write.clone())
+                    .collect(),
+            });
+            match index.write(&directory, seen) {
+                Ok(next_seen) => seen = Some(next_seen),
+                Err(error) => {
+                    index.pending_install = None;
                     let _ = fs::remove_dir_all(&committed_gen_path);
-                    return Err(PluginError::RemoteMcp(error));
+                    return Err(error);
                 }
-                if !previous_servers.contains_key(id) {
-                    newly_added_servers.push(id.to_owned());
-                }
+            }
+        }
+
+        for (server, _) in &server_writes {
+            let put_result = self.0.remote_mcp.put_server(
+                server.id.as_str(),
+                RemoteSpec {
+                    name: server.id.as_str().to_owned(),
+                    url: server.url.clone(),
+                    auth: RemoteAuth::None,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Clear,
+            );
+            if let Err(error) = put_result {
+                let _ = rollback_pending_install(
+                    &directory,
+                    &self.0.plugins_root,
+                    &self.0.remote_mcp,
+                    &mut index,
+                    &mut seen,
+                );
+                let _ = fs::remove_dir_all(&committed_gen_path);
+                return Err(PluginError::RemoteMcp(error));
             }
         }
 
@@ -520,90 +660,89 @@ impl Plugins {
             .collect();
         let stored_plugin = StoredPlugin {
             generation: next_generation,
-            digest: scanned.digest.clone(),
+            digest: effective_digest,
             manifest: StoredManifest::from(&scanned.manifest),
             skills: stored_skills,
             mcp_servers: stored_servers,
         };
 
-        let remove_skills: Vec<SkillId> = previous_skill_ids
-            .iter()
-            .filter_map(|id| SkillId::new(id).ok())
-            .collect();
-        let next_skills: Vec<(SkillId, PathBuf)> = resolved
-            .skills
-            .iter()
-            .map(|skill| {
-                (
-                    skill.id.clone(),
-                    skill_path(
-                        &self.0.plugins_root,
-                        &plugin_name,
-                        next_generation,
-                        skill.id.as_str(),
-                    ),
-                )
-            })
-            .collect();
-
-        // Atomically swap skills in memory first so any validation error leaves disk index clean.
-        if let Err(error) = self.0.skills.replace_many(&remove_skills, &next_skills) {
-            for added in &newly_added_servers {
-                let _ = self.0.remote_mcp.remove_server(added);
-            }
-            let _ = fs::remove_dir_all(&committed_gen_path);
-            return Err(PluginError::Skill(error));
-        }
-
-        index
-            .plugins
-            .insert(plugin_name.clone(), stored_plugin.clone());
-        if let Err(error) = index.write(&directory, seen) {
-            // Roll back in-memory skills and newly registered servers on index persistence failure.
-            let restore_skills: Vec<(SkillId, PathBuf)> = previous
-                .as_ref()
-                .map(|prev| {
-                    prev.skills
-                        .iter()
-                        .filter_map(|skill| {
-                            SkillId::new(&skill.id).ok().map(|id| {
-                                (
-                                    id,
-                                    skill_path(
-                                        &self.0.plugins_root,
-                                        &plugin_name,
-                                        prev.generation,
-                                        &skill.id,
-                                    ),
-                                )
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = self
+        // Atomically swap only skills owned by this plugin under the `Skills` write lock (which
+        // also waits for any active `Skills::project` read lock on the old generation).
+        let skill_rollback =
+            match self
                 .0
                 .skills
-                .replace_many(&accepted_skill_ids, &restore_skills);
-            for added in &newly_added_servers {
-                let _ = self.0.remote_mcp.remove_server(added);
-            }
-            let _ = fs::remove_dir_all(&committed_gen_path);
-            return Err(error);
-        }
-        *lock(&self.0.installed) = index.plugins;
+                .commit_under(&owned_prefix, &remove_skills, prepared_skills)
+            {
+                Ok(rollback) => rollback,
+                Err(error) => {
+                    let _ = rollback_pending_install(
+                        &directory,
+                        &self.0.plugins_root,
+                        &self.0.remote_mcp,
+                        &mut index,
+                        &mut seen,
+                    );
+                    let _ = fs::remove_dir_all(&committed_gen_path);
+                    return Err(match error {
+                        SkillSwapError::TooManySkills => {
+                            PluginError::Skill(SkillError::TooManySkills)
+                        }
+                        SkillSwapError::Collision(skill_id) => PluginError::Integrity(
+                            plugin_name,
+                            format!(
+                                "skill `{skill_id}` was claimed by another owner during install"
+                            ),
+                        ),
+                    });
+                }
+            };
 
-        // Remove obsolete servers that belonged to the previous version only after the new index
-        // is durably committed on disk.
+        // Commit the new plugin state, clear `pending_install`, and record any obsolete servers to
+        // remove in a single atomic `index.json` replacement.
+        let mut committed_index = index.clone();
+        committed_index
+            .plugins
+            .insert(plugin_name.clone(), stored_plugin.clone());
+        committed_index.pending_install = None;
         for old_id in previous_servers.keys() {
             if !new_server_ids.contains(old_id.as_str()) {
-                let _ = self.0.remote_mcp.remove_server(old_id);
+                committed_index
+                    .pending_remove_servers
+                    .insert(old_id.clone());
             }
         }
+        match committed_index.write(&directory, seen) {
+            Ok(next_seen) => {
+                index = committed_index;
+                seen = Some(next_seen);
+            }
+            Err(error) => {
+                self.0
+                    .skills
+                    .rollback_under(&owned_prefix, &accepted_skill_ids, skill_rollback);
+                let _ = rollback_pending_install(
+                    &directory,
+                    &self.0.plugins_root,
+                    &self.0.remote_mcp,
+                    &mut index,
+                    &mut seen,
+                );
+                let _ = fs::remove_dir_all(&committed_gen_path);
+                return Err(error);
+            }
+        }
+        *lock(&self.0.installed) = index.plugins.clone();
 
         if let Some(prev) = &previous {
             let old_gen_path = generation_path(&self.0.plugins_root, &plugin_name, prev.generation);
             let _ = fs::remove_dir_all(old_gen_path);
+        }
+
+        // Remove obsolete servers recorded in `pending_remove_servers`. Any failure keeps the
+        // server durably queued in `index.json` and surfaces the error to the caller.
+        if !index.pending_remove_servers.is_empty() {
+            drain_pending_remove_servers(&directory, &self.0.remote_mcp, &mut index, &mut seen)?;
         }
 
         let public = stored_plugin.to_public()?;
@@ -614,53 +753,51 @@ impl Plugins {
         })
     }
 
-    /// Removes an installed plugin by name, unpinning its skills, deleting its copied skill files,
-    /// and removing its registered remote MCP servers from [`RemoteMcpStore`] (which disconnects
-    /// live sessions and deletes both allowlist entries and `KeyStore` secrets per ADR-0013 #6).
+    /// Removes an installed plugin by name, unpinning its owned skills, deleting its copied skill
+    /// files, and removing its registered remote MCP servers from [`RemoteMcpStore`] (which
+    /// disconnects live sessions and deletes both allowlist entries and `KeyStore` secrets per
+    /// ADR-0013 #6).
     ///
     /// Returns `Ok(true)` if the plugin was installed and removed, or `Ok(false)` if not found.
     pub fn remove(&self, name: &str) -> Result<bool, PluginError> {
         validate_plugin_name(name)?;
         let directory = lock(&self.0.directory);
         let (mut index, mut seen) = PluginIndex::read(&directory)?;
-        let Some(mut stored) = index.plugins.remove(name) else {
+        let reconciled = reconcile_pending_on_disk(
+            &directory,
+            &self.0.plugins_root,
+            &self.0.remote_mcp,
+            Some(&self.0.skills),
+            &mut index,
+            &mut seen,
+            Some(name),
+        );
+        *lock(&self.0.installed) = index.plugins.clone();
+        reconciled?;
+
+        let resuming_self = index.pending_remove_plugin.as_deref() == Some(name);
+        if !resuming_self && !index.plugins.contains_key(name) {
             return Ok(false);
-        };
-
-        // Crash-safe order: delete remote MCP servers (KeyStore secrets + allowlist entries) before
-        // forgetting the plugin from `index.json`. If a KeyStore error interrupts partway through,
-        // persist the remaining servers so retrying `remove` finishes cleanly without orphans.
-        let mut remaining_servers = Vec::new();
-        let mut first_error = None;
-        for server in std::mem::take(&mut stored.mcp_servers) {
-            if first_error.is_none() {
-                if let Err(error) = self.0.remote_mcp.remove_server(&server.id) {
-                    first_error = Some(error);
-                    remaining_servers.push(server);
-                }
-            } else {
-                remaining_servers.push(server);
-            }
-        }
-        if let Some(error) = first_error {
-            stored.mcp_servers = remaining_servers;
-            index.plugins.insert(name.to_owned(), stored);
-            let _ = index.write(&directory, seen);
-            *lock(&self.0.installed) = index.plugins;
-            return Err(PluginError::RemoteMcp(error));
         }
 
-        index.write(&directory, seen.take())?;
-        *lock(&self.0.installed) = index.plugins;
-
-        for skill in &stored.skills {
-            if let Ok(id) = SkillId::new(&skill.id) {
-                let _ = self.0.skills.remove(&id);
-            }
+        // Persist durable removal intent before deleting any remote MCP server so a crash after
+        // deleting server 1 of N rolls forward to full cleanup on `Plugins::open`.
+        if !resuming_self {
+            index.pending_remove_plugin = Some(name.to_owned());
+            seen = Some(index.write(&directory, seen)?);
         }
 
-        let plugin_dir = self.0.plugins_root.join(INSTALLED_DIR).join(name);
-        let _ = fs::remove_dir_all(plugin_dir);
+        let result = finish_remove_plugin_on_disk(
+            &directory,
+            &self.0.plugins_root,
+            &self.0.remote_mcp,
+            Some(&self.0.skills),
+            &mut index,
+            &mut seen,
+            name,
+        );
+        *lock(&self.0.installed) = index.plugins.clone();
+        result?;
         Ok(true)
     }
 
@@ -742,6 +879,10 @@ impl Plugins {
         }
 
         // Check skills against other plugins and existing user/product skills in `Skills`.
+        // A skill listed in `own_skills` is only exempt when `Skills` currently pins it from this
+        // plugin's own directory, so a user/product skill loaded before `Plugins::open` is never
+        // shadowed or overwritten on upgrade.
+        let self_plugin_dir = plugin_dir(&self.0.plugins_root, self_name);
         let mut accepted_skills = Vec::new();
         for skill in &scanned.skills {
             let id_str = skill.id.as_str();
@@ -753,7 +894,9 @@ impl Plugins {
                 });
                 continue;
             }
-            if !own_skills.contains(id_str) && self.0.skills.contains(&skill.id) {
+            let owned_active_pin = own_skills.contains(id_str)
+                && self.0.skills.is_pinned_under(&skill.id, &self_plugin_dir);
+            if !owned_active_pin && self.0.skills.contains(&skill.id) {
                 diagnostics.push(PluginDiagnostic {
                     kind: DiagnosticKind::NameCollision,
                     item: id_str.to_owned(),
@@ -824,6 +967,222 @@ impl Plugins {
             diagnostics,
         })
     }
+
+    fn has_toolset_capacity(
+        &self,
+        installed: &BTreeMap<String, StoredPlugin>,
+        replacing_plugin: &str,
+        new_servers: &[PluginMcpServer],
+    ) -> bool {
+        let reserved = lock(&self.0.reserved_toolsets);
+        let mut total_ids: HashSet<String> = reserved.ids.clone();
+        for (name, stored) in installed {
+            if name != replacing_plugin {
+                for server in &stored.mcp_servers {
+                    if !reserved.servers.contains(&server_name(&server.id)) {
+                        total_ids.insert(server.id.clone());
+                    }
+                }
+            }
+        }
+        for server in new_servers {
+            total_ids.insert(server.id.as_str().to_owned());
+        }
+        total_ids.len() <= MAX_CONFIGURED_TOOLSETS
+    }
+}
+
+fn reconcile_pending_on_disk(
+    directory: &Directory,
+    plugins_root: &Path,
+    remote_mcp: &RemoteMcpStore,
+    skills: Option<&Skills>,
+    index: &mut PluginIndex,
+    seen: &mut Option<FileVersion>,
+    skip_remove_plugin: Option<&str>,
+) -> Result<(), PluginError> {
+    if index.pending_install.is_some() {
+        rollback_pending_install(directory, plugins_root, remote_mcp, index, seen)?;
+    }
+    if let Some(name) = index.pending_remove_plugin.clone()
+        && skip_remove_plugin != Some(name.as_str())
+    {
+        finish_remove_plugin_on_disk(
+            directory,
+            plugins_root,
+            remote_mcp,
+            skills,
+            index,
+            seen,
+            &name,
+        )?;
+    }
+    if !index.pending_remove_servers.is_empty() {
+        drain_pending_remove_servers(directory, remote_mcp, index, seen)?;
+    }
+    Ok(())
+}
+
+fn rollback_pending_install(
+    directory: &Directory,
+    plugins_root: &Path,
+    remote_mcp: &RemoteMcpStore,
+    index: &mut PluginIndex,
+    seen: &mut Option<FileVersion>,
+) -> Result<(), PluginError> {
+    let Some(mut pending) = index.pending_install.take() else {
+        return Ok(());
+    };
+    let mut remaining = Vec::new();
+    let mut first_error = None;
+    let mut progressed = false;
+
+    for server in std::mem::take(&mut pending.servers) {
+        if first_error.is_none() {
+            let outcome = match &server.previous_url {
+                None => remote_mcp.remove_server(&server.id).map(|_| ()),
+                Some(old_url) => match remote_mcp.get_server_identity(&server.id) {
+                    Ok(Some((existing_name, existing_url)))
+                        if existing_name == server.id && existing_url == *old_url =>
+                    {
+                        Ok(())
+                    }
+                    Ok(_) => remote_mcp
+                        .put_server(
+                            &server.id,
+                            RemoteSpec {
+                                name: server.id.clone(),
+                                url: old_url.clone(),
+                                auth: RemoteAuth::None,
+                                headers: BTreeMap::new(),
+                            },
+                            RemoteSecretChange::Clear,
+                        )
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                },
+            };
+            match outcome {
+                Ok(()) => progressed = true,
+                Err(error) => {
+                    first_error = Some(error);
+                    remaining.push(server);
+                }
+            }
+        } else {
+            remaining.push(server);
+        }
+    }
+
+    if let Some(error) = first_error {
+        pending.servers = remaining;
+        index.pending_install = Some(pending);
+        if progressed && let Ok(next_seen) = index.write(directory, *seen) {
+            *seen = Some(next_seen);
+        }
+        return Err(PluginError::RemoteMcp(error));
+    }
+
+    *seen = Some(index.write(directory, *seen)?);
+    let active_gen = index.plugins.get(&pending.plugin).map(|p| p.generation);
+    if active_gen != Some(pending.generation) {
+        let _ = fs::remove_dir_all(generation_path(
+            plugins_root,
+            &pending.plugin,
+            pending.generation,
+        ));
+    }
+    Ok(())
+}
+
+fn finish_remove_plugin_on_disk(
+    directory: &Directory,
+    plugins_root: &Path,
+    remote_mcp: &RemoteMcpStore,
+    skills: Option<&Skills>,
+    index: &mut PluginIndex,
+    seen: &mut Option<FileVersion>,
+    name: &str,
+) -> Result<(), PluginError> {
+    if let Some(stored) = index.plugins.get_mut(name) {
+        let mut remaining_servers = Vec::new();
+        let mut first_error = None;
+        let mut removed_any = false;
+        for server in std::mem::take(&mut stored.mcp_servers) {
+            if first_error.is_none() {
+                match remote_mcp.remove_server(&server.id) {
+                    Ok(_) => removed_any = true,
+                    Err(error) => {
+                        first_error = Some(error);
+                        remaining_servers.push(server);
+                    }
+                }
+            } else {
+                remaining_servers.push(server);
+            }
+        }
+        if let Some(error) = first_error {
+            stored.mcp_servers = remaining_servers;
+            if removed_any && let Ok(next_seen) = index.write(directory, *seen) {
+                *seen = Some(next_seen);
+            }
+            return Err(PluginError::RemoteMcp(error));
+        }
+    }
+
+    let removed = index.plugins.remove(name);
+    index.pending_remove_plugin = None;
+    *seen = Some(index.write(directory, *seen)?);
+
+    let owned_prefix = plugin_dir(plugins_root, name);
+    if let (Some(skills), Some(stored)) = (skills, removed) {
+        let skill_ids: Vec<SkillId> = stored
+            .skills
+            .iter()
+            .filter_map(|skill| SkillId::new(&skill.id).ok())
+            .collect();
+        skills.remove_many_if_under(&skill_ids, &owned_prefix);
+    }
+    let _ = fs::remove_dir_all(&owned_prefix);
+    Ok(())
+}
+
+fn drain_pending_remove_servers(
+    directory: &Directory,
+    remote_mcp: &RemoteMcpStore,
+    index: &mut PluginIndex,
+    seen: &mut Option<FileVersion>,
+) -> Result<(), PluginError> {
+    let pending: Vec<String> = std::mem::take(&mut index.pending_remove_servers)
+        .into_iter()
+        .collect();
+    let mut remaining = BTreeSet::new();
+    let mut first_error = None;
+    let mut removed_any = false;
+
+    for id in pending {
+        if first_error.is_none() {
+            match remote_mcp.remove_server(&id) {
+                Ok(_) => removed_any = true,
+                Err(error) => {
+                    first_error = Some(error);
+                    remaining.insert(id);
+                }
+            }
+        } else {
+            remaining.insert(id);
+        }
+    }
+
+    index.pending_remove_servers = remaining;
+    if let Some(error) = first_error {
+        if removed_any && let Ok(next_seen) = index.write(directory, *seen) {
+            *seen = Some(next_seen);
+        }
+        return Err(PluginError::RemoteMcp(error));
+    }
+    *seen = Some(index.write(directory, *seen)?);
+    Ok(())
 }
 
 struct ResolvedItems {
@@ -834,4 +1193,98 @@ struct ResolvedItems {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Secrets;
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    #[derive(Default)]
+    struct NullSecrets;
+
+    impl Secrets for NullSecrets {
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            Ok(None)
+        }
+        fn write(&self, _: &str, _: &[u8]) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn concurrent_skill_projection_survives_live_plugin_upgrades() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let base = Directory::full_path(&canonical).unwrap();
+        let root_path = base.join("root");
+        let pkg_dir = base.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let write_version = |ver: usize| {
+            let manifest = format!(
+                "{{\"$schema\":\"{PLUGIN_SCHEMA_1_1_0}\",\"name\":\"live-proj\",\"version\":\"0.{ver}.0\"}}"
+            );
+            fs::write(pkg_dir.join("plugin.json"), manifest).unwrap();
+            let skill_dir = pkg_dir.join("skills/hk-consensus");
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: HK Consensus\ndescription: Version {ver}\n---\nBody v{ver}\n"),
+            )
+            .unwrap();
+        };
+
+        write_version(1);
+        let device_root = DeviceRoot::open(&root_path).unwrap();
+        let skills = Skills::new();
+        let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(NullSecrets)).unwrap();
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp).unwrap();
+
+        let preview = plugins.preview(&pkg_dir).unwrap();
+        plugins.install(&pkg_dir, &preview.digest).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let skill_id = SkillId::new("hk-consensus").unwrap();
+        let mut readers = Vec::new();
+        for worker in 0..4 {
+            let skills = skills.clone();
+            let stop = stop.clone();
+            let skill_id = skill_id.clone();
+            let scratch_base = base.join(format!("scratch-{worker}"));
+            fs::create_dir_all(&scratch_base).unwrap();
+            readers.push(thread::spawn(move || {
+                let mut count = 0usize;
+                while !stop.load(Ordering::Relaxed) || count < 10 {
+                    let scratch = scratch_base.join(format!("run-{count}"));
+                    fs::create_dir_all(&scratch).unwrap();
+                    let projected = skills
+                        .project(std::slice::from_ref(&skill_id), &scratch)
+                        .expect("concurrent projection must never fail during live upgrade");
+                    assert_eq!(projected.len(), 1);
+                    let _ = fs::remove_dir_all(&scratch);
+                    count += 1;
+                    if count > 400 {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        for ver in 2..=15 {
+            write_version(ver);
+            let next_preview = plugins.preview(&pkg_dir).unwrap();
+            plugins.install(&pkg_dir, &next_preview.digest).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+    }
 }
