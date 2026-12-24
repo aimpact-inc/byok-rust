@@ -75,7 +75,10 @@ impl Desk {
             place: Place {
                 home: "/home".into(),
                 reads: None,
-                scratch: directory.path().canonicalize().unwrap(),
+                scratch: byok_platform::directory::Directory::full_path(
+                    &directory.path().canonicalize().unwrap(),
+                )
+                .unwrap(),
                 state: "/state".into(),
             },
             _directory: directory,

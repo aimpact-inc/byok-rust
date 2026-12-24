@@ -4,7 +4,7 @@ use byok_runtime::{ControlError, Event, Evidence, FailureClass, ToolText, TurnEn
 use oar::{
     EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolOutputPart, ToolResult, TurnOutcome,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
@@ -267,6 +267,8 @@ impl Turns {
             Record::Frame { body } => {
                 if body.ty == "command_lifecycle" {
                     self.lifecycle(&mut state, &body.native);
+                } else if body.ty == "turn/plan/updated" && state.is_active() {
+                    self.plan_updated(&mut state, record.envelope.seq, &body.native);
                 }
                 // `oar` leaves the result of such a call open.
                 let declined = body.native["item"]["status"] == "declined";
@@ -276,6 +278,31 @@ impl Turns {
             }
             _ => {}
         }
+    }
+
+    /// Projects Codex `turn/plan/updated` notifications into `update_plan` tool_use/tool_result
+    /// pairs with normalized snake_case step statuses so Host `todo_progress` folds them directly.
+    fn plan_updated(&self, state: &mut State, seq: i64, native: &Value) {
+        let Some(input) = project_turn_plan(native) else {
+            return;
+        };
+        let call = format!("codex:update_plan:{seq}");
+        self.send(
+            state,
+            Event::ToolStarted {
+                call: call.clone(),
+                name: "update_plan".into(),
+                input: Some(ToolText::Whole(input)),
+            },
+        );
+        self.send(
+            state,
+            Event::ToolEnded {
+                call,
+                failed: false,
+                output: Some(ToolText::Whole(r#"{"status":"completed"}"#.into())),
+            },
+        );
     }
 
     /// Claude Code tells what becomes of each input. `oar` passes that on for a prompt, but not for
@@ -413,6 +440,27 @@ impl Turns {
             _ => {}
         }
     }
+}
+
+fn project_turn_plan(native: &Value) -> Option<String> {
+    let entries = native.get("plan")?.as_array()?;
+    let mut plan = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let row = entry.as_object()?;
+        let step = row.get("step")?.as_str()?;
+        let status = match row.get("status")?.as_str()? {
+            "pending" => "pending",
+            "inProgress" | "in_progress" => "in_progress",
+            "completed" => "completed",
+            _ => return None,
+        };
+        plan.push(json!({ "step": step, "status": status }));
+    }
+    let body = match native.get("explanation").and_then(Value::as_str) {
+        Some(explanation) => json!({ "explanation": explanation, "plan": plan }),
+        None => json!({ "plan": plan }),
+    };
+    Some(body.to_string())
 }
 
 fn output(parts: &[ToolOutputPart]) -> ToolText {
@@ -724,6 +772,136 @@ mod tests {
         };
         let expected = [started("1", whole("{}")), started("2", None), ended];
         assert_eq!(sent(&mut events), expected);
+    }
+
+    #[test]
+    fn codex_turn_plan_updated_projects_to_update_plan_and_claude_todo_write_passes_through() {
+        let (turns, mut events) = Turns::new(false, false, 16);
+        turns.begin("a").unwrap();
+        frame(&turns, Value::Null, vec![ACTIVE]);
+        assert_eq!(sent(&mut events), []);
+
+        // Root Codex turn/plan/updated with camelCase inProgress normalizes to snake_case in_progress.
+        let plan_native = json!({
+            "explanation": "Making progress",
+            "plan": [
+                { "step": "Read files", "status": "completed" },
+                { "step": "Patch code", "status": "completed" },
+                { "step": "Add tests", "status": "completed" },
+                { "step": "Run CI", "status": "inProgress" },
+                { "step": "Merge PR", "status": "pending" }
+            ]
+        });
+        let body = FrameBody::new("turn/plan/updated", plan_native, Vec::new());
+        let mut env = envelope(&[]);
+        env.seq = 42;
+        turns.record(
+            ROOT,
+            &RawEvent {
+                record: Record::Frame { body },
+                envelope: env,
+            },
+        );
+        // Subagent plan update must be ignored.
+        let child_body = FrameBody::new(
+            "turn/plan/updated",
+            json!({ "plan": [{ "step": "Child", "status": "pending" }] }),
+            Vec::new(),
+        );
+        let mut child_env = envelope(&["sub-1"]);
+        child_env.seq = 43;
+        turns.record(
+            ROOT,
+            &RawEvent {
+                record: Record::Frame { body: child_body },
+                envelope: child_env,
+            },
+        );
+        // Malformed plan status must fail closed (ignored).
+        let bad_body = FrameBody::new(
+            "turn/plan/updated",
+            json!({ "plan": [{ "step": "Bad", "status": "bogus" }] }),
+            Vec::new(),
+        );
+        let mut bad_env = envelope(&[]);
+        bad_env.seq = 44;
+        turns.record(
+            ROOT,
+            &RawEvent {
+                record: Record::Frame { body: bad_body },
+                envelope: bad_env,
+            },
+        );
+
+        let emitted = sent(&mut events);
+        assert_eq!(emitted.len(), 2);
+        let Event::ToolStarted { call, name, input } = &emitted[0] else {
+            panic!("expected ToolStarted, got {:?}", emitted[0]);
+        };
+        assert_eq!(call, "codex:update_plan:42");
+        assert_eq!(name, "update_plan");
+        let Some(ToolText::Whole(input_text)) = input else {
+            panic!("expected Whole input, got {input:?}");
+        };
+        let parsed: Value = serde_json::from_str(input_text).unwrap();
+        assert_eq!(parsed["explanation"], "Making progress");
+        assert_eq!(parsed["plan"][3]["status"], "in_progress");
+        assert_eq!(
+            emitted[1],
+            Event::ToolEnded {
+                call: "codex:update_plan:42".into(),
+                failed: false,
+                output: Some(ToolText::Whole(r#"{"status":"completed"}"#.into())),
+            }
+        );
+
+        // Claude Code streaming TodoWrite: ToolCallStarted(None) -> ToolCallInput -> ToolCallEnded.
+        let todo_input = json!({
+            "todos": [
+                { "content": "one", "status": "completed" },
+                { "content": "two", "status": "completed" },
+                { "content": "three", "status": "completed" },
+                { "content": "four", "status": "in_progress" },
+                { "content": "five", "status": "pending" }
+            ]
+        })
+        .to_string();
+        frame(
+            &turns,
+            Value::Null,
+            vec![E::tool_start("toolu_todo", "TodoWrite", None)],
+        );
+        frame(
+            &turns,
+            Value::Null,
+            vec![
+                E::ToolCallInput {
+                    call_id: "toolu_todo".into(),
+                    input: todo_input.clone(),
+                },
+                E::tool_end(
+                    "toolu_todo",
+                    Some(vec![ToolOutputPart::Text { text: "ok".into() }]),
+                    Some(ToolResult::Ok),
+                ),
+            ],
+        );
+        let claude_emitted = sent(&mut events);
+        assert_eq!(
+            claude_emitted,
+            [
+                Event::ToolStarted {
+                    call: "toolu_todo".into(),
+                    name: "TodoWrite".into(),
+                    input: Some(ToolText::Whole(todo_input)),
+                },
+                Event::ToolEnded {
+                    call: "toolu_todo".into(),
+                    failed: false,
+                    output: Some(ToolText::Whole("ok".into())),
+                },
+            ]
+        );
     }
 
     #[test]

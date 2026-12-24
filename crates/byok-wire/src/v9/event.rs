@@ -177,3 +177,326 @@ impl OpenObject {
         Json::Object(self.0.clone())
     }
 }
+
+/// Harness todo tools whose latest readable call folds into [`TodoProgress`].
+pub const HARNESS_TODO_TOOLS: [&str; 3] = ["todo", "TodoWrite", "update_plan"];
+
+/// Completed and total step counts folded from a task's latest readable harness todo list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TodoProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Folds `task.progress` events into `{ done, total }` from the latest readable todo call in
+/// [`HARNESS_TODO_TOOLS`]: Pi's `todo` once it succeeded (list in `output.result.details.tasks`),
+/// Claude Code's `TodoWrite` (`input.todos`) and Codex's `update_plan` (`input.plan`) once they
+/// did not fail. Spilled or malformed calls are skipped so the previous readable snapshot stays;
+/// a readable empty list clears progress and yields `None`.
+pub fn todo_progress<'a>(events: impl IntoIterator<Item = &'a AgentEvent>) -> Option<TodoProgress> {
+    let mut pending_by_id: std::collections::HashMap<&'a str, &'a AgentEvent> =
+        std::collections::HashMap::new();
+    let mut last_unnamed: std::collections::HashMap<&'a str, &'a AgentEvent> =
+        std::collections::HashMap::new();
+    let mut latest: Option<Option<TodoProgress>> = None;
+
+    for event in events {
+        match event {
+            AgentEvent::ToolUse {
+                tool, tool_call_id, ..
+            } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                if let Some(id) = tool_call_id.as_ref() {
+                    pending_by_id.insert(id.as_str(), event);
+                } else {
+                    last_unnamed.insert(tool.as_str(), event);
+                }
+            }
+            AgentEvent::ToolResult {
+                tool,
+                output,
+                tool_call_id,
+                is_error,
+                spill,
+                ..
+            } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                let matched_use = tool_call_id
+                    .as_ref()
+                    .and_then(|id| pending_by_id.remove(id.as_str()))
+                    .or_else(|| last_unnamed.remove(tool.as_str()));
+                if let Some(parsed) = read_todo_result(
+                    tool.as_str(),
+                    matched_use,
+                    output.as_ref(),
+                    *is_error,
+                    spill.as_ref(),
+                ) {
+                    latest = Some(parsed);
+                }
+            }
+            AgentEvent::Progress { .. }
+            | AgentEvent::ToolUse { .. }
+            | AgentEvent::ToolResult { .. }
+            | AgentEvent::Artifact { .. }
+            | AgentEvent::TurnEnd {}
+            | AgentEvent::ServiceTier { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::SubagentStart { .. }
+            | AgentEvent::SubagentEnd { .. }
+            | AgentEvent::Usage { .. } => {}
+        }
+    }
+    latest.flatten()
+}
+
+/// Folds wire [`ReceivedEvent`] batches into [`TodoProgress`], ignoring unrecognized event types.
+pub fn received_todo_progress<'a>(
+    events: impl IntoIterator<Item = &'a ReceivedEvent>,
+) -> Option<TodoProgress> {
+    todo_progress(events.into_iter().filter_map(|event| match event {
+        ReceivedEvent::Known(known) => Some(known.as_ref()),
+        ReceivedEvent::Unrecognized(_) => None,
+    }))
+}
+
+fn read_todo_result(
+    tool: &str,
+    matched_use: Option<&AgentEvent>,
+    output: Option<&ToolValue>,
+    is_error: Option<bool>,
+    result_spill: Option<&Spill>,
+) -> Option<Option<TodoProgress>> {
+    match tool {
+        "todo" => {
+            if is_error != Some(false) || result_spill.is_some() {
+                return None;
+            }
+            let Json::Object(root) = output?.json() else {
+                return None;
+            };
+            let Json::Object(result) = root.get("result")? else {
+                return None;
+            };
+            let Json::Object(details) = result.get("details")? else {
+                return None;
+            };
+            let Json::Array(tasks) = details.get("tasks")? else {
+                return None;
+            };
+            count_todo_entries(tasks, true)
+        }
+        "TodoWrite" | "update_plan" => {
+            if is_error == Some(true) {
+                return None;
+            }
+            let Some(AgentEvent::ToolUse { input, spill, .. }) = matched_use else {
+                return None;
+            };
+            if spill.is_some() {
+                return None;
+            }
+            let Json::Object(root) = input.as_ref()?.json() else {
+                return None;
+            };
+            let key = if tool == "TodoWrite" { "todos" } else { "plan" };
+            let Json::Array(entries) = root.get(key)? else {
+                return None;
+            };
+            count_todo_entries(entries, false)
+        }
+        _ => None,
+    }
+}
+
+fn count_todo_entries(entries: &[Json], allow_deleted: bool) -> Option<Option<TodoProgress>> {
+    let mut done = 0usize;
+    let mut total = 0usize;
+    for entry in entries {
+        let Json::Object(row) = entry else {
+            return None;
+        };
+        let Some(Json::String(status)) = row.get("status") else {
+            return None;
+        };
+        match status.as_str() {
+            "pending" | "in_progress" => total += 1,
+            "completed" => {
+                total += 1;
+                done += 1;
+            }
+            "deleted" if allow_deleted => {}
+            _ => return None,
+        }
+    }
+    Some((total > 0).then_some(TodoProgress { done, total }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn tool_use(tool: &str, call_id: &str, input: &str, spilled: bool) -> AgentEvent {
+        let spill = spilled.then(|| Spill {
+            field: SpilledField::Input,
+            total_bytes: Count::new(100).unwrap(),
+            omitted_bytes: Count::new(50).unwrap(),
+            content_type: SpilledContentType::Json,
+            bytes: SpilledBytes::NotStored(UnstoredReason::new("too long").unwrap()),
+        });
+        AgentEvent::ToolUse {
+            agent_path: None,
+            tool: tool.into(),
+            mcp: None,
+            input: Some(ToolValue::new(Json::parse(input).unwrap()).unwrap()),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            spill,
+        }
+    }
+
+    fn tool_result(
+        tool: &str,
+        call_id: &str,
+        output: &str,
+        is_error: Option<bool>,
+        spilled: bool,
+    ) -> AgentEvent {
+        let spill = spilled.then(|| Spill {
+            field: SpilledField::Output,
+            total_bytes: Count::new(100).unwrap(),
+            omitted_bytes: Count::new(50).unwrap(),
+            content_type: SpilledContentType::Json,
+            bytes: SpilledBytes::NotStored(UnstoredReason::new("too long").unwrap()),
+        });
+        AgentEvent::ToolResult {
+            agent_path: None,
+            tool: tool.into(),
+            mcp: None,
+            output: Some(ToolValue::new(Json::parse(output).unwrap()).unwrap()),
+            tool_call_id: Some(ToolCallId::new(call_id).unwrap()),
+            is_error,
+            spill,
+        }
+    }
+
+    #[test]
+    fn folds_codex_claude_and_pi_todo_progress_and_skips_bad_or_failed_calls() {
+        let events = vec![
+            tool_use(
+                "update_plan",
+                "codex:update_plan:1",
+                r#"{"plan":[
+                    {"step":"one","status":"completed"},
+                    {"step":"two","status":"completed"},
+                    {"step":"three","status":"completed"},
+                    {"step":"four","status":"in_progress"},
+                    {"step":"five","status":"pending"}
+                ]}"#,
+                false,
+            ),
+            tool_result(
+                "update_plan",
+                "codex:update_plan:1",
+                r#"{"status":"completed"}"#,
+                Some(false),
+                false,
+            ),
+            // Failed update must not overwrite the last readable 3/5 snapshot.
+            tool_use(
+                "update_plan",
+                "codex:update_plan:2",
+                r#"{"plan":[{"step":"bad","status":"pending"}]}"#,
+                false,
+            ),
+            tool_result(
+                "update_plan",
+                "codex:update_plan:2",
+                r#""err""#,
+                Some(true),
+                false,
+            ),
+            // Spilled input must also be skipped.
+            tool_use(
+                "TodoWrite",
+                "toolu_spill",
+                r#"{"todos":[{"content":"a","status":"completed"}]}"#,
+                true,
+            ),
+            tool_result("TodoWrite", "toolu_spill", r#""ok""#, Some(false), false),
+        ];
+        assert_eq!(
+            todo_progress(&events),
+            Some(TodoProgress { done: 3, total: 5 })
+        );
+
+        // Claude Code TodoWrite with omitted isError still counts (list lives in input).
+        let claude = vec![
+            tool_use(
+                "TodoWrite",
+                "toolu_1",
+                r#"{"todos":[
+                    {"content":"a","status":"completed"},
+                    {"content":"b","status":"completed"},
+                    {"content":"c","status":"in_progress"},
+                    {"content":"d","status":"pending"}
+                ]}"#,
+                false,
+            ),
+            tool_result("TodoWrite", "toolu_1", r#""ok""#, None, false),
+        ];
+        assert_eq!(
+            todo_progress(&claude),
+            Some(TodoProgress { done: 2, total: 4 })
+        );
+
+        // Empty readable plan clears progress to None.
+        let cleared = vec![
+            claude[0].clone(),
+            claude[1].clone(),
+            tool_use(
+                "update_plan",
+                "codex:update_plan:9",
+                r#"{"plan":[]}"#,
+                false,
+            ),
+            tool_result(
+                "update_plan",
+                "codex:update_plan:9",
+                r#"{"status":"completed"}"#,
+                Some(false),
+                false,
+            ),
+        ];
+        assert_eq!(todo_progress(&cleared), None);
+
+        // Pi todo counts non-deleted tasks from output only on explicit is_error == Some(false).
+        let pi_ok = vec![
+            tool_use("todo", "p1", r#"{}"#, false),
+            tool_result(
+                "todo",
+                "p1",
+                r#"{"result":{"details":{"tasks":[
+                    {"status":"completed"},
+                    {"status":"deleted"},
+                    {"status":"pending"}
+                ]}}}"#,
+                Some(false),
+                false,
+            ),
+        ];
+        assert_eq!(
+            todo_progress(&pi_ok),
+            Some(TodoProgress { done: 1, total: 2 })
+        );
+        let pi_unknown = vec![
+            tool_use("todo", "p2", r#"{}"#, false),
+            tool_result(
+                "todo",
+                "p2",
+                r#"{"result":{"details":{"tasks":[{"status":"completed"}]}}}"#,
+                None,
+                false,
+            ),
+        ];
+        assert_eq!(todo_progress(&pi_unknown), None);
+    }
+}

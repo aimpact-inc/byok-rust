@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn delivers_skills_for_pi_claude_and_codex_and_cleans_up() {
         let root = tempfile::tempdir().unwrap();
-        let base = root.path().canonicalize().unwrap();
+        let base = Directory::full_path(&root.path().canonicalize().unwrap()).unwrap();
         let mut launch = make_launch(&base);
         launch.skills.push(staged_skill(
             &launch.scratch,
