@@ -18,7 +18,7 @@ use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
@@ -107,11 +107,23 @@ impl TaskAdmission {
             })?
     }
 
-    fn tools(
+    fn check_toolsets(&self, ids: &[ToolsetId]) -> Result<(), Refusal> {
+        let Some(first) = ids.first() else {
+            return Ok(());
+        };
+        let toolsets = self
+            .toolsets
+            .as_ref()
+            .ok_or_else(|| not_here(first.as_str()))?;
+        toolsets.check(ids)
+    }
+
+    async fn tools(
         &self,
         ids: &[ToolsetId],
         task: &AttemptId,
         agent: &AgentRef,
+        cwd: &Path,
     ) -> Result<Option<TaskTools>, Refusal> {
         let Some(first) = ids.first() else {
             return Ok(None);
@@ -120,7 +132,7 @@ impl TaskAdmission {
             .toolsets
             .as_ref()
             .ok_or_else(|| not_here(first.as_str()))?;
-        toolsets.of_task(ids, task, agent).map(Some)
+        toolsets.of_task(ids, task, agent, cwd).await.map(Some)
     }
 
     /// Before the claim, so a task without its instruction is offered again, here or elsewhere.
@@ -196,8 +208,7 @@ impl Admission for TaskAdmission {
             memory: _,
             needs_memory,
         } = self.outbox.assignment(content).await?;
-        let tools = self.tools(&toolsets, &offer.attempt, &agent);
-        let tools = tools.map_err(Declined::Unable)?;
+        self.check_toolsets(&toolsets).map_err(Declined::Unable)?;
         let projected_skills = self
             .project_skills(&skills, place.scratch.clone())
             .await
@@ -210,7 +221,7 @@ impl Admission for TaskAdmission {
         launch.without_asking = !coordinator && *self.consent.borrow();
         launch.images = images.is_some();
         launch.skills = projected_skills;
-        if tools.is_some() || result.is_some() || message.is_some() || needs_memory {
+        if !toolsets.is_empty() || result.is_some() || message.is_some() || needs_memory {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.
             launch.mcp_servers.push(McpServer {
@@ -241,9 +252,15 @@ impl Admission for TaskAdmission {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
         };
-        let runtime = brief.bind(&offer.attempt, chosen.runtime, &chosen.launch);
+        let runtime = brief
+            .bind(&offer.attempt, chosen.runtime, &chosen.launch)
+            .await?;
+        let tools = self
+            .tools(&toolsets, &offer.attempt, &agent, &place.home)
+            .await
+            .map_err(Declined::Unable)?;
         Ok(Work {
-            runtime: runtime.await?,
+            runtime,
             prompt,
             host_approves: self.host_approves,
             time_limit,

@@ -2,9 +2,12 @@ use super::{Definition, Listed};
 use byok_kernel::Digest;
 use byok_runtime::OpenError;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
+
+const FULL_NAME_LIMIT: usize = 64;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +62,62 @@ impl Listed {
             unreachable!("texts and flags are always JSON")
         };
         Self::of(server.into(), tools)
+    }
+
+    /// Validates, canonically sorts, and digests tool objects discovered from an MCP server's
+    /// `tools/list` response so prompt-cache stability (I12) holds even when an upstream server
+    /// lists tools in an unstable order.
+    pub(crate) fn from_mcp_tools(server: &str, tools: Vec<Value>) -> Result<Self, OpenError> {
+        let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
+        if server.is_empty() || !server.bytes().all(is_plain) {
+            return Err(OpenError::Failed(format!(
+                "invalid MCP server name `{server}`"
+            )));
+        }
+        let mut named = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let Some(object) = tool.as_object() else {
+                return Err(OpenError::Failed(format!(
+                    "the tools of {server} contain a non-object entry"
+                )));
+            };
+            let Some(name) = object.get("name").and_then(Value::as_str) else {
+                return Err(OpenError::Failed(format!(
+                    "a tool of {server} has no string name"
+                )));
+            };
+            let full = format!("mcp__{server}__{name}");
+            if name.is_empty() || full.len() > FULL_NAME_LIMIT || !full.bytes().all(is_plain) {
+                return Err(OpenError::Failed(format!(
+                    "no model can call a tool with the name {full}"
+                )));
+            }
+            if !object.get("inputSchema").is_some_and(Value::is_object) {
+                return Err(OpenError::Failed(format!(
+                    "tool {full} has no object inputSchema"
+                )));
+            }
+            if let Some(annotations) = object.get("annotations")
+                && !(annotations.is_object() || annotations.is_null())
+            {
+                return Err(OpenError::Failed(format!(
+                    "tool {full} has invalid annotations"
+                )));
+            }
+            named.push((name.to_owned(), tool));
+        }
+        named.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for pair in named.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                let full = format!("mcp__{server}__{}", pair[0].0);
+                return Err(OpenError::Failed(format!("two tools have the name {full}")));
+            }
+        }
+        let sorted: Vec<Value> = named.into_iter().map(|(_, tool)| tool).collect();
+        let Ok(tools) = serde_json::to_string(&sorted) else {
+            unreachable!("serde_json::Value is always valid JSON")
+        };
+        Ok(Self::of(server.into(), tools))
     }
 
     fn of(server: String, tools: String) -> Self {
