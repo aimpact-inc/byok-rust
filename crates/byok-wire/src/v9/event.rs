@@ -258,6 +258,32 @@ pub fn received_todo_progress<'a>(
     }))
 }
 
+/// Reports whether `result` (paired with its matching `ToolUse`, if any) is a readable harness
+/// todo result that [`todo_progress`] will fold.
+///
+/// Both non-empty snapshots and readable empty clears return `true`; failed, spilled, or malformed
+/// results return `false` so overflow buffers never evict a valid snapshot for an unreadable one.
+pub fn is_readable_todo_result(result: &AgentEvent, matched_use: Option<&AgentEvent>) -> bool {
+    let AgentEvent::ToolResult {
+        tool,
+        output,
+        is_error,
+        spill,
+        ..
+    } = result
+    else {
+        return false;
+    };
+    read_todo_result(
+        tool.as_str(),
+        matched_use,
+        output.as_ref(),
+        *is_error,
+        spill.as_ref(),
+    )
+    .is_some()
+}
+
 fn read_todo_result(
     tool: &str,
     matched_use: Option<&AgentEvent>,
@@ -498,5 +524,21 @@ mod tests {
             ),
         ];
         assert_eq!(todo_progress(&pi_unknown), None);
+
+        assert!(is_readable_todo_result(&pi_ok[1], Some(&pi_ok[0])));
+        assert!(!is_readable_todo_result(
+            &pi_unknown[1],
+            Some(&pi_unknown[0])
+        ));
+        let pi_malformed = tool_result("todo", "p3", r#"{"result":"bad"}"#, Some(false), false);
+        assert!(!is_readable_todo_result(&pi_malformed, None));
+        let pi_clear = tool_result(
+            "todo",
+            "p4",
+            r#"{"result":{"details":{"tasks":[]}}}"#,
+            Some(false),
+            false,
+        );
+        assert!(is_readable_todo_result(&pi_clear, None));
     }
 }

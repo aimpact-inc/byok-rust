@@ -90,7 +90,9 @@ fn result(answer: Answer) -> Value {
     let mut content = vec![json!({"type": "text", "text": answer.text})];
     content.extend(answer.image.as_ref().map(Image::content));
     let mut value = json!({"content": content, "isError": answer.failed});
-    if let Some(details) = answer.details {
+    if !answer.failed
+        && let Some(details) = answer.details
+    {
         value["details"] = details;
     }
     value

@@ -5292,6 +5292,7 @@ byok-wire	byok_wire::v9::event::ToolValue	type_alias	ToolValue	pub type byok_wir
 byok-wire	byok_wire::v9::event::UnstoredReason	struct	UnstoredReason	pub struct byok_wire::v9::event::UnstoredReason(_)	all	-
 byok-wire	byok_wire::v9::event::UnstoredReason::as_str	method	as_str	pub fn byok_wire::v9::event::UnstoredReason::as_str(&self) -> &str	all	-
 byok-wire	byok_wire::v9::event::UnstoredReason::new	method	new	pub fn byok_wire::v9::event::UnstoredReason::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_wire::v9::PayloadError>	all	-
+byok-wire	byok_wire::v9::event::is_readable_todo_result	function	is_readable_todo_result	pub fn byok_wire::v9::event::is_readable_todo_result(&byok_wire::v9::event::AgentEvent, core::option::Option<&byok_wire::v9::event::AgentEvent>) -> bool	all	-
 byok-wire	byok_wire::v9::event::received_todo_progress	function	received_todo_progress	pub fn byok_wire::v9::event::received_todo_progress<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a byok_wire::v9::event::ReceivedEvent>) -> core::option::Option<byok_wire::v9::event::TodoProgress>	all	-
 byok-wire	byok_wire::v9::event::todo_progress	function	todo_progress	pub fn byok_wire::v9::event::todo_progress<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a byok_wire::v9::event::AgentEvent>) -> core::option::Option<byok_wire::v9::event::TodoProgress>	all	-
 byok-wire	byok_wire::v9::http	module	http	pub mod byok_wire::v9::http	all	-
