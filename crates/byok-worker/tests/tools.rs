@@ -271,8 +271,9 @@ async fn reads_run_side_by_side_and_next_to_a_change() {
     let readers: Vec<_> = definitions()
         .iter()
         .filter(|tool| tool.reads_only)
+        .map(|tool| tool.name.as_str())
         .collect();
-    assert!(readers.len() == 1 && readers[0].name == "read");
+    assert_eq!(readers, ["read", "web_fetch"]);
     let scene = Arc::new(scene());
     let contents = ["a", "b"].map(|letter| format!("{}\n", letter.repeat(400)).repeat(100));
     let write = |content: &str| json!({ "path": "d/note", "content": content });

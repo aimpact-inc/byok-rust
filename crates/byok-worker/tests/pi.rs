@@ -578,7 +578,10 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        assert_eq!(names, ["bash", "edit", ASK, LOOK, "read", "write"]);
+        assert_eq!(
+            names,
+            ["bash", "edit", ASK, LOOK, "read", "web_fetch", "write"]
+        );
     }
     let bodies = rig.bodies();
     go_on(&bodies);
@@ -1163,7 +1166,73 @@ mod with_a_fake {
         let tools = tools.next().unwrap();
         let names = tools["tools"].as_array().unwrap().iter();
         let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read", ASK, LOOK]);
+        assert_eq!(names, ["read", "web_fetch", ASK, LOOK]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn web_fetch_passes_the_gate_and_blocks_local_addresses() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hits_server, stop_server) = (hits.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), None);
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+
+        let local_args = json!({"url": format!("http://127.0.0.1:{port}/secret")});
+        session
+            .control
+            .prompt(format!("use web_fetch {local_args}").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "web_fetch");
+        answer
+            .send(Verdict::Deny {
+                reason: "nobody may fetch".into(),
+            })
+            .unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&events), "nobody may fetch");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let refused_loopback = allow(&mut session, &questions, "web_fetch", local_args).await;
+        assert!(refused_loopback.contains("Refused"), "{refused_loopback}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let refused_private = allow(
+            &mut session,
+            &questions,
+            "web_fetch",
+            json!({"url": "http://192.168.1.1/admin"}),
+        )
+        .await;
+        assert!(refused_private.contains("Refused"), "{refused_private}");
+
+        session.control.close().await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 
     /// Without the device, which would end everything too.
@@ -1329,8 +1398,11 @@ mod with_a_fake {
         let tools: Vec<Value> = serde_json::from_str(&words[0]).unwrap();
         let tools = tools.iter().map(|tool| (&tool["name"], &tool["parallel"]));
         let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
-        assert_eq!(names, ["read", "bash", "edit", "write", ASK, LOOK]);
-        assert_eq!(parallel, [true, false, false, false, false, true]);
+        assert_eq!(
+            names,
+            ["read", "bash", "edit", "write", "web_fetch", ASK, LOOK]
+        );
+        assert_eq!(parallel, [true, false, false, false, true, false, true]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
