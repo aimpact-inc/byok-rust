@@ -1,0 +1,894 @@
+//! Device-local skill library: reads, validates, pins, and projects local `agentskills.io` skill
+//! directories into an execution's scratch directory before claim.
+//!
+//! Pinning hashes every regular file in a skill directory and validates its `SKILL.md` frontmatter
+//! against a closed allowlist (`name`, `description`, optional `license`). Local `agentskills.io`
+//! fields that could influence runtime behavior (`compatibility`, `metadata`, `allowed-tools`) are
+//! stripped from the projected `SKILL.md`, and any unknown or executable field is rejected.
+//!
+//! Before claiming a task, [`Skills::project`] re-walks every pinned directory without following
+//! symlinks or hardlinks, verifies every file's size and SHA-256 against the pinned manifest, and
+//! fails closed with [`DeclineCode::ContextHashMismatch`] if anything changed on disk.
+
+use crate::runtimes::Refusal;
+use byok_platform::directory::{Directory, FileVersion, Kind, links};
+use byok_runtime::Skill;
+use byok_wire::v9::common::SkillId;
+use byok_wire::v9::lifecycle::DeclineCode;
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Capability advertised in `conn.hello` when this device accepts `requiredSkills` offers.
+pub const SKILL_SELECTION_CAPABILITY: &str = "skill-selection";
+
+const ENTRY_PATH: &str = "SKILL.md";
+const MAX_PATH_BYTES: usize = 200;
+const MAX_FILE_BYTES: usize = 262_144;
+const MAX_SKILL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SKILL_FILES: usize = 128;
+const MAX_SKILLS: usize = 256;
+const MAX_NAME_BYTES: usize = 64;
+const MAX_DESCRIPTION_BYTES: usize = 1024;
+
+const ALLOWED_FRONTMATTER_FIELDS: &[&str] = &["name", "description", "license"];
+const REMOVED_LOCAL_FIELDS: &[&str] = &["compatibility", "metadata", "allowed-tools"];
+
+/// Summary of one pinned local skill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedSkill {
+    pub id: SkillId,
+    pub name: String,
+    pub description: String,
+    pub digest: String,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SkillError {
+    #[error("skill `{0}` path must be an absolute non-symlink directory")]
+    InvalidPath(String),
+    #[error("skill `{0}` contains a symbolic link or reparse point: {1}")]
+    Symlink(String, String),
+    #[error("skill `{0}` contains a hard-linked file: {1}")]
+    Hardlink(String, String),
+    #[error("skill `{0}` contains an unsupported non-regular entry: {1}")]
+    UnsupportedFileType(String, String),
+    #[error("skill `{0}` contains an unsafe relative path: {1}")]
+    UnsafePath(String, String),
+    #[error("skill `{0}` is missing required {ENTRY_PATH}")]
+    MissingEntry(String),
+    #[error("skill `{0}` has invalid {ENTRY_PATH} frontmatter: {1}")]
+    Frontmatter(String, String),
+    #[error("skill `{0}` exceeds the limit of {MAX_SKILL_FILES} files")]
+    TooManyFiles(String),
+    #[error("skill `{0}` file `{1}` exceeds the limit of {MAX_FILE_BYTES} bytes")]
+    FileTooLarge(String, String),
+    #[error("skill `{0}` exceeds the limit of {MAX_SKILL_BYTES} bytes")]
+    SkillTooLarge(String),
+    #[error("skill library exceeds the limit of {MAX_SKILLS} skills")]
+    TooManySkills,
+    #[error("invalid skill id `{0}`")]
+    InvalidId(String),
+    #[error("skill `{0}` changed while reading `{1}`")]
+    Changed(String, String),
+    #[error("skill `{0}` I/O error: {1}")]
+    Io(String, io::Error),
+}
+
+#[derive(Clone, Debug)]
+struct PinnedFile {
+    path: String,
+    sha256: [u8; 32],
+    bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PinnedRecord {
+    id: SkillId,
+    name: String,
+    description: String,
+    root: PathBuf,
+    files: Vec<PinnedFile>,
+    digest: String,
+    total_bytes: u64,
+}
+
+impl PinnedRecord {
+    fn summary(&self) -> PinnedSkill {
+        PinnedSkill {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            digest: self.digest.clone(),
+            files: self.files.len(),
+            bytes: self.total_bytes,
+        }
+    }
+}
+
+/// Thread-safe library of pinned local skills for one device.
+#[derive(Clone, Debug, Default)]
+pub struct Skills(Arc<Mutex<BTreeMap<String, PinnedRecord>>>);
+
+impl Skills {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Scans immediate subdirectories of `root`, pinning each subdirectory name as a [`SkillId`].
+    /// Any symlink, invalid id, or invalid skill causes the scan to fail closed.
+    pub fn from_root(root: &Path) -> Result<Self, SkillError> {
+        let root_label = root.display().to_string();
+        if !root.is_absolute() {
+            return Err(SkillError::InvalidPath(root_label));
+        }
+        let meta = fs::symlink_metadata(root).map_err(|e| SkillError::Io(root_label.clone(), e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SkillError::InvalidPath(root_label));
+        }
+        let canonical =
+            fs::canonicalize(root).map_err(|e| SkillError::Io(root_label.clone(), e))?;
+        let full_root =
+            Directory::full_path(&canonical).map_err(|e| SkillError::Io(root_label.clone(), e))?;
+        let dir = Directory::open(&full_root).map_err(|e| SkillError::Io(root_label.clone(), e))?;
+
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&full_root).map_err(|e| SkillError::Io(root_label.clone(), e))? {
+            let entry = entry.map_err(|e| SkillError::Io(root_label.clone(), e))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| SkillError::InvalidId("<non-utf8>".into()))?;
+            names.push(name);
+        }
+        names.sort();
+
+        let skills = Self::new();
+        for name in names {
+            match dir
+                .kind(Path::new(&name))
+                .map_err(|e| SkillError::Io(name.clone(), e))?
+            {
+                Kind::Link => return Err(SkillError::Symlink(name.clone(), name)),
+                Kind::Directory => {
+                    let id =
+                        SkillId::new(&name).map_err(|_| SkillError::InvalidId(name.clone()))?;
+                    skills.pin(id, &full_root.join(&name))?;
+                }
+                Kind::File | Kind::Other => {
+                    return Err(SkillError::UnsupportedFileType(name.clone(), name));
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    /// Validates, hashes, and pins a single local skill directory under `id`. Replaces an existing
+    /// pin with the same `id`.
+    pub fn pin(&self, id: SkillId, path: &Path) -> Result<PinnedSkill, SkillError> {
+        let record = pin_directory(id.clone(), path)?;
+        let summary = record.summary();
+        let key = id.as_str().to_owned();
+        let mut guard = self.lock();
+        if !guard.contains_key(&key) && guard.len() >= MAX_SKILLS {
+            return Err(SkillError::TooManySkills);
+        }
+        guard.insert(key, record);
+        Ok(summary)
+    }
+
+    /// Removes a pinned skill by `id`. Returns `true` if one was present.
+    pub fn remove(&self, id: &SkillId) -> bool {
+        self.lock().remove(id.as_str()).is_some()
+    }
+
+    pub fn contains(&self, id: &SkillId) -> bool {
+        self.lock().contains_key(id.as_str())
+    }
+
+    pub fn list(&self) -> Vec<PinnedSkill> {
+        self.lock().values().map(PinnedRecord::summary).collect()
+    }
+
+    /// Verifies every requested skill byte-for-byte against its pinned manifest and projects
+    /// sanitized copies into `scratch/skills/`. Runs before claim so missing or modified skills
+    /// decline with a fixed wire code.
+    pub(crate) fn project(&self, ids: &[SkillId], scratch: &Path) -> Result<Vec<Skill>, Refusal> {
+        let unique: BTreeSet<&str> = ids.iter().map(SkillId::as_str).collect();
+        let records = {
+            let guard = self.lock();
+            let mut records = Vec::with_capacity(unique.len());
+            for id in unique {
+                let record = guard.get(id).ok_or_else(|| skill_missing(id))?.clone();
+                records.push(record);
+            }
+            records
+        };
+
+        let scratch_full = Directory::full_path(scratch).map_err(|error| {
+            integrity_refusal(
+                "scratch",
+                format!("execution scratch path is unsafe: {error}"),
+            )
+        })?;
+        let scratch_dir = Directory::open(&scratch_full).map_err(|error| {
+            integrity_refusal(
+                "scratch",
+                format!("execution scratch path is unsafe: {error}"),
+            )
+        })?;
+        let skills_root = scratch_dir
+            .create_dir_all(Path::new("skills"))
+            .map_err(|error| {
+                integrity_refusal(
+                    "scratch",
+                    format!("cannot create skills staging dir: {error}"),
+                )
+            })?;
+        let skills_root_path = scratch_full.join("skills");
+
+        let mut projected = Vec::with_capacity(records.len());
+        for (index, record) in records.iter().enumerate() {
+            let dir = project_one(record, index, &skills_root, &skills_root_path)?;
+            projected.push(Skill {
+                id: record.id.as_str().to_owned(),
+                name: record.name.clone(),
+                dir,
+            });
+        }
+        Ok(projected)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, PinnedRecord>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn skill_missing(id: &str) -> Refusal {
+    Refusal {
+        reason: format!("the required skill `{id}` is not configured on this device"),
+        code: Some(DeclineCode::OfferCapabilityMissing),
+        cause: None,
+        retryable: false,
+    }
+}
+
+fn integrity_refusal(id: &str, why: impl std::fmt::Display) -> Refusal {
+    Refusal {
+        reason: format!("the pinned skill `{id}` failed integrity verification: {why}"),
+        code: Some(DeclineCode::ContextHashMismatch),
+        cause: None,
+        retryable: false,
+    }
+}
+
+fn pin_directory(id: SkillId, path: &Path) -> Result<PinnedRecord, SkillError> {
+    let label = id.as_str().to_owned();
+    if !path.is_absolute() {
+        return Err(SkillError::InvalidPath(label));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| SkillError::Io(label.clone(), e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SkillError::InvalidPath(label));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| SkillError::Io(label.clone(), e))?;
+    let full_root =
+        Directory::full_path(&canonical).map_err(|e| SkillError::Io(label.clone(), e))?;
+    let root_dir = Directory::open(&full_root).map_err(|e| SkillError::Io(label.clone(), e))?;
+
+    let mut files = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut entry = None::<LocalSkillEntry>;
+    walk_and_pin(
+        &label,
+        &root_dir,
+        &full_root,
+        "",
+        &mut files,
+        &mut total_bytes,
+        &mut entry,
+    )?;
+
+    let Some(entry) = entry else {
+        return Err(SkillError::MissingEntry(label));
+    };
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let digest = compute_digest(&label, &entry.name, &entry.description, &files);
+
+    Ok(PinnedRecord {
+        id,
+        name: entry.name,
+        description: entry.description,
+        root: full_root,
+        files,
+        digest,
+        total_bytes: total_bytes as u64,
+    })
+}
+
+fn walk_and_pin(
+    label: &str,
+    dir: &Directory,
+    dir_path: &Path,
+    rel_prefix: &str,
+    files: &mut Vec<PinnedFile>,
+    total_bytes: &mut usize,
+    entry: &mut Option<LocalSkillEntry>,
+) -> Result<(), SkillError> {
+    let mut names = Vec::new();
+    for item in fs::read_dir(dir_path).map_err(|e| SkillError::Io(label.to_owned(), e))? {
+        let item = item.map_err(|e| SkillError::Io(label.to_owned(), e))?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| SkillError::UnsafePath(label.to_owned(), "<non-utf8>".into()))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if !is_safe_relative_path(&rel) {
+            return Err(SkillError::UnsafePath(label.to_owned(), rel));
+        }
+        match dir
+            .kind(Path::new(&name))
+            .map_err(|e| SkillError::Io(label.to_owned(), e))?
+        {
+            Kind::Link => return Err(SkillError::Symlink(label.to_owned(), rel)),
+            Kind::Directory => {
+                let child = dir
+                    .open_dir(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                walk_and_pin(
+                    label,
+                    &child,
+                    &dir_path.join(&name),
+                    &rel,
+                    files,
+                    total_bytes,
+                    entry,
+                )?;
+            }
+            Kind::File => {
+                if files.len() >= MAX_SKILL_FILES {
+                    return Err(SkillError::TooManyFiles(label.to_owned()));
+                }
+                let file = dir
+                    .open_file(Path::new(&name))
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                let bytes = read_verified_file(label, &rel, file)?;
+                *total_bytes = total_bytes.saturating_add(bytes.len());
+                if *total_bytes > MAX_SKILL_BYTES {
+                    return Err(SkillError::SkillTooLarge(label.to_owned()));
+                }
+                if rel == ENTRY_PATH {
+                    let text = std::str::from_utf8(&bytes).map_err(|_| {
+                        SkillError::Frontmatter(label.to_owned(), "SKILL.md is not UTF-8".into())
+                    })?;
+                    *entry = Some(parse_local_skill_entry(label, text)?);
+                }
+                let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                files.push(PinnedFile {
+                    path: rel,
+                    sha256,
+                    bytes: bytes.len() as u64,
+                });
+            }
+            Kind::Other => return Err(SkillError::UnsupportedFileType(label.to_owned(), rel)),
+        }
+    }
+    Ok(())
+}
+
+fn read_verified_file(label: &str, rel: &str, mut file: File) -> Result<Vec<u8>, SkillError> {
+    if links(&file).map_err(|e| SkillError::Io(label.to_owned(), e))? != 1 {
+        return Err(SkillError::Hardlink(label.to_owned(), rel.to_owned()));
+    }
+    let before = FileVersion::of(&file).map_err(|e| SkillError::Io(label.to_owned(), e))?;
+    let mut bytes = Vec::new();
+    io::Read::by_ref(&mut file)
+        .take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(SkillError::FileTooLarge(label.to_owned(), rel.to_owned()));
+    }
+    let after = FileVersion::of(&file).map_err(|e| SkillError::Io(label.to_owned(), e))?;
+    if before != after {
+        return Err(SkillError::Changed(label.to_owned(), rel.to_owned()));
+    }
+    Ok(bytes)
+}
+
+fn project_one(
+    pinned: &PinnedRecord,
+    index: usize,
+    skills_root: &Directory,
+    skills_root_path: &Path,
+) -> Result<PathBuf, Refusal> {
+    let label = pinned.id.as_str();
+    let fail = |why: String| integrity_refusal(label, why);
+
+    // Re-open the pinned canonical root without following symlinks anywhere in its path.
+    let root_dir = Directory::open(&pinned.root).map_err(|error| fail(error.to_string()))?;
+
+    let mut observed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let expected_paths: BTreeSet<&str> = pinned.files.iter().map(|f| f.path.as_str()).collect();
+    walk_and_verify(
+        label,
+        &root_dir,
+        &pinned.root,
+        "",
+        &expected_paths,
+        &mut observed,
+    )?;
+
+    if observed.len() != pinned.files.len() {
+        return Err(fail("one or more pinned files are missing".into()));
+    }
+
+    let mut sanitized_entry = None::<String>;
+    for file in &pinned.files {
+        let Some(bytes) = observed.get(&file.path) else {
+            return Err(fail(format!("pinned file `{}` is missing", file.path)));
+        };
+        if bytes.len() as u64 != file.bytes {
+            return Err(fail(format!("pinned file `{}` changed size", file.path)));
+        }
+        let actual: [u8; 32] = Sha256::digest(bytes).into();
+        if actual != file.sha256 {
+            return Err(fail(format!("pinned file `{}` changed content", file.path)));
+        }
+        if file.path == ENTRY_PATH {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| fail("SKILL.md is not valid UTF-8".into()))?;
+            let parsed = parse_local_skill_entry(label, text).map_err(|e| fail(e.to_string()))?;
+            if parsed.name != pinned.name || parsed.description != pinned.description {
+                return Err(fail("SKILL.md metadata no longer matches pin".into()));
+            }
+            sanitized_entry = Some(parsed.entry_text);
+        }
+    }
+    let Some(sanitized_entry) = sanitized_entry else {
+        return Err(fail("SKILL.md is missing".into()));
+    };
+
+    let dir_name = format!("{index}-{label}");
+    let target_dir = skills_root
+        .create_dir_all(Path::new(&dir_name))
+        .map_err(|error| fail(format!("cannot create staging directory: {error}")))?;
+    for file in &pinned.files {
+        let rel = Path::new(&file.path);
+        if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            target_dir
+                .create_dir_all(parent)
+                .map_err(|error| fail(format!("cannot create staging subdir: {error}")))?;
+        }
+        let mut out = target_dir.create_new_file(rel).map_err(|error| {
+            fail(format!(
+                "cannot create staged file `{}`: {error}",
+                file.path
+            ))
+        })?;
+        let data = if file.path == ENTRY_PATH {
+            sanitized_entry.as_bytes()
+        } else {
+            observed
+                .get(&file.path)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        out.write_all(data)
+            .map_err(|error| fail(format!("cannot write staged file `{}`: {error}", file.path)))?;
+    }
+
+    let target_path = skills_root_path.join(dir_name);
+    Directory::full_path(&target_path).map_err(|error| fail(error.to_string()))
+}
+
+fn walk_and_verify(
+    label: &str,
+    dir: &Directory,
+    dir_path: &Path,
+    rel_prefix: &str,
+    expected_paths: &BTreeSet<&str>,
+    observed: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), Refusal> {
+    let fail = |why: String| integrity_refusal(label, why);
+    let mut names = Vec::new();
+    for item in fs::read_dir(dir_path).map_err(|e| fail(e.to_string()))? {
+        let item = item.map_err(|e| fail(e.to_string()))?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| fail("contains non-UTF-8 entry".into()))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if !is_safe_relative_path(&rel) {
+            return Err(fail(format!("contains unsafe path `{rel}`")));
+        }
+        match dir
+            .kind(Path::new(&name))
+            .map_err(|e| fail(e.to_string()))?
+        {
+            Kind::Link => return Err(fail(format!("contains symbolic link `{rel}`"))),
+            Kind::Directory => {
+                let child = dir
+                    .open_dir(Path::new(&name))
+                    .map_err(|e| fail(e.to_string()))?;
+                walk_and_verify(
+                    label,
+                    &child,
+                    &dir_path.join(&name),
+                    &rel,
+                    expected_paths,
+                    observed,
+                )?;
+            }
+            Kind::File => {
+                if !expected_paths.contains(rel.as_str()) {
+                    return Err(fail(format!("contains unexpected unpinned file `{rel}`")));
+                }
+                let file = dir
+                    .open_file(Path::new(&name))
+                    .map_err(|e| fail(e.to_string()))?;
+                let bytes = read_verified_file(label, &rel, file)
+                    .map_err(|error| fail(error.to_string()))?;
+                observed.insert(rel, bytes);
+            }
+            Kind::Other => return Err(fail(format!("contains non-regular entry `{rel}`"))),
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return false;
+    }
+    for segment in path.split('/') {
+        let bytes = segment.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if !(first.is_ascii_alphanumeric() || first == b'_') {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct LocalSkillEntry {
+    name: String,
+    description: String,
+    entry_text: String,
+}
+
+fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, SkillError> {
+    let reject = |msg: &str| SkillError::Frontmatter(label.to_owned(), msg.to_owned());
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.first().map(|line| line.trim_end()) != Some("---") {
+        return Err(reject("must open with a `---` frontmatter delimiter"));
+    }
+    let Some(closing) = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, line)| (line.trim_end() == "---").then_some(idx))
+    else {
+        return Err(reject("frontmatter block is not closed by `---`"));
+    };
+
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut removed: BTreeSet<String> = BTreeSet::new();
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut removing = false;
+
+    for &line in &lines[1..closing] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if removing && (line.starts_with(' ') || line.starts_with('\t')) {
+            continue;
+        }
+        let Some((key, value)) = parse_frontmatter_line(line) else {
+            return Err(reject("frontmatter line is not a `key: value` pair"));
+        };
+        if REMOVED_LOCAL_FIELDS.contains(&key) {
+            if !removed.insert(key.to_owned()) {
+                return Err(SkillError::Frontmatter(
+                    label.to_owned(),
+                    format!("frontmatter key `{key}` is declared twice"),
+                ));
+            }
+            removing = true;
+            continue;
+        }
+        removing = false;
+        if !ALLOWED_FRONTMATTER_FIELDS.contains(&key) {
+            return Err(SkillError::Frontmatter(
+                label.to_owned(),
+                format!(
+                    "frontmatter key `{key}` is not permitted (allowed: name, description, license)"
+                ),
+            ));
+        }
+        let Some(unquoted) = unquote_scalar(value) else {
+            return Err(SkillError::Frontmatter(
+                label.to_owned(),
+                format!("frontmatter key `{key}` has an invalid quoted scalar"),
+            ));
+        };
+        if fields.insert(key.to_owned(), unquoted).is_some() {
+            return Err(SkillError::Frontmatter(
+                label.to_owned(),
+                format!("frontmatter key `{key}` is declared twice"),
+            ));
+        }
+        kept_lines.push(line);
+    }
+
+    let name = fields
+        .remove("name")
+        .filter(|value| !value.is_empty() && value.len() <= MAX_NAME_BYTES)
+        .ok_or_else(|| reject("missing or invalid `name` field"))?;
+    let description = fields
+        .remove("description")
+        .filter(|value| !value.is_empty() && value.len() <= MAX_DESCRIPTION_BYTES)
+        .ok_or_else(|| reject("missing or invalid `description` field"))?;
+
+    let entry_text = if removed.is_empty() {
+        text.to_owned()
+    } else {
+        let mut rebuilt = String::with_capacity(text.len());
+        rebuilt.push_str("---\n");
+        for line in kept_lines {
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str("---");
+        for line in &lines[closing + 1..] {
+            rebuilt.push('\n');
+            rebuilt.push_str(line);
+        }
+        rebuilt
+    };
+
+    Ok(LocalSkillEntry {
+        name,
+        description,
+        entry_text,
+    })
+}
+
+fn parse_frontmatter_line(line: &str) -> Option<(&str, &str)> {
+    let colon = line.find(':')?;
+    let key = &line[..colon];
+    let key_bytes = key.as_bytes();
+    let &first = key_bytes.first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !key_bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let rest = &line[colon + 1..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some((key, rest.trim_start_matches([' ', '\t'])))
+}
+
+fn unquote_scalar(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let without_escaped = inner.replace("''", "");
+            if without_escaped.contains('\'') {
+                return None;
+            }
+            return Some(inner.replace("''", "'"));
+        }
+        if bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    return None;
+                }
+                if ch != '\\' {
+                    out.push(ch);
+                    continue;
+                }
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    _ => return None,
+                }
+            }
+            return Some(out);
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn compute_digest(id: &str, name: &str, description: &str, files: &[PinnedFile]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"byok-local-skill-v1\n");
+    hasher.update(id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(name.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(description.len().to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(description.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(files.len().to_string().as_bytes());
+    hasher.update(b"\n");
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(hex(&file.sha256).as_bytes());
+        hasher.update(b"\n");
+        hasher.update(file.bytes.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("sha256:{}", hex(&hasher.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn write_skill(dir: &Path, content: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    #[test]
+    fn pins_sanitizes_and_projects_local_skills_and_detects_tampering() {
+        let root = tempfile::tempdir().unwrap();
+        let library_root = root.path().canonicalize().unwrap().join("library");
+        let review_dir = library_root.join("review");
+        write_skill(
+            &review_dir,
+            "---\nname: Code Review\ndescription: Review diffs\nallowed-tools: Bash\nmetadata:\n  author: local\n---\nCheck invariants first.\n",
+        );
+        fs::create_dir_all(review_dir.join("notes")).unwrap();
+        fs::write(review_dir.join("notes/checklist.txt"), "1. invariants\n").unwrap();
+
+        let skills = Skills::from_root(&library_root).unwrap();
+        let review_id = SkillId::new("review").unwrap();
+        assert!(skills.contains(&review_id));
+        assert_eq!(skills.list().len(), 1);
+
+        let scratch_a = tempfile::tempdir().unwrap();
+        let scratch_a_path = scratch_a.path().canonicalize().unwrap();
+        let projected = skills
+            .project(std::slice::from_ref(&review_id), &scratch_a_path)
+            .unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].id, "review");
+        assert_eq!(projected[0].name, "Code Review");
+        let staged_md = fs::read_to_string(projected[0].dir.join("SKILL.md")).unwrap();
+        assert!(!staged_md.contains("allowed-tools"), "{staged_md}");
+        assert!(!staged_md.contains("author: local"), "{staged_md}");
+        assert!(staged_md.contains("Check invariants first."), "{staged_md}");
+        assert_eq!(
+            fs::read_to_string(projected[0].dir.join("notes/checklist.txt")).unwrap(),
+            "1. invariants\n"
+        );
+
+        // Missing skill fails closed with OfferCapabilityMissing.
+        let missing = SkillId::new("absent").unwrap();
+        let refused = skills.project(&[missing], &scratch_a_path).unwrap_err();
+        assert_eq!(refused.code, Some(DeclineCode::OfferCapabilityMissing));
+        assert!(!refused.retryable);
+
+        // Modifying a pinned file after pinning fails closed with ContextHashMismatch.
+        fs::write(review_dir.join("notes/checklist.txt"), "1. tampered\n").unwrap();
+        let scratch_b = tempfile::tempdir().unwrap();
+        let refused = skills
+            .project(
+                std::slice::from_ref(&review_id),
+                &scratch_b.path().canonicalize().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, Some(DeclineCode::ContextHashMismatch));
+        assert!(!refused.retryable);
+
+        // Restoring original bytes and adding an unpinned file also fails closed.
+        fs::write(review_dir.join("notes/checklist.txt"), "1. invariants\n").unwrap();
+        fs::write(review_dir.join("extra.txt"), "sneaky").unwrap();
+        let scratch_c = tempfile::tempdir().unwrap();
+        let refused = skills
+            .project(&[review_id], &scratch_c.path().canonicalize().unwrap())
+            .unwrap_err();
+        assert_eq!(refused.code, Some(DeclineCode::ContextHashMismatch));
+        assert!(!refused.retryable);
+    }
+
+    #[test]
+    fn rejects_forbidden_frontmatter_hardlinks_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let skills = Skills::new();
+
+        // Forbidden frontmatter key (`hooks`, `exec`, `env`).
+        let bad_fm = base.join("bad-fm");
+        write_skill(
+            &bad_fm,
+            "---\nname: Bad\ndescription: Has hooks\nhooks: run.sh\n---\nbody\n",
+        );
+        assert!(matches!(
+            skills.pin(SkillId::new("bad-fm").unwrap(), &bad_fm),
+            Err(SkillError::Frontmatter(_, _))
+        ));
+
+        // Hardlink inside skill directory is refused.
+        let hard = base.join("hard");
+        write_skill(
+            &hard,
+            "---\nname: Hard\ndescription: Hardlinked\n---\nbody\n",
+        );
+        let outside = base.join("outside.txt");
+        fs::write(&outside, "outside").unwrap();
+        fs::hard_link(&outside, hard.join("linked.txt")).unwrap();
+        assert!(matches!(
+            skills.pin(SkillId::new("hard").unwrap(), &hard),
+            Err(SkillError::Hardlink(_, _))
+        ));
+
+        // Symlink inside skill directory is refused.
+        #[cfg(unix)]
+        {
+            let sym = base.join("sym");
+            write_skill(&sym, "---\nname: Sym\ndescription: Symlinked\n---\nbody\n");
+            std::os::unix::fs::symlink(&outside, sym.join("link.txt")).unwrap();
+            assert!(matches!(
+                skills.pin(SkillId::new("sym").unwrap(), &sym),
+                Err(SkillError::Symlink(_, _))
+            ));
+        }
+    }
+}

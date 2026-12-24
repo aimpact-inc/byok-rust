@@ -74,6 +74,7 @@ impl Place {
             file_scope: None,
             read_only: false,
             images: false,
+            skills: Vec::new(),
         }
     }
 }

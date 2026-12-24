@@ -11,6 +11,7 @@ mod cli;
 mod gate;
 mod pi;
 mod redact;
+mod skills;
 pub mod tools;
 
 use byok_platform::process_tree::ProcessTrees;
@@ -290,6 +291,7 @@ async fn session(
             file_scope: launch.file_scope,
             read_only: launch.read_only,
             images: launch.images,
+            skills: launch.skills,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;

@@ -1257,6 +1257,7 @@ async fn device_that_stops(
         steer: true,
         images: true,
         mcp_servers: true,
+        skills: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
     let agent = Candidate {

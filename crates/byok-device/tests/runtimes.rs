@@ -111,6 +111,7 @@ fn built_in() -> Candidate {
         provider: true,
         provider_key: true,
         images: true,
+        skills: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     };
     let lacks = None;
@@ -190,6 +191,7 @@ fn launch() -> Launch {
         file_scope: None,
         read_only: false,
         images: false,
+        skills: Vec::new(),
     }
 }
 

@@ -4,20 +4,23 @@ use crate::blobs::{BlobError, Download};
 use crate::executions::{Declined, Refusal, Work};
 use crate::images::Images;
 use crate::runtimes::Runtimes;
+use crate::skills::{Skills, skill_missing};
 use crate::tasks::{Assignment, TaskOutbox};
 use crate::toolsets::{TaskTools, Toolsets, not_here};
 use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
 use byok_kernel::device::Offer;
-use byok_runtime::{FileRoot, McpServer, pipe};
-use byok_wire::v9::common::{AgentRef, BlobRef, ToolsetId};
+use byok_runtime::{FileRoot, McpServer, Skill, pipe};
+use byok_wire::v9::common::{AgentRef, BlobRef, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::Instruction;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::task::spawn_blocking;
 
 /// A worker takes no longer prompt.
 const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
@@ -30,6 +33,7 @@ pub struct TaskAdmission {
     blobs: Arc<dyn Download>,
     outbox: Arc<TaskOutbox>,
     toolsets: Option<Toolsets>,
+    skills: Option<Skills>,
 }
 
 impl TaskAdmission {
@@ -50,6 +54,7 @@ impl TaskAdmission {
             blobs,
             outbox,
             toolsets: None,
+            skills: None,
         }
     }
 
@@ -58,6 +63,36 @@ impl TaskAdmission {
     pub fn with_toolsets(mut self, toolsets: Toolsets) -> Self {
         self.toolsets = Some(toolsets);
         self
+    }
+
+    /// Resolves `requiredSkills` offers against the device's local skill library and projects
+    /// verified copies into each execution's scratch directory before claim. Say it to the Host
+    /// too, with [`Introduction::with_skills`](crate::connection::Introduction::with_skills).
+    pub fn with_skills(mut self, skills: Skills) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    async fn project_skills(
+        &self,
+        ids: &[SkillId],
+        scratch: PathBuf,
+    ) -> Result<Vec<Skill>, Refusal> {
+        let Some(first) = ids.first() else {
+            return Ok(Vec::new());
+        };
+        let Some(library) = self.skills.clone() else {
+            return Err(skill_missing(first.as_str()));
+        };
+        let ids = ids.to_vec();
+        spawn_blocking(move || library.project(&ids, &scratch))
+            .await
+            .map_err(|error| Refusal {
+                reason: format!("skill projection task failed: {error}"),
+                code: Some(DeclineCode::ContextHashMismatch),
+                cause: None,
+                retryable: false,
+            })?
     }
 
     fn tools(
@@ -144,18 +179,24 @@ impl Admission for TaskAdmission {
             images,
             result,
             toolsets,
+            skills,
             message,
             memory: _,
             needs_memory,
         } = self.outbox.assignment(content).await?;
         let tools = self.tools(&toolsets, &offer.attempt, &agent);
         let tools = tools.map_err(Declined::Unable)?;
+        let projected_skills = self
+            .project_skills(&skills, place.scratch.clone())
+            .await
+            .map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         let mut brief = self.outbox.profiles().brief(&agent).await?;
         launch.instructions = brief.instructions.take();
         launch.resume.clone_from(&resume);
         launch.read_only = coordinator;
         launch.images = images.is_some();
+        launch.skills = projected_skills;
         if tools.is_some() || result.is_some() || message.is_some() || needs_memory {
             // Stands for the servers that the execution opens after the claim, so that an agent that
             // takes none is refused here.

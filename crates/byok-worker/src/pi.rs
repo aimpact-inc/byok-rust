@@ -111,6 +111,7 @@ fn descriptor() -> Descriptor {
         provider: true,
         subscription: false,
         images: true,
+        skills: true,
     }
 }
 
@@ -148,12 +149,14 @@ fn pinned(
     directory: &Path,
     provider: &Provider,
     tools: Value,
+    skills: &[Value],
 ) -> Result<Value, OpenError> {
     let file = directory.join("began.json");
     let now = json!({
         "service": service::identity(provider, launch.images),
         "tools": tools,
         "instructions": launch.instructions,
+        "skills": skills,
     });
     if launch.resume.is_none() {
         fs::write(file, now.to_string()).map_err(failed)?;
@@ -171,6 +174,10 @@ fn pinned(
     if first["instructions"] != now["instructions"] {
         let reason = "it began with other instructions";
         return Err(OpenError::NotResumable(reason.into()));
+    }
+    let first_skills = first.get("skills").cloned().unwrap_or_else(|| json!([]));
+    if first_skills != now["skills"] {
+        return Err(OpenError::NotResumable("it began with other skills".into()));
     }
     if first["tools"] != tools {
         let names = |tools: &Value| -> Vec<String> {
@@ -477,6 +484,7 @@ fn root(
     id: &str,
     directory: &Path,
     mut config: Value,
+    skills: &[Value],
 ) -> Result<Root, OpenError> {
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
@@ -484,6 +492,9 @@ fn root(
     config["sessionId"] = id.into();
     if let Some(instructions) = &launch.instructions {
         config["systemPrompt"] = instructions.as_str().into();
+    }
+    if !skills.is_empty() {
+        config["skills"] = Value::Array(skills.to_vec());
     }
     let file = launch.scratch.join("pi.json");
     fs::write(&file, config.to_string()).map_err(failed)?;
@@ -526,6 +537,7 @@ impl Runtime for Pi {
         let pin = self.pin;
         let found = spawn_blocking(move || {
             let (executable, release) = program(&launch, pin)?;
+            crate::skills::validate(&launch)?;
             // Before anybody claims the task.
             if launch.resume.is_some() {
                 directory(&launch)?;
@@ -556,8 +568,9 @@ impl Runtime for Pi {
                 host,
             };
             let (session, directory) = directory(&start)?;
-            let definitions = pinned(&start, &directory, &provider, tools.definitions())?;
-            let root = root(&start, executable, &session.0, &directory, config)?;
+            let skills = crate::skills::for_pi(&start)?;
+            let definitions = pinned(&start, &directory, &provider, tools.definitions(), &skills)?;
+            let root = root(&start, executable, &session.0, &directory, config, &skills)?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
                     unavailable(UnavailableCause::NotExecutable, &error.to_string())

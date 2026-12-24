@@ -55,6 +55,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
+**本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 runtime 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
+
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
 ## 一次任务
