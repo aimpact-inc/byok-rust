@@ -266,7 +266,13 @@ jobs:
             echo "archive SHA-256 mismatch: expected $archive_sha, got $actual_archive" >&2
             exit 1
           fi
-          unzip -q -o "$dir/$archive" "$binary" -d "$dir"
+          if [ "$RUNNER_OS" = Windows ]; then
+            ARCHIVE_WIN=$(cygpath --windows "$dir/$archive") \
+            DIR_WIN=$(cygpath --windows "$dir") \
+              pwsh -NoProfile -Command 'Expand-Archive -Force -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DIR_WIN'
+          else
+            unzip -q -o "$dir/$archive" "$binary" -d "$dir"
+          fi
           actual_exe=$(sha256sum --binary < "$dir/$binary" | awk '{print $1}' | tr -d '\r')
           if [ "$actual_exe" != "$exe_sha" ]; then
             echo "executable SHA-256 mismatch: expected $exe_sha, got $actual_exe" >&2
