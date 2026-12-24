@@ -31,7 +31,7 @@ use byok_runtime::{
 };
 use byok_store::{Entry, Journal, StoreError};
 use byok_wire::v9::ResultContract;
-use byok_wire::v9::common::InputImages;
+use byok_wire::v9::common::{InputImages, Uuid};
 use byok_wire::v9::http::EventsPollQuery;
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::terminal::{MemoryChange, ResultDocument};
@@ -291,6 +291,8 @@ pub enum Outgoing {
     RefuseSteer {
         /// [`Steer::message`].
         message: String,
+        /// [`Steer::sealed`].
+        sealed: Option<Uuid>,
         cause: NotSteered,
     },
 }
@@ -300,7 +302,8 @@ pub enum Outgoing {
 pub struct Steer {
     /// The id of the message that brought it.
     pub message: String,
-    pub sealed: bool,
+    /// The id of a steer that came sealed.
+    pub sealed: Option<Uuid>,
     pub text: String,
     pub images: Option<InputImages>,
 }
@@ -417,7 +420,7 @@ impl Executions {
     ///
     /// Queued by its first poll, see [`Executions`].
     pub async fn steer(&self, attempt: &AttemptId, steer: Steer) -> Result<(), Unacknowledged> {
-        let sealed = steer.sealed;
+        let sealed = steer.sealed.is_some();
         let given = Given {
             steer: Some(steer),
             ..Input::Steer { sealed }.into()
@@ -709,8 +712,12 @@ impl At {
         });
     }
 
-    fn refuse_steer(&self, message: String, cause: NotSteered) {
-        let refusal = Outgoing::RefuseSteer { message, cause };
+    fn refuse_steer(&self, message: String, sealed: Option<Uuid>, cause: NotSteered) {
+        let refusal = Outgoing::RefuseSteer {
+            message,
+            sealed,
+            cause,
+        };
         self.shared.outbox.send(&self.attempt, refusal);
     }
 
@@ -985,8 +992,11 @@ impl Task {
                     }
                 }
                 Effect::RefuseSteer(cause) => {
-                    if let Some(Steer { message, .. }) = steer.take() {
-                        at.refuse_steer(message, cause);
+                    if let Some(Steer {
+                        message, sealed, ..
+                    }) = steer.take()
+                    {
+                        at.refuse_steer(message, sealed, cause);
                     }
                 }
             }
@@ -1496,7 +1506,7 @@ async fn steer_in_order(
     while let Some((steer, acknowledge)) = steers.recv().await {
         let Steer {
             message,
-            sealed: _,
+            sealed,
             text,
             images: shown,
         } = steer;
@@ -1519,7 +1529,7 @@ async fn steer_in_order(
             Err(cause) => Err(cause),
         };
         if let Err(cause) = steered {
-            at.refuse_steer(message, cause);
+            at.refuse_steer(message, sealed, cause);
         }
         if let Some(acknowledge) = acknowledge {
             let _ = acknowledge.send(());

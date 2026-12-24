@@ -59,7 +59,7 @@ fn descriptor() -> Descriptor {
 fn steer(text: &str) -> Steer {
     Steer {
         message: format!("message {text}"),
-        sealed: false,
+        sealed: None,
         text: text.into(),
         images: None,
     }
@@ -449,7 +449,7 @@ impl Device {
 
     async fn refused_steer(&mut self) -> (String, NotSteered) {
         match self.sent().await {
-            Outgoing::RefuseSteer { message, cause } => (message, cause),
+            Outgoing::RefuseSteer { message, cause, .. } => (message, cause),
             outgoing @ (Outgoing::Event(_)
             | Outgoing::Execution { .. }
             | Outgoing::TellHost { .. }) => panic!("{outgoing:?}"),

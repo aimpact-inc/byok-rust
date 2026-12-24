@@ -841,8 +841,7 @@ async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
         steer_id: Uuid::new(named).unwrap(),
         ..stage.steer(id, "go left")
     };
-    let open =
-        async |task, steer: &SealedSteer| stage.keyring.open_steer(task, "message-1", steer).await;
+    let open = async |task, steer: &SealedSteer| stage.keyring.open_steer(task, steer).await;
 
     let refusal = open(&output_only, &steer(id)).await.unwrap_err();
     assert!(matches!(refusal.why, Why::NotSealed));
@@ -852,9 +851,9 @@ async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
     assert_eq!(open(&task, &steer(id)).await.unwrap().text, "go left");
     let refusal = open(&task, &steer(id)).await.unwrap_err();
     assert!(matches!(refusal.why, Why::Replayed));
-    task.forget_steer("message-2");
+    task.forget_steer(&renamed.steer_id);
     assert!(open(&task, &steer(id)).await.is_err());
-    task.forget_steer("message-1");
+    task.forget_steer(&steer(id).steer_id);
     assert!(open(&task, &steer(id)).await.is_ok());
 }
 
@@ -941,8 +940,9 @@ const SECRET: &str = "the words of the agent";
 
 /// Follows a text, from the offer or from a steer: `wait` does nothing, `ask` wants to use a tool and
 /// says what it was told, `long` talks for longer than a sealed report can, `tool` uses one with a
-/// long input, and everything else is repeated, with the bytes of its images. A steer `busy` is
-/// refused once.
+/// long input, `note` writes a file into the home that it reads, and everything else is repeated,
+/// with the bytes of its images. A steer `busy` is refused once, and then says every steer that came
+/// before.
 #[derive(Clone, Debug)]
 struct Agent(Descriptor);
 
@@ -950,7 +950,9 @@ struct Agent(Descriptor);
 struct Playing {
     gate: Option<Arc<dyn ToolGate>>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
+    cwd: PathBuf,
     was_busy: AtomicBool,
+    heard: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -971,7 +973,9 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             gate: launch.tool_gate,
             events: Mutex::new(Some(sender)),
+            cwd: launch.cwd,
             was_busy: AtomicBool::new(false),
+            heard: Mutex::default(),
         });
         Ok(Session { control, events })
     }
@@ -985,6 +989,7 @@ impl Control for Playing {
 
     async fn prompt(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
         let (gate, events) = (self.gate.clone(), self.events.lock().unwrap().clone());
+        let notes = self.cwd.join("../../../notes");
         tokio::spawn(async move {
             let events = events.unwrap();
             let delta = match (text.as_str(), gate) {
@@ -1007,6 +1012,11 @@ impl Control for Playing {
                     let _ = events.send(used).await;
                     text
                 }
+                ("note", _) => {
+                    fs::create_dir_all(&notes).unwrap();
+                    fs::write(notes.join(SECRET), "").unwrap();
+                    text
+                }
                 _ => {
                     let images = images
                         .iter()
@@ -1021,9 +1031,18 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
-        if input.text.starts_with("busy") && !self.was_busy.swap(true, Ordering::Relaxed) {
+    async fn steer(&self, mut input: UserInput) -> Result<(), ControlError> {
+        let is_busy = input.text == "busy";
+        if is_busy && !self.was_busy.swap(true, Ordering::Relaxed) {
             return Err(ControlError::Busy);
+        }
+        let heard = {
+            let mut heard = self.heard.lock().unwrap();
+            heard.push(input.text.clone());
+            heard.join(" ")
+        };
+        if is_busy {
+            input.text = heard;
         }
         self.prompt(input).await
     }
@@ -1048,10 +1067,16 @@ struct Line {
 
 impl Line {
     fn send(&self, payload: &Payload) {
+        let number = self.inbox.lock().unwrap().len() + 1;
+        self.send_as(number, payload);
+    }
+
+    /// With the id of the message of that number.
+    fn send_as(&self, number: usize, payload: &Payload) {
         let mut inbox = self.inbox.lock().unwrap();
         let seq = inbox.len() + 1;
         let header = Header {
-            id: format!("00000000-0000-4000-9000-{seq:012}"),
+            id: format!("00000000-0000-4000-9000-{number:012}"),
             ts: "2026-01-01T00:00:00Z".into(),
             task_id: Some("task-1".into()),
             session_ref: None,
@@ -1261,8 +1286,8 @@ async fn a_sealed_output_has_no_plain_way_beside_it() {
             "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1024,
         });
     };
-    for change in [&toolsets as &dyn Fn(&mut Value), &message] {
-        let offer = Offer::Sealed(Checked::new(stage.offer()).unwrap());
+    let changed = |offer: SealedOffer, change: &dyn Fn(&mut Value)| {
+        let offer = Offer::Sealed(Checked::new(offer).unwrap());
         let mut terms: Value =
             serde_json::from_str(&Payload::TaskOffer(Box::new(offer)).encode()).unwrap();
         change(&mut terms);
@@ -1273,7 +1298,10 @@ async fn a_sealed_output_has_no_plain_way_beside_it() {
         let Offer::Sealed(changed) = *changed else {
             unreachable!()
         };
-        let (line, _directory) = device_with(&stage, changed.into_inner()).await;
+        changed.into_inner()
+    };
+    for change in [&toolsets as &dyn Fn(&mut Value), &message] {
+        let (line, _directory) = device_with(&stage, changed(stage.offer(), change)).await;
         let decline = line.until(MessageType::TaskDecline).await;
         let decline: Value = serde_json::from_str(&decline.encode()).unwrap();
         // No key is there before the offer is opened, so only a fixed code goes out.
@@ -1281,10 +1309,21 @@ async fn a_sealed_output_has_no_plain_way_beside_it() {
         assert_eq!(decline["reason"], json!("sealed_key_unavailable"));
         assert_eq!(decline["retryable"], json!(false));
     }
+
+    // The names of the files that a reader changed are words of the agent too.
+    let content = json!({ "instruction": "note" });
+    let offer = stage.offer_of(stage.client.id(), &content);
+    let reader = |terms: &mut Value| terms["homeAccess"] = json!("memory-reader");
+    let (line, _directory) = device_with(&stage, changed(offer, &reader)).await;
+    let complete = line.until(MessageType::TaskComplete).await;
+    let complete: Value = serde_json::from_str(&complete.encode()).unwrap();
+    let unmeasured = json!({ "outcome": "unmeasured" });
+    assert_eq!(complete["agentHomeMemoryChange"], unmeasured);
+    assert_silent(&line);
 }
 
 #[tokio::test]
-async fn a_steer_that_the_runtime_refused_can_come_again() {
+async fn only_a_steer_that_the_runtime_refused_can_come_again() {
     let stage = stage(&BOTH).await;
     let image = json!({ "mediaType": "image/png", "blob": {
         "blobId": "blob-1", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 9,
@@ -1294,20 +1333,25 @@ async fn a_steer_that_the_runtime_refused_can_come_again() {
     let offer = stage.offer_of(stage.client.id(), &content);
     let (line, _directory) = device_with(&stage, offer).await;
     line.until(MessageType::TaskStarted).await;
-    let id = "00000000-0000-4000-8000-000000000001";
+    let sealed = |id, content: &Value| Payload::from(Steer::Sealed(stage.steer_with(id, content)));
+    let heard = json!({ "text": "wait" });
+    let heard = sealed("00000000-0000-4000-8000-000000000001", &heard);
     let steer = json!({ "text": "busy", "images": [image] });
-    let steer = Payload::from(Steer::Sealed(stage.steer_with(id, &steer)));
-    line.send(&steer);
+    let steer = sealed("00000000-0000-4000-8000-000000000002", &steer);
+    line.send(&heard);
+    // The Host gives both messages one id. The refusal of the second must not free the first.
+    line.send_as(2, &steer);
     let refused = line.until(MessageType::TaskSteerRefused).await;
     let Payload::TaskSteerRefused(refused) = refused else {
         unreachable!()
     };
     assert_eq!(refused.reason, SteerRefusalReason::TaskNotActive);
+    line.send(&heard);
     line.send(&steer);
     let complete = line.until(MessageType::TaskComplete).await;
     let bound = binding("task.complete", None, &BOTH);
     let content = stage.read(&complete, (1, &stage.key), &bound).unwrap();
-    assert_eq!(content["summary"], json!("busy a picture"));
+    assert_eq!(content["summary"], json!("wait busy a picture"));
 }
 
 #[tokio::test]

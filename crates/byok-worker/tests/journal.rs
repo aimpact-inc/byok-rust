@@ -31,7 +31,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::sleep;
 
 const PROMPT: &str = "SCRIPTED_PROMPT";
@@ -219,6 +219,7 @@ struct Device {
     outgoing: mpsc::UnboundedReceiver<Outgoing>,
     questions: mpsc::UnboundedReceiver<(ApprovalId, ToolCall)>,
     store: SqliteStore,
+    writing: Arc<Mutex<()>>,
 }
 
 impl Device {
@@ -254,6 +255,7 @@ impl Device {
             outgoing,
             questions,
             store: SqliteStore::open(&stage.path("store")).unwrap(),
+            writing: stop.writing.clone(),
         }
     }
 
@@ -273,6 +275,8 @@ impl Device {
                     );
                     let released = !notes(&self.world.stage, "released").is_empty();
                     if ended && (released || nothing_held) {
+                        // The last write may stand at its point, and then the device stays.
+                        drop(self.writing.lock().await);
                         return;
                     }
                 }
@@ -383,6 +387,8 @@ impl Device {
 struct Stop {
     stage: PathBuf,
     point: Option<String>,
+    /// Held from the start of a write until it is past its point.
+    writing: Arc<Mutex<()>>,
 }
 
 impl Stop {
@@ -416,6 +422,7 @@ impl Journal for Stopping {
 
     async fn commit(&self, entry: &Entry) -> Result<(), StoreError> {
         let write = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        let _writing = self.stop.writing.lock().await;
         let writing = Some(&entry.execution);
         self.stop.at(&format!("{write} before"), writing).await;
         self.journal.commit(entry).await?;
@@ -451,6 +458,7 @@ async fn device() {
     let stop = Stop {
         stage: stage.0.clone(),
         point: std::env::var(POINT).ok(),
+        writing: Arc::default(),
     };
     let device = Device::open(&stage, &stop).await;
     if stop.point.as_deref() == Some(REFUSED) {

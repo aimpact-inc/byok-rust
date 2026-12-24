@@ -328,7 +328,7 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 - 回合完成了但缺结果文档时，消息照样发，然后报失败，不等 Host 决定。
 - 等 Host 决定时设备重启，任务报 `daemon_interrupted`，消息不受影响。
 
-不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝；输出要加密的任务也不能带 `messageEgress` 或产品的工具，因为这两样会以明文到 Host，而且这些条款是 Host 自己写的，客户端的密封管不到。
+不支持 MCP 的 agent 接不了这种任务，认领之前就拒绝。加密 `agent-message` 的 offer 仍然拒绝；输出要加密的任务也不能带 `messageEgress` 或产品的工具，因为这两样会以明文到 Host，而且这些条款是 Host 自己写的，客户端的密封管不到。这种任务带 `homeAccess` 时照跑，但只报 `unmeasured`，不说哪些文件变了，因为文件名是 agent 起的。
 
 ### 产品自己的工具
 
