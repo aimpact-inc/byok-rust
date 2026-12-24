@@ -1009,8 +1009,15 @@ async fn delivers_skills_without_touching_user_config(rig: Rig) {
     );
     assert!(!rig.stage.path("workspace/.agents").exists());
     let found = rig.stage.files_with(DESCRIPTION);
+    // An agent writes down what it told the model in its own record of the session.
+    let allowed = [
+        "scratch/",
+        "home/.codex/sessions/",
+        "home/.claude/projects/",
+    ];
+    let is_allowed = |file: &String| allowed.iter().any(|place| file.starts_with(place));
     assert!(
-        found.iter().all(|file| file.starts_with("scratch/")),
+        found.iter().all(is_allowed),
         "skill leaked outside scratch: {found:?}"
     );
 }
