@@ -10,18 +10,27 @@
 //! Every change goes through here, whoever causes it. So the [`Follower`] sees each of them, and
 //! each new run passes the check of its blobs.
 
+mod artifacts;
+pub(crate) mod homes;
 mod readers;
 mod work;
 
+pub use artifacts::Made;
+pub(crate) use artifacts::NotKept;
+pub use homes::{Home, HomeError, NotTaken, fits};
 pub use readers::UnknownBlob;
 pub use work::Work;
 
 use async_trait::async_trait;
 use byok_kernel::attempt;
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Command, Run};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
-use byok_store::blobs::BlobStore;
-use byok_store::runs::{self, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore};
+use byok_store::blob_rows;
+use byok_store::blobs::{BlobError, BlobId, BlobStore};
+use byok_store::runs::{
+    self, Cleaned, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore, WakingRow,
+};
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::Payload;
 use byok_wire::v9::offer::Offer;
@@ -32,6 +41,8 @@ use std::sync::Arc;
 use work::Ready;
 
 const PAGE: u32 = 64;
+/// How long a blob of the product stays that nothing names yet.
+const PUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// What goes into the commit of a step beside its run.
 #[derive(Clone, Debug, Default)]
@@ -61,6 +72,17 @@ pub trait Follower: Send + Sync {
     /// step repeats it. So a follower that fails at the same step every time keeps this report,
     /// wake or revocation from ever being written: it returns an error only for what can pass.
     async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError>;
+
+    /// Rows for the commit that stores what a device did with the text of [`Runs::give_home`].
+    async fn home(
+        &self,
+        _store: &dyn RunStore,
+        _tenant: &TenantId,
+        _home: &Home,
+        _now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// A step that is about to be written.
@@ -139,7 +161,7 @@ struct Together<'a, J> {
     tenant: &'a TenantId,
     step: &'a runs::Step,
     /// Of the run that the step itself creates.
-    offer: Option<(&'a InstallationId, &'a Offer)>,
+    offer: Option<&'a Offer>,
     said: Option<&'a Payload>,
     now: u64,
     join: &'a J,
@@ -159,9 +181,12 @@ impl<J: Join> runs::Join for Together<'_, J> {
             }
         };
         let mut readers = Readers::default();
-        if let Some((device, offer)) = self.offer {
-            let admitted = readers.admit(self.runs, self.tenant, device, offer);
+        if let (runs::Step::Submit(submission, _), Some(offer)) = (self.step, self.offer) {
+            let admitted = readers.admit(self.runs, self.tenant, submission, offer);
             admitted.await.map_err(blob(true))?;
+        }
+        if let (Some(attempt), Some(said)) = (&change.attempt, self.said) {
+            readers.keep(self.runs, self.tenant, attempt, said).await?;
         }
         let added = self.join.join(change).await.map_err(|error| match error {
             JoinError::Refused(refusal) => JoinError::Refused(Refused::Join(refusal)),
@@ -183,13 +208,13 @@ impl<J: Join> runs::Join for Together<'_, J> {
             joined.rows.extend(added.rows);
             for work in added.work {
                 let ready = work.ready()?;
-                let device = &ready.submission.installation;
-                let admitted = readers.admit(self.runs, self.tenant, device, &ready.offer);
+                let submission = &ready.submission;
+                let admitted = readers.admit(self.runs, self.tenant, submission, &ready.offer);
                 admitted.await.map_err(blob(asked))?;
                 joined.submissions.push((ready.submission, ready.request));
             }
         }
-        joined.rows.extend(readers.into_rows());
+        readers.finish(&mut joined);
         Ok(joined)
     }
 }
@@ -229,9 +254,20 @@ impl Runs {
         &*self.store
     }
 
-    /// The product puts here what an offer names, before it submits the offer.
+    /// The product reads contents here. It stores them with [`Runs::put`].
     pub fn blobs(&self) -> &dyn BlobStore {
         &*self.blobs
+    }
+
+    /// Stores what an offer or a message to a Bot names, before the product submits it. Something
+    /// has to name it within a day. After an error, a repetition continues.
+    pub async fn put(
+        &self,
+        tenant: &TenantId,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<BlobId, BlobError> {
+        blob_rows::put(&*self.store, &*self.blobs, tenant, bytes, now + PUT_MS).await
     }
 
     /// Accepts work. Every attempt of the run offers the same content. The commit of the run lets
@@ -262,10 +298,9 @@ impl Runs {
                     request,
                     offer,
                 } = work.ready()?;
-                let device = submission.installation.clone();
                 let step = runs::Step::Submit(submission, request);
-                let offer = Some((&device, &offer));
-                self.take(tenant, &step, offer, None, now, join).await
+                self.take(tenant, &step, Some(&offer), None, now, join)
+                    .await
             }
             Step::Execute(run, command) => {
                 let step = runs::Step::Execute(run, command);
@@ -278,7 +313,7 @@ impl Runs {
         &self,
         tenant: &TenantId,
         step: &runs::Step,
-        offer: Option<(&InstallationId, &Offer)>,
+        offer: Option<&Offer>,
         said: Option<&Payload>,
         now: u64,
         join: &J,
@@ -378,6 +413,42 @@ impl Runs {
                 return Ok(failed);
             }
         }
+    }
+
+    /// Forgets the content of the runs that ended before the period `keep`, in all tenants, `limit`
+    /// at a time. Each run has a short commit of its own, so others never wait for a page. After a
+    /// crash, start again from the beginning. Once a day is enough.
+    ///
+    /// No [`Follower`] is asked: it wrote what it needs of a run in the step that ended it.
+    pub async fn clean(
+        &self,
+        keep: Keep,
+        now: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Cleaned<Due>, StoreError> {
+        let ended = self.store.ended(keep.before(now), after, limit).await?;
+        let is_full = ended.len() == limit as usize;
+        let next = ended.last().filter(|_| is_full).cloned();
+        let mut failed = Vec::new();
+        for due in ended {
+            let done = runs::forget(&*self.store, &due.tenant, &due.run, keep, now).await;
+            if let Err(error) = done {
+                failed.push((due, error));
+            }
+        }
+        Ok(Cleaned { next, failed })
+    }
+
+    /// Removes the contents that nothing names any more, see [`blob_rows::clean`]. After
+    /// [`Runs::clean`] it also finds those of the runs that were just forgotten.
+    pub async fn clean_blobs(
+        &self,
+        now: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Cleaned<WakingRow>, StoreError> {
+        blob_rows::clean(&*self.store, &*self.blobs, now, after, limit).await
     }
 
     /// The first time at which [`Runs::advance`] has something to do. It can lie in the past.

@@ -7,7 +7,8 @@ use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};
 use super::live::Step;
 use super::{App, secret};
-use byok_kernel::attempt::{Attempt, Command, Refusal, Report};
+use crate::runs::NotKept;
+use byok_kernel::attempt::{Attempt, Command, Decision, Refusal, Report};
 use byok_kernel::run;
 use byok_kernel::{AttemptId, Digest, Executor};
 use byok_store::Applied;
@@ -76,6 +77,19 @@ impl From<RunError> for Unapplied {
             | RunError::IdReused
             | RunError::Store(_) => Self::Stopped(internal(error)),
             RunError::JoinRefused(never) => match never {},
+        }
+    }
+}
+
+impl From<NotKept> for Unapplied {
+    fn from(error: NotKept) -> Self {
+        match error {
+            NotKept::Refused(refusal) => refusal.into(),
+            NotKept::IdReused => Self::Rejected(RefusalReason::StateConflict),
+            NotKept::TooMuch => Self::Rejected(RefusalReason::LimitExceeded),
+            // Also for a blob that another device made.
+            NotKept::Blob(_) => Self::Rejected(RefusalReason::NotPermitted),
+            NotKept::Store(error) => Self::Stopped(internal(error)),
         }
     }
 }
@@ -156,7 +170,13 @@ impl App {
             .typed()
             .map_err(|_| RefusalReason::PayloadInvalid)?;
         let reported = match &payload {
-            Payload::ConnHello(hello) => return greet(device, hello),
+            Payload::ConnHello(hello) => {
+                greet(device, hello)?;
+                let (tenant, by) = (&device.tenant, &device.installation);
+                let kept = self.runs.greet(tenant, by, &hello.capabilities);
+                kept.await.map_err(internal)?;
+                return Ok(Received::Hello);
+            }
             Payload::TaskStarted(_) => {
                 let by = device.installation.clone();
                 let attempt = self.own(device, &envelope).await?;
@@ -176,6 +196,12 @@ impl App {
                 }
                 return Ok(Received::Progress);
             }
+            Payload::TaskArtifact(artifact) => {
+                let attempt = self.own(device, &envelope).await?;
+                let (tenant, by, id) = (&device.tenant, &device.installation, envelope.id());
+                let kept = self.runs.keep(tenant, &attempt, by, id, artifact).await;
+                return Ok(Received::Report(kept?));
+            }
             Payload::TaskClaim(claim) => Reported {
                 agent: claim.agent_ref.as_ref(),
                 executor: Some(&claim.executor),
@@ -192,8 +218,7 @@ impl App {
             Payload::TaskCancelled(cancelled) => stopped(device, cancelled)?,
             // Nothing decides yet who may send these. The client stops sending a type that got
             // this answer, and keeps its work.
-            Payload::TaskArtifact(_)
-            | Payload::TaskAwaitApproval(_)
+            Payload::TaskAwaitApproval(_)
             | Payload::TaskApprovalResolved(_)
             | Payload::TaskSteerRefused(_)
             | Payload::AgentEgressReliable(_)
@@ -251,6 +276,17 @@ impl App {
         if let Some(run) = attempt.run() {
             self.live.changed(&device.tenant, run);
         }
+        if applied == Applied::Committed {
+            // The report is stored, so nothing here may refuse it.
+            match self.runs.unkept(&device.tenant, attempt, said).await {
+                Ok(unkept) => {
+                    for blob in unkept {
+                        self.environment.failed(&blob.into());
+                    }
+                }
+                Err(error) => self.environment.failed(&error.into()),
+            }
+        }
         Ok(Received::Report(applied))
     }
 
@@ -261,7 +297,14 @@ impl App {
         reported: Reported<'_>,
         said: &Payload,
     ) -> Result<Received, Unapplied> {
-        let offer = self.offer(&device.tenant, attempt.id()).await?;
+        let offer = self.runs.offer(&device.tenant, attempt.id()).await;
+        let Some(offer) = offer.map_err(internal)? else {
+            // The run ended long ago, and what this would be compared with is forgotten.
+            return match attempt.decide(reported.command)? {
+                Decision::Replay => Ok(Received::Report(Applied::Replayed)),
+                Decision::Commit { .. } => Err(RefusalReason::StateConflict.into()),
+            };
+        };
         let terms = offer.terms();
         let admitted = match (&terms.target, reported.executor) {
             (ExecutionTarget::Harness(target), Some(executor)) => target.harness_id == executor.id,
@@ -304,7 +347,7 @@ fn text(members: &Members<'_>, name: &str) -> Option<String> {
     serde_json::from_str(members.get(name)?.get()).ok()
 }
 
-fn greet(device: &Device, hello: &Hello) -> Result<Received, Unapplied> {
+fn greet(device: &Device, hello: &Hello) -> Result<(), Unapplied> {
     if hello.device_id != device.installation.as_str() || hello.product_id != device.product {
         return Err(RefusalReason::NotPermitted.into());
     }
@@ -312,7 +355,7 @@ fn greet(device: &Device, hello: &Hello) -> Result<Received, Unapplied> {
     if !hello.protocol_versions.iter().any(|v| speaks(v.get())) {
         return Err(RefusalReason::ProtocolVersionUnsupported.into());
     }
-    Ok(Received::Hello)
+    Ok(())
 }
 
 fn executor(claimed: &ClaimedExecutor) -> Result<Executor, Unapplied> {

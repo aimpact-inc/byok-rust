@@ -135,11 +135,11 @@ async fn a_slow_reader_loses_the_oldest_and_hears_of_it() {
         let step = says(10 + seq as u8, "task.1", seq, &text(seq));
         assert_eq!(host.outcome_of(&device, step).await, "accepted -");
     }
+    assert_eq!(next(&mut watch).await.unwrap(), "Working");
     assert_eq!(next(&mut watch).await.unwrap(), "missed 2");
     for seq in 3..=5 {
         assert_eq!(next(&mut watch).await.unwrap(), text(seq));
     }
-    assert_eq!(next(&mut watch).await.unwrap(), "Working");
 }
 
 #[tokio::test]
@@ -154,6 +154,7 @@ async fn a_sealed_step_passes_unopened() {
     sealed["task_id"] = json!("task.1");
     let payload = sealed["payload"].clone();
     assert_eq!(host.outcome_of(&device, sealed).await, "accepted -");
+    assert_eq!(next(&mut watch).await.unwrap(), "Working");
     let step: Value = serde_json::from_str(&next(&mut watch).await.unwrap()).unwrap();
     assert_eq!(step, payload);
 }
@@ -163,8 +164,20 @@ async fn open(host: &Host, session: &str, query: &str) -> Response<byok_host::ht
     host.app.handle(request.body(String::new()).unwrap()).await
 }
 
-/// The next piece of a stream.
+/// What a quiet stream sends.
+const BEAT: &str = ":\n\n";
+
+/// The next message of a stream. The clock of the tests runs ahead while a store works.
 async fn piece(answer: &mut Response<byok_host::http::Answer>) -> Option<String> {
+    loop {
+        let frame = frame(answer).await;
+        if frame.as_deref() != Some(BEAT) {
+            return frame;
+        }
+    }
+}
+
+async fn frame(answer: &mut Response<byok_host::http::Answer>) -> Option<String> {
     let body = answer.body_mut();
     let frame = poll_fn(|context| Pin::new(&mut *body).poll_frame(context)).await?;
     let bytes = frame.unwrap().into_data().unwrap();
@@ -184,9 +197,11 @@ async fn a_product_reads_the_run_of_its_own_tenant_as_events() {
 
     let mut answer = open(&host, "a", "run=t%61sk").await;
     assert_eq!(answer.headers()["content-type"], "text/event-stream");
-    let state = r#"{"attempt":"task.1","phase":"working"}"#;
-    let state = format!("event: run\ndata: {state}\n\n");
-    assert_eq!(piece(&mut answer).await.unwrap(), state);
+    let state = piece(&mut answer).await.unwrap();
+    let state = state.strip_prefix("event: run\ndata: ").unwrap();
+    // The order of the keys depends on the features that other crates turn on.
+    let state: Value = serde_json::from_str(state).unwrap();
+    assert_eq!(state, json!({ "attempt": "task.1", "phase": "working" }));
     let rest = [says(2, "task.1", 1, "one\ntwo"), complete(3, "task.1")];
     host.report(&device, &rest).await;
     let step = r#"{"seq":1,"events":[{"type":"progress","text":"one\ntwo"}]}"#;
@@ -201,13 +216,27 @@ async fn a_product_reads_the_run_of_its_own_tenant_as_events() {
 
 #[tokio::test]
 async fn a_stream_ends_when_its_login_does() {
-    let (mut host, device) = working().await;
+    let (mut host, _) = working().await;
     let login = std::sync::Arc::new(support::Leaving::default());
     host.app.login = login.clone();
     let mut answer = open(&host, "a", "run=task").await;
     assert!(piece(&mut answer).await.is_some());
+    // Nothing happens, and the connection stays in use.
+    assert_eq!(frame(&mut answer).await.unwrap(), BEAT);
     login.left.store(true, std::sync::atomic::Ordering::SeqCst);
     host.advance(30_000);
-    host.outcome_of(&device, says(2, "task.1", 1, "one")).await;
     assert_eq!(piece(&mut answer).await, None);
+}
+
+#[tokio::test]
+async fn a_tenant_has_a_number_of_streams_at_once() {
+    let (mut host, _) = working().await;
+    host.app.settings.watches_per_tenant = 1;
+    let first = open(&host, "a", "run=task").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = open(&host, "a", "run=task").await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(first);
+    let third = open(&host, "a", "run=task").await;
+    assert_eq!(third.status(), StatusCode::OK);
 }

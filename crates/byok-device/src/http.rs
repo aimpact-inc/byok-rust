@@ -21,13 +21,34 @@ pub enum HttpError {
     Answer(&'static str),
 }
 
-/// A POST with a JSON body, or a GET without one.
+/// A body is JSON.
+#[derive(Clone, Copy)]
+pub enum Ask<'a> {
+    Get,
+    Post(&'a str),
+    Put(&'a str),
+}
+
+impl fmt::Debug for Ask<'_> {
+    /// The body may hold secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Get => "Get",
+            Self::Post(_) => "Post(..)",
+            Self::Put(_) => "Put(..)",
+        })
+    }
+}
+
+/// An address that the Host gives for a content is no part of this. See [`Client::download`].
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// From the root of the origin, with the query string when there is one.
     pub path: &'a str,
     pub token: Option<&'a SecretText>,
-    pub body: Option<&'a str>,
+    pub ask: Ask<'a>,
+    /// The Host does the same thing once, however often it is asked with one key.
+    pub idempotency_key: Option<&'a str>,
     /// From the name lookup to the last byte of the answer.
     pub deadline: Duration,
     pub max_answer_bytes: usize,
@@ -42,17 +63,17 @@ impl fmt::Debug for Request<'_> {
     }
 }
 
-/// Any status.
-pub struct Answer {
+/// Any status, with a text or with bytes.
+pub struct Answer<Body = String> {
     pub status: u16,
     /// The pause that the server asks for.
     pub retry_after: Option<Duration>,
     /// Empty when the status is no success and the body cannot be read.
-    pub text: String,
+    pub body: Body,
 }
 
-impl fmt::Debug for Answer {
-    /// The text may hold secrets.
+impl<Body> fmt::Debug for Answer<Body> {
+    /// The body may hold secrets.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Answer")
             .field("status", &self.status)
@@ -124,11 +145,51 @@ impl Client {
     ) -> Result<Answer, HttpError> {
         let conversation = async {
             let response = self.start(request, header).await.map_err(network)?;
-            read(response, request.max_answer_bytes).await
+            read(response, request.max_answer_bytes, text).await
         };
-        tokio::time::timeout(request.deadline, conversation)
-            .await
-            .unwrap_or_else(|_| Err(HttpError::Network("it took too long".to_owned())))
+        within(request.deadline, conversation).await
+    }
+
+    /// Reads from an address that the Host gave, which may be of another server. It is relative to
+    /// the Host otherwise.
+    pub async fn download(
+        &self,
+        address: &SecretText,
+        deadline: Duration,
+        max_answer_bytes: usize,
+    ) -> Result<Answer<Vec<u8>>, HttpError> {
+        let url = self.address(address)?;
+        let conversation = async {
+            let response = self.client.get(url).send().await.map_err(network)?;
+            read(response, max_answer_bytes, Ok).await
+        };
+        within(deadline, conversation).await
+    }
+
+    /// Writes to such an address. The answer is only its status.
+    pub async fn upload(
+        &self,
+        address: &SecretText,
+        content_type: &str,
+        content: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<u16, HttpError> {
+        let request = self.client.put(self.address(address)?);
+        let request = request.header("content-type", content_type).body(content);
+        let conversation = async {
+            let response = request.send().await.map_err(network)?;
+            Ok(response.status().as_u16())
+        };
+        within(deadline, conversation).await
+    }
+
+    fn address(&self, address: &SecretText) -> Result<Url, HttpError> {
+        let url = self.origin.join(address.expose()).ok();
+        // The content must not cross a network in the clear, and no other service of this machine
+        // is for the Host.
+        let allowed = |url: &Url| url.origin() == self.origin.origin() || url.scheme() == "https";
+        let refused = "of a content must be of the server or use https";
+        url.filter(allowed).ok_or(HttpError::ServerUrl(refused))
     }
 
     async fn start(
@@ -143,16 +204,22 @@ impl Client {
         };
         url.set_path(path);
         url.set_query(query);
-        let mut builder = if let Some(body) = request.body {
-            self.client
-                .request(Method::POST, url)
-                .header("content-type", "application/json")
-                .body(body.to_owned())
-        } else {
-            self.client.request(Method::GET, url)
+        let (method, body) = match request.ask {
+            Ask::Get => (Method::GET, None),
+            Ask::Post(body) => (Method::POST, Some(body)),
+            Ask::Put(body) => (Method::PUT, Some(body)),
         };
+        let mut builder = self.client.request(method, url);
+        if let Some(body) = body {
+            builder = builder
+                .header("content-type", "application/json")
+                .body(body.to_owned());
+        }
         if let Some(token) = request.token {
             builder = builder.bearer_auth(token.expose());
+        }
+        if let Some(key) = request.idempotency_key {
+            builder = builder.header("idempotency-key", key);
         }
         if let Some((name, value)) = header {
             builder = builder.header(name, value);
@@ -161,24 +228,41 @@ impl Client {
     }
 }
 
-async fn read(mut response: Response, limit: usize) -> Result<Answer, HttpError> {
+async fn within<T>(
+    deadline: Duration,
+    conversation: impl Future<Output = Result<T, HttpError>>,
+) -> Result<T, HttpError> {
+    tokio::time::timeout(deadline, conversation)
+        .await
+        .unwrap_or_else(|_| Err(HttpError::Network("it took too long".to_owned())))
+}
+
+fn text(bytes: Vec<u8>) -> Result<String, HttpError> {
+    String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))
+}
+
+async fn read<Body: Default>(
+    mut response: Response,
+    limit: usize,
+    form: impl FnOnce(Vec<u8>) -> Result<Body, HttpError>,
+) -> Result<Answer<Body>, HttpError> {
     let status = response.status().as_u16();
     let succeeded = response.status().is_success();
     let retry_after = response.headers().get("retry-after").and_then(pause);
-    let text = match read_text(&mut response, limit).await {
-        Ok(text) => text,
+    let body = match read_bytes(&mut response, limit).await.and_then(form) {
+        Ok(body) => body,
         // The status says enough without the page of a gateway.
-        Err(_) if !succeeded => String::new(),
+        Err(_) if !succeeded => Body::default(),
         Err(error) => return Err(error),
     };
     Ok(Answer {
         status,
         retry_after,
-        text,
+        body,
     })
 }
 
-async fn read_text(response: &mut Response, limit: usize) -> Result<String, HttpError> {
+async fn read_bytes(response: &mut Response, limit: usize) -> Result<Vec<u8>, HttpError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len() + chunk.len() > limit {
@@ -186,7 +270,7 @@ async fn read_text(response: &mut Response, limit: usize) -> Result<String, Http
         }
         bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))
+    Ok(bytes)
 }
 
 /// Seconds, or a date by the clock of this machine. Anything else names no pause.

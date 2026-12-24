@@ -20,6 +20,8 @@ mod sys;
 #[path = "key_store/windows.rs"]
 mod sys;
 
+use std::path::{Path, PathBuf};
+
 /// What the Credential Manager takes, and the limit on every system.
 pub const MAX_SECRET_BYTES: usize = 2560;
 
@@ -46,7 +48,10 @@ pub enum KeyStoreError {
 
 /// The caller sees to it that one process at a time writes a name.
 #[derive(Debug)]
-pub struct KeyStore(sys::Store);
+pub struct KeyStore {
+    store: sys::Store,
+    file: Option<PathBuf>,
+}
 
 impl KeyStore {
     /// The store of the current user. On macOS that is the default keychain, and the first call sets
@@ -56,13 +61,15 @@ impl KeyStore {
     /// On Linux it is the Secret Service on the session bus. It needs `/usr/bin/secret-tool`, which
     /// Debian and Ubuntu pack as `libsecret-tools`, and an unlocked default keyring.
     pub fn open() -> Result<Self, KeyStoreError> {
-        sys::Store::open().map(Self)
+        let (store, file) = (sys::Store::open()?, None);
+        Ok(Self { store, file })
     }
 
     /// An existing keychain file, for a Mac on which nobody logs in. Somebody else unlocks it.
     #[cfg(target_os = "macos")]
-    pub fn open_keychain(path: &std::path::Path) -> Result<Self, KeyStoreError> {
-        sys::Store::open_file(path).map(Self)
+    pub fn open_keychain(path: &Path) -> Result<Self, KeyStoreError> {
+        let (store, file) = (sys::Store::open_file(path)?, Some(path.to_owned()));
+        Ok(Self { store, file })
     }
 
     /// The file with this absolute path, for a machine without a Secret Service. The person who runs
@@ -73,12 +80,18 @@ impl KeyStore {
     /// during a write can leave `.<name of the file>.tmp` with all secrets and the same mode beside
     /// it. The next write or delete removes that.
     #[cfg(target_os = "linux")]
-    pub fn open_file(path: &std::path::Path) -> Result<Self, KeyStoreError> {
-        sys::Store::open_file(path).map(Self)
+    pub fn open_file(path: &Path) -> Result<Self, KeyStoreError> {
+        let (store, file) = (sys::Store::open_file(path)?, Some(path.to_owned()));
+        Ok(Self { store, file })
+    }
+
+    /// `None` for the store of the current user.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
-        self.0.read(checked(name)?)
+        self.store.read(checked(name)?)
     }
 
     /// Replaces the secret in one step: a killed process leaves the old one or the new one.
@@ -87,12 +100,12 @@ impl KeyStore {
         if !(1..=MAX_SECRET_BYTES).contains(&secret.len()) {
             return Err(KeyStoreError::Length);
         }
-        self.0.write(checked(name)?, secret)
+        self.store.write(checked(name)?, secret)
     }
 
     /// An absent secret is already deleted.
     pub fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
-        self.0.delete(checked(name)?)
+        self.store.delete(checked(name)?)
     }
 }
 

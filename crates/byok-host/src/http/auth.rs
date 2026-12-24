@@ -196,8 +196,9 @@ impl App {
         Ok(holder.map_err(internal)?.ok_or_else(unauthorized)?)
     }
 
-    /// Ends the access of a device and closes its open runs. Returns `false` when the tenant
-    /// has no such device. After an error, the same call finishes the work.
+    /// Ends the access of a device, closes its open runs and removes the texts that it was given for
+    /// its agents. Returns `false` when the tenant has no such device. After an error, the same call
+    /// finishes the work.
     pub async fn revoke(
         &self,
         tenant: &TenantId,
@@ -228,7 +229,7 @@ impl App {
         Ok(failed)
     }
 
-    /// Takes one commit for each run, so the record of the revocation goes last.
+    /// Takes one commit for each run and each text, so the record of the revocation goes last.
     async fn close(&self, revocation: &Revocation) -> Result<(), RunError> {
         let Revocation {
             tenant,
@@ -238,6 +239,7 @@ impl App {
         let now = self.environment.now();
         self.runs.retire(tenant, installation, cause, now).await?;
         self.forget_member(tenant, installation).await?;
+        self.runs.forget_homes(tenant, installation).await?;
         Ok(self.runs.store.forget(revocation).await?)
     }
 }

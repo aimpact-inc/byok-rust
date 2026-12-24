@@ -3,15 +3,23 @@
 //! No output holds a key, a pairing code or a token. A code never comes from the arguments, because
 //! every user of the machine can read those.
 
+mod config;
+mod doctor;
 mod failure;
 pub mod keys;
 mod pairing;
+mod provider;
+mod run;
+mod secret;
+mod service;
 
 use byok_device::identity::Secrets;
 use byok_platform::key_store::KeyStoreError;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
+use config::Config;
 use failure::{EXIT_CODES, Exit, Failure};
+use std::fmt::Display;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +39,12 @@ struct Command {
 
 #[derive(Debug, Args)]
 struct Place {
+    /// A TOML file with `root`, `key-file`, `host`, `product` and `[[agents]]` (`id` and, if you
+    /// want another one than you installed, `program`), and with `environment`: the names of variables
+    /// of your shell that a service passes on to the agents. An option of the command wins over it. Never
+    /// put a key or a pairing code into it
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// The directory of the device, without a symbolic link in its path. The default is
     /// .byok-device in your home directory. Every pairing needs its own
     #[arg(long, global = true, value_name = "DIRECTORY")]
@@ -47,6 +61,17 @@ enum Action {
     Pair(pairing::Pair),
     /// Shows the pairing that this device has. Does not ask the Host
     Status,
+    /// Takes tasks from the Host and runs them, until it gets SIGINT, SIGTERM or SIGHUP. The agents
+    /// get the environment of this command
+    Run(run::Run),
+    /// The model services for an agent that has no configuration of its own, such as the built-in Pi.
+    /// Stop `byok run` before you change one
+    #[command(subcommand)]
+    Provider(provider::Action),
+    /// `byok run` in the background, by launchd on macOS or systemd on Linux
+    Service(service::Options),
+    /// Looks for what keeps this device from its work, and says how to repair it. Changes nothing
+    Doctor(doctor::Options),
     /// Forgets the pairing and its key. Does not tell the Host
     Unpair,
 }
@@ -57,46 +82,114 @@ pub type OpenKeys = fn(Option<&Path>) -> Result<Box<dyn Secrets>, KeyStoreError>
 /// The whole program. Call it before the process has a second thread, see
 /// [`KeyStore::open`](byok_platform::key_store::KeyStore::open).
 pub fn run(open_keys: OpenKeys) -> ExitCode {
-    let command = match Command::try_parse() {
-        Ok(command) => command,
+    let service = service::root_in(std::env::args_os());
+    let mut result = match Command::try_parse() {
+        Ok(command) => act(command, open_keys),
+        Err(_) if service.is_some() => {
+            let why = "this version of byok does not know the arguments of the service";
+            Err(Failure::new(Exit::Usage, why).hint("Run `byok service install` again"))
+        }
         Err(error) => return usage(&error),
     };
-    match act(command, open_keys) {
+    if let Some(root) = service {
+        result = service::finish(&root, result);
+    }
+    match result {
         Ok(text) => {
             // Nobody may be reading any more, and the exit code says enough.
             let _ = std::io::stdout().write_all(text.as_bytes());
             ExitCode::SUCCESS
         }
         Err(Failure { exit, text }) => {
-            let _ = writeln!(std::io::stderr(), "byok: {text}.");
+            say(text);
             exit.into()
         }
     }
 }
 
 fn act(command: Command, open_keys: OpenKeys) -> Result<String, Failure> {
-    let Place { root, key_file } = command.place;
-    let root = match root {
+    let Place {
+        config,
+        root,
+        key_file,
+    } = command.place;
+    let config_file = config;
+    let config = match &config_file {
+        Some(path) => Config::read(path)?,
+        None => Config::default(),
+    };
+    let service_root = root.clone();
+    let given = [
+        ("--config", &config_file),
+        ("--root", &root),
+        ("--key-file", &key_file),
+    ];
+    let given = given.into_iter().filter_map(|(option, path)| {
+        let path = path.as_ref()?.display().to_string();
+        Some(format!(" {option} '{}'", path.replace('\'', "'\\''")))
+    });
+    let given = given.collect();
+    let key_file = key_file.or_else(|| config.key_file.clone());
+    let root = match root.or_else(|| config.root.clone()) {
         Some(root) => std::path::absolute(root)
             .map_err(|error| Failure::new(Exit::Usage, format!("--root: {error}")))?,
         None => default_root()?,
     };
-    let secrets = open_keys(key_file.as_deref()).map_err(|error| {
-        let needs_file = cfg!(target_os = "linux")
-            && key_file.is_none()
-            && matches!(error, KeyStoreError::Unavailable(_));
-        let failure = Failure::from(error);
-        if needs_file {
-            failure.hint("On a machine without a desktop, name a file for the keys with --key-file")
-        } else {
-            failure
-        }
-    })?;
+    let open_keys = || {
+        open_keys(key_file.as_deref()).map_err(|error| {
+            let needs_file = cfg!(target_os = "linux")
+                && key_file.is_none()
+                && matches!(error, KeyStoreError::Unavailable(_));
+            let failure = Failure::from(error);
+            if needs_file {
+                let hint =
+                    "On a machine without a desktop, name a file for the keys with --key-file";
+                failure.hint(hint)
+            } else {
+                failure
+            }
+        })
+    };
+    let place = service::Place {
+        given,
+        config: config_file.as_deref(),
+        root: &root,
+        key_file: key_file.as_deref(),
+    };
     match command.action {
-        Action::Pair(options) => pairing::pair(options, &root, secrets),
-        Action::Status => pairing::status(&root, &*secrets),
-        Action::Unpair => pairing::unpair(&root, &*secrets),
+        Action::Pair(options) => pairing::pair(options, &config, &root, open_keys()?),
+        Action::Status => pairing::status(&root, &*open_keys()?),
+        Action::Run(options) if options.as_service && service_root.is_none() => {
+            Err(Failure::new(Exit::Usage, "--as-service needs --root"))
+        }
+        Action::Run(options) => run::run(&options, &config, &root, open_keys),
+        Action::Service(options) => service::act(options, &place, &config, open_keys),
+        Action::Doctor(options) => doctor::act(&options, &place, &config, open_keys),
+        Action::Provider(action) => provider::act(action, &root, open_keys()?),
+        Action::Unpair => pairing::unpair(&root, &*open_keys()?),
     }
+}
+
+/// A line for the person or the log of the service manager. It never holds a secret.
+fn say(text: impl Display) {
+    if service::is_prepared() {
+        service::line(&mut std::io::stderr(), text);
+    } else {
+        // Nobody may be reading any more.
+        let _ = writeln!(std::io::stderr(), "byok: {text}.");
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::new(Exit::Failed, error))
+}
+
+fn has_root(root: &Path) -> Result<bool, Failure> {
+    root.try_exists()
+        .map_err(|error| Failure::new(Exit::Failed, format!("the device root: {error}")))
 }
 
 fn default_root() -> Result<PathBuf, Failure> {
@@ -109,7 +202,7 @@ fn default_root() -> Result<PathBuf, Failure> {
     Ok(home.join(DEFAULT_ROOT))
 }
 
-/// `clap` quotes an argument that it does not expect, and that may be a pairing code. So only the
+/// `clap` quotes an argument that it does not expect, and that may be a secret. So only the
 /// kinds that quote nothing are shown as they are.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn usage(error: &clap::Error) -> ExitCode {
@@ -126,8 +219,8 @@ fn usage(error: &clap::Error) -> ExitCode {
         kind => {
             let _ = writeln!(
                 std::io::stderr(),
-                "byok: {}. See `byok --help`. A pairing code is no argument: every user of this \
-                 machine could read it. `byok pair` asks for it.",
+                "byok: {}. See `byok --help`. A pairing code or a key is no argument: every \
+                 user of this machine could read it. `byok` asks for it.",
                 kind.as_str().unwrap_or("wrong arguments"),
             );
         }

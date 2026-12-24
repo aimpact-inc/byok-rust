@@ -1,8 +1,9 @@
 //! The member data of the Host over HTTP. Nothing that comes back is trusted here.
 
 use super::keyring::{MemberHost, NoData};
-use crate::connection::{HttpTransport, now};
-use crate::http::{Answer, HttpError, Request};
+use crate::connection::{Session, now};
+use crate::http::{Answer, Ask, HttpError, Request};
+use crate::identity::{IdentityError, StoredPairing, hex};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
 use byok_wire::member::http::{
@@ -15,7 +16,6 @@ use byok_wire::v9::Positive;
 use byok_wire::v9::common::NonEmpty;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use std::sync::Arc;
 use std::time::Duration;
 use url::form_urlencoded;
 use uuid::Uuid;
@@ -28,11 +28,13 @@ const MOST_OBJECT_BYTES: usize = 8 * 1024;
 
 /// Asks in the name of one installation.
 #[derive(Clone, Debug)]
-pub(super) struct HttpMembers(pub Arc<HttpTransport>);
+pub(super) struct HttpMembers(pub Session);
 
 /// The body of a success, or why there is none.
 fn given(path: &str, answer: Answer) -> Result<String, NoData> {
-    let Answer { status, text, .. } = answer;
+    let Answer {
+        status, body: text, ..
+    } = answer;
     if (200..300).contains(&status) {
         return Ok(text);
     }
@@ -62,8 +64,9 @@ impl HttpMembers {
         let request = Request {
             path: target,
             token: None,
-            body: None,
+            ask: Ask::Get,
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes,
         };
         let answer = self.0.ask(request).await;
@@ -78,36 +81,45 @@ impl HttpMembers {
     pub async fn register(&self, registration: &Registration) -> Result<(), NoData> {
         let body = registration.to_json();
         let refused = |error: &dyn ToString| NoData::Refused(error.to_string());
-        let (identity, installation) = (self.0.identity(), self.0.installation());
-        let claims = DeviceProofClaims {
-            version: 1,
-            tenant_id: installation.tenant_id.as_str().to_owned(),
-            product_id: identity.product_id().to_owned(),
-            device_id: installation.device_id.as_str().to_owned(),
-            key_id: DEVICE_PROOF_KEY.0.to_owned(),
-            key_epoch: DEVICE_PROOF_KEY.1,
-            request_id: Uuid::new_v4().to_string(),
-            operation: REGISTER_OPERATION.to_owned(),
-            resource: MEMBER_KEY_PATH.to_owned(),
-            method: Some("POST".to_owned()),
-            path: Some(MEMBER_KEY_PATH.to_owned()),
-            operation_id: None,
-            body_sha256: format!("sha256:{}", crate::identity::hex(&Sha256::digest(&body))),
-            body_size: body.len() as u64,
-            issued_at: now(),
-            expires_at: None,
-            nonce: None,
-        };
-        let claims = Valid::new(claims).map_err(|error| refused(&error))?;
-        // The key of a later pairing would sign for a device that it does not belong to, and the Host
-        // refuses that.
-        let proof = identity.sign(claims).map_err(|error| refused(&error))?;
+        let identity = self.0.identity();
+        let proof = identity.sign(|pairing| {
+            let StoredPairing {
+                origin: _,
+                product_id,
+                installation,
+            } = pairing;
+            // The secret of this pairing says nothing about a later one.
+            if installation != self.0.installation() {
+                return Err(IdentityError::Unpaired);
+            }
+            Ok(Valid::new(DeviceProofClaims {
+                version: 1,
+                tenant_id: installation.tenant_id.as_str().to_owned(),
+                product_id: product_id.clone(),
+                device_id: installation.device_id.as_str().to_owned(),
+                key_id: DEVICE_PROOF_KEY.0.to_owned(),
+                key_epoch: DEVICE_PROOF_KEY.1,
+                request_id: Uuid::new_v4().to_string(),
+                operation: REGISTER_OPERATION.to_owned(),
+                resource: MEMBER_KEY_PATH.to_owned(),
+                method: Some("POST".to_owned()),
+                path: Some(MEMBER_KEY_PATH.to_owned()),
+                operation_id: None,
+                body_sha256: format!("sha256:{}", hex(&Sha256::digest(&body))),
+                body_size: body.len() as u64,
+                issued_at: now(),
+                expires_at: None,
+                nonce: None,
+            })?)
+        });
+        let proof = proof.map_err(|error: IdentityError| refused(&error))?;
         let proof = proof.encode_header().map_err(|error| refused(&error))?;
         let request = Request {
             path: MEMBER_KEY_PATH,
             token: None,
-            body: Some(&body),
+            ask: Ask::Post(&body),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MOST_OBJECT_BYTES,
         };
         let client = identity.client();

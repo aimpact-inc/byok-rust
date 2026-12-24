@@ -1,336 +1,167 @@
-//! One task through every part: a Host with its store behind a real socket, a paired device with its
-//! identity, its journal and its mailbox, the worker program and an agent.
+//! Tasks through every part, as they are installed: a Host with its store behind a real socket, the
+//! program `byok` with its mailbox and its journal, the worker program beside it, and an agent. The
+//! keys of the device are in files, see `with_files`.
 //!
-//! A device that is killed is a process of its own. The Host lives on in the test.
+//! This file has no test harness, because it is also `byok` itself: a copy with that name. A word
+//! chooses the checks that have it in their names.
 //!
-//! With the real programs, whose absolute paths are `BYOK_TEST_CODEX`, `BYOK_TEST_CLAUDE` and
+//! With each real agent whose absolute path is in `BYOK_TEST_CODEX`, `BYOK_TEST_CLAUDE` or
 //! `BYOK_TEST_PI`:
 //!
 //! ```text
-//! cargo test --package byok-worker --test real_task -- --ignored --test-threads=1
+//! cargo test --package byok-worker --test real_task -- --ignored
 //! ```
 
-#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
+#![allow(clippy::unwrap_used)]
 
+#[cfg(unix)]
+#[path = "real_task/bots.rs"]
+mod bots;
 #[path = "stage/real.rs"]
 mod real;
 mod stage;
 #[path = "../../byok-host/tests/support/mod.rs"]
 mod support;
+#[path = "../../byok-cli/tests/stage/with_files.rs"]
+mod with_files;
 
-use async_trait::async_trait;
-use byok_device::admission::TaskAdmission;
-use byok_device::connection::{HttpTransport, Introduction};
-use byok_device::executions::{
-    self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work,
-};
-use byok_device::home::DeviceRoot;
-use byok_device::identity::{Identity, Secrets, Settings};
-use byok_device::mailbox::Connection;
-use byok_device::providers::{Capabilities, KeyChange, Providers};
-use byok_device::runtimes::{Candidate, Runtimes};
-use byok_device::sealed::{Custody, MemberError, Membership};
-use byok_device::tasks::{CAPABILITIES, SEALED_CAPABILITY, TaskOutbox, Tasks};
-use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
-use byok_host::runs::Work as Submission;
-use byok_kernel::attempt::{self, Report, Settlement};
-use byok_kernel::device::{Execution, Offer, Phase};
-use byok_kernel::run::{self, Conclusion, Home, Retry};
-use byok_kernel::{ApprovalId, AttemptId, InstallationId};
-use byok_platform::key_store::KeyStoreError;
-use byok_runtime::{Launch, ProviderKey, Runtime as _, ToolCall};
-use byok_store::{Entry, Journal, Mailbox, SqliteJournal, SqliteMailbox, SqliteMemberStore};
-use byok_wire::member::PairingVerification;
-use byok_wire::proof::AgentRef;
-use byok_wire::v9::common::ProviderProfileRef;
-use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::terminal::Complete;
-use byok_wire::v9::{Envelope, List, MessageType, Payload};
-use serde::{Deserialize, Serialize};
+use byok_host::runs::Work;
+use byok_kernel::InstallationId;
+use byok_kernel::run::{Home, Retry};
+use byok_store::{Entry, Journal as _, SqliteJournal};
+use byok_wire::v9::terminal::{Complete, PlainComplete};
+use byok_wire::v9::{Envelope, MessageType, Payload};
+use real::{OWN_KEY, Rig};
 use serde_json::{Value, json};
-use stage::{LONG, PROMPTS, STAGE, Stage, note, notes};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use stage::{HOLD, LONG, PROMPTS, Stage, notes};
+use std::collections::BTreeMap;
+use std::env::consts::EXE_SUFFIX;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
-use support::client::{Client, has_stored, secret};
 use support::server::Coordinator;
-use support::{PRODUCT, offer_payload, run_id, tenant};
-use tokio::time::{Instant, sleep, timeout};
+use support::{PRODUCT, attempt, offer_payload, run_id, tenant};
+use tempfile::TempDir;
+use tokio::time::{Instant, sleep};
 
 const OWNER: &str = "a";
-/// The address of the Host.
-const HOST: &str = "REAL_TASK_HOST";
-/// The device stops for its killer when it has stored the end of a task.
-const STOPS: &str = "REAL_TASK_STOPS";
+/// What `byok run` says when nothing is left of the last start.
+const RUNS: &str = "byok: running with";
 
-fn only_attempt(run: &str) -> AttemptId {
-    support::attempt(&format!("{run}.1"))
-}
+type Check = Pin<Box<dyn Future<Output = ()>>>;
+type Checks = Vec<(String, Box<dyn FnOnce() -> Check>)>;
 
-/// The one agent of the test, as the device finds it.
-#[derive(Clone, Serialize, Deserialize)]
-struct Agent {
-    runtime: String,
-    worker: PathBuf,
-    executable: Option<PathBuf>,
-    env: BTreeMap<String, String>,
-}
-
-impl Agent {
-    fn new(runtime: &str, worker: PathBuf, launch: Launch) -> Self {
-        let text = |text: std::ffi::OsString| text.into_string().unwrap();
-        let env = launch.env.into_iter();
-        Self {
-            runtime: runtime.into(),
-            worker,
-            executable: launch.executable,
-            env: env.map(|(name, value)| (text(name), text(value))).collect(),
-        }
+fn main() -> ExitCode {
+    let own = std::env::current_exe().unwrap();
+    if own.file_stem().unwrap() == "byok" {
+        return with_files::main();
     }
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let is_real = arguments.iter().any(|argument| argument == "--ignored");
+    let mut checks = if is_real { real_agents() } else { scripted() };
+    let words = arguments.iter().filter(|word| !word.starts_with("--"));
+    let words: Vec<_> = words.collect();
+    checks.retain(|(name, _)| words.is_empty() || words.iter().any(|word| name.contains(*word)));
+    // `cargo test <word>` runs this file for the words of others too.
+    assert!(
+        !is_real || !checks.is_empty(),
+        "no agent is named, or no check has the word"
+    );
+    for (name, check) in checks {
+        println!("{name}");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(check());
+    }
+    println!("ok");
+    ExitCode::SUCCESS
+}
+
+fn with_an_agent(name: &str, agent: impl Fn() -> Agent + Copy + 'static) -> Checks {
+    vec![
+        (
+            format!("{name}::a_task_comes_back"),
+            Box::new(move || Box::pin(a_task_comes_back(agent()))),
+        ),
+        (
+            format!("{name}::a_kill_at_work_is_reported"),
+            Box::new(move || Box::pin(a_kill_at_work_is_reported(agent()))),
+        ),
+        (
+            format!("{name}::a_stored_end_arrives_once_after_a_kill"),
+            Box::new(move || Box::pin(a_stored_end_arrives_once_after_a_kill(agent()))),
+        ),
+    ]
+}
+
+fn scripted() -> Checks {
+    let mut checks = with_an_agent("scripted", Agent::scripted);
+    // Nothing on Windows asks one process to stop, and there no agent outlives its worker.
+    if cfg!(unix) {
+        checks.push((
+            "a_device_stops_and_goes_on".into(),
+            Box::new(|| Box::pin(a_device_stops_and_goes_on())),
+        ));
+        checks.push((
+            "a_stop_before_the_last_agents_ended_says_so".into(),
+            Box::new(|| Box::pin(a_stop_before_the_last_agents_ended_says_so())),
+        ));
+        checks.push((
+            "a_device_that_lost_an_agent_stops".into(),
+            Box::new(|| Box::pin(a_device_that_lost_an_agent_stops())),
+        ));
+        #[cfg(unix)]
+        checks.push((
+            "a_bot_works_and_stops".into(),
+            Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::pi()))),
+        ));
+    }
+    checks
+}
+
+#[cfg(unix)]
+fn real_agents() -> Checks {
+    let agents = [&real::CODEX, &real::CLAUDE, &real::PI].into_iter();
+    let agents = agents.filter(|agent| std::env::var_os(agent.variable).is_some());
+    let checks = agents.map(|agent| {
+        let mut checks = with_an_agent(agent.id, || Agent::Real(Rig::new(agent)));
+        checks.push((
+            format!("{}::a_result_document_comes_back", agent.id),
+            Box::new(|| Box::pin(a_result_document_comes_back(Rig::new(agent)))),
+        ));
+        checks.push((
+            format!("{}::the_instructions_of_the_host_stay", agent.id),
+            Box::new(|| Box::pin(the_instructions_of_the_host_stay(Rig::new(agent)))),
+        ));
+        checks.push((
+            format!("{}::a_bot_works_and_stops", agent.id),
+            Box::new(|| Box::pin(bots::a_bot_works_and_stops(Agent::Real(Rig::new(agent))))),
+        ));
+        checks
+    });
+    checks.flatten().collect()
+}
+
+#[cfg(windows)]
+fn real_agents() -> Checks {
+    unimplemented!("these look for processes with programs of Unix")
 }
 
 // --- The device ---------------------------------------------------------------------------------
 
-/// Stands in for the key store of the system. A device finds what the one before it wrote.
-struct Files(PathBuf);
-
-impl Secrets for Files {
-    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
-        match fs::read(self.0.join(name)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            bytes => Ok(Some(bytes.unwrap())),
-        }
-    }
-
-    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
-        fs::write(self.0.join(name), secret).unwrap();
-        Ok(())
-    }
-
-    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
-        match fs::remove_file(self.0.join(name)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => panic!("{error}"),
-            _ => Ok(()),
-        }
-    }
+/// A directory with both programs, and the state of the device.
+struct Device {
+    place: PathBuf,
+    root: PathBuf,
+    /// `byok` finds the root without `--root`.
+    is_default: bool,
 }
 
-fn secrets(stage: &Stage) -> Box<Files> {
-    let directory = stage.path("secrets");
-    fs::create_dir_all(&directory).unwrap();
-    Box::new(Files(directory))
-}
-
-fn root(stage: &Stage) -> DeviceRoot {
-    DeviceRoot::open(&stage.path("root")).unwrap()
-}
-
-fn identity(stage: &Stage, root: &DeviceRoot, host: &str) -> Identity {
-    let settings = Settings {
-        server_url: host.into(),
-        product_id: PRODUCT.into(),
-        device_name: DeviceName::new("device").unwrap(),
-    };
-    Identity::open(root, settings, secrets(stage)).unwrap()
-}
-
-/// Watches the admission of the device.
-struct Admit {
-    stage: PathBuf,
-    admission: TaskAdmission,
-    /// Checks that nobody uses the home.
-    is_free: fn(&Stage),
-}
-
-#[async_trait]
-impl Admission for Admit {
-    async fn admit(&self, offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
-        let stage = Stage(self.stage.clone());
-        (self.is_free)(&stage);
-        note(&stage, "admitted", offer.attempt.as_str());
-        self.admission.admit(offer, content, place).await
-    }
-}
-
-/// Stops for ever when a report is stored, so nothing of it leaves for the Host.
-struct Stopping {
-    stage: PathBuf,
-    outbox: Arc<TaskOutbox>,
-}
-
-impl Outbox for Stopping {
-    fn encode(
-        &self,
-        execution: &Execution,
-        offer: &str,
-        turn: Option<&Turn>,
-        refusal: Option<&executions::Refusal>,
-    ) -> Result<String, Unsealable> {
-        self.outbox.encode(execution, offer, turn, refusal)
-    }
-
-    fn encode_closed(&self, execution: &Execution, offer: &str) -> String {
-        self.outbox.encode_closed(execution, offer)
-    }
-
-    fn ask(
-        &self,
-        attempt: &AttemptId,
-        offer: &str,
-        approval: ApprovalId,
-        call: ToolCall,
-    ) -> Result<(), Unsealable> {
-        self.outbox.ask(attempt, offer, approval, call)
-    }
-
-    fn send(&self, attempt: &AttemptId, outgoing: Outgoing) {
-        if let Outgoing::Execution {
-            report: Some(_), ..
-        } = &outgoing
-        {
-            fs::write(self.stage.join("stopped"), "").unwrap();
-            loop {
-                std::thread::park();
-            }
-        }
-        self.outbox.send(attempt, outgoing);
-    }
-}
-
-/// Runs a device. With a Host it ends when every run has ended there, and nothing is left to do here.
-async fn play(
-    stage: &Stage,
-    agent: Agent,
-    host: &str,
-    ends_with: Option<&Host>,
-    is_free: fn(&Stage),
-    stops: bool,
-) {
-    let root = root(stage);
-    let introduction = Introduction {
-        capabilities: List::new(CAPABILITIES.map(str::to_owned).to_vec()).unwrap(),
-        client_version: None,
-        harnesses: Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
-        configured_toolsets: None,
-    };
-    let identity = Arc::new(identity(stage, &root, host));
-    let custody = custody(stage, &identity);
-    let transport = Arc::new(HttpTransport::new(identity, introduction).unwrap());
-    let mailbox = SqliteMailbox::open(&stage.path(&transport.mailbox_file())).unwrap();
-    let journal = journal(stage);
-    let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await.unwrap();
-    let members = Membership::joining();
-    let outbox = TaskOutbox::new(post, transport.speaker()).with_keys(members.clone());
-    let outbox = Arc::new(outbox);
-    let providers = Arc::new(Providers::open(&root, secrets(stage)).unwrap());
-
-    let homes = root.recover().await;
-    let env = agent.env.iter();
-    let env: BTreeMap<_, _> = env
-        .map(|(name, value)| (name.into(), value.into()))
-        .collect();
-    let runtimes = homes.workers(agent.worker).runtimes(env.clone()).await;
-    let candidates = runtimes.unwrap().into_iter().map(|runtime| Candidate {
-        executable: (runtime.descriptor().id.as_str() == agent.runtime)
-            .then(|| agent.executable.clone())
-            .flatten(),
-        runtime: Arc::new(runtime),
-    });
-    let runtimes = Runtimes::new(candidates.collect(), providers);
-    let admission = Arc::new(Admit {
-        stage: stage.0.clone(),
-        admission: TaskAdmission::new(runtimes, env, false, outbox.clone()),
-        is_free,
-    });
-    let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));
-    let sender: Arc<dyn Outbox> = if stops {
-        Arc::new(Stopping {
-            stage: stage.0.clone(),
-            outbox: outbox.clone(),
-        })
-    } else {
-        outbox.clone()
-    };
-    let executions = Executions::open(homes, Arc::new(journal.clone()), workspaces, sender).await;
-    let device = Arc::new(Tasks::new(executions.unwrap(), outbox));
-    let finished = async {
-        loop {
-            sleep(Duration::from_millis(50)).await;
-            let Some(host) = ends_with else { continue };
-            let executions = journal.executions().await.unwrap();
-            let ended = |execution: &Execution| matches!(execution.phase(), Phase::Ended { .. });
-            let waiting = mailbox.waiting(&BTreeSet::new(), 9, 9999).await.unwrap();
-            if !host.has_open_run().await && executions.iter().all(ended) && waiting.is_empty() {
-                return;
-            }
-        }
-    };
-    // A device that nobody approved works without it.
-    let belonging = async {
-        let why = members.run(custody, transport.clone()).await;
-        assert!(matches!(why, MemberError::NotApproved), "{why}");
-        std::future::pending::<()>().await;
-    };
-    let playing = async {
-        tokio::select! {
-            halt = connection.run(&*transport, device) => panic!("{halt:?}"),
-            () = belonging => {}
-            () = finished => {}
-        }
-    };
-    if timeout(LONG, playing).await.is_err() {
-        panic!("the device hangs: {:?}", journal.executions().await);
-    }
-}
-
-fn custody(stage: &Stage, identity: &Identity) -> Custody {
-    let store = SqliteMemberStore::open(&stage.path("members")).unwrap();
-    Custody::of(
-        identity,
-        Arc::from(secrets(stage) as Box<dyn Secrets>),
-        Arc::new(store),
-    )
-    .unwrap()
-}
-
-fn journal(stage: &Stage) -> SqliteJournal {
-    SqliteJournal::open(&stage.path("journal")).unwrap()
-}
-
-/// Not a test. This is where the started device enters the executable.
-#[tokio::test(flavor = "multi_thread")]
-async fn device() {
-    let Some(directory) = std::env::var_os(STAGE) else {
-        return;
-    };
-    // A failed check in any task has to end the process.
-    std::panic::set_hook(Box::new(|panic| {
-        eprintln!("the device: {panic}");
-        std::process::exit(101);
-    }));
-    let stage = Stage(directory.into());
-    let agent = fs::read_to_string(stage.path("agent.json")).unwrap();
-    let agent = serde_json::from_str(&agent).unwrap();
-    let host = std::env::var(HOST).unwrap();
-    let stops = std::env::var_os(STOPS).is_some();
-    play(&stage, agent, &host, None, |_| {}, stops).await;
-}
-
-/// A device in a process of its own.
+/// A command of `byok`. It is killed when a check fails.
 struct Started(Child);
-
-impl Started {
-    fn kill(mut self) {
-        let has_ended = self.0.try_wait().unwrap().is_some();
-        assert!(!has_ended, "the device has ended");
-    }
-}
 
 impl Drop for Started {
     fn drop(&mut self) {
@@ -339,105 +170,364 @@ impl Drop for Started {
     }
 }
 
-// --- The Host -----------------------------------------------------------------------------------
+impl Device {
+    fn new(place: &Path, worker: &str, is_default: bool) -> Self {
+        let place = place.to_owned();
+        fs::create_dir_all(place.join("keys")).unwrap();
+        let own = std::env::current_exe().unwrap();
+        for (from, name) in [(own.as_path(), "byok"), (Path::new(worker), "byok-worker")] {
+            let to = place.join(format!("{name}{EXE_SUFFIX}"));
+            // Another volume takes no link.
+            if fs::hard_link(from, &to).is_err() {
+                fs::copy(from, &to).unwrap();
+            }
+        }
+        Self {
+            root: place.join(if is_default { ".byok-device" } else { "root" }),
+            place,
+            is_default,
+        }
+    }
 
-/// A Host, and the installation and the agent that get its tasks.
-struct Host {
+    fn command(&self, env: &BTreeMap<OsString, OsString>, arguments: &[&str]) -> Command {
+        let mut command = Command::new(self.place.join(format!("byok{EXE_SUFFIX}")));
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.place.join("log"));
+        let log = log.unwrap();
+        command.env_clear();
+        // Windows opens no socket without the first, and keeps the name of the machine in the second.
+        for name in ["SystemRoot", "COMPUTERNAME"] {
+            command.envs(std::env::var_os(name).map(|value| (name, value)));
+        }
+        command
+            .env("HOME", &self.place)
+            .env("USERPROFILE", &self.place)
+            .envs(env)
+            .env("BYOK_TEST_KEYS", self.place.join("keys"))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        if !self.is_default || arguments.contains(&"--as-service") {
+            command.arg("--root").arg(&self.root);
+        }
+        command
+    }
+
+    fn start(&self, env: &BTreeMap<OsString, OsString>, arguments: &[&str]) -> Started {
+        Started(self.command(env, arguments).spawn().unwrap())
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.place.join("log")).unwrap()
+    }
+
+    async fn pair(&self, coordinator: &Coordinator) -> InstallationId {
+        let code = coordinator.host.code(OWNER).await;
+        let pair = ["pair", &coordinator.server, "--product", PRODUCT];
+        self.tell(&pair, &code).await;
+        InstallationId::new(self.said("Paired as device ")).unwrap()
+    }
+
+    /// Runs a command that asks for a secret.
+    async fn tell(&self, arguments: &[&str], secret: &str) {
+        let input = self.place.join("input");
+        fs::write(&input, secret).unwrap();
+        let mut command = self.command(&BTreeMap::new(), arguments);
+        command.stdin(File::open(input).unwrap());
+        let process = Started(command.spawn().unwrap());
+        assert_eq!(self.exit(process).await, 0, "{}", self.log());
+        assert!(!self.log().contains(secret), "{}", self.log());
+    }
+
+    /// The word after `label`.
+    fn said(&self, label: &str) -> String {
+        let log = self.log();
+        let rest = log.split(label).nth(1).unwrap();
+        rest.split_whitespace().next().unwrap().to_owned()
+    }
+
+    async fn until(&self, what: &str, mut condition: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + LONG;
+        while !condition().await {
+            assert!(
+                Instant::now() < deadline,
+                "timed out before {what}: {}",
+                self.log()
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn exit(&self, mut process: Started) -> i32 {
+        let mut status = None;
+        self.until("the end of the program", async || {
+            status = process.0.try_wait().unwrap();
+            status.is_some()
+        })
+        .await;
+        status.unwrap().code().unwrap_or(-1)
+    }
+
+    fn ask_to_stop(&self, process: &Started) {
+        let id = process.0.id().to_string();
+        let asked = Command::new("kill").args(["-TERM", &id]).status();
+        assert!(asked.unwrap().success());
+    }
+
+    async fn stop(&self, process: Started) {
+        if cfg!(windows) {
+            return self.kill(process);
+        }
+        self.ask_to_stop(&process);
+        assert_eq!(self.exit(process).await, 0, "{}", self.log());
+    }
+
+    fn kill(&self, mut process: Started) {
+        let has_ended = process.0.try_wait().unwrap().is_some();
+        assert!(!has_ended, "the device has ended: {}", self.log());
+    }
+
+    fn files(&self, start: &str) -> Vec<PathBuf> {
+        let entries = fs::read_dir(&self.root).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        let is_it = |path: &PathBuf| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(start)
+        };
+        paths.filter(is_it).collect()
+    }
+
+    fn database(&self, start: &str) -> PathBuf {
+        let mut files = self.files(start).into_iter();
+        let is_database = |path: &PathBuf| path.extension() == Some("sqlite".as_ref());
+        files.find(is_database).unwrap()
+    }
+}
+
+// --- The agent ----------------------------------------------------------------------------------
+
+enum Agent {
+    /// A process that never ends by itself.
+    Scripted { stage: Stage, _directory: TempDir },
+    /// The driver of pi with a program that plays pi.
+    #[cfg_attr(windows, allow(dead_code))]
+    Pi { stage: Stage, _directory: TempDir },
+    /// With a model on the loopback interface.
+    #[cfg_attr(windows, allow(dead_code))]
+    Real(Rig),
+}
+
+impl Agent {
+    fn scripted() -> Self {
+        let (stage, _directory) = Self::place();
+        Self::Scripted { stage, _directory }
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    fn pi() -> Self {
+        let (stage, _directory) = Self::place();
+        Self::Pi { stage, _directory }
+    }
+
+    fn place() -> (Stage, TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let stage = Stage(stage::real(directory.path()));
+        fs::create_dir(stage.path("tmp")).unwrap();
+        (stage, directory)
+    }
+
+    fn stage(&self) -> &Stage {
+        match self {
+            Self::Scripted { stage, .. } | Self::Pi { stage, .. } => stage,
+            Self::Real(rig) => &rig.stage,
+        }
+    }
+
+    /// What it answers at once, and what it never ends.
+    fn prompts(&self) -> [&'static str; 2] {
+        match self {
+            Self::Scripted { .. } => [PROMPTS.short, PROMPTS.endless],
+            Self::Pi { .. } | Self::Real(_) => ["[[say hi]]", "[[endless]]"],
+        }
+    }
+
+    fn answer(&self) -> &'static str {
+        match self {
+            Self::Scripted { .. } => PROMPTS.short,
+            Self::Pi { .. } | Self::Real(_) => "hi",
+        }
+    }
+
+    /// How many tasks reached it.
+    fn tasks(&self) -> usize {
+        match self {
+            Self::Scripted { stage, .. } => notes(stage, "started").len(),
+            Self::Pi { stage, .. } => notes(stage, stage::INSTRUCTIONS).len(),
+            Self::Real(rig) => {
+                let asked = rig.model.asked();
+                assert!(asked.iter().all(|(key, _)| key == OWN_KEY));
+                asked.len()
+            }
+        }
+    }
+
+    fn is_at_work(&self) -> bool {
+        match self {
+            Self::Scripted { stage, .. } => stage.is_up("agent"),
+            Self::Pi { .. } => self.tasks() > 0,
+            Self::Real(rig) => {
+                let is_at_work = !rig.model.asked().is_empty();
+                #[cfg(unix)]
+                if is_at_work {
+                    for pid in [rig.worker(), rig.agent_process()] {
+                        stage::note(&rig.stage, "pids", &pid);
+                    }
+                }
+                is_at_work
+            }
+        }
+    }
+
+    /// Nothing is left of the one that was at work.
+    fn assert_gone(&self) {
+        match self {
+            Self::Scripted { stage, .. } => stage.assert_gone(),
+            Self::Pi { .. } => unreachable!("nobody asks"),
+            Self::Real(rig) => {
+                let pids = notes(&rig.stage, "pids");
+                assert!(!pids.is_empty());
+                #[cfg(unix)]
+                for pid in pids {
+                    let left = real::processes::args_and_env(&pid);
+                    assert_eq!(left, "", "{pid} still runs");
+                }
+            }
+        }
+    }
+}
+
+/// A device with one agent, and a Host that gives it tasks.
+struct Scene {
+    device: Device,
+    env: BTreeMap<OsString, OsString>,
+    target: Value,
     coordinator: Coordinator,
     installation: InstallationId,
     agent: Agent,
-    /// What every offer names.
-    selection: Value,
-    /// Seals every offer.
-    client: Option<Client>,
 }
 
-impl Host {
-    /// The device gets a profile of the model service at `provider`, when there is one.
-    async fn start(
-        stage: &Stage,
-        agent: Agent,
-        provider: Option<String>,
-        pairing: Option<&PairingVerification>,
-    ) -> Self {
-        let coordinator = Coordinator::start().await;
-        let root = root(stage);
-        let identity = identity(stage, &root, &coordinator.server);
-        let code = coordinator.host.code(OWNER).await;
-        identity.pair(&code).await.unwrap();
-        if let Some(pairing) = pairing {
-            let custody = custody(stage, &identity);
-            custody.begin(pairing).await.unwrap();
+impl Scene {
+    async fn new(agent: Agent) -> Self {
+        Self::with(agent, Coordinator::start().await).await
+    }
+
+    async fn with(agent: Agent, coordinator: Coordinator) -> Self {
+        let (program, id, env, executable) = match &agent {
+            Agent::Scripted { stage, .. } => {
+                let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
+                (program, "scripted", stage.env(), None)
+            }
+            Agent::Pi { stage, .. } => {
+                let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
+                (real::PROGRAM, "pi", stage.env(), Some(program.into()))
+            }
+            Agent::Real(rig) => {
+                let (launch, id) = (rig.launch(), rig.agent.id);
+                (real::PROGRAM, id, launch.env, launch.executable)
+            }
+        };
+        // The others have a home of their own, so `byok run` would look for the root there.
+        let is_default = matches!(agent, Agent::Scripted { .. });
+        let device = Device::new(&agent.stage().0, program, is_default);
+        let mut config = format!("environment = [\"NAMED\"]\n[[agents]]\nid = {id:?}\n");
+        if let Some(program) = executable {
+            config.push_str(&format!("program = {program:?}\n"));
         }
-        let installation = identity.installation().unwrap().device_id;
-        let selection = provider.map_or_else(
-            || json!({"mode": "device-default"}),
-            |address| {
-                let providers = Providers::open(&root, secrets(stage)).unwrap();
-                let key = KeyChange::Set(ProviderKey::new(real::OWN_KEY.into()));
-                let name = ProviderProfileRef::new("loopback").unwrap();
-                let none = Capabilities::new(Vec::new()).unwrap();
-                let provider = stage::model::provider(address);
-                let profile = providers.put(&name, provider, &none, key).unwrap();
-                let binding = profile.binding;
+        fs::write(device.place.join("config.toml"), config).unwrap();
+        let service = match &agent {
+            Agent::Real(rig) => rig.agent.needs_profile.then(|| rig.model.url("")),
+            // Nobody asks it.
+            Agent::Pi { .. } => Some("http://127.0.0.1:1".into()),
+            Agent::Scripted { .. } => None,
+        };
+        let selection = match service {
+            Some(url) => {
+                let service = ["provider", "set", "loopback", "--url", &url];
+                let speaks = ["--protocol", "anthropic-messages", "--model", "test-model"];
+                let limits = ["--context-tokens", "100000", "--output-tokens", "1000"];
+                let set = [&service[..], &speaks, &limits].concat();
+                device.tell(&set, OWN_KEY).await;
                 json!({"mode": "byok-profile", "providerProfile": {
-                    "profileRef": binding.profile_ref.as_str(),
-                    "profileRevision": binding.profile_revision.as_str(),
-                    "profileHash": binding.profile_hash.as_str(),
+                    "profileRef": "loopback",
+                    "profileRevision": device.said("Revision: "),
+                    "profileHash": device.said("Hash: "),
                     "requiredCapabilities": [],
                 }})
-            },
-        );
+            }
+            None => json!({"mode": "device-default"}),
+        };
         Self {
-            installation: InstallationId::new(installation.as_str()).unwrap(),
+            installation: device.pair(&coordinator).await,
+            target: json!({"lane": "harness", "harnessId": id, "selection": selection}),
+            device,
+            env,
             coordinator,
             agent,
-            selection,
-            client: None,
         }
     }
 
-    /// From now on everything is sealed. The device is killed as soon as it knows.
-    async fn seal(&mut self, stage: &Stage, pairing: &PairingVerification) {
-        let device = self.start_device(stage, false);
-        let mut client = Client::new(OWNER);
-        let (host, id) = (&self.coordinator.host, self.installation.as_str());
-        client.approve(host, id, pairing).await;
-        let deadline = Instant::now() + LONG;
-        let knows = || {
-            let log = self.coordinator.log.lock().unwrap();
-            log.iter()
-                .any(|line| line.starts_with("hello ") && line.contains(SEALED_CAPABILITY))
-        };
-        while !knows() {
-            assert!(Instant::now() < deadline, "the device is no member");
-            sleep(Duration::from_millis(5)).await;
+    fn start(&self) -> Started {
+        self.start_with(&[])
+    }
+
+    fn start_as_service(&self) -> Started {
+        self.start_with(&["--as-service"])
+    }
+
+    fn start_with(&self, more: &[&str]) -> Started {
+        self.start_command("run", more)
+    }
+
+    fn start_command(&self, command: &str, more: &[&str]) -> Started {
+        let config = self.device.place.join("config.toml");
+        let command = [command, "--config", config.to_str().unwrap()];
+        self.device.start(&self.env, &[&command, more].concat())
+    }
+
+    /// The exit code of `byok doctor` says if the device needs a person.
+    async fn assert_doctor_says(&self, needs: bool, words: &[&str]) {
+        let before = self.device.log().len();
+        let doctor = self.start_command("doctor", &[]);
+        let exit = self.device.exit(doctor).await;
+        let said = self.device.log().split_off(before);
+        assert_eq!(exit, i32::from(needs), "{said}");
+        for words in words {
+            assert!(said.contains(words), "{words}: {said}");
         }
-        device.kill();
-        self.client = Some(client);
     }
 
     async fn submit(&self, run: &str, prompt: &str) {
+        self.submit_with(run, prompt, json!({})).await;
+    }
+
+    async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
         let mut offer = offer_payload("agent-1");
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+        }
+        offer["target"] = self.target.clone();
         offer["instruction"] = prompt.into();
-        offer["target"]["harnessId"] = self.agent.runtime.as_str().into();
-        offer["target"]["selection"] = self.selection.clone();
         let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
         let Payload::TaskOffer(offer) = offer.unwrap() else {
             unreachable!()
         };
-        let offer = match &self.client {
-            Some(client) => client.seal(
-                only_attempt(run).as_str(),
-                self.installation.as_str(),
-                *offer,
-            ),
-            None => *offer,
-        };
-        let work = Submission {
+        let work = Work {
             run: run_id(run),
             installation: self.installation.clone(),
-            offer,
+            offer: *offer,
             home: Home::Writer,
             wait: 60 * 60_000,
             retry: Retry::default(),
@@ -447,49 +537,47 @@ impl Host {
         app.runs.submit(&tenant(OWNER), work, now).await.unwrap();
     }
 
-    /// Runs the device in this process until its work is done.
-    async fn play(&self, stage: &Stage, is_free: fn(&Stage)) {
-        let (agent, server) = (self.agent.clone(), &self.coordinator.server);
-        play(stage, agent, server, Some(self), is_free, false).await;
+    async fn outcome(&self, run: &str) -> String {
+        let (attempt, mut outcome) = (format!("{run}.1"), None);
+        let host = &self.coordinator.host;
+        let has_ended = async || {
+            outcome = host.outcome(OWNER, &attempt).await;
+            outcome.is_some()
+        };
+        self.device.until(run, has_ended).await;
+        outcome.unwrap()
     }
 
-    /// Starts the device in a process that can be killed.
-    fn start_device(&self, stage: &Stage, stops: bool) -> Started {
-        let agent = serde_json::to_string(&self.agent).unwrap();
-        fs::write(stage.path("agent.json"), agent).unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["device", "--exact", "--nocapture"])
-            .env(STAGE, &stage.0)
-            .env(HOST, &self.coordinator.server)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        if stops {
-            command.env(STOPS, "");
-        }
-        Started(command.spawn().unwrap())
+    async fn assert_completed(&self, run: &str) {
+        let outcome = self.outcome(run).await;
+        let log = self.device.log();
+        assert!(outcome.starts_with("Completed"), "{outcome}: {log}");
     }
 
-    async fn phase(&self, run: &str) -> run::Phase {
-        self.coordinator.host.phase(OWNER, run).await
-    }
-
-    async fn attempt(&self, run: &str) -> attempt::Phase {
-        let store = self.coordinator.host.app.runs.store();
-        let attempt = store.load(&tenant(OWNER), &only_attempt(run)).await;
-        attempt.unwrap().unwrap().value.phase().clone()
-    }
-
-    async fn has_open_run(&self) -> bool {
-        let store = self.coordinator.host.app.runs.store();
-        let open = store.open_run(&tenant(OWNER), &self.installation).await;
-        open.unwrap().is_some()
-    }
-
-    /// The payloads of the results that it has kept.
+    /// The payloads of the results that the Host has kept, in their order.
     fn results(&self) -> Vec<String> {
         let kept = self.coordinator.host.contents.kept.lock().unwrap();
         kept.iter().map(|(_, payload)| payload.clone()).collect()
+    }
+
+    fn answers(&self) -> Vec<String> {
+        let completes = self.completes().into_iter();
+        completes.map(|complete| complete.summary).collect()
+    }
+
+    fn completes(&self) -> Vec<PlainComplete> {
+        let answer = |payload: String| {
+            let complete = Payload::decode(MessageType::TaskComplete, &payload).unwrap();
+            let Payload::TaskComplete(complete) = complete else {
+                unreachable!()
+            };
+            let Complete::Plain(complete) = *complete else {
+                panic!("nothing is sealed")
+            };
+            assert!(!complete.session_ref.is_empty());
+            complete
+        };
+        self.results().into_iter().map(answer).collect()
     }
 
     /// How many messages of this type came in.
@@ -498,273 +586,322 @@ impl Host {
         let log = self.coordinator.log.lock().unwrap();
         log.iter().filter(|entry| **entry == line).count()
     }
+}
 
-    /// The Host has what the agent said.
-    async fn assert_completed(&self, run: &str, answer: &str) {
-        let phase = self.phase(run).await;
-        let run::Phase::Ended {
-            conclusion: Conclusion::Completed { result },
-        } = &phase
-        else {
-            let log = self.coordinator.log.lock().unwrap();
-            panic!("{phase:?} {log:#?}")
-        };
-        let kept = self.coordinator.host.contents.kept.lock().unwrap().clone();
-        let (_, payload) = kept.iter().find(|(digest, _)| digest == result).unwrap();
-        let complete = Payload::decode(MessageType::TaskComplete, payload).unwrap();
-        let Payload::TaskComplete(complete) = complete else {
+/// The instructions of an agent, as they come from the Host.
+#[cfg(unix)]
+mod projection {
+    use super::*;
+    use async_trait::async_trait;
+    use byok_device::profiles::{Profiles, ProjectionError, Receipts};
+    use byok_store::SqliteProfileStore;
+    use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+    use std::sync::Arc;
+
+    pub const PERSONA: &str = "You keep the lighthouse at the end of the pier.";
+    /// Of the canonical content.
+    const HASH: &str = "sha256:9d293c2504301b50db783550827f363893c45c02d16d2cbe29accad979492edc";
+
+    /// The Host has every answer.
+    struct Heard;
+
+    #[async_trait]
+    impl Receipts for Heard {
+        async fn complete(
+            &self,
+            completion: &HomeProjectionCompletion,
+        ) -> Result<(), ProjectionError> {
+            assert_eq!(completion.outcome, HomeProjectionOutcome::Applied);
+            Ok(())
+        }
+    }
+
+    /// Takes it as a device does, while none runs.
+    pub async fn take(file: &Path) {
+        let push = json!({
+            "requestId": "00000000-0000-4000-8000-000000000001",
+            "agentRef": {"agentId": "agent-1", "profileRevision": "1"},
+            "projectionHash": HASH,
+            "projection": {"persona": PERSONA, "schemaVersion": "bot-profile.v1"},
+        });
+        let push = Payload::decode(MessageType::AgentHomeProjection, &push.to_string());
+        let Payload::AgentHomeProjection(push) = push.unwrap() else {
             unreachable!()
         };
-        match (*complete, &self.client) {
-            (Complete::Plain(complete), None) => {
-                assert_eq!(complete.summary, answer);
-                assert!(!complete.session_ref.is_empty());
-            }
-            (Complete::Sealed(complete), Some(client)) => {
-                let agent = complete.evidence.agent_ref.as_ref().unwrap();
-                let agent = AgentRef {
-                    agent_id: agent.agent_id.as_str().into(),
-                    profile_revision: agent.profile_revision.as_str().into(),
-                };
-                let (task, device) = (only_attempt(run), self.installation.as_str());
-                let opened = client.open(task.as_str(), device, agent, &complete.sealed);
-                assert_eq!(opened["summary"], answer);
-                assert!(!has_stored(&self.coordinator.host, answer));
-            }
-            (complete, _) => panic!("{complete:?}"),
-        }
+        let store = SqliteProfileStore::open(file).unwrap();
+        let profiles = Profiles::new(Arc::new(store), Arc::new(Heard));
+        profiles.take(*push).await.unwrap();
     }
 }
 
 // --- The checks ---------------------------------------------------------------------------------
 
-const RUN: &str = "run-1";
-const NEXT: &str = "run-2";
-
-async fn completes(stage: &Stage, host: Host, prompt: &str, answer: &str) {
-    host.submit(RUN, prompt).await;
-    host.play(stage, |_| {}).await;
-    host.assert_completed(RUN, answer).await;
+async fn a_task_comes_back(agent: Agent) {
+    let scene = Scene::new(agent).await;
+    let [short, _] = scene.agent.prompts();
+    scene.submit("run-1", short).await;
+    let running = scene.start();
+    scene.assert_completed("run-1").await;
+    scene.device.stop(running).await;
+    assert_eq!(scene.answers(), [scene.agent.answer()]);
+    assert_eq!(scene.agent.tasks(), 1);
+    let hello = scene.coordinator.hello.lock().unwrap().clone().unwrap();
+    let id = scene.target["harnessId"].to_string();
+    assert!(hello.contains(&format!("\"id\":{id}")), "{hello}");
+    if let Agent::Scripted { stage, .. } = &scene.agent {
+        // The spelling that every program takes, whatever the system calls the home directory.
+        let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+        let temporary = format!("\"TEMP\"={:?}", scene.device.root.join("tmp"));
+        assert!(env.contains(temporary.trim_end_matches('"')), "{env}");
+    }
 }
 
-/// The device is killed while its agent works. `is_free` runs before the next task gets the home.
-async fn interrupts(
-    stage: &Stage,
-    host: Host,
-    [endless, short]: [&str; 2],
-    answer: &str,
-    works: impl Fn() -> bool,
-    is_free: fn(&Stage),
-) {
-    host.submit(RUN, endless).await;
-    let device = host.start_device(stage, false);
-    let deadline = Instant::now() + LONG;
-    while !(works() && matches!(host.attempt(RUN).await, attempt::Phase::Running { .. })) {
-        assert!(Instant::now() < deadline, "the agent does not work");
-        sleep(Duration::from_millis(5)).await;
+#[cfg(unix)]
+async fn a_result_document_comes_back(rig: Rig) {
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let projection = json!({
+        "mode": "result-document", "contract": "c", "schema": { "type": "object" },
+    });
+    // The second one goes on with the session, after the device has started again.
+    let mut session = json!({ "mode": "fresh" });
+    for run in ["run-1", "run-2"] {
+        let changes = json!({ "terminalProjection": projection, "session": session });
+        scene.submit_with(run, "[[ask]]", changes).await;
+        let running = scene.start();
+        scene.assert_completed(run).await;
+        scene.device.stop(running).await;
+        let complete = scene.completes().pop().unwrap();
+        assert_eq!(complete.document.unwrap().json().to_text(), "{}");
+        session = json!({ "mode": "resume", "sessionRef": complete.session_ref });
     }
-    device.kill();
-
-    host.submit(NEXT, short).await;
-    host.play(stage, is_free).await;
-    let settled = host.attempt(RUN).await;
-    assert!(
-        matches!(
-            &settled,
-            attempt::Phase::Settled {
-                settlement: Settlement::Installation {
-                    report: Report::Interrupted,
-                    ..
-                }
-            }
-        ),
-        "{settled:?}"
-    );
-    let phase = host.phase(RUN).await;
-    let failed = matches!(
-        phase,
-        run::Phase::Ended {
-            conclusion: Conclusion::Failed { .. }
-        }
-    );
-    assert!(failed, "{phase:?}");
-    host.assert_completed(NEXT, answer).await;
-    // Nothing ran twice.
-    let attempts = [RUN, NEXT].map(|run| only_attempt(run).to_string());
-    assert_eq!(notes(stage, "admitted"), attempts);
+    let Agent::Real(rig) = &scene.agent else {
+        unreachable!()
+    };
+    let log = format!("{:?}", rig.model.asked());
+    assert!(log.contains("the outcome is accepted"), "{log}");
 }
 
-/// The device is killed when the end is in the journal, and nothing has left for the Host.
-async fn delivers_a_stored_end(stage: &Stage, host: Host, prompt: &str, answer: &str) {
-    host.submit(RUN, prompt).await;
-    let device = host.start_device(stage, true);
-    let stopped = stage.path("stopped");
-    let deadline = Instant::now() + LONG;
-    while !stopped.exists() {
-        assert!(Instant::now() < deadline, "no end is stored");
-        sleep(Duration::from_millis(5)).await;
+/// In the first turn, after a resume, and in the resume after a kill of the device.
+#[cfg(unix)]
+async fn the_instructions_of_the_host_stay(rig: Rig) {
+    let scene = Scene::new(Agent::Real(rig)).await;
+    let device = &scene.device;
+    let asked = || {
+        let Agent::Real(rig) = &scene.agent else {
+            unreachable!()
+        };
+        rig.model.asked()
+    };
+    // The first start makes the file for them.
+    let running = scene.start();
+    let is_ready = async || device.log().contains(RUNS);
+    device.until("the device runs", is_ready).await;
+    device.stop(running).await;
+    projection::take(&device.database("profiles-")).await;
+
+    scene.submit("run-1", "[[say one]]").await;
+    let running = scene.start();
+    scene.assert_completed("run-1").await;
+    device.stop(running).await;
+    let session = scene.completes().pop().unwrap().session_ref;
+    let resumed = || json!({ "session": { "mode": "resume", "sessionRef": session } });
+
+    scene.submit_with("run-2", "[[endless]]", resumed()).await;
+    let running = scene.start();
+    let is_at_work = async || asked().len() == 2;
+    device.until("the agent is at work", is_at_work).await;
+    device.kill(running);
+
+    let running = scene.start();
+    let killed = scene.outcome("run-2").await;
+    assert!(killed.contains("\"interrupted\""), "{killed}");
+    scene.submit_with("run-3", "[[say three]]", resumed()).await;
+    scene.assert_completed("run-3").await;
+    device.stop(running).await;
+    let asked = asked();
+    assert_eq!(asked.len(), 3);
+    for (_, body) in asked {
+        let body = body.to_string();
+        // The later ones are the same session.
+        assert!(body.contains("say one"), "{body}");
+        assert!(body.contains(projection::PERSONA), "{body}");
     }
-    device.kill();
-    let stored = journal(stage).load(&only_attempt(RUN)).await;
+}
+
+async fn a_kill_at_work_is_reported(agent: Agent) {
+    let scene = Scene::new(agent).await;
+    let [short, endless] = scene.agent.prompts();
+    scene.submit("run-1", endless).await;
+    let running = scene.start();
+    let device = &scene.device;
+    let is_at_work = async || scene.arrived("task.started") > 0 && scene.agent.is_at_work();
+    device.until("the agent is at work", is_at_work).await;
+    device.kill(running);
+
+    let running = scene.start();
+    let is_ready = async || device.log().matches(RUNS).count() == 2;
+    device.until("the device goes on", is_ready).await;
+    scene.agent.assert_gone();
+    scene.submit("run-2", short).await;
+    let killed = scene.outcome("run-1").await;
+    assert!(killed.contains("\"interrupted\""), "{killed}");
+    scene.assert_completed("run-2").await;
+    device.stop(running).await;
+    assert_eq!(scene.answers(), [scene.agent.answer()]);
+    assert_eq!(scene.agent.tasks(), 2, "nothing ran twice");
+}
+
+/// The network loses the reports until the device is killed.
+async fn a_stored_end_arrives_once_after_a_kill(agent: Agent) {
+    let scene = Scene::new(agent).await;
+    let [short, _] = scene.agent.prompts();
+    scene.coordinator.lost.store(true, SeqCst);
+    scene.submit("run-1", short).await;
+    let running = scene.start();
+    let is_lost = async || scene.coordinator.logged("task.complete lost");
+    scene.device.until("the end is lost", is_lost).await;
+    scene.device.kill(running);
+    let journal = SqliteJournal::open(&scene.device.database("journal-")).unwrap();
+    let stored = journal.load(&attempt("run-1.1")).await.unwrap();
+    drop(journal);
     let Some(Entry {
         report: Some(report),
         ..
-    }) = stored.unwrap()
+    }) = stored
     else {
         panic!("the journal has no report")
     };
-    assert_eq!(host.arrived("task.complete"), 0);
-    assert!(host.has_open_run().await);
+    assert_eq!(scene.arrived("task.complete"), 0);
 
-    host.play(stage, |_| {}).await;
-    assert_eq!(host.arrived("task.complete"), 1);
+    scene.coordinator.lost.store(false, SeqCst);
+    let running = scene.start();
+    scene.assert_completed("run-1").await;
+    scene.device.stop(running).await;
+    assert_eq!(scene.arrived("task.complete"), 1);
     let report = Envelope::decode(&report).unwrap();
-    assert_eq!(host.results(), [report.payload()]);
-    host.assert_completed(RUN, answer).await;
-    assert_eq!(notes(stage, "admitted"), [only_attempt(RUN).to_string()]);
+    assert_eq!(scene.results(), [report.payload()]);
+    assert_eq!(scene.agent.tasks(), 1);
 }
 
-/// The agent is a process that never ends by itself.
-mod scripted {
-    use super::*;
+async fn a_device_stops_and_goes_on() {
+    let scene = Scene::new(Agent::scripted()).await;
+    let (device, stage) = (&scene.device, scene.agent.stage());
+    let twice = ["run", "--agent", "scripted", "--agent", "scripted"];
+    let twice = device.start(&scene.env, &twice);
+    assert_eq!(device.exit(twice).await, 2, "{}", device.log());
+    let healthy = ["knows this device", "scripted can take tasks"];
+    scene.assert_doctor_says(false, &healthy).await;
+    let running = scene.start();
+    scene.submit("short", PROMPTS.short).await;
+    scene.assert_completed("short").await;
+    let other = scene.start();
+    assert_eq!(device.exit(other).await, 5, "one root, one device");
+    let busy = ["byok runs", "scripted can take tasks"];
+    scene.assert_doctor_says(false, &busy).await;
+    // Neither the settings of byok nor its keys go to an agent.
+    let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+    assert!(!env.contains("BYOK_"), "{env}");
 
-    async fn scene() -> (tempfile::TempDir, Stage, Host) {
-        let directory = tempfile::tempdir().unwrap();
-        let stage = Stage(stage::real(directory.path()));
-        let worker = env!("CARGO_BIN_EXE_byok-worker-scripted").into();
-        let agent = Agent::new("scripted", worker, stage.launch());
-        let host = Host::start(&stage, agent, None, None).await;
-        (directory, stage, host)
-    }
+    // A task that is at work is over with the device, and the Host knows it at once.
+    scene.submit("endless", PROMPTS.endless).await;
+    let is_at_work = async || scene.agent.tasks() == 2;
+    device.until("the agent is at work", is_at_work).await;
+    device.stop(running).await;
+    stage.assert_gone();
+    let outcome = scene.coordinator.host.outcome(OWNER, "endless.1").await;
+    let outcome = outcome.unwrap_or_else(|| panic!("{}", device.log()));
+    assert!(outcome.starts_with("Failed"), "{outcome}");
+    assert!(outcome.contains("retryable: false"), "{outcome}");
 
-    async fn sealed_scene() -> (tempfile::TempDir, Stage, Host) {
-        let directory = tempfile::tempdir().unwrap();
-        let stage = Stage(stage::real(directory.path()));
-        let worker = env!("CARGO_BIN_EXE_byok-worker-scripted").into();
-        let agent = Agent::new("scripted", worker, stage.launch());
-        let pairing = secret();
-        let mut host = Host::start(&stage, agent, None, Some(&pairing)).await;
-        host.seal(&stage, &pairing).await;
-        (directory, stage, host)
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_task_comes_back_to_the_host() {
-        let (_directory, stage, host) = scene().await;
-        completes(&stage, host, "hello", "hello").await;
-        stage.assert_gone();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_device_that_is_killed_at_work_reports_it_and_frees_the_home() {
-        let (_directory, stage, host) = scene().await;
-        let prompts = [PROMPTS.endless, PROMPTS.short];
-        let works = || stage.is_up("agent");
-        let gone = Stage::assert_gone;
-        interrupts(&stage, host, prompts, PROMPTS.short, works, gone).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stored_end_reaches_the_host_once_after_a_kill() {
-        let (_directory, stage, host) = scene().await;
-        delivers_a_stored_end(&stage, host, "hello", "hello").await;
-    }
-
-    /// Long enough to be in no other text.
-    const SECRET: &str = "what only the members read";
-
-    /// The client approved a device that was killed then. Every start has to verify the chain again,
-    /// and the offer is there before it did.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_sealed_task_survives_a_kill_at_work_and_the_host_reads_nothing() {
-        let (_directory, stage, host) = sealed_scene().await;
-        let prompts = [PROMPTS.endless, SECRET];
-        let works = || stage.is_up("agent");
-        interrupts(&stage, host, prompts, SECRET, works, Stage::assert_gone).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_sealed_end_reaches_the_host_once_after_a_kill() {
-        let (_directory, stage, host) = sealed_scene().await;
-        delivers_a_stored_end(&stage, host, SECRET, SECRET).await;
-    }
-}
-
-/// The same with a real program and the loopback model.
-#[cfg(unix)]
-macro_rules! real_agent {
-    ($name:ident, $agent:ident, $why:literal) => {
-        mod $name {
-            use super::*;
-            use crate::real::{Rig, processes, $agent};
-
-            async fn scene() -> (Rig, Host) {
-                let rig = Rig::new(&$agent);
-                let agent = Agent::new($agent.id, rig.program(), rig.launch());
-                let provider = $agent.needs_profile.then(|| rig.model.url(""));
-                let host = Host::start(&rig.stage, agent, provider, None).await;
-                (rig, host)
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            #[ignore = $why]
-            async fn a_task_comes_back_to_the_host() {
-                let (rig, host) = scene().await;
-                completes(&rig.stage, host, "[[say hi]]", "hi").await;
-                let keys = rig.model.asked().into_iter().map(|(key, _)| key);
-                assert_eq!(keys.collect::<Vec<_>>(), [real::OWN_KEY]);
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            #[ignore = $why]
-            async fn a_device_that_is_killed_at_work_reports_it_and_frees_the_home() {
-                let (rig, host) = scene().await;
-                let works = || {
-                    if rig.model.asked().is_empty() {
-                        return false;
-                    }
-                    for pid in [rig.worker(), rig.agent_process()] {
-                        note(&rig.stage, "pids", &pid);
-                    }
-                    true
-                };
-                let gone = |stage: &Stage| {
-                    for pid in notes(stage, "pids") {
-                        assert_eq!(processes::args_and_env(&pid), "", "{pid} still runs");
-                    }
-                };
-                let prompts = ["[[endless]]", "[[say hi]]"];
-                interrupts(&rig.stage, host, prompts, "hi", works, gone).await;
-                assert!(!notes(&rig.stage, "pids").is_empty());
-                assert_eq!(rig.model.asked().len(), 2);
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            #[ignore = $why]
-            async fn a_stored_end_reaches_the_host_once_after_a_kill() {
-                let (rig, host) = scene().await;
-                delivers_a_stored_end(&rig.stage, host, "[[say hi]]", "hi").await;
-                assert_eq!(rig.model.asked().len(), 1);
-            }
+    // Offered while no device runs.
+    scene.submit("later", PROMPTS.short).await;
+    let service = device.root.join("service.log");
+    let running = if cfg!(unix) {
+        for file in [".zshenv", ".bash_profile", ".profile"] {
+            fs::write(device.place.join(file), "export NAMED=1 UNNAMED=1\n").unwrap();
         }
+        scene.start_as_service()
+    } else {
+        scene.start()
     };
+    scene.assert_completed("later").await;
+    if cfg!(unix) {
+        let env = fs::read_to_string(stage.path("agent.env")).unwrap();
+        assert!(env.contains(r#""NAMED"="1""#), "{env}");
+        assert!(!env.contains("UNNAMED"), "{env}");
+    }
+    let app = &scene.coordinator.host.app;
+    let revoked = app.revoke(&tenant(OWNER), &scene.installation).await;
+    assert!(revoked.unwrap());
+    // A service manager would start it again after any other code.
+    let code = if cfg!(unix) { 0 } else { 4 };
+    assert_eq!(device.exit(running).await, code, "{}", device.log());
+    if cfg!(unix) {
+        let log = fs::read_to_string(service).unwrap();
+        assert!(log.contains("revoked"), "{log}");
+    }
+
+    let revoked = ["revoked this device", "Run: byok --config", " pair http"];
+    scene.assert_doctor_says(true, &revoked).await;
+
+    // Both can hold what the user asked and what the agent said.
+    assert!(!device.files("mailbox-").is_empty());
+    assert!(!device.files("journal-").is_empty());
+    let unpair = device.start(&BTreeMap::new(), &["unpair"]);
+    assert_eq!(device.exit(unpair).await, 0, "{}", device.log());
+    assert_eq!(device.files("mailbox-"), Vec::<PathBuf>::new());
+    assert_eq!(device.files("journal-"), Vec::<PathBuf>::new());
+    assert_eq!(device.files("profiles-"), Vec::<PathBuf>::new());
+    assert_eq!(device.exit(scene.start()).await, 3);
+    let unpaired = ["not paired", "pair <HOST URL>", "scripted can take tasks"];
+    scene.assert_doctor_says(true, &unpaired).await;
 }
 
-#[cfg(unix)]
-real_agent!(
-    codex,
-    CODEX,
-    "needs the path of a real Codex in BYOK_TEST_CODEX"
-);
-#[cfg(unix)]
-real_agent!(
-    claude,
-    CLAUDE,
-    "needs the path of a real Claude Code in BYOK_TEST_CLAUDE"
-);
-#[cfg(unix)]
-real_agent!(
-    pi,
-    PI,
-    "needs the path of a real pi-runtime in BYOK_TEST_PI"
-);
+/// After this nothing proves whom the worker started.
+fn damage_the_record(scene: &Scene) {
+    let agent = format!(".{}.", scene.agent.stage().pid("agent"));
+    let records = fs::read_dir(scene.device.root.join("processes")).unwrap();
+    let mut records = records.map(|entry| entry.unwrap().path());
+    let record = records.find(|path| path.to_str().unwrap().contains(&agent));
+    fs::write(record.unwrap(), "seen").unwrap();
+}
+
+async fn a_stop_before_the_last_agents_ended_says_so() {
+    let scene = Scene::new(Agent::scripted()).await;
+    let (device, stage) = (&scene.device, scene.agent.stage());
+    scene.submit("endless", PROMPTS.endless).await;
+    let running = scene.start();
+    let is_up = async || scene.agent.tasks() == 1;
+    device.until("the agent is up", is_up).await;
+    stage::freeze(&stage.pid("worker"));
+    device.kill(running);
+    damage_the_record(&scene);
+
+    let running = scene.start();
+    let waits = "waiting for the agents of the last run";
+    let is_waiting = async || device.log().contains(waits);
+    device.until("the device waits", is_waiting).await;
+    device.ask_to_stop(&running);
+    assert_eq!(device.exit(running).await, 5, "{}", device.log());
+    stage.until_gone();
+}
+
+/// The Host cancels a session that never opens, and nobody can say any more whom its worker started.
+async fn a_device_that_lost_an_agent_stops() {
+    let mut scene = Scene::new(Agent::scripted()).await;
+    scene.env.insert(HOLD.into(), "1".into());
+    let (device, stage) = (&scene.device, scene.agent.stage());
+    let running = scene.start();
+    scene.submit("lost", PROMPTS.short).await;
+    let is_up = async || scene.agent.tasks() == 1;
+    device.until("the agent is up", is_up).await;
+    stage::freeze(&stage.pid("worker"));
+    damage_the_record(&scene);
+    let app = &scene.coordinator.host.app;
+    let (owner, run) = (tenant(OWNER), run_id("lost"));
+    let now = app.environment.now();
+    let cancelled = app.runs.cancel(&owner, &run, "enough".into(), now);
+    cancelled.await.unwrap();
+    assert_eq!(device.exit(running).await, 6, "{}", device.log());
+    stage.until_gone();
+}

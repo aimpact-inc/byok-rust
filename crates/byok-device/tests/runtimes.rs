@@ -3,42 +3,34 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
-use byok_device::admission::TaskAdmission;
-use byok_device::connection::Speaker;
-use byok_device::executions::Declined;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
-use byok_device::mailbox::Connection;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Chosen, Refusal, Runtimes};
-use byok_device::tasks::TaskOutbox;
-use byok_device::workspaces::{Admission as _, Place};
-use byok_kernel::device::Offer;
-use byok_kernel::{AgentId, AttemptId, Executor};
+use byok_kernel::Executor;
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Descriptor, FileRoot, Found, Launch, OpenError, Protocol, Provider, ProviderKey, Runtime,
     Session, Unavailable, UnavailableCause,
 };
-use byok_store::SqliteMailbox;
 use byok_wire::v9::Checked;
 use byok_wire::v9::common::{
-    HarnessId, ProviderProfileBinding, ProviderProfileRef, ProviderProfileRevision,
-    ReasoningEffort, ServiceTier, Uuid,
+    HarnessId, ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
+    ProviderProfileRevision, ReasoningEffort, ServiceTier, Uuid,
 };
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget, ModelId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::watch;
 
 const MARKER: &str = "sk-marker-91ad";
+/// The probe of an agent with this model has no end.
+const HANGS: &str = "hangs";
 
-#[derive(Default)]
-struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Secrets for Memory {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
@@ -70,6 +62,10 @@ impl Runtime for Agent {
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        let model = launch.provider.as_ref().map(|provider| &*provider.model);
+        if model == Some(HANGS) {
+            std::future::pending::<()>().await;
+        }
         match &self.lacks {
             // An agent without a subscription still runs for everybody else.
             Some(OpenError::Missing(_)) if !launch.subscription => {}
@@ -110,8 +106,11 @@ fn built_in() -> Candidate {
         id: Executor::new("built-in").unwrap(),
         tool_gate: true,
         file_scope: true,
+        usage_per_request: false,
+        read_only: false,
         provider: true,
         provider_key: true,
+        images: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     };
     let lacks = None;
@@ -123,6 +122,7 @@ fn built_in() -> Candidate {
 
 struct Device {
     providers: Arc<Providers>,
+    memory: Memory,
     profile: ProviderProfileBinding,
     keyless: ProviderProfileBinding,
     _directory: TempDir,
@@ -133,7 +133,8 @@ impl Device {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
-        let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
+        let memory = Memory::default();
+        let providers = Providers::open(&root, Box::new(memory.clone())).unwrap();
         let put = |name: &str, key| {
             let name = ProviderProfileRef::new(name).unwrap();
             let capabilities = Capabilities::new(Vec::new()).unwrap();
@@ -144,6 +145,7 @@ impl Device {
             profile: put("main", KeyChange::Set(ProviderKey::new(MARKER.into()))),
             keyless: put("keyless", KeyChange::Missing),
             providers: Arc::new(providers),
+            memory,
             _directory: directory,
         }
     }
@@ -182,6 +184,8 @@ fn launch() -> Launch {
         mcp_servers: Vec::new(),
         tool_gate: None,
         file_scope: None,
+        read_only: false,
+        images: false,
     }
 }
 
@@ -314,6 +318,43 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
     }
 }
 
+/// A session keeps it, so it does not depend on the offer.
+#[tokio::test]
+async fn a_launch_says_whether_the_model_sees_images() {
+    let device = Device::new();
+    let name = ProviderProfileRef::new("seeing").unwrap();
+    let images = Capabilities::new(vec![ProviderModelCapability::ImageInput]).unwrap();
+    let seeing = device
+        .providers
+        .put(&name, provider(), &images, KeyChange::NotNeeded);
+    let seeing = seeing.unwrap().binding;
+    let runtimes = device.runtimes(vec![cli("cli", None), built_in()]);
+    let profile = |provider_profile: &ProviderProfileBinding| HarnessSelection::ByokProfile {
+        provider_profile: provider_profile.clone(),
+        model_id: None,
+    };
+    for (id, selection, sees) in [
+        ("cli", HarnessSelection::DeviceDefault {}, false),
+        ("built-in", profile(&device.profile), false),
+        ("built-in", profile(&seeing), true),
+    ] {
+        let target = Checked::new(of(id, selection)).unwrap();
+        let target = ExecutionTarget::Harness(target);
+        let plain = runtimes.choose(&target, launch(), false).await;
+        assert_eq!(plain.unwrap().launch.images, sees);
+        let images = Launch {
+            images: true,
+            ..launch()
+        };
+        let with_images = runtimes.choose(&target, images, false).await;
+        if sees {
+            assert!(with_images.unwrap().launch.images);
+        } else {
+            assert_eq!(why(with_images), lasting("bad_request"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_option_that_the_runtime_would_ignore_is_refused() {
     let device = Device::new();
@@ -353,6 +394,12 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     };
     let refused = runtimes.choose(&target, scoped, false).await;
     assert_eq!(why(refused), lasting("file_scope_unsupported"));
+    let read_only = Launch {
+        read_only: true,
+        ..launch()
+    };
+    let refused = runtimes.choose(&target, read_only, false).await;
+    assert_eq!(why(refused), lasting("coordinator_unsupported"));
 }
 
 fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
@@ -422,6 +469,23 @@ async fn the_device_chooses_the_first_runtime_that_can() {
     let chosen = auto(candidates, false).await.unwrap();
     assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
 
+    // A session belongs to one of them, and the Host can begin another.
+    let gone = || {
+        cli(
+            "gone",
+            Some(OpenError::NotResumable("/home/somebody".into())),
+        )
+    };
+    let chosen = auto(vec![gone(), cli("one", None)], false).await.unwrap();
+    assert_eq!(chosen.runtime.descriptor().id.as_str(), "one");
+    let refused = auto(vec![built_in(), gone()], false).await;
+    assert!(!format!("{refused:?}").contains("somebody"));
+    let lost = ("reader_session_unavailable".into(), None, false);
+    assert_eq!(why(refused), lost);
+    // The session can be of the one that is absent for now.
+    let refused = why(auto(vec![gone(), absent()], false).await);
+    assert_eq!(refused.0, "runtime_unavailable");
+
     let none = Some("none_available".into());
     let refused = why(auto(vec![built_in(), absent()], false).await);
     assert_eq!(refused, ("runtime_unavailable".into(), none, true));
@@ -431,70 +495,71 @@ async fn the_device_chooses_the_first_runtime_that_can() {
 }
 
 #[tokio::test]
-async fn an_admitted_task_has_everything_that_its_offer_says() {
+async fn a_scan_names_what_an_offer_can_ask_for() {
     let device = Device::new();
-    let agent = |id: &str| {
-        let descriptor = Descriptor {
-            id: Executor::new(id).unwrap(),
-            resume: true,
-            tool_gate: true,
-            ..ScriptedRuntime::plain().descriptor().clone()
-        };
-        let runtime = Arc::new(Agent {
-            descriptor,
-            lacks: None,
-        });
-        Candidate {
-            runtime,
-            executable: None,
-        }
+    let homes = tempfile::tempdir().unwrap();
+    let root = homes.path().canonicalize().unwrap().join("root");
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let scan = async |candidates| {
+        let runtimes = device.runtimes(candidates);
+        let scan = runtimes.scan(&homes, BTreeMap::new(), false).await;
+        scan.unwrap()
     };
-    let runtimes = device.runtimes(vec![cli("cli", None), agent("agent")]);
-    let env = BTreeMap::from([("NAME".into(), "value".into())]);
-    let mailbox = tempfile::tempdir().unwrap();
-    let mailbox = SqliteMailbox::open(&mailbox.path().join("mailbox")).unwrap();
-    let (post, _connection) = Connection::open(Arc::new(mailbox)).await.unwrap();
-    let speaker = Speaker {
-        device_id: "device-1".into(),
-        client_version: None,
-        ingress: watch::channel(None).1,
+    let old = cli("old", unavailable(UnavailableCause::TooOld));
+    let found = scan(vec![cli("cli", None), old, built_in()]).await;
+    let usable = found.usable.iter().map(|agent| {
+        let modes = &agent.capabilities.selection.selection_modes;
+        let modes = modes.iter().map(|mode| mode.as_str());
+        (agent.id.as_str(), modes.collect::<Vec<_>>())
+    });
+    let expected = [
+        ("cli", vec!["device-default", "subscription"]),
+        ("built-in", vec!["byok-profile"]),
+    ];
+    assert_eq!(usable.collect::<Vec<_>>(), expected);
+    let [blocked] = &found.unavailable[..] else {
+        panic!("{found:?}")
     };
-    let outbox = Arc::new(TaskOutbox::new(post, speaker));
-    let admission = TaskAdmission::new(runtimes, env.clone(), true, outbox);
-    let offer = Offer {
-        attempt: AttemptId::new("task-1").unwrap(),
-        agent: AgentId::new("agent-1").unwrap(),
-        seals_input: false,
-        seals_output: false,
-    };
-    let place = Place {
-        home: "/home".into(),
-        scratch: "/scratch".into(),
-        state: "/state".into(),
-    };
-    let content = |target: &str| {
-        format!(
-            r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00Z","type":"task.offer","task_id":"task-1","seq":1,"payload":{{
-                "instruction":"go","agentRef":{{"agentId":"agent-1","profileRevision":"1"}},
-                "session":{{"mode":"resume","sessionRef":"earlier"}},"target":{target},"limits":{{"maxDurationMs":5000}}
-            }}}}"#
-        )
-    };
-    let auto = content(r#"{"lane":"auto"}"#);
-    let work = admission.admit(&offer, &auto, &place).await.unwrap();
-    assert_eq!(work.runtime.descriptor().id.as_str(), "agent");
-    assert_eq!((&*work.prompt, work.host_approves), ("go", true));
-    assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
-    assert_eq!(work.launch.resume.unwrap().0, "earlier");
-    assert_eq!(
-        (work.launch.cwd, work.launch.env),
-        (place.home.clone(), env)
+    let blocked = (
+        blocked.id.as_str(),
+        blocked.cause.as_str(),
+        blocked.retryable,
     );
+    assert_eq!(blocked, ("old", "version_blocked", false));
 
-    let named = r#"{"lane":"harness","harnessId":"other","selection":{"mode":"device-default"}}"#;
-    let declined = admission.admit(&offer, &content(named), &place).await;
-    let Err(Declined::Unable(refusal)) = declined else {
-        panic!("nobody has this runtime")
+    // The profile that is left has no key.
+    let main = ProviderProfileRef::new("main").unwrap();
+    device.providers.remove(&main).unwrap();
+    let cause = async || {
+        let found = scan(vec![built_in()]).await;
+        assert!(found.usable.is_empty());
+        found.unavailable[0].cause.as_str().to_owned()
     };
-    assert_eq!(why(Err(refusal)).0, "runtime_unavailable");
+    assert_eq!(cause().await, "runtime_not_configured");
+
+    // A profile that nobody can read, or whose agent hangs, takes nothing from the others.
+    device
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(Vec::clear);
+    assert_eq!(cause().await, "probe_failed");
+    let put = |name: &str, model: &str| {
+        let provider = Provider {
+            model: model.into(),
+            ..provider()
+        };
+        let key = KeyChange::Set(ProviderKey::new(MARKER.into()));
+        let name = ProviderProfileRef::new(name).unwrap();
+        let capabilities = Capabilities::new(Vec::new()).unwrap();
+        let profile = device.providers.put(&name, provider, &capabilities, key);
+        profile.unwrap();
+    };
+    put("hung", HANGS);
+    tokio::time::pause();
+    assert_eq!(cause().await, "probe_timeout");
+    put("main", "vendor/model");
+    assert_eq!(scan(vec![built_in()]).await.usable.len(), 1);
 }

@@ -5,9 +5,11 @@ mod support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-use byok_host::http::Owner;
+use byok_host::http::{Owner, Source};
+use byok_host::runs::HomeError;
+use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
-use byok_kernel::{InstallationId, Lane};
+use byok_kernel::{AgentId, InstallationId, Lane};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -123,6 +125,44 @@ async fn a_cancelled_offer_is_not_delivered_and_its_cancellation_is() {
         page["events"][0]["payload"],
         json!({ "reason": "not needed" })
     );
+}
+
+#[tokio::test]
+async fn a_device_can_go_on_after_its_old_work_was_forgotten() {
+    let host = Host::new();
+    let device = host.pair("a", 1).await;
+    for run in ["done", "withdrawn", "open"] {
+        host.offer("a", run, &device.id).await;
+    }
+    for report in [claim(1, "done.1", &device), complete(2, "done.1")] {
+        assert_eq!(host.outcome_of(&device, report).await, "accepted -");
+    }
+    let runs = &host.app.runs;
+    runs.cancel(&tenant("a"), &run_id("withdrawn"), "".into(), START)
+        .await
+        .unwrap();
+    let late = Keep::DEFAULT.after(START);
+    let page = runs.clean(Keep::DEFAULT, late, None, 1).await.unwrap();
+    assert!(page.failed.is_empty() && page.next.is_some());
+    let page = runs.clean(Keep::DEFAULT, late, page.next.as_ref(), 9).await;
+    assert_eq!(page.unwrap().next, None);
+
+    // Its position is that of a message that is gone.
+    for query in ["cursor=0", "cursor=1", "cursor=3"] {
+        let (status, page) = host.poll(&device, query).await;
+        let page: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!((status, &page["cursor"]), (StatusCode::OK, &json!(4)));
+        assert_eq!(page["events"][0]["task_id"], "open.1");
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    }
+    for (report, expected) in [
+        (complete(3, "done.1"), "duplicate -"),
+        (claim(4, "done.1", &device), "rejected state_conflict"),
+        (claim(5, "withdrawn.1", &device), "rejected state_conflict"),
+        (complete(6, "withdrawn.1"), "rejected state_conflict"),
+    ] {
+        assert_eq!(host.outcome_of(&device, report).await, expected);
+    }
 }
 
 #[tokio::test]
@@ -461,6 +501,127 @@ async fn a_run_that_reads_the_home_is_offered_beside_its_writer() {
     );
 }
 
+/// The last text that a device was given: the number of its message, and the message.
+async fn given(host: &Host, device: &Device, after: u64) -> Option<(u64, Value)> {
+    let (status, body) = host.poll(device, &format!("cursor={after}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let event = body["events"].as_array().unwrap().last()?.clone();
+    assert_eq!(event["type"], "agent.home.projection");
+    assert_eq!(event["task_id"], Value::Null);
+    Some((body["cursor"].as_u64().unwrap(), event["payload"].clone()))
+}
+
+async fn answers(
+    host: &Host,
+    device: &Device,
+    question: &Value,
+    outcome: &str,
+) -> (StatusCode, Value) {
+    let id = question["requestId"].as_str().unwrap();
+    let path = format!("/byok/agent-home-projections/{id}/completion");
+    let mut body = question.clone();
+    body.as_object_mut().unwrap().remove("projection");
+    body["outcome"] = outcome.into();
+    let request = device.request(Method::PUT, &path);
+    host.send(request.body(body.to_string()).unwrap()).await
+}
+
+#[tokio::test]
+async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
+    let host = Host::new();
+    let [device, other] = [host.pair("a", 1).await, host.pair("a", 2).await];
+    let installation = InstallationId::new(device.id.as_str()).unwrap();
+    let agent = AgentId::new("agent").unwrap();
+    let give = async |text: &str| {
+        let now = host.app.environment.now();
+        let runs = &host.app.runs;
+        let tenant = tenant("a");
+        let given = runs.give_home(&tenant, &installation, &agent, text, now);
+        given.await.unwrap().0
+    };
+    let first = give(r#"Be "short"."#).await;
+    assert!(!first.is_there());
+    assert_eq!(give(r#"Be "short"."#).await, first);
+    let (seq, question) = given(&host, &device, 0).await.unwrap();
+    assert_eq!(seq, 1);
+    // The hash of the canonical JSON, computed by another program.
+    assert_eq!(
+        question["projectionHash"],
+        "sha256:ff06ba2bf6fb0896f6cf70fe4633f399632436f82a38988212547c805b47284d"
+    );
+    let projection = json!({"schemaVersion": "bot-profile.v1", "persona": r#"Be "short"."#});
+    assert_eq!(question["projection"], projection);
+    let revision = question["agentRef"]["profileRevision"].as_str().unwrap();
+    assert_eq!(revision, first.revision().to_string());
+
+    let mut wrong = question.clone();
+    wrong["projectionHash"] = format!("sha256:{}", "0".repeat(64)).into();
+    for (device, question, outcome, status) in [
+        (&other, &question, "applied", StatusCode::NOT_FOUND),
+        (&device, &wrong, "applied", StatusCode::UNPROCESSABLE_ENTITY),
+        (&device, &question, "applied", StatusCode::OK),
+        (&device, &question, "applied", StatusCode::OK),
+        (&device, &question, "idempotent", StatusCode::CONFLICT),
+    ] {
+        let (found, body) = answers(&host, device, question, outcome).await;
+        assert_eq!(found, status, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(body["status"], "applied");
+        }
+    }
+    let there = give(r#"Be "short"."#).await;
+    assert!(there.is_there());
+    assert_eq!(there.revision(), first.revision());
+    assert_eq!(given(&host, &device, 0).await, None);
+
+    // A newer text takes the place of one that nobody read, and a refused one goes out again.
+    give("Be long.").await;
+    let last = give("Be kind.").await;
+    let (seq, question) = given(&host, &device, 1).await.unwrap();
+    assert_eq!(seq, 3);
+    assert_eq!(question["projection"]["persona"], "Be kind.");
+    answers(&host, &device, &question, "stale").await;
+    let again = give("Be kind.").await;
+    assert!(!again.is_there());
+    assert!(again.revision() > last.revision());
+    assert_eq!(given(&host, &device, 3).await.unwrap().0, 4);
+
+    // A program that does not know the message would never read what comes after it.
+    let tenant = tenant("a");
+    for (number, capabilities, takes) in [
+        (1, json!([]), false),
+        (2, json!(["agent-home-projection"]), true),
+    ] {
+        let mut hello = hello(number, &device);
+        hello["payload"]["capabilities"] = capabilities;
+        assert_eq!(host.outcome_of(&device, hello).await, "accepted -");
+        let runs = &host.app.runs;
+        let given = runs.give_home(&tenant, &installation, &agent, "Be new.", START);
+        match given.await {
+            Ok(_) => assert!(takes),
+            Err(error) => assert!(!takes && matches!(error, HomeError::Unable), "{error}"),
+        }
+    }
+    give("Be kind.").await;
+
+    // The texts of a revoked device go, and those of another one stay.
+    let kept = InstallationId::new(other.id.as_str()).unwrap();
+    let agents = ["agent", "agent-2"].map(|agent| AgentId::new(agent).unwrap());
+    for (installation, agent) in [(&installation, &agents[1]), (&kept, &agents[0])] {
+        let runs = &host.app.runs;
+        let given = runs.give_home(&tenant, installation, agent, "Be kind.", START);
+        given.await.unwrap();
+    }
+    let texts = || -> i64 {
+        let sql = "SELECT count(*) FROM extension_rows WHERE body LIKE '%Be kind.%'";
+        host.file().query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(texts(), 3);
+    assert!(host.app.revoke(&tenant, &installation).await.unwrap());
+    assert_eq!(texts(), 1);
+}
+
 #[tokio::test]
 async fn a_failure_that_may_be_repeated_brings_the_next_attempt() {
     let host = Host::new();
@@ -797,4 +958,55 @@ async fn no_secret_is_stored_or_printed() {
             .windows(32)
             .any(|part| part == Sha256::digest(&device.token).as_slice())
     );
+}
+
+#[tokio::test]
+async fn one_source_has_few_attempts_in_a_minute() {
+    let host = Host::new();
+    let ask = async |path: &str, source: &str| {
+        let mut request = Request::post(path).body(String::new()).unwrap();
+        let source = Source(source.parse().unwrap());
+        request.extensions_mut().insert(source);
+        host.app.handle(request).await
+    };
+    for (path, allowed) in [("/byok/pair", 10), ("/byok/challenge", 120)] {
+        for number in 0..allowed {
+            // One client can have all of these.
+            let answer = ask(path, &format!("2001:db8::{number:x}")).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        }
+        let refused = ask(path, "2001:db8::ffff").await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "60");
+        let other = ask(path, "2001:db8:0:1::1").await;
+        assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    }
+    let token = ask("/byok/token", "2001:db8::1").await;
+    assert_eq!(token.status(), StatusCode::TOO_MANY_REQUESTS);
+    host.advance(MINUTE);
+    let later = ask("/byok/pair", "2001:db8::1").await;
+    assert_eq!(later.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Whatever the wire takes, the kernel takes, and nothing longer.
+#[test]
+fn ids_have_the_lengths_of_the_wire() {
+    use byok_kernel::{AgentId, Digest, Executor, TenantId};
+    use byok_wire::v9::{common, http};
+    macro_rules! same {
+        ($kernel:ty, $wire:ty, $longest:expr) => {
+            for (text, fits) in [($longest, true), (format!("{}a", $longest), false)] {
+                assert_eq!(<$wire>::new(text.clone()).is_ok(), fits, "{text}");
+                assert_eq!(<$kernel>::new(text.clone()).is_ok(), fits, "{text}");
+            }
+        };
+    }
+    // The clef is two code units of UTF-16 and four bytes, and `é` is one unit and two bytes.
+    same!(TenantId, http::TenantId, "\u{1d11e}".repeat(100));
+    same!(TenantId, http::TenantId, "é".repeat(200));
+    same!(InstallationId, http::DeviceId, "é".repeat(64));
+    same!(AgentId, common::AgentId, "é".repeat(80));
+    same!(Executor, common::HarnessId, "a".repeat(128));
+    let hash = format!("sha256:{}", "0".repeat(64));
+    same!(Digest, common::ContentHash, hash.clone());
 }

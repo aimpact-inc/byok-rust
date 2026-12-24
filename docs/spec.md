@@ -32,11 +32,11 @@
 | I3 | Host 取消之后到达的完成报告只作证据，不改变结果 | 内核，已测 |
 | I4 | 状态和它产生的消息一起提交，或者都不提交 | store，已测 |
 | I5 | 一个租户读不到、也改不了另一个租户的 Attempt | store，已测；从主体取租户在 M3 |
-| I6 | 设备只在持久提交之后才确认收到 | `byok_device::mailbox` 和 `byok_device::tasks`，已测；加密载荷在 M2-3d |
+| I6 | 设备只在持久提交之后才确认收到 | `byok_device::mailbox` 和 `byok_device::tasks`，已测，也包括加密的任务 |
 | I7 | 设备重启后，可能已经开始的执行不会再次开始 | 内核和本地账本，已测 |
 | I8 | 确认进程树已经全部结束，才释放 workspace | `byok-platform`：Windows 由内核的 Job 保证整棵树结束。Linux 和 macOS 只保证观察到过或仍有关联的进程已结束：macOS 上瞬间脱离的守护进程，以及 owner 和它的上级都被强杀前最后一次记录之后脱离的进程，可能漏掉。其余情况（`hidepid`、系统服务）见 `process_tree` 的模块文档 |
 | I9 | provider key 不进环境变量、命令行、文件、日志和协议消息 | 设备到 worker 的管道，已测；worker 到 Codex 走它的标准输入，已测；worker 发给设备的文字里，key 换成 `[redacted]`，已测；Claude Code 只能从环境变量拿 key，所以不接受 byok 的 key，用自己的登录；worker 到 pi-runtime 走它的标准输入，已测 |
-| I10 | 加密任务失败就是失败，不退回明文 | 设备一侧：`byok_device::sealed`，已测；接入任务在 M2-3d |
+| I10 | 加密任务失败就是失败，不退回明文 | 设备一侧：`byok_device::sealed` 和 `byok_device::tasks` 的 `protect`，已测：客户端密封了输出的任务，设备发出的字节里没有 agent 的原文 |
 | I11 | runtime 做不到的选项会被拒绝，不会被悄悄忽略 | 合约，已测 |
 | I12 | 同一个会话里，发给模型的工具、系统提示和已有的历史一字不变，新内容只加在后面；重开会话也一样 | Codex、Claude Code 和 pi-runtime，已测，包括重开会话；给 agent 的上下文，Bot 协作 B-3 |
 
@@ -49,6 +49,8 @@ device 和 worker 用完 key 就清零自己的内存，包括管道两端编码
 I9 管不到 agent 自己写的文件：服务商的报错里如果带着 key，Codex 会把这段文字写进自己的 home。
 
 模型如果把 key 拆成两半，中间夹一次工具调用，两半会原样发给设备：换掉 key 只看连在一起的文字，而工具调用要按顺序马上告诉用户，不能等后面的文字。
+
+任务的结果文档从 agent 直接到网关，不经过换掉 key 的那一步。所以网关不收带 key 的结果，已测。模型先把 key 编码再写进结果，网关认不出。
 
 I9 不承诺 agent 读不到 key。agent 与 worker 属于同一个系统用户，默认按用户自己的配置运行（见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)）。
 

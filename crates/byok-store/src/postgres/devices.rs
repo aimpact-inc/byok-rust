@@ -85,7 +85,8 @@ async fn revoke(
     revocation: &Revocation,
 ) -> Result<bool, StoreError> {
     let id = revocation.installation.as_str();
-    let sql = "UPDATE byok.devices SET revoked = $3 WHERE tenant = $1 AND installation = $2";
+    let sql = "UPDATE byok.devices SET revoked = $3 WHERE tenant = $1 AND installation = $2
+               RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
     let values: Values<'_> = &[&revocation.tenant.as_str(), &id, &revocation.cause];
     let found = execute(transaction, sql, values).await? == 1;
     if found {
@@ -270,6 +271,10 @@ impl DeviceStore for PostgresStore {
         token: AccessToken,
         now: u64,
     ) -> Result<bool, StoreError> {
+        // Nobody could store such a nonce, and Postgres refuses the question.
+        if nonce.contains('\0') {
+            return Ok(false);
+        }
         let (id, now) = (id.as_str(), signed(now)?);
         let mut client = self.client().await?;
         let transaction = begin(&mut client).await?;
@@ -285,6 +290,27 @@ impl DeviceStore for PostgresStore {
         }
         commit(transaction).await?;
         Ok(removed)
+    }
+
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let transaction = begin(&mut client).await?;
+        if lock_device(&transaction, id.as_str()).await?.is_none() {
+            return Ok(false);
+        }
+        remove_expired(&transaction, "nonces", "installation, nonce", signed(now)?).await?;
+        let sql = "INSERT INTO byok.nonces (installation, nonce, expires_at) VALUES ($1, $2, $3)
+                   ON CONFLICT DO NOTHING";
+        let expires_at = signed(expires_at)?;
+        let added = execute(&transaction, sql, &[&id.as_str(), &word, &expires_at]).await? == 1;
+        commit(transaction).await?;
+        Ok(added)
     }
 
     async fn token_holder(

@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Components, Path};
+use std::path::{Component, Components, Path, PathBuf};
 
 pub(super) fn anchor(parts: &mut Components<'_>) -> io::Result<File> {
     if parts.next() != Some(Component::RootDir) {
@@ -134,6 +134,11 @@ pub(super) fn rename(from: &File, old: &OsStr, to: &File, new: &OsStr) -> io::Re
 pub(super) fn copy_mode(from: &File, to: &File) -> io::Result<()> {
     let mode = from.metadata()?.mode() & 0o777;
     to.set_permissions(Permissions::from_mode(mode))
+}
+
+/// There is only one.
+pub(super) fn full_path(root: &Path) -> io::Result<PathBuf> {
+    Ok(root.to_owned())
 }
 
 /// A rename onto a file keeps the spelling of the name that is there.

@@ -78,6 +78,10 @@ impl Rule {
         &self.target
     }
 
+    pub fn changed_at(&self) -> u64 {
+        self.changed_at
+    }
+
     pub fn is_allowed(&self) -> bool {
         self.allowed.is_some()
     }

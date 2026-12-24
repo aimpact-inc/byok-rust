@@ -2,13 +2,13 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
+use crate::runs::homes;
+use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
-use byok_kernel::{AttemptId, TenantId};
-use byok_store::Delivery;
 use byok_store::devices::Device;
+use byok_store::{Delivery, Mail};
 use byok_wire::v9::http::{ActivityIngress, Body, Entry, EventsPollResponse};
 use byok_wire::v9::lifecycle::Cancel;
-use byok_wire::v9::offer::Offer;
 use byok_wire::v9::{Envelope, Header, Int, Payload, Positive, SafeInteger, date_time};
 use http::request::Parts;
 use http::{Response, StatusCode};
@@ -66,7 +66,11 @@ impl App {
         let device = self.authenticate(parts).await?;
         let mut after = position(parts.uri.query().unwrap_or_default())
             .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "invalid cursor or afterSeq"))?;
-        if after > 0 && !self.has_message(&device, after).await? {
+        let last = self
+            .runs
+            .store
+            .last_seq(&device.tenant, &device.installation);
+        if after > last.await.map_err(internal)? {
             // The client saw messages that this store never had. From here it would miss new ones
             // without a sign, because their numbers are below its cursor.
             let why = "cursor exceeds delivered watermark";
@@ -113,30 +117,19 @@ impl App {
         }
     }
 
-    /// No message is ever removed, so the last one that a client saw is still there.
-    async fn has_message(&self, device: &Device, seq: u64) -> Result<bool, Stop> {
-        let found = self
-            .runs
-            .store
-            .deliveries(&device.tenant, &device.installation, seq - 1, 1)
-            .await
-            .map_err(internal)?;
-        Ok(found.first().is_some_and(|delivery| delivery.seq == seq))
-    }
-
-    /// What was offered as this attempt.
-    pub(super) async fn offer(
-        &self,
-        tenant: &TenantId,
-        attempt: &AttemptId,
-    ) -> Result<Offer, Stop> {
-        let offer = self.runs.offer(tenant, attempt).await.map_err(internal)?;
-        offer.ok_or_else(|| internal("an attempt has no stored offer"))
-    }
-
     async fn render(&self, device: &Device, delivery: &Delivery) -> Result<Option<Entry>, Stop> {
         let tenant = &device.tenant;
-        let (Message::Offer { attempt, .. } | Message::Cancel { attempt, .. }) = &delivery.message;
+        let message = match &delivery.mail {
+            Mail::Attempt(message) => message,
+            Mail::Row { area, key, version } if area == homes::AREA => {
+                return self.render_home(device, delivery.seq, key, version).await;
+            }
+            Mail::Row { area, .. } => {
+                let why = format!("no device gets a row of {area}");
+                return Err(internal(why));
+            }
+        };
+        let (Message::Offer { attempt, .. } | Message::Cancel { attempt, .. }) = message;
         let state = self
             .runs
             .store
@@ -144,13 +137,15 @@ impl App {
             .await
             .map_err(internal)?;
         let state = state.ok_or_else(|| internal("a stored message has no attempt"))?;
-        let (id, payload) = match &delivery.message {
+        let (id, payload) = match message {
             Message::Offer { .. } => {
                 // A device that was away does not start work that the Host gave up.
                 if matches!(state.value.outcome(), Some(Outcome::Cancelled { .. })) {
                     return Ok(None);
                 }
-                let offer = self.offer(tenant, attempt).await?;
+                let offer = self.runs.offer(tenant, attempt).await.map_err(internal)?;
+                // The run was forgotten after this page was read.
+                let Some(offer) = offer else { return Ok(None) };
                 (offer_id(device, attempt), Payload::from(offer))
             }
             Message::Cancel { reason, .. } => {
@@ -178,10 +173,40 @@ impl App {
             session_ref: None,
             seq: Some(safe(delivery.seq)?.get()),
         };
-        let envelope = Envelope::new(header, &payload).map_err(internal)?;
-        let text = envelope.encode().map_err(internal)?;
-        Entry::new(&text).map(Some).map_err(internal)
+        entry(header, &payload).map(Some)
     }
+
+    async fn render_home(
+        &self,
+        device: &Device,
+        seq: u64,
+        key: &str,
+        version: &str,
+    ) -> Result<Option<Entry>, Stop> {
+        let tenant = &device.tenant;
+        let home = self.runs.load_home(tenant, key).await.map_err(internal)?;
+        let home = home.ok_or_else(|| internal("a stored message has no text"))?;
+        let home = home.value;
+        // A newer text has a message of its own, and what has an answer asks nothing.
+        if home.request(tenant) != version || home.waits_since().is_none() {
+            return Ok(None);
+        }
+        let message = home.message(tenant).map_err(internal)?;
+        let header = Header {
+            id: version.to_owned(),
+            ts: date_time(home.sent_at()),
+            task_id: None,
+            session_ref: None,
+            seq: Some(safe(seq)?.get()),
+        };
+        entry(header, &Payload::from(message)).map(Some)
+    }
+}
+
+fn entry(header: Header, payload: &Payload) -> Result<Entry, Stop> {
+    let envelope = Envelope::new(header, payload).map_err(internal)?;
+    let text = envelope.encode().map_err(internal)?;
+    Entry::new(&text).map_err(internal)
 }
 
 fn safe(seq: u64) -> Result<SafeInteger, Stop> {

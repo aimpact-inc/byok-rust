@@ -1,10 +1,11 @@
 mod actions;
 mod devices;
+mod news;
 mod runs;
 mod schema;
 
 use crate::adapter::{Listeners, backend};
-use crate::{AttemptStore, Change, Delivery, StoreError, Versioned};
+use crate::{AttemptStore, Change, Delivery, Mail, StoreError, Versioned};
 use async_trait::async_trait;
 use byok_kernel::attempt::{Attempt, Message};
 use byok_kernel::{AttemptId, InstallationId, TenantId};
@@ -72,6 +73,7 @@ WHERE current_setting('synchronous_commit') = 'off';
 pub struct PostgresStore {
     pool: Pool,
     news: Listeners,
+    following: news::Following,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -174,12 +176,12 @@ impl PostgresStore {
     /// schema with another format or another owner is refused and stays unchanged.
     ///
     /// The URL must say `sslmode=require` or `sslmode=disable`. With `require`, `tls` has to check
-    /// the certificate of the server. `disable` is for a server on the same machine. The mode
-    /// `prefer` is refused, also when it is only the default: a server that says that it has no TLS
-    /// would get the password and the data in the clear.
+    /// the certificate of the server, as `tokio-postgres-rustls` does. `disable` is for a server on
+    /// the same machine. The mode `prefer` is refused, also when it is only the default: a server
+    /// that says that it has no TLS would get the password and the data in the clear.
     ///
-    /// The store keeps at most `connections` open. They cannot go through a proxy that gives each
-    /// transaction another session.
+    /// The store keeps at most `connections` open, and one more that tells the commits to other
+    /// processes and hears of theirs. They cannot go through a proxy that gives each transaction another session.
     pub async fn connect<T>(url: &str, tls: T, connections: usize) -> Result<Self, StoreError>
     where
         T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
@@ -201,7 +203,7 @@ impl PostgresStore {
                 done.map_err(HookError::Backend)
             })
         });
-        let pool = Pool::builder(Manager::new(config, tls))
+        let pool = Pool::builder(Manager::new(config.clone(), tls.clone()))
             .max_size(connections)
             .post_create(setup)
             .build()
@@ -209,14 +211,30 @@ impl PostgresStore {
         let mut client = pool.get().await?;
         schema::prepare(&mut client).await?;
         drop(client);
+        let news = Listeners::new();
         Ok(Self {
             pool,
-            news: Listeners::new(),
+            following: news::follow(config, tls, news.clone()).await?,
+            news,
         })
     }
 
     async fn client(&self) -> Result<Object, StoreError> {
         Ok(self.pool.get().await?)
+    }
+
+    /// Commits a change that [`RunStore::listen_tenant`](crate::runs::RunStore::listen_tenant) tells.
+    async fn commit_change(
+        &self,
+        tenant: &TenantId,
+        transaction: Transaction<'_>,
+    ) -> Result<(), StoreError> {
+        let done = commit(transaction).await;
+        if matches!(done, Ok(()) | Err(StoreError::Uncertain(_))) {
+            self.news.tell_tenant(tenant);
+            self.following.tell_others(tenant);
+        }
+        done
     }
 
     async fn rows(&self, sql: &str, values: Values<'_>) -> Result<Vec<Row>, StoreError> {
@@ -273,21 +291,34 @@ async fn deliver(
     installation: &InstallationId,
     messages: &[Message],
 ) -> Result<(), StoreError> {
-    let installation = installation.as_str();
     for message in messages {
-        let sql = "WITH stream AS (
-                       INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
-                       VALUES ($1, $2, 1)
-                       ON CONFLICT (tenant, installation)
-                       DO UPDATE SET last_seq = stream.last_seq + 1
-                       RETURNING last_seq
-                   )
-                   INSERT INTO byok.mailbox (tenant, installation, seq, body)
-                   SELECT $1, $2, last_seq, $3 FROM stream";
-        let body = serde_json::to_string(message)?;
-        one(transaction, sql, &[&tenant, &installation, &body]).await?;
+        let mail = Mail::Attempt(message.clone());
+        post(transaction, tenant, installation, &mail).await?;
     }
     Ok(())
+}
+
+/// See [`deliver`].
+async fn post(
+    transaction: &Transaction<'_>,
+    tenant: &str,
+    installation: &InstallationId,
+    mail: &Mail,
+) -> Result<(), StoreError> {
+    let sql = "WITH stream AS (
+                   INSERT INTO byok.streams AS stream (tenant, installation, last_seq)
+                   VALUES ($1, $2, 1)
+                   ON CONFLICT (tenant, installation)
+                   DO UPDATE SET last_seq = stream.last_seq + 1
+                   RETURNING last_seq
+               )
+               INSERT INTO byok.mailbox (tenant, installation, seq, attempt, body)
+               SELECT $1, $2, last_seq, $3, $4 FROM stream
+               RETURNING pg_notify('byok', json_build_array(tenant, installation)::text)";
+    let attempt = mail.attempt().map(AttemptId::as_str);
+    let (installation, body) = (installation.as_str(), serde_json::to_string(mail)?);
+    let values: Values<'_> = &[&tenant, &installation, &attempt, &body];
+    one(transaction, sql, values).await
 }
 
 #[async_trait]
@@ -335,9 +366,20 @@ impl AttemptStore for PostgresStore {
             .map(|row| {
                 Ok(Delivery {
                     seq: unsigned(row, "seq")?,
-                    message: serde_json::from_str(row.try_get("body")?)?,
+                    mail: serde_json::from_str(row.try_get("body")?)?,
                 })
             })
             .collect()
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        let sql = "SELECT last_seq FROM byok.streams WHERE tenant = $1 AND installation = $2";
+        let names: Values<'_> = &[&tenant.as_str(), &installation.as_str()];
+        let row = self.row(sql, names).await?;
+        row.map_or(Ok(0), |row| unsigned(&row, "last_seq"))
     }
 }

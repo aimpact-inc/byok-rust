@@ -6,27 +6,33 @@
 mod contract;
 
 use async_trait::async_trait;
-use byok_kernel::run::{Change, Submission};
+use byok_kernel::retention::Keep;
+use byok_kernel::run::{Change, Command, Submission};
 use byok_kernel::{AgentId, InstallationId};
 use byok_store::actions::ActionStore;
 use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
 use byok_store::runs::{
-    Join, JoinError, Joined, Place, RowChange, RowCheck, RunError, RunStore, Step, apply, submit,
-    write_rows,
+    Join, JoinError, Joined, News, Place, RowChange, RowCheck, RunError, RunStore, Step, apply,
+    execute, forget, submit, write_rows,
 };
-use byok_store::{Applied, PostgresStore, StoreError};
+use byok_store::{Applied, AttemptStore, PostgresStore, StoreError};
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
+use tokio::sync::Mutex;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 async fn client(config: &Config) -> Client {
     let (client, connection) = config.connect(NoTls).await.unwrap();
@@ -63,6 +69,14 @@ impl Database {
 
     async fn open(&self) -> PostgresStore {
         self.connect().await.unwrap()
+    }
+
+    fn address(&self) -> String {
+        let (Host::Tcp(host), port) = (&self.config.get_hosts()[0], self.config.get_ports()[0])
+        else {
+            panic!("the test needs a TCP address");
+        };
+        format!("{host}:{port}")
     }
 
     /// A connection beside the store.
@@ -146,11 +160,15 @@ contract! {
     a_decision_reads_one_moment: runs::one_moment;
     a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
+    a_row_is_told_in_its_commit: runs::a_row_with_its_message;
     a_row_that_was_only_read_is_checked: runs::checked_rows;
+    who_listens_to_a_tenant_hears_of_each_change: actions::told_changes;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
     an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
+    a_text_with_a_nul_byte_is_refused: actions::no_nul;
     due_actions_come_in_order_and_page_by_page: actions::due_in_order;
     due_runs_come_in_order_and_page_by_page: runs::due_in_order;
+    a_forgotten_run_still_knows_a_repetition_and_a_late_report: runs::forgotten_runs;
     a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
     a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
 }
@@ -245,16 +263,50 @@ async fn the_content_of_a_task_stays_out_of_the_log() {
     assert!(PARAMETERS.load(Relaxed) && !LEAKED.load(Relaxed));
 }
 
-/// Passes one connection after the other on to the server. While `cut` is set, it swallows the
-/// answer to a COMMIT and hangs up.
-async fn proxy(server: String, cut: Arc<AtomicBool>) -> u16 {
+/// Stands between a store and its database.
+struct Proxy {
+    url: String,
+    /// The next answer to a COMMIT gets lost, together with its connection.
+    cut: Arc<AtomicBool>,
+    /// While it is set, a new connection stays open and never gets an answer.
+    silent: Arc<AtomicBool>,
+    /// The connections that got none.
+    held: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+async fn proxy(database: &Database) -> Proxy {
+    let config = &database.config;
+    let server = database.address();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
+    write!(url, " port={port} dbname={}", config.get_dbname().unwrap()).unwrap();
+    if let Some(user) = config.get_user() {
+        write!(url, " user='{user}'").unwrap();
+    }
+    if let Some(password) = config.get_password() {
+        write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
+    }
+    let proxy = Proxy {
+        url,
+        cut: Arc::default(),
+        silent: Arc::default(),
+        held: Arc::default(),
+    };
+    let (cuts, silent, held) = (
+        Arc::clone(&proxy.cut),
+        Arc::clone(&proxy.silent),
+        Arc::clone(&proxy.held),
+    );
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
+            if silent.load(Relaxed) {
+                held.lock().await.push(client);
+                continue;
+            }
             let server = TcpStream::connect(&server).await.unwrap();
-            let cut = Arc::clone(&cut);
+            let cut = Arc::clone(&cuts);
             tokio::spawn(async move {
                 let (mut from_client, mut to_client) = client.into_split();
                 let (mut from_server, mut to_server) = server.into_split();
@@ -273,46 +325,27 @@ async fn proxy(server: String, cut: Arc<AtomicBool>) -> u16 {
                         to_server.shutdown().await.unwrap();
                         return;
                     }
-                    to_server.write_all(&buffer[..length]).await.unwrap();
+                    if to_server.write_all(&buffer[..length]).await.is_err() {
+                        return;
+                    }
                 }
             });
         }
     });
-    port
+    proxy
 }
 
 #[tokio::test]
 #[ignore = "needs BYOK_POSTGRES_URL"]
 async fn a_lost_answer_to_a_commit_is_not_taken_for_a_failure() {
     let database = Database::new("lost_answer").await;
-    let (Host::Tcp(host), port) = (
-        &database.config.get_hosts()[0],
-        database.config.get_ports()[0],
-    ) else {
-        panic!("the test needs a TCP address");
-    };
-    let cut = Arc::new(AtomicBool::new(false));
-    let port = proxy(format!("{host}:{port}"), Arc::clone(&cut)).await;
-    let mut url = "host=127.0.0.1 sslmode=disable".to_owned();
-    let (user, password) = (database.config.get_user(), database.config.get_password());
-    write!(
-        url,
-        " port={port} dbname={}",
-        database.config.get_dbname().unwrap()
-    )
-    .unwrap();
-    if let Some(user) = user {
-        write!(url, " user='{user}'").unwrap();
-    }
-    if let Some(password) = password {
-        write!(url, " password='{}'", String::from_utf8_lossy(password)).unwrap();
-    }
-    let store = PostgresStore::connect(&url, NoTls, 1).await.unwrap();
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
     let (tenant, id) = (contract::tenant("a"), contract::installation());
     contract::register::register(&store, &tenant, &id).await;
 
     let submission = contract::runs::submission("r");
-    cut.store(true, Relaxed);
+    proxy.cut.store(true, Relaxed);
     let lost = submit(&store, &tenant, submission.clone(), "".into(), 0).await;
     let uncertain = matches!(lost, Err(RunError::Store(StoreError::Uncertain(_))));
     assert!(uncertain, "{lost:?}");
@@ -333,6 +366,86 @@ async fn a_url_must_choose_and_stays_secret() {
         let shown = format!("{error} {error:?} {:?}", error.source());
         assert!(shown.contains("the URL of the database"), "{shown}");
         assert!(!shown.contains("SECRET"), "{url}");
+    }
+}
+
+/// A certificate for `localhost`: a server with it, and a client that trusts only it.
+#[expect(deprecated, reason = "the workspace has no other provider yet")]
+fn certificate() -> (ServerConfig, MakeRustlsConnect) {
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let certificate = made.cert.der().clone();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let provider = Arc::new(ring::default_provider());
+    let client = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let server = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    (server, MakeRustlsConnect::new(client))
+}
+
+/// Answers to the question for TLS like a server with this certificate, or like one without TLS.
+/// Tells how much the client sent after a refusal.
+async fn encrypted(database: &Database, tls: Option<ServerConfig>) -> (String, JoinHandle<usize>) {
+    let config = &database.config;
+    let server = database.address();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let user = config.get_user().unwrap_or("postgres");
+    let name = config.get_dbname().unwrap();
+    let url = format!(
+        "host=localhost hostaddr=127.0.0.1 port={port} dbname={name} user='{user}' \
+         password=secret sslmode=require"
+    );
+    let tls = tls.map(|tls| TlsAcceptor::from(Arc::new(tls)));
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut question = [0; 8];
+            client.read_exact(&mut question).await.unwrap();
+            assert_eq!(question, [0, 0, 0, 8, 4, 210, 22, 47]);
+            let Some(tls) = tls.clone() else {
+                client.write_all(b"N").await.unwrap();
+                let mut rest = Vec::new();
+                return client.read_to_end(&mut rest).await.unwrap();
+            };
+            client.write_all(b"S").await.unwrap();
+            let Ok(mut client) = tls.accept(client).await else {
+                return 0;
+            };
+            let mut server = TcpStream::connect(&server).await.unwrap();
+            tokio::spawn(async move {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (url, task)
+}
+
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_required_encryption_checks_the_server() {
+    let database = Database::new("tls").await;
+    let (server, client) = certificate();
+    let (url, _) = encrypted(&database, Some(server)).await;
+    let store = PostgresStore::connect(&url, client.clone(), 2).await;
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store.unwrap(), &tenant, &id).await;
+
+    let (other, _) = certificate();
+    for tls in [Some(other), None] {
+        let (url, server) = encrypted(&database, tls).await;
+        let refused = PostgresStore::connect(&url, client.clone(), 2).await;
+        assert!(matches!(refused, Err(StoreError::Backend(_))));
+        assert_eq!(server.await.unwrap(), 0, "it told a stranger something");
     }
 }
 
@@ -407,6 +520,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     let store = database.open().await;
     let control = database.control().await;
     let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
     let reads = async || {
         store.open_run(&tenant, &id).await.unwrap();
         store.due(9, None, 10).await.unwrap();
@@ -419,6 +533,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         store.waking_rows("area", 9, None, 9).await.unwrap();
         store.due_actions(9, None, 9).await.unwrap();
         store.next_action().await.unwrap();
+        forget_one(&store).await;
         let run = contract::runs::submission("none").id;
         assert!(store.load_run(&tenant, &run).await.unwrap().is_none());
     };
@@ -427,7 +542,8 @@ async fn rows_read(name: &str, old: u32) -> i64 {
         reads().await;
     }
     let sql = format!(
-        "INSERT INTO byok.runs SELECT 'a', 'old-' || n, 'installation-1', 'agent-1', '', NULL, NULL, ''
+        "INSERT INTO byok.runs SELECT 'a', 'old-' || n, 'installation-1', 'agent-1', '', NULL, NULL,
+                 1000 + n, ''
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.queues SELECT 'a', 'installation-1', 'agent-1', 'old-' || n, 1, 1, NULL
              FROM generate_series(1, {old}) n;
@@ -438,7 +554,7 @@ async fn rows_read(name: &str, old: u32) -> i64 {
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.actions SELECT 'a', 'old-' || n, 1, NULL, ''
              FROM generate_series(1, {old}) n;
-         INSERT INTO byok.mailbox SELECT 'a', 'old', n, '' FROM generate_series(1, {old}) n;
+         INSERT INTO byok.mailbox SELECT 'a', 'old', n, 'old-' || n, '' FROM generate_series(1, {old}) n;
          INSERT INTO byok.devices SELECT 'old-' || n, 'a', 'product', '', '', NULL, NULL
              FROM generate_series(1, {old}) n;
          INSERT INTO byok.tokens SELECT sha256(n::text::bytea), 'old-' || n, 9
@@ -457,6 +573,29 @@ async fn rows_read(name: &str, old: u32) -> i64 {
     let sql = "SELECT ((SELECT sum(seq_tup_read) FROM pg_stat_user_tables)
                      + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes))::BIGINT";
     control.query_one(sql, &[]).await.unwrap().get(0)
+}
+
+/// A run that is submitted, ends and is forgotten.
+async fn forget_one(store: &PostgresStore) {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let tenant = contract::tenant("a");
+    let id = format!("forgotten-{}", NUMBER.fetch_add(1, Relaxed));
+    let submission = contract::runs::submission(&id);
+    let run = submission.id.clone();
+    submit(store, &tenant, submission, "content".into(), 0)
+        .await
+        .unwrap();
+    let reason = "x".into();
+    execute(store, &tenant, &run, Command::Cancel { reason }, 0)
+        .await
+        .unwrap();
+    let ended = store.ended(9, None, 9).await.unwrap();
+    assert_eq!(ended.len(), 1);
+    let now = Keep::DEFAULT.after(0);
+    forget(store, &tenant, &run, Keep::DEFAULT, now)
+        .await
+        .unwrap();
+    assert_eq!(store.request(&tenant, &run).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -583,4 +722,84 @@ async fn concurrent_pairings_follow_each_other() {
         .await;
     assert!(matches!(first, Enrolled::Registered { .. }), "{first:?}");
     assert_eq!(second, Enrolled::CodeRefused);
+}
+
+/// The second process of the next test, which starts this binary again. Alone it does nothing.
+#[tokio::test]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn another_process() {
+    let Ok(url) = std::env::var(OTHER_DATABASE) else {
+        return;
+    };
+    let store = PostgresStore::connect(&url, NoTls, 1).await.unwrap();
+    let run = std::env::var(OTHER_RUN).unwrap();
+    let mut submission = contract::runs::submission(&run);
+    // A queue of its own, so that its offer goes out at once.
+    submission.agent = AgentId::new(run).unwrap();
+    submit(&store, &contract::tenant("a"), submission, "".into(), 0)
+        .await
+        .unwrap();
+}
+
+const OTHER_DATABASE: &str = "BYOK_TEST_OTHER_DATABASE";
+const OTHER_RUN: &str = "BYOK_TEST_OTHER_RUN";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs BYOK_POSTGRES_URL"]
+async fn a_listener_hears_another_process_also_after_a_lost_connection() {
+    let database = Database::new("news").await;
+    let proxy = proxy(&database).await;
+    let store = PostgresStore::connect(&proxy.url, NoTls, 1).await.unwrap();
+    let (tenant, id) = (contract::tenant("a"), contract::installation());
+    contract::register::register(&store, &tenant, &id).await;
+    let control = database.control().await;
+    let sql = "SELECT pid FROM pg_stat_activity
+               WHERE datname = current_database() AND query = 'LISTEN byok'";
+    let listener: i32 = control.query_one(sql, &[]).await.unwrap().get(0);
+    let submit_elsewhere = |run: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "another_process"])
+            .env(OTHER_DATABASE, &database.url)
+            .env(OTHER_RUN, run)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let heard = async |news: News| {
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, news).await.unwrap();
+        let mail = store.deliveries(&tenant, &id, 0, 9).await.unwrap();
+        mail.len()
+    };
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("first");
+    assert_eq!(heard(news).await, 1);
+
+    let news = store.listen(&tenant, &id).await.unwrap();
+    let tenant_news = store.listen_tenant(&tenant).await.unwrap();
+    proxy.silent.store(true, Relaxed);
+    let sql = "SELECT pg_terminate_backend($1)";
+    control.execute(sql, &[&listener]).await.unwrap();
+    submit_elsewhere("second");
+    // The listener has to give up a server that says nothing.
+    while proxy.held.lock().await.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // What this process commits meanwhile is told later.
+    let (reader, elsewhere) = (database.open().await, contract::tenant("b"));
+    let changed = reader.listen_tenant(&elsewhere).await.unwrap();
+    let row = RowChange::default();
+    write_rows(&store, &elsewhere, vec![], vec![row])
+        .await
+        .unwrap();
+    proxy.silent.store(false, Relaxed);
+    assert_eq!(heard(news).await, 2);
+    assert_eq!(heard(tenant_news).await, 2);
+    contract::actions::told(changed).await;
+
+    // Whatever ended the last wait, the new connection listens now.
+    let news = store.listen(&tenant, &id).await.unwrap();
+    submit_elsewhere("third");
+    assert_eq!(heard(news).await, 3);
 }

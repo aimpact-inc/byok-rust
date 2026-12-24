@@ -9,7 +9,7 @@
 pub mod model;
 
 use byok_runtime::testing::{Prompts, ScriptedRuntime};
-use byok_runtime::{Descriptor, Launch, Runtime};
+use byok_runtime::{Descriptor, Launch, Runtime, UserInput};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -23,8 +23,17 @@ pub const BREAK: &str = "SCRIPTED_BREAK";
 /// Makes the worker and its agent put the value everywhere that a key must not go.
 pub const LEAK: &str = "SCRIPTED_LEAK";
 
+/// Makes the worker open no session, after its agent is up.
+pub const HOLD: &str = "SCRIPTED_HOLD";
+/// Makes the driver hold its end of the events for ever.
+pub const KEEP: &str = "SCRIPTED_KEEP";
+/// The file that the worker makes when it ends by itself.
+pub const DONE: &str = "worker.done";
+
 /// The file with the frames that the fake pi has read.
 pub const HEARD: &str = "pi.heard";
+/// The file with the instructions of each start of the fake pi.
+pub const INSTRUCTIONS: &str = "pi.instructions";
 
 /// macOS can hold up a new executable for more than a minute.
 pub const LONG: Duration = Duration::from_secs(180);
@@ -35,12 +44,13 @@ pub const PROMPTS: Prompts = Prompts {
 };
 
 /// A device root must not be reached through a link, and macOS puts the temporary directory behind
-/// one.
+/// one. Windows can name it in its short form, as `RUNNER~1`, and Claude Code writes to no such path.
 pub fn real(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        path.to_owned()
-    } else {
-        path.canonicalize().unwrap()
+    let path = path.canonicalize().unwrap();
+    // Not every program takes the prefix that Windows adds here.
+    match path.to_str().unwrap().strip_prefix(r"\\?\") {
+        Some(path) => path.into(),
+        None => path,
     }
 }
 
@@ -71,6 +81,8 @@ impl Stage {
             mcp_servers: Vec::new(),
             tool_gate: None,
             file_scope: None,
+            read_only: false,
+            images: false,
         }
     }
 
@@ -81,6 +93,18 @@ impl Stage {
             env.insert(name.into(), self.path("tmp").into());
         }
         env
+    }
+
+    /// An input with an image of `side` pixels.
+    pub fn picture(&self, text: &str, side: u32) -> UserInput {
+        let path = self.path("picture.png");
+        image::RgbImage::from_fn(side, side, |x, y| image::Rgb([x as u8, y as u8, 7]))
+            .save(&path)
+            .unwrap();
+        UserInput {
+            text: text.into(),
+            images: vec![path],
+        }
     }
 
     /// Called by the actor itself.
@@ -186,10 +210,15 @@ impl Stage {
 }
 
 pub fn kill(pid: &str) {
+    assert!(try_kill(pid));
+}
+
+/// `false` when nobody has this id any more.
+pub fn try_kill(pid: &str) -> bool {
     if cfg!(windows) {
-        run("taskkill", &["/F", "/PID", pid]);
+        runs("taskkill", &["/F", "/PID", pid])
     } else {
-        run("kill", &["-9", pid]);
+        runs("kill", &["-9", pid])
     }
 }
 
@@ -197,13 +226,13 @@ pub fn kill(pid: &str) {
 /// kills a worker together with its device.
 pub fn freeze(pid: &str) {
     if !cfg!(windows) {
-        run("kill", &["-STOP", pid]);
+        assert!(runs("kill", &["-STOP", pid]));
     }
 }
 
-fn run(program: &str, args: &[&str]) {
+fn runs(program: &str, args: &[&str]) -> bool {
     let status = std::process::Command::new(program).args(args).status();
-    assert!(status.unwrap().success());
+    status.unwrap().success()
 }
 
 /// Adds a line that survives a kill. One write, or a kill could leave a part of the line.
@@ -223,6 +252,7 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         tool_gate: true,
         provider_key: true,
+        images: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     }
 }

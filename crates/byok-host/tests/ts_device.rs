@@ -7,14 +7,15 @@ use byok_host::http::Environment as _;
 use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
 use byok_kernel::{Executor, InstallationId};
-use byok_store::blobs::{BlobId, put};
+use byok_store::blobs::BlobId;
+use byok_wire::v9::lifecycle::Artifact;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use support::server::{Coordinator, Machine, Network, Turn};
-use support::{attempt, offer_payload, run_id, submit_offer, tenant};
+use support::{START, attempt, offer_payload, run_id, submit_offer, tenant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -86,7 +87,8 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     // This instruction is a blob. The agent gives it back, which the client makes another blob of.
     let long = "Say hello. ".repeat(60_000);
     let blobs = host.app.runs.blobs();
-    let blob = put(blobs, &tenant("a"), long.as_bytes()).await.unwrap();
+    let (owner, runs) = (tenant("a"), &host.app.runs);
+    let blob = runs.put(&owner, long.as_bytes(), START).await.unwrap();
     let mut payload = offer_payload("agent");
     payload["instruction"] = json!({ "blobRef": {
         "blobId": blob.to_string(),
@@ -105,6 +107,21 @@ async fn a_typescript_device_pairs_renews_works_and_stops_when_it_is_revoked() {
     let echo = BlobId::of(json!(long).to_string().as_bytes());
     let echo = blobs.size(&tenant("a"), echo).await.unwrap();
     assert_eq!(echo, Some(long.len() as u64 + 2));
+    // What the agent made is kept with the run, and the large file is a blob of the tenant.
+    let runs = &host.app.runs;
+    let made = runs.artifacts(&tenant("a"), &run_id("long"), 0, 10).await;
+    let made = made.unwrap();
+    let made = made.iter().map(|made| match &made.artifact {
+        Artifact::Plain(plain) => {
+            let blob = plain.blob_ref.as_ref().map(|blob| blob.blob_id.clone());
+            (&*plain.name, plain.inline.is_some(), blob)
+        }
+        Artifact::Sealed(_) => unreachable!(),
+    });
+    let large = BlobId::of("a".repeat(100_000).as_bytes()).to_string();
+    let expected = [("small.txt", true, None), ("large.txt", false, Some(large))];
+    assert_eq!(made.collect::<Vec<_>>(), expected);
+
     // The product saw the work in its order, and where the long output is.
     let mut rest = &*seen;
     for part in [

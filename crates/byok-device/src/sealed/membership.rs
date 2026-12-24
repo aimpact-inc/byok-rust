@@ -48,7 +48,7 @@ impl Membership {
     /// takes, and returns why this device is no member, or not any more.
     pub async fn run(&self, custody: Custody, transport: Arc<HttpTransport>) -> MemberError {
         *self.state() = State::Joining;
-        let host = HttpMembers(transport.clone());
+        let host = HttpMembers(transport.session());
         let member = match custody.join(&host).await {
             Ok(member) => member,
             Err(why) => {

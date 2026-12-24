@@ -14,7 +14,7 @@ use byok_runtime::{
     ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, UnavailableCause, Verdict, open,
     probe,
 };
-use stage::{BREAK, LEAK, LONG, PROMPTS, Stage};
+use stage::{BREAK, DONE, KEEP, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
 use std::fs;
 use std::sync::Arc;
@@ -101,6 +101,27 @@ async fn a_worker_gets_the_environment_of_the_launch_but_no_settings_of_its_libr
         "{env}"
     );
     assert!(env.contains(&format!("\"TMPDIR\"={scratch:?}")), "{env}");
+}
+
+#[tokio::test]
+async fn an_image_needs_a_model_that_sees_it() {
+    let (_directory, stage) = stage();
+    let picture = stage.picture("hello", 2);
+    for images in [false, true] {
+        let launch = Launch {
+            images,
+            ..stage.launch()
+        };
+        let session = session(&stage, launch).await;
+        let taken = session.control.prompt(picture.clone()).await;
+        let expected = if images {
+            Ok(())
+        } else {
+            Err(ControlError::Unsupported)
+        };
+        assert_eq!(taken, expected);
+        session.control.close().await.unwrap();
+    }
 }
 
 /// The program that ships, without any agent on the machine.
@@ -404,7 +425,7 @@ async fn a_prompt_that_is_too_long_ends_the_session() {
         control,
         mut events,
     } = session(&stage, stage.launch()).await;
-    let _ = control.prompt("x".repeat(pipe::MAX_FRAME)).await;
+    let _ = control.prompt("x".repeat(pipe::MAX_FRAME).into()).await;
     let events = rest(&mut events).await;
     assert!(failure(&events).contains("longer than"), "{events:?}");
     control.close().await.unwrap();
@@ -429,6 +450,20 @@ async fn a_worker_that_is_killed_in_a_turn_fails_it_once() {
     );
     control.close().await.unwrap();
     stage.assert_gone();
+}
+
+/// Else the device waits out its whole patience, and the user with it.
+#[tokio::test]
+async fn a_closed_session_ends_although_its_driver_holds_the_events() {
+    let (_directory, stage) = stage();
+    let mut launch = stage.launch();
+    launch.env.insert(KEEP.into(), "1".into());
+    let session = session(&stage, launch).await;
+    // The one that was only asked what it runs has ended by itself too.
+    let _ = fs::remove_file(stage.path(DONE));
+    session.control.prompt("hello".into()).await.unwrap();
+    session.control.close().await.unwrap();
+    assert!(stage.path(DONE).exists(), "the device had to end it");
 }
 
 // --- Backpressure -------------------------------------------------------------------------------
@@ -682,6 +717,8 @@ impl RawWorker {
             mcp_servers: Vec::new(),
             tool_gate,
             file_scope: None,
+            read_only: false,
+            images: false,
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

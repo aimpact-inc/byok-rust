@@ -2,7 +2,7 @@
 
 use super::entry::Seed;
 use super::{IdentityError, Result};
-use crate::http::{self, Client, Request};
+use crate::http::{self, Ask, Client, Request};
 use byok_wire::v9::Nullable;
 use byok_wire::v9::http::{
     Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredResponse,
@@ -46,7 +46,7 @@ impl Answer {
         let http::Answer {
             status,
             retry_after,
-            ref text,
+            body: ref text,
         } = self.answer;
         if !(200..300).contains(&status) {
             return Err(IdentityError::Status {
@@ -62,7 +62,7 @@ impl Answer {
         if self.answer.status != 401 {
             return None;
         }
-        let known = DeviceNotRegisteredResponse::decode(&self.answer.text).is_ok();
+        let known = DeviceNotRegisteredResponse::decode(&self.answer.body).is_ok();
         Some(if known {
             Renewed::NotRegistered
         } else {
@@ -88,11 +88,11 @@ impl Host {
         let reply = self.post(PAIR, &request.encode()).await?;
         let answer = &reply.answer;
         // Any other 401 or 409 may come from something between here and the Host.
-        if answer.status == 401 && PairingCodeInvalidResponse::decode(&answer.text).is_ok() {
+        if answer.status == 401 && PairingCodeInvalidResponse::decode(&answer.body).is_ok() {
             return Ok(Paired::CodeRejected);
         }
         if answer.status == 409
-            && let Ok(superseded) = PairSupersededResponse::decode(&answer.text)
+            && let Ok(superseded) = PairSupersededResponse::decode(&answer.body)
         {
             return Ok(Paired::Superseded(superseded.current_device_digest));
         }
@@ -126,8 +126,9 @@ impl Host {
         let request = Request {
             path,
             token: None,
-            body: Some(body),
+            ask: Ask::Post(body),
             deadline: DEADLINE,
+            idempotency_key: None,
             max_answer_bytes: MAX_ANSWER_BYTES,
         };
         let answer = self.0.send(&request).await?;

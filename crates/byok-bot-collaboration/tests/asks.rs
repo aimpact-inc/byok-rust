@@ -7,16 +7,20 @@ use byok_bot_collaboration::{BotId, CardId, ClaimId, PersonId, QuestionId, Threa
 use byok_kernel::{InstallationId, RunId};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::thread;
 
 const NOW: u64 = 1_000;
 const NOTHING: Reach<'static> = Reach {
     threads: &[],
+    reacted: &[],
+    routines: &[],
+    open_routines: None,
     active: 0,
     providers: &[],
     limits: &Limits::DEFAULT,
 };
 /// The time of every card, approval, action and question of the walk is over.
-const LATE: u64 = NOW + CARD_MS;
+const LATE: u64 = NOW + 1 + CARD_MS;
 const RUN_MS: u64 = 30_000;
 
 /// How far a walk goes.
@@ -128,6 +132,10 @@ struct World {
     allowed: BTreeSet<CardId>,
     /// Cards whose action somebody carried out.
     acted: BTreeSet<CardId>,
+    /// Cards whose approval came before a stop of the Bot.
+    outdated: BTreeSet<CardId>,
+    /// Questions from before a stop.
+    old_questions: BTreeSet<QuestionId>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,7 +165,7 @@ enum Move {
 impl World {
     /// A thread in which the turn `t0` runs.
     fn new(authority: Authority) -> Self {
-        let row = json!({ "id": "bot", "standing": "active", "mode": "auto" });
+        let row = json!({ "id": "bot", "main": "main", "standing": "active", "mode": "auto" });
         let bot: Bot = serde_json::from_value(row).unwrap();
         let open = Command::OpenThread {
             bot: &bot,
@@ -184,27 +192,44 @@ impl World {
             rules: BTreeMap::new(),
             allowed: BTreeSet::new(),
             acted: BTreeSet::new(),
+            outdated: BTreeSet::new(),
+            old_questions: BTreeSet::new(),
         };
+        world = world.event(authority);
+        world.step(&Move::Run)
+    }
+
+    /// Something outside happened, which is a root of its own.
+    fn event(&self, authority: Authority) -> Self {
         let command = Command::Trigger {
-            bot: &world.bot,
-            thread: &world.thread,
-            new: turn("t0"),
+            bot: &self.bot,
+            thread: &self.thread,
+            new: turn(&format!("t{}", self.turns.len())),
             request: "event".into(),
             authority,
         };
-        let decision = decide(command, NOW).unwrap();
-        world = world.after(&Move::Reopen, decision);
-        let decision = world.decide(&Move::Run).unwrap();
-        world.after(&Move::Run, decision)
+        self.after(&Move::Reopen, decide(command, NOW).unwrap())
+    }
+
+    fn step(&self, step: &Move) -> Self {
+        self.after(step, self.decide(step).unwrap())
+    }
+
+    fn stopped_at(&self) -> Option<u64> {
+        serde_json::to_value(&self.bot).unwrap()["stopped_at"].as_u64()
+    }
+
+    /// What happens after a stop is later than the stop.
+    fn clock(&self, now: u64) -> u64 {
+        self.stopped_at().map_or(now, |at| now.max(at + 1))
     }
 
     fn steps(&self, bounds: Bounds) -> Vec<Move> {
-        let mut steps = vec![
-            Move::Standing(Standing::Active),
-            Move::Standing(Standing::Suspended),
-            Move::Close,
-            Move::Reopen,
-        ];
+        let mut steps = vec![Move::Standing(Standing::Active), Move::Close, Move::Reopen];
+        // Each stop is later than the one before, so a walk with more of them has no end.
+        if self.stopped_at().is_none() {
+            steps.push(Move::Standing(Standing::Suspended));
+        }
         steps.extend(self.rules.keys().cloned().map(Move::Revoke));
         if self.thread.next().is_some() {
             steps.push(Move::Run);
@@ -252,7 +277,9 @@ impl World {
         }
         for question in self.questions.keys() {
             steps.push(Move::Answer(question.clone(), "go"));
-            for wrong in ["person", "option", "time"] {
+            let is_old = self.old_questions.contains(question);
+            let wrong = ["person", "option", "time"].into_iter();
+            for wrong in wrong.filter(|wrong| *wrong != "time" || !is_old) {
                 steps.push(Move::WrongAnswer(question.clone(), wrong));
             }
             steps.push(Move::ExpireQuestion(question.clone(), NOW));
@@ -268,6 +295,7 @@ impl World {
 
     fn on_card(&self, card: &CardId, step: OnCard<'_>, now: u64) -> Result<Decision, Refusal> {
         let command = Command::Card {
+            bot: &self.bot,
             thread: &self.thread,
             card: &self.cards[card],
             new: turn(&format!("t{}", self.turns.len())),
@@ -285,7 +313,6 @@ impl World {
         now: u64,
     ) -> Result<Decision, Refusal> {
         let step = OnCard::Decide {
-            bot: &self.bot,
             by: PersonId::new(by).unwrap(),
             shown: shown.into(),
             verdict,
@@ -399,6 +426,7 @@ impl World {
             }
             Move::Close => {
                 let command = Command::CloseThread {
+                    roots: &[],
                     thread,
                     routine_active: false,
                 };
@@ -427,7 +455,6 @@ impl World {
                 let offer = offer.as_ref();
                 let rule = self.rule_for(card);
                 let step = OnCard::Start {
-                    bot,
                     claim: claim("mine"),
                     offer,
                     rule,
@@ -479,6 +506,14 @@ impl World {
         if let Move::Decide(card, Verdict::Approve | Verdict::ApproveAlways) = step {
             next.allowed.insert(card.clone());
         }
+        if matches!(step, Move::Standing(Standing::Suspended)) {
+            let approved = self.thread.asks().iter().filter_map(|ask| match ask {
+                Ask::Card { card, step, .. } if !matches!(step, Step::Pending { .. }) => Some(card),
+                _ => None,
+            });
+            next.outdated.extend(approved.cloned());
+            next.old_questions.extend(self.questions.keys().cloned());
+        }
         for row in rows {
             match row {
                 Row::Bot(bot) => next.bot = bot,
@@ -501,7 +536,7 @@ impl World {
                         let Move::End(_, report, at) = step else {
                             panic!("{step:?}")
                         };
-                        let (mut learned, at) = (old, *at);
+                        let (mut learned, at) = (old, self.clock(*at));
                         let CardEnding::Approved { outcome, .. } = &mut learned.ending else {
                             panic!("{step:?}")
                         };
@@ -542,16 +577,23 @@ impl World {
                     assert_eq!(*rule.owner(), owner());
                     next.rules.insert(connection(rule.target()), rule);
                 }
-                Row::Root(_) | Row::Slots(_) => {}
+                Row::Root(root) => {
+                    // An answer belongs to the work that asked.
+                    let row = serde_json::to_value(&root).unwrap();
+                    let answers = matches!(step, Move::Answer(..));
+                    assert!(!answers || row["of_main"] == true, "{step:?}");
+                }
+                Row::Slots(_) | Row::Reactions(_) | Row::Routine(_) | Row::OpenRoutines(_) => {}
                 Row::Receipt(_) => panic!("only `decide_once` writes receipts"),
             }
         }
         if let Reply::Act { card, .. } = reply {
             assert!(self.allowed.contains(&card), "{step:?} {self:?}");
             assert!(matches!(step, Move::Start(_, Some("1"), NOW)), "{step:?}");
+            assert!(!self.outdated.contains(&card), "{step:?} {self:?}");
             assert_eq!(self.bot.standing(), Standing::Active);
             let by_rule = self.thread.asks().iter().any(|ask| {
-                matches!(ask, Ask::Card { card: id, step: Step::Approved { approval } }
+                matches!(ask, Ask::Card { card: id, step: Step::Approved { approval }, .. }
                     if *id == card && approval.by != Approver::Owner)
             });
             assert!(!by_rule || self.allows(&self.cards[&card].proposal));
@@ -583,8 +625,17 @@ impl World {
     /// What the turn that follows an ask carries.
     fn check_follow_up(&self, step: &Move, turn: &Turn) {
         let about = match &turn.source {
-            Source::Action { card } => &self.cards[card].about,
-            Source::Answer { question } => &self.questions[question].about,
+            Source::Action { card } => {
+                // It would go on with work from before the stop.
+                assert!(!self.outdated.contains(card), "{step:?} {self:?}");
+                &self.cards[card].about
+            }
+            Source::Answer { question } => {
+                let by_owner = matches!(step, Move::Answer(..));
+                let is_old = self.old_questions.contains(question);
+                assert!(by_owner || !is_old, "{step:?} {self:?}");
+                &self.questions[question].about
+            }
             _ => return,
         };
         if matches!(step, Move::Answer(..)) {
@@ -602,7 +653,7 @@ impl World {
         let mut statuses = [None, None];
         for ask in self.thread.asks() {
             match ask {
-                Ask::Card { card, step } => {
+                Ask::Card { card, step, .. } => {
                     assert!(cards.insert(card), "{self:?}");
                     let pending = matches!(step, Step::Pending { .. });
                     assert!(pending || self.allowed.contains(card), "{self:?}");
@@ -661,7 +712,7 @@ impl World {
 }
 
 fn root(id: &TurnId) -> Root {
-    let row = json!({ "id": id, "spent": { "ms": 0, "tokens": 0 }, "running": {},
+    let row = json!({ "id": id, "of_main": true, "spent": { "ms": 0, "tokens": 0 }, "running": {},
         "limits": { "ms": null, "tokens": null }, "opened": 0, "messages": 0, "continued": {} });
     serde_json::from_value(row).unwrap()
 }
@@ -678,35 +729,57 @@ fn slots(taken: bool) -> [Slots; 2] {
     })
 }
 
+/// Checks one state and each step from it, and returns where the steps lead.
+fn after_each_step(world: &World, bounds: Bounds) -> Vec<World> {
+    world.check();
+    let mut after = Vec::new();
+    for step in world.steps(bounds) {
+        let decision = world.decide(&step);
+        // What the wrong person says, or what the owner says about something else or too late,
+        // changes nothing in any state.
+        let wrong = match &step {
+            Move::Wrong(..) | Move::WrongAnswer(..) | Move::Meddle(_) => true,
+            Move::CancelCard(_, by) => *by != "owner",
+            _ => false,
+        };
+        let Ok(decision) = decision else { continue };
+        if wrong {
+            let quiet = matches!(decision, Decision::Unchanged(_));
+            let late = matches!(
+                &step,
+                Move::Wrong(_, _, "time") | Move::WrongAnswer(_, "time")
+            );
+            assert!(quiet && late, "{step:?} {world:?}");
+            continue;
+        }
+        let next = world.after(&step, decision);
+        if next.turns.len() <= bounds.turns && next != *world {
+            after.push(next);
+        }
+    }
+    after
+}
+
+/// Goes from all states of one distance to those of the next, on several threads.
 fn walk(start: World, bounds: Bounds) -> usize {
     let mut seen = HashSet::from([start.clone()]);
     let mut open = vec![start];
-    while let Some(world) = open.pop() {
-        world.check();
-        for step in world.steps(bounds) {
-            let decision = world.decide(&step);
-            // What the wrong person says, or what the owner says about something else or too late,
-            // changes nothing in any state.
-            let wrong = match &step {
-                Move::Wrong(..) | Move::WrongAnswer(..) | Move::Meddle(_) => true,
-                Move::CancelCard(_, by) => *by != "owner",
-                _ => false,
+    while !open.is_empty() {
+        let part = open.len().div_ceil(8);
+        let after: Vec<Vec<World>> = thread::scope(|scope| {
+            let walk_part = |part: &[World]| {
+                let after = part.iter().flat_map(|world| after_each_step(world, bounds));
+                after.collect::<HashSet<_>>().into_iter().collect()
             };
-            let Ok(decision) = decision else { continue };
-            if wrong {
-                let quiet = matches!(decision, Decision::Unchanged(_));
-                let late = matches!(
-                    &step,
-                    Move::Wrong(_, _, "time") | Move::WrongAnswer(_, "time")
-                );
-                assert!(quiet && late, "{step:?} {world:?}");
-                continue;
-            }
-            let next = world.after(&step, decision);
-            if next.turns.len() <= bounds.turns && seen.insert(next.clone()) {
-                open.push(next);
-            }
-        }
+            let walkers: Vec<_> = open
+                .chunks(part)
+                .map(|part| scope.spawn(move || walk_part(part)))
+                .collect();
+            let after = walkers.into_iter().map(|walker| walker.join().unwrap());
+            after.collect()
+        });
+        open = after.into_iter().flatten().collect();
+        open.retain(|world| seen.insert(world.clone()));
     }
     seen.len()
 }
@@ -762,10 +835,60 @@ fn content_from_outside_can_ask_but_not_act() {
     // The default answer, which the Bot chose itself, does not lift this.
     let world = world.after(&Move::Ask("q"), decision);
     let q = QuestionId::new("q").unwrap();
+    // The owner can see where it comes from.
+    assert_eq!(world.questions[&q].about.authority, Authority::Outside);
     let step = Move::ExpireQuestion(q, LATE);
     let world = world.after(&step, world.decide(&step).unwrap());
     let next = &world.turns[&world.thread.next().unwrap().turn];
     assert_eq!(next.authority, Authority::Outside);
+}
+
+#[test]
+fn a_question_from_before_a_stop_waits_for_the_owner() {
+    let q = QuestionId::new("q").unwrap();
+    let world = World::new(Authority::Bot).step(&Move::Ask("q"));
+    let world = world.step(&Move::Standing(Standing::Suspended));
+    let world = world.step(&Move::Standing(Standing::Active));
+    let turns = world.turns.len();
+    let world = world.step(&Move::ExpireQuestion(q.clone(), LATE));
+    assert_eq!((world.turns.len(), world.thread.asks().len()), (turns, 1));
+    assert_eq!(world.thread.question_due_at(), None);
+    let late = world.answer(&q, "owner", "go", LATE + 1).unwrap();
+    let answered = world.after(&Move::Answer(q, "go"), late);
+    assert_eq!(answered.turns.len(), turns + 1);
+}
+
+/// An approved action brings a turn of its own, and that one tells the main thread. The work of
+/// another root does not wait for it.
+#[test]
+fn the_main_thread_hears_about_work_when_its_actions_ended() {
+    let noted = |world: &World| {
+        let Decision::Commit { rows, .. } = world.end_turn(vec![], NOW).unwrap() else {
+            panic!()
+        };
+        let root = rows.iter().find_map(|row| match row {
+            Row::Root(root) => Some(root.reports().is_some()),
+            _ => None,
+        });
+        root.unwrap()
+    };
+    let card = CardId::new("c0").unwrap();
+    let world = World::new(Authority::Bot).step(&Move::Ask("a"));
+    let world = world.step(&Move::Decide(card.clone(), Verdict::Approve));
+    let other = world.event(Authority::Bot).step(&Move::Run);
+    assert!(noted(&other));
+    // The same work goes on beside its action.
+    let mut same = other.clone();
+    let mut row = serde_json::to_value(&other.thread).unwrap();
+    row["running"]["root"] = json!("t0");
+    same.thread = serde_json::from_value(row).unwrap();
+    same.turns.get_mut(&turn("t1")).unwrap().root = turn("t0");
+    assert!(!noted(&same));
+
+    let world = world.step(&Move::Start(card.clone(), Some("1"), NOW));
+    let done = ActionReport::Done { result: None };
+    let world = world.step(&Move::End(card, done, NOW)).step(&Move::Run);
+    assert!(noted(&world));
 }
 
 /// The step of the only card after `t0` proposed an action of this kind under this rule.
@@ -862,7 +985,6 @@ fn an_action_that_must_be_asked_every_time_does_not_start_by_rule() {
     let offer = Offer::new(kind, RUN_MS).unwrap();
     let start = |world: &World| {
         let step = OnCard::Start {
-            bot: &world.bot,
             claim: claim("mine"),
             offer: Some(&offer),
             rule: world.rules.values().next(),
@@ -1022,12 +1144,12 @@ fn a_repeated_start_does_not_act_again() {
     let offer = Offer::new(kind("1"), RUN_MS).unwrap();
     let ask = |receipt| {
         let step = OnCard::Start {
-            bot: &world.bot,
             claim: claim("mine"),
             offer: Some(&offer),
             rule: None,
         };
         let command = Command::Card {
+            bot: &world.bot,
             thread: &world.thread,
             card: &world.cards[&card],
             new: turn("new"),

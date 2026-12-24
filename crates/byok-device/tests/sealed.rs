@@ -6,11 +6,13 @@
 
 use async_trait::async_trait;
 use byok_device::admission::TaskAdmission;
+use byok_device::blobs::{BlobError, Download, Upload};
 use byok_device::connection::Speaker;
 use byok_device::executions::{Executions, REPORT_UNSEALABLE, Unsealable};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Installation, Secrets};
 use byok_device::mailbox::{Connection, Lost, Transport};
+use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{
@@ -23,9 +25,11 @@ use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError as NotOpened, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
 };
-use byok_store::{MemberStore, SqliteJournal, SqliteMailbox, SqliteMemberStore, StoreError};
+use byok_store::{
+    MemberStore, SqliteJournal, SqliteMailbox, SqliteMemberStore, SqliteProfileStore, StoreError,
+};
 use byok_wire::member::http::ClientRelay;
 use byok_wire::member::{Change, MemberChain, MemberId, MemberKeys, PairingVerification};
 use byok_wire::proof::AgentRef;
@@ -33,13 +37,15 @@ use byok_wire::sealed::{
     Binding, IdentityValue, KemRecipient, OpenError, Opener, ScopeEpoch, ScopeKey, SealedContent,
     SealedDirection, Sealer, Target,
 };
-use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds, Uuid};
+use byok_wire::v9::common::{BlobRef, ContentHash, NonEmpty, UtcMilliseconds, Uuid};
 use byok_wire::v9::http::{
-    Body, DeviceId, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
-    TenantId,
+    Body, DeviceId, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
+    MessagesSendRequest, MessagesSendResponse, TenantId,
 };
 use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{Approve, AwaitApproval, Progress, SealedSteer, Steer};
+use byok_wire::v9::lifecycle::{
+    Approve, AwaitApproval, Progress, SealedSteer, Steer, SteerRefusalReason,
+};
 use byok_wire::v9::offer::{Offer, SealedOffer};
 use byok_wire::v9::sealed::{
     Ciphertext, RoutineRef, SealedCategories, SealedCategory, SealedChainHead, SealedFields,
@@ -323,13 +329,16 @@ impl Stage {
     }
 
     fn steer(&self, id: &str, text: &str) -> SealedSteer {
+        self.steer_with(id, &json!({ "text": text }))
+    }
+
+    fn steer_with(&self, id: &str, content: &Value) -> SealedSteer {
         let identity = Some(("steerId", IdentityValue::Text(name(id))));
         let bound = binding("task.steer", identity, &BOTH);
-        let content = json!({ "text": text });
         let key = (1, &self.key);
         SealedSteer {
             steer_id: Uuid::new(id).unwrap(),
-            sealed: self.seal(self.client.id(), &self.head(), key, &bound, &content),
+            sealed: self.seal(self.client.id(), &self.head(), key, &bound, content),
         }
     }
 
@@ -414,8 +423,12 @@ fn binding(
 
 fn offer(categories: &[SealedCategory], epoch: i64, sealed: Option<SealedInput>) -> SealedOffer {
     let plain = r#"{"agentRef":{"agentId":"agent-1","profileRevision":"rev-1"},
-        "target":{"lane":"auto"},"session":{"mode":"resume","sessionRef":"session-1"},
-        "instruction":"in plain"}"#;
+        "target":{"lane":"auto"},"session":{"mode":"fresh"},"instruction":"in plain",
+        "egressPolicy":{"policyRevision":"r",
+            "activity":{"delivery":"latest-value","maxCoalesceMs":1,"maxEventBytes":16384},
+            "reliable":{"maxPendingEventsPerAgent":1,"maxPendingBytesPerAgent":1,
+                "maxPendingBytesPerTenant":1},
+            "transfers":{"workspace":"disabled","transcript":"disabled","artifact":"disabled"}}}"#;
     let Payload::TaskOffer(plain) = Payload::decode(MessageType::TaskOffer, plain).unwrap() else {
         unreachable!()
     };
@@ -825,7 +838,8 @@ async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
         steer_id: Uuid::new(named).unwrap(),
         ..stage.steer(id, "go left")
     };
-    let open = async |task, steer: &SealedSteer| stage.keyring.open_steer(task, steer).await;
+    let open =
+        async |task, steer: &SealedSteer| stage.keyring.open_steer(task, "message-1", steer).await;
 
     let refusal = open(&output_only, &steer(id)).await.unwrap_err();
     assert!(matches!(refusal.why, Why::NotSealed));
@@ -835,7 +849,9 @@ async fn a_steer_counts_once_and_only_for_a_task_with_sealed_input() {
     assert_eq!(open(&task, &steer(id)).await.unwrap().text, "go left");
     let refusal = open(&task, &steer(id)).await.unwrap_err();
     assert!(matches!(refusal.why, Why::Replayed));
-    task.forget_steer(&steer(id).steer_id);
+    task.forget_steer("message-2");
+    assert!(open(&task, &steer(id)).await.is_err());
+    task.forget_steer("message-1");
     assert!(open(&task, &steer(id)).await.is_ok());
 }
 
@@ -921,8 +937,9 @@ async fn keys_without_an_approval_are_no_member() {
 const SECRET: &str = "the words of the agent";
 
 /// Follows a text, from the offer or from a steer: `wait` does nothing, `ask` wants to use a tool and
-/// says what it was told, `long` talks for longer than a sealed report can, and everything else is
-/// repeated.
+/// says what it was told, `long` talks for longer than a sealed report can, `tool` uses one with a
+/// long input, and everything else is repeated, with the bytes of its images. A steer `busy` is
+/// refused once.
 #[derive(Clone, Debug)]
 struct Agent(Descriptor);
 
@@ -930,6 +947,7 @@ struct Agent(Descriptor);
 struct Playing {
     gate: Option<Arc<dyn ToolGate>>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
+    was_busy: AtomicBool,
 }
 
 #[async_trait]
@@ -950,6 +968,7 @@ impl Runtime for Agent {
         let control = Arc::new(Playing {
             gate: launch.tool_gate,
             events: Mutex::new(Some(sender)),
+            was_busy: AtomicBool::new(false),
         });
         Ok(Session { control, events })
     }
@@ -961,9 +980,10 @@ impl Control for Playing {
         SessionRef("session-1".into())
     }
 
-    async fn prompt(&self, text: String) -> Result<(), ControlError> {
+    async fn prompt(&self, UserInput { text, images }: UserInput) -> Result<(), ControlError> {
         let (gate, events) = (self.gate.clone(), self.events.lock().unwrap().clone());
         tokio::spawn(async move {
+            let events = events.unwrap();
             let delta = match (text.as_str(), gate) {
                 ("wait", _) => return,
                 ("ask", Some(gate)) => {
@@ -975,9 +995,22 @@ impl Control for Playing {
                     format!("{SECRET}: {verdict:?}")
                 }
                 ("long", _) => SECRET.repeat(20_000),
-                _ => text,
+                ("tool", _) => {
+                    let used = Event::ToolStarted {
+                        call: "call-1".into(),
+                        name: "write".into(),
+                        input: Some(ToolText::Whole(SECRET.repeat(5_000))),
+                    };
+                    let _ = events.send(used).await;
+                    text
+                }
+                _ => {
+                    let images = images
+                        .iter()
+                        .map(|image| fs::read_to_string(image).unwrap());
+                    images.fold(text, |all, image| format!("{all} {image}"))
+                }
             };
-            let events = events.unwrap();
             for event in [Event::Text { delta }, Event::TurnEnded(TurnEnd::Completed)] {
                 let _ = events.send(event).await;
             }
@@ -985,8 +1018,11 @@ impl Control for Playing {
         Ok(())
     }
 
-    async fn steer(&self, text: String) -> Result<(), ControlError> {
-        self.prompt(text).await
+    async fn steer(&self, input: UserInput) -> Result<(), ControlError> {
+        if input.text.starts_with("busy") && !self.was_busy.swap(true, Ordering::Relaxed) {
+            return Err(ControlError::Busy);
+        }
+        self.prompt(input).await
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
@@ -1045,6 +1081,34 @@ impl Line {
     }
 }
 
+/// The blobs of the Host. What comes there has left the device.
+#[async_trait]
+impl Upload for Line {
+    async fn upload(&self, content: Vec<u8>, _: &str) -> Result<BlobRef, BlobError> {
+        let content = String::from_utf8_lossy(&content).into_owned();
+        self.received.lock().unwrap().push(content);
+        Err(BlobError::Missing)
+    }
+}
+
+/// Every blob is an image of the user.
+#[derive(Debug)]
+struct Image;
+
+#[async_trait]
+impl Download for Image {
+    async fn fetch(&self, _: &BlobRef, _: usize) -> Result<Vec<u8>, BlobError> {
+        Ok(b"a picture".to_vec())
+    }
+}
+
+#[async_trait]
+impl Receipts for Image {
+    async fn complete(&self, _: &HomeProjectionCompletion) -> Result<(), ProjectionError> {
+        unreachable!("nobody projects a home here")
+    }
+}
+
 struct Wire(Arc<Line>);
 
 #[async_trait]
@@ -1083,6 +1147,11 @@ impl Transport for Wire {
 
 /// A device with the keys of `stage` that has a sealed offer with this instruction.
 async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
+    let content = json!({ "instruction": instruction });
+    device_with(stage, stage.offer_of(stage.client.id(), &content)).await
+}
+
+async fn device_with(stage: &Stage, offer: SealedOffer) -> (Arc<Line>, TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let mailbox = SqliteMailbox::open(&path.join("mailbox")).unwrap();
@@ -1092,12 +1161,17 @@ async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
         client_version: None,
         ingress: watch::channel(None).1,
     };
-    let outbox = TaskOutbox::new(post, speaker).with_keys(stage.keyring.clone());
-    let outbox = Arc::new(outbox);
+    let line = Arc::new(Line::default());
+    let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
+    let profiles = Arc::new(Profiles::new(Arc::new(store), Arc::new(Image)));
+    let outbox = TaskOutbox::new(post, speaker, Some(line.clone()), profiles);
+    let outbox = Arc::new(outbox.with_keys(stage.keyring.clone()));
     let agent = Agent(Descriptor {
         resume: true,
         tool_gate: true,
         steer: true,
+        images: true,
+        mcp_servers: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
     let agent = Candidate {
@@ -1107,17 +1181,16 @@ async fn device(stage: &Stage, instruction: &str) -> (Arc<Line>, TempDir) {
     let root = DeviceRoot::open(&path.join("root")).unwrap();
     let providers = Providers::open(&root, Box::<Vault>::default()).unwrap();
     let runtimes = Runtimes::new(vec![agent], Arc::new(providers));
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), true, outbox.clone());
+    let blobs = Arc::new(Image);
+    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), true, blobs, outbox.clone());
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&path.join("journal")).unwrap());
     let executions = Executions::open(homes, journal, workspaces, outbox.clone()).await;
     let tasks = Arc::new(Tasks::new(executions.unwrap(), outbox));
-    let line = Arc::new(Line::default());
     let wire = Wire(line.clone());
     tokio::spawn(async move { connection.run(&wire, tasks).await });
 
-    let offer = stage.offer_of(stage.client.id(), &json!({ "instruction": instruction }));
     let offer = Offer::Sealed(Checked::new(offer).unwrap());
     line.send(&Payload::TaskOffer(Box::new(offer)));
     (line, directory)
@@ -1148,6 +1221,15 @@ async fn nothing_of_a_sealed_task_leaves_the_device_in_plain() {
     assert_eq!(events[0]["text"], json!(SECRET));
     assert_silent(&line);
 
+    // The whole input would go to a blob in a plain task.
+    let (line, _directory) = device(&stage, "tool").await;
+    let progress = line.until(MessageType::TaskProgress).await;
+    let seq = Some(("seq", IdentityValue::Number(1)));
+    let used = &read(&progress, "task.progress", seq)["events"][0];
+    assert!(used["input"]["preview"].to_string().contains(SECRET));
+    line.until(MessageType::TaskComplete).await;
+    assert_silent(&line);
+
     // Too long for a sealed report, and still in the sealed progress.
     let (line, _directory) = device(&stage, "wait").await;
     line.until(MessageType::TaskStarted).await;
@@ -1164,6 +1246,65 @@ async fn nothing_of_a_sealed_task_leaves_the_device_in_plain() {
     let content = json!({ "reason": REPORT_UNSEALABLE });
     assert_eq!(read(&fail, "task.fail", None), content);
     assert_silent(&line);
+}
+
+/// The Host writes these terms, and the client does not see them.
+#[tokio::test]
+async fn a_sealed_output_has_no_plain_way_beside_it() {
+    let stage = stage(&BOTH).await;
+    let toolsets = |terms: &mut Value| terms["requiredToolsets"] = json!(["example.orders.v1"]);
+    let message = |terms: &mut Value| {
+        terms["messageEgress"] = json!({
+            "mode": "required", "contract": "c", "contentType": "text/plain", "maxBytes": 1024,
+        });
+    };
+    for change in [&toolsets as &dyn Fn(&mut Value), &message] {
+        let offer = Offer::Sealed(Checked::new(stage.offer()).unwrap());
+        let mut terms: Value =
+            serde_json::from_str(&Payload::TaskOffer(Box::new(offer)).encode()).unwrap();
+        change(&mut terms);
+        let changed = Payload::decode(MessageType::TaskOffer, &terms.to_string()).unwrap();
+        let Payload::TaskOffer(changed) = changed else {
+            unreachable!()
+        };
+        let Offer::Sealed(changed) = *changed else {
+            unreachable!()
+        };
+        let (line, _directory) = device_with(&stage, changed.into_inner()).await;
+        let decline = line.until(MessageType::TaskDecline).await;
+        let decline: Value = serde_json::from_str(&decline.encode()).unwrap();
+        // No key is there before the offer is opened, so only a fixed code goes out.
+        assert_eq!(decline["code"], json!("sealed_key_unavailable"));
+        assert_eq!(decline["reason"], json!("sealed_key_unavailable"));
+        assert_eq!(decline["retryable"], json!(false));
+    }
+}
+
+#[tokio::test]
+async fn a_steer_that_the_runtime_refused_can_come_again() {
+    let stage = stage(&BOTH).await;
+    let image = json!({ "mediaType": "image/png", "blob": {
+        "blobId": "blob-1", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 9,
+        "contentType": "image/png",
+    } });
+    let content = json!({ "instruction": "wait", "images": [image] });
+    let offer = stage.offer_of(stage.client.id(), &content);
+    let (line, _directory) = device_with(&stage, offer).await;
+    line.until(MessageType::TaskStarted).await;
+    let id = "00000000-0000-4000-8000-000000000001";
+    let steer = json!({ "text": "busy", "images": [image] });
+    let steer = Payload::from(Steer::Sealed(stage.steer_with(id, &steer)));
+    line.send(&steer);
+    let refused = line.until(MessageType::TaskSteerRefused).await;
+    let Payload::TaskSteerRefused(refused) = refused else {
+        unreachable!()
+    };
+    assert_eq!(refused.reason, SteerRefusalReason::TaskNotActive);
+    line.send(&steer);
+    let complete = line.until(MessageType::TaskComplete).await;
+    let bound = binding("task.complete", None, &BOTH);
+    let content = stage.read(&complete, (1, &stage.key), &bound).unwrap();
+    assert_eq!(content["summary"], json!("busy a picture"));
 }
 
 #[tokio::test]

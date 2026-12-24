@@ -2,16 +2,19 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod admission;
+mod assertions;
 mod connection;
 mod device;
 mod host;
 mod http;
+mod toolsets;
 mod ts;
 
 use byok_device::home::{DeviceRoot, HomeError};
-use byok_device::http::{Client, HttpError, Request};
+use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
-    Identity, IdentityError, Settings, Stored, StoredPairing, forget, stored,
+    Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
 };
 use byok_platform::machine::machine_id;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
@@ -472,17 +475,20 @@ async fn a_token_is_renewed_before_it_expires_and_after_a_refusal() {
 }
 
 fn sign(identity: &Identity) -> Result<(), IdentityError> {
-    let claims = DeviceAssertionClaims {
-        version: 1,
-        issuer: "issuer".to_owned(),
-        product_id: host::PRODUCT.to_owned(),
-        device_id: device_id(identity),
-        audience: "audience".to_owned(),
-        jti: "a".repeat(22),
-        issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
-        expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+    let claims = |pairing: &StoredPairing| {
+        Valid::new(DeviceAssertionClaims {
+            version: 1,
+            issuer: pairing.origin.clone(),
+            product_id: pairing.product_id.clone(),
+            device_id: pairing.installation.device_id.as_str().to_owned(),
+            audience: "audience".to_owned(),
+            jti: "a".repeat(22),
+            issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
+            expires_at: "2026-12-23T00:01:00.000Z".to_owned(),
+        })
+        .map_err(IdentityError::from)
     };
-    identity.sign(Valid::new(claims).unwrap()).map(|_| ())
+    identity.sign(claims).map(|_| ())
 }
 
 #[tokio::test]
@@ -574,16 +580,17 @@ async fn no_secret_is_logged_or_shown() {
     // The mailbox sends a token with each request.
     host.state().forced = vec![(200, "secret-answer".to_owned()); 2];
     let client = Client::new(&host.url).unwrap();
-    for body in [None, Some("{}")] {
+    for ask in [Ask::Get, Ask::Post(r#"{"a":"secret-body"}"#)] {
         let request = Request {
             path: "/byok/events?cursor=1",
             token: Some(&token),
-            body,
+            ask,
             deadline: Duration::from_secs(5),
+            idempotency_key: None,
             max_answer_bytes: 100,
         };
         let answer = client.send(&request).await.unwrap();
-        assert_eq!(answer.text, "secret-answer");
+        assert_eq!(answer.body, "secret-answer");
         shown += &format!("{request:?} {answer:?}\n");
         let (line, bearer) = host.state().last.clone();
         assert!(line.contains(" /byok/events?cursor=1 "));
@@ -673,8 +680,10 @@ async fn a_root_tells_its_pairings_without_a_host_and_beside_a_running_device() 
     device.damage_the_entry();
     let damaged = stored(&root, &device.secrets());
     assert!(matches!(damaged, Err(IdentityError::Entry)));
-    assert!(!forget(&device.lock(), &device::Nothing).unwrap());
-    assert!(forget(&device.lock(), &device.secrets()).unwrap());
-    assert!(!forget(&device.lock(), &device.secrets()).unwrap());
+    let secrets = device.secrets();
+    let forgotten = |secrets: &dyn Secrets| forget(&device.lock(), secrets).unwrap();
+    assert_eq!(forgotten(&device::Nothing), None);
+    assert_eq!(forgotten(&secrets), Some(nothing.clone()));
+    assert_eq!(forgotten(&secrets), None);
     assert_eq!(stored(&root, &device.secrets()).unwrap(), nothing);
 }

@@ -7,9 +7,10 @@ pub mod server;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use byok_host::extensions::{Caller, Credential, Definition, Registry, Tool, ToolError};
 use byok_host::http::{
-    AddressKey, Answer, App, Environment, Failure, IssuedCode, Live, Login, Owner, Results,
-    Settings,
+    Accounts, AddressKey, Answer, App, Environment, Failure, IssuedCode, Live, Login, Owner,
+    Results, Settings, ToolCalls, Usage,
 };
 use byok_host::runs::{Refused, Runs, Work};
 use byok_kernel::attempt::Outcome;
@@ -141,6 +142,62 @@ impl Login for Leaving {
     }
 }
 
+/// Says who called it. Without an input it fails.
+struct Repeat;
+
+#[async_trait]
+impl Tool for Repeat {
+    fn definition(&self) -> Definition {
+        Definition {
+            name: "repeat".into(),
+            description: "Repeats its input.".into(),
+            input_schema: r#"{"type":"object"}"#.into(),
+        }
+    }
+
+    async fn call(
+        &self,
+        caller: Caller<'_>,
+        _: Option<&Credential>,
+        arguments: &str,
+    ) -> Result<String, ToolError> {
+        if arguments == "{}" {
+            return Err(ToolError::Failed("db://user:pass@host".into()));
+        }
+        let (tenant, agent) = (caller.tenant, caller.agent);
+        let (run, attempt) = (caller.run, caller.attempt);
+        Ok(format!("{tenant} {agent} {run} {attempt}: {arguments}"))
+    }
+}
+
+struct NoAccounts;
+
+#[async_trait]
+impl Accounts for NoAccounts {
+    async fn connection(&self, _: Caller<'_>, _: &str) -> Result<Option<String>, Failure> {
+        Ok(None)
+    }
+}
+
+/// Where the product takes the calls of its toolset, for this audience.
+pub const TOOLS: &str = "/example/tools";
+pub const TOOLSET: &str = "example";
+pub const AUDIENCE: &str = "example-tools";
+
+pub fn tool_calls(app: &App, issuer: &str) -> ToolCalls {
+    let mut registry = Registry::default();
+    let tools = registry.add_toolset(TOOLSET, None, vec![Box::new(Repeat)]);
+    tools.unwrap();
+    ToolCalls {
+        runs: app.runs.clone(),
+        registry: Arc::new(registry),
+        accounts: Arc::new(NoAccounts),
+        environment: app.environment.clone(),
+        issuer: issuer.into(),
+        audience: AUDIENCE.into(),
+    }
+}
+
 pub fn tenant(id: &str) -> TenantId {
     TenantId::new(id).unwrap()
 }
@@ -256,6 +313,7 @@ impl Host {
             results: contents.clone(),
             address_key: AddressKey::new([7; 32]),
             live: Live::default(),
+            usage: Usage::default(),
             login: Arc::new(Sessions),
             environment,
             settings,

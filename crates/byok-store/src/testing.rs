@@ -107,7 +107,8 @@ pub fn dump(path: &Path) -> Vec<String> {
 const POINT: &str = "BYOK_STORE_KILL_POINT";
 const REACHED: &str = "KILL_POINT_REACHED";
 
-/// Set in a process that [`kill_at_write`] started. It has to call [`stop_at_write`] with it.
+/// Set in a process that [`kill_at_write`] started. It has to call [`stop_at_write`] or
+/// [`stop_at_commit`] with it.
 pub fn point() -> Option<usize> {
     let point = std::env::var(POINT).ok()?;
     Some(point.parse().unwrap())
@@ -116,13 +117,40 @@ pub fn point() -> Option<usize> {
 /// Makes this process wait for its killer before or after the statement with this number. A
 /// statement that only reads is not counted.
 pub fn stop_at_write(store: &SqliteStore, point: usize) {
+    stop_at(store, point, |_, _| true);
+}
+
+/// Like [`stop_at_write`], but only before and after each commit. A kill inside of a transaction
+/// leaves the same as one before it, so these are all states that a kill can leave, also when files
+/// change between two commits.
+pub fn stop_at_commit(store: &SqliteStore, point: usize) {
+    let mut inside = false;
+    stop_at(store, point, move |sql, is_over| {
+        let was_inside = inside;
+        if sql.starts_with("BEGIN") {
+            inside = true;
+            return false;
+        }
+        let ends = sql.starts_with("COMMIT") || sql.starts_with("ROLLBACK");
+        inside &= !(ends && is_over);
+        !was_inside || sql.starts_with("COMMIT")
+    });
+}
+
+/// `counts` gets each statement that writes twice: when it starts and when it is over.
+fn stop_at(
+    store: &SqliteStore,
+    point: usize,
+    mut counts: impl FnMut(&str, bool) -> bool + Send + 'static,
+) {
     let mut passed = 0;
     let stop = move |event: TraceEvent<'_>| {
-        let sql = match &event {
-            TraceEvent::Stmt(statement, _) | TraceEvent::Profile(statement, _) => statement.sql(),
+        let (sql, is_over) = match &event {
+            TraceEvent::Stmt(statement, _) => (statement.sql(), false),
+            TraceEvent::Profile(statement, _) => (statement.sql(), true),
             _ => return,
         };
-        if sql.starts_with("SELECT") {
+        if sql.starts_with("SELECT") || !counts(&sql, is_over) {
             return;
         }
         if passed == point {

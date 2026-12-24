@@ -127,6 +127,14 @@ pub enum Message {
     Cancel { attempt: AttemptId, reason: String },
 }
 
+impl Message {
+    pub fn attempt(&self) -> &AttemptId {
+        match self {
+            Self::Offer { attempt, .. } | Self::Cancel { attempt, .. } => attempt,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Commit {
@@ -251,6 +259,19 @@ impl Attempt {
             } => Ok(()),
             Phase::Offered | Phase::Cancelling { executor: None, .. } => Err(Refusal::NotClaimed),
             Phase::Settled { .. } => Err(Refusal::AlreadySettled),
+        }
+    }
+
+    /// Whether the claimed work may ask the coordinator for something, such as a tool. A cancellation
+    /// ends this at once.
+    pub fn admits_calls(&self, by: &InstallationId) -> Result<(), Refusal> {
+        self.admits_output(by)?;
+        match &self.phase {
+            Phase::Cancelling { .. } => Err(Refusal::Cancelled),
+            Phase::Offered
+            | Phase::Claimed { .. }
+            | Phase::Running { .. }
+            | Phase::Settled { .. } => Ok(()),
         }
     }
 
