@@ -33,8 +33,9 @@ pub(crate) struct Pair {
     /// Gives up a pairing that was begun with another Host, when that address was wrong
     #[arg(long)]
     abandon_other: bool,
-    /// Not open yet. Also lets a client of yours seal tasks for this device, so that the Host cannot read them. The
-    /// code is then the longer one that this client shows, and its last part never goes to the Host
+    /// Not open yet. Also lets a client of yours seal tasks for this device, so that the Host cannot
+    /// read them. The code is then the longer one that this client shows, and its last part never
+    /// goes to the Host
     #[arg(long)]
     pub(crate) e2ee: bool,
 }
