@@ -57,6 +57,19 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
+## 公开接口的清单
+
+[api.tsv](../api.tsv) 列出 `architecture.toml` 里每个 crate 的公开接口，由 `cargo xtask api` 生成，不手改。`cargo xtask arch` 核对它和代码是否一致。byok-sdk 按固定的提交读它，对照 TS 的名字。
+
+第一行是列名，后面每行一项，用制表符分开：crate、完整路径、种类、名字、签名、系统。
+
+- 数据来自固定工具链的 rustdoc JSON，所以宏生成的项、`pub use` 和可见性都由编译器判断。这份 JSON 的格式还不稳定，换工具链时 `public-api` 要一起换，格式对不上就报错。
+- 所有 feature 都打开，带 `testing` 的项也在里面。
+- 一项从几个路径都能用到，就每个路径一行。签名里的类型写它定义的位置，可能是私有模块，例如 `byok_kernel::ids::TenantId`，所以按路径那一列找名字，不从签名里找。
+- 另一个 crate 的项在这里是 `use`，签名写出它原来的路径，字段和方法在原来的 crate 里找。
+- 没有单独的行：`impl` 和它给 trait 写的方法，元组结构的字段（签名里有）。
+- `byok-platform` 在每台机器上都按 Linux、macOS 和 Windows 各读一遍，最后一列写哪些系统有它，三个都有就写 `all`。其他 crate 只按本机读一遍，它们的公开接口不能随系统变。
+
 ## 一次任务
 
 ```mermaid

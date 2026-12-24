@@ -1,4 +1,6 @@
-//! Repository checks. Run `cargo xtask arch`.
+//! Repository checks. Run `cargo xtask arch`, and `cargo xtask api` after a change of a public item.
+
+mod api;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -32,6 +34,7 @@ enum Status {
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
+    target_directory: std::path::PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +123,11 @@ fn inherits_lints(manifest: &str) -> Result<bool, toml::de::Error> {
 }
 
 fn run(arguments: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new(env!("CARGO"))
+    output(Command::new(env!("CARGO")), arguments)
+}
+
+fn output(mut cargo: Command, arguments: &[&str]) -> Result<Vec<u8>, String> {
+    let output = cargo
         .args(arguments)
         .stderr(std::process::Stdio::inherit())
         .output()
@@ -132,12 +139,15 @@ fn run(arguments: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn metadata() -> Result<Metadata, String> {
+    let metadata = run(&["metadata", "--no-deps", "--format-version", "1", "--locked"])?;
+    serde_json::from_slice(&metadata).map_err(|error| error.to_string())
+}
+
 fn arch() -> Result<(), String> {
     let text = std::fs::read_to_string("architecture.toml").map_err(|error| error.to_string())?;
     let architecture: Architecture = toml::from_str(&text).map_err(|error| error.to_string())?;
-    let metadata = run(&["metadata", "--no-deps", "--format-version", "1", "--locked"])?;
-    let metadata: Metadata =
-        serde_json::from_slice(&metadata).map_err(|error| error.to_string())?;
+    let metadata = metadata()?;
 
     let mut found = violations(&architecture, &metadata);
     // `byok-platform` holds the unsafe code and names its lints itself.
@@ -173,14 +183,18 @@ fn arch() -> Result<(), String> {
             "wasm32-unknown-unknown",
         ])?;
     }
-    Ok(())
+    api::check(&metadata)
 }
 
 fn main() -> ExitCode {
+    if let Some(rustdoc) = std::env::var_os(api::RUSTDOC) {
+        return api::rustdoc(&rustdoc);
+    }
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
         Some("arch") => arch(),
-        _ => Err("usage: cargo xtask arch".into()),
+        Some("api") => metadata().and_then(|metadata| api::write(&metadata)),
+        _ => Err("usage: cargo xtask arch | api".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -242,6 +256,7 @@ mod tests {
                 package("device", &[("kernel", None), ("tokio", None)]),
                 package("xtask", &[("toml", None)]),
             ],
+            target_directory: "target".into(),
         };
         assert_eq!(violations(&architecture, &clean), Vec::<String>::new());
 
@@ -259,6 +274,7 @@ mod tests {
                     &[("rpi-example", Some("dev")), ("pi-runtime", None)],
                 ),
             ],
+            target_directory: "target".into(),
         };
         assert_eq!(
             violations(&architecture, &drifted),
