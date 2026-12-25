@@ -86,6 +86,19 @@ impl Outbox {
                 next_cursor: cursor,
             });
         }
+        self.stable_page(tenant, owner, || {
+            self.sync_page(tenant, owner, cursor, limit)
+        })
+        .await
+    }
+
+    async fn sync_page(
+        &self,
+        tenant: &TenantId,
+        owner: &PersonId,
+        cursor: u64,
+        limit: u32,
+    ) -> Result<OutboxPage, StoreError> {
         let limit = limit.clamp(1, PAGE_MAX);
         // Every Outbox item key is non-empty, so `(cursor + 1, "")` strictly excludes `<= cursor`
         // and includes every item with `change_seq >= cursor + 1`.
@@ -101,15 +114,48 @@ impl Outbox {
                 limit,
             )
             .await?;
+        self.read_page(tenant, cursor, entries).await
+    }
+
+    async fn read_page(
+        &self,
+        tenant: &TenantId,
+        cursor: u64,
+        entries: Vec<(u64, String)>,
+    ) -> Result<OutboxPage, StoreError> {
         let mut items = Vec::with_capacity(entries.len());
         let mut next_cursor = cursor;
         for (seq, key) in entries {
             if let (Some(item), _) = load::<OutboxItem>(&*self.store, tenant, &key).await? {
-                next_cursor = next_cursor.max(item.change_seq.max(seq));
+                next_cursor = seq;
                 items.push(item);
             }
         }
         Ok(OutboxPage { items, next_cursor })
+    }
+
+    // Every owner index change increments the head in the same transaction. Matching revisions
+    // make the scan and body reads a single snapshot, including on Postgres.
+    async fn stable_page(
+        &self,
+        tenant: &TenantId,
+        owner: &PersonId,
+        read: impl AsyncFn() -> Result<OutboxPage, StoreError>,
+    ) -> Result<OutboxPage, StoreError> {
+        let revision = async || {
+            let (_, revision) = load::<OutboxHead>(&*self.store, tenant, owner.as_str()).await?;
+            Ok::<_, StoreError>(revision)
+        };
+        let mut before = revision().await?;
+        for _ in 0..MAX_CONFLICTS {
+            let page = read().await?;
+            let after = revision().await?;
+            if before == after {
+                return Ok(page);
+            }
+            before = after;
+        }
+        Err(StoreError::Conflict)
     }
 
     /// Reads currently `Open` entries for `owner` without scanning terminal history.
@@ -153,7 +199,7 @@ impl Outbox {
             .await
     }
 
-    /// Marks a non-terminal item owned by `owner` as `Resolved` and supersedes unsent deliveries.
+    /// Marks the owner's item as `Resolved` and cancels its deliveries.
     /// Returns `true` when the item changed state.
     pub async fn resolve(
         &self,
@@ -1292,5 +1338,73 @@ mod tests {
         assert_eq!(page2.items.len(), 1);
         assert_eq!(page2.items[0].state, crate::rules::OutboxState::Superseded);
         assert!(outbox.open(&tenant, &owner, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_keeps_the_next_item_when_the_first_moves_during_a_page_read() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(SqliteStore::open(&dir.path().join("test.sqlite")).unwrap());
+        let tenant = TenantId::new("t").unwrap();
+        let owner = PersonId::new("owner").unwrap();
+        let a = Subject::Answer {
+            turn: TurnId::new("a").unwrap(),
+        };
+        let b = Subject::Answer {
+            turn: TurnId::new("b").unwrap(),
+        };
+        let mut batch = OutboxBatch::new(&*store, &tenant, 1);
+        for subject in [&a, &b] {
+            assert!(
+                batch
+                    .open(OpenItem {
+                        subject: subject.clone(),
+                        owner: owner.clone(),
+                        bot: crate::BotId::new("bot").unwrap(),
+                        thread: ThreadId::new("main").unwrap(),
+                        audience: Audience::DirectOwner,
+                        attention: Attention::L1,
+                    })
+                    .await
+                    .unwrap()
+            );
+        }
+        write_rows(&*store, &tenant, Vec::new(), batch.finish().unwrap())
+            .await
+            .unwrap();
+
+        let outbox = Outbox::new(store.clone());
+        let first = std::cell::Cell::new(true);
+        let page = outbox
+            .stable_page(&tenant, &owner, async || {
+                if !first.replace(false) {
+                    return outbox.sync_page(&tenant, &owner, 0, 1).await;
+                }
+                let index = store
+                    .places(
+                        &tenant,
+                        OutboxItem::AREA,
+                        OWNER_SEQ,
+                        owner.as_str(),
+                        None,
+                        1,
+                    )
+                    .await?;
+                assert_eq!(index[0], (1, a.key()));
+                // Another client marks A seen between the scan and the body read.
+                assert!(outbox.mark_seen(&tenant, &owner, &a, 2).await?);
+                let page = outbox.read_page(&tenant, 0, index).await?;
+                assert_eq!(page.items[0].change_seq, 3);
+                Ok(page)
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].subject, b);
+        assert_eq!(page.next_cursor, 2);
+        let delta = outbox
+            .sync(&tenant, &owner, page.next_cursor, 1)
+            .await
+            .unwrap();
+        assert_eq!(delta.items[0].subject, a);
+        assert_eq!(delta.next_cursor, 3);
     }
 }

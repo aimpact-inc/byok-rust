@@ -1157,6 +1157,7 @@ fn end(
     if let Some(input) = working_state
         && !asking.turn.is_dream()
         && stopped.is_none()
+        && thread.remembers(&asking.turn.id, asking.turn.ordinal)
     {
         match input.into_state(asking.turn.id.clone(), now) {
             Ok(state) => {
