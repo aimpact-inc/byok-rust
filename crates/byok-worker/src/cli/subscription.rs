@@ -108,7 +108,11 @@ fn identity_or_none(
 async fn auth_status(mut command: Command) -> io::Result<AccountStatus> {
     command.args(["auth", "status", "--json"]);
     let output = command.stdin(Stdio::null()).output().await?;
-    let status: Value = serde_json::from_slice(&output.stdout)?;
+    parse_auth_status(&output.stdout)
+}
+
+fn parse_auth_status(stdout: &[u8]) -> io::Result<AccountStatus> {
+    let status: Value = serde_json::from_slice(stdout)?;
     let Some(is_signed_in) = status["loggedIn"].as_bool() else {
         return Err(silent());
     };
@@ -237,7 +241,6 @@ fn silent() -> io::Error {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn test_launch(
         dir: &std::path::Path,
@@ -269,23 +272,27 @@ mod tests {
         }
     }
 
+    const STATUS: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"a@example.com","orgId":"org-1","orgName":"Acme","subscriptionType":"max","accessToken":"secret-never-copy"}"#;
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn auth_status_extracts_non_secret_identity_and_ignores_extra_fields() {
+    async fn auth_status_reads_the_cli_output() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-claude");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf '%s\\n' '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"a@example.com\",\"orgId\":\"org-1\",\"orgName\":\"Acme\",\"subscriptionType\":\"max\",\"accessToken\":\"secret-never-copy\"}'\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-
-        let status = Account::AuthStatus
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{STATUS}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let actual = Account::AuthStatus
             .status(Command::new(&script))
             .await
             .unwrap();
+        assert_eq!(actual, parse_auth_status(STATUS.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn auth_status_extracts_non_secret_identity_and_ignores_extra_fields() {
+        let status = parse_auth_status(STATUS.as_bytes()).unwrap();
         assert_eq!(
             status,
             AccountStatus::SignedIn {

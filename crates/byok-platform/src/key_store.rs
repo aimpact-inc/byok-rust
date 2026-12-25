@@ -110,7 +110,7 @@ impl KeyStore {
 }
 
 /// Maximum number of duplicate generic password items deleted for a single keychain service name.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const KEYCHAIN_DELETE_MAX: usize = 8;
 
 /// Deletes generic password items matching `<prefix><suffix_hex>` from the user's OS keychain
