@@ -9,7 +9,7 @@
 use super::memory::{
     DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor, MemoryPartition,
     MemoryScope, ReviewCandidate, ReviewCandidateKind, VerifiedOrigin, can_auto_merge,
-    exact_dedup_key, sha256_bytes,
+    exact_dedup_key, normalized_comparison_key, sha256_bytes,
 };
 use super::{Bot, Refusal, Standing};
 use crate::{BotId, TurnId};
@@ -622,8 +622,10 @@ pub fn plan_rollback(
 
 /// Builds a dry-run [`ConsolidationPlan`] scoped strictly to `partition`.
 ///
-/// Only exact normalized-text duplicates within the same `(tenant, bot_id, scope)` and without
-/// anchor/validity conflicts become `MergeExact` ops. Verified owner anchors are preserved.
+/// Only UTF-8 byte-identical entries within the same `(tenant, bot_id, scope)` and without
+/// anchor/validity conflicts become `MergeExact` ops. Entries differing in bytes (case, whitespace,
+/// fullwidth/halfwidth) that share a normalized comparison key emit read-only `NearDuplicate`
+/// review candidates instead of auto-merging. Verified owner anchors are preserved.
 pub fn build_consolidation_plan(
     night: Night,
     partition: &MemoryPartition,
@@ -633,6 +635,7 @@ pub fn build_consolidation_plan(
     let mut ops = Vec::new();
     let mut blocked_candidates = Vec::new();
     let mut groups: BTreeMap<String, Vec<&MemoryEntryRef>> = BTreeMap::new();
+    let mut near_groups: BTreeMap<String, Vec<&MemoryEntryRef>> = BTreeMap::new();
 
     for entry in entries {
         if entry.partition != *partition {
@@ -643,11 +646,15 @@ pub fn build_consolidation_plan(
             });
             continue;
         }
-        let key = exact_dedup_key(&entry.text);
-        if key.is_empty() {
+        if entry.text.trim().is_empty() {
             continue;
         }
+        let key = exact_dedup_key(&entry.text);
         groups.entry(key).or_default().push(entry);
+        let norm_key = normalized_comparison_key(&entry.text);
+        if !norm_key.is_empty() {
+            near_groups.entry(norm_key).or_default().push(entry);
+        }
     }
 
     for group in groups.into_values() {
@@ -684,8 +691,7 @@ pub fn build_consolidation_plan(
             blocked_candidates.push(ReviewCandidate {
                 kind: ReviewCandidateKind::PossibleConflict,
                 entry_revisions: group.iter().map(|entry| entry.revision.clone()).collect(),
-                reason: "exact normalized text matches but anchors or validity intervals conflict"
-                    .into(),
+                reason: "exact text matches but anchors or validity intervals conflict".into(),
             });
             continue;
         }
@@ -703,6 +709,17 @@ pub fn build_consolidation_plan(
                 after_sha256,
                 diff_summary: format!("merge exact duplicate in {} into {}", dup.path, rep.path),
                 anchors: anchors.clone(),
+            });
+        }
+    }
+
+    for group in near_groups.into_values() {
+        let first_text = group[0].text.as_str();
+        if group.iter().any(|entry| entry.text != first_text) {
+            blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::NearDuplicate,
+                entry_revisions: group.iter().map(|entry| entry.revision.clone()).collect(),
+                reason: "entries match after normalization but are not UTF-8 byte-identical".into(),
             });
         }
     }

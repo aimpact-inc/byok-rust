@@ -1155,11 +1155,12 @@ fn partition_isolation_and_exact_dedup_never_merges_negations() {
         );
     }
 
-    // NFKC + ASCII whitespace folding + ASCII lowercase matches within the same partition.
-    assert_eq!(
+    // Byte-exact dedup preserves case, whitespace, fullwidth/halfwidth, and punctuation.
+    assert_ne!(
         exact_dedup_key("  Use\tPNPM   now\n"),
         exact_dedup_key("ｕｓｅ pnpm　now")
     );
+    assert_ne!(exact_dedup_key("Use pnpm"), exact_dedup_key("use pnpm"));
     assert_eq!(
         can_auto_merge(
             &mk(
@@ -1169,6 +1170,13 @@ fn partition_isolation_and_exact_dedup_never_merges_negations() {
                 "  Use\tPNPM  now "
             ),
             &mk(&p_a, "notes/projects/repo-a/2.md", "r2", "ｕｓｅ pnpm　now"),
+        ),
+        DedupDecision::KeepSeparateDifferentText
+    );
+    assert_eq!(
+        can_auto_merge(
+            &mk(&p_a, "notes/projects/repo-a/1.md", "r1", "Use pnpm"),
+            &mk(&p_a, "notes/projects/repo-a/2.md", "r2", "Use pnpm"),
         ),
         DedupDecision::AutoMergeExact
     );
@@ -1205,7 +1213,7 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
     assert!(work[0].text.contains("memory_recall") && work[0].text.contains("memory_save"));
     assert!(work[0].text.contains("RealOwnerMessage"));
     assert!(work[0].text.contains("ReviewCandidate"));
-    assert!(work[0].text.contains("exact normalized-text duplicates"));
+    assert!(work[0].text.contains("UTF-8 byte-identical duplicates"));
 
     // 2. Dry-run ConsolidationPlan keeps cross-partition and conflicted items blocked, preserves
     //    verified owner anchors, and flags oversized MEMORY.md (> 8 KiB UTF-8 bytes).
@@ -1244,6 +1252,15 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
             partition: p_global.clone(),
             path: "notes/global/dup.md".into(),
             revision: "rev-dup".into(),
+            text: "Use pnpm".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/near.md".into(),
+            revision: "rev-near".into(),
             text: "  use   PNPM ".into(),
             anchor: None,
             valid_from: None,
@@ -1271,7 +1288,7 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
             partition: p_global.clone(),
             path: "notes/global/conflict-b.md".into(),
             revision: "rev-cb".into(),
-            text: "Prefer concise reports".into(),
+            text: "prefer concise reports".into(),
             anchor: Some(MemoryOriginAnchor {
                 origin: VerifiedOrigin::NonOwnerOrQuoted,
                 ..owner_anchor.clone()
@@ -1309,7 +1326,15 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
             .iter()
             .any(|op| op.action == ConsolidationAction::CompactResident && op.path == "MEMORY.md")
     );
-    assert_eq!(plan.blocked_candidates.len(), 2);
+    assert_eq!(plan.blocked_candidates.len(), 3);
+    assert!(plan.blocked_candidates.iter().any(|c| {
+        c.kind == ReviewCandidateKind::NearDuplicate
+            && c.entry_revisions.contains(&"rev-near".to_owned())
+    }));
+    assert!(plan.blocked_candidates.iter().any(|c| {
+        c.kind == ReviewCandidateKind::PossibleConflict
+            && c.entry_revisions.contains(&"rev-ca".to_owned())
+    }));
 
     let mut revs = BTreeMap::from([
         ("notes/global/dup.md".into(), "rev-dup".into()),

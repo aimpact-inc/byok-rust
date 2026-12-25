@@ -329,12 +329,20 @@ pub fn can_auto_promote_global(
     }
 }
 
-/// Exact normalized-text key for automatic deduplication.
+/// UTF-8 byte-exact key for automatic deduplication (`ADR-0025 §3.5`).
 ///
-/// Performs ONLY Unicode NFKC, collapsing consecutive ASCII whitespace to a single ASCII space,
-/// trimming leading/trailing ASCII whitespace, and ASCII lowercase folding. Never strips negation,
-/// punctuation, stopwords, or synonyms.
+/// Preserves case, ASCII/Unicode whitespace, fullwidth/halfwidth forms, punctuation, and
+/// negations. Only byte-identical entries may auto-merge.
 pub fn exact_dedup_key(text: &str) -> String {
+    text.to_owned()
+}
+
+/// Normalized comparison key strictly for surfacing read-only `NearDuplicate` review candidates.
+///
+/// Performs Unicode NFKC, collapses consecutive ASCII whitespace to a single ASCII space, trims
+/// leading/trailing ASCII whitespace, and applies ASCII lowercase folding. Never used for
+/// automatic merging or deletion.
+pub(super) fn normalized_comparison_key(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;

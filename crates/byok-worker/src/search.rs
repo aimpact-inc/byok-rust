@@ -6,11 +6,14 @@
 //! second OAuth login/refresh loop, never reads Claude/Antigravity credential stores, and never
 //! lets token bytes leave this process (`I9`, `ADR-0066 D8.1`).
 //!
-//! Degradation order:
-//! 1. Zero-turn `web.run` (`/alpha/search`) fast-path (explicitly degradable).
-//! 2. Official `oar` `codex` CLI read-only single-turn `web_search` fallback on `404`/`4xx`/`5xx`,
-//!    timeout, network failure, missing token, or response shape mismatch.
-//! 3. Optional metered fallback (Channel 3 / Channel 4) **only** when `allow_extra_fee == true`.
+//! Failure handling (`ADR-0024` §3.2):
+//! - Bare HTTP `404`, `400`, `422`, `401`, `403`, `429`, timeouts, network failures, auth errors,
+//!   and malformed responses return a structured [`SearchDelegateError`] with zero fallback calls.
+//! - `429` records a per-`CODEX_HOME` cooldown deadline (`Retry-After` seconds or bounded fallback).
+//! - Degradation to `oar` `codex` CLI read-only `web_search` runs strictly on explicit
+//!   [`SearchDelegateError::CapabilityUnsupported`] when filters and call budget permit.
+//! - Degradation to optional metered fallback runs strictly when CLI also returns
+//!   `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and budget remains.
 
 use async_trait::async_trait;
 use byok_runtime::{
@@ -18,14 +21,14 @@ use byok_runtime::{
 };
 use oar::{EventBody, Input, ProbeOptions, ResponseBody, SessionOptions};
 use reqwest::Client;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::Policy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
 use url::Url;
 use zeroize::Zeroizing;
@@ -33,6 +36,10 @@ use zeroize::Zeroizing;
 pub(crate) const DEFAULT_FAST_PATH_URL: &str = "https://chatgpt.com/backend-api/codex/alpha/search";
 const FAST_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 const CLI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
+const DEFAULT_MAX_CALLS: usize = 3;
+const COOLDOWN_FILE: &str = ".byok-search-cooldown.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_CITATIONS: usize = 20;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -42,6 +49,12 @@ const MAX_TEXT_BYTES: usize = 4096;
 pub(crate) enum SearchDelegateError {
     InvalidQuery(&'static str),
     Disabled,
+    CapabilityUnsupported(&'static str),
+    ParameterRejected(&'static str),
+    AuthDenied(&'static str),
+    RateLimited { retry_after_ms: Option<u64> },
+    UpstreamError(&'static str),
+    BudgetExhausted,
     Unavailable(&'static str),
 }
 
@@ -50,6 +63,31 @@ impl std::fmt::Display for SearchDelegateError {
         match self {
             Self::InvalidQuery(reason) => write!(f, "invalid search query: {reason}"),
             Self::Disabled => f.write_str("delegated native search is not enabled"),
+            Self::CapabilityUnsupported(reason) => {
+                write!(
+                    f,
+                    "delegated native search capability unsupported: {reason}"
+                )
+            }
+            Self::ParameterRejected(reason) => {
+                write!(f, "delegated native search rejected parameters: {reason}")
+            }
+            Self::AuthDenied(reason) => {
+                write!(f, "delegated native search authentication denied: {reason}")
+            }
+            Self::RateLimited {
+                retry_after_ms: Some(ms),
+            } => write!(
+                f,
+                "delegated native search rate limited (retry after {ms}ms)"
+            ),
+            Self::RateLimited {
+                retry_after_ms: None,
+            } => f.write_str("delegated native search rate limited"),
+            Self::UpstreamError(reason) => {
+                write!(f, "delegated native search upstream error: {reason}")
+            }
+            Self::BudgetExhausted => f.write_str("delegated native search call budget exhausted"),
             Self::Unavailable(reason) => {
                 write!(f, "delegated native search is unavailable: {reason}")
             }
@@ -66,9 +104,13 @@ pub(crate) struct DelegatedSearchConfig {
     pub cwd: PathBuf,
     pub allow_delegated_native: bool,
     pub allow_extra_fee: bool,
+    pub fast_path_enabled: bool,
     pub fast_path_url: String,
     pub fast_path_timeout: Duration,
     pub cli_timeout: Duration,
+    pub default_cooldown: Duration,
+    pub max_calls: usize,
+    pub cli_supports_filters: bool,
     pub codex_executable: Option<PathBuf>,
 }
 
@@ -84,15 +126,30 @@ impl DelegatedSearchConfig {
             cwd,
             allow_delegated_native,
             allow_extra_fee,
+            fast_path_enabled: true,
             fast_path_url: DEFAULT_FAST_PATH_URL.to_owned(),
             fast_path_timeout: FAST_PATH_TIMEOUT,
             cli_timeout: CLI_FALLBACK_TIMEOUT,
+            default_cooldown: DEFAULT_COOLDOWN,
+            max_calls: DEFAULT_MAX_CALLS,
+            cli_supports_filters: true,
             codex_executable: None,
         }
     }
+
+    pub(crate) fn cli_supports_query(&self, query: &SearchQuery) -> bool {
+        self.cli_supports_filters || !has_query_filters(query)
+    }
 }
 
-/// Fallback invoked when the fast-path fails (production uses `oar` `codex` CLI read-only mode).
+fn has_query_filters(query: &SearchQuery) -> bool {
+    query.count.is_some()
+        || !query.allowed_domains.is_empty()
+        || !query.blocked_domains.is_empty()
+        || query.recency_days.is_some()
+}
+
+/// Fallback invoked solely on explicit `CapabilityUnsupported` from the fast-path.
 #[async_trait]
 pub(crate) trait CliFallback: Send + Sync {
     async fn search(
@@ -102,13 +159,18 @@ pub(crate) trait CliFallback: Send + Sync {
         executable: Option<&Path>,
         query: &SearchQuery,
         deadline: Duration,
-    ) -> Result<SearchResponse, &'static str>;
+    ) -> Result<SearchResponse, SearchDelegateError>;
 }
 
-/// Optional metered fallback (Channel 3 or Channel 4), invoked strictly when `allow_extra_fee`.
+/// Optional metered fallback (Channel 3 or Channel 4), invoked strictly when CLI also reports
+/// `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and budget remains.
 #[async_trait]
 pub(crate) trait MeteredFallback: Send + Sync {
-    async fn search(&self, query: &SearchQuery) -> Result<SearchResponse, &'static str>;
+    fn supports_query(&self, _query: &SearchQuery) -> bool {
+        true
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<SearchResponse, SearchDelegateError>;
 }
 
 /// Per-`CODEX_HOME` single-flight async lock serializing concurrent Channel 2 operations.
@@ -161,8 +223,53 @@ fn read_codex_auth(codex_home: &Path) -> Result<CodexAuth, &'static str> {
     })
 }
 
-/// Executes Channel 2 search with single-flight `CODEX_HOME` locking, degradable `web.run`
-/// fast-path, automatic `oar` `codex` CLI read-only fallback, and `allow_extra_fee` gating.
+#[derive(Serialize, Deserialize)]
+struct CooldownState {
+    until_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn cooldown_path(codex_home: &Path) -> PathBuf {
+    codex_home.join(COOLDOWN_FILE)
+}
+
+fn active_cooldown_ms(codex_home: &Path, now: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(cooldown_path(codex_home)).ok()?;
+    let state: CooldownState = serde_json::from_str(&raw).ok()?;
+    (state.until_ms > now).then_some(state.until_ms - now)
+}
+
+fn persist_cooldown(codex_home: &Path, now: u64, duration: Duration) -> u64 {
+    let capped = duration.min(MAX_COOLDOWN);
+    let delta_ms = u64::try_from(capped.as_millis()).unwrap_or(u64::MAX);
+    let state = CooldownState {
+        until_ms: now.saturating_add(delta_ms),
+    };
+    if let Ok(body) = serde_json::to_vec(&state) {
+        let tmp = codex_home.join(format!("{COOLDOWN_FILE}.tmp"));
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, cooldown_path(codex_home));
+        }
+    }
+    delta_ms
+}
+
+fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>, fallback: Duration) -> Duration {
+    value
+        .and_then(|header| header.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(fallback)
+        .min(MAX_COOLDOWN)
+}
+
+/// Executes Channel 2 search with single-flight `CODEX_HOME` locking, strict ADR-0024 §3.2 failure
+/// handling, persisted `429` cooldowns, and capability-gated fallbacks.
 pub(crate) async fn execute_delegated_search(
     cfg: &DelegatedSearchConfig,
     query: &SearchQuery,
@@ -177,15 +284,26 @@ pub(crate) async fn execute_delegated_search(
     }
 
     let lock = home_lock(&cfg.codex_home);
+    let mut calls_used = 0usize;
     let fast_result = {
         let _guard = lock.lock().await;
-        fast_path_search(cfg, query).await
+        fast_path_search(cfg, query, &mut calls_used).await
     };
     let degraded_reason = match fast_result {
         Ok(response) => return Ok(response),
-        Err(reason) => reason,
+        Err(SearchDelegateError::CapabilityUnsupported(reason)) => reason,
+        Err(other) => return Err(other),
     };
 
+    if !cfg.cli_supports_query(query) {
+        return Err(SearchDelegateError::CapabilityUnsupported(
+            "cli_filters_unsupported",
+        ));
+    }
+    if calls_used >= cfg.max_calls {
+        return Err(SearchDelegateError::BudgetExhausted);
+    }
+    calls_used += 1;
     let cli_result = {
         let _guard = lock.lock().await;
         cli.search(
@@ -204,40 +322,63 @@ pub(crate) async fn execute_delegated_search(
             response.provenance.extra_fee_possible = false;
             Ok(response)
         }
-        Err(cli_reason) => {
+        Err(SearchDelegateError::CapabilityUnsupported(cli_reason)) => {
             if !cfg.allow_extra_fee {
-                return Err(SearchDelegateError::Unavailable(cli_reason));
+                return Err(SearchDelegateError::CapabilityUnsupported(cli_reason));
+            }
+            if calls_used >= cfg.max_calls {
+                return Err(SearchDelegateError::BudgetExhausted);
             }
             let Some(metered) = metered else {
                 return Err(SearchDelegateError::Unavailable("metered_fallback_missing"));
             };
-            let mut response = metered
-                .search(query)
-                .await
-                .map_err(SearchDelegateError::Unavailable)?;
+            if !metered.supports_query(query) {
+                return Err(SearchDelegateError::CapabilityUnsupported(
+                    "metered_filters_unsupported",
+                ));
+            }
+            let mut response = metered.search(query).await?;
             response.provenance.degraded_from = Some(SearchChannelKind::DelegatedNative);
             response.provenance.degraded_reason = Some(cli_reason.to_owned());
             response.provenance.extra_fee_possible = true;
             Ok(response)
         }
+        Err(other) => Err(other),
     }
 }
 
 async fn fast_path_search(
     cfg: &DelegatedSearchConfig,
     query: &SearchQuery,
-) -> Result<SearchResponse, &'static str> {
-    let auth = read_codex_auth(&cfg.codex_home)?;
-    let endpoint = Url::parse(&cfg.fast_path_url).map_err(|_| "invalid_endpoint")?;
+    calls_used: &mut usize,
+) -> Result<SearchResponse, SearchDelegateError> {
+    if !cfg.fast_path_enabled || cfg.fast_path_url.trim().is_empty() {
+        return Err(SearchDelegateError::CapabilityUnsupported(
+            "fast_path_disabled",
+        ));
+    }
+    let now = now_ms();
+    if let Some(remaining_ms) = active_cooldown_ms(&cfg.codex_home, now) {
+        return Err(SearchDelegateError::RateLimited {
+            retry_after_ms: Some(remaining_ms),
+        });
+    }
+    let auth = read_codex_auth(&cfg.codex_home).map_err(SearchDelegateError::AuthDenied)?;
+    let endpoint = Url::parse(&cfg.fast_path_url)
+        .map_err(|_| SearchDelegateError::UpstreamError("invalid_endpoint"))?;
     let loopback = is_loopback(&endpoint);
     if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && loopback) {
-        return Err("insecure_endpoint");
+        return Err(SearchDelegateError::UpstreamError("insecure_endpoint"));
     }
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(cfg.fast_path_timeout)
         .build()
-        .map_err(|_| "http_client_error")?;
+        .map_err(|_| SearchDelegateError::UpstreamError("http_client_error"))?;
+    if *calls_used >= cfg.max_calls {
+        return Err(SearchDelegateError::BudgetExhausted);
+    }
+    *calls_used += 1;
     let mut body = json!({ "query": query.query });
     if let Some(count) = query.count {
         body["count"] = json!(count);
@@ -263,28 +404,50 @@ async fn fast_path_search(
     }
     let response = match timeout(cfg.fast_path_timeout, request.send()).await {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) if error.is_timeout() => return Err("fast_path_timeout"),
-        Ok(Err(_)) => return Err("fast_path_network_error"),
-        Err(_) => return Err("fast_path_timeout"),
+        Ok(Err(error)) if error.is_timeout() => {
+            return Err(SearchDelegateError::UpstreamError("fast_path_timeout"));
+        }
+        Ok(Err(_)) => {
+            return Err(SearchDelegateError::UpstreamError(
+                "fast_path_network_error",
+            ));
+        }
+        Err(_) => return Err(SearchDelegateError::UpstreamError("fast_path_timeout")),
     };
     let status = response.status();
-    if status.as_u16() == 404 {
-        return Err("fast_path_http_404");
-    }
-    if status.is_client_error() {
-        return Err("fast_path_http_4xx");
-    }
-    if !status.is_success() {
-        return Err("fast_path_http_error");
+    match status.as_u16() {
+        400 => return Err(SearchDelegateError::ParameterRejected("fast_path_http_400")),
+        422 => return Err(SearchDelegateError::ParameterRejected("fast_path_http_422")),
+        401 => return Err(SearchDelegateError::AuthDenied("fast_path_http_401")),
+        403 => return Err(SearchDelegateError::AuthDenied("fast_path_http_403")),
+        429 => {
+            let wait = parse_retry_after(response.headers().get(RETRY_AFTER), cfg.default_cooldown);
+            let retry_after_ms = persist_cooldown(&cfg.codex_home, now_ms(), wait);
+            return Err(SearchDelegateError::RateLimited {
+                retry_after_ms: Some(retry_after_ms),
+            });
+        }
+        404 => return Err(SearchDelegateError::UpstreamError("fast_path_http_404")),
+        _ if !status.is_success() => {
+            return Err(SearchDelegateError::UpstreamError("fast_path_http_error"));
+        }
+        _ => {}
     }
     let bytes = match timeout(cfg.fast_path_timeout, response.bytes()).await {
         Ok(Ok(bytes)) if bytes.len() <= MAX_RESPONSE_BYTES => bytes,
-        Ok(Ok(_)) => return Err("fast_path_too_large"),
-        Ok(Err(error)) if error.is_timeout() => return Err("fast_path_timeout"),
-        Ok(Err(_)) => return Err("fast_path_network_error"),
-        Err(_) => return Err("fast_path_timeout"),
+        Ok(Ok(_)) => return Err(SearchDelegateError::UpstreamError("fast_path_too_large")),
+        Ok(Err(error)) if error.is_timeout() => {
+            return Err(SearchDelegateError::UpstreamError("fast_path_timeout"));
+        }
+        Ok(Err(_)) => {
+            return Err(SearchDelegateError::UpstreamError(
+                "fast_path_network_error",
+            ));
+        }
+        Err(_) => return Err(SearchDelegateError::UpstreamError("fast_path_timeout")),
     };
     parse_fast_path_body(&bytes, auth.access_token.as_str())
+        .map_err(SearchDelegateError::UpstreamError)
 }
 
 #[derive(Deserialize)]
@@ -393,20 +556,21 @@ impl CliFallback for OarCodexFallback {
         executable: Option<&Path>,
         query: &SearchQuery,
         deadline: Duration,
-    ) -> Result<SearchResponse, &'static str> {
-        let codex_home_str = codex_home.to_str().ok_or("invalid_codex_home")?;
+    ) -> Result<SearchResponse, SearchDelegateError> {
+        let err = SearchDelegateError::Unavailable;
+        let codex_home_str = codex_home.to_str().ok_or(err("invalid_codex_home"))?;
         let mut probe = ProbeOptions::default();
         if let Some(exec) = executable {
-            let exec_str = exec.to_str().ok_or("invalid_executable")?;
+            let exec_str = exec.to_str().ok_or(err("invalid_executable"))?;
             probe
                 .env
                 .insert(oar::executable_override("codex"), Some(exec_str.to_owned()));
         }
         let installation = oar::probe_installation("codex", &probe)
             .await
-            .map_err(|_| "codex_cli_unavailable")?;
+            .map_err(|_| err("codex_cli_unavailable"))?;
         if installation.command().is_err() {
-            return Err("codex_cli_unavailable");
+            return Err(err("codex_cli_unavailable"));
         }
         let mut options = SessionOptions::new(cwd);
         options.launch_args = vec![
@@ -425,11 +589,11 @@ impl CliFallback for OarCodexFallback {
         options
             .env
             .insert("CODEX_HOME".into(), Some(codex_home_str.to_owned()));
-        let runtime = oar::runtime("codex").map_err(|_| "codex_cli_unavailable")?;
+        let runtime = oar::runtime("codex").map_err(|_| err("codex_cli_unavailable"))?;
         let session = runtime
             .session(&installation, options)
             .await
-            .map_err(|_| "codex_cli_start_failed")?;
+            .map_err(|_| err("codex_cli_start_failed"))?;
         let prompt = format!(
             "Use web search only (read-only) for the query below and return a JSON object \
              {{\"summary\": string, \"results\": [{{\"url\": string, \"title\": string, \"snippet\": string}}]}}.\nQuery: {}",
@@ -438,11 +602,11 @@ impl CliFallback for OarCodexFallback {
         let result = timeout(deadline, async {
             let mut records = session
                 .raw_events(Some(&session.start()))
-                .map_err(|_| "codex_cli_stream_failed")?;
+                .map_err(|_| err("codex_cli_stream_failed"))?;
             session
                 .prompt(Input::new(&prompt))
                 .await
-                .map_err(|_| "codex_cli_prompt_failed")?;
+                .map_err(|_| err("codex_cli_prompt_failed"))?;
             let mut text = String::new();
             let mut done = false;
             while let Some(record) = records.recv().await {
@@ -481,7 +645,7 @@ impl CliFallback for OarCodexFallback {
         let _ = timeout(Duration::from_secs(3), session.dispose()).await;
         match result {
             Ok(res) => res,
-            Err(_) => Err("codex_cli_timeout"),
+            Err(_) => Err(err("codex_cli_timeout")),
         }
     }
 }
@@ -501,16 +665,30 @@ mod tests {
         body: &'static str,
         delay: Duration,
     ) -> (String, Arc<AtomicUsize>) {
+        mock_search_server_with_headers(status, &[], body, delay).await
+    }
+
+    async fn mock_search_server_with_headers(
+        status: u16,
+        headers: &[(&'static str, &'static str)],
+        body: &'static str,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_task = hits.clone();
+        let extra_headers: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let hits = hits_task.clone();
+                let extra_headers = extra_headers.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
@@ -519,7 +697,7 @@ mod tests {
                         tokio::time::sleep(delay).await;
                     }
                     let reply = format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(reply.as_bytes()).await;
@@ -532,7 +710,7 @@ mod tests {
 
     struct StubCli {
         calls: AtomicUsize,
-        result: Result<SearchResponse, &'static str>,
+        result: Result<SearchResponse, SearchDelegateError>,
     }
 
     #[async_trait]
@@ -544,7 +722,7 @@ mod tests {
             _executable: Option<&Path>,
             _query: &SearchQuery,
             _deadline: Duration,
-        ) -> Result<SearchResponse, &'static str> {
+        ) -> Result<SearchResponse, SearchDelegateError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.result.clone()
         }
@@ -552,11 +730,19 @@ mod tests {
 
     struct StubMetered {
         calls: AtomicUsize,
+        supports_filters: bool,
     }
 
     #[async_trait]
     impl MeteredFallback for StubMetered {
-        async fn search(&self, _query: &SearchQuery) -> Result<SearchResponse, &'static str> {
+        fn supports_query(&self, query: &SearchQuery) -> bool {
+            self.supports_filters || !has_query_filters(query)
+        }
+
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+        ) -> Result<SearchResponse, SearchDelegateError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(SearchResponse {
                 summary: Some("metered ok".into()),
@@ -623,10 +809,11 @@ mod tests {
         cfg.fast_path_url = url;
         let cli = StubCli {
             calls: AtomicUsize::new(0),
-            result: Err("unused"),
+            result: Err(SearchDelegateError::Unavailable("unused")),
         };
         let metered = StubMetered {
             calls: AtomicUsize::new(0),
+            supports_filters: true,
         };
         let response = execute_delegated_search(&cfg, &sample_query(), &cli, Some(&metered))
             .await
@@ -645,24 +832,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fast_path_failures_degrade_to_cli_and_gate_extra_fee() {
+    async fn fast_path_errors_fail_closed_with_zero_fallbacks_and_429_persists_cooldown() {
         let dir = tempfile::tempdir().unwrap();
         write_auth(dir.path());
-        for (status, body, delay, expected_reason) in [
-            (404, "{}", Duration::ZERO, "fast_path_http_404"),
-            (422, "{}", Duration::ZERO, "fast_path_http_4xx"),
-            (200, "not json", Duration::ZERO, "fast_path_invalid_json"),
+        for (status, body, delay, expected) in [
+            (
+                404,
+                "{}",
+                Duration::ZERO,
+                SearchDelegateError::UpstreamError("fast_path_http_404"),
+            ),
+            (
+                400,
+                "{}",
+                Duration::ZERO,
+                SearchDelegateError::ParameterRejected("fast_path_http_400"),
+            ),
+            (
+                422,
+                "{}",
+                Duration::ZERO,
+                SearchDelegateError::ParameterRejected("fast_path_http_422"),
+            ),
+            (
+                401,
+                "{}",
+                Duration::ZERO,
+                SearchDelegateError::AuthDenied("fast_path_http_401"),
+            ),
+            (
+                403,
+                "{}",
+                Duration::ZERO,
+                SearchDelegateError::AuthDenied("fast_path_http_403"),
+            ),
+            (
+                200,
+                "not json",
+                Duration::ZERO,
+                SearchDelegateError::UpstreamError("fast_path_invalid_json"),
+            ),
             (
                 200,
                 r#"{"summary":"no results field"}"#,
                 Duration::ZERO,
-                "fast_path_shape_mismatch",
+                SearchDelegateError::UpstreamError("fast_path_shape_mismatch"),
             ),
             (
                 200,
                 r#"{"results":[]}"#,
                 Duration::from_millis(250),
-                "fast_path_timeout",
+                SearchDelegateError::UpstreamError("fast_path_timeout"),
             ),
         ] {
             let (url, _) = mock_search_server(status, body, delay).await;
@@ -670,14 +890,14 @@ mod tests {
                 dir.path().to_path_buf(),
                 dir.path().to_path_buf(),
                 true,
-                false,
+                true,
             );
             cfg.fast_path_url = url;
             cfg.fast_path_timeout = Duration::from_millis(60);
             let cli = StubCli {
                 calls: AtomicUsize::new(0),
                 result: Ok(SearchResponse {
-                    summary: Some("cli ok".into()),
+                    summary: Some("cli should not run".into()),
                     provenance: SearchProvenance {
                         channel: SearchChannelKind::DelegatedNative,
                         extra_fee_possible: false,
@@ -689,47 +909,202 @@ mod tests {
             };
             let metered = StubMetered {
                 calls: AtomicUsize::new(0),
+                supports_filters: true,
             };
-            let response = execute_delegated_search(&cfg, &sample_query(), &cli, Some(&metered))
+            let err = execute_delegated_search(&cfg, &sample_query(), &cli, Some(&metered))
                 .await
-                .unwrap();
-            assert_eq!(cli.calls.load(Ordering::SeqCst), 1);
+                .unwrap_err();
+            assert_eq!(err, expected, "status={status}");
+            assert_eq!(cli.calls.load(Ordering::SeqCst), 0);
             assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                response.provenance.degraded_from,
-                Some(SearchChannelKind::DelegatedNative)
-            );
-            assert_eq!(
-                response.provenance.degraded_reason.as_deref(),
-                Some(expected_reason)
-            );
         }
 
-        // When CLI fallback fails and allow_extra_fee == false, metered fallback MUST NOT run.
-        let (url, _) = mock_search_server(404, "{}", Duration::ZERO).await;
+        // Missing auth fails closed with zero fallbacks.
+        let empty_home = tempfile::tempdir().unwrap();
+        let (ok_url, ok_hits) = mock_search_server(200, r#"{"results":[]}"#, Duration::ZERO).await;
+        let mut no_auth_cfg = DelegatedSearchConfig::new(
+            empty_home.path().to_path_buf(),
+            empty_home.path().to_path_buf(),
+            true,
+            true,
+        );
+        no_auth_cfg.fast_path_url = ok_url;
+        let cli_unused = StubCli {
+            calls: AtomicUsize::new(0),
+            result: Err(SearchDelegateError::Unavailable("unused")),
+        };
+        let metered_unused = StubMetered {
+            calls: AtomicUsize::new(0),
+            supports_filters: true,
+        };
+        assert_eq!(
+            execute_delegated_search(
+                &no_auth_cfg,
+                &sample_query(),
+                &cli_unused,
+                Some(&metered_unused)
+            )
+            .await,
+            Err(SearchDelegateError::AuthDenied("missing_auth"))
+        );
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cli_unused.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(metered_unused.calls.load(Ordering::SeqCst), 0);
+
+        // 429 persists per-CODEX_HOME cooldown so subsequent calls fail before hitting upstream.
+        let (rate_url, rate_hits) =
+            mock_search_server_with_headers(429, &[("Retry-After", "30")], "{}", Duration::ZERO)
+                .await;
+        let mut rate_cfg = DelegatedSearchConfig::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            true,
+        );
+        rate_cfg.fast_path_url = rate_url;
+        let first = execute_delegated_search(
+            &rate_cfg,
+            &sample_query(),
+            &cli_unused,
+            Some(&metered_unused),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            first,
+            SearchDelegateError::RateLimited {
+                retry_after_ms: Some(30_000)
+            }
+        ));
+        let second = execute_delegated_search(
+            &rate_cfg,
+            &sample_query(),
+            &cli_unused,
+            Some(&metered_unused),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            second,
+            SearchDelegateError::RateLimited {
+                retry_after_ms: Some(ms)
+            } if ms > 0 && ms <= 30_000
+        ));
+        assert_eq!(rate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cli_unused.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(metered_unused.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_capability_unsupported_degrades_with_filter_fee_and_budget_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_auth(dir.path());
         let mut cfg = DelegatedSearchConfig::new(
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
             true,
             false,
         );
-        cfg.fast_path_url = url.clone();
-        let cli_fail = StubCli {
+        cfg.fast_path_enabled = false;
+
+        // CLI succeeds when fast-path explicitly unsupported and filters/budget match.
+        let cli_ok = StubCli {
             calls: AtomicUsize::new(0),
-            result: Err("codex_cli_unavailable"),
+            result: Ok(SearchResponse {
+                summary: Some("cli ok".into()),
+                provenance: SearchProvenance {
+                    channel: SearchChannelKind::DelegatedNative,
+                    extra_fee_possible: false,
+                    degraded_from: None,
+                    degraded_reason: None,
+                    citations: Vec::new(),
+                },
+            }),
         };
         let metered = StubMetered {
             calls: AtomicUsize::new(0),
+            supports_filters: true,
+        };
+        let response = execute_delegated_search(&cfg, &sample_query(), &cli_ok, Some(&metered))
+            .await
+            .unwrap();
+        assert_eq!(cli_ok.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            response.provenance.degraded_from,
+            Some(SearchChannelKind::DelegatedNative)
+        );
+        assert_eq!(
+            response.provenance.degraded_reason.as_deref(),
+            Some("fast_path_disabled")
+        );
+
+        // CLI filter mismatch fails closed without calling CLI or metered fallback.
+        cfg.cli_supports_filters = false;
+        let cli_skip = StubCli {
+            calls: AtomicUsize::new(0),
+            result: Err(SearchDelegateError::CapabilityUnsupported(
+                "cli_unsupported",
+            )),
         };
         assert_eq!(
-            execute_delegated_search(&cfg, &sample_query(), &cli_fail, Some(&metered)).await,
-            Err(SearchDelegateError::Unavailable("codex_cli_unavailable"))
+            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered)).await,
+            Err(SearchDelegateError::CapabilityUnsupported(
+                "cli_filters_unsupported"
+            ))
+        );
+        assert_eq!(cli_skip.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
+        cfg.cli_supports_filters = true;
+
+        // CLI CapabilityUnsupported + allow_extra_fee == false forbids metered fallback.
+        assert_eq!(
+            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered)).await,
+            Err(SearchDelegateError::CapabilityUnsupported(
+                "cli_unsupported"
+            ))
+        );
+        assert_eq!(cli_skip.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
+
+        // CLI non-capability error forbids metered fallback even when allow_extra_fee == true.
+        cfg.allow_extra_fee = true;
+        let cli_unavail = StubCli {
+            calls: AtomicUsize::new(0),
+            result: Err(SearchDelegateError::Unavailable("codex_cli_timeout")),
+        };
+        assert_eq!(
+            execute_delegated_search(&cfg, &sample_query(), &cli_unavail, Some(&metered)).await,
+            Err(SearchDelegateError::Unavailable("codex_cli_timeout"))
         );
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
 
-        // Only when allow_extra_fee == true may metered fallback execute.
-        cfg.allow_extra_fee = true;
-        let response = execute_delegated_search(&cfg, &sample_query(), &cli_fail, Some(&metered))
+        // Metered filter mismatch fails closed even when allow_extra_fee == true.
+        let metered_no_filters = StubMetered {
+            calls: AtomicUsize::new(0),
+            supports_filters: false,
+        };
+        assert_eq!(
+            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered_no_filters))
+                .await,
+            Err(SearchDelegateError::CapabilityUnsupported(
+                "metered_filters_unsupported"
+            ))
+        );
+        assert_eq!(metered_no_filters.calls.load(Ordering::SeqCst), 0);
+
+        // Exhausted call budget stops metered fallback.
+        cfg.max_calls = 1;
+        assert_eq!(
+            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered)).await,
+            Err(SearchDelegateError::BudgetExhausted)
+        );
+        assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
+
+        // When CLI also reports CapabilityUnsupported, allow_extra_fee == true, filters match, and
+        // budget remains, metered fallback runs once and marks extra_fee_possible = true.
+        cfg.max_calls = 2;
+        let response = execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered))
             .await
             .unwrap();
         assert_eq!(metered.calls.load(Ordering::SeqCst), 1);

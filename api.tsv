@@ -3102,8 +3102,10 @@ byok-device	byok_device::memory::MemoryAccess	enum	MemoryAccess	pub enum byok_de
 byok-device	byok_device::memory::MemoryAccess::Read	variant	Read	pub byok_device::memory::MemoryAccess::Read	all	-
 byok-device	byok_device::memory::MemoryAccess::ReadWrite	variant	ReadWrite	pub byok_device::memory::MemoryAccess::ReadWrite	all	-
 byok-device	byok_device::memory::MemoryBackupStore	struct	MemoryBackupStore	pub struct byok_device::memory::MemoryBackupStore	all	-
+byok-device	byok_device::memory::MemoryBackupStore::inspect_progress	method	inspect_progress	pub fn byok_device::memory::MemoryBackupStore::inspect_progress(&self, &byok_platform::directory::Directory, &str) -> core::io::error::Result<byok_device::memory::PlanProgress>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::new	method	new	pub fn byok_device::memory::MemoryBackupStore::new(std::path::PathBuf) -> Self	all	-
 byok-device	byok_device::memory::MemoryBackupStore::rollback_snapshot	method	rollback_snapshot	pub fn byok_device::memory::MemoryBackupStore::rollback_snapshot(&self, &byok_platform::directory::Directory, &str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::io::error::Result<byok_device::memory::RollbackReport>	all	-
+byok-device	byok_device::memory::MemoryBackupStore::save_plan_snapshot	method	save_plan_snapshot	pub fn byok_device::memory::MemoryBackupStore::save_plan_snapshot(&self, &byok_platform::directory::Directory, &str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::io::error::Result<byok_device::memory::SnapshotManifest>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::save_snapshot	method	save_snapshot	pub fn byok_device::memory::MemoryBackupStore::save_snapshot(&self, &byok_platform::directory::Directory, &str, &[alloc::string::String]) -> core::io::error::Result<byok_device::memory::SnapshotManifest>	all	-
 byok-device	byok_device::memory::MemoryIndex	struct	MemoryIndex	pub struct byok_device::memory::MemoryIndex	all	-
 byok-device	byok_device::memory::MemoryIndex::cache_path	method	cache_path	pub fn byok_device::memory::MemoryIndex::cache_path(&self) -> std::path::PathBuf	all	-
@@ -3120,6 +3122,10 @@ byok-device	byok_device::memory::MemoryScope::Project::repo_key	field	repo_key	p
 byok-device	byok_device::memory::MemoryScope::ThreadLocal	variant	ThreadLocal	pub byok_device::memory::MemoryScope::ThreadLocal	all	-
 byok-device	byok_device::memory::MemoryScope::ThreadLocal::thread_id	field	thread_id	pub byok_device::memory::MemoryScope::ThreadLocal::thread_id: alloc::string::String	all	-
 byok-device	byok_device::memory::MemoryScope::from_path	method	from_path	pub fn byok_device::memory::MemoryScope::from_path(&str) -> Self	all	-
+byok-device	byok_device::memory::PlanProgress	struct	PlanProgress	pub struct byok_device::memory::PlanProgress	all	-
+byok-device	byok_device::memory::PlanProgress::applied	field	applied	pub byok_device::memory::PlanProgress::applied: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::memory::PlanProgress::diverged	field	diverged	pub byok_device::memory::PlanProgress::diverged: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::memory::PlanProgress::pending	field	pending	pub byok_device::memory::PlanProgress::pending: alloc::vec::Vec<alloc::string::String>	all	-
 byok-device	byok_device::memory::RollbackConflict	struct	RollbackConflict	pub struct byok_device::memory::RollbackConflict	all	-
 byok-device	byok_device::memory::RollbackConflict::current_revision	field	current_revision	pub byok_device::memory::RollbackConflict::current_revision: alloc::string::String	all	-
 byok-device	byok_device::memory::RollbackConflict::expected_revision	field	expected_revision	pub byok_device::memory::RollbackConflict::expected_revision: alloc::string::String	all	-

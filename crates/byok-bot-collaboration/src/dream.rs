@@ -34,7 +34,7 @@ Call memory_recall without a `path` to list every file, read the ones you need, 
 with memory_save. \
 Keep `MEMORY.md` short and within its size limit: hold only durable facts that every future \
 session needs and an index to details under `notes/`. \
-Auto-merge only exact normalized-text duplicates inside the same `(tenant, bot_id, scope)` \
+Auto-merge only UTF-8 byte-identical duplicates inside the same `(tenant, bot_id, scope)` \
 partition; never merge semantically similar entries or negation pairs automatically. \
 Never delete an entry backed by a verified `RealOwnerMessage` anchor, and never remove note \
 files automatically by saving empty content; report suspected stale, near-duplicate, or \

@@ -28,11 +28,12 @@ fn partition(tenant: &str, bot: &str, scope: MemoryScope) -> MemoryPartition {
 
 #[test]
 fn exact_dedup_preserves_negations_and_isolates_partitions() {
-    assert_eq!(
+    assert_ne!(
         exact_dedup_key("  Use\u{3000}PNPM\t\nNow  "),
         exact_dedup_key("use pnpm now")
     );
-    assert_eq!(exact_dedup_key("ＡＢＣ  123"), "abc 123");
+    assert_ne!(exact_dedup_key("ＡＢＣ  123"), exact_dedup_key("abc 123"));
+    assert_eq!(exact_dedup_key("Use PNPM"), "Use PNPM");
     assert_ne!(
         exact_dedup_key("允许自动发布"),
         exact_dedup_key("不允许自动发布")
@@ -57,22 +58,43 @@ fn exact_dedup_preserves_negations_and_isolates_partitions() {
         ScopedMemoryEntry {
             partition: proj_a.clone(),
             path: "notes/projects/repo-a/1.md".into(),
-            text: "Use  PNPM".into(),
-            revision: rev("Use  PNPM"),
+            text: "Use PNPM".into(),
+            revision: rev("Use PNPM"),
             conflict_free: true,
         },
         ScopedMemoryEntry {
             partition: proj_a.clone(),
             path: "notes/projects/repo-a/2.md".into(),
-            text: "use\tpnpm".into(),
-            revision: rev("use\tpnpm"),
+            text: "Use PNPM".into(),
+            revision: rev("Use PNPM"),
+            conflict_free: true,
+        },
+        ScopedMemoryEntry {
+            partition: proj_a.clone(),
+            path: "notes/projects/repo-a/case.md".into(),
+            text: "use pnpm".into(),
+            revision: rev("use pnpm"),
+            conflict_free: true,
+        },
+        ScopedMemoryEntry {
+            partition: proj_a.clone(),
+            path: "notes/projects/repo-a/blank-1.md".into(),
+            text: "  \t\n".into(),
+            revision: rev("  \t\n"),
+            conflict_free: true,
+        },
+        ScopedMemoryEntry {
+            partition: proj_a.clone(),
+            path: "notes/projects/repo-a/blank-2.md".into(),
+            text: "  \t\n".into(),
+            revision: rev("  \t\n"),
             conflict_free: true,
         },
         ScopedMemoryEntry {
             partition: proj_b,
             path: "notes/projects/repo-b/1.md".into(),
-            text: "use pnpm".into(),
-            revision: rev("use pnpm"),
+            text: "Use PNPM".into(),
+            revision: rev("Use PNPM"),
             conflict_free: true,
         },
         ScopedMemoryEntry {
@@ -244,5 +266,58 @@ fn backup_snapshot_restores_byte_exact_and_refuses_manual_edit_conflict() {
         backups
             .rollback_snapshot(&dir, "../escape", &applied_after)
             .is_err()
+    );
+}
+
+#[test]
+fn plan_snapshot_inspects_interrupted_progress_and_rolls_back_selectively() {
+    let root = TempDir::new().unwrap();
+    let root_path = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_path.join("home");
+    let backup_dir = root_path.join("memory-backups");
+    fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+    fs::write(home_dir.join("notes/global/a.md"), "before-a").unwrap();
+    fs::write(home_dir.join("notes/global/b.md"), "before-b").unwrap();
+    fs::write(home_dir.join("notes/global/c.md"), "before-c").unwrap();
+
+    let dir = Directory::open(&home_dir).unwrap();
+    let backups = MemoryBackupStore::new(backup_dir);
+    let planned_after = BTreeMap::from([
+        ("notes/global/a.md".into(), rev("after-a")),
+        ("notes/global/b.md".into(), rev("after-b")),
+        ("notes/global/c.md".into(), rev("after-c")),
+    ]);
+    let manifest = backups
+        .save_plan_snapshot(&dir, "2026-12-26", &planned_after)
+        .unwrap();
+
+    // Simulate interruption: a.md applied, b.md untouched (pending), c.md manually edited (diverged).
+    fs::write(home_dir.join("notes/global/a.md"), "after-a").unwrap();
+    fs::write(home_dir.join("notes/global/c.md"), "manual-c").unwrap();
+
+    let progress = backups.inspect_progress(&dir, &manifest.id).unwrap();
+    assert_eq!(progress.applied, vec!["notes/global/a.md"]);
+    assert_eq!(progress.pending, vec!["notes/global/b.md"]);
+    assert_eq!(progress.diverged, vec!["notes/global/c.md"]);
+
+    // Selective rollback uses persisted after_revision: restores a.md, leaves pending b.md
+    // untouched without conflict, and reports c.md as conflict.
+    let report = backups
+        .rollback_snapshot(&dir, &manifest.id, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(report.restored, vec!["notes/global/a.md"]);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].path, "notes/global/c.md");
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/a.md")).unwrap(),
+        "before-a"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/b.md")).unwrap(),
+        "before-b"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/c.md")).unwrap(),
+        "manual-c"
     );
 }
