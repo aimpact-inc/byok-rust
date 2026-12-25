@@ -2181,14 +2181,17 @@ byok-device	byok_device::http::Ask::Post	variant	Post	pub byok_device::http::Ask
 byok-device	byok_device::http::Ask::Put	variant	Put	pub byok_device::http::Ask::Put(&'a str)	all	-
 byok-device	byok_device::http::Client	struct	Client	pub struct byok_device::http::Client	all	-
 byok-device	byok_device::http::Client::download	method	download	pub async fn byok_device::http::Client::download(&self, &byok_wire::v9::http::SecretText, core::time::Duration, usize) -> core::result::Result<byok_device::http::Answer<alloc::vec::Vec<u8>>, byok_device::http::HttpError>	all	-
+byok-device	byok_device::http::Client::in_process	method	in_process	pub fn byok_device::http::Client::in_process<F, Fut, B>(F) -> Self where F: core::ops::function::Fn(http::request::Request<http_body_util::full::Full<bytes::bytes::Bytes>>) -> Fut + core::marker::Send + core::marker::Sync + 'static, Fut: core::future::future::Future<Output = http::response::Response<B>> + core::marker::Send + 'static, B: http_body::Body<Data = bytes::bytes::Bytes> + core::marker::Send + 'static, <B as http_body::Body>::Error: core::fmt::Display	all	-
 byok-device	byok_device::http::Client::new	method	new	pub fn byok_device::http::Client::new(&str) -> core::result::Result<Self, byok_device::http::HttpError>	all	-
 byok-device	byok_device::http::Client::origin	method	origin	pub fn byok_device::http::Client::origin(&self) -> alloc::string::String	all	-
 byok-device	byok_device::http::Client::send	method	send	pub async fn byok_device::http::Client::send(&self, &byok_device::http::Request<'_>) -> core::result::Result<byok_device::http::Answer, byok_device::http::HttpError>	all	-
 byok-device	byok_device::http::Client::upload	method	upload	pub async fn byok_device::http::Client::upload(&self, &byok_wire::v9::http::SecretText, &str, alloc::vec::Vec<u8>, core::time::Duration) -> core::result::Result<u16, byok_device::http::HttpError>	all	-
+byok-device	byok_device::http::Client::with_external_https	method	with_external_https	pub fn byok_device::http::Client::with_external_https(self) -> core::result::Result<Self, byok_device::http::HttpError>	all	-
 byok-device	byok_device::http::HttpError	enum	HttpError	pub enum byok_device::http::HttpError	all	-
 byok-device	byok_device::http::HttpError::Answer	variant	Answer	pub byok_device::http::HttpError::Answer(&'static str)	all	-
 byok-device	byok_device::http::HttpError::Network	variant	Network	pub byok_device::http::HttpError::Network(alloc::string::String)	all	-
 byok-device	byok_device::http::HttpError::ServerUrl	variant	ServerUrl	pub byok_device::http::HttpError::ServerUrl(&'static str)	all	-
+byok-device	byok_device::http::IN_PROCESS_ORIGIN	constant	IN_PROCESS_ORIGIN	pub const byok_device::http::IN_PROCESS_ORIGIN: &str	all	-
 byok-device	byok_device::http::Request	struct	Request	pub struct byok_device::http::Request<'a>	all	-
 byok-device	byok_device::http::Request::ask	field	ask	pub byok_device::http::Request::ask: byok_device::http::Ask<'a>	all	-
 byok-device	byok_device::http::Request::deadline	field	deadline	pub byok_device::http::Request::deadline: core::time::Duration	all	-
@@ -2205,6 +2208,7 @@ byok-device	byok_device::identity::Identity::has_unfinished_pairing	method	has_u
 byok-device	byok_device::identity::Identity::installation	method	installation	pub fn byok_device::identity::Identity::installation(&self) -> core::option::Option<byok_device::identity::Installation>	all	-
 byok-device	byok_device::identity::Identity::is_revoked	method	is_revoked	pub fn byok_device::identity::Identity::is_revoked(&self) -> bool	all	-
 byok-device	byok_device::identity::Identity::open	method	open	pub fn byok_device::identity::Identity::open(&byok_device::home::DeviceRoot, byok_device::identity::Settings, alloc::boxed::Box<dyn byok_device::identity::Secrets>) -> byok_device::identity::Result<Self>	all	-
+byok-device	byok_device::identity::Identity::open_with_client	method	open_with_client	pub fn byok_device::identity::Identity::open_with_client(&byok_device::home::DeviceRoot, impl core::convert::Into<alloc::string::String>, byok_device::http::Client, alloc::boxed::Box<dyn byok_device::identity::Secrets>) -> byok_device::identity::Result<Self>	all	-
 byok-device	byok_device::identity::Identity::pair	method	pair	pub async fn byok_device::identity::Identity::pair(&self, &str) -> byok_device::identity::Result<byok_device::identity::Installation>	all	-
 byok-device	byok_device::identity::Identity::pairing	method	pairing	pub fn byok_device::identity::Identity::pairing(&self) -> core::option::Option<byok_device::identity::StoredPairing>	all	-
 byok-device	byok_device::identity::Identity::reject_token	method	reject_token	pub fn byok_device::identity::Identity::reject_token(&self, &byok_wire::v9::http::SecretText)	all	-
@@ -2899,6 +2903,8 @@ byok-host	byok_host::http::IssuedCode	struct	IssuedCode	pub struct byok_host::ht
 byok-host	byok_host::http::IssuedCode::code	field	code	pub byok_host::http::IssuedCode::code: alloc::string::String	all	-
 byok-host	byok_host::http::IssuedCode::expires_at	field	expires_at	pub byok_host::http::IssuedCode::expires_at: u64	all	-
 byok-host	byok_host::http::Live	struct	Live	pub struct byok_host::http::Live(_)	all	-
+byok-host	byok_host::http::Live::DEFAULT_SNAPSHOT_BYTES	assoc_const	DEFAULT_SNAPSHOT_BYTES	pub const byok_host::http::Live::DEFAULT_SNAPSHOT_BYTES: usize	all	-
+byok-host	byok_host::http::Live::with_snapshot_bytes	method	with_snapshot_bytes	pub fn byok_host::http::Live::with_snapshot_bytes(usize) -> Self	all	-
 byok-host	byok_host::http::Login	trait	Login	pub trait byok_host::http::Login: core::marker::Send + core::marker::Sync	all	-
 byok-host	byok_host::http::Login::owner	method	owner	pub fn byok_host::http::Login::owner<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 http::request::Parts) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_host::http::Owner>, byok_host::http::Failure>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-host	byok_host::http::Owner	struct	Owner	pub struct byok_host::http::Owner	all	-
@@ -2913,6 +2919,7 @@ byok-host	byok_host::http::Seen::Step	variant	Step	pub byok_host::http::Seen::St
 byok-host	byok_host::http::Settings	struct	Settings	pub struct byok_host::http::Settings	all	-
 byok-host	byok_host::http::Settings::access_token_seconds	field	access_token_seconds	pub byok_host::http::Settings::access_token_seconds: u32	all	-
 byok-host	byok_host::http::Settings::hold_ms	field	hold_ms	pub byok_host::http::Settings::hold_ms: u64	all	-
+byok-host	byok_host::http::Settings::live_snapshot_bytes	field	live_snapshot_bytes	pub byok_host::http::Settings::live_snapshot_bytes: usize	all	-
 byok-host	byok_host::http::Settings::logins_per_minute	field	logins_per_minute	pub byok_host::http::Settings::logins_per_minute: u32	all	-
 byok-host	byok_host::http::Settings::pairings_per_minute	field	pairings_per_minute	pub byok_host::http::Settings::pairings_per_minute: u32	all	-
 byok-host	byok_host::http::Settings::uploads_per_device	field	uploads_per_device	pub byok_host::http::Settings::uploads_per_device: u32	all	-
@@ -2938,6 +2945,12 @@ byok-host	byok_host::runs::Added::checks	field	checks	pub byok_host::runs::Added
 byok-host	byok_host::runs::Added::rows	field	rows	pub byok_host::runs::Added::rows: alloc::vec::Vec<byok_store::runs::RowChange>	all	-
 byok-host	byok_host::runs::Added::work	field	work	pub byok_host::runs::Added::work: alloc::vec::Vec<byok_host::runs::Work>	all	-
 byok-host	byok_host::runs::Alone	struct	Alone	pub struct byok_host::runs::Alone	all	-
+byok-host	byok_host::runs::ApprovalError	enum	ApprovalError	pub enum byok_host::runs::ApprovalError	all	-
+byok-host	byok_host::runs::ApprovalError::InvalidId	variant	InvalidId	pub byok_host::runs::ApprovalError::InvalidId(byok_kernel::ids::IdError)	all	-
+byok-host	byok_host::runs::ApprovalError::NotFound	variant	NotFound	pub byok_host::runs::ApprovalError::NotFound	all	-
+byok-host	byok_host::runs::ApprovalError::Refused	variant	Refused	pub byok_host::runs::ApprovalError::Refused(byok_kernel::approval::Refusal)	all	-
+byok-host	byok_host::runs::ApprovalError::Store	variant	Store	pub byok_host::runs::ApprovalError::Store(byok_store::StoreError)	all	-
+byok-host	byok_host::runs::ApprovalVerdict	use	ApprovalVerdict	pub use approvals::ApprovalVerdict	all	-
 byok-host	byok_host::runs::Followed	struct	Followed	pub struct byok_host::runs::Followed<'a>	all	-
 byok-host	byok_host::runs::Followed::added	field	added	pub byok_host::runs::Followed::added: &'a byok_host::runs::Added	all	-
 byok-host	byok_host::runs::Followed::change	field	change	pub byok_host::runs::Followed::change: &'a byok_kernel::run::Change	all	-
@@ -2975,6 +2988,11 @@ byok-host	byok_host::runs::NotTaken	enum	NotTaken	pub enum byok_host::runs::NotT
 byok-host	byok_host::runs::NotTaken::Answered	variant	Answered	pub byok_host::runs::NotTaken::Answered	all	-
 byok-host	byok_host::runs::NotTaken::Mismatch	variant	Mismatch	pub byok_host::runs::NotTaken::Mismatch	all	-
 byok-host	byok_host::runs::NotTaken::Unknown	variant	Unknown	pub byok_host::runs::NotTaken::Unknown	all	-
+byok-host	byok_host::runs::PendingApproval	struct	PendingApproval	pub struct byok_host::runs::PendingApproval	all	-
+byok-host	byok_host::runs::PendingApproval::approval_id	field	approval_id	pub byok_host::runs::PendingApproval::approval_id: byok_kernel::ids::ApprovalId	all	-
+byok-host	byok_host::runs::PendingApproval::asked_at	field	asked_at	pub byok_host::runs::PendingApproval::asked_at: u64	all	-
+byok-host	byok_host::runs::PendingApproval::attempt	field	attempt	pub byok_host::runs::PendingApproval::attempt: byok_kernel::ids::AttemptId	all	-
+byok-host	byok_host::runs::PendingApproval::request	field	request	pub byok_host::runs::PendingApproval::request: byok_wire::v9::lifecycle::AwaitApproval	all	-
 byok-host	byok_host::runs::Refused	enum	Refused	pub enum byok_host::runs::Refused<R>	all	-
 byok-host	byok_host::runs::Refused::Blob	variant	Blob	pub byok_host::runs::Refused::Blob(byok_host::runs::UnknownBlob)	all	-
 byok-host	byok_host::runs::Refused::Join	variant	Join	pub byok_host::runs::Refused::Join(R)	all	-
@@ -2987,12 +3005,14 @@ byok-host	byok_host::runs::Runs::blobs	method	blobs	pub fn byok_host::runs::Runs
 byok-host	byok_host::runs::Runs::cancel	method	cancel	pub async fn byok_host::runs::Runs::cancel(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::RunId, alloc::string::String, u64) -> core::result::Result<byok_store::Applied, byok_store::runs::RunError>	all	-
 byok-host	byok_host::runs::Runs::clean	method	clean	pub async fn byok_host::runs::Runs::clean(&self, byok_kernel::retention::Keep, u64, core::option::Option<&byok_store::runs::Due>, u32) -> core::result::Result<byok_store::runs::Cleaned<byok_store::runs::Due>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::clean_blobs	method	clean_blobs	pub async fn byok_host::runs::Runs::clean_blobs(&self, u64, core::option::Option<&byok_store::runs::WakingRow>, u32) -> core::result::Result<byok_store::runs::Cleaned<byok_store::runs::WakingRow>, byok_store::StoreError>	all	-
+byok-host	byok_host::runs::Runs::decide_approval	method	decide_approval	pub async fn byok_host::runs::Runs::decide_approval(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::AttemptId, &str, byok_kernel::approval::Verdict, u64) -> core::result::Result<byok_store::Applied, byok_host::runs::ApprovalError>	all	-
 byok-host	byok_host::runs::Runs::get	method	get	pub async fn byok_host::runs::Runs::get(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::RunId) -> core::result::Result<core::option::Option<byok_kernel::run::Run>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::give_home	method	give_home	pub async fn byok_host::runs::Runs::give_home(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &byok_kernel::ids::AgentId, &str, u64) -> core::result::Result<(byok_host::runs::Home, byok_store::runs::RowCheck), byok_host::runs::HomeError>	all	-
 byok-host	byok_host::runs::Runs::greet	method	greet	pub async fn byok_host::runs::Runs::greet(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &[alloc::string::String]) -> core::result::Result<(), byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::new	method	new	pub fn byok_host::runs::Runs::new(alloc::sync::Arc<dyn byok_store::runs::RunStore>, alloc::sync::Arc<dyn byok_store::blobs::BlobStore>, alloc::sync::Arc<dyn byok_host::runs::Follower>) -> Self	all	-
 byok-host	byok_host::runs::Runs::next_wake	method	next_wake	pub async fn byok_host::runs::Runs::next_wake(&self) -> core::result::Result<core::option::Option<u64>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::offer	method	offer	pub async fn byok_host::runs::Runs::offer(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::AttemptId) -> core::result::Result<core::option::Option<byok_wire::v9::offer::Offer>, byok_store::StoreError>	all	-
+byok-host	byok_host::runs::Runs::pending_approval	method	pending_approval	pub async fn byok_host::runs::Runs::pending_approval(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::RunId) -> core::result::Result<core::option::Option<byok_host::runs::PendingApproval>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::put	method	put	pub async fn byok_host::runs::Runs::put(&self, &byok_kernel::ids::TenantId, &[u8], u64) -> core::result::Result<byok_store::blobs::BlobId, byok_store::blobs::BlobError>	all	-
 byok-host	byok_host::runs::Runs::report	method	report	pub async fn byok_host::runs::Runs::report(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::AttemptId, byok_kernel::attempt::Command, core::option::Option<&byok_wire::v9::payload::Payload>, u64) -> core::result::Result<byok_store::Applied, byok_store::runs::RunError>	all	-
 byok-host	byok_host::runs::Runs::retire	method	retire	pub async fn byok_host::runs::Runs::retire(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &str, u64) -> core::result::Result<(), byok_store::runs::RunError>	all	-
@@ -3071,6 +3091,54 @@ byok-kernel	byok_kernel::RunId::new	method	new	pub fn byok_kernel::RunId::new(im
 byok-kernel	byok_kernel::TenantId	struct	TenantId	pub struct byok_kernel::TenantId(_)	all	-
 byok-kernel	byok_kernel::TenantId::as_str	method	as_str	pub fn byok_kernel::TenantId::as_str(&self) -> &str	all	-
 byok-kernel	byok_kernel::TenantId::new	method	new	pub fn byok_kernel::TenantId::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_kernel::IdError>	all	-
+byok-kernel	byok_kernel::approval	module	approval	pub mod byok_kernel::approval	all	-
+byok-kernel	byok_kernel::approval::Command	enum	Command	pub enum byok_kernel::approval::Command	all	-
+byok-kernel	byok_kernel::approval::Command::Await	variant	Await	pub byok_kernel::approval::Command::Await	all	-
+byok-kernel	byok_kernel::approval::Command::Await::approval_id	field	approval_id	pub byok_kernel::approval::Command::Await::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::Command::Close	variant	Close	pub byok_kernel::approval::Command::Close	all	-
+byok-kernel	byok_kernel::approval::Command::Decide	variant	Decide	pub byok_kernel::approval::Command::Decide	all	-
+byok-kernel	byok_kernel::approval::Command::Decide::approval_id	field	approval_id	pub byok_kernel::approval::Command::Decide::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::Command::Decide::verdict	field	verdict	pub byok_kernel::approval::Command::Decide::verdict: byok_kernel::approval::Verdict	all	-
+byok-kernel	byok_kernel::approval::Command::ResolveLocal	variant	ResolveLocal	pub byok_kernel::approval::Command::ResolveLocal	all	-
+byok-kernel	byok_kernel::approval::Command::ResolveLocal::approval_id	field	approval_id	pub byok_kernel::approval::Command::ResolveLocal::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::Command::ResolveLocal::verdict	field	verdict	pub byok_kernel::approval::Command::ResolveLocal::verdict: byok_kernel::approval::Verdict	all	-
+byok-kernel	byok_kernel::approval::Decision	enum	Decision	pub enum byok_kernel::approval::Decision	all	-
+byok-kernel	byok_kernel::approval::Decision::Commit	variant	Commit	pub byok_kernel::approval::Decision::Commit	all	-
+byok-kernel	byok_kernel::approval::Decision::Commit::next	field	next	pub byok_kernel::approval::Decision::Commit::next: byok_kernel::approval::HeadApproval	all	-
+byok-kernel	byok_kernel::approval::Decision::Commit::send_verdict	field	send_verdict	pub byok_kernel::approval::Decision::Commit::send_verdict: bool	all	-
+byok-kernel	byok_kernel::approval::Decision::Replay	variant	Replay	pub byok_kernel::approval::Decision::Replay	all	-
+byok-kernel	byok_kernel::approval::HeadApproval	enum	HeadApproval	pub enum byok_kernel::approval::HeadApproval	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Closed	variant	Closed	pub byok_kernel::approval::HeadApproval::Closed	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Decided	variant	Decided	pub byok_kernel::approval::HeadApproval::Decided	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Decided::approval_id	field	approval_id	pub byok_kernel::approval::HeadApproval::Decided::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Decided::verdict	field	verdict	pub byok_kernel::approval::HeadApproval::Decided::verdict: byok_kernel::approval::Verdict	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Idle	variant	Idle	pub byok_kernel::approval::HeadApproval::Idle	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Resolved	variant	Resolved	pub byok_kernel::approval::HeadApproval::Resolved	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Resolved::approval_id	field	approval_id	pub byok_kernel::approval::HeadApproval::Resolved::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Resolved::verdict	field	verdict	pub byok_kernel::approval::HeadApproval::Resolved::verdict: byok_kernel::approval::Verdict	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Waiting	variant	Waiting	pub byok_kernel::approval::HeadApproval::Waiting	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::Waiting::approval_id	field	approval_id	pub byok_kernel::approval::HeadApproval::Waiting::approval_id: byok_kernel::ApprovalId	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::is_closed	method	is_closed	pub fn byok_kernel::approval::HeadApproval::is_closed(&self) -> bool	all	-
+byok-kernel	byok_kernel::approval::HeadApproval::waiting_id	method	waiting_id	pub fn byok_kernel::approval::HeadApproval::waiting_id(&self) -> core::option::Option<&byok_kernel::ApprovalId>	all	-
+byok-kernel	byok_kernel::approval::MAX_SETTLED_HISTORY	constant	MAX_SETTLED_HISTORY	pub const byok_kernel::approval::MAX_SETTLED_HISTORY: usize	all	-
+byok-kernel	byok_kernel::approval::Refusal	enum	Refusal	pub enum byok_kernel::approval::Refusal	all	-
+byok-kernel	byok_kernel::approval::Refusal::AlreadyWaiting	variant	AlreadyWaiting	pub byok_kernel::approval::Refusal::AlreadyWaiting	all	-
+byok-kernel	byok_kernel::approval::Refusal::AttemptClosed	variant	AttemptClosed	pub byok_kernel::approval::Refusal::AttemptClosed	all	-
+byok-kernel	byok_kernel::approval::Refusal::AttemptNotClosing	variant	AttemptNotClosing	pub byok_kernel::approval::Refusal::AttemptNotClosing	all	-
+byok-kernel	byok_kernel::approval::Refusal::AttemptNotRunning	variant	AttemptNotRunning	pub byok_kernel::approval::Refusal::AttemptNotRunning	all	-
+byok-kernel	byok_kernel::approval::Refusal::Closed	variant	Closed	pub byok_kernel::approval::Refusal::Closed	all	-
+byok-kernel	byok_kernel::approval::Refusal::Conflict	variant	Conflict	pub byok_kernel::approval::Refusal::Conflict	all	-
+byok-kernel	byok_kernel::approval::Refusal::NotWaiting	variant	NotWaiting	pub byok_kernel::approval::Refusal::NotWaiting	all	-
+byok-kernel	byok_kernel::approval::Verdict	enum	Verdict	pub enum byok_kernel::approval::Verdict	all	-
+byok-kernel	byok_kernel::approval::Verdict::Approve	variant	Approve	pub byok_kernel::approval::Verdict::Approve	all	-
+byok-kernel	byok_kernel::approval::Verdict::Reject	variant	Reject	pub byok_kernel::approval::Verdict::Reject	all	-
+byok-kernel	byok_kernel::approval::Verdict::Reject::reason	field	reason	pub byok_kernel::approval::Verdict::Reject::reason: core::option::Option<alloc::string::String>	all	-
+byok-kernel	byok_kernel::approval::Verdict::is_approve	method	is_approve	pub fn byok_kernel::approval::Verdict::is_approve(&self) -> bool	all	-
+byok-kernel	byok_kernel::approval::Verdict::same_decision	method	same_decision	pub fn byok_kernel::approval::Verdict::same_decision(&self, &Self) -> bool	all	-
+byok-kernel	byok_kernel::approval::decide	function	decide	pub fn byok_kernel::approval::decide(&byok_kernel::attempt::Attempt, &byok_kernel::approval::HeadApproval, byok_kernel::approval::Command) -> core::result::Result<byok_kernel::approval::Decision, byok_kernel::approval::Refusal>	all	-
+byok-kernel	byok_kernel::approval::decide_with_history	function	decide_with_history	pub fn byok_kernel::approval::decide_with_history(&byok_kernel::attempt::Attempt, &byok_kernel::approval::HeadApproval, &[byok_kernel::ApprovalId], byok_kernel::approval::Command) -> core::result::Result<byok_kernel::approval::Decision, byok_kernel::approval::Refusal>	all	-
+byok-kernel	byok_kernel::approval::remember_settled	function	remember_settled	pub fn byok_kernel::approval::remember_settled(&mut alloc::vec::Vec<byok_kernel::ApprovalId>, &byok_kernel::approval::HeadApproval, &byok_kernel::approval::HeadApproval)	all	-
+byok-kernel	byok_kernel::approval::should_close	function	should_close	pub fn byok_kernel::approval::should_close(&byok_kernel::attempt::Attempt) -> bool	all	-
 byok-kernel	byok_kernel::attempt	module	attempt	pub mod byok_kernel::attempt	all	-
 byok-kernel	byok_kernel::attempt::Attempt	struct	Attempt	pub struct byok_kernel::attempt::Attempt	all	-
 byok-kernel	byok_kernel::attempt::Attempt::MAX_COMMITS	assoc_const	MAX_COMMITS	pub const byok_kernel::attempt::Attempt::MAX_COMMITS: usize	all	-
