@@ -314,6 +314,14 @@ impl Plugins {
         reserved.servers.insert(server_name(mcp_server_name));
     }
 
+    /// Releases a previously reserved toolset ID and MCP server name when a user toolset is
+    /// removed at runtime.
+    pub fn unreserve_toolset(&self, id: &str, mcp_server_name: &str) {
+        let mut reserved = lock(&self.0.reserved_toolsets);
+        reserved.ids.remove(id);
+        reserved.servers.remove(&server_name(mcp_server_name));
+    }
+
     /// Returns the shared [`Skills`] library backed by this plugin registry.
     pub fn skills(&self) -> &Skills {
         &self.0.skills

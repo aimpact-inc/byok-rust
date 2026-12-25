@@ -68,6 +68,7 @@ impl Product for Fixed {
             can_resume: true,
             target: offer.terms().target.clone(),
             toolsets: None,
+            skills: None,
             tools_version: "1".into(),
             actions: Vec::new(),
             egress: offer.terms().egress_policy.clone().unwrap(),

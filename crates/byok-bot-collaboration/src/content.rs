@@ -16,7 +16,9 @@ use crate::rules::{
 };
 use crate::{BotId, ThreadId};
 use byok_host::schedule::Schedule;
-use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, TerminalContract, ToolsetId};
+use byok_wire::v9::common::{
+    AgentId, AgentProfileRevision, AgentRef, SkillId, TerminalContract, ToolsetId,
+};
 use byok_wire::v9::json::Json;
 use byok_wire::v9::offer::{
     AgentMemory, EgressPolicy, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer,
@@ -67,6 +69,7 @@ pub struct Opening {
     pub memory: AgentMemory,
     pub target: ExecutionTarget,
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
+    pub skills: Option<UniqueList<SkillId, 1, 16>>,
     /// Changes when the definition of a tool in one of the toolsets changes.
     pub tools_version: String,
     /// What a thread beside the main one can propose, always in the same order.
@@ -162,7 +165,7 @@ impl Opening {
             // The Host sets it from the home of the run.
             home_access: None,
             required_toolsets: self.toolsets.clone(),
-            required_skills: None,
+            required_skills: self.skills.clone(),
             target: self.target.clone(),
             terminal_projection: Some(TerminalProjection::ResultDocument {
                 contract: TerminalContract::new(CONTRACT)?,

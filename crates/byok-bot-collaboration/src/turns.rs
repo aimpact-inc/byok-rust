@@ -37,7 +37,7 @@ use byok_store::actions::ActionStore;
 use byok_store::blobs::BlobStore;
 use byok_store::runs::{RowCheck, RunError, RunStore, WakingRow, write_rows};
 use byok_wire::v9::UniqueList;
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v9::common::{SkillId, ToolsetId};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
 use std::collections::BTreeSet;
@@ -93,6 +93,8 @@ pub struct Place {
     pub can_resume: bool,
     pub target: ExecutionTarget,
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
+    /// Required local skills projected into the execution workspace; changes start a fresh session.
+    pub skills: Option<UniqueList<SkillId, 1, 16>>,
     /// See [`Opening::tools_version`](crate::content::Opening::tools_version).
     pub tools_version: String,
     /// The registered actions that the Bot can propose. A change of them starts a new session.
@@ -1007,6 +1009,7 @@ impl Turns {
             turn.authority,
             &place.target,
             &place.toolsets,
+            &place.skills,
             tools_version,
             actions,
         );

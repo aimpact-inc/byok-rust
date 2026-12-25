@@ -22,6 +22,7 @@ fn opening(role: Role) -> Opening {
         memory: role.memory(Authority::Owner),
         target: sample("model", "one").terms().target.clone(),
         toolsets: None,
+        skills: None,
         tools_version: "1".into(),
         actions: vec![proposable("mail/send")],
     }
@@ -118,6 +119,10 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
         change(|opening| {
             let toolsets = vec![byok_wire::v9::common::ToolsetId::new("notes").unwrap()];
             opening.toolsets = Some(byok_wire::v9::UniqueList::new(toolsets).unwrap());
+        }),
+        change(|opening| {
+            let skills = vec![byok_wire::v9::common::SkillId::new("review").unwrap()];
+            opening.skills = Some(byok_wire::v9::UniqueList::new(skills).unwrap());
         }),
         change(|opening| opening.memory = AgentMemory::None),
         change(|opening| opening.tools_version = "2".into()),

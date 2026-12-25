@@ -21,7 +21,7 @@ use byok_host::runs::{Added, Followed, Follower, Home};
 use byok_kernel::TenantId;
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
-use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
+use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
@@ -256,6 +256,7 @@ impl Context {
         authority: Authority,
         target: &ExecutionTarget,
         toolsets: &Option<UniqueList<ToolsetId, 1, 17>>,
+        skills: &Option<UniqueList<SkillId, 1, 16>>,
         tools_version: String,
         actions: Vec<Proposable>,
     ) -> Opening {
@@ -265,6 +266,7 @@ impl Context {
             memory: self.role.memory(authority),
             target: target.clone(),
             toolsets: toolsets.clone(),
+            skills: skills.clone(),
             tools_version,
             actions,
         }
