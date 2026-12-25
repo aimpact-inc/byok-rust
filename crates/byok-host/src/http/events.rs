@@ -2,7 +2,7 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
-use crate::runs::{ApprovalVerdict, approvals, homes};
+use crate::runs::{ApprovalVerdict, approvals, homes, preparations};
 use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
 use byok_store::devices::Device;
@@ -125,6 +125,11 @@ impl App {
             Mail::Row { area, key, version } if area == homes::AREA => {
                 return self.render_home(device, delivery.seq, key, version).await;
             }
+            Mail::Row { area, key, version } if area == preparations::AREA => {
+                return self
+                    .render_preparation(device, delivery.seq, key, version)
+                    .await;
+            }
             Mail::Row { area, key, version } if area == approvals::AREA => {
                 return self
                     .render_approval(device, delivery.seq, key, version)
@@ -206,6 +211,39 @@ impl App {
             seq: Some(safe(seq)?.get()),
         };
         entry(header, &Payload::from(message)).map(Some)
+    }
+
+    async fn render_preparation(
+        &self,
+        device: &Device,
+        seq: u64,
+        key: &str,
+        version: &str,
+    ) -> Result<Option<Entry>, Stop> {
+        let tenant = &device.tenant;
+        let Some(record) = self
+            .runs
+            .load_preparation(tenant, key)
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let record = record.value;
+        if record.request_id() != version {
+            return Ok(None);
+        }
+        let Some(request) = record.request_payload().map_err(internal)? else {
+            return Ok(None);
+        };
+        let header = Header {
+            id: version.to_owned(),
+            ts: date_time(record.asked_at()),
+            task_id: None,
+            session_ref: None,
+            seq: Some(safe(seq)?.get()),
+        };
+        entry(header, &Payload::from(request)).map(Some)
     }
 
     async fn render_approval(
