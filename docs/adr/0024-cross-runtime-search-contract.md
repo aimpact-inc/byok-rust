@@ -101,7 +101,7 @@ pub struct SearchProvenance {
    - **Fast-path（零模型轮次）**：`byok-worker` 调用 `codex-rs` 的 `web.run`（`/alpha/search`）执行只读网页检索；因 `/alpha/search` 属非 SemVer 内部路径，**明确声明为可降级快路径，不作永久 SLA 承诺**。
    - **一级降级**：一旦快路径返回 `404` / `4xx` / 响应结构不匹配 / 超时，自动降级为 `oar` 官方 `codex` CLI 只读单轮 `web_search`（沿用 `cli.rs:158-168` 的 `OAR_CODEX_SANDBOX=read-only` 且关闭 `shell_tool` / `plugins` / `apps`），并在 `SearchProvenance` 记录 `degraded_from = DelegatedNative` 与原因。
    - **二级降级**：若 `codex` CLI 亦不可用、未登录或额度门控拦截（[ADR-0023](0023-work-class-and-weekly-pace-routing.md) §4.3），按 `SearchPolicy.allow_extra_fee` 决定是否继续回退至通道 ③ 或通道 ④；若 `allow_extra_fee == false`，立即返回明确的不可用错误，绝不越界扣费。
-4. **零 Token 泄露**：本机网关与 `pi-runtime` 只接收结构化检索结果与 `SearchProvenance`，绝不接触 ChatGPT access/refresh token 字节；`pi-runtime` 自身仍保持 `subscription = false`。
+4. **零 Token 泄露与 `pi-runtime` `Mode::Host` 桥接**：本机网关与 `pi-runtime` 只接收结构化检索结果与 `SearchProvenance`，绝不接触 ChatGPT access/refresh token 字节；`pi-runtime` 自身仍保持 `subscription = false`。内置 `pi-runtime` 通过其已有的 `Host search`（`"fallback": {"type": "host"}`，`pi-runtime/src/external_tools.rs:285`）配合 `byok-runtime` 新增 `SearchFallback::Host`（`crates/byok-runtime/src/lib.rs:599-603`）接入本通道，既由 `pi-runtime` 合法持有保留名 `web_search`（`web_fetch.rs:43`）与 `sources` 引用账本，又保持 `pi-runtime` 100% 零 OAuth；过滤参数 `count / allowedDomains / blockedDomains / recencyDays` 的 `Mode::Host` 暴露与透传见 [pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)（补齐 `pi-runtime/src/search/tools.rs:38-57`）。TS 版在 M5 阶段 0 移除 `pi-rpc-host.ts:28` 遗留的 `'pi-auth-store'` 凭据源，并按 `ADR-0007` 对齐本搜索契约。
 
 #### 通道 ③ 细则：向非 `pi` Runtime 暴露只读工具
 

@@ -168,7 +168,11 @@ pub enum PaceBucket {
    - 新会话启动（`Plan::Fresh`，无历史缓存包袱）。
 3. 进入新桶须带迟滞回差（配置项 `hysteresis`），避免账号在阈值边缘抖动引发反复换号。
 
-### 4.5 设备配置边界（无 SDK 硬编码）
+### 4.5 `Access::Api` 套餐与直连 API 的额度采集路径
+
+直连 API 与以独立 API Key 分发的包月 Coding Plan 的剩余额度与重置窗口位于模型 HTTP 响应头中，只有 `pi-runtime` 能观测到。由 `pi-runtime` 在 `request_usage`（`src/usage.rs:354-367`，跟踪于 [pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）透传标准化的脱敏限流/配额响应头快照（如 `rateLimits`），经 `byok-worker` 汇入 `byok-device` 的 `AccountCapacitySnapshot`，与 `oar` CLI 的 `account_usage` 共用同一套 `PaceDrain` 判定。`pi-runtime` 内部不保存任何配速策略、分桶状态或账户选择逻辑。
+
+### 4.6 设备配置边界（无 SDK 硬编码）
 
 `PaceConfig` 存放在 `byok-device` 本地配置（非密钥，与 `ADR-0066` 账号配置分离），包含：
 
@@ -187,7 +191,7 @@ pub enum PaceBucket {
 | `byok-runtime` | 定义厂商中立的 `AccountId` / `AccountCapacitySnapshot` / `PaceBucket` / `CostGateReason` 契约类型（不含套餐公式或厂商名分支） |
 | `byok-bot-collaboration`（`wasm = true`） | 新增 `WorkClass` 与任务链继承规则；`Authorization × Necessity × RootBudget` 判定；保持 `Dream` 默认关闭 |
 | `byok-device` | 依赖 `M4-13`；管理 `PaceConfig`、额度快照新鲜度、并发在途预扣、零额外费用前置硬门控、`PaceDrain` 分桶选择与粘性决策 |
-| `byok-worker` | 执行经 `target.account` 指定的隔离账号环境并回传真实响应/限流信号（不自行改选账号） |
+| `byok-worker` | 执行经 `target.account` 指定的隔离账号环境并回传真实响应/限流信号（含透传自 `pi-runtime` `request_usage` 的脱敏限流头快照，不自行改选账号） |
 
 ## 6. 测试要求
 
