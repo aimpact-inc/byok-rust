@@ -2,7 +2,7 @@
 
 状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P7`，待 owner 批准后实施）。
 
-**取代关系**：本 ADR **明确取代** [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行“网页搜索由产品提供 MCP 工具集、SDK 不带默认搜索能力”的早期划分，以反映 PR #302 已将 `byok_runtime::{WebSearch, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SearchPoolStrategy, SearcherModel, MagpieSearch, SearchFallback, SearchKeys}`（`crates/byok-runtime/src/lib.rs:462-700`）与 `crates/byok-device/src/search.rs` 纳入 SDK 的事实。因本文件批次只新增 `0022..0025`，`ADR-0012` 第 43 行的反向回链将在合入实施 PR 时同步补齐（遵循 `AGENTS.md` 权威规则）。
+**取代关系**：本 ADR **明确取代** [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行“网页搜索由产品提供 MCP 工具集、SDK 不带默认搜索能力”的早期划分，以反映 PR #302 已将 `byok_runtime::{WebSearch, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SearchPoolStrategy, SearcherModel, MagpieSearch, SearchFallback, SearchKeys}`（`crates/byok-runtime/src/lib.rs:462-700`）与 `crates/byok-device/src/search.rs` 纳入 SDK 的事实。反向回链已同步补至 [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行（遵循 `AGENTS.md` 权威规则）。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0004](0004-runtime-contract-and-worker.md)、[ADR-0006](0006-sdk-and-product-boundary.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0023](0023-work-class-and-weekly-pace-routing.md) 以及 `byok-sdk/docs/adr/ADR-0066-multiple-accounts-per-runtime.md`。
 
@@ -108,7 +108,7 @@ pub struct SearchProvenance {
 1. 复用 PR #302 `crates/byok-runtime/src/lib.rs:462-514` 定义的 `SearchToolProvider`（`Tavily`、`Exa`、`Firecrawl`、`Parallel`、`Perplexity`、`Tinyfish`、`Brave`、`Searxng`）与 `SearchPoolStrategy::{Order, Random}`，以及 `crates/byok-device/src/search.rs:27-33` 限额（`MAX_SLOTS = 32`、`MAX_KEYS_PER_SLOT = 16`、`MAX_POOL_PROVIDERS = 16`、`MAX_RESULTS = 20`）和 `check_url`（`search.rs:618-650`）HTTPS / loopback / LAN 校验。
 2. 由 `byok-device` 本地网关挂载只读工具（`only_reads: true`、`is_harmless: true`，遵循 `web_fetch.rs:43` 避开 `web_read` / `web_search` 保留名，如 `byok_web_search`），使 `descriptor.mcp_servers == true` 但无原生检索的非 `pi` runtime 同样可使用搜索池，且 Key 字节不出设备网关进程（`I9`）。
 3. **与 `host_approves` / `ToolGate` 协同**：现有 `runtimes.rs:210-213` 在 `host_approves == true` 时跳过 `resolve_search`；改为允许只读搜索池挂载到网关并受 `ToolGate`（`ADR-0019`）正常策略控制，不再因 `host_approves == true` 悄悄剥夺搜索能力。若某 runtime 自身不支持工具也不支持原生检索，按 `I11` 明确拒绝 `SearchRoute::Tool`。
-4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:586-594`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
+4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:599-603`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
 
 #### 通道 ④ 细则：`pi-runtime` 显式 API-Key 小模型代搜
 
@@ -165,4 +165,3 @@ pub struct SearchProvenance {
 - 未登录 ChatGPT 账号且未启用原生检索的 `pi-runtime`，在放弃 Claude / Antigravity 跨进程 OAuth 代搜后，必须依赖用户自配的 HTTP Search API 池（通道 ③）或显式 API-Key 小模型代搜（通道 ④）。
 - 通道 ② 在 `web.run` 上游变动触发 `404/4xx` 时会回退到 `codex` CLI 只读单轮 `web_search`，延迟与模型轮次开销高于零轮次快路径。
 - 扩展 `byok-runtime` 的 `SearchCapability` 与调整 `runtimes.rs` `host_approves` 行为属于公开契约演进，实施 PR 需同步更新 `api.tsv`。
-- 本批次未修改 `docs/adr/0012-placement-of-remaining-features.md`；合入或实施本 ADR 时必须同步在 `ADR-0012` 第 43 行添加指向本文件的取代回链。
